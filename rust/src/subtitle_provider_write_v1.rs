@@ -171,6 +171,9 @@ fn normalize(payload: &Value, id: &str, previous: Option<&Value>) -> AppResult<V
     }))
 }
 async fn lock_and_read(tx: &mut Transaction<'_, Postgres>) -> AppResult<Vec<Value>> {
+    // Match profile_put's lock before taking the catalog lock.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('app.settings:subtitle.auto_profile',0))")
+        .execute(&mut **tx).await?;
     // Serializes Rust writers, including creation of a missing app_settings row.
     // Python old code does not take this advisory lock: cross-version concurrent
     // changes still require operational sequencing.
@@ -194,10 +197,22 @@ async fn lock_and_read(tx: &mut Transaction<'_, Postgres>) -> AppResult<Vec<Valu
     }
     Ok(entries)
 }
+fn protect_default(profile:&Value, rows:&[Value])->AppResult<()>{
+    let provider=profile["translate_model_provider_id"].as_str().unwrap_or("").trim();
+    let model=profile["translate_model_id"].as_str().unwrap_or("").trim();
+    if matches!(provider,""|"legacy"|"index_translate"){return Ok(());}
+    if !rows.iter().any(|p|p["id"]==provider && p["models"].as_array().is_some_and(|models|models.iter().any(|m|m["id"]==model))){
+        return Err(AppError::Conflict("cannot remove the global default model; select another default first".into()));
+    }
+    Ok(())
+}
 async fn persist(tx: &mut Transaction<'_, Postgres>, rows: Vec<Value>) -> AppResult<()> {
+    let profile:Option<Value>=sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'")
+        .fetch_optional(&mut **tx).await?;
+    protect_default(&profile.unwrap_or(Value::Null),&rows)?;
     sqlx::query(
         "INSERT INTO app_settings(key,value_json,version) VALUES($1,$2,1)
-         ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=now()",
+         ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=app_settings.version+1,updated_at=now()",
     )
     .bind(KEY)
     .bind(json!({"providers":rows}))
@@ -302,6 +317,14 @@ pub(crate) async fn delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_model_cannot_be_removed_or_renamed(){
+        let profile=json!({"translate_model_provider_id":"p","translate_model_id":"m"});
+        assert!(protect_default(&profile,&[json!({"id":"p","models":[{"id":"m"},{"id":"n"}]})]).is_ok());
+        assert!(protect_default(&profile,&[]).is_err());
+        assert!(protect_default(&profile,&[json!({"id":"p","models":[{"id":"n"}]})]).is_err());
+        assert!(protect_default(&json!({}),&[]).is_ok());
+    }
     #[test]
     fn budget_and_secret_semantics() {
         let payload = json!({"name":"Example","base_url":"https://example.com","api_key":"secret",

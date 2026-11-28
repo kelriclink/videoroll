@@ -350,20 +350,19 @@ async fn profile_put(
         merged.insert("youtube_subtitle_mode".into(),json!(mode));
     }
     let normalized = normalized_profile(&Value::Object(merged.clone()));
-    if normalized.get("translate_enabled").and_then(Value::as_bool) == Some(true)
-        && normalized.get("translate_provider").and_then(Value::as_str) == Some("openai")
-        && update.keys().any(|key| {
-            matches!(
-                key.as_str(),
-                "translate_enabled"
-                    | "translate_provider"
-                    | "translate_model_provider_id"
-                    | "translate_model_id"
-            )
-        })
-    {
+    let model_changed=update.contains_key("translate_model_provider_id")||update.contains_key("translate_model_id");
+    let enables_openai=normalized["translate_enabled"]==true && normalized["translate_provider"]=="openai"
+        && (update.contains_key("translate_enabled")||update.contains_key("translate_provider"));
+    let empty_selection=normalized["translate_model_provider_id"].as_str().unwrap_or("").is_empty()
+        && normalized["translate_model_id"].as_str().unwrap_or("").is_empty();
+    // An Index-only installation need not configure a paid model.
+    let no_model_required=empty_selection && (normalized["translate_provider"]=="index_translate" || normalized["translate_enabled"]==false);
+    if enables_openai || (model_changed && !no_model_required) {
         let (provider,model)=crate::providers::selected_model(&normalized,"","")?;
-        crate::providers::resolve(&state.db, &state.config, &provider, &model).await?;
+        if enables_openai && provider=="index_translate" {
+            return Err(AppError::Invalid("select an OpenAI model service".into()));
+        }
+        crate::providers::validate_selection(&state.db,&state.config,&provider,&model).await?;
     }
     sqlx::query(
         "INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.auto_profile',$1,1)

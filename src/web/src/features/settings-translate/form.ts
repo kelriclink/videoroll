@@ -21,17 +21,6 @@ export type TranslateFormState = {
     maxRetries: number;
     enableSummary: boolean;
   };
-  llm: {
-    baseUrl: string;
-    model: string;
-    temperature: number;
-    timeoutSeconds: number;
-    maxRetries: number;
-    apiType: "openai" | "cerebras";
-    enableThinking: boolean;
-    cerebrasReasoningEffort: "low" | "medium" | "high";
-    cerebrasReasoningFormat: "parsed" | "raw" | "hidden";
-  };
   rag: {
     enabled: boolean;
     topK: number;
@@ -85,7 +74,7 @@ export type TranslateFormState = {
   };
 };
 
-export type SecretDraft = { openaiApiKey: string; embeddingApiKey: string };
+export type SecretDraft = { embeddingApiKey: string };
 
 export const initialTranslateForm: TranslateFormState = {
   translation: {
@@ -105,17 +94,6 @@ export const initialTranslateForm: TranslateFormState = {
     domain: "视频字幕",
     glossary: "",
     instruction: "",
-  },
-  llm: {
-    baseUrl: "https://api.openai.com/v1",
-    model: "gpt-4o-mini",
-    temperature: 0.2,
-    timeoutSeconds: 60,
-    maxRetries: 3,
-    apiType: "openai",
-    enableThinking: false,
-    cerebrasReasoningEffort: "medium",
-    cerebrasReasoningFormat: "parsed",
   },
   rag: {
     enabled: false,
@@ -156,7 +134,6 @@ export type TranslateFormAction =
   | { type: "replace"; value: TranslateFormState }
   | { type: "patchTranslation"; patch: Partial<TranslateFormState["translation"]> }
   | { type: "patchIndex"; patch: Partial<TranslateFormState["index"]> }
-  | { type: "patchLlm"; patch: Partial<TranslateFormState["llm"]> }
   | { type: "patchEmbedding"; patch: Partial<TranslateFormState["embedding"]> }
   | { type: "patchRag"; patch: Partial<TranslateFormState["rag"]> }
   | { type: "patchDictionary"; patch: Partial<TranslateFormState["rag"]["dictionary"]> }
@@ -173,8 +150,6 @@ export function translateFormReducer(state: TranslateFormState, action: Translat
       return { ...state, translation: { ...state.translation, ...action.patch } };
     case "patchIndex":
       return { ...state, index: { ...state.index, ...action.patch } };
-    case "patchLlm":
-      return { ...state, llm: { ...state.llm, ...action.patch } };
     case "patchEmbedding":
       return { ...state, embedding: { ...state.embedding, ...action.patch } };
     case "patchRag":
@@ -214,17 +189,6 @@ export function settingsToForm(
       domain: settings.index_domain ?? "视频字幕",
       glossary: settings.index_glossary ?? "",
       instruction: settings.index_instruction ?? "",
-    },
-    llm: {
-      baseUrl: settings.openai_base_url,
-      model: settings.openai_model,
-      temperature: settings.openai_temperature,
-      timeoutSeconds: settings.openai_timeout_seconds,
-      maxRetries: settings.openai_max_retries ?? 3,
-      apiType: settings.openai_api_type ?? "openai",
-      enableThinking: settings.openai_enable_thinking ?? false,
-      cerebrasReasoningEffort: settings.cerebras_reasoning_effort ?? "medium",
-      cerebrasReasoningFormat: settings.cerebras_reasoning_format ?? "parsed",
     },
     rag: {
       enabled: settings.rag_enabled,

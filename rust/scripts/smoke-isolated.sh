@@ -1325,14 +1325,10 @@ echo 'PASS: V1 ASR settings saved while Rust worker uses stale startup model'
 
 # Verify that the OpenAI-compatible provider consumes saved V1 config at
 # runtime rather than an unset V2_TRANSLATE_ENDPOINT environment variable.
-translation_runtime_settings="$(curl --silent --fail-with-body "${hdr[@]}" -X PUT   -d '{"openai_base_url":"http://127.0.0.1:18082/v1","openai_model":"legacy-mock-translator","openai_api_type":"openai","openai_temperature":0.6}'   http://127.0.0.1:18080/api/v1/subtitle/translate/settings)"
-TRANSLATION_RUNTIME_SETTINGS="$translation_runtime_settings" python3 - <<'PYTRANSLATESET'
-import os,json
-v=json.loads(os.environ["TRANSLATION_RUNTIME_SETTINGS"])
-assert v["openai_base_url"]=="http://127.0.0.1:18082/v1",v
-assert v["openai_model"]=="legacy-mock-translator",v
-PYTRANSLATESET
-echo 'PASS: V1 translation settings stored independently of worker startup'
+translation_runtime_provider="$(curl --silent --fail-with-body "${hdr[@]}" -X POST -d '{"name":"Smoke translation","base_url":"http://127.0.0.1:18082/v1","api_type":"openai","models":[{"id":"legacy-mock-translator","temperature":0.6}]}' http://127.0.0.1:18080/api/v1/subtitle/translate/model-providers)"
+translation_runtime_id="$(TRANSLATION_PROVIDER="$translation_runtime_provider" python3 -c 'import os,json;print(json.loads(os.environ["TRANSLATION_PROVIDER"])["id"])')"
+curl --silent --fail-with-body "${hdr[@]}" -X PUT -d "{\"translate_model_provider_id\":\"$translation_runtime_id\",\"translate_model_id\":\"legacy-mock-translator\"}" http://127.0.0.1:18080/api/v1/subtitle/auto/profile >/dev/null
+echo 'PASS: native model directory selected for runtime translation'
 
 # End-to-end native Whisper-compatible ASR + actual subtitle burn-in via FFmpeg.
 asr_task="$(curl --silent --fail-with-body "${hdr[@]}" -d \
@@ -1523,7 +1519,7 @@ INSERT INTO app_settings(key,value_json) VALUES(
   '{"providers":[{"id":"rag-test-provider","name":"RAG test",
     "api_type":"openai","base_url":"http://127.0.0.1:18082/v1",
     "models":[{"id":"rag-test-model","temperature":0.2}]}]}'
-);
+) ON CONFLICT(key) DO UPDATE SET value_json=jsonb_set(app_settings.value_json,'{providers}',COALESCE(app_settings.value_json->'providers','[]'::jsonb)||EXCLUDED.value_json->'providers'),version=app_settings.version+1;
 PSQL
 rag_settings="$(curl --silent --fail-with-body "${hdr[@]}"   -X PUT -d '{"expected_version":0,"value":{"enabled":true,"collection":"translation","max_items":8,"max_context_chars":2000,"use_embedding":false,"research_enabled":true,"research_blocking":true,"research_provider_id":"rag-test-provider","research_model_id":"rag-test-model","max_research_steps":4}}'   http://127.0.0.1:18080/api/v2/settings/rag)"
 echo "$rag_settings" | grep -q '"version":1'
@@ -1966,10 +1962,11 @@ echo 'PASS: original TaskNewPage YouTube manual/auto intake, conservative autopu
 
 # Test the *actual AI review request*, not a mocked stored approval. This
 # happens after all other running flows so the model switch cannot affect ASR.
-new_auto_profile="$(curl --silent --fail-with-body "${hdr[@]}" -X PUT  -d '{"expected_version":1,"value":{"translate_model_provider_id":"rag-test-provider","translate_model_id":"rag-test-model","auto_publish":false}}'  "http://127.0.0.1:18080/api/v2/settings/auto")"
-NEW_AUTO_PROFILE="$new_auto_profile" python3 - <<'PYAUTOREVIEW'
+review_profile_version="$(curl --silent --fail-with-body "${hdr[@]}" http://127.0.0.1:18080/api/v2/settings/auto | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+new_auto_profile="$(curl --silent --fail-with-body "${hdr[@]}" -X PUT -d "{\"expected_version\":$review_profile_version,\"value\":{\"translate_model_provider_id\":\"rag-test-provider\",\"translate_model_id\":\"rag-test-model\",\"auto_publish\":false}}" http://127.0.0.1:18080/api/v2/settings/auto)"
+NEW_AUTO_PROFILE="$new_auto_profile" OLD_VERSION="$review_profile_version" python3 - <<'PYAUTOREVIEW'
 import json,os
-assert json.loads(os.environ["NEW_AUTO_PROFILE"])["version"]==2
+assert json.loads(os.environ["NEW_AUTO_PROFILE"])["version"]==int(os.environ["OLD_VERSION"])+1
 PYAUTOREVIEW
 ai_approved="$(curl --silent --fail-with-body "${hdr[@]}" -d "$review_payload"  "http://127.0.0.1:18080/api/v1/tasks/$v1_id/actions/publish_review")"
 AI_APPROVED="$ai_approved" python3 - <<'PYAIAPPROVED'

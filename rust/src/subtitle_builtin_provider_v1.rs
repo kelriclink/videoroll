@@ -43,18 +43,6 @@ fn positive_int(
     }
     Ok(number)
 }
-fn text_choice<'a>(
-    value: Option<&'a Value>,
-    fallback: &'a str,
-    allowed: &[&str],
-) -> AppResult<&'a str> {
-    let name = value.and_then(Value::as_str).unwrap_or(fallback);
-    if allowed.contains(&name) {
-        Ok(name)
-    } else {
-        Err(bad("unsupported model reasoning or API type"))
-    }
-}
 fn named_text(
     options: &Map<String, Value>,
     key: &str,

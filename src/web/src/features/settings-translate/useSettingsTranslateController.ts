@@ -23,7 +23,6 @@ type ResultState = { translation: string | null; embedding: string | null; rebui
 function persistedFormSnapshot(form: typeof initialTranslateForm): string {
   return JSON.stringify({
     translation: form.translation,
-    llm: form.llm,
     index: form.index,
     rag: form.rag,
     embedding: form.embedding,
@@ -40,7 +39,7 @@ export function useSettingsTranslateController() {
   const [busy, setBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<TranslateSettingsTab>("translation");
   const [form, dispatch] = useReducer(translateFormReducer, initialTranslateForm);
-  const [secrets, setSecrets] = useState<SecretDraft>({ openaiApiKey: "", embeddingApiKey: "" });
+  const [secrets, setSecrets] = useState<SecretDraft>({ embeddingApiKey: "" });
   const [results, setResults] = useState<ResultState>({ translation: null, embedding: null, rebuild: null });
   const formRef = useRef(form);
   const savedFormSnapshotRef = useRef("");
@@ -85,7 +84,6 @@ export function useSettingsTranslateController() {
     Boolean(settings) &&
     (
       savedFormSnapshotRef.current !== persistedFormSnapshot(form) ||
-      Boolean(secrets.openaiApiKey.trim()) ||
       Boolean(secrets.embeddingApiKey.trim())
     );
 
@@ -102,7 +100,7 @@ export function useSettingsTranslateController() {
         embeddingDownload: formRef.current.embeddingDownload,
       }),
     });
-    setSecrets({ openaiApiKey: "", embeddingApiKey: "" });
+    setSecrets({ embeddingApiKey: "" });
     setError(null);
   }
 
@@ -115,7 +113,7 @@ export function useSettingsTranslateController() {
     setError(null);
     try {
       await persistSettings();
-      setSecrets({ openaiApiKey: "", embeddingApiKey: "" });
+      setSecrets({ embeddingApiKey: "" });
       await refresh();
     } catch (error: unknown) {
       setError(error instanceof Error ? error.message : String(error));
@@ -136,7 +134,7 @@ export function useSettingsTranslateController() {
     setResults((current) => ({ ...current, rebuild: null }));
     try {
       await persistSettings();
-      setSecrets({ openaiApiKey: "", embeddingApiKey: "" });
+      setSecrets({ embeddingApiKey: "" });
       const response = await translateApi.rebuildEmbeddings();
       setResults((current) => ({
         ...current,
@@ -235,16 +233,6 @@ export function useSettingsTranslateController() {
     setDefaultBatchSize: (value: number) => update("patchTranslation", { batchSize: value }),
     setDefaultMaxRetries: (value: number) => update("patchTranslation", { maxRetries: value }),
     setDefaultEnableSummary: (value: boolean) => update("patchTranslation", { enableSummary: value }),
-    setOpenaiBaseUrl: (value: string) => update("patchLlm", { baseUrl: value }),
-    setOpenaiModel: (value: string) => update("patchLlm", { model: value }),
-    setOpenaiTemperature: (value: number) => update("patchLlm", { temperature: value }),
-    setOpenaiTimeoutSeconds: (value: number) => update("patchLlm", { timeoutSeconds: value }),
-    setOpenaiMaxRetries: (value: number) => update("patchLlm", { maxRetries: value }),
-    setOpenaiApiType: (value: "openai" | "cerebras") => update("patchLlm", { apiType: value }),
-    setOpenaiEnableThinking: (value: boolean) => update("patchLlm", { enableThinking: value }),
-    setCerebrasReasoningEffort: (value: "low" | "medium" | "high") => update("patchLlm", { cerebrasReasoningEffort: value }),
-    setCerebrasReasoningFormat: (value: "parsed" | "raw" | "hidden") => update("patchLlm", { cerebrasReasoningFormat: value }),
-    setOpenaiApiKey: (value: string) => setSecrets((current) => ({ ...current, openaiApiKey: value })),
     setRagEnabled: (value: boolean) => update("patchRag", { enabled: value }),
     setRagTopK: (value: number) => update("patchRag", { topK: value }),
     setRagMinScore: (value: number) => update("patchRag", { minScore: value }),
@@ -306,7 +294,6 @@ export function useSettingsTranslateController() {
     embeddingTestResult: results.embedding,
     embeddingRebuildResult: results.rebuild,
     testResult: results.translation,
-    openaiApiKey: secrets.openaiApiKey,
     ragEmbeddingApiKey: secrets.embeddingApiKey,
     defaultProvider: form.translation.provider,
     defaultTargetLang: form.translation.targetLang,
@@ -316,15 +303,6 @@ export function useSettingsTranslateController() {
     defaultEnableSummary: form.translation.enableSummary,
     indexSettings: form.index,
     setIndexSettings: (patch: Partial<typeof form.index>) => update("patchIndex", patch),
-    openaiBaseUrl: form.llm.baseUrl,
-    openaiModel: form.llm.model,
-    openaiTemperature: form.llm.temperature,
-    openaiTimeoutSeconds: form.llm.timeoutSeconds,
-    openaiMaxRetries: form.llm.maxRetries,
-    openaiApiType: form.llm.apiType,
-    openaiEnableThinking: form.llm.enableThinking,
-    cerebrasReasoningEffort: form.llm.cerebrasReasoningEffort,
-    cerebrasReasoningFormat: form.llm.cerebrasReasoningFormat,
     ragEnabled: form.rag.enabled,
     ragTopK: form.rag.topK,
     ragMinScore: form.rag.minScore,

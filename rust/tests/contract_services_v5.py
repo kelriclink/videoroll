@@ -42,7 +42,7 @@ class Fixtures:
             env.update(VIDEOROLL_V2_TEST_BILIBILI_BASE=self.base+'/',VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI='true')
         if service in ('bilibili_publisher','subtitle_service'):
             with psycopg.connect(self.url) as db:
-                values={'subtitle.translate':{'default_provider':'openai','openai':{'base_url':self.base+'/v1','model':'contract-v5-model','api_key_enc':'dbplain:v1:contract-v5-key'}},'subtitle.auto_profile':{'translate_provider':'openai','translate_model_provider_id':'legacy'}}
+                values={'subtitle.translate':{'default_provider':'openai'},'subtitle.model_providers':{'providers':[{'id':'fixture','base_url':self.base+'/v1','models':[{'id':'contract-v5-model'}],'api_key_enc':'dbplain:v1:contract-v5-key'}]},'subtitle.auto_profile':{'translate_provider':'openai','translate_model_provider_id':'fixture','translate_model_id':'contract-v5-model'}}
                 if service=='bilibili_publisher':values.update({'bilibili.auth':{'cookie_enc':'dbplain:v1:SESSDATA=contract-v5-cookie; bili_jct=1234567890123456'},'publish.platforms':{'bilibili':True},'publish.review.settings':{'enabled':False,'blocked_words':[],'ai_rules':''}})
                 for key,value in values.items():
                     self.saved[key]=db.execute('SELECT value_json,version FROM app_settings WHERE key=%s',(key,)).fetchone()

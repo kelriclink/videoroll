@@ -95,6 +95,12 @@ fn validate_keys(value: &Value) -> AppResult<()> {
     }
     Ok(())
 }
+fn reject_retired_translation_fields(key:&str,value:&Value)->AppResult<()>{
+    if key=="subtitle.translate" && value.as_object().is_some_and(|obj|obj.keys().any(|k|k=="openai"||k.starts_with("openai_")||k.starts_with("cerebras_"))){
+        return Err(AppError::Invalid("retired model connection settings; use model services".into()));
+    }
+    Ok(())
+}
 async fn current(db: &Database, section: &str) -> AppResult<SettingsView> {
     let key = resolve_key(section)?;
     let original: Option<(Value, i32)> =
@@ -143,6 +149,7 @@ async fn patch(
     let key = resolve_key(&section)?;
     let value = payload.value;
     validate_keys(&value)?;
+    reject_retired_translation_fields(key,&value)?;
     let mut tx = state.db.pool.begin().await?;
     // Original Python writes and Rust writes share the same row. For a
     // missing key, the INSERT is conflict-checked rather than blindly
@@ -171,6 +178,14 @@ async fn patch(
         .unwrap_or_default();
     for (k, v) in value.as_object().expect("validated JSON object") {
         merged.insert(k.clone(), v.clone());
+    }
+    if key=="subtitle.translate" {
+        merged.retain(|k,_| k!="openai" && !k.starts_with("openai_") && !k.starts_with("cerebras_"));
+    }
+    if key=="subtitle.auto_profile" && value.as_object().is_some_and(|obj|obj.contains_key("translate_model_provider_id")||obj.contains_key("translate_model_id")) {
+        let candidate=Value::Object(merged.clone());
+        let (provider,model)=crate::providers::selected_model(&candidate,"","")?;
+        crate::providers::validate_selection(&state.db,&state.config,&provider,&model).await?;
     }
     let changed = if old.is_some() {
         sqlx::query(
@@ -219,6 +234,9 @@ mod tests {
         assert_eq!(redacted["token"]["configured"], false);
         assert!(validate_keys(&json!({"cookie":"secret"})).is_err());
         assert!(validate_keys(&json!({"asr_model":"whisper"})).is_ok());
+        assert!(reject_retired_translation_fields("subtitle.translate",&json!({"openai":{"base_url":"example"}})).is_err());
+        assert!(reject_retired_translation_fields("subtitle.translate",&json!({"openai_model":"old"})).is_err());
+        assert!(reject_retired_translation_fields("subtitle.translate",&json!({"rag_embedding_openai":{"base_url":"example"}})).is_ok());
     }
     #[test]
     fn reject_unregistered_sections() {

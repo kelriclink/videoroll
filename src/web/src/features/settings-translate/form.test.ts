@@ -70,8 +70,6 @@ describe("settingsToForm", () => {
     const form = settingsToForm(serverSettings());
     expect(form.translation.maxRetries).toBe(0);
     expect(form.translation.enableSummary).toBe(false);
-    expect(form.llm.temperature).toBe(0);
-    expect(form.llm.timeoutSeconds).toBe(0);
     expect(form.rag.topK).toBe(0);
     expect(form.rag.dictionary.minQuality).toBe(0);
     expect(form.rag.search.safesearch).toBe(0);
@@ -83,13 +81,11 @@ describe("settingsToForm", () => {
   it("uses documented defaults only for missing nullable fields", () => {
     const form = settingsToForm(serverSettings({
       default_max_retries: undefined as unknown as number,
-      openai_max_retries: undefined as unknown as number,
       rag_dictionary_enabled: undefined as unknown as boolean,
       rag_search_categories: undefined as unknown as string,
       rag_agent_timeout_seconds: undefined as unknown as number,
     }));
     expect(form.translation.maxRetries).toBe(0);
-    expect(form.llm.maxRetries).toBe(3);
     expect(form.rag.dictionary.enabled).toBe(true);
     expect(form.rag.search.categories).toBe("general");
     expect(form.rag.agent.timeoutSeconds).toBe(120);
@@ -98,18 +94,18 @@ describe("settingsToForm", () => {
 
 describe("formToUpdatePayload", () => {
   it("omits blank secrets and includes newly entered secrets", () => {
-    const blank = formToUpdatePayload(initialTranslateForm, { openaiApiKey: " ", embeddingApiKey: "" });
+    const blank = formToUpdatePayload(initialTranslateForm, { embeddingApiKey: "" });
     expect(blank).not.toHaveProperty("openai_api_key");
     expect(blank).not.toHaveProperty("rag_embedding_api_key");
 
-    const withSecrets = formToUpdatePayload(initialTranslateForm, { openaiApiKey: " sk-test ", embeddingApiKey: "embed-test" });
+    const withSecrets = formToUpdatePayload(initialTranslateForm, { embeddingApiKey: "embed-test" });
     expect(withSecrets).not.toHaveProperty("openai_api_key");
     expect(withSecrets.rag_embedding_api_key).toBe("embed-test");
   });
 
   it("maps nested RAG, search, agent, and Cerebras fields without dropping values", () => {
     const form = settingsToForm(serverSettings());
-    const payload = formToUpdatePayload(form, { openaiApiKey: "", embeddingApiKey: "" });
+    const payload = formToUpdatePayload(form, { embeddingApiKey: "" });
     expect(payload).not.toHaveProperty("openai_api_type");
     expect(payload).not.toHaveProperty("cerebras_reasoning_effort");
     expect(payload).not.toHaveProperty("cerebras_reasoning_format");

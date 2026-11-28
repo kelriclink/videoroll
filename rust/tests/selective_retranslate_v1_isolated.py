@@ -54,9 +54,8 @@ source_config={'subtitle':{'translate_enabled':True,'translate_provider':'openai
     'target_lang':'zh','translate_style':'口语自然'},
     'render':{'burn_in':True,'video_codec':'h264','use_intel_gpu':False},
     'auto_publish':False,'auto_publish_platforms':[]}
-provider_config={'default_provider':'openai','openai':{
-    'base_url':'http://127.0.0.1:18082/v1',
-    'model':'legacy-mock-translator','api_key_enc':'dbplain:v1:isolated-translation-test'}}
+provider_config={'providers':[{'id':'fixture','base_url':'http://127.0.0.1:18082/v1',
+    'models':[{'id':'legacy-mock-translator'}],'api_key_enc':'dbplain:v1:isolated-translation-test'}]}
 with engine.begin() as db:
     db.execute(text("INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,runtime_origin) VALUES(CAST(:id AS uuid),'local','own','subtitle_ready','rust','upload_manual')"),{'id':str(task)})
     db.execute(text("INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration) VALUES(CAST(:flow AS uuid),CAST(:task AS uuid),1,'succeeded','cleanup',CAST(:cfg AS jsonb))"),
@@ -66,10 +65,10 @@ with engine.begin() as db:
     for kind,key in [('video_raw',raw_key),('video_final',raw_key),('segments_json',segments_key),('subtitle_srt',old_srt)]:
         db.execute(text("INSERT INTO assets(id,task_id,kind,storage_key) VALUES(CAST(:id AS uuid),CAST(:task AS uuid),CAST(:kind AS asset_kind),:key)"),
             {'id':str(uuid4()),'task':str(task),'kind':kind,'key':key})
-    db.execute(text("INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.translate',CAST(:cfg AS jsonb),1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json"),
+    db.execute(text("INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.model_providers',CAST(:cfg AS jsonb),1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json"),
         {'cfg':json.dumps(provider_config)})
     db.execute(text("INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.auto_profile',CAST(:cfg AS jsonb),1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json"),
-        {'cfg':json.dumps({'translate_enabled':True,'translate_provider':'openai','translate_model_provider_id':'legacy','translate_model_id':'legacy-mock-translator','auto_publish':False})})
+        {'cfg':json.dumps({'translate_enabled':True,'translate_provider':'openai','translate_model_provider_id':'fixture','translate_model_id':'legacy-mock-translator','auto_publish':False})})
 for invalid in [[],[999],[0],list(range(1,501))+[501]]:
     code,body=post(f'/tasks/{task}/actions/subtitle_retranslate',{'indices':invalid})
     assert code in (400,422),(code,body)

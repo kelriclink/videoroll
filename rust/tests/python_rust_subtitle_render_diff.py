@@ -457,12 +457,12 @@ with Session(engine) as s:
     original=list_providers(s,get_translate_settings(s,defaults))
 code,new=request("GET","/subtitle/translate/model-providers")
 assert code==200,(code,new)
-assert new==original,(new,original)
+assert new==[row for row in original if row["id"]!="legacy"],(new,original)
 assert all("api_key_enc" not in repr(item) for item in new)
 assert "fake-secret-encrypted-token-never-output" not in str(new)
-assert new[0]["kind"]=="compatibility"
-assert new[1]["kind"]=="builtin"
-assert new[2]["models"][0]["context_window"]==131072
+assert all(row["id"]!="legacy" for row in new)
+assert new[0]["kind"]=="builtin"
+assert new[1]["models"][0]["context_window"]==131072
 print("PASS DIFF: source-original Python/Rust builtin + custom provider catalog, model limits, and secret redaction identical")
 
 
@@ -568,22 +568,9 @@ legacy_payload={
             "reasoning_effort":"high","reasoning_format":"hidden"}]
 }
 before=get_saved_translate()
-with Session(engine) as session:
-    expected=_updated_builtin_model_provider("legacy",ModelProviderPayload(**legacy_payload),
-                 settings=defaults,db=session)
-    expected_settings=get_saved_translate()
-restore_saved_translate(before)
-status,actual=request("PUT","/subtitle/translate/model-providers/legacy",legacy_payload)
-assert status==200,(status,actual)
-assert expected==actual,(expected,actual)
-after=get_saved_translate()
-for field in ("base_url","model","temperature","timeout_seconds","max_retries",
-              "api_type","enable_thinking","cerebras_reasoning_effort","cerebras_reasoning_format"):
-    assert expected_settings["openai"][field]==after["openai"][field],field
-assert request("PUT","/subtitle/translate/model-providers/legacy",
-               {**legacy_payload,"models":[{"id":"bad","context_window":5000}]})[0]==422
-print("PASS DIFF: built-in OpenAI compatibility provider updates the real translation settings")
-
+assert request("PUT","/subtitle/translate/model-providers/legacy",legacy_payload)[0]==422
+assert get_saved_translate()==before
+print("PASS intentional difference: retired legacy provider is absent and its writes are rejected")
 
 index_payload={
  "name":"Index-Translate（官方免费）","base_url":"https://index-translate.bilibili.com/v1",
@@ -611,10 +598,9 @@ for field in ("index_temperature","index_timeout_seconds","index_max_tokens",
 assert request("PUT","/subtitle/translate/model-providers/index_translate",
                {**index_payload,"timeout_seconds":5})[0]==422
 assert get_saved_translate()==after
-status,shared=request("PUT","/subtitle/translate/model-providers/legacy",legacy_payload)
-assert status==200,(status,shared)
-assert read("SELECT value_json FROM app_settings WHERE key='subtitle.translate'") is not None
-print("PASS DIFF: built-in Index-Translate and legacy settings use one original config row")
+assert request("PUT","/subtitle/translate/model-providers/legacy",legacy_payload)[0]==422
+assert get_saved_translate()==after
+print("PASS: Index-Translate remains editable, retired provider cannot recreate connection")
 
 
 # Original Python model catalog parser vs native Rust, same provider storage.
@@ -726,9 +712,11 @@ with Session(engine) as s:
     expected=TranslateSettingsRead(**py_get_translation(s,defaults)).model_dump()
 code,actual=request("GET","/subtitle/translate/settings")
 assert code==200,(code,actual)
-assert expected==actual,(expected,actual)
+def non_model_fields(value):
+    return {k:v for k,v in value.items() if not k.startswith(("openai_","cerebras_")) and k!="openai"}
+assert non_model_fields(expected)==non_model_fields(actual),(expected,actual)
 assert len(actual)==57
-print("PASS DIFF: Python/Rust 57-field translation settings GET identical")
+print("PASS: non-model translation settings retain Python parity")
 translate_payload={
  "default_provider":"index_translate","default_target_lang":"fr",
  "default_style":"technical","default_batch_size":35,
@@ -775,12 +763,14 @@ execute("""UPDATE app_settings SET value_json=CAST(:payload AS jsonb),version=:v
            WHERE key='subtitle.translate'""",{
     "payload":json.dumps(saved_before["value_json"],ensure_ascii=False),
     "version":saved_before["version"]})
-status,ru_after=request("PUT","/subtitle/translate/settings",translate_payload)
+assert request("PUT","/subtitle/translate/settings",translate_payload)[0] in (400,422)
+assert read("SELECT value_json,version FROM app_settings WHERE key='subtitle.translate'")==saved_before
+status,ru_after=request("PUT","/subtitle/translate/settings",non_model_fields(translate_payload))
 assert status==200,(status,ru_after)
-assert py_after==ru_after,(py_after,ru_after)
+assert non_model_fields(py_after)==non_model_fields(ru_after),(py_after,ru_after)
 ru_store=read("SELECT value_json,version FROM app_settings WHERE key='subtitle.translate'")
-assert py_store["value_json"]==ru_store["value_json"],(py_store,ru_store)
-assert ru_after["openai_api_key_set"] is True
+assert non_model_fields(py_store["value_json"])==ru_store["value_json"],(py_store,ru_store)
+assert "openai" not in ru_store["value_json"]
 assert ru_after["rag_embedding_api_key_set"] is True
 assert "translation-test-token" not in str(ru_after)
 assert "embedding-test-token" not in str(ru_after)

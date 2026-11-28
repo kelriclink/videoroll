@@ -54,20 +54,20 @@ def probe(root,send):
     snapshot=json.dumps({'source':cues,'translated':[{**r,'text':'旧译:'+r['text']} for r in cues],'translation':True},ensure_ascii=False).encode()
     asset(t,'video_raw',f'v2/raw/{t}/source.mp4',video);asset(t,'segments_json',key,snapshot)
     asset(t,'subtitle_srt',srtkey,b'1\n00:00:00,100 --> 00:00:00,400\nold one\n\n2\n00:00:00,500 --> 00:00:00,900\nold two\n')
-    cfg={'subtitle':{'translate_enabled':True,'translate_provider':'openai','translate_model_provider_id':'legacy','translate_model_id':'v7-mock-translator'},'auto_publish':False,'auto_publish_platforms':[]}
+    cfg={'subtitle':{'translate_enabled':True,'translate_provider':'openai','translate_model_provider_id':'fixture','translate_model_id':'v7-mock-translator'},'auto_publish':False,'auto_publish_platforms':[]}
     with psycopg.connect(url) as c:
         c.execute("INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration) VALUES(%s,%s,1,'succeeded','cleanup',%s)",(w,t,json.dumps(cfg)))
         c.execute("INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state,result) VALUES(%s,%s,%s,'subtitle',1,%s,'succeeded','{}')",(j,w,t,'contract-v7:'+j))
-    old=setting('subtitle.translate');p=f'/tasks/{t}/actions/subtitle_retranslate'
+    old=setting('subtitle.model_providers');p=f'/tasks/{t}/actions/subtitle_retranslate'
     try:
-        db("INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.translate',%s,1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json",(json.dumps({'default_provider':'openai','openai':{'base_url':'http://127.0.0.1:18082/v1','model':'v7-mock-translator','api_key_enc':'dbplain:v1:isolated-v7'}}),))
+        db("INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.model_providers',%s,1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json",(json.dumps({'providers':[{'id':'fixture','base_url':'http://127.0.0.1:18082/v1','models':[{'id':'v7-mock-translator'}],'api_key_enc':'dbplain:v1:isolated-v7'}]}),))
         out=check('/tasks/{task_id}/actions/subtitle_retranslate',p,{'indices':[2,1,2]},lambda x:x['status']=='queued')
         assert call('POST',p,{'indices':[1,2]})[2]==out
         assert call('POST',p,{'indices':[1]})[0]==409
         row=db("SELECT i.status,w.configuration->'selective_retranslate' FROM operation_inbox i JOIN vr2_workflows w ON w.id=i.workflow_id WHERE i.id=%s",(out['job_id'],),True)
         assert row==('pending',{'indices':[1,2],'base_segments_key':key,'base_sha256':hashlib.sha256(snapshot).hexdigest(),'source_job_id':j}),row
         assert (storage/key).read_bytes()==snapshot
-    finally:restore('subtitle.translate',old)
+    finally:restore('subtitle.model_providers',old)
     # A deterministic blocked-word review is a successful evaluation with an
     # explicit negative decision. No LLM, submission or review bypass.
     t=task('ready_for_review');old=setting('publish.review.settings')

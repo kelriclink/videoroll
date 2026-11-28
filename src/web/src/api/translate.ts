@@ -91,7 +91,6 @@ export type TranslateSettings = {
 };
 
 export type TranslateSettingsUpdate = Partial<Omit<TranslateSettings, "openai_api_key_set" | "rag_embedding_api_key_set">> & {
-  openai_api_key?: string;
   rag_embedding_api_key?: string;
 };
 

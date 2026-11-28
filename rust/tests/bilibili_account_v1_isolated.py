@@ -119,18 +119,18 @@ try:
     assert flatten_typelist(expected['typelist'])==[{'id':180,'name':'知识','path':'科技/知识'}]
     # Original translation configuration is the source of truth for the model;
     # no production OpenAI key, platform account or external network is used.
-    provider_config={'default_provider':'openai','openai':{
+    provider_config={'providers':[{'id':'fixture',
         'base_url':f'http://127.0.0.1:{model_server.server_address[1]}/v1',
-        'model':'mock-bili-typeid','api_key_enc':'dbplain:v1:isolated-typeid-key'}}
+        'models':[{'id':'mock-bili-typeid'}],'api_key_enc':'dbplain:v1:isolated-typeid-key'}]}
     if os.getenv("VIDEOROLL_TEST_CREDENTIAL_COMPAT")=="true":
-        provider_config["openai"]["api_key_enc"]=Fernet(key).encrypt(b"isolated-typeid-key").decode()
+        provider_config["providers"][0]["api_key_enc"]=Fernet(key).encrypt(b"isolated-typeid-key").decode()
 
     with engine.begin() as db:
         db.execute(text("""INSERT INTO app_settings(key,value_json,version)
-              VALUES('subtitle.translate',CAST(:v AS jsonb),1)
+              VALUES('subtitle.model_providers',CAST(:v AS jsonb),1)
               ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json"""),{'v':json.dumps(provider_config)})
         db.execute(text("""INSERT INTO app_settings(key,value_json,version)
-              VALUES('subtitle.auto_profile','{"translate_provider":"openai","translate_model_provider_id":"legacy"}'::jsonb,1)
+              VALUES('subtitle.auto_profile','{"translate_provider":"openai","translate_model_provider_id":"fixture","translate_model_id":"mock-bili-typeid"}'::jsonb,1)
               ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json"""))
     status,result=call('/bilibili/archive/type/recommend','POST',{'text':'电路板走线为什么不同宽度？'})
     expected_type=BilibiliTypeRecommendResponse(ok=True,typeid=180,path='科技/知识',reason='电子科技知识',used_text='电路板走线为什么不同宽度？').model_dump()
@@ -167,7 +167,7 @@ try:
         'text':'Printed circuit boards','target_lang':'zh','style':'口语自然'})
     assert status==200 and index_translation=={'translated_text':'来自Index的译文'},(status,index_translation)
     with engine.begin() as db:
-        db.execute(text("""UPDATE app_settings SET value_json='{"translate_provider":"openai","translate_model_provider_id":"legacy"}'::jsonb
+        db.execute(text("""UPDATE app_settings SET value_json='{"translate_provider":"openai","translate_model_provider_id":"fixture","translate_model_id":"mock-bili-typeid"}'::jsonb
             WHERE key='subtitle.auto_profile'"""))
     print('PASS DIFF: native Subtitle translation test with original OpenAI/Index provider selection, real loopback HTTP, empty and oversized input rejection')
     print('PASS DIFF: native Bilibili type recommendation uses original translation model, actual mocked partition IDs, refuses hallucinated IDs, respects task summary and provider selection')

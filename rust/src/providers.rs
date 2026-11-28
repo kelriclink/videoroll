@@ -1,4 +1,4 @@
-//! Read legacy translation provider catalog without mutating v1 settings.
+//! Resolve translation models exclusively from the native provider catalog.
 //! Fail closed for removed model/provider IDs and unsupported legacy ciphertext.
 use crate::{AppError, AppResult, Config, Database};
 use reqwest::Url;
@@ -130,11 +130,18 @@ pub(crate) fn selected_model(profile: &Value, provider_id: &str, model_id: &str)
     let global_model = profile["translate_model_id"].as_str().unwrap_or("").trim();
     let inherited = matches!(provider_id.trim(), "" | "legacy");
     let provider = if inherited { global_provider } else { provider_id.trim() };
-    let model = if model_id.trim().is_empty() && provider == global_provider { global_model } else { model_id.trim() };
+    let model = if inherited || (model_id.trim().is_empty() && provider == global_provider) { global_model } else { model_id.trim() };
     if matches!(provider, "" | "legacy") || model.is_empty() {
         return Err(AppError::Invalid("select a model in the global model service settings".into()));
     }
     Ok((provider.to_owned(),model.to_owned()))
+}
+pub(crate) async fn validate_selection(db:&Database,config:&Config,provider:&str,model:&str)->AppResult<()>{
+    if provider=="index_translate" {
+        if model=="Index-Translate-35B-A3B" {return Ok(());}
+        return Err(AppError::Invalid("invalid Index-Translate model".into()));
+    }
+    resolve(db,config,provider,model).await.map(|_|())
 }
 pub async fn resolve(
     db: &Database,
@@ -256,6 +263,8 @@ mod tests {
         for id in ["","legacy","new"] {
             assert_eq!(selected_model(&profile,id,"").unwrap(),("new".into(),"m".into()));
         }
+        assert_eq!(selected_model(&profile,"legacy","retired-model").unwrap(),("new".into(),"m".into()));
+        assert_eq!(selected_model(&profile,"","stale-model").unwrap(),("new".into(),"m".into()));
         assert_eq!(selected_model(&profile,"other","x").unwrap(),("other".into(),"x".into()));
         assert!(selected_model(&profile,"other","").is_err());
         assert!(selected_model(&json!({}),"legacy","").is_err());
