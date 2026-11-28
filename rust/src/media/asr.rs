@@ -94,7 +94,7 @@ impl Default for SubtitleProfile {
             asr_language: "auto".into(),
             translate_style: "口语自然".into(),
             translate_provider: "openai".into(),
-            translate_model_provider_id: "legacy".into(),
+            translate_model_provider_id: String::new(),
             translate_model_id: String::new(),
             translate_batch_size: None,
             translate_enable_summary: None,

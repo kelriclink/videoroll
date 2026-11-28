@@ -50,7 +50,6 @@ export function newModel(
 
 export function providerKindLabel(provider: ModelProvider) {
   if (provider.kind === "builtin") return "内建";
-  if (provider.kind === "compatibility") return "兼容";
   return "自定义";
 }
 

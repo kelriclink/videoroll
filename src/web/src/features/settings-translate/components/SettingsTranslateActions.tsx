@@ -8,7 +8,6 @@ export function SettingsTranslateActions({ controller }: { controller: SettingsT
     activeTab,
     saveSettings,
     discardChanges,
-    clearOpenAiKey,
     clearEmbeddingKey,
   } = controller;
   if (activeTab === "test") return null;
@@ -20,11 +19,6 @@ export function SettingsTranslateActions({ controller }: { controller: SettingsT
       onDiscard={discardChanges}
       extraActions={
         <>
-          {activeTab === "translation" ? (
-            <Button tone="danger" size="xs" disabled={busy || !settings?.openai_api_key_set} onClick={clearOpenAiKey}>
-              清除翻译 Key
-            </Button>
-          ) : null}
           {activeTab === "embedding" ? (
             <Button tone="danger" size="xs" disabled={busy || !settings?.rag_embedding_api_key_set} onClick={clearEmbeddingKey}>
               清除 Embedding Key

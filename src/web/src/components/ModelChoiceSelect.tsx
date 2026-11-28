@@ -24,8 +24,9 @@ export function ModelChoiceSelect({ providers, providerId, modelId, onChange, di
           value={providerId} onChange={(event) => {
             const id = event.target.value;
             const next = compatibleProviders.find((item) => item.id === id);
-            onChange(id, id === "legacy" ? "" : (next?.models[0]?.id ?? ""));
+            onChange(id, next?.models[0]?.id ?? "");
           }}>
+          <option value="">请选择模型服务</option>
           {compatibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
         </select>
       </label>
@@ -33,13 +34,13 @@ export function ModelChoiceSelect({ providers, providerId, modelId, onChange, di
         翻译模型
         <select aria-label="翻译模型" disabled={disabled || !active}
           className="mt-1 w-full rounded border px-3 py-2 text-sm text-slate-900"
-          value={modelId || (providerId === "legacy" ? models[0]?.id ?? "" : "")}
+          value={modelId}
           onChange={(event) => onChange(providerId, event.target.value)}>
-          {!modelExists && providerId !== "legacy" && <option value="">请选择模型</option>}
+          {!modelExists && <option value="">请选择模型</option>}
           {models.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
         </select>
       </label>
-      <p className="text-xs text-slate-500 sm:col-span-2">模型和参数在「翻译 / RAG → 模型提供方」中管理。未选择新提供方时仍使用现有 OpenAI 配置。</p>
+      <p className="text-xs text-slate-500 sm:col-span-2">模型和参数在「翻译 / RAG → 模型提供方」中管理。任务未指定时继承全局模型。</p>
     </div>
   );
 }

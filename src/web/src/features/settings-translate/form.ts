@@ -293,15 +293,6 @@ export function formToUpdatePayload(form: TranslateFormState, secrets: SecretDra
     index_domain: form.index.domain,
     index_glossary: form.index.glossary,
     index_instruction: form.index.instruction,
-    openai_base_url: form.llm.baseUrl,
-    openai_model: form.llm.model,
-    openai_temperature: form.llm.temperature,
-    openai_timeout_seconds: form.llm.timeoutSeconds,
-    openai_max_retries: form.llm.maxRetries,
-    openai_api_type: form.llm.apiType,
-    openai_enable_thinking: form.llm.enableThinking,
-    cerebras_reasoning_effort: form.llm.cerebrasReasoningEffort,
-    cerebras_reasoning_format: form.llm.cerebrasReasoningFormat,
     rag_enabled: form.rag.enabled,
     rag_top_k: form.rag.topK,
     rag_min_score: form.rag.minScore,
@@ -335,7 +326,6 @@ export function formToUpdatePayload(form: TranslateFormState, secrets: SecretDra
     rag_agent_builtin_skills_enabled: form.rag.agent.builtinSkillsEnabled,
     rag_agent_user_skills_enabled: form.rag.agent.userSkillsEnabled,
   };
-  if (secrets.openaiApiKey.trim()) payload.openai_api_key = secrets.openaiApiKey.trim();
   if (secrets.embeddingApiKey.trim()) payload.rag_embedding_api_key = secrets.embeddingApiKey.trim();
   return payload;
 }

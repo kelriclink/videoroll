@@ -14,7 +14,6 @@ export function ModelProviderModelsEditor({
   loading,
   isCustom,
   isIndex,
-  isCompatibility,
   onSelectedModelChange,
   onNewModelIdChange,
   onRemoteSelectedChange,
@@ -34,7 +33,6 @@ export function ModelProviderModelsEditor({
   loading: boolean;
   isCustom: boolean;
   isIndex: boolean;
-  isCompatibility: boolean;
   onSelectedModelChange: (value: string) => void;
   onNewModelIdChange: (value: string) => void;
   onRemoteSelectedChange: (value: string) => void;
@@ -169,12 +167,12 @@ export function ModelProviderModelsEditor({
                 className={inputClass}
                 type="number"
                 min={1}
-                disabled={isCompatibility}
+                disabled={false}
                 value={model.max_output_tokens ?? ""}
                 onChange={(event) => onUpdateModel({
                   max_output_tokens: event.target.value ? Number(event.target.value) : null,
                 })}
-                placeholder={isCompatibility ? "兼容模式不保存容量" : "使用上游默认"}
+                placeholder="使用上游默认"
               />
             </label>
           </div>
@@ -188,12 +186,12 @@ export function ModelProviderModelsEditor({
                     className={inputClass}
                     type="number"
                     min={1}
-                    disabled={isCompatibility}
+                    disabled={false}
                     value={model.context_window ?? ""}
                     onChange={(event) => onUpdateModel({
                       context_window: event.target.value ? Number(event.target.value) : null,
                     })}
-                    placeholder={isCompatibility ? "兼容模式不保存容量" : "未知"}
+                    placeholder="未知"
                   />
                 </label>
                 <label className="flex items-center gap-2 text-sm">

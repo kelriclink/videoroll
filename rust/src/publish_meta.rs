@@ -449,24 +449,9 @@ async fn translate_title(
     let provider_id = profile["translate_model_provider_id"]
         .as_str()
         .filter(|v| !v.is_empty())
-        .unwrap_or("legacy");
+        .unwrap_or("");
     let index = mode == "index_translate" || provider_id == "index_translate";
     if !index && mode != "openai" {
-        return Ok(title.into());
-    }
-    // Preserve legacy behavior when an unconfigured OpenAI service has no key.
-    if !index
-        && provider_id == "legacy"
-        && settings
-            .pointer("/openai/api_key_enc")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-        && state
-            .config
-            .translate_api_key
-            .as_deref()
-            .is_none_or(str::is_empty)
-    {
         return Ok(title.into());
     }
     let summary: Option<Value> =
@@ -660,7 +645,7 @@ async fn ensure_content_analysis(state: &AppState,id: Uuid) -> AppResult<()> {
     let profile=crate::settings::effective(&state.db,"subtitle.auto_profile").await?;
     let settings=crate::settings::effective(&state.db,"subtitle.translate").await?;
     if profile["translate_provider"].as_str().filter(|s|!s.is_empty()).or_else(||settings["default_provider"].as_str()).unwrap_or("openai")!="openai" {return Ok(());}
-    let model=crate::providers::resolve(&state.db,&state.config,profile["translate_model_provider_id"].as_str().filter(|s|!s.is_empty()).unwrap_or("legacy"),profile["translate_model_id"].as_str().unwrap_or("")).await?;
+    let model=crate::providers::resolve(&state.db,&state.config,profile["translate_model_provider_id"].as_str().filter(|s|!s.is_empty()).unwrap_or(""),profile["translate_model_id"].as_str().unwrap_or("")).await?;
     let yt=source_metadata(state,id).await?.unwrap_or(Value::Null);
     let titles=source_titles(&state.db,id).await?;
     let title=titles["translated_title"].as_str().filter(|v|!v.trim().is_empty()).or_else(||titles["source_title"].as_str()).or_else(||yt["title"].as_str()).unwrap_or("");
@@ -787,14 +772,15 @@ mod content_analysis_tests {
         let transcript=format!("{}首尾标记","激光焊接测试。".repeat(2200));
         std::fs::write(tmp.path().join(key),serde_json::to_vec(&json!([{"text":transcript}])).unwrap()).unwrap();
         for (k,v) in [
-            ("subtitle.translate".to_owned(),json!({"default_provider":"openai","openai":{"base_url":format!("{origin}/v1"),"model":"fixture-content-model","api_key_enc":"dbplain:v1:fixture-not-a-real-key"}})),
+            ("subtitle.translate".to_owned(),json!({"default_provider":"openai"})),
+            ("subtitle.auto_profile".to_owned(),json!({"translate_model_provider_id":"fixture","translate_model_id":"fixture-content-model"})),
+            ("subtitle.model_providers".to_owned(),json!({"providers":[{"id":"fixture","base_url":format!("{origin}/v1"),"api_type":"openai","api_key_enc":"dbplain:v1:fixture-not-a-real-key","models":[{"id":"fixture-content-model","context_window":1000000}]}]})),
             (format!("task.title.{task}"),json!({"source_title":"激光焊接实验"})),
             (format!("bilibili.tags.{}",Uuid::new_v4()),json!({"tags":["激光焊接","无关美食"]})),
         ]{sqlx::query("INSERT INTO app_settings(key,value_json) VALUES($1,$2)").bind(k).bind(v).execute(&db.pool).await.unwrap();}
         sqlx::query("INSERT INTO subtitle_jobs(id,task_id,status,request_json) VALUES($1,$2,'succeeded',$3)").bind(job).bind(task).bind(json!({"artifacts":{"final_subtitle_segments_key":key}})).execute(&db.pool).await.unwrap();
         sqlx::query("INSERT INTO vr2_jobs VALUES($1,'subtitle','succeeded')").bind(job).execute(&db.pool).await.unwrap();
-        let mut config=crate::Config::from_env().unwrap();
-        config.translate_api_key=None;config.translate_endpoint=None;
+        let config=crate::Config::from_env().unwrap();
         let state=AppState{config:Arc::new(config.clone()),db:db.clone(),scheduler:crate::scheduler::Scheduler::new(db.clone(),config.job_lease),storage:crate::storage::AssetRegistry::new(db.clone(),tmp.path().to_path_buf())};
         ensure_content_analysis(&state,task).await.unwrap();
         let inputs=mock.inputs.lock().unwrap().clone();
@@ -1050,12 +1036,13 @@ mod tests {
             .with_state(calls.clone());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO app_settings VALUES('subtitle.translate',$1),($2,$3)")
-            .bind(json!({"default_provider":"openai","openai":{"base_url":base,"model":"fixture-title-model","api_key_enc":"dbplain:v1:fixture-not-a-real-key"}}))
-            .bind(format!("bilibili.tags.{id}")).bind(json!({"summary":"fixture summary"})).execute(&db.pool).await.unwrap();
-        let mut config = crate::Config::from_env().unwrap();
-        config.translate_api_key = None;
-        config.translate_endpoint = None;
+        for (key,value) in [
+            ("subtitle.translate".to_owned(),json!({"default_provider":"openai"})),
+            ("subtitle.auto_profile".to_owned(),json!({"translate_model_provider_id":"fixture","translate_model_id":"fixture-title-model"})),
+            ("subtitle.model_providers".to_owned(),json!({"providers":[{"id":"fixture","base_url":base,"api_type":"openai","api_key_enc":"dbplain:v1:fixture-not-a-real-key","models":[{"id":"fixture-title-model","context_window":1000000}]}]})),
+            (format!("bilibili.tags.{id}"),json!({"summary":"fixture summary"})),
+        ]{sqlx::query("INSERT INTO app_settings VALUES($1,$2)").bind(key).bind(value).execute(&db.pool).await.unwrap();}
+        let config = crate::Config::from_env().unwrap();
         let state = AppState {
             config: Arc::new(config.clone()),
             db: db.clone(),

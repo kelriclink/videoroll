@@ -6,14 +6,12 @@ export function ModelProviderConnectionForm({
   provider,
   draft,
   isCustom,
-  isCompatibility,
   isIndex,
   onChange,
 }: {
   provider: ModelProvider | null;
   draft: ModelProviderDraft;
   isCustom: boolean;
-  isCompatibility: boolean;
   isIndex: boolean;
   onChange: (next: ModelProviderDraft) => void;
 }) {
@@ -41,7 +39,7 @@ export function ModelProviderConnectionForm({
         <span>接口类型</span>
         <select
           className={inputClass}
-          disabled={isCompatibility ? false : !isCustom}
+          disabled={!isCustom}
           value={draft.api_type}
           onChange={(event) => onChange({ ...draft, api_type: event.target.value as "openai" | "cerebras" })}
         >
@@ -53,7 +51,7 @@ export function ModelProviderConnectionForm({
         <span>API 地址</span>
         <input
           className={inputClass}
-          disabled={!isCustom && !isCompatibility}
+          disabled={!isCustom}
           value={draft.base_url}
           onChange={(event) => onChange({ ...draft, base_url: event.target.value })}
           placeholder="https://api.example.com/v1"

@@ -95,7 +95,7 @@ function autoProfileSnapshotFromServer(profile: AutoProfile, enabledPlatforms: P
     bilingual: Boolean(profile.bilingual),
     targetLang: profile.target_lang || "zh",
     translateProvider: profile.translate_provider || "openai",
-    translateModelProviderId: profile.translate_model_provider_id || "legacy",
+    translateModelProviderId: profile.translate_model_provider_id === "legacy" ? "" : (profile.translate_model_provider_id || ""),
     translateModelId: profile.translate_model_id || "",
     translateStyle: profile.translate_style || "口语自然",
     translateEnableSummary: Boolean(profile.translate_enable_summary),
@@ -143,7 +143,7 @@ export default function SettingsAutoPage() {
   const [bilingual, setBilingual] = useState(false);
   const [targetLang, setTargetLang] = useState("zh");
   const [translateProvider, setTranslateProvider] = useState("openai");
-  const [translateModelProviderId, setTranslateModelProviderId] = useState("legacy");
+  const [translateModelProviderId, setTranslateModelProviderId] = useState("");
   const [translateModelId, setTranslateModelId] = useState("");
   const [modelProviders, setModelProviders] = useState<ModelProvider[]>([]);
   const [translateStyle, setTranslateStyle] = useState("口语自然");
@@ -201,7 +201,7 @@ export default function SettingsAutoPage() {
       setBilingual(Boolean(profile.bilingual));
       setTargetLang(profile.target_lang || "zh");
       setTranslateProvider(profile.translate_provider || "openai");
-      setTranslateModelProviderId(profile.translate_model_provider_id || "legacy");
+      setTranslateModelProviderId(profile.translate_model_provider_id === "legacy" ? "" : (profile.translate_model_provider_id || ""));
       setTranslateModelId(profile.translate_model_id || "");
       setTranslateStyle(profile.translate_style || "口语自然");
       setTranslateEnableSummary(Boolean(profile.translate_enable_summary));
@@ -319,7 +319,7 @@ export default function SettingsAutoPage() {
           translate_enabled: translateEnabled,
           translate_provider: translateProvider,
           translate_model_provider_id: translateModelProviderId,
-          translate_model_id: translateModelProviderId === "legacy" ? "" : translateModelId,
+          translate_model_id: translateModelId,
           target_lang: targetLang,
           translate_style: translateStyle,
           translate_enable_summary: translateEnableSummary,
@@ -376,8 +376,7 @@ export default function SettingsAutoPage() {
     setBilingual(false);
     setTargetLang("zh");
     setTranslateProvider("openai");
-    setTranslateModelProviderId("legacy");
-    setTranslateModelId("");
+    // Reset behavior without discarding the configured global model.
     setTranslateStyle("口语自然");
     setTranslateEnableSummary(true);
     setAutoPublish(true);

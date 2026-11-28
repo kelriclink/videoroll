@@ -3,8 +3,6 @@ import { Section, TechnicalDetails } from "../../../components/ui";
 
 export function TranslationTab({ controller }: { controller: SettingsTranslateController }) {
   const {
-    defaultProvider,
-    setDefaultProvider,
     defaultTargetLang,
     setDefaultTargetLang,
     defaultStyle,
@@ -84,22 +82,6 @@ export function TranslationTab({ controller }: { controller: SettingsTranslateCo
         </div>
       </TechnicalDetails>
 
-      <TechnicalDetails className="mt-3" summary="兼容默认值">
-        <div className="text-xs text-slate-500">
-          仅用于没有显式指定翻译服务的旧任务和诊断调用。自动处理与任务详情中的模型选择不读取这里。
-        </div>
-        <label className="mt-3 block">
-          <div className="mb-1 text-xs text-slate-500">兼容默认翻译方式</div>
-          <select
-            className="vr-input w-full"
-            value={defaultProvider === "index_translate" ? "index_translate" : "openai"}
-            onChange={(event) => setDefaultProvider(event.target.value)}
-          >
-            <option value="openai">OpenAI 兼容模型</option>
-            <option value="index_translate">Index-Translate 官方免费服务</option>
-          </select>
-        </label>
-      </TechnicalDetails>
     </Section>
   );
 }

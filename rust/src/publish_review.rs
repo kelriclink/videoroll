@@ -234,7 +234,7 @@ async fn from_model(
     let provider_id = profile
         .get("translate_model_provider_id")
         .and_then(Value::as_str)
-        .unwrap_or("legacy");
+        .unwrap_or("");
     let model_id = profile
         .get("translate_model_id")
         .and_then(Value::as_str)

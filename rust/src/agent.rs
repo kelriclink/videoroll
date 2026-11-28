@@ -907,10 +907,7 @@ pub async fn run(
     let provider = crate::providers::resolve(
         db,
         config,
-        settings
-            .research_provider_id
-            .as_deref()
-            .ok_or_else(|| AppError::Unavailable("RAG research provider not configured".into()))?,
+        settings.research_provider_id.as_deref().unwrap_or(""),
         settings.research_model_id.as_deref().unwrap_or(""),
     )
     .await?;

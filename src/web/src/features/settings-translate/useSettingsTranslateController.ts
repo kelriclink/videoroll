@@ -213,21 +213,6 @@ export function useSettingsTranslateController() {
     }
   }
 
-  async function clearOpenAiKey() {
-    const ok = await confirm({ title: "清除 OpenAI API Key", message: "确定清除 OpenAI API Key 吗？", confirmLabel: "清除", tone: "danger" });
-    if (!ok) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await translateApi.updateSettings({ openai_api_key: "" });
-      await refresh();
-    } catch (error: unknown) {
-      setError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function clearEmbeddingKey() {
     const ok = await confirm({ title: "清除 Embedding API Key", message: "确定清除 OpenAI 兼容 embedding 的 API Key 吗？", confirmLabel: "清除", tone: "danger" });
     if (!ok) return;
@@ -317,7 +302,6 @@ export function useSettingsTranslateController() {
     downloadEmbeddingModel,
     testEmbedding,
     testTranslation,
-    clearOpenAiKey,
     clearEmbeddingKey,
     embeddingTestResult: results.embedding,
     embeddingRebuildResult: results.rebuild,

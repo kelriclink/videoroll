@@ -282,7 +282,7 @@ pub(crate) async fn update(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, Response> {
-    if matches!(id.as_str(), "legacy" | "index_translate") {
+    if id == "index_translate" {
         return crate::subtitle_builtin_provider_v1::update(&state, &id, body)
             .await
             .map(Json)

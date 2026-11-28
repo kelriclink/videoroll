@@ -109,7 +109,6 @@ export function ModelProvidersWorkspace() {
   const selectedProvider = providers.find((item) => item.id === selectedId) ?? null;
   const isNew = selectedId === "_new";
   const isIndex = selectedProvider?.api_type === "index_translate";
-  const isCompatibility = selectedProvider?.kind === "compatibility";
   const isCustom = isNew || selectedProvider?.kind === "custom";
   const model = draft.models.find((item) => item.id === selectedModel) ?? null;
   const dirty = isNew
@@ -160,7 +159,7 @@ export function ModelProvidersWorkspace() {
     setError("");
     setMessage("");
     try {
-      validateProviderDraft(draft, { singleModel: Boolean(isCompatibility || isIndex) });
+      validateProviderDraft(draft, { singleModel: Boolean(isIndex) });
       const saved = await translateApi.saveModelProvider(isNew ? null : selectedId, draft);
       const rows = await refresh();
       selectProvider(saved.id, rows);
@@ -261,9 +260,7 @@ export function ModelProvidersWorkspace() {
               </div>
               {selectedProvider ? (
                 <div className="mt-1 text-xs text-slate-500">
-                  {selectedProvider.kind === "compatibility"
-                    ? "兼容历史任务的内建 OpenAI 配置；仍使用统一的模型服务编辑入口。"
-                    : selectedProvider.kind === "builtin"
+                  {selectedProvider.kind === "builtin"
                       ? "VideoRoll 内建服务，不能删除。"
                       : "独立保存的 OpenAI 兼容模型服务。"}
                 </div>
@@ -285,7 +282,6 @@ export function ModelProvidersWorkspace() {
             provider={selectedProvider}
             draft={draft}
             isCustom={Boolean(isCustom)}
-            isCompatibility={Boolean(isCompatibility)}
             isIndex={Boolean(isIndex)}
             onChange={setDraft}
           />
@@ -302,7 +298,6 @@ export function ModelProvidersWorkspace() {
             loading={loading}
             isCustom={Boolean(isCustom)}
             isIndex={Boolean(isIndex)}
-            isCompatibility={Boolean(isCompatibility)}
             onSelectedModelChange={setSelectedModel}
             onNewModelIdChange={setNewModelId}
             onRemoteSelectedChange={setRemoteSelected}

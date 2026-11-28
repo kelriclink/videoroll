@@ -83,83 +83,6 @@ async fn locked_translate(tx: &mut Transaction<'_, Postgres>) -> AppResult<Map<S
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default())
 }
-fn patch_legacy(stored: &mut Map<String, Value>, body: &Value, model: &Value) -> AppResult<()> {
-    if model.get("context_window").is_some_and(|v| !v.is_null())
-        || model.get("max_output_tokens").is_some_and(|v| !v.is_null())
-    {
-        return Err(bad(
-            "built-in compatibility model does not store token capacity",
-        ));
-    }
-    let api = text_choice(body.get("api_type"), "openai", &["openai", "cerebras"])?;
-    let base = body
-        .get("base_url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad("base_url required"))?;
-    let base = crate::subtitle_providers_v1::normalize_openai_url(base);
-    let parsed = reqwest::Url::parse(&base).map_err(|_| bad("base_url invalid"))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(bad("built-in translation service URL invalid"));
-    }
-    let timeout = positive_int(body.get("timeout_seconds"), 180, 5, 1200, "timeout_seconds")?;
-    let retries = positive_int(body.get("max_retries"), 3, 1, 10, "max_retries")?;
-    let mut openai = stored
-        .get("openai")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let temperature = model
-        .get("temperature")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .or_else(|| openai.get("temperature").cloned())
-        .unwrap_or(json!(0.2));
-    let model_id = model.get("id").and_then(Value::as_str).unwrap_or("");
-    let effort = text_choice(
-        model.get("reasoning_effort"),
-        "medium",
-        &["low", "medium", "high"],
-    )?;
-    let format = text_choice(
-        model.get("reasoning_format"),
-        "parsed",
-        &["parsed", "raw", "hidden"],
-    )?;
-    openai.insert("base_url".into(), json!(base));
-    openai.insert("model".into(), json!(model_id));
-    openai.insert("temperature".into(), temperature);
-    openai.insert("timeout_seconds".into(), json!(timeout));
-    openai.insert("max_retries".into(), json!(retries));
-    openai.insert("api_type".into(), json!(api));
-    openai.insert(
-        "enable_thinking".into(),
-        model
-            .get("enable_thinking")
-            .cloned()
-            .unwrap_or(json!(false)),
-    );
-    openai.insert("cerebras_reasoning_effort".into(), json!(effort));
-    openai.insert("cerebras_reasoning_format".into(), json!(format));
-    match body.get("api_key") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(secret)) if secret.trim().is_empty() => {
-            openai.remove("api_key_enc");
-        }
-        Some(Value::String(secret)) if secret.chars().count() <= 8192 => {
-            openai.insert(
-                "api_key_enc".into(),
-                json!(format!("dbplain:v1:{}", secret.trim())),
-            );
-        }
-        _ => return Err(bad("api_key invalid")),
-    }
-    stored.insert("openai".into(), Value::Object(openai));
-    Ok(())
-}
 fn patch_index(stored: &mut Map<String, Value>, body: &Value, model: &Value) -> AppResult<()> {
     let timeout = positive_int(
         body.get("timeout_seconds"),
@@ -240,7 +163,6 @@ pub(crate) async fn update(state: &AppState, provider_id: &str, body: Value) -> 
     let mut tx = state.db.pool.begin().await?;
     let mut stored = locked_translate(&mut tx).await?;
     match provider_id {
-        "legacy" => patch_legacy(&mut stored, &body, &model)?,
         "index_translate" => patch_index(&mut stored, &body, &model)?,
         _ => return Err(bad("not a built-in provider")),
     }
@@ -265,16 +187,9 @@ mod tests {
     use super::*;
     #[test]
     fn builtin_limits() {
-        let mut row = Map::new();
         let model = json!({"id":"m","temperature":0.7,
            "context_window":null,"max_output_tokens":null,
            "enable_thinking":true,"reasoning_effort":"high","reasoning_format":"parsed"});
-        let body = json!({"base_url":"https://example.test","api_type":"cerebras",
-          "timeout_seconds":150,"max_retries":2});
-        patch_legacy(&mut row, &body, &model).unwrap();
-        assert_eq!(row["openai"]["model"], "m");
-        assert_eq!(row["openai"]["api_type"], "cerebras");
-        assert!(patch_legacy(&mut row, &body, &json!({"context_window":1024})).is_err());
         let mut ix = Map::new();
         patch_index(
             &mut ix,

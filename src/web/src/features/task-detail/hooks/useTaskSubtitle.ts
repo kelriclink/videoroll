@@ -55,7 +55,7 @@ export function useTaskSubtitle({
   const [bilingual, setBilingual] = useState(false);
   const [targetLang, setTargetLang] = useState("zh");
   const [translateProvider, setTranslateProvider] = useState("mock");
-  const [translateModelProviderId, setTranslateModelProviderId] = useState("legacy");
+  const [translateModelProviderId, setTranslateModelProviderId] = useState("");
   const [translateModelId, setTranslateModelId] = useState("");
   const [modelProviders, setModelProviders] = useState<ModelProvider[]>([]);
   const [translateStyle, setTranslateStyle] = useState("口语自然");
@@ -95,7 +95,7 @@ export function useTaskSubtitle({
         setBilingual(Boolean(profile.bilingual));
         setTargetLang(profile.target_lang || "zh");
         setTranslateProvider(profile.translate_provider || "openai");
-        setTranslateModelProviderId(profile.translate_model_provider_id || "legacy");
+        setTranslateModelProviderId(profile.translate_model_provider_id === "legacy" ? "" : (profile.translate_model_provider_id || ""));
         setTranslateModelId(profile.translate_model_id || "");
         void translateApi.modelProviders().then(setModelProviders).catch(() => {});
         setTranslateStyle(profile.translate_style || "口语自然");
@@ -226,7 +226,7 @@ export function useTaskSubtitle({
             translate_enabled: translateEnabled,
             translate_provider: translateProvider,
             translate_model_provider_id: translateModelProviderId,
-            translate_model_id: translateModelProviderId === "legacy" ? "" : translateModelId,
+            translate_model_id: translateModelId,
             target_lang: targetLang,
             translate_style: translateStyle,
             translate_enable_summary: translateProvider === "openai" ? translateEnableSummary : null,

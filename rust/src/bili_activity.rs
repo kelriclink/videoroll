@@ -450,7 +450,7 @@ pub(crate) async fn auto_select(db:&Database,config:&Config,member:&Client,origi
     let p=crate::settings::effective(db,"subtitle.auto_profile").await?;
     let t=crate::settings::effective(db,"subtitle.translate").await?;
     if p["translate_provider"].as_str().filter(|s|!s.is_empty()).or_else(||t["default_provider"].as_str()).unwrap_or("openai")!="openai"{return Ok(None)}
-    let model=crate::providers::resolve(db,config,p["translate_model_provider_id"].as_str().filter(|s|!s.is_empty()).unwrap_or("legacy"),p["translate_model_id"].as_str().unwrap_or("")).await?;
+    let model=crate::providers::resolve(db,config,p["translate_model_provider_id"].as_str().filter(|s|!s.is_empty()).unwrap_or(""),p["translate_model_id"].as_str().unwrap_or("")).await?;
     let client=public_client()?;
     let external:bool=sqlx::query_scalar("SELECT source_type::text='youtube' FROM tasks WHERE id=$1").bind(task).fetch_one(&db.pool).await?;
     let summary:Option<String>=sqlx::query_scalar("SELECT value_json->>'summary' FROM app_settings WHERE key=$1").bind(format!("bilibili.tags.{task}")).fetch_optional(&db.pool).await?.flatten();

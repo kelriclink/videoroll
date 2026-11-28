@@ -103,16 +103,16 @@ describe("formToUpdatePayload", () => {
     expect(blank).not.toHaveProperty("rag_embedding_api_key");
 
     const withSecrets = formToUpdatePayload(initialTranslateForm, { openaiApiKey: " sk-test ", embeddingApiKey: "embed-test" });
-    expect(withSecrets.openai_api_key).toBe("sk-test");
+    expect(withSecrets).not.toHaveProperty("openai_api_key");
     expect(withSecrets.rag_embedding_api_key).toBe("embed-test");
   });
 
   it("maps nested RAG, search, agent, and Cerebras fields without dropping values", () => {
     const form = settingsToForm(serverSettings());
     const payload = formToUpdatePayload(form, { openaiApiKey: "", embeddingApiKey: "" });
-    expect(payload.openai_api_type).toBe("cerebras");
-    expect(payload.cerebras_reasoning_effort).toBe("low");
-    expect(payload.cerebras_reasoning_format).toBe("raw");
+    expect(payload).not.toHaveProperty("openai_api_type");
+    expect(payload).not.toHaveProperty("cerebras_reasoning_effort");
+    expect(payload).not.toHaveProperty("cerebras_reasoning_format");
     expect(payload.rag_search_language).toBe("all");
     expect(payload.rag_search_safesearch).toBe(0);
     expect(payload.rag_agent_parallelism).toBe(0);

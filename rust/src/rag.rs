@@ -682,9 +682,7 @@ pub async fn prepare_with_glossary(
     if gate || (settings.enabled && settings.research_enabled) {
         // Explicit original discovery settings can activate the Rust
         // researcher without requiring a separate native configuration.
-        if gate && settings.research_provider_id.is_none() {
-            settings.research_provider_id = Some("legacy".into());
-        }
+        // Unspecified research model inherits the global catalog selection.
         // External search requires explicit original permission in gate mode.
         // Keep the configured native provider; do not guess a remote endpoint.
         if gate && legacy["rag_search_enabled"].as_bool() != Some(true) {

@@ -20,9 +20,6 @@ pub struct Config {
     pub local_asr: Option<serde_json::Value>,
     pub asr_request_options: Option<serde_json::Value>,
     pub cloudflare_asr: bool,
-    pub translate_endpoint: Option<String>,
-    pub translate_api_key: Option<String>,
-    pub translate_model: Option<String>,
     pub youdub_python: Option<PathBuf>,
     pub youdub_bridge: Option<PathBuf>,
     pub youdub_runtime: Option<PathBuf>,
@@ -112,15 +109,6 @@ impl Config {
             cloudflare_asr: false,
             asr_model: std::env::var("VIDEOROLL_V2_ASR_MODEL")
                 .unwrap_or_else(|_| "whisper-large-v3-turbo".into()),
-            translate_endpoint: std::env::var("VIDEOROLL_V2_TRANSLATE_ENDPOINT")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            translate_api_key: std::env::var("VIDEOROLL_V2_TRANSLATE_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            translate_model: std::env::var("VIDEOROLL_V2_TRANSLATE_MODEL")
-                .ok()
-                .filter(|s| !s.is_empty()),
             youdub_python: std::env::var_os("VIDEOROLL_V2_YOUDUB_PYTHON").map(PathBuf::from),
             youdub_bridge: std::env::var_os("VIDEOROLL_V2_YOUDUB_BRIDGE").map(PathBuf::from),
             youdub_runtime: std::env::var_os("VIDEOROLL_V2_YOUDUB_RUNTIME").map(PathBuf::from),

@@ -19,7 +19,7 @@ export type ModelProvider = {
   models: ProviderModel[];
   timeout_seconds: number;
   max_retries: number;
-  kind: "builtin" | "compatibility" | "custom";
+  kind: "builtin" | "custom";
   editable: boolean;
   deletable: boolean;
   supports_remote_catalog: boolean;

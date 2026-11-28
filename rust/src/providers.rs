@@ -125,84 +125,29 @@ pub async fn public_catalog(db: &Database) -> AppResult<Vec<PublicProvider>> {
     }
     Ok(items)
 }
+pub(crate) fn selected_model(profile: &Value, provider_id: &str, model_id: &str) -> AppResult<(String,String)> {
+    let global_provider = profile["translate_model_provider_id"].as_str().unwrap_or("").trim();
+    let global_model = profile["translate_model_id"].as_str().unwrap_or("").trim();
+    let inherited = matches!(provider_id.trim(), "" | "legacy");
+    let provider = if inherited { global_provider } else { provider_id.trim() };
+    let model = if model_id.trim().is_empty() && provider == global_provider { global_model } else { model_id.trim() };
+    if matches!(provider, "" | "legacy") || model.is_empty() {
+        return Err(AppError::Invalid("select a model in the global model service settings".into()));
+    }
+    Ok((provider.to_owned(),model.to_owned()))
+}
 pub async fn resolve(
     db: &Database,
-    config: &Config,
+    _config: &Config,
     provider_id: &str,
     model_id: &str,
 ) -> AppResult<TranslationProvider> {
-    let provider = provider_id.trim();
-    if provider == "legacy" {
-        // The native control page writes original subtitle.translate.openai.
-        // Resolve it at job execution time, otherwise a successful settings
-        // update would leave V2 translating with stale startup env values.
-        let saved = crate::settings::effective(db, "subtitle.translate").await?;
-        let open = saved
-            .get("openai")
-            .filter(|v| v.is_object())
-            .unwrap_or(&Value::Null);
-        let stored_base = open
-            .get("base_url")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let stored_model = open
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let base = stored_base.or(config.translate_endpoint.as_deref())
-            .ok_or_else(|| AppError::Unavailable(
-                "legacy translation endpoint missing; configure subtitle.translate or V2_TRANSLATE_ENDPOINT".into()
-            ))?;
-        let model = stored_model.or(config.translate_model.as_deref())
-            .ok_or_else(|| AppError::Unavailable(
-                "legacy translation model missing; configure subtitle.translate or V2_TRANSLATE_MODEL".into()
-            ))?;
-        if !model_id.is_empty() && model_id != model {
-            return Err(AppError::Conflict(
-                "legacy translation model differs from selected model".into(),
-            ));
-        }
-        let api_type = open
-            .get("api_type")
-            .and_then(Value::as_str)
-            .unwrap_or("openai");
-        if !matches!(api_type, "openai" | "cerebras") {
-            return Err(AppError::Invalid(
-                "unsupported saved translation API type".into(),
-            ));
-        }
-        let key = match open.get("api_key_enc").and_then(Value::as_str) {
-            Some(encoded) if !encoded.is_empty() => decode_secret(encoded)?,
-            _ => config.translate_api_key.clone(),
-        };
-        return Ok(TranslationProvider {
-            id: "legacy".into(),
-            endpoint: endpoint(base)?,
-            model: model.into(),
-            api_type: api_type.into(),
-            api_key: key,
-            temperature: open
-                .get("temperature")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.2),
-            max_output_tokens: None,
-            context_window: None,
-            enable_thinking: open
-                .get("enable_thinking")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            timeout_seconds: open
-                .get("timeout_seconds")
-                .and_then(Value::as_u64)
-                .unwrap_or(180)
-                .clamp(5, 1200),
-            max_retries: open
-                .get("max_retries")
-                .and_then(Value::as_u64)
-                .unwrap_or(3)
-                .clamp(1, 10) as u32,
-        });
-    }
+    // Missing selections (including historical legacy IDs) inherit the single
+    // global selection. Never read the retired connection or startup env.
+    let profile = crate::settings::effective(db, "subtitle.auto_profile").await?;
+    let (provider, model_id) = selected_model(&profile, provider_id, model_id)?;
+    let provider = provider.as_str();
+    let model_id = model_id.as_str();
     if provider == "index_translate" {
         return Err(AppError::Invalid(
             "Index-Translate must use its own API adapter, not an OpenAI provider".into(),
@@ -304,6 +249,16 @@ mod tests {
         assert!(endpoint("http://127.0.0.1:3333/v1").is_ok());
         assert!(endpoint("http://10.0.0.1:3000/v1").is_err());
         assert!(endpoint("file:///tmp/password").is_err());
+    }
+    #[test]
+    fn inherited_model_uses_only_global_catalog_selection() {
+        let profile=json!({"translate_model_provider_id":"new","translate_model_id":"m"});
+        for id in ["","legacy","new"] {
+            assert_eq!(selected_model(&profile,id,"").unwrap(),("new".into(),"m".into()));
+        }
+        assert_eq!(selected_model(&profile,"other","x").unwrap(),("other".into(),"x".into()));
+        assert!(selected_model(&profile,"other","").is_err());
+        assert!(selected_model(&json!({}),"legacy","").is_err());
     }
     #[test]
     fn token_limits_are_exact_safe_integers() {

@@ -22,7 +22,7 @@ fn default_profile() -> Value {
         "asr_engine":"auto","asr_language":"auto","asr_model":null,
         "prefer_youtube_subtitles":true,"youtube_subtitle_mode":"target",
         "translate_enabled":true,"translate_provider":"openai",
-        "translate_model_provider_id":"legacy","translate_model_id":"",
+        "translate_model_provider_id":"","translate_model_id":"",
         "target_lang":"zh","translate_style":"口语自然",
         "translate_enable_summary":true,"bilingual":false,
         "auto_publish":true,"auto_publish_platforms":[],
@@ -362,12 +362,8 @@ async fn profile_put(
             )
         })
     {
-        let provider = normalized["translate_model_provider_id"]
-            .as_str()
-            .unwrap_or("legacy");
-        let model = normalized["translate_model_id"].as_str().unwrap_or("");
-        // Fail instead of silently switching to a hidden or unresolved model.
-        crate::providers::resolve(&state.db, &state.config, provider, model).await?;
+        let (provider,model)=crate::providers::selected_model(&normalized,"","")?;
+        crate::providers::resolve(&state.db, &state.config, &provider, &model).await?;
     }
     sqlx::query(
         "INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.auto_profile',$1,1)

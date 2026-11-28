@@ -162,62 +162,10 @@ pub(crate) fn view(raw: &Value) -> Value {
             .unwrap_or(1)
             .clamp(1, 100)
     );
-    let open = raw
-        .get("openai")
-        .filter(|v| v.is_object())
-        .unwrap_or(&Value::Null);
     let embed = raw
         .get("rag_embedding_openai")
         .filter(|v| v.is_object())
         .unwrap_or(&Value::Null);
-    let orig_base = old["openai_base_url"]
-        .as_str()
-        .unwrap_or("https://api.openai.com/v1");
-    result["openai_base_url"] = json!(providers::normalize_openai_url(
-        pick(open.get("base_url"), &old["openai_base_url"])
-            .as_str()
-            .unwrap_or(orig_base)
-    ));
-    result["openai_model"] = pick(open.get("model"), &old["openai_model"]);
-    result["openai_temperature"] = json!(n(
-        open.get("temperature"),
-        old["openai_temperature"].as_f64().unwrap_or(0.2)
-    ));
-    result["openai_timeout_seconds"] = json!(n(
-        open.get("timeout_seconds"),
-        old["openai_timeout_seconds"].as_f64().unwrap_or(180.)
-    ));
-    result["openai_max_retries"] = json!(i(
-        present(open.get("max_retries")).or_else(|| present(raw.get("openai_max_retries"))),
-        3
-    ));
-    result["openai_enable_thinking"] = json!(b(open.get("enable_thinking"), false));
-    for (key, nested, default) in [
-        ("openai_api_type", "api_type", "openai"),
-        (
-            "cerebras_reasoning_effort",
-            "cerebras_reasoning_effort",
-            "medium",
-        ),
-        (
-            "cerebras_reasoning_format",
-            "cerebras_reasoning_format",
-            "parsed",
-        ),
-    ] {
-        result[key] = json!(
-            open.get(nested)
-                .and_then(Value::as_str)
-                .filter(|x| !x.is_empty())
-                .unwrap_or(default)
-        );
-    }
-    result["openai_api_key_set"] = json!(
-        open.get("api_key_enc")
-            .and_then(Value::as_str)
-            .is_some_and(|x| !x.is_empty())
-            || std::env::var("OPENAI_API_KEY").is_ok_and(|x| !x.is_empty())
-    );
     result["rag_embedding_api_key_set"] = json!(
         embed
             .get("api_key_enc")
@@ -241,7 +189,6 @@ fn int_bounds(key: &str) -> Option<(i64, i64)> {
         "index_max_tokens" => Some((128, 16384)),
         "index_batch_size" => Some((1, 30)),
         "index_context_chars" => Some((4000, 100000)),
-        "openai_max_retries" => Some((1, 10)),
         "default_batch_size" => Some((1, i64::MAX)),
         "default_max_retries" => Some((0, 10)),
         "rag_top_k" | "rag_dictionary_top_k" => Some((0, 30)),
@@ -279,11 +226,6 @@ pub(crate) fn patch(data: &mut Map<String, Value>, body: &Value) -> AppResult<()
         .as_object()
         .ok_or_else(|| bad("translation settings requires object"))?;
     let baseline = defaults();
-    let mut open = data
-        .get("openai")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
     let mut embed = data
         .get("rag_embedding_openai")
         .and_then(Value::as_object)
@@ -310,28 +252,9 @@ pub(crate) fn patch(data: &mut Map<String, Value>, body: &Value) -> AppResult<()
             }
         }
         match key.as_str() {
-            "openai_api_key" => set_secret(&mut open, value)?,
             "rag_embedding_api_key" => set_secret(&mut embed, value)?,
-            "openai_base_url"
-            | "openai_model"
-            | "openai_temperature"
-            | "openai_timeout_seconds"
-            | "openai_max_retries"
-            | "openai_api_type"
-            | "openai_enable_thinking"
-            | "cerebras_reasoning_effort"
-            | "cerebras_reasoning_format" => {
-                let inner = key.strip_prefix("openai_").unwrap_or(key);
-                let v = if key == "openai_base_url" {
-                    json!(providers::normalize_openai_url(
-                        value
-                            .as_str()
-                            .ok_or_else(|| bad("OpenAI URL must be string"))?
-                    ))
-                } else {
-                    value.clone()
-                };
-                open.insert(inner.into(), v);
+            key if key.starts_with("openai_") || key.starts_with("cerebras_") || key == "openai" => {
+                return Err(bad("retired model connection settings; use model services"));
             }
             "rag_embedding_base_url" => {
                 embed.insert(
@@ -347,7 +270,7 @@ pub(crate) fn patch(data: &mut Map<String, Value>, body: &Value) -> AppResult<()
                 embed.insert("timeout_seconds".into(), value.clone());
                 data.insert(key.clone(), value.clone());
             }
-            "openai_api_key_set" | "rag_embedding_api_key_set" => {}
+            "rag_embedding_api_key_set" => {}
             _ if baseline.get(key).is_some() => {
                 data.insert(key.clone(), value.clone());
             }
@@ -355,49 +278,8 @@ pub(crate) fn patch(data: &mut Map<String, Value>, body: &Value) -> AppResult<()
         }
     }
     data.insert("rag_embedding_openai".into(), json!(embed));
-    let api = open
-        .get("api_type")
-        .and_then(Value::as_str)
-        .unwrap_or("openai")
-        .trim()
-        .to_lowercase();
-    open.insert(
-        "api_type".into(),
-        json!(if matches!(api.as_str(), "openai" | "cerebras") {
-            api
-        } else {
-            "openai".into()
-        }),
-    );
-    let effort = open
-        .get("cerebras_reasoning_effort")
-        .and_then(Value::as_str)
-        .unwrap_or("medium")
-        .trim()
-        .to_lowercase();
-    open.insert(
-        "cerebras_reasoning_effort".into(),
-        json!(if matches!(effort.as_str(), "low" | "medium" | "high") {
-            effort
-        } else {
-            "medium".into()
-        }),
-    );
-    let format = open
-        .get("cerebras_reasoning_format")
-        .and_then(Value::as_str)
-        .unwrap_or("parsed")
-        .trim()
-        .to_lowercase();
-    open.insert(
-        "cerebras_reasoning_format".into(),
-        json!(if matches!(format.as_str(), "parsed" | "raw" | "hidden") {
-            format
-        } else {
-            "parsed".into()
-        }),
-    );
-    data.insert("openai".into(), json!(open));
+    data.remove("openai");
+    data.retain(|key,_| !key.starts_with("openai_") && !key.starts_with("cerebras_"));
     if data
         .get("default_provider")
         .and_then(Value::as_str)
@@ -502,12 +384,36 @@ pub(crate) fn patch(data: &mut Map<String, Value>, body: &Value) -> AppResult<()
     );
     Ok(())
 }
+// Preserve the read-only legacy field names for older API consumers, but
+// project them exclusively from the selected native model service.
+async fn selected_view(state: &AppState, raw: &Value) -> AppResult<Value> {
+    let mut result=view(raw);
+    let profile=crate::settings::effective(&state.db,"subtitle.auto_profile").await?;
+    let catalog=crate::providers::read_catalog(&state.db).await?;
+    if let Ok((id,model_id))=crate::providers::selected_model(&profile,"","") {
+        if let Some(p)=catalog.iter().find(|p|p["id"]==id) {
+            if let Some(m)=p["models"].as_array().and_then(|rows|rows.iter().find(|m|m["id"]==model_id)) {
+                result["openai_api_key_set"]=json!(p["api_key_enc"].as_str().is_some_and(|v|!v.is_empty()));
+                result["openai_base_url"]=p["base_url"].clone();
+                result["openai_model"]=json!(model_id);
+                result["openai_temperature"]=m["temperature"].clone();
+                result["openai_timeout_seconds"]=p["timeout_seconds"].clone();
+                result["openai_max_retries"]=p["max_retries"].clone();
+                result["openai_api_type"]=p["api_type"].clone();
+                result["openai_enable_thinking"]=m["enable_thinking"].clone();
+                result["cerebras_reasoning_effort"]=m["reasoning_effort"].clone();
+                result["cerebras_reasoning_format"]=m["reasoning_format"].clone();
+            }
+        }
+    }
+    Ok(result)
+}
 async fn read(State(state): State<AppState>) -> AppResult<Json<Value>> {
     let raw: Option<Value> = sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key=$1")
         .bind(KEY)
         .fetch_optional(&state.db.pool)
         .await?;
-    Ok(Json(view(&raw.unwrap_or_else(|| json!({})))))
+    Ok(Json(selected_view(&state,&raw.unwrap_or_else(|| json!({}))).await?))
 }
 async fn write(State(state): State<AppState>, Json(body): Json<Value>) -> AppResult<Json<Value>> {
     if !matches!(
@@ -539,7 +445,7 @@ async fn write(State(state): State<AppState>, Json(body): Json<Value>) -> AppRes
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(view(&json!(stored))))
+    Ok(Json(selected_view(&state,&json!(stored)).await?))
 }
 pub fn router() -> Router<AppState> {
     Router::new().route("/subtitle/translate/settings", get(read).put(write))
@@ -555,14 +461,17 @@ mod tests {
             &mut m,
             &json!({
               "index_max_tokens":5000,
-              "openai_model":"local-test",
               "rag_search_categories":"general, general, code"
             }),
         )
         .unwrap();
         let view = view(&json!(m));
         assert_eq!(view["index_max_tokens"], 5000);
-        assert_eq!(view["openai_model"], "local-test");
+        let mut old=Map::new();
+        old.insert("openai".into(),json!({"model":"retired"}));
+        assert!(patch(&mut old,&json!({"openai_model":"local-test"})).is_err());
+        patch(&mut old,&json!({"default_batch_size":10})).unwrap();
+        assert!(!old.contains_key("openai"));
         assert_eq!(view["rag_search_categories"], "general,code");
     }
 }

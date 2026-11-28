@@ -277,7 +277,7 @@ pub(crate) async fn schedule(
                     .get("translate_model_provider_id")
                     .and_then(Value::as_str)
             })
-            .unwrap_or("legacy");
+            .unwrap_or("");
         let model_id = subtitle
             .get("translate_model_id")
             .and_then(Value::as_str)
