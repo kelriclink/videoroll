@@ -587,6 +587,8 @@ async fn publish_jobs(
             AND NULLIF(p.external_id,'') IS NULL AND NULLIF(p.external_url,'') IS NULL THEN 'unknown' ELSE p.state::text END,
           'aid',p.aid::text,'bvid',p.bvid,'external_id',p.external_id,'external_url',p.external_url,
           'account_id',p.account_id,'upload_progress',p.upload_progress,'upload_active',p.upload_active,
+          'tag_analysis',p.response_json->'tag_analysis','activity',p.response_json->'activity',
+          'submitted_tags',COALESCE(p.response_json#>'{activity,submitted_tags}',p.meta_json#>'{meta,tags}'),
           'started_at',p.started_at,'finished_at',p.finished_at,'created_at',p.created_at,'updated_at',p.updated_at)
           FROM publish_jobs p WHERE p.task_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT $2")
           .bind(id).bind(q.limit.unwrap_or(50).clamp(1,500)).fetch_all(&state.db.pool).await?;
@@ -626,6 +628,9 @@ async fn publish_jobs(
             "bvid":result.get("bvid").cloned(),
             "external_id":result.get("external_id").cloned(),
             "external_url":result.get("external_url").cloned(),
+            "tag_analysis":result.get("tag_analysis").cloned(),
+            "activity":result.get("activity").cloned(),
+            "submitted_tags":result.pointer("/submitted_meta/tags").cloned().or_else(||result.pointer("/activity/submitted_tags").cloned()),
             "account_id":null,
             "upload_progress":if confirmed{100}else{0},
             "upload_active":state=="running",

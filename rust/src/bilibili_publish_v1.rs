@@ -791,6 +791,9 @@ pub(crate) async fn mark_confirmed(
     if let Some(typeid) = result.get("typeid").filter(|v| v.is_object()) {
         receipt["typeid"] = typeid.clone();
     }
+    if let Some(tags) = result.get("tag_analysis").filter(|v| v.is_object()) {
+        receipt["tag_analysis"] = tags.clone();
+    }
     // Some recovered historical results predate submitted_meta. Preserve
     // their original request snapshot instead of inventing final metadata.
     let final_meta = result.get("submitted_meta").filter(|v| v.is_object());

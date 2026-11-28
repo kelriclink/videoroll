@@ -628,12 +628,27 @@ async fn recommend_archive_type(
 }
 
 /// Resolve creator-center content tags using the legacy priority:
-/// generated AI tags -> explicit user tags -> authenticated recommendations
-/// -> generic fallback. Public topic/mission catalogues are never tag sources.
+async fn record_tag_resolution(db:&Database,job:Uuid,task:Uuid,tags:Vec<String>,source:&str)->Vec<String>{
+    let analysis:Option<Value>=sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key=$1")
+        .bind(format!("bilibili.tags.{task}")).fetch_optional(&db.pool).await.ok().flatten();
+    let analysis=analysis.unwrap_or(Value::Null);
+    let audit=json!({"source":source,"tags":tags,"analysis_source":analysis["source"],
+        "summary":analysis["summary"],"generated_tags":analysis["tags"],"chunks":analysis["chunks"],
+        "cached_candidates":analysis["cached_candidates"]});
+    if sqlx::query("INSERT INTO app_settings(key,value_json,version) VALUES($1,$2,1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=app_settings.version+1,updated_at=now()")
+        .bind(format!("bilibili.tag_resolution.{job}")).bind(audit).execute(&db.pool).await.is_err(){
+        tracing::warn!(job_id=%job,"publication tag provenance persistence unavailable");
+    }
+    tags
+}
+
+/// Explicit tags are preserved; fill with generated AI tags, then authenticated
+/// recommendations, then generic fallback. Public activity IDs are never tags.
 pub(crate) async fn resolve_publish_tags(
     db: &Database,
     config: &Config,
     task: Uuid,
+    job: Uuid,
     typeid: u32,
     title: &str,
     description: &str,
@@ -650,17 +665,20 @@ pub(crate) async fn resolve_publish_tags(
     .flatten()
     .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
     .unwrap_or_default();
-    let mut out = merge_publish_tags(generated, external);
-    out.extend(
-        explicit
-            .iter()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty()),
-    );
+    let generated=merge_publish_tags(generated,external);
+    let mut out=explicit.iter().map(|v|v.trim().to_owned()).filter(|v|!v.is_empty()).collect::<Vec<_>>();
+    dedupe_publish_tags(&mut out);
+    let explicit_count=out.len().min(10);
+    out.extend(generated);
     dedupe_publish_tags(&mut out);
     if !out.is_empty() {
         out.truncate(10);
-        return out;
+        let source=match (explicit_count>0,out.len()>explicit_count){
+            (true,true)=>"explicit_and_ai",
+            (true,false)=>"explicit",
+            _=>"ai",
+        };
+        return record_tag_resolution(db,job,task,out,source).await;
     }
     let mut endpoint = Url::parse("https://member.bilibili.com/x/vupre/web/tag/recommend")
         .expect("static Bilibili endpoint");
@@ -696,11 +714,8 @@ pub(crate) async fn resolve_publish_tags(
     }
     dedupe_publish_tags(&mut out);
     out.truncate(10);
-    if out.is_empty() {
-        vec!["视频分享".into()]
-    } else {
-        out
-    }
+    let (tags,source)=if out.is_empty(){(vec!["视频分享".into()],"generic_fallback")}else{(out,"bilibili_recommendation")};
+    record_tag_resolution(db,job,task,tags,source).await
 }
 fn merge_publish_tags(generated: Vec<String>, external: bool) -> Vec<String> {
     generated

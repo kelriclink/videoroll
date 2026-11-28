@@ -389,7 +389,7 @@ pub async fn archive_spec(
                 scheduler: crate::scheduler::Scheduler::new(db.clone(), config.job_lease),
                 storage: registry.clone(),
             };
-            let mut value = crate::publish_meta::automatic_draft(&state, job.task_id).await?;
+            let mut value = crate::publish_meta::automatic_draft(&state, job.task_id, true).await?;
             let auto = crate::settings::effective(db, "subtitle.auto_profile").await?;
             let no_speech:bool=sqlx::query_scalar("SELECT COALESCE((SELECT result->>'no_speech'='true' FROM vr2_jobs WHERE workflow_id=$1 AND stage='subtitle' AND state='succeeded' ORDER BY created_at DESC LIMIT 1),false)").bind(job.workflow_id).fetch_one(&db.pool).await?;
             if no_speech {
@@ -422,6 +422,7 @@ pub async fn archive_spec(
                 db,
                 config,
                 job.task_id,
+                job.id,
                 value["typeid"].as_u64().unwrap_or(0) as u32,
                 value["title"].as_str().unwrap_or(""),
                 value["desc"].as_str().unwrap_or(""),
@@ -1515,6 +1516,16 @@ pub async fn publish(
     .fetch_optional(&db.pool)
     .await?
     .flatten();
+    let tag_job=if let Some(d)=direct.as_ref(){
+        // Mixed auto publication resolves tags in the original parent stage.
+        sqlx::query_scalar::<_,String>("SELECT b.request_json#>>'{auto_parent,job_id}' FROM publish_jobs p JOIN publish_batches b ON b.id=p.batch_id WHERE p.id::text=$1 AND p.task_id=$2")
+            .bind(d["publish_job_id"].as_str().unwrap_or("")).bind(job.task_id).fetch_optional(&db.pool).await.ok().flatten()
+    }else{Some(job.id.to_string())};
+    let tags_audit=if let Some(key)=tag_job{
+        sqlx::query_scalar::<_,Value>("SELECT value_json FROM app_settings WHERE key=$1")
+            .bind(format!("bilibili.tag_resolution.{key}")).fetch_optional(&db.pool).await.ok().flatten()
+            .filter(|v|v["tags"]==json!(meta.tags))
+    }else{None};
     let account = direct
         .as_ref()
         .and_then(|v| v.get("account_id"))
@@ -1697,12 +1708,13 @@ pub async fn publish(
     match tokio::time::timeout(Duration::from_secs(90),crate::bili_activity::auto_select(db,config,&client.member,&client.origin,job.task_id,&meta,&mut activity_audit)).await{
         Ok(Ok(Some(selected)))=>{
             let value=serde_json::to_value(&selected).map_err(|_|AppError::Invalid("selected activity metadata invalid".into()))?;
-            if crate::publish_review::ensure_approved(db,registry,config,job.task_id,&value).await.is_ok(){
+            if crate::publish_review::ensure_approved(db,registry,config,job.task_id,&value).await.is_ok()
+                && crate::bili_activity::verify_remote(&client.member,client.origin.as_str().trim_end_matches('/'),&selected).await.is_ok(){
                 activity_audit["selected"]=json!(true);
                 if activity_audit["reason"]=="no_verified_selection"{activity_audit["reason"]=json!("verified_ai_selection");}
                 activity_audit["kind"]=json!(if selected.mission_id.is_some(){"activity"}else{"topic"});
                 meta=selected;
-            }else{activity_audit["reason"]=json!("review_rejected");}
+            }else{activity_audit["reason"]=json!("review_or_fresh_verification_rejected");}
         },
         Ok(Ok(None))=>{},
         _=>{
@@ -1761,6 +1773,7 @@ pub async fn publish(
     activity_audit["submitted_mission_id"]=json!(meta.mission_id);
     activity_audit["submitted_tags"]=json!(meta.tags);
     receipt["activity"]=activity_audit;
+    receipt["tag_analysis"]=tags_audit.unwrap_or_else(||json!({"source":"manual_or_saved","tags":meta.tags}));
     receipt["typeid"]=typeid_audit;
     receipt["publication_binding"] =
         crate::bilibili_account_v1::publication_binding(account, &cookie, &csrf);

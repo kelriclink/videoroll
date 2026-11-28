@@ -115,6 +115,9 @@ export type PublishJob = {
   typeid_selected_by?: string | null;
   typeid_ai_ok?: boolean | null;
   typeid_ai_reason?: string | null;
+  submitted_tags?: string[] | null;
+  tag_analysis?: {source?: string; tags?: string[]; generated_tags?: string[]; summary?: string | null; analysis_source?: string | null; chunks?: number; cached_candidates?: number} | null;
+  activity?: {enabled?: boolean; selected?: boolean; kind?: string; name?: string; reason?: string; candidate_count?: number; candidate_activity_count?: number; detail_checked_count?: number; activity_verified_count?: number; topic_verified_count?: number; submitted_topic_id?: number | null; submitted_mission_id?: number | null; catalog_cache_hit?: boolean; catalog_stale?: boolean; catalog_pages?: number; rejected_refs?: Record<string,string>} | null;
   auto_dub_p2?: { retry_supported?: boolean; state?: string; title?: string; error?: string | null; dub_job_id?: string | null; cid?: number | null } | null;
   error_message?: string | null;
   created_at: string;

@@ -42,7 +42,7 @@ def counts():
 def child(port):
     env=os.environ.copy()
     env["VIDEOROLL_V2_BIND"]="127.0.0.1:"+str(port)
-    executable=str(Path(__file__).resolve().parents[1]/"target/debug/videoroll-v2")
+    executable=os.environ.get("VIDEOROLL_TEST_BINARY",str(Path(__file__).resolve().parents[1]/"target/debug/videoroll-v2"))
     p=subprocess.Popen([executable,"api"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     for _ in range(50):
         if p.poll() is not None:raise AssertionError("Rust child crashed: "+p.stderr.read().decode())
@@ -92,13 +92,16 @@ print("PASS: original Python ranking/activity parser == native Rust JSON payload
 before=counts()
 for suffix in ("","?refresh=false","?refresh=true"):
     code,again=api("/bilibili/discovery"+suffix)
-    assert code==200 and again==result,(code,again)
+    assert code==200,(code,again)
+    assert again["ranking"]==result["ranking"]
+    assert again["activities"]["items"]==result["activities"]["items"]
+    assert again["activities"]["fetched_at"]==result["activities"]["fetched_at"]
+    assert again["activities"]["cache_hit"] is True
 assert counts()==before,(before,counts())
-print("PASS: 300-second cache and 60-second forced refresh cooldown make no duplicate upstream requests")
+print("PASS: 300-second shared cache and 60-second forced refresh cooldown avoid duplicate requests")
 
-# A new Rust process starts with empty cache. Ranking returns code=-352,
-# causing original Python fallback to the popular feed; activity page 2 fails
-# and must not erase the valid first-page activity.
+# Ranking remains process-local; the public activity directory survives a
+# different process and is not fetched again while the database cache is fresh.
 mode("fallback")
 process=child(18180)
 try:
@@ -106,13 +109,13 @@ try:
     assert code==200,(code,fallback)
     assert fallback["ranking"]["source"]=="热门综合",fallback
     assert fallback["ranking"]["items"]==expected_rank,fallback
-    assert fallback["activities"]["items"]==parse_activities(
-        request(MOCK+"/__mock__/activities1")[1],now=now),fallback
+    assert fallback["activities"]["items"]==expected_activities,fallback
+    assert fallback["activities"]["cache_hit"] is True
     assert fallback["activities"]["error"] is None
     current=counts()
     assert current["ranking"]==2 and current["popular"]==1,current
-    assert current["activities1"]==2 and current["activities2"]==2,current
-    print("PASS: ranking API -352 falls back to popular; activity page 2 HTTP 503 preserves page one")
+    assert current["activities1"]==1 and current["activities2"]==1,current
+    print("PASS: ranking fallback and shared activity cache across independent Rust processes")
 finally:stop(process)
 
 mode("fail")
@@ -120,11 +123,13 @@ process=child(18181)
 try:
     code,failed=api(port=18181)
     assert code==200,(code,failed)
-    for key in ("ranking","activities"):
-        row=failed[key]
-        assert row["items"]==[] and row["fetched_at"] is None and row["source"] is None,row
-        assert row["stale"] is False and row["error"]=="B站数据暂时不可用",row
-    print("PASS: both public ranking feeds and activity feed failing returns original non-crashing empty status")
+    row=failed["ranking"]
+    assert row["items"]==[] and row["fetched_at"] is None and row["source"] is None,row
+    assert row["stale"] is False and row["error"]=="B站数据暂时不可用",row
+    assert failed["activities"]["items"]==expected_activities
+    assert failed["activities"]["cache_hit"] is True
+    assert counts()["activities1"]==1 and counts()["activities2"]==1
+    print("PASS: upstream failure in a new process preserves the fresh shared activity directory")
 finally:
     stop(process)
     mode("healthy")

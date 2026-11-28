@@ -588,6 +588,37 @@ export function TaskDetailPublish({ controller }: { controller: TaskDetailContro
                       </div>
                     </div>
 
+                    {job.platform === "bilibili" && (job.tag_analysis || job.activity || job.submitted_tags?.length) ? (
+                      <div className="mt-3 rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-800">
+                        <div className="font-medium">标签与活动选择</div>
+                        <div className="mt-2 text-slate-600 dark:text-slate-300">
+                          标签来源：{({ai:"AI 内容分析",explicit_and_ai:"人工/默认标签 + AI",explicit:"人工/默认标签",bilibili_recommendation:"B 站推荐",generic_fallback:"默认回退",manual_or_saved:"人工/已保存稿件"} as Record<string,string>)[job.tag_analysis?.source ?? ""] ?? "历史记录未记录来源"}
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {(job.submitted_tags ?? job.tag_analysis?.tags ?? []).map((tag) => (
+                            <span key={tag} className="rounded bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">{tag}</span>
+                          ))}
+                        </div>
+                        {job.activity ? (
+                          <div className="mt-2">
+                            {job.activity.submitted_mission_id ? "正式活动" : job.activity.submitted_topic_id ? "普通话题" : "未加入活动或话题"}
+                            {job.activity.name ? " · " + job.activity.name : ""}
+                            {job.activity.submitted_topic_id ? " · topic_id " + job.activity.submitted_topic_id : ""}
+                            {job.activity.submitted_mission_id ? " · mission_id " + job.activity.submitted_mission_id : ""}
+                            {job.activity.reason ? <div className="mt-1 text-xs text-slate-500">{job.activity.reason}</div> : null}
+                          </div>
+                        ) : null}
+                        <TechnicalDetails className="mt-2" summary="AI 内容分析与核验详情">
+                          {job.tag_analysis?.summary ? <div className="whitespace-pre-wrap break-words">摘要（{job.tag_analysis.analysis_source === "full_subtitle" ? "完整字幕" : "视频元数据"}）：{job.tag_analysis.summary}</div> : null}
+                          {job.tag_analysis?.cached_candidates != null ? <div>缓存标签候选：{job.tag_analysis.cached_candidates}</div> : null}
+                          {job.activity ? <div className="mt-1">
+                            活动目录：{job.activity.catalog_cache_hit ? "缓存命中" : "实时刷新或旧记录"}{job.activity.catalog_stale ? "（过期缓存，需实时核验）" : ""}；
+                            候选 {job.activity.candidate_count ?? 0}，正式活动候选 {job.activity.candidate_activity_count ?? 0}，核验活动 {job.activity.activity_verified_count ?? 0}
+                            {Object.entries(job.activity.rejected_refs ?? {}).map(([ref,reason]) => <div key={ref} className="break-words">{ref}：{reason}</div>)}
+                          </div> : null}
+                        </TechnicalDetails>
+                      </div>
+                    ) : null}
                     {isActiveBilibiliUpload ? (
                       <div className="mt-3">
                         <div className="flex items-center justify-between gap-2 text-xs text-sky-800 dark:text-sky-300">

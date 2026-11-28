@@ -20,7 +20,6 @@ use tokio::sync::Mutex;
 
 const RANKING: &str = "/x/web-interface/ranking/v2";
 const POPULAR: &str = "/x/web-interface/popular";
-const ACTIVITIES: &str = "/x/activity/page/list";
 const TTL: f64 = 300.0;
 const FORCE_MIN: f64 = 60.0;
 const STALE_MAX: f64 = 3600.0;
@@ -188,7 +187,7 @@ fn activities(payload: &Value, now: i64) -> Result<Vec<Value>, ()> {
             "cover":image_link(row.get("pc_cover")),
             "url":link,"eligibility":"unknown",
         }));
-        if out.len() >= 30 {
+        if out.len() >= 160 {
             break;
         }
     }
@@ -272,43 +271,17 @@ async fn fetch_ranking(client: &Client, base: &str) -> Result<(Vec<Value>, &'sta
     Ok((ranking(&value)?, "热门综合"))
 }
 async fn fetch_activities(
+    db: &crate::Database,
     client: &Client,
     base: &str,
     now: f64,
-) -> Result<(Vec<Value>, &'static str), ()> {
-    let first = upstream(
-        client,
-        base,
-        ACTIVITIES,
-        &[("plat", "1,3"), ("pn", "1"), ("ps", "30")],
-    )
-    .await?;
-    let mut rows = first
-        .pointer("/data/list")
-        .and_then(Value::as_array)
-        .cloned()
-        .ok_or(())?;
-    // Require the first page to be valid before accessing page two.
-    let primary = activities(&first, now as i64)?;
-    if let Ok(second) = upstream(
-        client,
-        base,
-        ACTIVITIES,
-        &[("plat", "1,3"), ("pn", "2"), ("ps", "30")],
-    )
-    .await
-    {
-        if second.get("code").and_then(Value::as_i64) == Some(0) {
-            if let Some(extra) = second.pointer("/data/list").and_then(Value::as_array) {
-                rows.extend(extra.iter().cloned());
-                let merged = json!({"code":0,"data":{"list":rows}});
-                if let Ok(all) = activities(&merged, now as i64) {
-                    return Ok((all, "公开活动"));
-                }
-            }
-        }
-    }
-    Ok((primary, "公开活动"))
+    refresh: bool,
+) -> Result<Value, ()> {
+    let catalog=crate::bili_activity::public_catalog(db,client,base,refresh).await.map_err(|_|())?;
+    let items=activities(&json!({"code":0,"data":{"list":catalog["rows"]}}),now as i64)?;
+    Ok(json!({"items":items,"fetched_at":catalog["fetched_at"].as_f64().and_then(iso),
+        "source":"公开活动","stale":catalog["stale"],"cache_hit":catalog["cache_hit"],"pages":catalog["pages"],
+        "error":if catalog["stale"]==true{json!("上游暂时不可用，显示共享缓存")}else if catalog["partial"]==true{json!("活动目录部分页面暂不可用")}else{Value::Null}}))
 }
 fn cached_value(existing: Option<&Entry>, now: f64, refresh: bool) -> Option<Value> {
     let entry = existing?;
@@ -342,10 +315,7 @@ async fn feed(
     if let Some(cached) = cached_value(cache.get(name), now, refresh) {
         return cached;
     }
-    let result = match name {
-        "ranking" => fetch_ranking(client, base).await,
-        _ => fetch_activities(client, base, now).await,
-    };
+    let result = fetch_ranking(client, base).await;
     match result {
         Ok((items, source)) => {
             cache.insert(
@@ -365,7 +335,7 @@ async fn feed(
         }
     }
 }
-async fn read(State(_state): State<AppState>, Query(params): Query<QueryArgs>) -> Json<Value> {
+async fn read(State(state): State<AppState>, Query(params): Query<QueryArgs>) -> Json<Value> {
     let now = timestamp();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut lock = cache.lock().await;
@@ -377,10 +347,10 @@ async fn read(State(_state): State<AppState>, Query(params): Query<QueryArgs>) -
     let activities;
     if let Some((base, client)) = configured {
         ranking = feed(&mut lock, "ranking", params.refresh, now, &client, &base).await;
-        activities = feed(&mut lock, "activities", params.refresh, now, &client, &base).await;
+        activities = fetch_activities(&state.db,&client,&base,now,params.refresh).await.unwrap_or_else(|_|old_value(None,now));
     } else {
         ranking = old_value(lock.get("ranking"), now);
-        activities = old_value(lock.get("activities"), now);
+        activities = old_value(None, now);
     }
     Json(json!({"ranking":ranking,"activities":activities,"note":NOTE}))
 }

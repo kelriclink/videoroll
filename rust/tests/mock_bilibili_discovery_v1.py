@@ -81,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200,ranking())
         if route.path=="/x/activity/page/list":
             q=parse_qs(route.query)
-            if q.get("plat")!=["1,3"] or q.get("ps")!=["30"]:
+            if q.get("plat")!=["1,3"] or q.get("ps")!=["20"]:
                 return self.respond(400,{"detail":"wrong fixed params"})
             page=int(q.get("pn",["0"])[0])
             if page not in (1,2):return self.respond(400,{"detail":"invalid page"})

@@ -1280,8 +1280,8 @@ pub(crate) async fn automatic(
     platforms: Vec<String>,
 ) -> AppResult<crate::domain::StageOutcome> {
     let profile = crate::settings::effective(&state.db, "subtitle.auto_profile").await?;
-    let mut meta = crate::publish_meta::automatic_draft(state, item.task_id).await?;
     let has_bili = platforms.iter().any(|p| p == "bilibili");
+    let mut meta = crate::publish_meta::automatic_draft(state, item.task_id,has_bili).await?;
     let mut account_ids = HashMap::new();
     let mut platform_meta = HashMap::new();
     let source_meta =
@@ -1334,6 +1334,7 @@ pub(crate) async fn automatic(
                 &state.db,
                 &state.config,
                 item.task_id,
+                item.id,
                 meta["typeid"].as_u64().unwrap_or(0) as u32,
                 meta["title"].as_str().unwrap_or(""),
                 meta["desc"].as_str().unwrap_or(""),
