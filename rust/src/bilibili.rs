@@ -1705,7 +1705,7 @@ pub async fn publish(
     // trigger a second upload or submission. Preserve explicitly chosen IDs.
     let activity_enabled=crate::settings::effective(db,"bilibili.publish").await.ok().is_some_and(|v|v["ai_activity_enabled"]==true);
     let mut activity_audit=json!({"enabled":activity_enabled,"selected":false,"reason":if meta.topic_id.is_some()||meta.mission_id.is_some(){"manual_preserved"}else if activity_enabled{"no_verified_selection"}else{"disabled"}});
-    match tokio::time::timeout(Duration::from_secs(90),crate::bili_activity::auto_select(db,config,&client.member,&client.origin,job.task_id,&meta,&mut activity_audit)).await{
+    match tokio::time::timeout(Duration::from_secs(240),crate::bili_activity::auto_select(db,config,&client.member,&client.origin,job.task_id,&meta,&mut activity_audit)).await{
         Ok(Ok(Some(selected)))=>{
             let value=serde_json::to_value(&selected).map_err(|_|AppError::Invalid("selected activity metadata invalid".into()))?;
             if crate::publish_review::ensure_approved(db,registry,config,job.task_id,&value).await.is_ok()

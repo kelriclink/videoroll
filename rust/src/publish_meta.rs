@@ -770,7 +770,7 @@ mod content_analysis_tests {
             if s.fail.load(Ordering::SeqCst){return Json(json!({"code":-1}));}
             let page=q["pn"].parse::<i64>().unwrap();
             let now=chrono::Utc::now().timestamp();
-            let count=if page<=3{20}else{1};
+            let count=if page<=11{20}else{1};
             let rows=(0..count).map(|i|json!({"id":page*100+i,"state":1,"stime":now-300,"etime":now+3600,"name":format!("活动{page}-{i}"),"desc":"活动介绍"})).collect::<Vec<_>>();
             Json(json!({"code":0,"data":{"list":rows}}))
         }
@@ -809,12 +809,12 @@ mod content_analysis_tests {
         assert_eq!(mock.inputs.lock().unwrap().len(),inputs.len());
 
         let catalog=crate::bili_activity::public_catalog(&db,&reqwest::Client::new(),&origin,false).await.unwrap();
-        assert_eq!(catalog["pages"],4);
-        assert_eq!(catalog["rows"].as_array().unwrap().len(),61);
+        assert_eq!(catalog["pages"],12);
+        assert_eq!(catalog["rows"].as_array().unwrap().len(),221);
         assert_eq!(catalog["cache_hit"],false);
         let cached=crate::bili_activity::public_catalog(&db,&reqwest::Client::new(),&origin,true).await.unwrap();
         assert_eq!(cached["cache_hit"],true);
-        assert_eq!(mock.pages.load(Ordering::SeqCst),4);
+        assert_eq!(mock.pages.load(Ordering::SeqCst),12);
         assert_eq!(cached["rows"],catalog["rows"]);
         let cache_key=format!("bilibili.activity_catalog.v2.{}",hex::encode(Sha256::digest(origin.as_bytes())));
         sqlx::query("UPDATE app_settings SET value_json=jsonb_set(value_json,'{fetched_at}',to_jsonb($2::bigint)) WHERE key=$1").bind(&cache_key).bind(chrono::Utc::now().timestamp()-301).execute(&db.pool).await.unwrap();

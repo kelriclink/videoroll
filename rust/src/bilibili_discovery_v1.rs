@@ -187,7 +187,7 @@ fn activities(payload: &Value, now: i64) -> Result<Vec<Value>, ()> {
             "cover":image_link(row.get("pc_cover")),
             "url":link,"eligibility":"unknown",
         }));
-        if out.len() >= 160 {
+        if out.len() >= crate::bili_activity::PUBLIC_CATALOG_PAGES * 20 {
             break;
         }
     }
