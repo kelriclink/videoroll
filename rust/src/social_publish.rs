@@ -986,7 +986,7 @@ async fn admit_batch(
         return Err(AppError::Conflict("existing publication or active workflow requires reconciliation before mixed admission".into()));
     }
     let batch = Uuid::new_v4();
-    sqlx::query("INSERT INTO publish_batches(id,task_id,state,expected_targets,request_json) VALUES($1,$2,'active',$3,$4)").bind(batch).bind(task).bind(json!(expected)).bind(json!({"runtime":"rust-mixed-v1","fingerprint":fingerprint,"platforms":platforms,"auto_parent":parent.map(|p|json!({"workflow_id":p.workflow_id,"job_id":p.id,"generation":p.generation}))})).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO publish_batches(id,task_id,state,expected_targets,request_json,outcomes_json,cleanup_delivery_version) VALUES($1,$2,'active',$3,$4,'{}'::jsonb,2)").bind(batch).bind(task).bind(json!(expected)).bind(json!({"runtime":"rust-mixed-v1","fingerprint":fingerprint,"platforms":platforms,"auto_parent":parent.map(|p|json!({"workflow_id":p.workflow_id,"job_id":p.id,"generation":p.generation}))})).execute(&mut *tx).await?;
     // Shared original Bilibili admission validates P1/P2, file and ownership in
     // the SAME transaction. No commit or HTTP handoff until all targets exist.
     if let Some(mut bili) = bili {

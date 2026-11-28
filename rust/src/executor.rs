@@ -13,6 +13,52 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::{interval, sleep};
 use tracing::{error, info, warn};
 
+async fn drive_stage<T>(
+    stage: impl std::future::Future<Output = AppResult<T>>,
+    heartbeat: impl std::future::Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    tokio::select! {
+        result = stage => result,
+        result = heartbeat => result,
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn heartbeat_waiting_for_stage_lock_does_not_suspend_stage() {
+        let lock = tokio::sync::Mutex::new(());
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (waiting, ready) = tokio::sync::oneshot::channel();
+        let stage = async {
+            let guard = lock.lock().await;
+            entered.send(()).unwrap();
+            ready.await.unwrap();
+            tokio::task::yield_now().await;
+            drop(guard);
+            Ok(42)
+        };
+        let heartbeat = async {
+            started.await.unwrap();
+            waiting.send(()).unwrap();
+            let _guard = lock.lock().await;
+            std::future::pending::<AppResult<i32>>().await
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), drive_stage(stage, heartbeat)).await.unwrap().unwrap();
+        assert_eq!(result, 42);
+    }
+
+    #[tokio::test]
+    async fn lost_lease_cancels_stage() {
+        let result = drive_stage(std::future::pending::<AppResult<()>>(), async {
+            Err(AppError::Conflict("lease lost".into()))
+        }).await;
+        assert!(matches!(result, Err(AppError::Conflict(_))));
+    }
+}
+
 #[derive(Clone)]
 pub struct Executor {
     db: Database,
@@ -370,23 +416,20 @@ impl Executor {
                             Ok(StageOutcome::Skipped { reason: "media-only trial: retain output, no external submission".into() })
                         } else { self.execute(&job).await }
                     });
-                    let mut tick = interval(Duration::from_secs(30));
-                    let outcome = loop {
-                        tokio::select! {
-                            result=&mut future=>break result,
-                            _=tick.tick()=>{
-                                match self.scheduler.heartbeat(&job).await {
-                                    Ok(true)=>{},
-                                    Ok(false)=>{
-                                        break Err(AppError::Conflict("worker lease lost during stage".into()));
-                                    }
-                                    Err(e)=>{
-                                        warn!(error=%e,job_id=%job.id,"stage lease heartbeat failed");
-                                    }
-                                }
+                    // The heartbeat may wait on a row lock held by the stage.
+                    // Poll both futures concurrently; awaiting inside the tick
+                    // branch would suspend the transaction that must release it.
+                    let outcome = drive_stage(&mut future, async {
+                        let mut tick = interval(Duration::from_secs(30));
+                        loop {
+                            tick.tick().await;
+                            match self.scheduler.heartbeat(&job).await {
+                                Ok(true) => {},
+                                Ok(false) => return Err(AppError::Conflict("worker lease lost during stage".into())),
+                                Err(e) => warn!(error=%e,job_id=%job.id,"stage lease heartbeat failed"),
                             }
                         }
-                    };
+                    }).await;
                     // Release process/HTTP guards before recording terminal state.
                     drop(future);
                     if job.stage == Stage::Subtitle {
