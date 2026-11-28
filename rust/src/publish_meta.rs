@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 const MAX_META_BYTES: usize = 64 * 1024;
 const MAX_DESC_UNITS: usize = 1_800;
+const PROJECT_ATTRIBUTION: &str = "项目地址：https://github.com/kelriclink/videoroll";
 
 fn desc_units(s: &str) -> usize {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
@@ -75,27 +76,44 @@ fn title_with_uploader(title: &str, uploader: &str) -> String {
 fn source_description(body: &str, url: &str, uploader: &str) -> String {
     let url = url.trim();
     let uploader = uploader.trim();
-    let source = if !url.is_empty() {
-        let line = format!("原视频：{url}");
+    // Reserve the complete project URL before allocating description space.
+    let budget = MAX_DESC_UNITS - desc_units(PROJECT_ATTRIBUTION) - 1;
+    let attribution = if !url.is_empty() {
         let prefix = "博主：";
-        let available = MAX_DESC_UNITS.saturating_sub(desc_units(&line) + 1 + desc_units(prefix));
+        let line_budget = if uploader.is_empty() { budget } else { budget.saturating_sub(1 + desc_units(prefix) + 2) };
+        let line = clamp_desc_to(&format!("原视频：{url}"), line_budget);
+        let available = budget.saturating_sub(desc_units(&line) + 1 + desc_units(prefix));
         if uploader.is_empty() || available == 0 {
-            clamped_desc(&line)
+            line
         } else {
             format!("{line}\n{prefix}{}", clamp_desc_to(uploader, available))
         }
     } else if !uploader.is_empty() {
-        clamped_desc(&format!("博主：{uploader}"))
+        clamp_desc_to(&format!("博主：{uploader}"), budget)
     } else {
         String::new()
+    };
+    let source = if attribution.is_empty() {
+        PROJECT_ATTRIBUTION.to_owned()
+    } else {
+        format!("{attribution}\n{PROJECT_ATTRIBUTION}")
     };
     let body = body.trim();
     let lines = body.lines().collect::<Vec<_>>();
     let mut i = 0;
-    let mut removed = false;
+    // Recognize an existing generated author-only header as well.
+    let mut removed = lines.first().is_some_and(|line| line.trim().starts_with("博主："))
+        && lines.get(1).is_some_and(|line| line.trim()==PROJECT_ATTRIBUTION);
     while let Some(line) = lines.get(i) {
         let t = line.trim();
         if t.starts_with("原视频：") || t.starts_with("原视频:") {
+            removed = true;
+            i += 1;
+            continue;
+        }
+        if t == PROJECT_ATTRIBUTION
+            || t == "项目地址: https://github.com/kelriclink/videoroll"
+            || t == "项目地址:https://github.com/kelriclink/videoroll" {
             removed = true;
             i += 1;
             continue;
@@ -116,9 +134,6 @@ fn source_description(body: &str, url: &str, uploader: &str) -> String {
     } else {
         body.to_owned()
     };
-    if source.is_empty() {
-        return clamped_desc(&body);
-    }
     let avail = MAX_DESC_UNITS.saturating_sub(desc_units(&source) + 2);
     if body.is_empty() || avail == 0 {
         return source;
@@ -1123,7 +1138,16 @@ mod tests {
                 && title.chars().count() <= 80
         );
         let desc = meta["desc"].as_str().unwrap();
-        assert!(desc.starts_with(&format!("原视频：{url}\n博主：Some  Creator\n\n")));
+        assert!(desc.starts_with(&format!("原视频：{url}\n博主：Some  Creator\n{PROJECT_ATTRIBUTION}\n\n")));
+        assert_eq!(desc.matches(PROJECT_ATTRIBUTION).count(), 1);
+        assert_eq!(source_description(desc, url, "Some  Creator"), desc);
+        let long = source_description("正文", &"x".repeat(2500), &"博".repeat(2500));
+        assert!(desc_units(&long) <= MAX_DESC_UNITS);
+        assert!(long.contains(PROJECT_ATTRIBUTION));
+        assert!(long.contains("\n博主："));
+        assert_eq!(source_description("", "", ""), PROJECT_ATTRIBUTION);
+        let author_only=source_description("正文", "", "Creator");
+        assert_eq!(source_description(&author_only, "", "Creator"), author_only);
         assert_eq!(desc.matches("原视频：").count(), 1);
         assert!(desc_units(desc) <= MAX_DESC_UNITS);
         assert_eq!(meta["copyright"], 2);

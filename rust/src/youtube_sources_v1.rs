@@ -491,10 +491,9 @@ async fn scan_by_id(
     if let Some(n) = opts.limit {
         valid_limit(n)?;
     }
-    let source = load(state, id).await?;
-    if !source.enabled {
-        return Err(AppError::Invalid("source disabled".into()));
-    }
+    // Manual scans ignore the periodic enable switch, but still require
+    // an existing source and an exclusive scan lease.
+    load(state, id).await?;
     let (token, _) = sources::claim_scan(&state.db, id).await?;
     let result = sources::scan_claimed(
         &state.config,
@@ -531,7 +530,7 @@ async fn scan_by_source(
     .bind(request.source_id)
     .fetch_optional(&state.db.pool)
     .await?
-    .ok_or_else(|| AppError::Invalid("source not found or disabled".into()))?;
+    .ok_or_else(|| AppError::Invalid("source not found".into()))?;
     scan_by_id(
         &state,
         id,
@@ -552,10 +551,7 @@ async fn scan_start(
     if let Some(n) = opts.limit {
         valid_limit(n)?;
     }
-    let source = load(&state, id).await?;
-    if !source.enabled {
-        return Err(AppError::Invalid("source disabled".into()));
-    }
+    load(&state, id).await?;
     let (token, started) = sources::claim_scan(&state.db, id).await?;
     // Claim is durable before 202. A restart can recover after lease expiry;
     // the worker always checks its claim before writing any scan result.

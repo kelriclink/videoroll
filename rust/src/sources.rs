@@ -302,14 +302,14 @@ pub async fn claim_scan(
     source_id: Uuid,
 ) -> AppResult<(String, chrono::DateTime<chrono::Utc>)> {
     claim_scan_inner(db,source_id,true).await?
-        .ok_or_else(||AppError::Conflict("source is disabled or already being scanned".into()))
+        .ok_or_else(||AppError::Conflict("source is missing or already being scanned".into()))
 }
 async fn claim_scan_inner(db:&Database,source_id:Uuid,force:bool)->AppResult<Option<(String,chrono::DateTime<chrono::Utc>)>>{
     let token = Uuid::new_v4().to_string();
     let started = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
         "UPDATE youtube_sources SET scan_lock_owner=$1,scan_lock_until=now()+($4*interval '1 second'),last_scan_started_at=now(),last_scan_error=NULL,updated_at=now()
-         WHERE id=$2 AND enabled=true AND (scan_lock_until IS NULL OR scan_lock_until<now())
-         AND ($3 OR COALESCE(last_scan_finished_at,last_scan_started_at) IS NULL OR COALESCE(last_scan_finished_at,last_scan_started_at)+scan_interval_minutes*interval '1 minute'<=now())
+         WHERE id=$2 AND (scan_lock_until IS NULL OR scan_lock_until<now())
+         AND ($3 OR (enabled=true AND (COALESCE(last_scan_finished_at,last_scan_started_at) IS NULL OR COALESCE(last_scan_finished_at,last_scan_started_at)+scan_interval_minutes*interval '1 minute'<=now())))
          RETURNING last_scan_started_at"
     ).bind(&token).bind(source_id).bind(force).bind(scan_ttl()).fetch_optional(&db.pool).await?;
     Ok(started.map(|date|(token,date)))
@@ -533,6 +533,28 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn manual_scan_ignores_enabled_but_keeps_exclusive_lease() {
+        let Ok(url)=std::env::var("VIDEOROLL_TEST_SOURCE_SCAN_DB_URL") else {return};
+        let parsed=reqwest::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+        assert_eq!(parsed.path(),"/videoroll_test");
+        let db=Database::connect(&url).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE youtube_sources(id uuid PRIMARY KEY, enabled bool NOT NULL, scan_interval_minutes int NOT NULL DEFAULT 60, scan_lock_owner text, scan_lock_until timestamptz, last_scan_started_at timestamptz, last_scan_finished_at timestamptz, last_scan_error text, updated_at timestamptz NOT NULL DEFAULT now())").execute(&db.pool).await.unwrap();
+        let id=Uuid::new_v4();
+        sqlx::query("INSERT INTO youtube_sources(id,enabled,last_scan_finished_at) VALUES($1,false,now()-interval '2 hours')").bind(id).execute(&db.pool).await.unwrap();
+        assert!(claim_scan_inner(&db,id,false).await.unwrap().is_none());
+        assert!(claim_scan(&db,id).await.is_ok());
+        assert!(claim_scan(&db,id).await.is_err());
+        sqlx::query("UPDATE youtube_sources SET scan_lock_until=now()-interval '1 second' WHERE id=$1").bind(id).execute(&db.pool).await.unwrap();
+        assert!(claim_scan_inner(&db,id,false).await.unwrap().is_none());
+        assert!(claim_scan(&db,id).await.is_ok());
+        sqlx::query("UPDATE youtube_sources SET enabled=true,scan_lock_until=NULL,last_scan_finished_at=now() WHERE id=$1").bind(id).execute(&db.pool).await.unwrap();
+        assert!(claim_scan_inner(&db,id,false).await.unwrap().is_none());
+        assert!(claim_scan(&db,id).await.is_ok());
+        sqlx::query("UPDATE youtube_sources SET scan_lock_until=NULL,last_scan_finished_at=now()-interval '2 hours' WHERE id=$1").bind(id).execute(&db.pool).await.unwrap();
+        assert!(claim_scan_inner(&db,id,false).await.unwrap().is_some());
+    }
     #[test]
     fn metadata_source_scan_is_deduplicated_and_limited() {
         let lines = concat!(

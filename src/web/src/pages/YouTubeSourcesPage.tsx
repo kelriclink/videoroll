@@ -362,7 +362,7 @@ export default function YouTubeSourcesPage() {
                         value={rowLimit} onChange={(e) => updateDraft(source.id, { scan_limit: Math.max(1, parseInt(e.target.value || "20", 10) || 20) })} />
                     </label>
                     <div className="flex flex-col justify-center gap-2 text-sm">
-                      <label className="flex items-center gap-2"><input type="checkbox" checked={rowEnabled} onChange={(e) => updateDraft(source.id, { enabled: e.target.checked })} />启用</label>
+                      <label className="flex items-center gap-2"><input type="checkbox" checked={rowEnabled} onChange={(e) => updateDraft(source.id, { enabled: e.target.checked })} />启用定时扫描</label>
                       <label className="flex items-center gap-2"><input type="checkbox" checked={rowAutoProcess} onChange={(e) => updateDraft(source.id, { auto_process: e.target.checked })} />自动模式</label>
                     </div>
                   </div>
@@ -451,7 +451,7 @@ export default function YouTubeSourcesPage() {
                       <td className="py-3 pr-3">
                         <label className="flex items-center gap-2 text-xs text-slate-700">
                           <input type="checkbox" checked={rowEnabled} onChange={(e) => updateDraft(source.id, { enabled: e.target.checked })} />
-                          启用
+                          启用定时扫描
                         </label>
                         <div className="mt-2">
                           <div className="text-xs text-slate-500">间隔（分钟）</div>
@@ -528,7 +528,7 @@ export default function YouTubeSourcesPage() {
       </div>
 
       <div className="rounded border bg-white p-4 text-xs text-slate-600">
-        <div>后台会按每个订阅源自己的扫描间隔自动拉取新视频；新发现的视频会出现在“任务”页面的等待处理列表中。</div>
+        <div>启用定时扫描仅控制后台按间隔自动拉取；关闭后仍可点击“立即扫描”。新发现的视频会出现在“任务”页面的等待处理列表中。</div>
       </div>
     </div>
   );
