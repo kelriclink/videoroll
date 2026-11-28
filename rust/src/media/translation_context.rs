@@ -367,9 +367,9 @@ pub fn merge_context(base: &Value, update: &Value, batch: &[SubtitleCue], scene_
         rows.truncate(limit);
         out[kind] = json!(rows);
     }
-    let summary = field(update, "scene_summary", 800);
+    let summary = field(update, "scene_summary", 1500);
     let summary = if summary.is_empty() {
-        field(&update["recent_scene"], "summary", 800)
+        field(&update["recent_scene"], "summary", 1500)
     } else {
         summary
     };
@@ -378,33 +378,114 @@ pub fn merge_context(base: &Value, update: &Value, batch: &[SubtitleCue], scene_
     }
     out
 }
-pub fn bounded_context(memory: &Value) -> Value {
-    let mut v = memory.clone();
-    // Bound prompt independently from persisted memory. Prefer recent
-    // records, keeping complete JSON rather than truncating a JSON string.
-    for (key, n) in [("characters", 8), ("terminology", 16), ("ambiguities", 8)] {
-        if let Some(rows) = v[key].as_array_mut() {
-            if rows.len() > n {
-                rows.drain(..rows.len() - n);
+pub const UNKNOWN_CONTEXT_WINDOW: u64 = 32_768;
+pub const RUNNING_SUMMARY_CHARS: usize = 2_000;
+
+/// Estimate the actual message content (not a fixed serialized-memory size).
+/// The reserve covers output and chat framing; this is deliberately
+/// conservative and is not a provider-specific tokenizer.
+pub fn prompt_tokens(messages: &Value) -> u64 {
+    messages.as_array().into_iter().flatten()
+        .filter_map(|m| m["content"].as_str())
+        .map(|s| s.chars().count().max(s.len().div_ceil(2)) as u64)
+        .sum()
+}
+
+pub fn input_budget(window: u64, output: Option<u64>) -> u64 {
+    let output=output.map(|n|n.min(8192)).unwrap_or((window/4).clamp(512,8192));
+    window.saturating_sub(output).saturating_sub(512)
+}
+
+/// Retain all persisted records if the actual request fits. Under pressure,
+/// prioritize terms/names mentioned in the current subtitle, then summaries,
+/// then other records. Never mutate stored memory or remove hard constraints.
+pub fn fit_batch_context(context: &Value, batch: &[SubtitleCue], mut fits: impl FnMut(&Value)->bool) -> Value {
+    let mut full=context.clone();
+    let Some(ctx)=full.get_mut("context").and_then(Value::as_object_mut) else{return full};
+    if let Some(memory)=ctx.get_mut("memory") {
+        for (kind,cap) in [("characters",32),("terminology",64),("ambiguities",32)] {
+            if let Some(rows)=memory.get_mut(kind).and_then(Value::as_array_mut) {
+                rows.truncate(cap);
             }
         }
     }
-    while v.to_string().len() > 12000 {
-        let mut removed = false;
-        for key in ["characters", "ambiguities", "terminology"] {
-            if let Some(rows) = v[key].as_array_mut() {
-                if !rows.is_empty() {
-                    rows.remove(0);
-                    removed = true;
-                    break;
+    if fits(&full){return full;}
+    let mut selected=full.clone();
+    let ctx=selected["context"].as_object_mut().expect("checked object");
+    let memory=ctx.remove("memory");
+    let summary=ctx.remove("running_summary");
+    if !fits(&selected){return selected;}
+    let mut ranked=Vec::new();
+    if let Some(m)=memory.as_ref().filter(|v|v.is_object()) {
+        for (kind,field) in [("terminology","source"),("characters","name"),("ambiguities","term")]{
+            for (index,row) in m[kind].as_array().into_iter().flatten().enumerate(){
+                let relevant=batch.iter().any(|cue| {
+                    mentions(&cue.text,row[field].as_str().unwrap_or(""))
+                    || row["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                        .any(|alias|mentions(&cue.text,alias))
+                });
+                ranked.push((!relevant,index,kind,row.clone()));
+            }
+        }
+        ranked.sort_by_key(|(unrelated,index,_,_)|(*unrelated,std::cmp::Reverse(*index)));
+        selected["context"]["memory"]=json!({"version":m["version"],"characters":[],"terminology":[],"ambiguities":[]});
+        if !fits(&selected){selected["context"].as_object_mut().unwrap().remove("memory");}
+    }
+    fn add_record(selected:&mut Value,kind:&str,row:&Value,fits:&mut impl FnMut(&Value)->bool){
+        let mut trial=selected.clone();
+        if !trial["context"]["memory"].is_object(){trial["context"]["memory"]=json!({});}
+        if !trial["context"]["memory"][kind].is_array(){trial["context"]["memory"][kind]=json!([]);}
+        trial["context"]["memory"][kind].as_array_mut().unwrap().push(row.clone());
+        if fits(&trial){*selected=trial;}
+    }
+    for (_,_,kind,row) in ranked.iter().filter(|v|!v.0) {
+        add_record(&mut selected,kind,row,&mut fits);
+    }
+    // Keep the entire summary whenever possible. For exceptionally small
+    // windows, shorten only its text on a Unicode character boundary.
+    fn add_text(selected:&mut Value,path:&[&str],text:&str,fits:&mut impl FnMut(&Value)->bool){
+        let chars=text.chars().collect::<Vec<_>>();
+        let mut low=0;let mut high=chars.len();
+        while low<high {
+            let n=(low+high).div_ceil(2);
+            let mut trial=selected.clone();
+            let mut node=&mut trial;
+            for key in path {node=&mut node[*key];}
+            *node=json!(chars[..n].iter().collect::<String>());
+            if fits(&trial){low=n;}else{high=n-1;}
+        }
+        if low>0 {
+            let mut node=selected;
+            for key in path {node=&mut node[*key];}
+            *node=json!(chars[..low].iter().collect::<String>());
+        }
+    }
+    if let Some(s)=summary.as_ref().and_then(Value::as_str){
+        add_text(&mut selected,&["context","running_summary"],s,&mut fits);
+    }
+    if let Some(m)=memory.as_ref().filter(|v|v.is_object()){
+        if let Some(scene)=m.get("recent_scene").filter(|v|v.is_object()){
+            let mut trial=selected.clone();
+            trial["context"]["memory"]["recent_scene"]=scene.clone();
+            if fits(&trial){selected=trial;}else if let Some(s)=scene["summary"].as_str(){
+                let mut trial=selected.clone();
+                trial["context"]["memory"]["recent_scene"]=json!({"scene_id":scene["scene_id"]});
+                if fits(&trial){
+                    add_text(&mut trial,&["context","memory","recent_scene","summary"],s,&mut fits);
+                    selected=trial;
                 }
             }
         }
-        if !removed {
-            break;
+        for key in ["topic","style_notes"] {
+            if let Some(s)=m[key].as_str(){
+                add_text(&mut selected,&["context","memory",key],s,&mut fits);
+            }
         }
     }
-    v
+    for (_,_,kind,row) in ranked.iter().filter(|v|v.0){
+        add_record(&mut selected,kind,row,&mut fits);
+    }
+    selected
 }
 
 pub async fn remember(
@@ -493,6 +574,46 @@ mod tests {
             2,
         );
         assert_eq!(next["characters"][0]["target_name"], "爱丽丝");
+    }
+    fn large_context_fixture() -> Value {
+        let rows=|kind:&str,n:usize| (0..n).map(|i| {
+            let name=format!("{kind}{i}");
+            match kind {
+                "person"=>json!({"name":name,"aliases":[],"notes":"说明".repeat(50)}),
+                "term"=>json!({"source":name,"target":format!("术语{i}"),"meaning":"含义".repeat(50)}),
+                _=>json!({"term":name,"resolution":"消歧".repeat(50)}),
+            }
+        }).collect::<Vec<_>>();
+        json!({"context":{"memory":{"version":1,"characters":rows("person",32),"terminology":rows("term",64),"ambiguities":rows("ambiguity",32),"recent_scene":{"scene_id":1,"summary":"场".repeat(1500)}},"running_summary":"总".repeat(2000)},"translation_constraints":[{"source":"term0","target":"固定译名","mode":"hard"}]})
+    }
+    #[test]
+    fn large_window_sends_all_memory_and_unicode_summaries() {
+        let full=large_context_fixture();
+        let batch=vec![cue(0,1000,"term0 person0 ambiguity0")];
+        let selected=fit_batch_context(&full,&batch,|ctx|prompt_tokens(&json!([{"content":ctx.to_string()}]))<=input_budget(128_000,Some(8192)));
+        assert_eq!(selected,full);
+        assert!(selected.to_string().len()>12000);
+        let merged=merge_context(&Value::Null,&json!({"scene_summary":"场".repeat(1600)}),&batch,1);
+        assert_eq!(merged["recent_scene"]["summary"].as_str().unwrap().chars().count(),1500);
+        assert_eq!(RUNNING_SUMMARY_CHARS,2000);
+    }
+    #[test]
+    fn tight_window_keeps_old_relevant_records_and_hard_constraints() {
+        let full=large_context_fixture();
+        let before=full.clone();
+        let batch=vec![cue(0,1000,"term0 person0 ambiguity0")];
+        let budget=input_budget(4096,Some(1024));
+        let cost=|ctx:&Value|prompt_tokens(&json!([{"content":ctx.to_string()}]));
+        let selected=fit_batch_context(&full,&batch,|ctx|cost(ctx)<=budget);
+        assert!(cost(&selected)<=budget);
+        for (kind,field,name) in [("terminology","source","term0"),("characters","name","person0"),("ambiguities","term","ambiguity0")] {
+            assert!(selected["context"]["memory"][kind].as_array().unwrap().iter().any(|row|row[field]==name));
+        }
+        assert_eq!(selected["translation_constraints"],full["translation_constraints"]);
+        assert_eq!(full,before);
+        let minimal=fit_batch_context(&full,&batch,|_|false);
+        assert!(minimal["context"].get("memory").is_none());
+        assert_eq!(minimal["translation_constraints"],full["translation_constraints"]);
     }
     #[test]
     fn scene_pause_boundary_and_context() {
