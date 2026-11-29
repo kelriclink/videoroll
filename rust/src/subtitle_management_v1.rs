@@ -27,10 +27,35 @@ fn default_profile() -> Value {
         "translate_enable_summary":true,"bilingual":false,
         "auto_publish":true,"auto_publish_platforms":[],
         "publish_typeid_mode":"ai_summary","publish_title_prefix":"【熟肉】",
-        "auto_dub_p2":false,"auto_dub_p2_prefix":"【中配】",
+        "auto_dub_p2":false,"auto_dub_p2_prefix":"【熟肉/中配】",
         "publish_translate_title":true,"publish_use_youtube_cover":true,
         "publish_enable_reprint":true
     })
+}
+pub(crate) const DEFAULT_SHARED_DUB_PREFIX:&str="【熟肉/中配】";
+// Retain the original field name for the existing settings API.
+pub(crate) fn shared_dub_prefix(profile:&Value)->String{
+    let raw=profile["auto_dub_p2_prefix"].as_str().unwrap_or("").trim();
+    if matches!(raw,""|"【中配】"|"中配"|"【熟肉&中配】"|"熟肉&中配"){
+        return DEFAULT_SHARED_DUB_PREFIX.into();
+    }
+    let marker=raw.strip_prefix('【').and_then(|s|s.strip_suffix('】')).unwrap_or(raw).trim();
+    if marker.is_empty() || marker.chars().count()>28 || marker.chars().any(|c|c.is_control()||matches!(c,'【'|'】'|'\\')){
+        return DEFAULT_SHARED_DUB_PREFIX.into();
+    }
+    format!("【{marker}】")
+}
+pub(crate) fn shared_dub_title(title:&str,original_prefix:&str,shared:&str,dubbed:bool)->String{
+    let mut base=title.trim();
+    let prefixes=[shared,original_prefix,"【熟肉/中配】","【熟肉&中配】","【熟肉】","【中配】"];
+    loop{
+        let stripped=prefixes.iter().filter(|p|!p.is_empty()).find_map(|p|base.strip_prefix(*p));
+        match stripped{Some(rest)=>base=rest.trim_start(),None=>break}
+    }
+    let base=if base.is_empty(){"视频"}else{base};
+    let suffix=if dubbed && !base.ends_with("（中文配音）"){"（中文配音）"}else{""};
+    let limit=80usize.saturating_sub(shared.chars().count()+suffix.chars().count());
+    format!("{shared}{}{suffix}",base.chars().take(limit).collect::<String>())
 }
 pub(crate) fn normalized_profile(raw: &Value) -> Value {
     let mut baseline = default_profile();
@@ -44,6 +69,7 @@ pub(crate) fn normalized_profile(raw: &Value) -> Value {
             }
         }
     }
+    out.insert("auto_dub_p2_prefix".into(),json!(shared_dub_prefix(raw)));
     // Keep legacy Python's view normalization for common stored values.
     let valid_formats = out
         .get("formats")
@@ -350,6 +376,7 @@ async fn profile_put(
         merged.insert("youtube_subtitle_mode".into(),json!(mode));
     }
     let normalized = normalized_profile(&Value::Object(merged.clone()));
+    merged.insert("auto_dub_p2_prefix".into(),normalized["auto_dub_p2_prefix"].clone());
     let model_changed=update.contains_key("translate_model_provider_id")||update.contains_key("translate_model_id");
     let enables_openai=normalized["translate_enabled"]==true && normalized["translate_provider"]=="openai"
         && (update.contains_key("translate_enabled")||update.contains_key("translate_provider"));
@@ -671,6 +698,16 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_dub_title_prefix_and_old_settings_compat(){
+        assert_eq!(shared_dub_prefix(&json!({"auto_dub_p2_prefix":"【中配】"})),DEFAULT_SHARED_DUB_PREFIX);
+        assert_eq!(shared_dub_prefix(&json!({"auto_dub_p2_prefix":"【熟肉/中配】"})),DEFAULT_SHARED_DUB_PREFIX);
+        assert_eq!(normalized_profile(&json!({}))["auto_dub_p2_prefix"],DEFAULT_SHARED_DUB_PREFIX);
+        assert_eq!(shared_dub_prefix(&json!({"auto_dub_p2_prefix":"译制/配音"})),"【译制/配音】");
+        assert_eq!(shared_dub_title("【熟肉】【熟肉&中配】示例","【熟肉】",DEFAULT_SHARED_DUB_PREFIX,false),"【熟肉/中配】示例");
+        assert_eq!(shared_dub_title("【熟肉/中配】示例","【熟肉】",DEFAULT_SHARED_DUB_PREFIX,true),"【熟肉/中配】示例（中文配音）");
+        assert_eq!(shared_dub_title(&"字".repeat(100),"",DEFAULT_SHARED_DUB_PREFIX,true).chars().count(),80);
+    }
     #[tokio::test]
     async fn legacy_auto_runtime_profile_real_postgres(){
         use crate::{Database,Config,domain::{Stage,WorkItem},media::{asr,dubbing,ffmpeg}};

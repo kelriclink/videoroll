@@ -106,7 +106,12 @@ pub(crate) async fn queue_after_dubbing(
     let key:String=sqlx::query_scalar("SELECT r.output_video_key FROM vr2_dubbing_runs r JOIN vr2_jobs j ON j.id=r.job_id AND j.stage='dubbing' AND j.state='succeeded' JOIN assets a ON a.task_id=r.task_id AND a.storage_key=r.output_video_key AND a.kind::text='video_dubbed' JOIN storage_objects o ON o.storage_key=a.storage_key AND o.state='live' WHERE r.job_id=$1 AND r.task_id=$2 AND r.model_status='succeeded' AND r.source_video_key=(SELECT storage_key FROM assets WHERE task_id=$2 AND kind::text='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1) AND (r.source_srt_key=(SELECT storage_key FROM assets WHERE task_id=$2 AND kind::text='subtitle_srt' ORDER BY created_at DESC,id DESC LIMIT 1) OR (r.source_srt_key='' AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.configuration->'parallel_echo'='true'::jsonb)))").bind(dub).bind(task).fetch_one(&mut **tx).await?;
     if !crate::storage::task_asset_key(task,&key){return Err(AppError::Conflict("P2 output belongs to another task".into()));}
     let main=receipt.pointer("/submitted_meta/title").and_then(Value::as_str).unwrap_or("已发布视频").trim();
-    let title:String=format!("【中配】{}",main.strip_prefix("【熟肉】").unwrap_or(main)).chars().filter(|c|!c.is_control()).take(80).collect();
+    let title=if let Some(shared)=receipt["shared_dub_title_prefix"].as_str(){
+        crate::subtitle_management_v1::shared_dub_title(main,receipt["original_title_prefix"].as_str().unwrap_or("【熟肉】"),shared,true)
+    }else{
+        // Existing receipts created before the policy retain historical semantics.
+        format!("【中配】{}",main.strip_prefix("【熟肉】").unwrap_or(main)).chars().filter(|c|!c.is_control()).take(80).collect()
+    };
     let changed=sqlx::query("UPDATE operation_inbox SET p2_dubbing_job_id=$3,p2_aid=$4,p2_output_video_key=$5,p2_title=$6,p2_state='queued',p2_attempt=1,p2_created_at=now(),updated_at=now() WHERE id=$1 AND task_id=$2 AND stage='publish' AND runtime_engine='rust-v2' AND p2_state IS NULL").bind(publish).bind(task).bind(dub).bind(aid).bind(&key).bind(title).execute(&mut **tx).await?.rows_affected();
     if changed!=1{return Err(AppError::Conflict("P2 append admission lost".into()));}
     sqlx::query("INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role) VALUES($1,$2,$3,'p2_video') ON CONFLICT DO NOTHING").bind(key).bind(OWNER).bind(publish).execute(&mut **tx).await?;
@@ -520,8 +525,24 @@ async fn process(
     // No network call until the transition is durably committed; any crash
     // after this point is unknown and must not be replayed automatically.
     update(db, row.publish_job_id, "submitting", None, None, None).await?;
+    let mut edit_owner=current.clone();
+    // Only new native receipts carry this explicit policy. Historical or
+    // explicitly named manual P2s are not renamed during recovery.
+    if historical.is_none(){
+        let receipt:Option<Value>=sqlx::query_scalar("SELECT result FROM vr2_jobs WHERE id=$1 AND task_id=$2 AND stage='publish' AND state='succeeded'")
+            .bind(row.publish_job_id).bind(row.task_id).fetch_optional(&db.pool).await?.flatten();
+        if let Some(receipt)=receipt{
+            if let Some(shared)=receipt["shared_dub_title_prefix"].as_str().filter(|p|!p.is_empty()&&row.title.starts_with(p)){
+                let original=receipt["original_title_prefix"].as_str().unwrap_or("【熟肉】");
+                let main=current.pointer("/archive/title").and_then(Value::as_str).unwrap_or("");
+                let p1=current.pointer("/videos/0/title").and_then(Value::as_str).filter(|s|!s.is_empty()).unwrap_or(main);
+                edit_owner["archive"]["title"]=json!(crate::subtitle_management_v1::shared_dub_title(main,original,shared,false));
+                edit_owner["videos"][0]["title"]=json!(crate::subtitle_management_v1::shared_dub_title(p1,original,shared,false));
+            }
+        }
+    }
     if let Err(error) = client
-        .edit(&current, row.aid, &filename, cid, &row.title)
+        .edit(&edit_owner, row.aid, &filename, cid, &row.title)
         .await
     {
         crate::bilibili::append_rate_limit(db, false, row.attempt, &error).await;

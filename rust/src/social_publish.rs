@@ -1409,60 +1409,16 @@ pub(crate) async fn automatic(
                 .as_str()
                 .unwrap_or("【熟肉】")
                 .trim();
-            let raw = profile["auto_dub_p2_prefix"]
-                .as_str()
-                .unwrap_or("【中配】")
-                .trim();
-            let marker = if raw.is_empty() {
-                "中配"
-            } else {
-                raw.strip_prefix('【')
-                    .and_then(|v| v.strip_suffix('】'))
-                    .unwrap_or(raw)
-                    .trim()
-            };
-            if marker.is_empty()
-                || marker.chars().count() > 20
-                || marker
-                    .chars()
-                    .any(|c| c.is_control() || matches!(c, '【' | '】' | '/' | '\\'))
-            {
-                return Err(AppError::Invalid("invalid P2 title prefix".into()));
-            }
-            let stripped = if p1_prefix.is_empty() {
-                main
-            } else {
-                main.strip_prefix(p1_prefix).unwrap_or(main).trim_start()
-            };
-            let p2 = format!(
-                "【{marker}】{}",
-                if stripped.is_empty() {
-                    "中文配音"
-                } else {
-                    stripped
-                }
-            );
-            let combined = if main.starts_with("【熟肉&中配】") {
-                main.to_owned()
-            } else {
-                let original = if !p1_prefix.is_empty() && main.starts_with(p1_prefix) {
-                    stripped
-                } else {
-                    main.strip_prefix("【熟肉】").unwrap_or(main).trim_start()
-                };
-                format!("【熟肉&中配】{original}")
-            };
-            let title = if combined.chars().count() > 80 {
-                format!("{}…", combined.chars().take(79).collect::<String>())
-            } else {
-                combined
-            };
+            let shared=crate::subtitle_management_v1::shared_dub_prefix(&profile);
+            let title=crate::subtitle_management_v1::shared_dub_title(main,p1_prefix,&shared,false);
+            let p1=title.clone();
+            let p2=crate::subtitle_management_v1::shared_dub_title(main,p1_prefix,&shared,true);
             platform_meta
                 .get_mut("bilibili")
                 .ok_or_else(|| AppError::Conflict("Bilibili metadata missing".into()))?["title"] =
                 json!(title);
             parts = Some(vec![
-                json!({"video":{"type":"storage","key":video},"title":main.chars().take(80).collect::<String>()}),
+                json!({"video":{"type":"storage","key":video},"title":p1}),
                 json!({"video":{"type":"storage","key":dub},"title":p2.chars().take(80).collect::<String>()}),
             ]);
         }

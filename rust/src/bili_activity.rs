@@ -545,7 +545,7 @@ pub(crate) async fn auto_select(db:&Database,config:&Config,member:&Client,origi
     let mut candidates=BTreeMap::new();
     let mut order=Vec::new();
     let mut discovery_errors=Vec::new();
-    let title=meta.title.trim_start_matches("【熟肉&中配】").trim_start_matches("【熟肉】").trim_start_matches("【中配】");
+    let title=meta.title.trim_start_matches("【熟肉/中配】").trim_start_matches("【熟肉&中配】").trim_start_matches("【熟肉】").trim_start_matches("【中配】");
     let mut terms=HashSet::new();
     let terms=std::iter::once(bounded(title,25)).chain(meta.tags.iter().map(|s|bounded(s,80))).filter(|s|!s.is_empty()&&!s.eq_ignore_ascii_case("videoroll")&&s!="视频分享").take(4).filter(|s|terms.insert(s.clone())).collect::<Vec<_>>();
     // Bounded concurrency, deterministic discovery order, no extra requests.

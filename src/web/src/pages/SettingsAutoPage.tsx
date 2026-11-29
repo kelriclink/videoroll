@@ -107,7 +107,7 @@ function autoProfileSnapshotFromServer(profile: AutoProfile, enabledPlatforms: P
     publishTranslateTitle: Boolean(profile.publish_translate_title),
     publishTitlePrefix: (profile.publish_title_prefix ?? "【熟肉】").trim() || "【熟肉】",
     autoDubP2: Boolean(profile.auto_dub_p2),
-    autoDubP2Prefix: (profile.auto_dub_p2_prefix ?? "【中配】").trim() || "【中配】",
+    autoDubP2Prefix: (profile.auto_dub_p2_prefix ?? "【熟肉/中配】").trim() || "【熟肉/中配】",
     publishUseYouTubeCover: Boolean(profile.publish_use_youtube_cover),
     publishEnableReprint: Boolean(profile.publish_enable_reprint),
   });
@@ -157,7 +157,7 @@ export default function SettingsAutoPage() {
   const [publishTranslateTitle, setPublishTranslateTitle] = useState(true);
   const [publishTitlePrefix, setPublishTitlePrefix] = useState("【熟肉】");
   const [autoDubP2, setAutoDubP2] = useState(false);
-  const [autoDubP2Prefix, setAutoDubP2Prefix] = useState("【中配】");
+  const [autoDubP2Prefix, setAutoDubP2Prefix] = useState("【熟肉/中配】");
   const [publishUseYouTubeCover, setPublishUseYouTubeCover] = useState(true);
   const [publishEnableReprint, setPublishEnableReprint] = useState(true);
 
@@ -212,7 +212,7 @@ export default function SettingsAutoPage() {
       setPublishTranslateTitle(Boolean(profile.publish_translate_title));
       setPublishTitlePrefix((profile.publish_title_prefix ?? "【熟肉】").trim() || "【熟肉】");
       setAutoDubP2(Boolean(profile.auto_dub_p2));
-      setAutoDubP2Prefix((profile.auto_dub_p2_prefix ?? "【中配】").trim() || "【中配】");
+      setAutoDubP2Prefix((profile.auto_dub_p2_prefix ?? "【熟肉/中配】").trim() || "【熟肉/中配】");
       setPublishUseYouTubeCover(Boolean(profile.publish_use_youtube_cover));
       setPublishEnableReprint(Boolean(profile.publish_enable_reprint));
       savedSnapshotRef.current = autoProfileSnapshotFromServer(profile, enabledPlatformIds);
@@ -263,7 +263,7 @@ export default function SettingsAutoPage() {
     publishTranslateTitle,
     publishTitlePrefix: publishTitlePrefix.trim() || "【熟肉】",
     autoDubP2,
-    autoDubP2Prefix: autoDubP2Prefix.trim() || "【中配】",
+    autoDubP2Prefix: autoDubP2Prefix.trim() || "【熟肉/中配】",
     publishUseYouTubeCover,
     publishEnableReprint,
   });
@@ -329,7 +329,7 @@ export default function SettingsAutoPage() {
           publish_typeid_mode: publishTypeidMode,
           publish_title_prefix: publishTitlePrefix,
           auto_dub_p2: autoDubP2,
-          auto_dub_p2_prefix: autoDubP2Prefix.trim() || "【中配】",
+          auto_dub_p2_prefix: autoDubP2Prefix.trim() || "【熟肉/中配】",
           publish_translate_title: publishTranslateTitle,
           publish_use_youtube_cover: publishUseYouTubeCover,
           publish_enable_reprint: publishEnableReprint,
@@ -385,7 +385,7 @@ export default function SettingsAutoPage() {
     setPublishTranslateTitle(true);
     setPublishTitlePrefix("【熟肉】");
     setAutoDubP2(false);
-    setAutoDubP2Prefix("【中配】");
+    setAutoDubP2Prefix("【熟肉/中配】");
     setPublishUseYouTubeCover(true);
     setPublishEnableReprint(true);
   }
@@ -822,15 +822,15 @@ export default function SettingsAutoPage() {
               将中文配音加入自动处理流程（使用当前配音后端，独立于自动投稿）
             </label>
             <label className="block">
-              <span className="mb-1 block text-xs text-slate-600">配音 P2 标题前缀（仅改变 P2 分 P 标题）</span>
+              <span className="mb-1 block text-xs text-slate-600">双分 P 共同标题前缀（P1 / P2）</span>
               <input className="w-full rounded border px-3 py-2 text-sm" value={autoDubP2Prefix}
-                onChange={(e) => setAutoDubP2Prefix(e.target.value)} placeholder="【中配】"
+                onChange={(e) => setAutoDubP2Prefix(e.target.value)} placeholder="【熟肉/中配】"
                 disabled={!autoDubP2} maxLength={30} />
             </label>
             <p className="text-xs text-slate-600">
               默认关闭。开启后自动处理会生成中文配音，关闭自动投稿或不选择 B站也不影响配音。
-              若随后自动投稿到 B站，P1/P2 可一次投稿双分 P，稿件总标题使用【熟肉&中配】前缀；
-              分 P 标题保留各自前缀。配音失败则暂停，不提前投稿 P1。
+              若自动投稿到 B站，P1、P2 及稿件总标题均使用此共同前缀。
+              若 P1 先发布，则在 P2 成功追加时同步更新标题；配音失败时保留原 P1 标题。
             </p>
           </div>
           <div className="mt-2 text-xs text-slate-500">

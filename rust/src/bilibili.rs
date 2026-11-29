@@ -434,7 +434,7 @@ pub async fn archive_spec(
             crate::publish_meta::normalized(value)?
         }
     };
-    let meta: ArchiveMeta = serde_json::from_value(draft)
+    let mut meta: ArchiveMeta = serde_json::from_value(draft)
         .map_err(|_| AppError::Invalid("Bilibili metadata schema invalid".into()))?;
     meta.validate()?;
     let p1 = latest_asset_key(db, job.task_id, "video_final")
@@ -488,12 +488,15 @@ pub async fn archive_spec(
                     .into(),
             ));
         }
-        let p2_title = profile
-            .pointer("/publish/bilibili_p2_title")
-            .and_then(Value::as_str)
-            .unwrap_or("中文配音版")
-            .to_string();
-        parts.push((p2, p2_title));
+        let auto=auto.as_ref().cloned().unwrap_or_default();
+        let shared=crate::subtitle_management_v1::shared_dub_prefix(&auto);
+        let original=auto["publish_title_prefix"].as_str().unwrap_or("【熟肉】");
+        let main=crate::subtitle_management_v1::shared_dub_title(&meta.title,original,&shared,false);
+        let p2_title=crate::subtitle_management_v1::shared_dub_title(
+            profile.pointer("/publish/bilibili_p2_title").and_then(Value::as_str).unwrap_or(&meta.title),original,&shared,true);
+        meta.title=main.clone();
+        parts[0].1=main;
+        parts.push((p2,p2_title));
     }
     validate_assets(&parts)?;
     Ok((meta, parts))
@@ -1593,6 +1596,11 @@ pub async fn publish(
         ));
     }
     let (mut meta, parts) = archive_spec(db, job, config, registry).await?;
+    // Pin the title policy on this new P1 receipt. An append may occur
+    // minutes later, after the settings have changed.
+    let auto_title_policy=crate::settings::effective(db,"subtitle.auto_profile").await?;
+    let workflow_title_policy:Value=sqlx::query_scalar("SELECT configuration FROM vr2_workflows WHERE id=$1").bind(job.workflow_id).fetch_one(&db.pool).await?;
+    let late_title_policy=parts.len()==1 && (workflow_title_policy["parallel_youdub"]==true || workflow_title_policy["parallel_echo"]==true);
     let direct: Option<Value> = sqlx::query_scalar(
         "SELECT configuration->'bilibili_direct_v1' FROM vr2_workflows WHERE id=$1",
     )
@@ -1853,6 +1861,10 @@ pub async fn publish(
     // tags and cover. This is not the pre-upload draft.
     receipt["submitted_meta"] = serde_json::to_value(&meta)
         .map_err(|_| AppError::Invalid("final metadata serialization failed".into()))?;
+    if late_title_policy{
+        receipt["shared_dub_title_prefix"]=json!(crate::subtitle_management_v1::shared_dub_prefix(&auto_title_policy));
+        receipt["original_title_prefix"]=json!(auto_title_policy["publish_title_prefix"].as_str().unwrap_or("【熟肉】"));
+    }
     activity_audit["submitted_topic_id"]=json!(meta.topic_id);
     activity_audit["submitted_mission_id"]=json!(meta.mission_id);
     activity_audit["submitted_tags"]=json!(meta.tags);
