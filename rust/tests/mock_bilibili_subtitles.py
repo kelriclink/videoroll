@@ -38,8 +38,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,{"code":0,"data":{
                     "archive":{"aid":int(aid),"title":"Original translated title",
                        "copyright":2,"tid":171,"tag":"electronics","desc":"Original source",
-                       "topic_id":121,"mission_id":987},
-                    "videos":[{"cid":41001,"filename":"p1_video","title":"P1 original","desc":"P1"}]
+                       "topic_id":121,"mission_id":987,
+                       "recreate":{"auth":1,"editable":1,"switch":-1},
+                       "human_type2":{"id":0,"name":""}},
+                    "subtitle":{"allow":False,"lan":"","draft_list":None},
+                    "no_disturbance":0,"act_reserve_create":False,
+                    "videos":[{"cid":41001,"filename":"p1_video","title":"P1 original","desc":"P1"}]+(
+                        [{"cid":41002,"filename":"mock_p2_file","title":"【中配】Mock P2","desc":""}]
+                        if aid=="34001" and COUNTS["p2_edit"] else [])
                 }})
         if u.path=="/preupload":
             return self.reply(400,{"OK":0,"message":"No real UPOS in mock"})
@@ -69,6 +75,10 @@ class Handler(BaseHTTPRequestHandler):
                 assert fields["tid"]==171
                 assert fields["tag"]=="electronics"
                 assert fields["topic_id"]==121 and fields["mission_id"]==987
+                assert fields["recreate"]==-1 and fields["web_os"]==1
+                assert "human_type2" not in fields and "limited_free" not in fields
+                assert fields["subtitle"]=={"open":1,"lan":""}
+                assert fields["act_reserve_create"]==0 and fields["no_disturbance"]==0
                 assert fields["videos"]==[
                     {"cid":41001,"filename":"p1_video","title":"P1 original","desc":"P1"},
                     {"cid":41002,"filename":"mock_p2_file","title":"【中配】Mock P2","desc":""}]

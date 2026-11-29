@@ -55,6 +55,15 @@ enum Command {
     },
     /// Process at most one independently scheduled published-P1/P2 append.
     P2Tick,
+    /// Explicitly resume one unknown P2 using its original upload receipt.
+    P2ResumeUploaded {
+        #[arg(long)]
+        publish_job_id: uuid::Uuid,
+        #[arg(long)]
+        p1_cid:i64,
+        #[arg(long)]
+        p2_cid:i64,
+    },
     /// Process one durable SAU social publication intent and reconcile receipts.
     SocialTick,
     /// Settle due native publish batch events, without running any external publisher.
@@ -523,6 +532,10 @@ async fn main() -> anyhow::Result<()> {
             let storage = AssetRegistry::new(db.clone(), config.storage_root.clone());
             let processed = videoroll_v2::bili_subtitles::tick(&config, &db, &storage).await?;
             tracing::info!(processed, "native subtitle sync tick finished");
+        }
+        Command::P2ResumeUploaded {publish_job_id,p1_cid,p2_cid}=>{
+            let result=videoroll_v2::bili_p2::resume_uploaded(&config,&db,publish_job_id,p1_cid,p2_cid).await?;
+            println!("{}",serde_json::to_string_pretty(&result)?);
         }
         Command::P2Tick => {
             let store = AssetRegistry::new(db.clone(), config.storage_root.clone());

@@ -1339,6 +1339,50 @@ fn append_p2_payload(
     if body.get("tid").and_then(Value::as_i64).unwrap_or(0) <= 0 {
         return Err(AppError::Conflict("owner archive has invalid tid".into()));
     }
+    // Creator-center reads and edit writes are distinct contracts.
+    // See docs/creativecenter/upload.md#编辑视频稿件web in the archived
+    // bilibili-API-collect. Never send read-side objects as scalar fields.
+    let recreate = archive.get("recreate").filter(|v|!v.is_null());
+    let recreate = match recreate {
+        Some(v) => v.as_i64().or_else(||v.get("switch").and_then(Value::as_i64))
+            .filter(|v|matches!(v,-1|1))
+            .ok_or_else(||AppError::Conflict("owner recreate value is not an editable switch".into()))?,
+        None => -1,
+    };
+    body.insert("recreate".into(),json!(recreate));
+    if let Some(v)=archive.get("human_type2").filter(|v|!v.is_null()){
+        let id=v.as_i64().or_else(||v.get("id").and_then(Value::as_i64))
+            .filter(|id|*id>=0).ok_or_else(||AppError::Conflict("invalid owner human_type2".into()))?;
+        if id>0 {body.insert("human_type2".into(),json!(id));}
+        else {body.remove("human_type2");}
+    }
+    // These are siblings of archive in the actual author-side response.
+    for (key,default) in [("act_reserve_create",0),("no_disturbance",0)]{
+        let raw=owner.get(key).filter(|v|!v.is_null()).or_else(||archive.get(key).filter(|v|!v.is_null()));
+        let flag=match raw {
+            Some(v)=>v.as_i64().or_else(||v.as_bool().map(i64::from)).filter(|n|matches!(n,0|1))
+                .ok_or_else(||AppError::Conflict(format!("invalid owner {key} flag")))?,
+            None=>default,
+        };
+        body.insert(key.into(),json!(flag));
+    }
+    let subtitle=owner.get("subtitle").filter(|v|!v.is_null()).or_else(||archive.get("subtitle").filter(|v|!v.is_null()));
+    let (open,lan)=match subtitle {
+        Some(v)=>{
+            let open=v.get("open").and_then(Value::as_i64)
+                .or_else(||v.get("allow").and_then(Value::as_bool).map(|allow|if allow{0}else{1}))
+                .filter(|n|matches!(n,0|1)).ok_or_else(||AppError::Conflict("invalid owner subtitle setting".into()))?;
+            let lan=v.get("lan").and_then(Value::as_str).unwrap_or("");
+            (open,lan)
+        },
+        None=>(0,""),
+    };
+    body.insert("subtitle".into(),json!({"open":open,"lan":lan}));
+    body.insert("web_os".into(),json!(1));
+    for (key,default) in [("desc_format_id",json!(9999)),("dynamic",json!("")),("interactive",json!(0)),("no_reprint",json!(1))]{
+        body.entry(key.to_owned()).or_insert(default);
+    }
+    // Preserve documented metadata; do not copy author-only response fields.
     let p1_title = part
         .get("title")
         .and_then(Value::as_str)
@@ -1460,7 +1504,11 @@ impl NativeP2Client {
         if archive.get("aid").and_then(Value::as_i64) != Some(aid) || !videos.is_array() {
             return Err(AppError::Conflict("owner archive identity mismatch".into()));
         }
-        Ok(json!({"archive":archive,"videos":videos}))
+        // Preserve the editable controls which live outside archive.
+        let data=&value["data"];
+        Ok(json!({"archive":archive,"videos":videos,
+            "subtitle":data.get("subtitle"),"no_disturbance":data.get("no_disturbance"),
+            "act_reserve_create":data.get("act_reserve_create")}))
     }
     pub(crate) async fn upload(&self, path: &Path) -> AppResult<(String, i64)> {
         // A local mock creator center must never accidentally upload via
@@ -1496,11 +1544,14 @@ impl NativeP2Client {
             .await?;
         let value = BilibiliClient::read_json(response).await?;
         if let Err(error)=BilibiliClient::ensure_ok(&value, false){
-            // Record only the numeric platform code; response messages and
-            // payloads may contain private account details.
-            let code=value.get("code").and_then(Value::as_i64);
+            let code=value.get("code").and_then(|v|v.as_i64().or_else(||v.as_str()?.parse().ok()));
             tracing::warn!(aid,cid,?code,"Bilibili P2 edit rejected");
-            return Err(AppError::Unavailable(format!("Bilibili P2 edit rejected (code {:?}); verify owner archive before replay: {error}",code)));
+            if rate_limited_error(&error){return Err(error);}
+            if let Some(code)=code.filter(|c|*c!=0){
+                // Do not persist arbitrary platform strings or the CSRF URL.
+                return Err(AppError::Unavailable(format!("Bilibili P2 edit explicitly rejected: code {code}")));
+            }
+            return Err(AppError::Unavailable("Bilibili P2 edit returned no valid receipt".into()));
         }
         Ok(())
     }
@@ -2086,7 +2137,10 @@ mod tests {
     #[test]
     fn p2_owner_edit_preserves_archive_and_never_overwrites_existing_p2() {
         let input = json!({"archive":{"aid":10,"title":"Original","copyright":2,
-          "tid":171,"tag":"test","desc":"source","topic_id":2323,"mission_id":45,"cover43":null},
+          "tid":171,"tag":"test","desc":"source","topic_id":2323,"mission_id":45,"cover43":null,
+          "recreate":{"auth":1,"editable":1,"switch":-1},"human_type2":{"id":123,"name":"category"},
+          "web_os":3,"limited_free":{"read_only":true}},
+          "subtitle":{"allow":false,"lan":"","draft_list":null},"no_disturbance":0,"act_reserve_create":false,
           "videos":[{"cid":11,"filename":"original_video","title":"P1","desc":"first"}]});
         let payload =
             append_p2_payload(&input, 10, "dubbed_video", 20, "P2", "123456789012").unwrap();
@@ -2097,6 +2151,18 @@ mod tests {
         assert_eq!(payload["mission_id"], 45);
         assert!(payload.get("cover43").is_none());
         assert_eq!(payload["desc"], "source");
+        assert_eq!(payload["recreate"], -1);
+        assert_eq!(payload["human_type2"], 123);
+        assert_eq!(payload["web_os"], 1);
+        assert_eq!(payload["subtitle"],json!({"open":1,"lan":""}));
+        assert_eq!(payload["no_disturbance"],0);
+        assert_eq!(payload["act_reserve_create"],0);
+        assert_eq!(payload["desc_format_id"],9999);
+        assert!(payload.get("limited_free").is_none());
+        let mut zero=input.clone();zero["archive"]["human_type2"]=json!({"id":0,"name":""});
+        assert!(append_p2_payload(&zero,10,"dubbed_video",20,"P2","123456789012").unwrap().get("human_type2").is_none());
+        let mut invalid=input.clone();invalid["archive"]["recreate"]=json!({"auth":1});
+        assert!(append_p2_payload(&invalid,10,"dubbed_video",20,"P2","123456789012").is_err());
         assert!(append_p2_payload(&input, 11, "other", 20, "P2", "123456789012").is_err());
         assert!(append_p2_payload(&input, 10, "other", 11, "P2", "123456789012").is_err());
         let mut already = input.clone();

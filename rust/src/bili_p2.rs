@@ -426,6 +426,16 @@ fn check_historical_p1(
     }
     Ok(())
 }
+fn check_resumed_p1(owner:&Value,row:&AppendRecord)->AppResult<()> {
+    if let Some(evidence)=row.operator_evidence.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok()).filter(|v|v["kind"]=="resume_uploaded"){
+        if evidence["aid"].as_i64()!=Some(row.aid)||evidence["p2_cid"].as_i64()!=row.uploaded_cid
+            || evidence["p1_cid"].as_i64()!=owner.pointer("/videos/0/cid").and_then(Value::as_i64)
+            || evidence["p1_cid"].as_i64().is_none_or(|n|n<=0){
+            return Err(AppError::Conflict("explicit recovery original P1 changed; refusing edit".into()));
+        }
+    }
+    Ok(())
+}
 async fn process(
     config: &Config,
     db: &Database,
@@ -458,6 +468,7 @@ async fn process(
     }
     let owner = client.owner(row.aid).await?;
     check_historical_p1(&owner, historical.as_ref())?;
+    check_resumed_p1(&owner,row)?;
     if owned_p1(&owner, row.aid, row.uploaded_cid)? {
         update(db, row.publish_job_id, "published", None, None, None).await?;
         return Ok(());
@@ -498,6 +509,10 @@ async fn process(
     crate::bilibili::append_admission(db, row.publish_job_id, false).await?;
     let current = client.owner(row.aid).await?;
     check_historical_p1(&current, historical.as_ref())?;
+    check_resumed_p1(&current,row)?;
+    if current.pointer("/videos/0/cid")!=owner.pointer("/videos/0/cid"){
+        return Err(AppError::Conflict("original P1 changed during append".into()));
+    }
     if owned_p1(&current, row.aid, Some(cid))? {
         update(db, row.publish_job_id, "published", None, None, None).await?;
         return Ok(());
@@ -510,20 +525,27 @@ async fn process(
         .await
     {
         crate::bilibili::append_rate_limit(db, false, row.attempt, &error).await;
-        tracing::warn!(publish_job_id=%row.publish_job_id,error=%error,
-            "Bilibili P2 archive edit outcome uncertain; do not retry");
-        update(
-            db,
-            row.publish_job_id,
-            "unknown",
-            None,
-            None,
-            Some("P2 edit may have succeeded; verify author-side CID before resolving"),
-        )
-        .await?;
+        let reason=match &error {
+            AppError::Unavailable(message) if message.strip_prefix("Bilibili P2 edit explicitly rejected: code ").is_some_and(|code|code.parse::<i64>().is_ok())=>message.clone(),
+            _=>"P2 edit may have succeeded; verify author-side CID before resolving".into(),
+        };
+        tracing::warn!(publish_job_id=%row.publish_job_id,%reason,
+            "Bilibili P2 edit did not return a confirmed success; do not automatically replay");
+        // Preserve the original unknown-outcome boundary for transport
+        // failures. An explicit platform rejection retains its numeric code,
+        // but the existing upload must never be automatically replayed.
+        update(db,row.publish_job_id,"unknown",None,None,Some(&reason)).await?;
         return Ok(());
     }
-    update(db, row.publish_job_id, "published", None, None, None).await
+    // A successful edit response is only a receipt, not proof of the new
+    // ordered archive. Never submit again if the owner view is delayed.
+    match client.owner(row.aid).await {
+        Ok(after) if check_historical_p1(&after,historical.as_ref()).is_ok()
+            && owned_p1(&after,row.aid,Some(cid)).unwrap_or(false)
+            && after.pointer("/videos/0/cid")==current.pointer("/videos/0/cid")=>
+            update(db,row.publish_job_id,"published",None,None,None).await,
+        _=>update(db,row.publish_job_id,"unknown",None,None,Some("P2 edit accepted; author-side CID confirmation pending")).await,
+    }
 }
 /// A post-publication P2 introduces another CID. If P1's independent native
 /// subtitle sync already completed, re-open its outbox while retaining the
@@ -616,6 +638,35 @@ pub(crate) async fn reconcile_automatic_append(db:&Database,store:&AssetRegistry
     }
     Ok(())
 }
+/// Operator-targeted recovery of an existing upload, not an automatic retry.
+    /// Require the original confirmed native archive and exact current P1 CID.
+    /// The existing worker still owns admission, claim and irreversible edit.
+pub async fn resume_uploaded(config:&Config,db:&Database,publish:Uuid,expected_p1:i64,expected_p2:i64)->AppResult<Value>{
+    if expected_p1<=0||expected_p2<=0||expected_p1==expected_p2{return Err(AppError::Invalid("invalid expected P1/P2 CID".into()));}
+    let row=sqlx::query_as::<_,AppendRecord>(&format!("{LOOKUP} WHERE publish_job_id=$1")).bind(publish).fetch_optional(&db.pool).await?.ok_or_else(||AppError::NotFound("P2 append missing".into()))?;
+    if row.state!="unknown"||row.uploaded_cid!=Some(expected_p2)||row.uploaded_filename.as_deref().is_none_or(|v|v.trim().is_empty())||row.attempt>=32{
+        return Err(AppError::Conflict("not an eligible unknown P2 with matching upload receipt".into()));
+    }
+    if !crate::publish_platforms::enabled(db,"bilibili").await?{return Err(AppError::Conflict("Bilibili disabled".into()));}
+    let client=NativeP2Client::for_confirmed(config,db,publish,row.task_id).await?;
+    let receipt:Value=sqlx::query_scalar("SELECT result FROM vr2_jobs WHERE id=$1 AND task_id=$2 AND stage='publish' AND state='succeeded'").bind(publish).bind(row.task_id).fetch_one(&db.pool).await?;
+    if receipt_aid(&receipt)?!=row.aid{return Err(AppError::Conflict("original receipt aid mismatch".into()));}
+    let owner=client.owner(row.aid).await?;
+    if owner.pointer("/archive/bvid")!=receipt.get("bvid")||owner.pointer("/videos/0/cid").and_then(Value::as_i64)!=Some(expected_p1){
+        return Err(AppError::Conflict("current owner P1 identity mismatch".into()));
+    }
+    let present=owned_p1(&owner,row.aid,Some(expected_p2))?;
+    let next=if present{"published"}else{"uploaded"};
+    let evidence=json!({"kind":"resume_uploaded","aid":row.aid,"p1_cid":expected_p1,"p2_cid":expected_p2,
+        "already_present":present,"prior_attempt":row.attempt}).to_string();
+    let mut tx=db.pool.begin().await?;
+    let changed=sqlx::query("UPDATE vr2_bilibili_p2_appends SET state=$2,attempt=CASE WHEN $2='uploaded' THEN attempt+1 ELSE attempt END,operator_evidence=$3,last_error=NULL,claimed_at=NULL,finished_at=CASE WHEN $2='published' THEN now() ELSE NULL END,updated_at=now() WHERE publish_job_id=$1 AND state='unknown' AND uploaded_cid=$4 AND uploaded_filename=$5 AND attempt=$6 AND updated_at=$7")
+        .bind(publish).bind(next).bind(&evidence).bind(expected_p2).bind(row.uploaded_filename.as_deref()).bind(row.attempt).bind(row.updated_at).execute(&mut *tx).await?.rows_affected();
+    if changed!=1{return Err(AppError::Conflict("P2 receipt changed during verification".into()));}
+    if present{sqlx::query("DELETE FROM storage_object_refs WHERE owner_type=$1 AND owner_id=$2").bind(OWNER).bind(publish).execute(&mut *tx).await?;}
+    tx.commit().await?;
+    Ok(json!({"publish_job_id":publish,"aid":row.aid,"state":next,"p1_cid":expected_p1,"uploaded_cid":expected_p2,"reupload":false}))
+}
 /// Process at most one independent P2 intent. The main publisher never waits
 /// for this secondary edit, and P1 remains confirmed.
 pub async fn tick(config: &Config, db: &Database, store: &AssetRegistry) -> AppResult<bool> {
@@ -624,8 +675,9 @@ pub async fn tick(config: &Config, db: &Database, store: &AssetRegistry) -> AppR
         return Ok(false);
     };
     if let Err(error) = process(config, db, store, &row).await {
-        tracing::warn!(publish_job_id=%row.publish_job_id,error=%error,
-            "P2 append pre-edit operation failed");
+        // Do not log an upstream URL that could contain CSRF.
+        tracing::warn!(publish_job_id=%row.publish_job_id,
+            "P2 append pre-edit operation failed; redacted");
         // If post-edit state has already been persisted to 'unknown',
         // it will never be automatically reset.
         let current: Option<String> =
