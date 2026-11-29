@@ -9,6 +9,9 @@ import { presentTaskError } from "../lib/taskPresentation";
 
 type TaskQueueItem = {
   task_id: string;
+  task_title?: string | null;
+  task_status?: string;
+  dubbing_progress?: { engine?: string; stage?: string; phase?: string; progress?: number } | null;
   state: string;
   stage: string;
   priority: number;
@@ -32,6 +35,7 @@ type TaskQueue = {
   running_count: number;
   queued_count: number;
   tasks: TaskQueueItem[];
+  dubbing_tasks?: TaskQueueItem[];
 };
 
 type BrokerQueueMetrics = {
@@ -90,6 +94,14 @@ function queueErrorTitle(error?: string | null): string {
 
 export default function RenderQueuePage() {
   const [queue, setQueue] = useState<TaskQueue | null>(null);
+  const [dubbingOnly, setDubbingOnly] = useState(false);
+  const dubbingTasks = queue?.dubbing_tasks ?? queue?.tasks.filter(t => ["dubbing", "waiting_dubbing"].includes(t.stage)) ?? [];
+  const visibleTasks = dubbingOnly ? dubbingTasks : (queue?.tasks ?? []);
+  const currentTasksRef = useRef<HTMLDivElement>(null);
+  function toggleDubbing() {
+    setDubbingOnly(v => !v);
+    currentTasksRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
   const [broker, setBroker] = useState<BrokerQueueSnapshot | null>(null);
   const [brokerError, setBrokerError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -253,6 +265,10 @@ export default function RenderQueuePage() {
           <Metric label="等待处理" value={queue?.queued_count ?? 0} />
           <Metric label="正在下载" value={(queue?.settings.active_downloads ?? 0) + " / " + (queue?.settings.download_concurrency ?? downloadConcurrency)} />
           <Metric label="等待下载" value={queue?.settings.pending_downloads ?? 0} />
+          <button type="button" aria-pressed={dubbingOnly} onClick={toggleDubbing} className={`rounded-lg border p-3 text-left transition-colors ${dubbingOnly ? "border-sky-600 bg-sky-50 dark:bg-sky-950" : "hover:border-sky-500"}`}>
+            <Metric label="中文配音（点击查看）" value={queue ? dubbingTasks.length : "—"} />
+            <span className="text-xs text-slate-500">运行 {dubbingTasks.filter(t => t.state === "running").length} · 等待 {dubbingTasks.filter(t => t.state === "queued").length}</span>
+          </button>
         </div>
         <div className="mt-5 flex flex-wrap items-end gap-3 border-t border-slate-200 pt-4 text-sm dark:border-slate-800">
           <label className="flex flex-col gap-1">
@@ -312,15 +328,15 @@ export default function RenderQueuePage() {
         <p className="text-xs text-slate-500">{queue?.settings.scheduler === "rust-v2" ? "Ready 是可领取阶段，Active 是有效租约；外部等待、延迟、未知回执与预算耗尽分别统计。不适用的指标显示为 —。" : "Ready 是尚未领取的消息，Reserved 和 Active 来自 Worker 检查，Unacked 可能重叠。未知不会显示为零。"}</p>
       </div>
 
-      <div className="rounded border bg-white p-4">
-        <div className="text-sm font-semibold text-slate-950 dark:text-white">当前任务</div>
+      <div ref={currentTasksRef} className="scroll-mt-4 rounded border bg-white p-4">
+        <div className="flex items-center justify-between gap-3"><div className="text-sm font-semibold text-slate-950 dark:text-white">{dubbingOnly ? "当前配音任务" : "当前任务"}</div>{dubbingOnly && <Button onClick={() => setDubbingOnly(false)}>查看全部</Button>}</div>
         <div className="mt-1 text-xs text-slate-600">仅显示正在处理或等待处理的业务阶段，并按任务去重。</div>
         {!queue ? <div className="mt-2 text-sm text-slate-500">加载中…</div> : null}
-        {queue && queue.tasks.length === 0 ? <div className="mt-2 text-sm text-slate-500">暂无</div> : null}
-        {queue && queue.tasks.length > 0 ? (
+        {queue && visibleTasks.length === 0 ? <div className="mt-2 text-sm text-slate-500">{dubbingOnly ? "暂无正在处理或等待的配音任务" : "暂无"}</div> : null}
+        {queue && visibleTasks.length > 0 ? (
           <>
             <div className="mt-3 grid gap-3 md:hidden">
-              {queue.tasks.map((t) => (
+              {visibleTasks.map((t) => (
                 <div key={t.task_id} className="min-w-0 space-y-2 rounded-lg border border-slate-200 p-3 text-sm">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-medium">{priorityLabel(t.priority)}</span>
@@ -332,7 +348,8 @@ export default function RenderQueuePage() {
                   <div className="h-2 overflow-hidden rounded bg-slate-100">
                     <div className="h-full rounded bg-sky-600" style={{ width: `${Math.max(0, Math.min(t.progress, 100))}%` }} />
                   </div>
-                  <Link to={`/tasks/${t.task_id}`} className="inline-block break-all font-mono text-xs text-sky-700 underline">任务 {t.task_id.slice(0, 8)}</Link>
+                  <Link to={`/tasks/${t.task_id}`} className="inline-block break-words text-xs text-sky-700 underline">{t.task_title || `任务 ${t.task_id.slice(0, 8)}`}</Link>
+                  {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {t.dubbing_progress?.stage || "等待阶段详情"}</div>}
                   <div className="text-xs text-slate-500">本阶段累计（含排队）：{elapsedLabel(t.stage_elapsed_seconds)}</div>
                   <div className="break-words text-xs text-slate-500">字幕 {t.subtitle_job_id?.slice(0, 8) ?? "-"} · 渲染 {t.render_job_id?.slice(0, 8) ?? "-"}</div>
                   <div className="text-xs text-slate-500">更新 {new Date(t.updated_at).toLocaleString()}</div>
@@ -362,7 +379,7 @@ export default function RenderQueuePage() {
                 </tr>
               </thead>
               <tbody>
-                {queue.tasks.map((t) => (
+                {visibleTasks.map((t) => (
                   <tr key={t.task_id} className="border-t">
                     <td className="py-2 pr-3 text-xs" title={`VideoRoll priority=${t.priority}`}>{priorityLabel(t.priority)}</td>
                     <td className="py-2 pr-3 text-xs">{queueStateLabel(t.state)}</td>
@@ -370,9 +387,10 @@ export default function RenderQueuePage() {
                     <td className="py-2 pr-3 font-mono text-xs">{t.progress}%</td>
                     <td className="py-2 pr-3 text-xs whitespace-nowrap">{elapsedLabel(t.stage_elapsed_seconds)}</td>
                     <td className="py-2 pr-3">
-                      <Link className="font-mono text-xs text-slate-900 hover:underline" to={`/tasks/${t.task_id}`}>
-                        {t.task_id.slice(0, 8)}
+                      <Link className="text-xs text-slate-900 hover:underline" to={`/tasks/${t.task_id}`}>
+                        {t.task_title || t.task_id.slice(0, 8)}
                       </Link>
+                      {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {t.dubbing_progress?.stage || "等待阶段详情"}</div>}
                     </td>
                     <td className="py-2 pr-3 font-mono text-xs">{t.subtitle_job_id ? t.subtitle_job_id.slice(0, 8) : "-"}</td>
                     <td className="py-2 pr-3 font-mono text-xs">{t.render_job_id ? t.render_job_id.slice(0, 8) : "-"}</td>

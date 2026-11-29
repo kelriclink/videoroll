@@ -75,7 +75,7 @@ pub(crate) fn trim_title(raw: Option<&str>, p1: &str) -> AppResult<String> {
     }
     Ok(result)
 }
-fn receipt_aid(value: &Value) -> AppResult<i64> {
+pub(crate) fn receipt_aid(value: &Value) -> AppResult<i64> {
     if value.get("native_bilibili").and_then(Value::as_bool) != Some(true)
         || value.get("confirmed").and_then(Value::as_bool) != Some(true)
         || value.get("parts").and_then(Value::as_i64) != Some(1)
@@ -94,6 +94,24 @@ fn receipt_aid(value: &Value) -> AppResult<i64> {
         .filter(|v| *v > 0)
         .ok_or_else(|| AppError::Conflict("confirmed P1 has no Bilibili aid".into()))
 }
+/// Admit one append intent from already committed publication and dubbing receipts.
+pub(crate) async fn queue_after_dubbing(
+    tx: &mut sqlx::Transaction<'_,sqlx::Postgres>, task: Uuid, publish: Uuid, dub: Uuid,
+) -> AppResult<()> {
+    let receipt:Value=sqlx::query_scalar("SELECT j.result FROM vr2_jobs j JOIN publish_jobs p ON p.id=j.id AND p.task_id=j.task_id WHERE j.id=$1 AND j.task_id=$2 AND j.stage='publish' AND j.state='succeeded' AND p.platform::text='bilibili' AND p.state::text='published' AND p.bvid=j.result->>'bvid' AND p.aid::text=j.result->>'aid'").bind(publish).bind(task).fetch_one(&mut **tx).await?;
+    let aid=receipt_aid(&receipt)?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(aid).execute(&mut **tx).await?;
+    let existing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE aid=$1)").bind(aid).fetch_one(&mut **tx).await?;
+    if existing {return Err(AppError::Conflict("P2 archive already has an append intent; reconcile before retry".into()));}
+    let key:String=sqlx::query_scalar("SELECT r.output_video_key FROM vr2_dubbing_runs r JOIN vr2_jobs j ON j.id=r.job_id AND j.stage='dubbing' AND j.state='succeeded' JOIN assets a ON a.task_id=r.task_id AND a.storage_key=r.output_video_key AND a.kind::text='video_dubbed' JOIN storage_objects o ON o.storage_key=a.storage_key AND o.state='live' WHERE r.job_id=$1 AND r.task_id=$2 AND r.model_status='succeeded' AND r.source_video_key=(SELECT storage_key FROM assets WHERE task_id=$2 AND kind::text='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1) AND (r.source_srt_key=(SELECT storage_key FROM assets WHERE task_id=$2 AND kind::text='subtitle_srt' ORDER BY created_at DESC,id DESC LIMIT 1) OR (r.source_srt_key='' AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.configuration->'parallel_echo'='true'::jsonb)))").bind(dub).bind(task).fetch_one(&mut **tx).await?;
+    if !crate::storage::task_asset_key(task,&key){return Err(AppError::Conflict("P2 output belongs to another task".into()));}
+    let main=receipt.pointer("/submitted_meta/title").and_then(Value::as_str).unwrap_or("已发布视频").trim();
+    let title:String=format!("【中配】{}",main.strip_prefix("【熟肉】").unwrap_or(main)).chars().filter(|c|!c.is_control()).take(80).collect();
+    let changed=sqlx::query("UPDATE operation_inbox SET p2_dubbing_job_id=$3,p2_aid=$4,p2_output_video_key=$5,p2_title=$6,p2_state='queued',p2_attempt=1,p2_created_at=now(),updated_at=now() WHERE id=$1 AND task_id=$2 AND stage='publish' AND runtime_engine='rust-v2' AND p2_state IS NULL").bind(publish).bind(task).bind(dub).bind(aid).bind(&key).bind(title).execute(&mut **tx).await?.rows_affected();
+    if changed!=1{return Err(AppError::Conflict("P2 append admission lost".into()));}
+    sqlx::query("INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role) VALUES($1,$2,$3,'p2_video') ON CONFLICT DO NOTHING").bind(key).bind(OWNER).bind(publish).execute(&mut **tx).await?;
+    Ok(())
+}
 async fn verify_dubbing(db: &Database, task_id: Uuid, job_id: Uuid) -> AppResult<String> {
     let row = sqlx::query(
         "SELECT r.output_video_key FROM vr2_dubbing_runs r
@@ -107,10 +125,11 @@ async fn verify_dubbing(db: &Database, task_id: Uuid, job_id: Uuid) -> AppResult
              SELECT a0.storage_key FROM assets a0
              WHERE a0.task_id=$1 AND a0.kind='video_raw'::asset_kind
              ORDER BY a0.created_at DESC,a0.id DESC LIMIT 1)
-           AND r.source_srt_key=(
+           AND (r.source_srt_key=(
              SELECT a1.storage_key FROM assets a1
              WHERE a1.task_id=$1 AND a1.kind='subtitle_srt'::asset_kind
              ORDER BY a1.created_at DESC,a1.id DESC LIMIT 1)
+             OR (r.source_srt_key='' AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.configuration->'parallel_echo'='true'::jsonb)))
          LIMIT 1",
     )
     .bind(task_id)
@@ -156,7 +175,7 @@ async fn enqueue(
         ));
     }
     let historical: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE id=$1 AND task_id=$2)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE id=$1 AND task_id=$2) AND NOT EXISTS(SELECT 1 FROM vr2_jobs WHERE id=$1 AND task_id=$2 AND stage='publish')")
             .bind(publish_job_id)
             .bind(task_id)
             .fetch_one(&state.db.pool)
@@ -575,9 +594,27 @@ async fn reconcile_p2_subtitles(db: &Database, limit: i64) -> AppResult<u64> {
     Ok(reopened)
 }
 
+/// Reconcile the durable P1/P2 completion receipts independently of their
+/// completion order, without rolling back either successful stage.
+pub(crate) async fn reconcile_automatic_append(db:&Database)->AppResult<()> {
+    let candidates=sqlx::query_as::<_,(Uuid,Uuid,Uuid,Uuid)>("SELECT w.task_id,w.id,p.id,d.id FROM vr2_workflows w JOIN vr2_jobs d ON d.workflow_id=w.id AND d.stage='dubbing' AND d.state='succeeded' AND d.result->>'skipped' IS NULL JOIN vr2_jobs p ON p.id::text=w.configuration->>'post_publish_p2' AND p.task_id=w.task_id AND p.stage='publish' AND p.state='succeeded' JOIN tasks t ON t.id=w.task_id AND t.status::text='published' AND t.runtime_owner='rust' WHERE w.state='succeeded' AND w.configuration->'post_publish_auto_append'='true'::jsonb AND p.result->>'parts'='1' AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends a WHERE a.publish_job_id=p.id) ORDER BY d.updated_at LIMIT 20").fetch_all(&db.pool).await?;
+    for (task,flow,publish,dub) in candidates {
+        let mut tx=db.pool.begin().await?;
+        let owner:Option<Uuid>=sqlx::query_scalar("SELECT id FROM tasks WHERE id=$1 AND runtime_owner='rust' AND status::text='published' FOR UPDATE").bind(task).fetch_optional(&mut *tx).await?;
+        if owner.is_none(){continue}
+        let eligible:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM vr2_workflows WHERE id=$1 AND task_id=$2 AND state='succeeded' AND configuration->>'post_publish_p2'=$3 AND configuration->'post_publish_auto_append'='true'::jsonb) AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE publish_job_id=$4)").bind(flow).bind(task).bind(publish.to_string()).bind(publish).fetch_one(&mut *tx).await?;
+        if !eligible {continue}
+        match queue_after_dubbing(&mut tx,task,publish,dub).await {
+            Ok(())=>{tx.commit().await?;}
+            Err(error)=>{tracing::warn!(%task,%publish,%dub,%error,"automatic P2 admission deferred");tx.rollback().await?;}
+        }
+    }
+    Ok(())
+}
 /// Process at most one independent P2 intent. The main publisher never waits
 /// for this secondary edit, and P1 remains confirmed.
 pub async fn tick(config: &Config, db: &Database, store: &AssetRegistry) -> AppResult<bool> {
+    if let Err(error)=reconcile_automatic_append(db).await {tracing::warn!(%error,"automatic P2 reconciliation deferred");}
     let Some(row) = claim(db).await? else {
         return Ok(false);
     };

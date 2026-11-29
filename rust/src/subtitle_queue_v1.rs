@@ -153,8 +153,8 @@ async fn queue_get(
           AND status IN ('pending','processing')
       )
       SELECT t.id AS task_id,t.priority,t.created_at AS task_created,t.updated_at AS task_updated,
-             t.error_message AS task_error,
-             v.id AS v_id,v.stage AS v_stage,v.state AS v_state,
+             t.error_message AS task_error,t.status::text AS task_status,COALESCE(t.publish_meta_json->>'title',t.publish_meta_json#>>'{meta,title}',t.source_url) AS task_title,
+             v.result AS v_result,v.id AS v_id,v.stage AS v_stage,v.state AS v_state,
              v.lease_until AS v_lease,v.last_error AS v_error,v.attempts AS v_attempts,v.max_attempts AS v_max_attempts,v.available_at AS v_available,
              v.created_at AS v_created,v.updated_at AS v_updated,
              sv.id AS subtitle_id,sv.status::text AS subtitle_state,
@@ -172,7 +172,7 @@ async fn queue_get(
              prog.percent AS download_progress
       FROM tasks t JOIN candidates c ON c.task_id=t.id
       LEFT JOIN LATERAL (
-         SELECT j.id,j.stage,j.state,j.lease_until,j.last_error,j.created_at,j.updated_at,j.attempts,j.max_attempts,j.available_at
+         SELECT j.id,j.stage,j.state,j.lease_until,j.last_error,j.created_at,j.updated_at,j.attempts,j.max_attempts,j.available_at,j.result
          FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
          WHERE j.task_id=t.id AND t.runtime_owner='rust' AND w.state='running'
              AND w.current_stage=j.stage AND w.generation=j.generation
@@ -248,6 +248,7 @@ async fn queue_get(
         let mut subtitle_id: Option<Uuid> = row.try_get("subtitle_id")?;
         let mut render_id: Option<Uuid> = row.try_get("render_id")?;
         let v_id: Option<Uuid> = row.try_get("v_id")?;
+        let mut dubbing_progress:Option<Value>=None;
         if v_id.is_some() {
             let v_stage: String = row.try_get("v_stage")?;
             let v_state: String = row.try_get("v_state")?;
@@ -282,6 +283,11 @@ async fn queue_get(
                 progress = row
                     .try_get::<Option<i16>, _>("download_progress")?
                     .unwrap_or(0) as i32;
+            }
+            if matches!(stage.as_str(),"dubbing"|"waiting_dubbing") {
+                let result:Option<Value>=row.try_get("v_result")?;
+                dubbing_progress=result.and_then(|v|v.get("dubbing_progress").cloned());
+                progress=dubbing_progress.as_ref().and_then(|v|v["progress"].as_i64()).unwrap_or(0).clamp(0,99) as i32;
             }
             if stage == "subtitle" {
                 if subtitle_id==v_id {
@@ -359,6 +365,8 @@ async fn queue_get(
         }
         items.push(json!({
            "task_id":task_id,"state":state,"stage":stage,
+           "task_status":row.try_get::<String,_>("task_status")?,"task_title":row.try_get::<Option<String>,_>("task_title")?,
+           "dubbing_progress":dubbing_progress,
            "priority":priority,"subtitle_job_id":subtitle_id,
            "render_job_id":render_id,"progress":progress.clamp(0,100),
            "stage_elapsed_seconds":secs_since(since,now),
@@ -380,9 +388,30 @@ async fn queue_get(
     });
     let running = items.iter().filter(|v| v["state"] == "running").count();
     let queued = items.len() - running;
+    // One task may be translating/rendering while Index-Echo is running.
+    // Keep the original task-deduplicated queue and independently expose the
+    // real dubbing operations; do not derive this panel from the P1 cursor.
+    let dubbing_tasks=sqlx::query_scalar::<_,Value>(r#"SELECT jsonb_build_object(
+        'task_id',t.id,'dubbing_job_id',j.id,
+        'task_title',COALESCE(NULLIF(title.value_json->>'translated_title',''),NULLIF(title.value_json->>'source_title',''),t.publish_meta_json->>'title',t.source_url),
+        'task_status',t.status::text,'priority',t.priority,
+        'state',CASE WHEN j.state='awaiting' OR (j.state='running' AND j.lease_until>now()) THEN 'running' ELSE 'queued' END,
+        'stage',CASE WHEN j.state='awaiting' OR (j.state='running' AND j.lease_until>now()) THEN 'dubbing' ELSE 'waiting_dubbing' END,
+        'progress',CASE WHEN jsonb_typeof(j.result#>'{dubbing_progress,progress}')='number' THEN LEAST(99,GREATEST(0,(j.result#>>'{dubbing_progress,progress}')::int)) ELSE 0 END,
+        'dubbing_progress',j.result->'dubbing_progress',
+        'stage_elapsed_seconds',GREATEST(0,EXTRACT(EPOCH FROM now()-j.created_at)::bigint),
+        'error_message',j.last_error,'created_at',j.created_at,'updated_at',j.updated_at)
+        FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
+        LEFT JOIN app_settings title ON title.key='task.title.'||t.id::text
+        WHERE j.stage='dubbing' AND j.state IN ('pending','running','awaiting')
+          AND w.state='running' AND w.generation=j.generation
+          AND (w.current_stage=j.stage OR w.configuration->'parallel_echo'='true'::jsonb)
+          AND t.runtime_owner='rust' AND t.status::text<>'canceled'
+        ORDER BY (j.state='running' AND j.lease_until>now()) DESC NULLS LAST,t.priority DESC,j.created_at LIMIT $1"#)
+        .bind(limit).fetch_all(&state.db.pool).await?;
     Ok(Json(json!({
         "settings":settings_snapshot(&state).await?,
-        "running_count":running,"queued_count":queued,"tasks":items
+        "running_count":running,"queued_count":queued,"tasks":items,"dubbing_tasks":dubbing_tasks
     })))
 }
 // Shared snapshot for REST and WS. These flags use the same predicates as
@@ -396,7 +425,7 @@ pub(crate) async fn broker_snapshot(state: &AppState) -> AppResult<Value> {
           (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=now())) AS expired
         FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
         JOIN tasks t ON t.id=j.task_id
-        WHERE w.state='running' AND w.current_stage=j.stage AND w.generation=j.generation
+        WHERE w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=j.generation
           AND t.runtime_owner='rust' AND t.status::text<>'canceled'
           AND j.state IN ('pending','running','awaiting')
     ), classified AS (

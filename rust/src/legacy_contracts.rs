@@ -608,7 +608,7 @@ async fn publish_jobs(
     .await?;
     let mut output = Vec::with_capacity(rows.len());
     for row in rows {
-        let state: String = row.try_get("state")?;
+        let job_state: String = row.try_get("state")?;
         let result: Option<Value> = row.try_get("result")?;
         let result = result.unwrap_or(Value::Null);
         let confirmed = crate::publish::has_confirmed_result(&result);
@@ -625,9 +625,12 @@ async fn publish_jobs(
             "task_id":row.try_get::<Uuid,_>("task_id")?,
             "batch_id":null,
             "platform":platform,
-            "state": if confirmed{"published"}else if state=="succeeded"{"failed"}else if state=="running"{"submitting"}else{state.as_str()},
+            "state": if confirmed{"published"}else if job_state=="succeeded"{"failed"}else if job_state=="running"{"submitting"}else{job_state.as_str()},
             "aid":result.get("aid").cloned(),
             "bvid":result.get("bvid").cloned(),
+            "auto_dub_p2":sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('state',state,'title',title,'error',last_error,'dub_job_id',dubbing_job_id,'cid',uploaded_cid,'retry_supported',state='failed') FROM vr2_bilibili_p2_appends WHERE publish_job_id=$1 AND task_id=$2")
+              .bind(row.try_get::<Uuid,_>("id")?).bind(id).fetch_optional(&state.db.pool).await?
+              .or_else(||if result["parts"].as_i64().is_some_and(|n|n>1){Some(json!({"state":"published","retry_supported":false}))}else{None}),
             "external_id":result.get("external_id").cloned(),
             "external_url":result.get("external_url").cloned(),
             "tag_analysis":result.get("tag_analysis").cloned(),
@@ -635,7 +638,7 @@ async fn publish_jobs(
             "submitted_tags":result.pointer("/submitted_meta/tags").cloned().or_else(||result.pointer("/activity/submitted_tags").cloned()),
             "account_id":null,
             "upload_progress":if confirmed{100}else{0},
-            "upload_active":state=="running",
+            "upload_active":job_state=="running",
             "started_at":row.try_get::<Option<DateTime<Utc>>,_>("started_at")?,
             "finished_at":row.try_get::<Option<DateTime<Utc>>,_>("finished_at")?,
             "error_message":row.try_get::<Option<String>,_>("last_error")?,

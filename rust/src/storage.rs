@@ -40,6 +40,10 @@ pub(crate) async fn publication_cleanup_blocked(
       OR EXISTS(SELECT 1 FROM dubbing_jobs WHERE task_id=$1 AND
         (status IN ('queued','preparing','synthesizing','aligning','mixing','rendering','pause_requested','cancel_requested')
         OR (status IN ('paused','preview_ready','needs_review') AND updated_at>now()-interval '7 days')))
+      OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=$1
+        AND w.generation=(SELECT MAX(generation) FROM vr2_workflows WHERE task_id=$1)
+        AND w.state<>'canceled' AND jsonb_typeof(w.configuration->'post_publish_p2')='string'
+        AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends p WHERE p.publish_job_id::text=w.configuration->>'post_publish_p2' AND p.state='published'))
       OR EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE task_id=$1 AND state<>'published')
       OR EXISTS(SELECT 1 FROM vr2_social_publish_intents WHERE task_id=$1 AND state NOT IN ('submitted','published','failed'))"#)
       .bind(task).fetch_one(&mut **tx).await?)
@@ -540,7 +544,11 @@ impl AssetRegistry {
         // FK-backed new intents until this transaction commits.
         let protected: bool = sqlx::query_scalar(
             r#"SELECT
-              EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends p
+              EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=$1
+                AND w.generation=(SELECT MAX(generation) FROM vr2_workflows WHERE task_id=$1)
+                AND w.state<>'canceled' AND jsonb_typeof(w.configuration->'post_publish_p2')='string'
+                AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends p WHERE p.publish_job_id::text=w.configuration->>'post_publish_p2' AND p.state='published'))
+              OR EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends p
                      WHERE p.task_id=$1 AND p.state<>'published')
               OR EXISTS(SELECT 1 FROM vr2_social_publish_intents s
                         WHERE s.task_id=$1 AND s.state<>'published')

@@ -358,7 +358,7 @@ pub async fn archive_spec(
             let valid: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM vr2_dubbing_runs r JOIN vr2_jobs j ON j.id=r.job_id
                 WHERE r.task_id=$1 AND r.output_video_key=$2 AND r.source_video_key=$3
-                 AND r.source_srt_key=$4 AND r.model_status='succeeded' AND j.state='succeeded')",
+                 AND (r.source_srt_key=$4 OR (r.source_srt_key='' AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.configuration->'parallel_echo'='true'::jsonb))) AND r.model_status='succeeded' AND j.state='succeeded')",
             )
             .bind(job.task_id)
             .bind(&parts[1].0)
@@ -441,7 +441,11 @@ pub async fn archive_spec(
         .await?
         .or(latest_asset_key(db, job.task_id, "video_raw").await?)
         .ok_or_else(|| AppError::NotFound("P1 finished video missing".into()))?;
-    let p2 = latest_asset_key(db, job.task_id, "video_dubbed").await?;
+    let p2 = if profile["parallel_echo"]==true {
+        // Asset installation can precede final receipt settlement. Never
+        // include a partially committed P2 or block P1 on its completion.
+        sqlx::query_scalar::<_,String>("SELECT r.output_video_key FROM vr2_dubbing_runs r JOIN vr2_jobs j ON j.id=r.job_id JOIN assets a ON a.task_id=r.task_id AND a.storage_key=r.output_video_key AND a.kind::text='video_dubbed' JOIN storage_objects o ON o.storage_key=a.storage_key AND o.state='live' WHERE r.workflow_id=$1 AND r.task_id=$2 AND r.source_srt_key='' AND r.model_status='succeeded' AND j.state='succeeded' AND j.stage='dubbing' AND r.source_video_key=(SELECT storage_key FROM assets WHERE task_id=$2 AND kind::text='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1) LIMIT 1").bind(job.workflow_id).bind(job.task_id).fetch_optional(&db.pool).await?
+    } else {latest_asset_key(db, job.task_id, "video_dubbed").await?};
     let mut parts = vec![(p1, meta.title.clone())];
     if let Some(p2) = p2 {
         // Manual YouDub and manual publishing are intentionally different V2
@@ -458,7 +462,7 @@ pub async fn archive_spec(
             "SELECT EXISTS(SELECT 1 FROM vr2_dubbing_runs r
              JOIN vr2_jobs j ON j.id=r.job_id
              WHERE r.task_id=$1 AND r.output_video_key=$2 AND
-               r.source_video_key=$3 AND r.source_srt_key=$4
+               r.source_video_key=$3 AND (r.source_srt_key=$4 OR (r.source_srt_key='' AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.configuration->'parallel_echo'='true'::jsonb)))
                AND r.model_status='succeeded' AND j.state='succeeded'
                AND j.stage='dubbing' AND j.task_id=$1)",
         )

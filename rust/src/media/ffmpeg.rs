@@ -1128,7 +1128,7 @@ async fn commit_task_asset(
     if active.is_none() {
         return Err(AppError::Conflict("asset task stopped".into()));
     }
-    let active:Option<Uuid>=sqlx::query_scalar("SELECT id FROM vr2_workflows WHERE id=$1 AND task_id=$2 AND generation=$3 AND current_stage=$4 AND state='running' FOR UPDATE").bind(job.workflow_id).bind(task_id).bind(job.generation).bind(job.stage.as_str()).fetch_optional(&mut *tx).await?;
+    let active:Option<Uuid>=sqlx::query_scalar("SELECT id FROM vr2_workflows WHERE id=$1 AND task_id=$2 AND generation=$3 AND (current_stage=$4 OR ($4='dubbing' AND configuration->'parallel_echo'='true'::jsonb)) AND state='running' FOR UPDATE").bind(job.workflow_id).bind(task_id).bind(job.generation).bind(job.stage.as_str()).fetch_optional(&mut *tx).await?;
     if active.is_none() {
         return Err(AppError::Conflict(
             "asset workflow stopped or superseded".into(),

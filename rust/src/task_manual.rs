@@ -823,9 +823,8 @@ async fn manual_dubbing(
     // native model run, not legacy preview/speech editing controls.
     let flow = state
         .scheduler
-        .restart_at(
+        .restart_dubbing(
             id,
-            Stage::Dubbing,
             json!({
                 "manual_dub_operation_key":request.operation_key,
                 "manual_dub_request":{
@@ -875,9 +874,8 @@ async fn retry_dubbing(
     }
     let flow = state
         .scheduler
-        .restart_at(
+        .restart_dubbing(
             id,
-            Stage::Dubbing,
             json!({
                 "manual_dub_operation_key":null,
                 "auto_dub_p2":true,"dubbing":{"enabled":true},

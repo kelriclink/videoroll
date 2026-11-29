@@ -15,6 +15,7 @@ export function queueStageLabel(stage: string): string {
     render: "生成视频",
     publish: "发布",
     dubbing: "中文配音",
+    waiting_dubbing: "等待配音",
   };
   return labels[String(stage || "").toLowerCase()] ?? "处理中";
 }

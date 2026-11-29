@@ -25,7 +25,7 @@ pub async fn auto_enabled(db: &Database, job: &WorkItem) -> AppResult<bool> {
     dubbing_enabled(&setting,&settings.unwrap_or_else(||json!({})))
 }
 
-fn dubbing_enabled(profile:&Value,overrides:&Value)->AppResult<bool>{
+pub(crate) fn dubbing_enabled(profile:&Value,overrides:&Value)->AppResult<bool>{
     // Manual/explicit settings (including historical adoption fences) win.
     if let Some(value)=overrides.pointer("/dubbing/enabled").and_then(Value::as_bool){
         return Ok(value)
@@ -656,16 +656,20 @@ pub async fn process(
     let runtime=if echo{echo_root.as_deref()}else{config.youdub_runtime.as_deref()}.ok_or_else(||AppError::Unavailable("selected dubbing runtime is not configured".into()))?;
     ensure_isolated_runtime(runtime)?;
     if echo && config.youdub_runtime.as_deref()==Some(runtime){return Err(AppError::Invalid("Index-Echo and YouDub runtime must be separate".into()))}
-    let srt_key = latest_asset_key(db, job.task_id, "subtitle_srt")
+    let video_only:bool=sqlx::query_scalar("SELECT COALESCE(configuration->'parallel_echo'='true'::jsonb,false) FROM vr2_workflows WHERE id=$1").bind(job.workflow_id).fetch_one(&db.pool).await?;
+    if video_only && !echo{return Err(AppError::Conflict("video-only dubbing requires Index-Echo".into()));}
+    // Empty SRT identity explicitly denotes video-only Index-Echo evidence.
+    // Older YouDub and nonparallel Index-Echo receipts retain their exact SRT pin.
+    let srt_key = if video_only{String::new()}else{latest_asset_key(db, job.task_id, "subtitle_srt")
         .await?
-        .ok_or_else(|| AppError::NotFound("P2 requires translated subtitle_srt".into()))?;
+        .ok_or_else(|| AppError::NotFound("P2 requires translated subtitle_srt".into()))?};
     let video_key = latest_asset_key(db, job.task_id, "video_raw")
         .await?
         .ok_or_else(|| AppError::NotFound("P2 requires original video_raw".into()))?;
-    let srt = registry.resolve_existing(&srt_key).await?;
+    let srt = if video_only{None}else{Some(registry.resolve_existing(&srt_key).await?)};
     let video = registry.resolve_existing(&video_key).await?;
     let video_info = probe_video(&config.ffprobe_binary, &video).await?;
-    if video_info.get("streams").is_none() || fs::metadata(&srt).await?.len() < 10 {
+    if video_info.get("streams").is_none() || (if let Some(path)=&srt{fs::metadata(path).await?.len()<10}else{false}) {
         return Err(AppError::Unavailable(
             "P2 source media or subtitles are invalid".into(),
         ));
@@ -680,7 +684,7 @@ pub async fn process(
     let mut source_pin = json!({
         "schema":1,"native_id":native_id,"video_key":video_key,"srt_key":srt_key,
         "video_sha256":registry.sha256(&video_key).await?.0,
-        "srt_sha256":registry.sha256(&srt_key).await?.0
+        "srt_sha256":if video_only{Value::Null}else{json!(registry.sha256(&srt_key).await?.0)}
     });
     let pin_dir = runtime.join(".videoroll-source-pins");
     let pin = pin_dir.join(format!("{id}.json"));
@@ -828,7 +832,7 @@ pub async fn process(
             let video = video
                 .to_str()
                 .ok_or_else(|| AppError::Invalid("YouDub video path is not UTF-8".into()))?;
-            let srt = srt
+            let srt = srt.as_ref().ok_or_else(||AppError::Conflict("YouDub requires SRT".into()))?
                 .to_str()
                 .ok_or_else(|| AppError::Invalid("YouDub SRT path is not UTF-8".into()))?;
             let mut args = vec![
@@ -877,7 +881,7 @@ pub async fn process(
     // A source may be replaced while the model is running. Do not attach
     // audio or video generated from the old snapshot to a new source.
     if registry.sha256(&video_key).await?.0 != source_pin["video_sha256"].as_str().unwrap_or("")
-        || registry.sha256(&srt_key).await?.0 != source_pin["srt_sha256"].as_str().unwrap_or("")
+        || (!video_only && registry.sha256(&srt_key).await?.0 != source_pin["srt_sha256"].as_str().unwrap_or(""))
     {
         return Err(AppError::Conflict(
             "YouDub inputs changed during inference".into(),
@@ -1029,18 +1033,23 @@ mod tests {
         let registry=AssetRegistry::new(db.clone(),config.storage_root.clone());
         let scheduler=crate::scheduler::Scheduler::new(db.clone(),Duration::from_secs(600));
         let (task,flow,id)=(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        let video_only=std::env::var("VIDEOROLL_TEST_INDEX_ECHO_VIDEO_ONLY").as_deref()==Ok("true");
         sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,priority,retry_count) VALUES($1,'local','own','rendered','rust',0,0)").bind(task).execute(&db.pool).await.unwrap();
-        sqlx::query("INSERT INTO pipeline_runs(id,task_id,generation,engine,workflow_name,state,current_stage,request_json) VALUES($1,$2,1,'rust-v2','videoroll.rust.pipeline','running','dubbing',$3)").bind(flow).bind(task).bind(json!({"dubbing":{"enabled":true},"auto_publish":false})).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO pipeline_runs(id,task_id,generation,engine,workflow_name,state,current_stage,request_json) VALUES($1,$2,1,'rust-v2','videoroll.rust.pipeline','running',$3,$4)").bind(flow).bind(task).bind(if video_only{"subtitle"}else{"dubbing"}).bind(json!({"dubbing":{"enabled":true},"auto_publish":false,"parallel_echo":video_only})).execute(&db.pool).await.unwrap();
         sqlx::query("INSERT INTO operation_inbox(id,operation_key,runtime_engine,task_id,workflow_id,stage,generation,status,request_json) VALUES($1,$2,'rust-v2',$3,$4,'dubbing',1,'pending','{}')").bind(id).bind(format!("fixture:{id}")).bind(task).bind(flow).execute(&db.pool).await.unwrap();
         let video_key=format!("v2/raw/{task}/source.mp4");
         let srt_key=format!("v2/subtitles/{task}/source.srt");
         let video=registry.resolve_existing(&video_key).await.unwrap();
         let srt=registry.resolve_existing(&srt_key).await.unwrap();
         fs::create_dir_all(video.parent().unwrap()).await.unwrap();
-        fs::create_dir_all(srt.parent().unwrap()).await.unwrap();
         fs::copy(std::env::var("VIDEOROLL_TEST_INDEX_ECHO_VIDEO").unwrap(),&video).await.unwrap();
-        fs::write(&srt,"1\n00:00:00,900 --> 00:00:03,600\n配音测试\n\n").await.unwrap();
-        for (kind,key) in [("video_raw",&video_key),("subtitle_srt",&srt_key)]{
+        let mut inputs=vec![("video_raw",&video_key)];
+        if !video_only {
+            fs::create_dir_all(srt.parent().unwrap()).await.unwrap();
+            fs::write(&srt,"1\n00:00:00,900 --> 00:00:03,600\n配音测试\n\n").await.unwrap();
+            inputs.push(("subtitle_srt",&srt_key));
+        }
+        for (kind,key) in inputs{
             let(sha,size)=registry.sha256(key).await.unwrap();
             sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES($1,$2,$3::asset_kind,$4,$5,$6)").bind(Uuid::new_v4()).bind(task).bind(kind).bind(key).bind(sha).bind(size).execute(&db.pool).await.unwrap();
         }
@@ -1075,7 +1084,13 @@ mod tests {
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM vr2_dubbing_runs WHERE job_id=$1").bind(id).fetch_one(&db.pool).await.unwrap(),1);
         scheduler.complete(&item,crate::domain::StageOutcome::Completed{result}).await.unwrap();
         assert_eq!(sqlx::query_scalar::<_,String>("SELECT state FROM vr2_jobs WHERE id=$1").bind(id).fetch_one(&db.pool).await.unwrap(),"succeeded");
-        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM vr2_jobs WHERE workflow_id=$1 AND stage='publish' AND state='pending'").bind(flow).fetch_one(&db.pool).await.unwrap(),1);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM vr2_jobs WHERE workflow_id=$1 AND stage='publish' AND state='pending'").bind(flow).fetch_one(&db.pool).await.unwrap(),if video_only{0}else{1});
+        if video_only {
+            assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"subtitle");
+            assert_eq!(sqlx::query_scalar::<_,String>("SELECT source_srt_key FROM vr2_dubbing_runs WHERE job_id=$1").bind(id).fetch_one(&db.pool).await.unwrap(),"");
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM assets WHERE task_id=$1 AND kind::text='subtitle_srt'").bind(task).fetch_one(&db.pool).await.unwrap(),0);
+            println!("video-only Index-Echo inference: succeeded before subtitles");
+        }
     }
     #[test]
     fn auto_dubbing_does_not_depend_on_publish_policy(){

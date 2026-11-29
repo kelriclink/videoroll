@@ -438,17 +438,22 @@ impl Scheduler {
         stage: Stage,
         overrides: Value,
     ) -> AppResult<WorkflowInfo> {
-        self.restart_at_inner(task_id, stage, overrides, None).await
+        self.restart_at_inner(task_id, stage, overrides, None, false).await
+    }
+
+    /// Only the existing task dubbing actions can reopen media work after P1.
+    pub(crate) async fn restart_dubbing(&self, task_id: Uuid, overrides: Value) -> AppResult<WorkflowInfo> {
+        self.restart_at_inner(task_id, Stage::Dubbing, overrides, None, true).await
     }
 
     pub(crate) async fn restart_recent(
         &self, task_id:Uuid, stage:Stage, overrides:Value, guard:BulkResumeGuard,
     )->AppResult<WorkflowInfo>{
-        self.restart_at_inner(task_id,stage,overrides,Some(guard)).await
+        self.restart_at_inner(task_id,stage,overrides,Some(guard),false).await
     }
 
     async fn restart_at_inner(
-        &self,task_id:Uuid,stage:Stage,overrides:Value,bulk:Option<BulkResumeGuard>,
+        &self,task_id:Uuid,stage:Stage,overrides:Value,bulk:Option<BulkResumeGuard>,allow_post_publish:bool,
     )->AppResult<WorkflowInfo>{
         if stage == Stage::Cleanup {
             return Err(AppError::Invalid(
@@ -540,7 +545,19 @@ impl Scheduler {
                 return self.workflow(flow_id).await;
             }
         }
-        if matches!(status.as_str(), "CANCELED" | "PUBLISHED" | "PUBLISHING") {
+        // A confirmed single-part native Bilibili archive is the only
+        // publication fence exception, and only for an isolated dubbing stage.
+        let post_publish: Option<Uuid> = if allow_post_publish && stage==Stage::Dubbing && status=="PUBLISHED" {
+            let rows=sqlx::query_as::<_,(Uuid,Value)>("SELECT j.id,j.result FROM vr2_jobs j JOIN publish_jobs p ON p.id=j.id AND p.task_id=j.task_id WHERE j.task_id=$1 AND j.stage='publish' AND j.state='succeeded' AND p.platform::text='bilibili' AND p.state::text='published' AND j.result->>'native_bilibili'='true' AND j.result->>'confirmed'='true' AND j.result->>'parts'='1' AND p.bvid=j.result->>'bvid' AND p.aid::text=j.result->>'aid'").bind(task_id).fetch_all(&mut *tx).await?;
+            if rows.len()!=1 || crate::bili_p2::receipt_aid(&rows[0].1).is_err() {
+                return Err(AppError::Conflict("post-publication dubbing requires one confirmed native Bilibili P1".into()));
+            }
+            let pub_id=rows[0].0;
+            let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE task_id=$1 AND state<>'failed') OR EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1 AND state::text IN ('draft','submitting','unknown')) OR EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1 AND stage='publish' AND state IN ('pending','running','awaiting','unknown')) OR EXISTS(SELECT 1 FROM vr2_social_publish_intents WHERE task_id=$1 AND state NOT IN ('submitted','published','failed')) OR EXISTS(SELECT 1 FROM vr2_workflows WHERE task_id=$1 AND state IN ('running','paused','unknown'))").bind(task_id).fetch_one(&mut *tx).await?;
+            if blocked {return Err(AppError::Conflict("another active or uncertain publication/workflow owns this task".into()));}
+            Some(pub_id)
+        } else {None};
+        if matches!(status.as_str(), "CANCELED" | "PUBLISHED" | "PUBLISHING") && post_publish.is_none() {
             return Err(AppError::Conflict(format!(
                 "task status {status} forbids stage restart"
             )));
@@ -561,7 +578,7 @@ impl Scheduler {
         .await?;
         let historical_publish:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM operation_inbox i WHERE i.task_id=$1 AND i.runtime_engine='rust-task-cutover' AND i.status='completed') AND EXISTS(SELECT 1 FROM publish_jobs j WHERE j.task_id=$1)")
             .bind(task_id).fetch_one(&mut *tx).await?;
-        if unsafe_publish || historical_publish || crate::maintenance_publish_timeout_v1::publication_fence(&mut tx,task_id).await? {
+        if post_publish.is_none() && (unsafe_publish || historical_publish || crate::maintenance_publish_timeout_v1::publication_fence(&mut tx,task_id).await?) {
             return Err(AppError::Conflict(
                 "a queued, successful or uncertain publication blocks restart; verify external outcome first".into()
             ));
@@ -666,6 +683,28 @@ impl Scheduler {
                 base.insert(key.clone(), value.clone());
             }
         }
+        // Reserved internal flags cannot be injected through generic restart overrides.
+        if let Some(base)=configuration.as_object_mut(){
+            let auto_retry=allow_post_publish && changes.get("manual_dub_operation_key").is_some_and(Value::is_null) && base.get("post_publish_auto_append")==Some(&json!(true));
+            base.remove("p1_first");
+            base.remove("parallel_echo");
+            base.remove("post_publish_p2");
+            base.remove("post_publish_auto_append");
+            if let Some(pub_id)=post_publish{
+                base.clear();
+                base.extend(changes.clone());
+                base.remove("p1_first");
+                base.remove("parallel_echo");
+                if crate::media::dubbing::echo_selected(){
+                    base.insert("parallel_echo".into(),json!(true));
+                }
+                base.insert("post_publish_p2".into(),json!(pub_id));
+                base.insert("post_publish_auto_append".into(),json!(auto_retry));
+                base.insert("auto_publish".into(),json!(false));
+                base.insert("auto_publish_platforms".into(),json!([]));
+                base.insert("dubbing".into(),json!({"enabled":true}));
+            }
+        }
         // Preconditions are checked in the same transaction as workflow creation.
         // Source files are separately validated by the stage worker before use.
         let asset_needed = match stage {
@@ -758,7 +797,7 @@ impl Scheduler {
             "UPDATE tasks SET status=lower($1)::task_status,error_code=NULL,error_message=NULL,
              updated_at=now() WHERE id=$2",
         )
-        .bind(task_status)
+        .bind(if post_publish.is_some(){"PUBLISHED"}else{task_status})
         .bind(task_id)
         .execute(&mut *tx)
         .await?;
@@ -952,7 +991,7 @@ impl Scheduler {
     pub async fn reconcile_exhausted_jobs(&self) -> AppResult<u64> {
         let candidates=sqlx::query("SELECT j.id,j.task_id,j.workflow_id FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
             WHERE t.runtime_owner='rust' AND t.status<>'canceled'::task_status
-              AND w.state='running' AND w.current_stage=j.stage AND w.generation=j.generation
+              AND w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=j.generation
               AND j.stage<>'publish' AND j.attempts>=j.max_attempts
               AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))
             ORDER BY j.updated_at,j.id LIMIT 100").fetch_all(&self.db.pool).await?;
@@ -973,7 +1012,7 @@ impl Scheduler {
             let row=sqlx::query("UPDATE vr2_jobs j SET state='failed',last_error='stage attempt budget exhausted after worker lease expiry',lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()
                 WHERE j.id=$1 AND j.task_id=$2 AND j.workflow_id=$3 AND j.stage<>'publish' AND j.attempts>=j.max_attempts
                  AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))
-                 AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.state='running' AND w.current_stage=j.stage AND w.generation=j.generation)
+                 AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=j.generation)
                 RETURNING j.stage,j.attempts").bind(id).bind(task).bind(flow).fetch_optional(&mut *tx).await?;
             let Some(row) = row else {
                 continue;
@@ -984,8 +1023,11 @@ impl Scheduler {
             if stage=="subtitle" {
                 sqlx::query("UPDATE subtitle_jobs s SET status='failed',error_message=$2,lease_owner=NULL,lease_until=NULL,updated_at=now() FROM vr2_jobs j WHERE j.id=$1 AND s.id=j.id AND s.operation_key=j.operation_key").bind(id).bind(error).execute(&mut *tx).await?;
             }
-            sqlx::query("UPDATE vr2_workflows SET state='failed',last_error=$2,updated_at=now() WHERE id=$1").bind(flow).bind(error).execute(&mut *tx).await?;
-            sqlx::query("UPDATE tasks SET status='failed'::task_status,error_code='V2_WORKFLOW_FAILED',error_message=$2,updated_at=now() WHERE id=$1 AND status NOT IN ('published'::task_status,'canceled'::task_status)").bind(task).bind(error).execute(&mut *tx).await?;
+            let independent:bool=sqlx::query_scalar("SELECT $2='dubbing' AND COALESCE(configuration->'parallel_echo'='true'::jsonb,false) AND current_stage<>'dubbing' FROM vr2_workflows WHERE id=$1").bind(flow).bind(&stage).fetch_one(&mut *tx).await?;
+            if !independent {
+                sqlx::query("UPDATE vr2_workflows SET state='failed',last_error=$2,updated_at=now() WHERE id=$1").bind(flow).bind(error).execute(&mut *tx).await?;
+                sqlx::query("UPDATE tasks SET status='failed'::task_status,error_code='V2_WORKFLOW_FAILED',error_message=$2,updated_at=now() WHERE id=$1 AND status NOT IN ('published'::task_status,'canceled'::task_status)").bind(task).bind(error).execute(&mut *tx).await?;
+            }
             Self::event(&mut tx,flow,Some(id),"job.failed_attempt",json!({"stage":stage,"attempts":attempts,"state":"failed","reason":"lease_attempt_budget_exhausted"})).await?;
             tx.commit().await?;
             changed += 1;
@@ -1030,7 +1072,13 @@ impl Scheduler {
                 JOIN tasks t ON t.id=j.task_id
                 WHERE w.state='running' AND t.runtime_owner='rust' AND t.status <> 'canceled'::task_status
                   AND ($4::uuid IS NULL OR (j.task_id=$4 AND j.workflow_id=$5))
-                  AND w.current_stage=j.stage AND w.generation=j.generation AND j.attempts<j.max_attempts
+                  AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=j.generation AND j.attempts<j.max_attempts
+                  AND (j.stage<>'dubbing' OR NOT COALESCE(
+                    CASE WHEN jsonb_typeof(w.configuration#>'{dubbing,enabled}')='boolean' THEN (w.configuration#>>'{dubbing,enabled}')::boolean END,
+                    CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN (w.configuration->>'auto_dub_p2')::boolean END,
+                    (SELECT value_json->'auto_dub_p2'='true'::jsonb FROM app_settings WHERE key='subtitle.auto_profile'),false)
+                    OR EXISTS(SELECT 1 FROM vr2_jobs sj WHERE sj.workflow_id=w.id AND sj.stage='subtitle' AND sj.state='succeeded' AND sj.result->'no_speech'='true'::jsonb)
+                    OR NOT EXISTS(SELECT 1 FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id))
                   AND (NOT $6::bool OR j.stage<>'dubbing' OR NOT COALESCE(
                     CASE WHEN jsonb_typeof(w.configuration#>'{dubbing,enabled}')='boolean' THEN (w.configuration#>>'{dubbing,enabled}')::boolean END,
                     CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN (w.configuration->>'auto_dub_p2')::boolean END,
@@ -1092,7 +1140,7 @@ impl Scheduler {
     }
     pub async fn heartbeat(&self, item: &WorkItem) -> AppResult<bool> {
         let result = sqlx::query(
-             "UPDATE vr2_jobs SET lease_until=clock_timestamp()+($1 * interval '1 second'),updated_at=now() WHERE id=$2 AND lease_token=$3 AND state='running' AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id WHERE w.id=vr2_jobs.workflow_id AND w.state='running' AND w.current_stage=vr2_jobs.stage AND w.generation=vr2_jobs.generation AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status)"
+             "UPDATE vr2_jobs SET lease_until=clock_timestamp()+($1 * interval '1 second'),updated_at=now() WHERE id=$2 AND lease_token=$3 AND state='running' AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id WHERE w.id=vr2_jobs.workflow_id AND w.state='running' AND (w.current_stage=vr2_jobs.stage OR (vr2_jobs.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=vr2_jobs.generation AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status)"
         ).bind(self.lease_seconds()).bind(item.id).bind(item.lease_token)
             .execute(&self.db.pool).await?;
         let held=result.rows_affected()==1;
@@ -1310,7 +1358,70 @@ impl Scheduler {
                 return Ok(());
             }
         }
-        if let Some(next) = item.stage.after() {
+        let configuration:Value=sqlx::query_scalar("SELECT configuration FROM vr2_workflows WHERE id=$1").bind(item.workflow_id).fetch_one(&mut **tx).await?;
+        // A post-publication dubbing workflow must never create a new Publish stage.
+        if item.stage==Stage::Dubbing && configuration["post_publish_p2"].is_string(){
+            // The append reconciler consumes durable completed receipts.
+            // An append admission error must never roll back media completion.
+            if result.get("skipped").is_some(){
+                sqlx::query("UPDATE vr2_workflows SET configuration=configuration-'post_publish_p2',updated_at=now() WHERE id=$1").bind(item.workflow_id).execute(&mut **tx).await?;
+            }
+            sqlx::query("UPDATE vr2_workflows SET state='succeeded',updated_at=now() WHERE id=$1").bind(item.workflow_id).execute(&mut **tx).await?;
+            Self::event(tx,item.workflow_id,Some(item.id),"workflow.post_publish_dubbing_completed",json!({})).await?;
+            return Ok(());
+        }
+        let mut next=item.stage.after();
+        // One durable workflow, two independent stage leases. The primary
+        // stage remains the subtitle/render/publish cursor, while Index-Echo
+        // can claim its own operation immediately after download.
+        if item.stage==Stage::Download && crate::media::dubbing::echo_selected()
+            && configuration.get("after_render_publish").is_none()
+            && configuration.get("bilibili_direct_v1").is_none()
+            && configuration.get("auto_publish_dubbing_job_id").is_none() {
+            let profile:Value=sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'").fetch_optional(&mut **tx).await?.unwrap_or_else(||json!({}));
+            let (enabled,platforms)=crate::task_manual::auto_platform_selection(&profile,&configuration)?;
+            if (!enabled || platforms.is_empty() || platforms==["bilibili"]) && crate::media::dubbing::dubbing_enabled(&profile,&configuration)? {
+                sqlx::query("UPDATE vr2_workflows SET configuration=configuration||$2::jsonb,updated_at=now() WHERE id=$1").bind(item.workflow_id).bind(json!({"parallel_echo":true,"dubbing":{"enabled":true},"auto_publish":enabled,"auto_publish_platforms":platforms})).execute(&mut **tx).await?;
+                Self::insert_job(tx,item.workflow_id,item.task_id,item.generation,Stage::Dubbing).await?;
+                Self::event(tx,item.workflow_id,Some(item.id),"workflow.parallel_dubbing_scheduled",json!({})).await?;
+            }
+        }
+        if configuration["parallel_echo"]==true {
+            if item.stage==Stage::Render { next=Some(Stage::Publish); }
+            // Early P2 completion must not advance or finish the primary
+            // cursor. P1 settlement owns the decision about the archive.
+            if item.stage==Stage::Dubbing {
+                let cursor:String=sqlx::query_scalar("SELECT current_stage FROM vr2_workflows WHERE id=$1").bind(item.workflow_id).fetch_one(&mut **tx).await?;
+                if cursor=="dubbing" {
+                    sqlx::query("UPDATE vr2_workflows SET state='succeeded',updated_at=now() WHERE id=$1").bind(item.workflow_id).execute(&mut **tx).await?;
+                }
+                Self::event(tx,item.workflow_id,Some(item.id),"workflow.parallel_dubbing_completed",json!({})).await?;
+                return Ok(());
+            }
+            if item.stage==Stage::Publish {
+                let dub: (Uuid,String,Option<Value>)=sqlx::query_as("SELECT id,state,result FROM vr2_jobs WHERE workflow_id=$1 AND stage='dubbing' FOR UPDATE").bind(item.workflow_id).fetch_one(&mut **tx).await?;
+                let pending=matches!(dub.1.as_str(),"pending"|"running"|"awaiting");
+                let ready=dub.1=="succeeded" && dub.2.as_ref().is_some_and(|r|r.get("skipped").is_none());
+                if crate::bili_p2::receipt_aid(&result).is_ok() {
+                    // P1 was uploaded alone. Preserve the media until P2
+                    // succeeds, or until an operator explicitly cancels.
+                    sqlx::query("UPDATE vr2_workflows SET configuration=configuration||$2::jsonb,updated_at=now() WHERE id=$1").bind(item.workflow_id).bind(json!({"post_publish_p2":item.id,"post_publish_auto_append":true})).execute(&mut **tx).await?;
+                    sqlx::query("UPDATE tasks SET status='published'::task_status,error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1 AND status<>'canceled'::task_status").bind(item.task_id).execute(&mut **tx).await?;
+                    if pending { next=Some(Stage::Dubbing); }
+                    else if !ready && dub.1=="succeeded" {
+                        sqlx::query("UPDATE vr2_workflows SET configuration=configuration-'post_publish_p2' WHERE id=$1").bind(item.workflow_id).execute(&mut **tx).await?;
+                        next=Some(Stage::Cleanup);
+                    } else { next=None; }
+                } else if result["parts"]==2 && crate::publish::has_confirmed_result(&result) {
+                    next=Some(Stage::Cleanup);
+                } else if pending {
+                    // No verified native archive; keep P2 isolated without
+                    // scheduling a second publication.
+                    next=Some(Stage::Dubbing);
+                }
+            }
+        }
+        if let Some(next) = next {
             Self::insert_job(tx, item.workflow_id, item.task_id, item.generation, next).await?;
             sqlx::query("UPDATE vr2_workflows SET current_stage=$1,updated_at=now() WHERE id=$2")
                 .bind(next.as_str())
@@ -1483,7 +1594,7 @@ impl Scheduler {
         .bind(workflow_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE tasks SET status='failed'::task_status,error_code='V2_REMOTE_RENDER_FAILED',error_message=$1,updated_at=now() WHERE id=$2 AND status<>'canceled'::task_status")
+        sqlx::query("UPDATE tasks SET status='failed'::task_status,error_code='V2_REMOTE_RENDER_FAILED',error_message=$1,updated_at=now() WHERE id=$2 AND status NOT IN ('canceled'::task_status,'published'::task_status)")
             .bind(&message).bind(task_id).execute(&mut *tx).await?;
         Self::event(
             &mut tx,
@@ -1502,7 +1613,7 @@ impl Scheduler {
         if task.is_none() {
             return Err(AppError::Conflict("stale stage failure ignored".into()));
         }
-        let flow:Option<Uuid>=sqlx::query_scalar("SELECT id FROM vr2_workflows WHERE id=$1 AND task_id=$2 AND state='running' AND generation=$3 AND current_stage=$4 FOR UPDATE")
+        let flow:Option<Uuid>=sqlx::query_scalar("SELECT id FROM vr2_workflows WHERE id=$1 AND task_id=$2 AND state='running' AND generation=$3 AND (current_stage=$4 OR ($4='dubbing' AND configuration->'parallel_echo'='true'::jsonb)) FOR UPDATE")
             .bind(item.workflow_id).bind(item.task_id).bind(item.generation).bind(item.stage.as_str()).fetch_optional(&mut *tx).await?;
         if flow.is_none() {
             return Err(AppError::Conflict("stale stage failure ignored".into()));
@@ -1541,7 +1652,8 @@ impl Scheduler {
             };
             sqlx::query(statement).bind(item.id).bind(&item.operation_key).bind(error.chars().take(2000).collect::<String>()).execute(&mut *tx).await?;
         }
-        if failed {
+        let independent:bool=sqlx::query_scalar("SELECT $2='dubbing' AND COALESCE(configuration->'parallel_echo'='true'::jsonb,false) AND current_stage<>'dubbing' FROM vr2_workflows WHERE id=$1").bind(item.workflow_id).bind(item.stage.as_str()).fetch_one(&mut *tx).await?;
+        if failed && !independent {
             if item.stage == Stage::Publish {
                 crate::bilibili_publish_v1::mark_uncertain(
                     &mut tx,
@@ -2029,6 +2141,98 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // A real PostgreSQL fixture exercises both completion orders, the
+    // independent worker leases, asset proof, and the append ledger.
+    // No Bilibili network operation is made by this test.
+    #[tokio::test]
+    async fn parallel_echo_posting_real_postgres() {
+        let Ok(url)=std::env::var("VIDEOROLL_TEST_PARALLEL_ECHO_DB_URL") else{return};
+        let parsed=reqwest::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+        assert_eq!(parsed.path(),"/videoroll_test");
+        assert!(crate::media::dubbing::echo_selected());
+        let db=Database::connect(&url).await.unwrap();
+        sqlx::raw_sql(include_str!("../tests/bootstrap_legacy_for_integration.sql")).execute(&db.pool).await.unwrap();
+        db.migrate().await.unwrap();
+        let scheduler=Scheduler::new(db.clone(),Duration::from_secs(300));
+        let config=crate::Config::from_env().unwrap();
+        let store=crate::storage::AssetRegistry::new(db.clone(),config.storage_root.clone());
+        sqlx::query("INSERT INTO app_settings(key,value_json,version) VALUES($1,$2,1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json")
+            .bind(crate::youdub_control_v1::ECHO_GATE).bind(json!({"state":"running"})).execute(&db.pool).await.unwrap();
+        for scenario in ["early","late","during_upload","failed"] {
+            let task=Uuid::new_v4();
+            let flow=Uuid::new_v4();
+            let meta=json!({"title":"fixture","typeid":17,"tags":["fixture"],"copyright":1});
+            let raw=format!("v2/raw/{task}/source.mp4");
+            let srt=format!("v2/subtitles/{task}/source.srt");
+            let final_key=format!("v2/final/{task}/p1.mp4");
+            let output=format!("v2/dubbing/{task}/p2.mp4");
+            sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,priority,retry_count) VALUES($1,'local','own','downloaded','rust',0,0)").bind(task).execute(&db.pool).await.unwrap();
+            sqlx::query("INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration) VALUES($1,$2,1,'running','download',$3)").bind(flow).bind(task).bind(json!({"auto_publish":true,"auto_publish_platforms":["bilibili"],"auto_dub_p2":true,"publish":{"bilibili":meta}})).execute(&db.pool).await.unwrap();
+            let mut tx=db.pool.begin().await.unwrap();
+            Scheduler::insert_job(&mut tx,flow,task,1,Stage::Download).await.unwrap();
+            tx.commit().await.unwrap();
+            let download=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+            scheduler.complete(&download,StageOutcome::Completed{result:json!({"storage_key":raw})}).await.unwrap();
+            let a=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+            let b=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+            let (dub,subtitle)=if a.stage==Stage::Dubbing{(a,b)}else{(b,a)};
+            assert_eq!(dub.stage,Stage::Dubbing);
+            assert_eq!(subtitle.stage,Stage::Subtitle);
+            assert!(scheduler.heartbeat(&dub).await.unwrap());
+            assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"subtitle");
+            for (kind,key) in [("video_raw",&raw),("subtitle_srt",&srt),("video_final",&final_key),("video_dubbed",&output)] {
+                let sha="a".repeat(64);
+                sqlx::query("INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until) VALUES($1,$2,10,'live',now()+interval '2 days')").bind(key).bind(&sha).execute(&db.pool).await.unwrap();
+                sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES($1,$2,$3::asset_kind,$4,$5,10)").bind(Uuid::new_v4()).bind(task).bind(kind).bind(key).bind(sha).execute(&db.pool).await.unwrap();
+            }
+            if scenario!="failed" {
+                sqlx::query("UPDATE operation_inbox SET dubbing_source_video_key=$2,dubbing_source_srt_key='',dubbing_output_video_key=$3,dubbing_model_job_id=$4,dubbing_model_status='succeeded',dubbing_run_created_at=now() WHERE id=$1").bind(dub.id).bind(&raw).bind(&output).bind(Uuid::new_v4()).execute(&db.pool).await.unwrap();
+            }
+            if scenario=="early" {
+                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output})}).await.unwrap();
+                assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"subtitle");
+            } else if scenario=="failed" {
+                sqlx::query("UPDATE vr2_jobs SET max_attempts=attempts WHERE id=$1").bind(dub.id).execute(&db.pool).await.unwrap();
+                scheduler.fail(&dub,"fixture failure").await.unwrap();
+                assert_eq!(scheduler.workflow(flow).await.unwrap().state,"running");
+            }
+            scheduler.complete(&subtitle,StageOutcome::Completed{result:json!({})}).await.unwrap();
+            let render=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+            assert_eq!(render.stage,Stage::Render);
+            scheduler.complete(&render,StageOutcome::Completed{result:json!({})}).await.unwrap();
+            let publish=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+            assert_eq!(publish.stage,Stage::Publish);
+            let (_,parts)=crate::bilibili::archive_spec(&db,&publish,&config,&store).await.unwrap();
+            assert_eq!(parts.len(),if scenario=="early"{2}else{1});
+            if scenario=="during_upload" {
+                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output})}).await.unwrap();
+                assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"publish");
+            }
+            let aid=match scenario{"early"=>101,"late"=>102,"during_upload"=>103,_=>104};
+            let bv=format!("BVmockTest{aid}");
+            sqlx::query("INSERT INTO publish_jobs(id,task_id,platform,state,meta_json) VALUES($1,$2,'bilibili','submitting',$3)").bind(publish.id).bind(task).bind(&meta).execute(&db.pool).await.unwrap();
+            sqlx::query("UPDATE vr2_workflows SET configuration=configuration||$2::jsonb WHERE id=$1").bind(flow).bind(json!({"bilibili_auto_job_id":publish.id})).execute(&db.pool).await.unwrap();
+            scheduler.complete(&publish,StageOutcome::Completed{result:json!({"native_bilibili":true,"confirmed":true,"parts":parts.len(),"aid":aid,"bvid":bv,"submitted_meta":meta})}).await.unwrap();
+            assert_eq!(sqlx::query_scalar::<_,String>("SELECT status::text FROM tasks WHERE id=$1").bind(task).fetch_one(&db.pool).await.unwrap(),"published");
+            if scenario=="late" {
+                assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"dubbing");
+                assert!(scheduler.heartbeat(&dub).await.unwrap());
+                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output})}).await.unwrap();
+            }
+            crate::bili_p2::reconcile_automatic_append(&db).await.unwrap();
+            crate::bili_p2::reconcile_automatic_append(&db).await.unwrap();
+            let count:i64=sqlx::query_scalar("SELECT count(*) FROM vr2_bilibili_p2_appends WHERE publish_job_id=$1 AND state='queued'").bind(publish.id).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(count,if matches!(scenario,"late"|"during_upload"){1}else{0});
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM vr2_jobs WHERE task_id=$1 AND stage='publish'").bind(task).fetch_one(&db.pool).await.unwrap(),1);
+            if scenario=="failed" {
+                let mut tx=db.pool.begin().await.unwrap();
+                assert!(crate::storage::publication_cleanup_blocked(&mut tx,task).await.unwrap());
+                tx.rollback().await.unwrap();
+            }
+            println!("parallel P1/P2 scenario {scenario}: passed");
+        }
+    }
     #[tokio::test]
     async fn disabled_source_scan_creates_tasks_only_under_valid_lease() {
         let Ok(url)=std::env::var("VIDEOROLL_TEST_SCAN_INTAKE_DB_URL") else{return};
