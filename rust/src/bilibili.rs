@@ -1492,6 +1492,19 @@ pub async fn activity_catalog_audit(config:&Config,db:&Database,limit:usize)->Ap
     let client=BilibiliClient::new(&cookie,member_origin(config)?)?;
     crate::bili_activity::audit_catalog(&client.member,&client.origin,limit).await
 }
+/// Warm the shared public directory and default account mapping on the
+/// worker's normal maintenance cadence. No submission or enrollment.
+pub async fn refresh_activity_mapping(config:&Config,db:&Database)->AppResult<Value>{
+    if crate::settings::effective(db,"bilibili.publish").await?["ai_activity_enabled"]!=true{return Ok(Value::Null)}
+    let (cookie,csrf,_)=crate::bilibili_account_v1::selected_publication_credentials(db,config,None).await?;
+    let client=BilibiliClient::new(&cookie,member_origin(config)?)?;
+    let member_origin=client.origin.as_str().trim_end_matches('/');
+    let public_origin=if client.origin.scheme()=="http"{member_origin}else{"https://api.bilibili.com"};
+    let public=reqwest::Client::builder().user_agent("Mozilla/5.0 VideoRoll").redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build()?;
+    let catalog=crate::bili_activity::public_catalog(db,&public,public_origin,false).await?;
+    let binding=crate::bilibili_account_v1::publication_binding(None,&cookie,&csrf);
+    crate::bili_activity::mapped_catalog(db,&public,public_origin,&client.member,member_origin,&binding,&catalog).await
+}
 pub async fn publish(
     config: &Config,
     db: &Database,
@@ -1705,7 +1718,7 @@ pub async fn publish(
     // trigger a second upload or submission. Preserve explicitly chosen IDs.
     let activity_enabled=crate::settings::effective(db,"bilibili.publish").await.ok().is_some_and(|v|v["ai_activity_enabled"]==true);
     let mut activity_audit=json!({"enabled":activity_enabled,"selected":false,"reason":if meta.topic_id.is_some()||meta.mission_id.is_some(){"manual_preserved"}else if activity_enabled{"no_verified_selection"}else{"disabled"}});
-    match tokio::time::timeout(Duration::from_secs(240),crate::bili_activity::auto_select(db,config,&client.member,&client.origin,job.task_id,&meta,&mut activity_audit)).await{
+    match tokio::time::timeout(Duration::from_secs(240),crate::bili_activity::auto_select(db,config,&client.member,&client.origin,&crate::bilibili_account_v1::publication_binding(account,&cookie,&csrf),job.task_id,&meta,&mut activity_audit)).await{
         Ok(Ok(Some(selected)))=>{
             let value=serde_json::to_value(&selected).map_err(|_|AppError::Invalid("selected activity metadata invalid".into()))?;
             if crate::publish_review::ensure_approved(db,registry,config,job.task_id,&value).await.is_ok()

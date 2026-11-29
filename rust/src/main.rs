@@ -291,6 +291,22 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
+            if config.native_bilibili_allowed {
+                let mapping_config=config.clone();
+                let mapping_db=db.clone();
+                tokio::spawn(async move {
+                    let mut tick=tokio::time::interval(std::time::Duration::from_secs(60));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tick.tick().await;
+                        match videoroll_v2::bilibili::refresh_activity_mapping(&mapping_config,&mapping_db).await {
+                            Ok(v) if v["cache_hit"]==false => tracing::info!(checked=v["entries"].as_object().map_or(0,|o|o.len()),complete=v["complete"].as_bool().unwrap_or(false),"Bilibili activity mapping refreshed"),
+                            Ok(_)=>{},
+                            Err(_)=>tracing::warn!("Bilibili activity mapping refresh unavailable"),
+                        }
+                    }
+                });
+            }
             if config.native_bilibili_allowed && config.native_bilibili_subtitles {
                 let subtitles_config = config.clone();
                 let subtitles_db = db.clone();
