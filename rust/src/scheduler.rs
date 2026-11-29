@@ -688,6 +688,7 @@ impl Scheduler {
             let auto_retry=allow_post_publish && changes.get("manual_dub_operation_key").is_some_and(Value::is_null) && base.get("post_publish_auto_append")==Some(&json!(true));
             base.remove("p1_first");
             base.remove("parallel_echo");
+            base.remove("parallel_youdub");
             base.remove("post_publish_p2");
             base.remove("post_publish_auto_append");
             if let Some(pub_id)=post_publish{
@@ -695,6 +696,7 @@ impl Scheduler {
                 base.extend(changes.clone());
                 base.remove("p1_first");
                 base.remove("parallel_echo");
+                base.remove("parallel_youdub");
                 if crate::media::dubbing::echo_selected(){
                     base.insert("parallel_echo".into(),json!(true));
                 }
@@ -991,7 +993,7 @@ impl Scheduler {
     pub async fn reconcile_exhausted_jobs(&self) -> AppResult<u64> {
         let candidates=sqlx::query("SELECT j.id,j.task_id,j.workflow_id FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
             WHERE t.runtime_owner='rust' AND t.status<>'canceled'::task_status
-              AND w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=j.generation
+              AND w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=j.generation
               AND j.stage<>'publish' AND j.attempts>=j.max_attempts
               AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))
             ORDER BY j.updated_at,j.id LIMIT 100").fetch_all(&self.db.pool).await?;
@@ -1012,7 +1014,7 @@ impl Scheduler {
             let row=sqlx::query("UPDATE vr2_jobs j SET state='failed',last_error='stage attempt budget exhausted after worker lease expiry',lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()
                 WHERE j.id=$1 AND j.task_id=$2 AND j.workflow_id=$3 AND j.stage<>'publish' AND j.attempts>=j.max_attempts
                  AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))
-                 AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=j.generation)
+                 AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=j.generation)
                 RETURNING j.stage,j.attempts").bind(id).bind(task).bind(flow).fetch_optional(&mut *tx).await?;
             let Some(row) = row else {
                 continue;
@@ -1023,7 +1025,7 @@ impl Scheduler {
             if stage=="subtitle" {
                 sqlx::query("UPDATE subtitle_jobs s SET status='failed',error_message=$2,lease_owner=NULL,lease_until=NULL,updated_at=now() FROM vr2_jobs j WHERE j.id=$1 AND s.id=j.id AND s.operation_key=j.operation_key").bind(id).bind(error).execute(&mut *tx).await?;
             }
-            let independent:bool=sqlx::query_scalar("SELECT $2='dubbing' AND COALESCE(configuration->'parallel_echo'='true'::jsonb,false) AND current_stage<>'dubbing' FROM vr2_workflows WHERE id=$1").bind(flow).bind(&stage).fetch_one(&mut *tx).await?;
+            let independent:bool=sqlx::query_scalar("SELECT $2='dubbing' AND COALESCE((configuration->'parallel_echo'='true'::jsonb OR configuration->'parallel_youdub'='true'::jsonb),false) AND current_stage<>'dubbing' FROM vr2_workflows WHERE id=$1").bind(flow).bind(&stage).fetch_one(&mut *tx).await?;
             if !independent {
                 sqlx::query("UPDATE vr2_workflows SET state='failed',last_error=$2,updated_at=now() WHERE id=$1").bind(flow).bind(error).execute(&mut *tx).await?;
                 sqlx::query("UPDATE tasks SET status='failed'::task_status,error_code='V2_WORKFLOW_FAILED',error_message=$2,updated_at=now() WHERE id=$1 AND status NOT IN ('published'::task_status,'canceled'::task_status)").bind(task).bind(error).execute(&mut *tx).await?;
@@ -1072,7 +1074,7 @@ impl Scheduler {
                 JOIN tasks t ON t.id=j.task_id
                 WHERE w.state='running' AND t.runtime_owner='rust' AND t.status <> 'canceled'::task_status
                   AND ($4::uuid IS NULL OR (j.task_id=$4 AND j.workflow_id=$5))
-                  AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=j.generation AND j.attempts<j.max_attempts
+                  AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=j.generation AND j.attempts<j.max_attempts
                   AND (j.stage<>'dubbing' OR NOT COALESCE(
                     CASE WHEN jsonb_typeof(w.configuration#>'{dubbing,enabled}')='boolean' THEN (w.configuration#>>'{dubbing,enabled}')::boolean END,
                     CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN (w.configuration->>'auto_dub_p2')::boolean END,
@@ -1141,7 +1143,7 @@ impl Scheduler {
     }
     pub async fn heartbeat(&self, item: &WorkItem) -> AppResult<bool> {
         let result = sqlx::query(
-             "UPDATE vr2_jobs SET lease_until=clock_timestamp()+($1 * interval '1 second'),updated_at=now() WHERE id=$2 AND lease_token=$3 AND state='running' AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id WHERE w.id=vr2_jobs.workflow_id AND w.state='running' AND (w.current_stage=vr2_jobs.stage OR (vr2_jobs.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=vr2_jobs.generation AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status)"
+             "UPDATE vr2_jobs SET lease_until=clock_timestamp()+($1 * interval '1 second'),updated_at=now() WHERE id=$2 AND lease_token=$3 AND state='running' AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id WHERE w.id=vr2_jobs.workflow_id AND w.state='running' AND (w.current_stage=vr2_jobs.stage OR (vr2_jobs.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=vr2_jobs.generation AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status)"
         ).bind(self.lease_seconds()).bind(item.id).bind(item.lease_token)
             .execute(&self.db.pool).await?;
         let held=result.rows_affected()==1;
@@ -1375,19 +1377,25 @@ impl Scheduler {
         // One durable workflow, two independent stage leases. The primary
         // stage remains the subtitle/render/publish cursor, while Index-Echo
         // can claim its own operation immediately after download.
-        if item.stage==Stage::Download && crate::media::dubbing::echo_selected()
+        let echo=crate::media::dubbing::echo_selected();
+        // YouDub requires the P1 translation. Start it after Subtitle settles,
+        // alongside P1 rendering; retain historical video-only Echo semantics.
+        if ((item.stage==Stage::Download && echo) || (item.stage==Stage::Subtitle && !echo
+            && configuration["parallel_echo"]!=true && configuration["parallel_youdub"]!=true))
             && configuration.get("after_render_publish").is_none()
             && configuration.get("bilibili_direct_v1").is_none()
             && configuration.get("auto_publish_dubbing_job_id").is_none() {
             let profile:Value=sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'").fetch_optional(&mut **tx).await?.unwrap_or_else(||json!({}));
             let (enabled,platforms)=crate::task_manual::auto_platform_selection(&profile,&configuration)?;
             if (!enabled || platforms.is_empty() || platforms==["bilibili"]) && crate::media::dubbing::dubbing_enabled(&profile,&configuration)? {
-                sqlx::query("UPDATE vr2_workflows SET configuration=configuration||$2::jsonb,updated_at=now() WHERE id=$1").bind(item.workflow_id).bind(json!({"parallel_echo":true,"dubbing":{"enabled":true},"auto_publish":enabled,"auto_publish_platforms":platforms})).execute(&mut **tx).await?;
+                let mut patch=json!({"dubbing":{"enabled":true},"auto_publish":enabled,"auto_publish_platforms":platforms});
+                patch[if echo{"parallel_echo"}else{"parallel_youdub"}]=json!(true);
+                sqlx::query("UPDATE vr2_workflows SET configuration=configuration||$2::jsonb,updated_at=now() WHERE id=$1").bind(item.workflow_id).bind(patch).execute(&mut **tx).await?;
                 Self::insert_job(tx,item.workflow_id,item.task_id,item.generation,Stage::Dubbing).await?;
                 Self::event(tx,item.workflow_id,Some(item.id),"workflow.parallel_dubbing_scheduled",json!({})).await?;
             }
         }
-        if configuration["parallel_echo"]==true {
+        if configuration["parallel_echo"]==true || configuration["parallel_youdub"]==true {
             if item.stage==Stage::Render { next=Some(Stage::Publish); }
             // Early P2 completion must not advance or finish the primary
             // cursor. P1 settlement owns the decision about the archive.
@@ -1614,7 +1622,7 @@ impl Scheduler {
         if task.is_none() {
             return Err(AppError::Conflict("stale stage failure ignored".into()));
         }
-        let flow:Option<Uuid>=sqlx::query_scalar("SELECT id FROM vr2_workflows WHERE id=$1 AND task_id=$2 AND state='running' AND generation=$3 AND (current_stage=$4 OR ($4='dubbing' AND configuration->'parallel_echo'='true'::jsonb)) FOR UPDATE")
+        let flow:Option<Uuid>=sqlx::query_scalar("SELECT id FROM vr2_workflows WHERE id=$1 AND task_id=$2 AND state='running' AND generation=$3 AND (current_stage=$4 OR ($4='dubbing' AND (configuration->'parallel_echo'='true'::jsonb OR configuration->'parallel_youdub'='true'::jsonb))) FOR UPDATE")
             .bind(item.workflow_id).bind(item.task_id).bind(item.generation).bind(item.stage.as_str()).fetch_optional(&mut *tx).await?;
         if flow.is_none() {
             return Err(AppError::Conflict("stale stage failure ignored".into()));
@@ -1653,7 +1661,7 @@ impl Scheduler {
             };
             sqlx::query(statement).bind(item.id).bind(&item.operation_key).bind(error.chars().take(2000).collect::<String>()).execute(&mut *tx).await?;
         }
-        let independent:bool=sqlx::query_scalar("SELECT $2='dubbing' AND COALESCE(configuration->'parallel_echo'='true'::jsonb,false) AND current_stage<>'dubbing' FROM vr2_workflows WHERE id=$1").bind(item.workflow_id).bind(item.stage.as_str()).fetch_one(&mut *tx).await?;
+        let independent:bool=sqlx::query_scalar("SELECT $2='dubbing' AND COALESCE((configuration->'parallel_echo'='true'::jsonb OR configuration->'parallel_youdub'='true'::jsonb),false) AND current_stage<>'dubbing' FROM vr2_workflows WHERE id=$1").bind(item.workflow_id).bind(item.stage.as_str()).fetch_one(&mut *tx).await?;
         if failed && !independent {
             if item.stage == Stage::Publish {
                 crate::bilibili_publish_v1::mark_uncertain(
@@ -2151,7 +2159,8 @@ mod tests {
         let parsed=reqwest::Url::parse(&url).unwrap();
         assert_eq!(parsed.host_str(),Some("127.0.0.1"));
         assert_eq!(parsed.path(),"/videoroll_test");
-        assert!(crate::media::dubbing::echo_selected());
+        let echo=crate::media::dubbing::echo_selected();
+        let engine=if echo{"index-echo"}else{"youdub"};
         let db=Database::connect(&url).await.unwrap();
         sqlx::raw_sql(include_str!("../tests/bootstrap_legacy_for_integration.sql")).execute(&db.pool).await.unwrap();
         db.migrate().await.unwrap();
@@ -2161,6 +2170,7 @@ mod tests {
         sqlx::query("INSERT INTO app_settings(key,value_json,version) VALUES($1,$2,1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json")
             .bind(crate::youdub_control_v1::ECHO_GATE).bind(json!({"state":"running"})).execute(&db.pool).await.unwrap();
         for scenario in ["early","late","during_upload","failed","quality_blocked"] {
+            if !echo && scenario=="quality_blocked"{continue;}
             let task=Uuid::new_v4();
             let flow=Uuid::new_v4();
             let meta=json!({"title":"fixture","typeid":17,"tags":["fixture"],"copyright":1});
@@ -2175,13 +2185,16 @@ mod tests {
             tx.commit().await.unwrap();
             let download=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
             scheduler.complete(&download,StageOutcome::Completed{result:json!({"storage_key":raw})}).await.unwrap();
-            let a=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
-            let b=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
-            let (dub,subtitle)=if a.stage==Stage::Dubbing{(a,b)}else{(b,a)};
-            assert_eq!(dub.stage,Stage::Dubbing);
+            let subtitle_or_dub=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+            let (dub,subtitle)=if echo{
+                let b=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+                let (dub,sub)=if subtitle_or_dub.stage==Stage::Dubbing{(subtitle_or_dub,b)}else{(b,subtitle_or_dub)};
+                (Some(dub),sub)
+            }else{
+                assert!(scheduler.claim_scoped(Some((task,flow))).await.unwrap().is_none());
+                (None,subtitle_or_dub)
+            };
             assert_eq!(subtitle.stage,Stage::Subtitle);
-            assert!(scheduler.heartbeat(&dub).await.unwrap());
-            assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"subtitle");
             for (kind,key) in [("video_raw",&raw),("subtitle_srt",&srt),("video_final",&final_key),("video_dubbed",&output)] {
                 let sha="a".repeat(64);
                 sqlx::query("INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until) VALUES($1,$2,10,'live',now()+interval '2 days')").bind(key).bind(&sha).execute(&db.pool).await.unwrap();
@@ -2191,27 +2204,35 @@ mod tests {
             tokio::fs::create_dir_all(reference.parent().unwrap()).await.unwrap();
             tokio::fs::write(&reference,"1\n00:00:00,000 --> 00:00:03,000\n我们正在观测地球的天气变化\n").await.unwrap();
             let quality=if scenario=="quality_blocked"{json!([])}else{json!([{"start":0.,"end":3.,"src":"We are observing weather changes on Earth","text":"我们正在观测地球的天气变化"}])};
+            scheduler.complete(&subtitle,StageOutcome::Completed{result:json!({})}).await.unwrap();
+            let (dub,render)=if let Some(dub)=dub{
+                (dub,scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap())
+            }else{
+                let a=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+                let b=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+                if a.stage==Stage::Dubbing{(a,b)}else{(b,a)}
+            };
+            assert_eq!(dub.stage,Stage::Dubbing);
+            assert_eq!(render.stage,Stage::Render);
+            assert!(scheduler.heartbeat(&dub).await.unwrap());
             if scenario!="failed" {
-                sqlx::query("UPDATE operation_inbox SET dubbing_source_video_key=$2,dubbing_source_srt_key='',dubbing_output_video_key=$3,dubbing_model_job_id=$4,dubbing_model_status='succeeded',dubbing_run_created_at=now() WHERE id=$1").bind(dub.id).bind(&raw).bind(&output).bind(Uuid::new_v4()).execute(&db.pool).await.unwrap();
+                sqlx::query("UPDATE operation_inbox SET dubbing_source_video_key=$2,dubbing_source_srt_key=$5,dubbing_output_video_key=$3,dubbing_model_job_id=$4,dubbing_model_status='succeeded',dubbing_run_created_at=now() WHERE id=$1").bind(dub.id).bind(&raw).bind(&output).bind(Uuid::new_v4()).bind(if echo{""}else{&srt}).execute(&db.pool).await.unwrap();
             }
             if matches!(scenario,"early"|"quality_blocked") {
-                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output,"quality_segments":quality})}).await.unwrap();
-                assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"subtitle");
+                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":engine,"video_key":output,"quality_segments":quality})}).await.unwrap();
+                assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"render");
             } else if scenario=="failed" {
                 sqlx::query("UPDATE vr2_jobs SET max_attempts=attempts WHERE id=$1").bind(dub.id).execute(&db.pool).await.unwrap();
                 scheduler.fail(&dub,"fixture failure").await.unwrap();
                 assert_eq!(scheduler.workflow(flow).await.unwrap().state,"running");
             }
-            scheduler.complete(&subtitle,StageOutcome::Completed{result:json!({})}).await.unwrap();
-            let render=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
-            assert_eq!(render.stage,Stage::Render);
             scheduler.complete(&render,StageOutcome::Completed{result:json!({})}).await.unwrap();
             let publish=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
             assert_eq!(publish.stage,Stage::Publish);
             let (_,parts)=crate::bilibili::archive_spec(&db,&publish,&config,&store).await.unwrap();
             assert_eq!(parts.len(),if scenario=="early"{2}else{1});
             if scenario=="during_upload" {
-                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output,"quality_segments":quality})}).await.unwrap();
+                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":engine,"video_key":output,"quality_segments":quality})}).await.unwrap();
                 assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"publish");
             }
             let aid=match scenario{"early"=>101,"late"=>102,"during_upload"=>103,"quality_blocked"=>105,_=>104};
@@ -2223,7 +2244,7 @@ mod tests {
             if scenario=="late" {
                 assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"dubbing");
                 assert!(scheduler.heartbeat(&dub).await.unwrap());
-                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output,"quality_segments":quality})}).await.unwrap();
+                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":engine,"video_key":output,"quality_segments":quality})}).await.unwrap();
             }
             crate::bili_p2::reconcile_automatic_append(&db,&store).await.unwrap();
             crate::bili_p2::reconcile_automatic_append(&db,&store).await.unwrap();

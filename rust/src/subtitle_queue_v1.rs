@@ -406,7 +406,7 @@ async fn queue_get(
         LEFT JOIN app_settings title ON title.key='task.title.'||t.id::text
         WHERE j.stage='dubbing' AND j.state IN ('pending','running','awaiting')
           AND w.state='running' AND w.generation=j.generation
-          AND (w.current_stage=j.stage OR w.configuration->'parallel_echo'='true'::jsonb)
+          AND (w.current_stage=j.stage OR (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))
           AND t.runtime_owner='rust' AND t.status::text<>'canceled'
         ORDER BY (j.state='running' AND j.lease_until>now()) DESC NULLS LAST,t.priority DESC,j.created_at LIMIT $1"#)
         .bind(limit).fetch_all(&state.db.pool).await?;
@@ -426,7 +426,7 @@ pub(crate) async fn broker_snapshot(state: &AppState) -> AppResult<Value> {
           (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=now())) AS expired
         FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
         JOIN tasks t ON t.id=j.task_id
-        WHERE w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.configuration->'parallel_echo'='true'::jsonb)) AND w.generation=j.generation
+        WHERE w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=j.generation
           AND t.runtime_owner='rust' AND t.status::text<>'canceled'
           AND j.state IN ('pending','running','awaiting')
     ), classified AS (

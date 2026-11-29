@@ -766,6 +766,9 @@ pub async fn process(
     let echo_pinned=match echo_root.as_ref(){Some(p)=>fs::try_exists(p.join(".videoroll-source-pins").join(format!("{echo_id}.json"))).await?,None=>false};
     if old_pinned&&echo_pinned{return Err(AppError::Conflict("multiple dubbing backend pins".into()))}
     let echo=echo_pinned||(!old_pinned&&echo_selected());
+    if echo && !echo_selected(){
+        return Err(AppError::Conflict("Index-Echo is disabled; create a new YouDub job from the original video and translated subtitles".into()));
+    }
     let runtime=if echo{echo_root.as_deref()}else{config.youdub_runtime.as_deref()}.ok_or_else(||AppError::Unavailable("selected dubbing runtime is not configured".into()))?;
     ensure_isolated_runtime(runtime)?;
     if echo && config.youdub_runtime.as_deref()==Some(runtime){return Err(AppError::Invalid("Index-Echo and YouDub runtime must be separate".into()))}

@@ -26,7 +26,7 @@ const LABELS: Record<string, string> = {
 const STAGE_LABELS: Record<string, string> = {
   download: "读取视频", separate: "Demucs 分离声音", asr: "检查字幕",
   asr_fix: "校正原文", translate: "加载中文翻译",
-  split_audio: "参考声音切分", tts: "语音生成",
+  split_audio: "参考声音切分", tts: "VoxCPM2 语音合成",
   merge_audio: "原生音频对齐 / 混音", merge_video: "MP4 视频合成",
 };
 
@@ -61,7 +61,7 @@ export function TaskDetailDubbing({
     subtitles[0]?.id ?? "";
   const latest = jobs[0];
   const active = jobs.some((job) => ACTIVE.has(job.status));
-  const ready = statusError === null && status?.native.engine === "index-echo:s2st" && status.native.accepting_jobs && status.worker.state === "active";
+  const ready = statusError === null && status?.native.engine === "youdub:voxcpm2" && status.native.accepting_jobs && status.worker.state === "active";
   const canSubmit = Boolean(ready && selectedSubtitle && rawVideos.length === 1 &&
     !active && !busy && task?.status !== "CANCELED");
 
@@ -78,9 +78,9 @@ export function TaskDetailDubbing({
     if (!statusRequest.current) {
       statusRequest.current = true;
       pending.push(fetchJson<EngineStatus>(orchestratorUrl("/settings/dubbing")).then(engine => {
-        if (engine.native.engine !== "index-echo:s2st") {
+        if (engine.native.engine !== "youdub:voxcpm2") {
           setStatus(null);
-          setStatusError("当前后端不是 Index-Echo，已禁用新配音操作。");
+          setStatusError("当前后端不是 YouDub，已禁用新配音操作。");
         } else {
           setStatus(engine);
           setStatusError(null);
@@ -104,7 +104,7 @@ export function TaskDetailDubbing({
         subtitle_job_id: selectedSubtitle,
         subtitle_video_key: rawVideos[0].storage_key,
         operation_key: createYouDubOperationKey(),
-        model_path: "index-echo:s2st",
+        model_path: "youdub:voxcpm2",
         voice: "reference",
         preview_only: false,
       });
@@ -136,8 +136,8 @@ export function TaskDetailDubbing({
   }
 
   const drawJob = (job: DubbingJob) => {
-    const native = job.output.engine === "index-echo" || job.request.model_path === "index-echo:s2st";
-    const label = native ? "Index-Echo S2ST" : "历史配音记录（只读）";
+    const native = job.output.engine === "youdub" || job.request.model_path === "youdub:voxcpm2";
+    const label = native ? "YouDub · VoxCPM2" : "历史配音记录（只读）";
     const audio = (assets ?? []).find((asset) => asset.storage_key === job.output.audio_key);
     const video = (assets ?? []).find((asset) => asset.storage_key === job.output.video_key);
     return <div key={job.id} className="rounded border p-3 space-y-2">
@@ -179,12 +179,12 @@ export function TaskDetailDubbing({
   return <section className="space-y-4 rounded border border-slate-200 bg-white p-4 text-slate-900 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100">
     <div className="flex items-center justify-between gap-3">
       <div>
-        <h3 className="font-semibold text-lg">Index-Echo S2ST · 中文配音</h3>
-        <p className="text-sm text-slate-600">官方 video-dub：直接翻译原语音、分段对齐、混音并输出 MP4。</p>
+        <h3 className="font-semibold text-lg">YouDub · VoxCPM2 中文配音</h3>
+        <p className="text-sm text-slate-600">使用 P1 中文译稿、Demucs 人声分离、VoxCPM2 音色克隆与全局对齐。</p>
       </div>
       <Link to="/settings/dubbing" className="text-sm text-sky-700 underline">引擎管理</Link>
     </div>
-    <p className="text-sm">模型：{status?.native.model ?? "未知"} ·
+    <p className="text-sm">模型：{!status ? "未知" : status.native.installed ? "VoxCPM2" : "尚未安装"} ·
       控制：{!status ? "未知" : status.native.enabled ? "已启用" : "未启用"} ·
       Worker：{!status ? "未知" : status.worker.state === "active" ? "运行中" : "未运行"}</p>
     <div className="grid gap-3 md:grid-cols-2">
@@ -207,7 +207,7 @@ export function TaskDetailDubbing({
     </button>
     <button type="button" onClick={() => { void refresh(); void refreshAssets(); }}
       disabled={busy} className="ml-2 rounded border px-4 py-2 text-sm">刷新状态</button>
-    {statusError ? <p role="alert" className="text-sm text-amber-700">引擎状态暂不可用，作业进度继续独立刷新。{statusError}</p> : !ready && <p className="text-sm text-amber-700">{status ? "配音服务暂未就绪或正在推理；当前作业不受影响。" : "正在获取 Index-Echo 状态…"}</p>}
+    {statusError ? <p role="alert" className="text-sm text-amber-700">引擎状态暂不可用，作业进度继续独立刷新。{statusError}</p> : !ready && <p className="text-sm text-amber-700">{status ? "配音服务暂未就绪或正在推理；当前作业不受影响。" : "正在获取 YouDub 状态…"}</p>}
     {error ? (
       <InlineNotice title="配音操作失败" tone="danger">
         <TechnicalDetails className="mt-2"><div className="break-all font-mono">{error}</div></TechnicalDetails>

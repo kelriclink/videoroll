@@ -441,10 +441,10 @@ pub async fn archive_spec(
         .await?
         .or(latest_asset_key(db, job.task_id, "video_raw").await?)
         .ok_or_else(|| AppError::NotFound("P1 finished video missing".into()))?;
-    let mut p2 = if profile["parallel_echo"]==true {
+    let mut p2 = if profile["parallel_echo"]==true || profile["parallel_youdub"]==true {
         // Asset installation can precede final receipt settlement. Never
         // include a partially committed P2 or block P1 on its completion.
-        sqlx::query_scalar::<_,String>("SELECT r.output_video_key FROM vr2_dubbing_runs r JOIN vr2_jobs j ON j.id=r.job_id JOIN assets a ON a.task_id=r.task_id AND a.storage_key=r.output_video_key AND a.kind::text='video_dubbed' JOIN storage_objects o ON o.storage_key=a.storage_key AND o.state='live' WHERE r.workflow_id=$1 AND r.task_id=$2 AND r.source_srt_key='' AND r.model_status='succeeded' AND j.state='succeeded' AND j.stage='dubbing' AND r.source_video_key=(SELECT storage_key FROM assets WHERE task_id=$2 AND kind::text='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1) LIMIT 1").bind(job.workflow_id).bind(job.task_id).fetch_optional(&db.pool).await?
+        sqlx::query_scalar::<_,String>("SELECT r.output_video_key FROM vr2_dubbing_runs r JOIN vr2_jobs j ON j.id=r.job_id JOIN assets a ON a.task_id=r.task_id AND a.storage_key=r.output_video_key AND a.kind::text='video_dubbed' JOIN storage_objects o ON o.storage_key=a.storage_key AND o.state='live' WHERE r.workflow_id=$1 AND r.task_id=$2 AND (($3::bool AND r.source_srt_key='') OR (NOT $3::bool AND r.source_srt_key=(SELECT storage_key FROM assets WHERE task_id=$2 AND kind::text='subtitle_srt' ORDER BY created_at DESC,id DESC LIMIT 1))) AND r.model_status='succeeded' AND j.state='succeeded' AND j.stage='dubbing' AND r.source_video_key=(SELECT storage_key FROM assets WHERE task_id=$2 AND kind::text='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1) LIMIT 1").bind(job.workflow_id).bind(job.task_id).bind(profile["parallel_echo"]==true).fetch_optional(&db.pool).await?
     } else {latest_asset_key(db, job.task_id, "video_dubbed").await?};
     if let Some(key)=p2.as_deref(){
         let dub:Option<uuid::Uuid>=sqlx::query_scalar("SELECT j.id FROM vr2_dubbing_runs r JOIN vr2_jobs j ON j.id=r.job_id WHERE r.task_id=$1 AND r.output_video_key=$2 AND j.stage='dubbing' AND j.state='succeeded' ORDER BY j.updated_at DESC LIMIT 1").bind(job.task_id).bind(key).fetch_optional(&db.pool).await?;
