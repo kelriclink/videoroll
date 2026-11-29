@@ -138,6 +138,35 @@ def main():
         state_dict_loader._load_state_dict_from_keys = load_flat_keys
     print(f"Index-Echo GPU {torch.cuda.get_device_name(0)}; ST dtype={dtype}; torch={torch.__version__}", flush=True)
 
+    # Adapt the current export to the older official HTTP contract without
+    # touching model weights. Request-local seed is consumed inside the
+    # upstream serialized model call, not by an unsynchronized RNG mutation.
+    import contextvars
+    from modeling_dubbing import DubbingBridgeModel
+    request_seed = contextvars.ContextVar("echo_seed", default=42)
+    original_load = DubbingBridgeModel.from_pretrained
+
+    def load_compatible(cls, *a, **kw):
+        loaded = original_load(*a, **kw)
+        pipe = loaded._pipe
+        original_extract, original_synth = pipe.extract, pipe.synth
+
+        def extract(*a, **kw):
+            result = original_extract(*a, **kw)
+            result["zh"] = result.get("src_line") or result.get("zh", "")
+            return result
+
+        def synth(*a, **kw):
+            kw.setdefault("seed", request_seed.get())
+            wav, info = original_synth(*a, **kw)
+            info["zh"] = info.get("src_line") or info.get("zh", "")
+            return wav, info
+
+        pipe.extract = extract
+        pipe.synth = synth
+        return loaded
+
+    DubbingBridgeModel.from_pretrained = classmethod(load_compatible)
     from serve_s2st import build_app
     app = build_app(str(model))
     cold_start_seconds = time.monotonic() - started
@@ -152,6 +181,7 @@ def main():
             from fastapi.responses import JSONResponse
             return JSONResponse({"ok": True, "langs": ["en", "es", "ja", "ko", "zh"],
                                  "model_revision": args.revision,
+                                 "quality_protocol": 2,
                                  "translator_dtype": str(dtype),
                                  "gpu": torch.cuda.get_device_name(0),
                                  "allocated_bytes": torch.cuda.memory_allocated(0),
@@ -159,14 +189,24 @@ def main():
                                  "peak_allocated_bytes": torch.cuda.max_memory_allocated(0),
                                  "cold_start_seconds": round(cold_start_seconds, 3),
                                  **metrics})
-        if request.url.path != "/s2st" or request.method != "POST":
+        if request.url.path not in ("/s2st", "/s2tt") or request.method != "POST":
             return await call_next(request)
+        from fastapi.responses import JSONResponse
+        try:
+            seed = int(request.headers.get("x-videoroll-echo-seed", "42"))
+            if not 0 <= seed <= 2147483647:
+                raise ValueError("seed out of range")
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "invalid seed"}, status_code=400)
+        token = request_seed.set(seed)
         begin = time.monotonic()
         try:
             response = await call_next(request)
         except Exception:
             metrics["failed_requests"] += 1
             raise
+        finally:
+            request_seed.reset(token)
         if response.status_code < 400:
             metrics["successful_requests"] += 1
             metrics["last_request_seconds"] = round(time.monotonic() - begin, 3)

@@ -2160,7 +2160,7 @@ mod tests {
         let store=crate::storage::AssetRegistry::new(db.clone(),config.storage_root.clone());
         sqlx::query("INSERT INTO app_settings(key,value_json,version) VALUES($1,$2,1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json")
             .bind(crate::youdub_control_v1::ECHO_GATE).bind(json!({"state":"running"})).execute(&db.pool).await.unwrap();
-        for scenario in ["early","late","during_upload","failed"] {
+        for scenario in ["early","late","during_upload","failed","quality_blocked"] {
             let task=Uuid::new_v4();
             let flow=Uuid::new_v4();
             let meta=json!({"title":"fixture","typeid":17,"tags":["fixture"],"copyright":1});
@@ -2187,11 +2187,15 @@ mod tests {
                 sqlx::query("INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until) VALUES($1,$2,10,'live',now()+interval '2 days')").bind(key).bind(&sha).execute(&db.pool).await.unwrap();
                 sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES($1,$2,$3::asset_kind,$4,$5,10)").bind(Uuid::new_v4()).bind(task).bind(kind).bind(key).bind(sha).execute(&db.pool).await.unwrap();
             }
+            let reference=store.resolve_existing(&srt).await.unwrap();
+            tokio::fs::create_dir_all(reference.parent().unwrap()).await.unwrap();
+            tokio::fs::write(&reference,"1\n00:00:00,000 --> 00:00:03,000\n我们正在观测地球的天气变化\n").await.unwrap();
+            let quality=if scenario=="quality_blocked"{json!([])}else{json!([{"start":0.,"end":3.,"src":"We are observing weather changes on Earth","text":"我们正在观测地球的天气变化"}])};
             if scenario!="failed" {
                 sqlx::query("UPDATE operation_inbox SET dubbing_source_video_key=$2,dubbing_source_srt_key='',dubbing_output_video_key=$3,dubbing_model_job_id=$4,dubbing_model_status='succeeded',dubbing_run_created_at=now() WHERE id=$1").bind(dub.id).bind(&raw).bind(&output).bind(Uuid::new_v4()).execute(&db.pool).await.unwrap();
             }
-            if scenario=="early" {
-                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output})}).await.unwrap();
+            if matches!(scenario,"early"|"quality_blocked") {
+                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output,"quality_segments":quality})}).await.unwrap();
                 assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"subtitle");
             } else if scenario=="failed" {
                 sqlx::query("UPDATE vr2_jobs SET max_attempts=attempts WHERE id=$1").bind(dub.id).execute(&db.pool).await.unwrap();
@@ -2207,10 +2211,10 @@ mod tests {
             let (_,parts)=crate::bilibili::archive_spec(&db,&publish,&config,&store).await.unwrap();
             assert_eq!(parts.len(),if scenario=="early"{2}else{1});
             if scenario=="during_upload" {
-                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output})}).await.unwrap();
+                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output,"quality_segments":quality})}).await.unwrap();
                 assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"publish");
             }
-            let aid=match scenario{"early"=>101,"late"=>102,"during_upload"=>103,_=>104};
+            let aid=match scenario{"early"=>101,"late"=>102,"during_upload"=>103,"quality_blocked"=>105,_=>104};
             let bv=format!("BVmockTest{aid}");
             sqlx::query("INSERT INTO publish_jobs(id,task_id,platform,state,meta_json) VALUES($1,$2,'bilibili','submitting',$3)").bind(publish.id).bind(task).bind(&meta).execute(&db.pool).await.unwrap();
             sqlx::query("UPDATE vr2_workflows SET configuration=configuration||$2::jsonb WHERE id=$1").bind(flow).bind(json!({"bilibili_auto_job_id":publish.id})).execute(&db.pool).await.unwrap();
@@ -2219,14 +2223,17 @@ mod tests {
             if scenario=="late" {
                 assert_eq!(scheduler.workflow(flow).await.unwrap().current_stage,"dubbing");
                 assert!(scheduler.heartbeat(&dub).await.unwrap());
-                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output})}).await.unwrap();
+                scheduler.complete(&dub,StageOutcome::Completed{result:json!({"engine":"index-echo","video_key":output,"quality_segments":quality})}).await.unwrap();
             }
-            crate::bili_p2::reconcile_automatic_append(&db).await.unwrap();
-            crate::bili_p2::reconcile_automatic_append(&db).await.unwrap();
+            crate::bili_p2::reconcile_automatic_append(&db,&store).await.unwrap();
+            crate::bili_p2::reconcile_automatic_append(&db,&store).await.unwrap();
             let count:i64=sqlx::query_scalar("SELECT count(*) FROM vr2_bilibili_p2_appends WHERE publish_job_id=$1 AND state='queued'").bind(publish.id).fetch_one(&db.pool).await.unwrap();
             assert_eq!(count,if matches!(scenario,"late"|"during_upload"){1}else{0});
             assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM vr2_jobs WHERE task_id=$1 AND stage='publish'").bind(task).fetch_one(&db.pool).await.unwrap(),1);
-            if scenario=="failed" {
+            if scenario=="quality_blocked" {
+                assert_eq!(sqlx::query_scalar::<_,String>("SELECT result#>>'{quality_review,status}' FROM vr2_jobs WHERE id=$1").bind(dub.id).fetch_one(&db.pool).await.unwrap(),"needs_review");
+            }
+            if matches!(scenario,"failed"|"quality_blocked") {
                 let mut tx=db.pool.begin().await.unwrap();
                 assert!(crate::storage::publication_cleanup_blocked(&mut tx,task).await.unwrap());
                 tx.rollback().await.unwrap();

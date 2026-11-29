@@ -87,6 +87,7 @@ export type DubbingJob = {
     duration?: number;
     segments_total?: number | null;
     segments_completed?: number | null;
+    quality_review?: { status: "passed" | "needs_review"; issue_count?: number; reason?: string; issues?: Array<{reason: string; start_ms?: number}> } | null;
     attempt?: number;
     max_attempts?: number;
     youdub?: { task_id: string; stage: string; stages: Array<{ name: string; status: string; progress?: number }> };

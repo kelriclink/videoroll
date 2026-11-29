@@ -46,6 +46,37 @@ class IndexEchoBridgeTest(unittest.TestCase):
                 with self.assertRaises((ValueError, RuntimeError)):
                     bridge.checked_audio(dict(valid, **changes))
 
+    def test_quality_screens_omissions_repetition_and_short_speech(self):
+        valid={"ok":True,"text":"我们正在观测地球天气变化","src_line":"We are observing changes in the weather on Earth","_wav_bytes":wav(seconds=2.0)}
+        bridge.quality_check(valid,3.)
+        self.assertEqual(valid["zh"],valid["src_line"])
+        for change in [{"text":"啊"},{"src_line":"","zh":""},{"text":"我们正在我们正在我们正在我们正在"},{"_wav_bytes":wav(seconds=0.04)}]:
+            with self.subTest(change=list(change)):
+                with self.assertRaises(ValueError):
+                    bridge.quality_check(dict(valid,**change),3.)
+
+    def test_sentence_boundaries_keep_all_speech(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ref=Path(temp)/"ref.srt"
+            ref.write_text("1\n00:00:00,000 --> 00:00:02,000\n一句话没有结束，\n\n2\n00:00:02,100 --> 00:00:04,000\n现在结束。\n\n3\n00:00:04,200 --> 00:00:06,000\n下一句。\n")
+            self.assertEqual(bridge.prefer_sentence_boundaries([(0.,2.),(2.1,4.),(4.2,6.)],ref,9.5),[(0.,4.),(4.2,6.)])
+
+    def test_seed_changes_after_quality_failure(self):
+        class Base:
+            seeds=[]
+            def dub(self,*a,**kw):
+                Base.seeds.append(self.quality_seed)
+                return {"ok":True,"text":"我们正在观测地球天气变化","zh":"We are observing changes in the weather on Earth","hit_eos":len(Base.seeds)>1,"_wav_bytes":wav(seconds=1.5)}
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            source=root/"input.wav"
+            source.write_bytes(wav(seconds=3.0))
+            client=bridge.checkpointed_client(Base,root/"cache","test",strict=True,job_attempt=2)()
+            client.dub(source,"zh")
+            client.dub(source,"zh")
+            self.assertEqual(len(Base.seeds),2)
+            self.assertNotEqual(Base.seeds[0],Base.seeds[1])
+
     def test_checkpoint_and_invalidation(self):
         class Base:
             calls = 0
@@ -174,13 +205,16 @@ class IndexEchoBridgeTest(unittest.TestCase):
                 output = root / "dub.mp4"
                 args = [sys.executable, str(BRIDGE), "--upstream", os.environ["INDEX_ECHO_UPSTREAM"],
                         "--checkpoint-dir", str(root / "cache"), "--revision", "fixture",
-                        str(source), "--lang", "zh", "--s2st-url",
+                        "--quality-v2", str(source), "--lang", "zh", "--s2st-url",
                         f"http://127.0.0.1:{server.server_port}", "--workers", "1",
                         "--no-separate", "--vad", "ffmpeg", "--srt", "--output", str(output)]
                 # Mock deliberately skips real Demucs/VAD; actual client,
                 # segmentation, HTTP, alignment, mux and manifest run.
                 subprocess.run(args, check=True, timeout=60, capture_output=True)
                 self.assertTrue(output.is_file())
+                info=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","a:0","-show_entries","stream=sample_rate,channels","-of","json",str(output)]))
+                self.assertEqual(info["streams"][0]["sample_rate"],"48000")
+                self.assertEqual(info["streams"][0]["channels"],2)
                 rows = json.loads(output.with_suffix(".segments.json").read_text())
                 self.assertTrue(rows and all(row["text"] == "你好" for row in rows))
                 first = Handler.calls

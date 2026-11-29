@@ -543,6 +543,7 @@ async fn dubbing_jobs(
             "output":{
                 "engine":result.as_ref().and_then(|r|r["engine"].as_str().or_else(||r["dubbing_progress"]["engine"].as_str())).unwrap_or("native"),
                 "stage":result.as_ref().and_then(|r|r["dubbing_progress"]["stage"].as_str()),
+                "quality_review":result.as_ref().and_then(|r|r.get("quality_review")),
                 "attempt":row.try_get::<i32,_>("attempts")?,
                 "max_attempts":row.try_get::<i32,_>("max_attempts")?,
                 "segments_completed":result.as_ref().and_then(|r|r["dubbing_progress"]["segments_completed"].as_u64()),

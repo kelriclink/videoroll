@@ -596,9 +596,14 @@ async fn reconcile_p2_subtitles(db: &Database, limit: i64) -> AppResult<u64> {
 
 /// Reconcile the durable P1/P2 completion receipts independently of their
 /// completion order, without rolling back either successful stage.
-pub(crate) async fn reconcile_automatic_append(db:&Database)->AppResult<()> {
-    let candidates=sqlx::query_as::<_,(Uuid,Uuid,Uuid,Uuid)>("SELECT w.task_id,w.id,p.id,d.id FROM vr2_workflows w JOIN vr2_jobs d ON d.workflow_id=w.id AND d.stage='dubbing' AND d.state='succeeded' AND d.result->>'skipped' IS NULL JOIN vr2_jobs p ON p.id::text=w.configuration->>'post_publish_p2' AND p.task_id=w.task_id AND p.stage='publish' AND p.state='succeeded' JOIN tasks t ON t.id=w.task_id AND t.status::text='published' AND t.runtime_owner='rust' WHERE w.state='succeeded' AND w.configuration->'post_publish_auto_append'='true'::jsonb AND p.result->>'parts'='1' AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends a WHERE a.publish_job_id=p.id) ORDER BY d.updated_at LIMIT 20").fetch_all(&db.pool).await?;
+pub(crate) async fn reconcile_automatic_append(db:&Database,store:&AssetRegistry)->AppResult<()> {
+    let candidates=sqlx::query_as::<_,(Uuid,Uuid,Uuid,Uuid)>("SELECT w.task_id,w.id,p.id,d.id FROM vr2_workflows w JOIN vr2_jobs d ON d.workflow_id=w.id AND d.stage='dubbing' AND d.state='succeeded' AND d.result->>'skipped' IS NULL AND COALESCE(d.result#>>'{quality_review,status}','')<>'needs_review' JOIN vr2_jobs p ON p.id::text=w.configuration->>'post_publish_p2' AND p.task_id=w.task_id AND p.stage='publish' AND p.state='succeeded' JOIN tasks t ON t.id=w.task_id AND t.status::text='published' AND t.runtime_owner='rust' WHERE w.state='succeeded' AND w.configuration->'post_publish_auto_append'='true'::jsonb AND p.result->>'parts'='1' AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends a WHERE a.publish_job_id=p.id) ORDER BY d.updated_at LIMIT 20").fetch_all(&db.pool).await?;
     for (task,flow,publish,dub) in candidates {
+        match crate::media::dubbing::p2_quality_allowed(db,store,task,dub).await{
+            Ok(true)=>{},
+            Ok(false)=>{tracing::warn!(%task,%dub,"automatic P2 withheld by quality review");continue;},
+            Err(error)=>{tracing::warn!(%task,%dub,%error,"automatic P2 reference validation unavailable");continue;}
+        }
         let mut tx=db.pool.begin().await?;
         let owner:Option<Uuid>=sqlx::query_scalar("SELECT id FROM tasks WHERE id=$1 AND runtime_owner='rust' AND status::text='published' FOR UPDATE").bind(task).fetch_optional(&mut *tx).await?;
         if owner.is_none(){continue}
@@ -614,7 +619,7 @@ pub(crate) async fn reconcile_automatic_append(db:&Database)->AppResult<()> {
 /// Process at most one independent P2 intent. The main publisher never waits
 /// for this secondary edit, and P1 remains confirmed.
 pub async fn tick(config: &Config, db: &Database, store: &AssetRegistry) -> AppResult<bool> {
-    if let Err(error)=reconcile_automatic_append(db).await {tracing::warn!(%error,"automatic P2 reconciliation deferred");}
+    if let Err(error)=reconcile_automatic_append(db,store).await {tracing::warn!(%error,"automatic P2 reconciliation deferred");}
     let Some(row) = claim(db).await? else {
         return Ok(false);
     };

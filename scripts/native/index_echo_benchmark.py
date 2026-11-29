@@ -20,6 +20,8 @@ def main():
     p.add_argument("--workers", type=int, choices=(1, 2, 3, 4), default=1,
                    help="Concurrent HTTP requests, not native GPU batch inference")
     p.add_argument("--expect-revision", help="Require this immutable model revision")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--expect-quality-protocol", type=int)
     p.add_argument("samples", nargs="+", type=Path)
     a = p.parse_args()
     a.output_dir.mkdir(parents=True, exist_ok=True)
@@ -29,6 +31,8 @@ def main():
     revision = before_value.get("model_revision")
     if not before_value.get("ok") or not revision or (a.expect_revision and revision != a.expect_revision):
         raise RuntimeError("unexpected model service revision")
+    if a.expect_quality_protocol is not None and before_value.get("quality_protocol") != a.expect_quality_protocol:
+        raise RuntimeError("unexpected model quality protocol")
     import soundfile as sf
 
     def sample_one(item):
@@ -39,7 +43,7 @@ def main():
         with sample.open("rb") as f:
             response = requests.post(a.url + "/s2st",
                                      files={"file": (sample.name, f, "audio/wav")},
-                                     data={"lang": "zh"}, timeout=900)
+                                     data={"lang": "zh"}, headers={"x-videoroll-echo-seed":str(a.seed)}, timeout=900)
         wall = time.monotonic() - started
         response.raise_for_status()
         value = response.json()
@@ -52,7 +56,7 @@ def main():
                 "output_seconds": out.frames / out.samplerate,
                 "wall_seconds": wall, "rtf": wall / seconds,
                 "source_text": value.get("zh"), "translation": value.get("text"),
-                "hit_eos": value.get("hit_eos"), "output": str(path)}
+                "hit_eos": value.get("hit_eos"), "seed": a.seed, "output": str(path)}
 
     started = time.monotonic()
     if a.workers == 1:

@@ -857,7 +857,7 @@ async fn retry_dubbing(
     }
 
     let prior = sqlx::query(
-        "SELECT j.state,w.id AS workflow_id FROM vr2_jobs j
+        "SELECT j.state,w.id AS workflow_id,j.result#>>'{quality_review,status}' AS quality_status FROM vr2_jobs j
          JOIN vr2_workflows w ON w.id=j.workflow_id
          WHERE j.id=$1 AND j.task_id=$2 AND j.stage='dubbing'",
     )
@@ -867,9 +867,10 @@ async fn retry_dubbing(
     .await?
     .ok_or_else(|| AppError::NotFound("V2 YouDub stage job not found".into()))?;
     let state_name: String = prior.try_get("state")?;
-    if state_name != "failed" {
+    let quality_status:Option<String>=prior.try_get("quality_status")?;
+    if state_name != "failed" && !(state_name=="succeeded" && quality_status.as_deref()==Some("needs_review")) {
         return Err(AppError::Conflict(
-            "only a failed native YouDub stage is retryable".into(),
+            "only a failed or quality-blocked native dubbing stage is retryable".into(),
         ));
     }
     let flow = state

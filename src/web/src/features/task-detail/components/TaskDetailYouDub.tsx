@@ -148,6 +148,7 @@ export function TaskDetailDubbing({
       <div className="h-2 overflow-hidden rounded bg-slate-200">
         <div className="h-full rounded bg-sky-700" style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}/>
       </div>
+      {job.output.quality_review && <p className={job.output.quality_review.status === "passed" ? "text-xs text-emerald-700" : "text-xs text-amber-700"}>{job.output.quality_review.status === "passed" ? "字幕内容初筛通过" : `质量待复核，已阻止自动 P2 投稿（${job.output.quality_review.issue_count ?? job.output.quality_review.reason ?? "参考校验未通过"}）`}</p>}
       <p className="text-xs text-slate-600">进度 {job.progress}%{job.output.duration ? ` · 视频 ${job.output.duration.toFixed(2)} 秒` : ""}{job.output.attempt ? ` · 尝试 ${job.output.attempt}/${job.output.max_attempts ?? "?"}` : ""}{job.status !== "queued" && job.output.segments_total != null ? ` · 语音片段 ${job.output.segments_completed ?? 0}/${job.output.segments_total}` : ""}</p>
       {native && job.output.youdub?.stages?.length ? <div className="flex flex-wrap gap-2 text-xs">
         {job.output.youdub.stages.map((stage) => <span key={stage.name}
@@ -165,8 +166,8 @@ export function TaskDetailDubbing({
       <div className="flex flex-wrap gap-2">
         {video ? <a className="rounded border px-3 py-2 text-sm" href={tasksApi.assetDownloadUrl(taskId, video.id)}>下载配音 MP4</a> : null}
         {audio ? <a className="rounded border px-3 py-2 text-sm" href={tasksApi.assetDownloadUrl(taskId, audio.id)}>下载中文 WAV</a> : null}
-        {native && (job.status === "failed" || job.status === "paused") && !busy ?
-          <button className="rounded border px-3 py-2 text-sm" onClick={() => void retry(job)}>断点继续</button> : null}
+        {native && (job.status === "failed" || job.status === "paused" || job.output.quality_review?.status === "needs_review") && !busy ?
+          <button className="rounded border px-3 py-2 text-sm" onClick={() => void retry(job)}>{job.output.quality_review?.status === "needs_review" ? "按字幕参考重新配音" : "断点继续"}</button> : null}
         {native && ACTIVE.has(job.status) && !["pause_requested","cancel_requested"].includes(job.status) && !busy ? <>
           <button className="rounded border px-3 py-2 text-sm" onClick={() => void control(job, "pause")}>暂停</button>
           <button className="rounded border border-rose-600 px-3 py-2 text-sm text-rose-700" onClick={() => void control(job, "cancel")}>取消</button>

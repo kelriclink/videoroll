@@ -486,6 +486,91 @@ async fn validate_echo_output(config:&Config,output:&Path,manifest:&Path,duratio
     let rows:Value=serde_json::from_slice(&fs::read(manifest).await?).map_err(|_|AppError::Unavailable("Index-Echo manifest invalid".into()))?;
     validate_echo_manifest(&rows,duration)
 }
+/// Conservative, inspectable screening against the translated P1 timeline.
+    /// This detects gross omissions, not semantic equivalence.
+fn reference_quality(rows:&Value,cues:&[crate::subtitles::SubtitleCue])->Value{
+    let Some(segments)=rows.as_array().filter(|v|!v.is_empty()) else{return json!({"status":"needs_review","reason":"missing_segment_transcripts"})};
+    let mut issues=Vec::new();
+    let han=|s:&str|s.chars().filter(|c|matches!(*c,'\u{3400}'..='\u{9fff}')).count();
+    let words=|s:&str|s.split(|c:char|!c.is_ascii_alphanumeric()).filter(|w|w.len()>2).map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    let mut ref_chars=0usize;
+    let mut covered_chars=0f64;
+    let mut target_chars=0usize;
+    for row in segments{
+        let start=row["start"].as_f64().unwrap_or(-1.)*1000.;
+        let end=row["end"].as_f64().unwrap_or(-1.)*1000.;
+        let source=row["src"].as_str().unwrap_or("");
+        let target=row["text"].as_str().unwrap_or("");
+        if start<0.||end<=start||source.trim().is_empty()||target.trim().is_empty(){
+            issues.push(json!({"start_ms":start,"reason":"invalid_transcript"}));continue;
+        }
+        target_chars+=han(target);
+        let mut expected=0.;
+        let mut reference_words=Vec::new();
+        for c in cues{
+            let overlap=(end.min(c.end_ms as f64)-start.max(c.start_ms as f64)).max(0.);
+            let duration=(c.end_ms-c.start_ms).max(1) as f64;
+            if overlap>0. {
+                expected+=han(&c.text) as f64*overlap/duration;
+                if overlap/duration>=0.75 {
+                    for line in c.text.lines().filter(|s|han(s)==0){
+                        reference_words.extend(words(line));
+                    }
+                }
+            }
+        }
+        if expected>=14. && (han(target) as f64)<expected*0.5{
+            issues.push(json!({"start_ms":start,"reason":"short_translation","reference_chars":expected.round(),"translated_chars":han(target)}));
+        }
+        let observed=words(source);
+        if reference_words.len()>=8 && observed.len()>=3 {
+            let hits=reference_words.iter().filter(|w|observed.contains(w)).count();
+            if (hits as f64)<reference_words.len() as f64*0.45{
+                issues.push(json!({"start_ms":start,"reason":"source_transcript_mismatch","matched_words":hits,"reference_words":reference_words.len()}));
+            }
+        }
+    }
+    for cue in cues{
+        let count=han(&cue.text);
+        ref_chars+=count;
+        let overlap:f64=segments.iter().map(|r|{
+            let s=r["start"].as_f64().unwrap_or(-1.)*1000.;
+            let e=r["end"].as_f64().unwrap_or(-1.)*1000.;
+            (e.min(cue.end_ms as f64)-s.max(cue.start_ms as f64)).max(0.)
+        }).sum();
+        let ratio=(overlap/(cue.end_ms-cue.start_ms).max(1) as f64).clamp(0.,1.);
+        covered_chars+=count as f64*ratio;
+        if count>=8 && ratio<0.4{issues.push(json!({"start_ms":cue.start_ms,"reason":"uncovered_subtitle_cue"}));}
+    }
+    let coverage=if ref_chars>0{covered_chars/ref_chars as f64}else{0.};
+    if ref_chars==0||coverage<0.85||(target_chars as f64)<ref_chars as f64*0.55{
+        issues.push(json!({"reason":"insufficient_global_coverage"}));
+    }
+    let count=issues.len();
+    issues.truncate(30);
+    json!({"status":if count==0{"passed"}else{"needs_review"},"method":"timeline_lexical_v1","issues":issues,"issue_count":count,"reference_chars":ref_chars,"translated_chars":target_chars,"coverage":coverage})
+}
+/// Apply at both initial archive assembly and deferred append admission.
+pub(crate) async fn p2_quality_allowed(db:&Database,registry:&AssetRegistry,task:Uuid,dub:Uuid)->AppResult<bool>{
+    let row:Option<Value>=sqlx::query_scalar("SELECT result FROM vr2_jobs WHERE id=$1 AND task_id=$2 AND stage='dubbing' AND state='succeeded'").bind(dub).bind(task).fetch_optional(&db.pool).await?.flatten();
+    let Some(result)=row else{return Ok(false)};
+    if result["engine"]!="index-echo"{return Ok(true)}
+    let mut report=json!({"status":"needs_review","reason":"reference_subtitle_missing"});
+    if let Some(key)=latest_asset_key(db,task,"subtitle_srt").await?{
+        if !crate::storage::task_asset_key(task,&key){return Ok(false);}
+        let path=registry.resolve_existing(&key).await?;
+        if fs::metadata(&path).await?.len()<=16*1024*1024{
+            let text=fs::read_to_string(&path).await?;
+            let cues=crate::subtitles::parse_srt(&text)?;
+            report=reference_quality(&result["quality_segments"],&cues);
+            report["reference_srt_key"]=json!(key);
+            report["reference_sha256"]=json!(registry.sha256(&key).await?.0);
+        }
+    }
+    let passed=report["status"]=="passed";
+    sqlx::query("UPDATE vr2_jobs SET result=COALESCE(result,'{}'::jsonb)||$3::jsonb,updated_at=now() WHERE id=$1 AND task_id=$2 AND state='succeeded'").bind(dub).bind(task).bind(json!({"quality_review":report})).execute(&db.pool).await?;
+    Ok(passed)
+}
 pub(crate) fn echo_model_revision(model:&str)->Option<&'static str>{
     match model{
         "2B"=>Some("b06ca93bc5643fbf98b6d4cd3e63e67cf403eeea"),
@@ -522,7 +607,7 @@ pub(crate) async fn echo_health()->Option<Value>{
         && value["langs"].as_array().is_some_and(|a|a.iter().any(|lang|lang=="zh"))).then_some(value)
 }
 pub(crate) async fn echo_healthy()->bool{echo_health().await.is_some()}
-async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&str,video:&Path,source_info:&Value,source_pin:&Value)->AppResult<Value>{
+async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&str,video:&Path,source_info:&Value,source_pin:&Value,registry:&AssetRegistry)->AppResult<Value>{
     let python=echo_path("VIDEOROLL_V2_INDEX_ECHO_PYTHON")?;
     let script=echo_path("VIDEOROLL_V2_INDEX_ECHO_SCRIPT")?;
     let upstream=echo_path("VIDEOROLL_V2_INDEX_ECHO_UPSTREAM")?;
@@ -544,14 +629,15 @@ async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&st
         if proof["sha256"]!=echo_sha(&output).await? || proof["manifest_sha256"]!=echo_sha(&manifest).await?{
             return Err(AppError::Conflict("Index-Echo cached output checksum differs".into()))
         }
-        return Ok(json!({"status":"succeeded","output_video":output}))
+        return Ok(json!({"status":"succeeded","output_video":output,"quality_segments":serde_json::from_slice::<Value>(&fs::read(&manifest).await?).map_err(|_|AppError::Invalid("Index-Echo manifest invalid".into()))?}))
     }
     // Require a live model service. Never silently fall back to YouDub.
     save_progress(db,job,&json!({"engine":"index-echo","current_stage":"preparing","stages":[]})).await?;
     if echo_revision()?!=revision{
         return Err(AppError::Conflict("Index-Echo task is pinned to a different model; select the original model before retrying".into()))
     }
-    if !echo_healthy().await{return Err(AppError::Unavailable("Index-Echo service not ready".into()))}
+    let health=echo_health().await.ok_or_else(||AppError::Unavailable("Index-Echo service not ready".into()))?;
+    if health["quality_protocol"]!=2{return Err(AppError::Unavailable("Index-Echo quality protocol v2 not loaded".into()));}
     let attempt=tempfile::Builder::new().prefix("attempt-").tempdir_in(&work)?;
     let candidate=attempt.path().join("output.mp4");
     let segments=attempt.path().join("output.segments.json");
@@ -568,10 +654,14 @@ async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&st
     let mut command=Command::new(python);
     command.arg("-u").arg(script).arg("--upstream").arg(upstream)
         .arg("--checkpoint-dir").arg(work.join("segments"))
-        .arg("--revision").arg(revision).arg(video)
+        .arg("--revision").arg(revision).arg("--quality-v2").arg("--job-attempt").arg(job.attempts.to_string()).arg(video)
         .args(["--lang","zh","--s2st-url",&origin,"--workers","1","--vad","silero","--srt","--output"]).arg(&candidate)
         .env("PATH",path).env("TMPDIR",attempt.path()).env("CUDA_VISIBLE_DEVICES","").stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log.try_clone()?)).kill_on_drop(true).process_group(0);
+    if let Some(key)=source_pin["reference_srt_key"].as_str(){
+        if registry.sha256(key).await?.0!=source_pin["reference_srt_sha256"].as_str().unwrap_or(""){return Err(AppError::Conflict("Index-Echo sentence reference changed".into()));}
+        command.arg("--reference-srt").arg(registry.resolve_existing(key).await?);
+    }
     active_lease(db,job).await?;
     let mut child=command.spawn()?;let mut group=OwnedGroup(child.id());
     let limit=Duration::from_secs((duration*30.).clamp(1800.,86400.) as u64);
@@ -613,7 +703,7 @@ async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&st
     let tmp=receipt.with_extension(format!("{}.partial",Uuid::new_v4()));
     fs::write(&tmp,serde_json::to_vec(&proof).map_err(|_|AppError::Invalid("Index-Echo receipt encode failed".into()))?).await?;
     fs::File::open(&tmp).await?.sync_all().await?;fs::rename(&tmp,&receipt).await?;
-    Ok(json!({"status":"succeeded","output_video":output}))
+    Ok(json!({"status":"succeeded","output_video":output,"quality_segments":serde_json::from_slice::<Value>(&fs::read(&manifest).await?).map_err(|_|AppError::Invalid("Index-Echo manifest invalid".into()))?}))
 }
 fn echo_failure_category(log:&std::fs::File)->AppResult<&'static str>{
     use std::os::unix::fs::FileExt;
@@ -735,6 +825,19 @@ pub async fn process(
         }
         source_pin["upstream_sha256"]=Value::Object(hashes);
         source_pin["target"]=json!("zh");
+        source_pin["quality_protocol"]=json!(2);
+        // Choose an already completed subtitle reference once. Never wait
+        // for P1 before starting inference or change boundaries on retry.
+        let reference=match fs::read(&pin).await {
+            Ok(bytes)=>serde_json::from_slice::<Value>(&bytes).map_err(|_|AppError::Conflict("Index-Echo source pin invalid".into()))?["reference_srt_key"].as_str().map(str::to_owned),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>latest_asset_key(db,job.task_id,"subtitle_srt").await?,
+            Err(e)=>return Err(e.into())
+        };
+        if let Some(key)=reference {
+            if !crate::storage::task_asset_key(job.task_id,&key){return Err(AppError::Conflict("sentence reference belongs to another task".into()));}
+            source_pin["reference_srt_sha256"]=json!(registry.sha256(&key).await?.0);
+            source_pin["reference_srt_key"]=json!(key);
+        }
     }
     let pinned = match fs::read(&pin).await {
         Ok(bytes) => {
@@ -779,7 +882,8 @@ pub async fn process(
                 let outcome =
                     ensure_task_asset(db, registry, job.task_id, job, "video_dubbed", &dest_key)
                         .await?;
-                return Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"}}));
+                let quality:Option<Value>=sqlx::query_scalar("SELECT result->'quality_segments' FROM vr2_jobs WHERE id=$1").bind(job.id).fetch_one(&db.pool).await?;
+                return Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"},"quality_segments":quality}));
             }
             return Err(AppError::Conflict(
                 "YouDub output checksum is absent or mismatched".into(),
@@ -821,7 +925,7 @@ pub async fn process(
             fs::write(&tmp,serde_json::to_vec(&source_pin).map_err(|_|AppError::Invalid("Index-Echo pin encode failed".into()))?).await?;
             fs::File::open(&tmp).await?.sync_all().await?;fs::rename(&tmp,&pin).await?;
         }
-        run_echo(config,db,job,runtime,&id,&video,&video_info,&source_pin).await?
+        run_echo(config,db,job,runtime,&id,&video,&video_info,&source_pin,registry).await?
     }else{
     let state = match command(config, runtime, &bridge_args("--status", &id)).await {
         Ok(value) if pinned || existing.is_some() => value,
@@ -1010,6 +1114,12 @@ pub async fn process(
             "native YouDub output differs from already persisted proof".into(),
         ));
     }
+    let quality=final_result.get("quality_segments").cloned();
+    if echo {
+        // Keep transcript evidence durable even if the worker dies between
+        // asset installation and scheduler settlement.
+        sqlx::query("UPDATE operation_inbox SET result_json=COALESCE(result_json,'{}'::jsonb)||$2::jsonb WHERE id=$1 AND lease_token=$3 AND status='running'").bind(job.id).bind(json!({"quality_segments":quality})).bind(job.lease_token).execute(&db.pool).await?;
+    }
     if echo{
         // After immutable asset/proof commit, remove only this owned work
         // directory. The source pin stays for completed-job replay.
@@ -1017,7 +1127,7 @@ pub async fn process(
             tracing::warn!(job_id=%job.id,error=%e,"Index-Echo temporary work cleanup failed");
         }
     }
-    Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"}}))
+    Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"},"quality_segments":quality}))
 }
 #[cfg(test)]
 mod tests {
@@ -1128,6 +1238,15 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn reference_quality_flags_nasa_omission_and_missing_transcript(){
+        let cues=crate::subtitles::parse_srt("1\n00:00:23,600 --> 00:00:27,580\n它和大气中的水汽含量有什么关系而水汽含量又会改变\n\n2\n00:00:27,580 --> 00:00:31,888\n天气天气又会影响土地利用进而改变尘埃的多少\n").unwrap();
+        let short=json!([{"start":23.472,"end":32.122,"src":"How does that relate to the moisture in the atmosphere","text":"这又如何影响大气中的湿度呢"}]);
+        assert_eq!(reference_quality(&short,&cues)["status"],"needs_review");
+        let full=json!([{"start":23.472,"end":32.122,"src":"How does that relate to moisture in the atmosphere and changes in weather land use and dust","text":"它和大气中的水汽含量有什么关系而水汽含量又会改变天气天气又会影响土地利用进而改变尘埃的多少"}]);
+        assert_eq!(reference_quality(&full,&cues)["status"],"passed");
+        assert_eq!(reference_quality(&json!([]),&cues)["status"],"needs_review");
     }
     #[test]
     fn echo_manifest_rejects_partial_translation_and_invalid_timing(){
