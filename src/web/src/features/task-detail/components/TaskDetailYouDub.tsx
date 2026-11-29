@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { fetchJson } from "../../../lib/http";
 import { orchestratorUrl } from "../../../lib/urls";
@@ -10,7 +10,7 @@ import { presentTaskError } from "../../../lib/taskPresentation";
 
 type NativeControl = {
   engine?: string; installed: boolean; enabled: boolean; accepting_jobs: boolean;
-  active_jobs: number; busy: boolean; message: string;
+  active_jobs: number; busy: boolean; message: string; model?: string; service_state?: string;
 };
 type EngineStatus = { native: NativeControl; worker: { state: string } };
 const ACTIVE = new Set(["queued", "preparing", "synthesizing", "aligning",
@@ -26,7 +26,7 @@ const LABELS: Record<string, string> = {
 const STAGE_LABELS: Record<string, string> = {
   download: "读取视频", separate: "Demucs 分离声音", asr: "检查字幕",
   asr_fix: "校正原文", translate: "加载中文翻译",
-  split_audio: "参考声音切分", tts: "VoxCPM2 语音合成",
+  split_audio: "参考声音切分", tts: "语音生成",
   merge_audio: "原生音频对齐 / 混音", merge_video: "MP4 视频合成",
 };
 
@@ -43,6 +43,11 @@ export function TaskDetailDubbing({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [historyExpanded, setHistoryExpanded] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const jobsRequest = useRef<string | null>(null);
+  const statusRequest = useRef(false);
+  const currentTask = useRef(taskId);
+  currentTask.current = taskId;
 
   const subtitles = useMemo(
     () => (subtitleJobs ?? []).filter((job) => job.status === "succeeded"),
@@ -56,23 +61,33 @@ export function TaskDetailDubbing({
     subtitles[0]?.id ?? "";
   const latest = jobs[0];
   const active = jobs.some((job) => ACTIVE.has(job.status));
-  const echo = status?.native.engine === "index-echo:s2st";
-  const engineName = echo ? "Index-Echo S2ST" : "YouDub · VoxCPM2";
-  const ready = status?.native.accepting_jobs && status.worker.state === "active";
+  const ready = statusError === null && status?.native.engine === "index-echo:s2st" && status.native.accepting_jobs && status.worker.state === "active";
   const canSubmit = Boolean(ready && selectedSubtitle && rawVideos.length === 1 &&
     !active && !busy && task?.status !== "CANCELED");
 
   const refresh = useCallback(async () => {
-    try {
-      const [found, engine] = await Promise.all([
-        tasksApi.dubbingJobs(taskId),
-        fetchJson<EngineStatus>(orchestratorUrl("/settings/dubbing")),
-      ]);
-      setJobs([...found].sort((a, b) => b.created_at.localeCompare(a.created_at)));
-      setStatus(engine);
-    } catch (reason) {
-      setError(String(reason));
+    const pending: Promise<unknown>[] = [];
+    if (jobsRequest.current !== taskId) {
+      jobsRequest.current = taskId;
+      pending.push(tasksApi.dubbingJobs(taskId).then(found => {
+        if (currentTask.current === taskId) setJobs([...found].sort((a, b) => b.created_at.localeCompare(a.created_at)));
+      }).catch(reason => { if (currentTask.current === taskId) setError(String(reason)); }).finally(() => {
+        if (jobsRequest.current === taskId) jobsRequest.current = null;
+      }));
     }
+    if (!statusRequest.current) {
+      statusRequest.current = true;
+      pending.push(fetchJson<EngineStatus>(orchestratorUrl("/settings/dubbing")).then(engine => {
+        if (engine.native.engine !== "index-echo:s2st") {
+          setStatus(null);
+          setStatusError("当前后端不是 Index-Echo，已禁用新配音操作。");
+        } else {
+          setStatus(engine);
+          setStatusError(null);
+        }
+      }).catch(reason => setStatusError(String(reason))).finally(() => { statusRequest.current = false; }));
+    }
+    await Promise.all(pending);
   }, [taskId]);
 
   useEffect(() => {
@@ -89,7 +104,7 @@ export function TaskDetailDubbing({
         subtitle_job_id: selectedSubtitle,
         subtitle_video_key: rawVideos[0].storage_key,
         operation_key: createYouDubOperationKey(),
-        model_path: echo ? "index-echo:s2st" : "youdub:voxcpm2",
+        model_path: "index-echo:s2st",
         voice: "reference",
         preview_only: false,
       });
@@ -121,13 +136,13 @@ export function TaskDetailDubbing({
   }
 
   const drawJob = (job: DubbingJob) => {
-    const native = Boolean(job.output.engine) || ["youdub:voxcpm2","index-echo:s2st"].includes(job.request.model_path ?? "");
-    const label = job.output.engine === "index-echo" || job.request.model_path === "index-echo:s2st" ? "Index-Echo S2ST" : job.output.engine === "native" ? "原生配音" : "YouDub · VoxCPM2";
+    const native = job.output.engine === "index-echo" || job.request.model_path === "index-echo:s2st";
+    const label = native ? "Index-Echo S2ST" : "历史配音记录（只读）";
     const audio = (assets ?? []).find((asset) => asset.storage_key === job.output.audio_key);
     const video = (assets ?? []).find((asset) => asset.storage_key === job.output.video_key);
     return <div key={job.id} className="rounded border p-3 space-y-2">
       <div className="flex items-center justify-between gap-2">
-        <strong>{native ? label : "旧版配音记录（不可再次执行）"} · {LABELS[job.status] ?? job.status}</strong>
+        <strong>{label} · {LABELS[job.status] ?? job.status}</strong>
         <span className="font-mono text-xs text-slate-500">{job.id.slice(0, 8)}</span>
       </div>
       <div className="h-2 overflow-hidden rounded bg-slate-200">
@@ -163,14 +178,14 @@ export function TaskDetailDubbing({
   return <section className="space-y-4 rounded border border-slate-200 bg-white p-4 text-slate-900 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100">
     <div className="flex items-center justify-between gap-3">
       <div>
-        <h3 className="font-semibold text-lg">{engineName} · 中文配音</h3>
-        <p className="text-sm text-slate-600">{echo ? "官方 video-dub：直接翻译原语音、分段对齐、混音并输出 MP4；中文稿仅用于关联 P1。" : "VoxCPM2 + Demucs + YouDub 原生全局对齐、混音与 MP4。"}</p>
+        <h3 className="font-semibold text-lg">Index-Echo S2ST · 中文配音</h3>
+        <p className="text-sm text-slate-600">官方 video-dub：直接翻译原语音、分段对齐、混音并输出 MP4。</p>
       </div>
       <Link to="/settings/dubbing" className="text-sm text-sky-700 underline">引擎管理</Link>
     </div>
-    <p className="text-sm">模型：{status?.native.installed ? "环境已安装" : "未就绪"} ·
-      控制：{status?.native.enabled ? "已启用" : "未启用"} ·
-      Worker：{status?.worker.state === "active" ? "运行中" : "未运行"}</p>
+    <p className="text-sm">模型：{status?.native.model ?? "未知"} ·
+      控制：{!status ? "未知" : status.native.enabled ? "已启用" : "未启用"} ·
+      Worker：{!status ? "未知" : status.worker.state === "active" ? "运行中" : "未运行"}</p>
     <div className="grid gap-3 md:grid-cols-2">
       <label className="text-sm">中文稿
         <select value={selectedSubtitle} onChange={(event) => setSubtitleId(event.target.value)}
@@ -191,7 +206,7 @@ export function TaskDetailDubbing({
     </button>
     <button type="button" onClick={() => { void refresh(); void refreshAssets(); }}
       disabled={busy} className="ml-2 rounded border px-4 py-2 text-sm">刷新状态</button>
-    {!ready && <p className="text-sm text-amber-700">请在「引擎管理」中检查当前配音后端与 Worker 状态。</p>}
+    {statusError ? <p role="alert" className="text-sm text-amber-700">引擎状态暂不可用，作业进度继续独立刷新。{statusError}</p> : !ready && <p className="text-sm text-amber-700">{status ? "配音服务暂未就绪或正在推理；当前作业不受影响。" : "正在获取 Index-Echo 状态…"}</p>}
     {error ? (
       <InlineNotice title="配音操作失败" tone="danger">
         <TechnicalDetails className="mt-2"><div className="break-all font-mono">{error}</div></TechnicalDetails>
