@@ -11,7 +11,9 @@ type TaskQueueItem = {
   task_id: string;
   task_title?: string | null;
   task_status?: string;
-  dubbing_progress?: { engine?: string; stage?: string; phase?: string; progress?: number } | null;
+  attempt?: number;
+  max_attempts?: number;
+  dubbing_progress?: { engine?: string; stage?: string; phase?: string; progress?: number; segments_completed?: number | null; segments_total?: number | null } | null;
   state: string;
   stage: string;
   priority: number;
@@ -349,7 +351,7 @@ export default function RenderQueuePage() {
                     <div className="h-full rounded bg-sky-600" style={{ width: `${Math.max(0, Math.min(t.progress, 100))}%` }} />
                   </div>
                   <Link to={`/tasks/${t.task_id}`} className="inline-block break-words text-xs text-sky-700 underline">{t.task_title || `任务 ${t.task_id.slice(0, 8)}`}</Link>
-                  {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {t.dubbing_progress?.stage || "等待阶段详情"}</div>}
+                  {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {t.dubbing_progress?.stage || "等待阶段详情"}{t.attempt ? ` · 尝试 ${t.attempt}/${t.max_attempts ?? "?"}` : ""}{t.dubbing_progress?.segments_total != null ? ` · ${t.dubbing_progress.segments_completed ?? 0}/${t.dubbing_progress.segments_total} 段` : ""}</div>}
                   <div className="text-xs text-slate-500">本阶段累计（含排队）：{elapsedLabel(t.stage_elapsed_seconds)}</div>
                   <div className="break-words text-xs text-slate-500">字幕 {t.subtitle_job_id?.slice(0, 8) ?? "-"} · 渲染 {t.render_job_id?.slice(0, 8) ?? "-"}</div>
                   <div className="text-xs text-slate-500">更新 {new Date(t.updated_at).toLocaleString()}</div>
@@ -390,7 +392,7 @@ export default function RenderQueuePage() {
                       <Link className="text-xs text-slate-900 hover:underline" to={`/tasks/${t.task_id}`}>
                         {t.task_title || t.task_id.slice(0, 8)}
                       </Link>
-                      {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {t.dubbing_progress?.stage || "等待阶段详情"}</div>}
+                      {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {t.dubbing_progress?.stage || "等待阶段详情"}{t.attempt ? ` · 尝试 ${t.attempt}/${t.max_attempts ?? "?"}` : ""}{t.dubbing_progress?.segments_total != null ? ` · ${t.dubbing_progress.segments_completed ?? 0}/${t.dubbing_progress.segments_total} 段` : ""}</div>}
                     </td>
                     <td className="py-2 pr-3 font-mono text-xs">{t.subtitle_job_id ? t.subtitle_job_id.slice(0, 8) : "-"}</td>
                     <td className="py-2 pr-3 font-mono text-xs">{t.render_job_id ? t.render_job_id.slice(0, 8) : "-"}</td>

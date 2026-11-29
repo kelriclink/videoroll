@@ -85,6 +85,53 @@ class IndexEchoBridgeTest(unittest.TestCase):
                 client.dub(source, "zh")
             self.assertEqual(list((root / "cache").glob("*.json")), [])
 
+    def test_reuses_verified_stems_and_vad(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input.wav"
+            source.write_bytes(wav(seconds=2.0, sr=16000))
+            counts = {"demucs": 0, "vad": 0}
+
+            def separate(path, workdir, **kw):
+                counts["demucs"] += 1
+                v, i = root / "v.wav", root / "i.wav"
+                v.write_bytes(wav(seconds=2.0, sr=16000))
+                i.write_bytes(wav(seconds=2.0, sr=16000))
+                return v, i
+
+            def segment(path, **kw):
+                counts["vad"] += 1
+                return [(0.0, 1.0), (1.1, 2.0)]
+
+            cached = bridge.cached_separation(separate, root / "stems")
+            vad = bridge.cached_segmentation(segment, root / "vad")
+            a, b = cached(source, root)
+            self.assertEqual(cached(source, root), (a, b))
+            self.assertEqual(vad(a), vad(a))
+            self.assertEqual(counts, {"demucs": 1, "vad": 1})
+            Path(a).write_bytes(b"damaged")
+            cached(source, root)
+            self.assertEqual(counts["demucs"], 2)
+            next((root / "vad").glob("*.json")).write_text("[[3,4]]")
+            vad(a)
+            self.assertEqual(counts["vad"], 2)
+
+    def test_token_limit_retries_only_failed_segment(self):
+        class Base:
+            calls = 0
+            def dub(self, *args, **kwargs):
+                Base.calls += 1
+                return {"ok": True, "text": "你好", "_wav_bytes": wav(),
+                        "hit_eos": Base.calls > 1}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.wav"
+            source.write_bytes(wav())
+            client = bridge.checkpointed_client(Base, root / "cache", "fixture")()
+            client.dub(source, "zh")
+            client.dub(source, "zh")
+            self.assertEqual(Base.calls, 2)
+
     @unittest.skipUnless(os.getenv("INDEX_ECHO_UPSTREAM"), "set INDEX_ECHO_UPSTREAM")
     def test_official_video_pipeline_and_resume(self):
         class Handler(BaseHTTPRequestHandler):
@@ -148,6 +195,7 @@ class IndexEchoBridgeTest(unittest.TestCase):
                 failed = subprocess.run(args, timeout=60, capture_output=True)
                 self.assertNotEqual(failed.returncode, 0)
                 self.assertFalse(output.exists())
+                self.assertIn(b"VIDEOROLL_ECHO_ERROR segment_validation", failed.stderr)
         finally:
             server.shutdown()
             server.server_close()

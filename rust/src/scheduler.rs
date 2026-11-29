@@ -1108,6 +1108,7 @@ impl Scheduler {
             ) UPDATE vr2_jobs j SET state='running',lease_token=$1,
                 lease_until=clock_timestamp()+($2 * interval '1 second'),
                 attempts=attempts+1,started_at=COALESCE(started_at,now()),
+                result=CASE WHEN j.stage='dubbing' THEN COALESCE(j.result,'{}'::jsonb)-'dubbing_progress' ELSE j.result END,
                 updated_at=now() FROM next WHERE j.id=next.id
                 RETURNING j.id,j.workflow_id,j.task_id,j.stage,j.generation,j.operation_key,
                           j.lease_token,j.attempts,j.max_attempts,j.payload"#,

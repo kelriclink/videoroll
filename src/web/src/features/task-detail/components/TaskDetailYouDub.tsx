@@ -148,7 +148,7 @@ export function TaskDetailDubbing({
       <div className="h-2 overflow-hidden rounded bg-slate-200">
         <div className="h-full rounded bg-sky-700" style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}/>
       </div>
-      <p className="text-xs text-slate-600">进度 {job.progress}%{job.output.duration ? ` · 视频 ${job.output.duration.toFixed(2)} 秒` : ""}</p>
+      <p className="text-xs text-slate-600">进度 {job.progress}%{job.output.duration ? ` · 视频 ${job.output.duration.toFixed(2)} 秒` : ""}{job.output.attempt ? ` · 尝试 ${job.output.attempt}/${job.output.max_attempts ?? "?"}` : ""}{job.status !== "queued" && job.output.segments_total != null ? ` · 语音片段 ${job.output.segments_completed ?? 0}/${job.output.segments_total}` : ""}</p>
       {native && job.output.youdub?.stages?.length ? <div className="flex flex-wrap gap-2 text-xs">
         {job.output.youdub.stages.map((stage) => <span key={stage.name}
           className="rounded border px-2 py-1">

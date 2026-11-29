@@ -1317,7 +1317,7 @@ fn append_p2_payload(
     ];
     let mut body = serde_json::Map::new();
     for key in keep {
-        if let Some(value) = archive.get(*key) {
+        if let Some(value) = archive.get(*key).filter(|v| !v.is_null()) {
             body.insert((*key).to_owned(), value.clone());
         }
     }
@@ -1485,7 +1485,13 @@ impl NativeP2Client {
             .send()
             .await?;
         let value = BilibiliClient::read_json(response).await?;
-        BilibiliClient::ensure_ok(&value, false)?;
+        if let Err(error)=BilibiliClient::ensure_ok(&value, false){
+            // Record only the numeric platform code; response messages and
+            // payloads may contain private account details.
+            let code=value.get("code").and_then(Value::as_i64);
+            tracing::warn!(aid,cid,?code,"Bilibili P2 edit rejected");
+            return Err(AppError::Unavailable(format!("Bilibili P2 edit rejected (code {:?}); verify owner archive before replay: {error}",code)));
+        }
         Ok(())
     }
 }
@@ -2070,7 +2076,7 @@ mod tests {
     #[test]
     fn p2_owner_edit_preserves_archive_and_never_overwrites_existing_p2() {
         let input = json!({"archive":{"aid":10,"title":"Original","copyright":2,
-          "tid":171,"tag":"test","desc":"source","topic_id":2323,"mission_id":45},
+          "tid":171,"tag":"test","desc":"source","topic_id":2323,"mission_id":45,"cover43":null},
           "videos":[{"cid":11,"filename":"original_video","title":"P1","desc":"first"}]});
         let payload =
             append_p2_payload(&input, 10, "dubbed_video", 20, "P2", "123456789012").unwrap();
@@ -2079,6 +2085,7 @@ mod tests {
         assert_eq!(payload["videos"][1]["cid"], 20);
         assert_eq!(payload["topic_id"], 2323);
         assert_eq!(payload["mission_id"], 45);
+        assert!(payload.get("cover43").is_none());
         assert_eq!(payload["desc"], "source");
         assert!(append_p2_payload(&input, 11, "other", 20, "P2", "123456789012").is_err());
         assert!(append_p2_payload(&input, 10, "other", 11, "P2", "123456789012").is_err());

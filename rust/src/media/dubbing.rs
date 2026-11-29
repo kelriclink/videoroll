@@ -183,8 +183,8 @@ async fn save_progress(db: &Database, job: &WorkItem, value: &Value) -> AppResul
         .chars()
         .take(64)
         .collect::<String>();
-    let rows=sqlx::query("UPDATE operation_inbox j SET result_json=jsonb_set(COALESCE(j.result_json,'{}'::jsonb),'{dubbing_progress}',jsonb_build_object('phase',$3::text,'progress',GREATEST($4::int,CASE WHEN jsonb_typeof(j.result_json#>'{dubbing_progress,progress}')='number' THEN (j.result_json#>>'{dubbing_progress,progress}')::int ELSE 0 END),'stage',$5::text,'engine',$6::text),true),updated_at=now() WHERE j.id=$1 AND j.lease_token=$2 AND j.runtime_engine='rust-v2' AND j.status='running' AND j.lease_until>now() AND EXISTS(SELECT 1 FROM pipeline_runs w WHERE w.id=j.workflow_id AND w.state='running')")
-        .bind(job.id).bind(job.lease_token).bind(phase).bind(progress as i32).bind(stage).bind(engine).execute(&db.pool).await?.rows_affected();
+    let rows=sqlx::query("UPDATE operation_inbox j SET result_json=jsonb_set(COALESCE(j.result_json,'{}'::jsonb),'{dubbing_progress}',jsonb_build_object('phase',$3::text,'progress',CASE WHEN j.result_json#>>'{dubbing_progress,attempt}'=($7::int)::text THEN GREATEST($4::int,CASE WHEN jsonb_typeof(j.result_json#>'{dubbing_progress,progress}')='number' THEN (j.result_json#>>'{dubbing_progress,progress}')::int ELSE 0 END) ELSE $4::int END,'stage',$5::text,'engine',$6::text,'attempt',$7::int,'segments_completed',$8::int,'segments_total',$9::int),true),updated_at=now() WHERE j.id=$1 AND j.lease_token=$2 AND j.runtime_engine='rust-v2' AND j.status='running' AND j.lease_until>now() AND EXISTS(SELECT 1 FROM pipeline_runs w WHERE w.id=j.workflow_id AND w.state='running')")
+        .bind(job.id).bind(job.lease_token).bind(phase).bind(progress as i32).bind(stage).bind(engine).bind(job.attempts).bind(value["segments_completed"].as_i64().map(|v|v as i32)).bind(value["segments_total"].as_i64().map(|v|v as i32)).execute(&db.pool).await?.rows_affected();
     if rows != 1 {
         return Err(AppError::Conflict(
             "YouDub lease lost while reporting progress".into(),
@@ -555,7 +555,13 @@ async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&st
     let attempt=tempfile::Builder::new().prefix("attempt-").tempdir_in(&work)?;
     let candidate=attempt.path().join("output.mp4");
     let segments=attempt.path().join("output.segments.json");
-    let log=tempfile::tempfile_in(attempt.path())?;
+    // Retain attempt logs outside the temporary media directory. Failed
+    // subprocess output must survive retries and successful media cleanup.
+    let logs=runtime.join(".videoroll-logs").join(job.id.to_string());
+    fs::create_dir_all(&logs).await?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let log_path=logs.join(format!("attempt-{}-{}.log",job.attempts,job.lease_token));
+    let log=std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o640).open(&log_path)?;
     let mut paths=vec![python.parent().ok_or_else(||AppError::Invalid("Index-Echo Python parent missing".into()))?.to_path_buf()];
     if let Some(path)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&path));}
     let path=std::env::join_paths(paths).map_err(|_|AppError::Invalid("Index-Echo PATH invalid".into()))?;
@@ -584,7 +590,11 @@ async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&st
         }
     };
     let exit=match outcome{Ok(v)=>v,Err(e)=>{drop(group);let _=child.wait().await;return Err(e)}};
-    if !exit.success(){return Err(AppError::Unavailable(format!("Index-Echo client exited with {exit}")))}
+    if !exit.success(){
+        let category=echo_failure_category(&log)?;
+        tracing::warn!(job_id=%job.id,attempt=job.attempts,category=%category,log_path=%log_path.display(),"Index-Echo client failed; retained attempt log");
+        return Err(AppError::Unavailable(format!("Index-Echo client exited with {exit}; {category}; attempt {}",job.attempts)))
+    }
     // Upstream intentionally retains source audio on a failed segment.
     // That is NOT a successful P2. Reject partial/text-only and missing
     // separation rather than accidentally publishing the original voice.
@@ -605,6 +615,19 @@ async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&st
     fs::File::open(&tmp).await?.sync_all().await?;fs::rename(&tmp,&receipt).await?;
     Ok(json!({"status":"succeeded","output_video":output}))
 }
+fn echo_failure_category(log:&std::fs::File)->AppResult<&'static str>{
+    use std::os::unix::fs::FileExt;
+    let size=log.metadata()?.len();
+    let mut buf=vec![0;size.min(65536) as usize];
+    let offset=size.saturating_sub(buf.len() as u64);
+    let n=log.read_at(&mut buf,offset)?;
+    buf.truncate(n);
+    let text=String::from_utf8_lossy(&buf);
+    for (marker,label) in [("VIDEOROLL_ECHO_ERROR token_limit","token_limit"),("VIDEOROLL_ECHO_ERROR alignment_overflow","alignment_overflow"),("VIDEOROLL_ECHO_ERROR separation_failed","separation_failed"),("VIDEOROLL_ECHO_ERROR segment_validation","segment_validation")] {
+        if text.contains(marker){return Ok(label)}
+    }
+    Ok("pipeline_failed")
+}
 fn echo_log_failed(text:&str)->bool{
     ["FAILED,","fell back to original voice","text-only response","vocal separation unavailable"].iter().any(|s|text.contains(s))
 }
@@ -615,16 +638,16 @@ fn echo_log_progress(log:&std::fs::File)->AppResult<Value>{
     let offset=size.saturating_sub(buf.len() as u64);
     let n=log.read_at(&mut buf,offset)?;buf.truncate(n);
     let text=String::from_utf8_lossy(&buf);
-    let mut phase="preparing";let mut progress=5.;
+    let mut phase="preparing";let mut progress=5.;let mut completed=None;let mut total_segments=None;
     for line in text.lines(){
         if line.starts_with("[5/6]"){phase="merge_audio";progress=85.;}
         else if line.starts_with("[6/6]"){phase="merge_video";progress=99.;}
         else if let Some(v)=line.trim_start().strip_prefix('[').and_then(|s|s.split_once(']')).map(|(a,_)|a)
             && let Some((a,b))=v.split_once('/') && let (Ok(i),Ok(total))=(a.parse::<f64>(),b.parse::<f64>()) && total>0. && i<=total && line.starts_with("      ["){
-                phase="tts";progress=10.+70.*i/total;
+                phase="tts";progress=10.+70.*i/total;completed=Some(i as i32);total_segments=Some(total as i32);
             }
     }
-    Ok(json!({"engine":"index-echo","current_stage":phase,"stages":[{"name":phase,"status":"running","progress":progress}]}))
+    Ok(json!({"engine":"index-echo","current_stage":phase,"segments_completed":completed,"segments_total":total_segments,"stages":[{"name":phase,"status":"running","progress":progress}]}))
 }
 pub async fn process(
     config: &Config,
@@ -1116,6 +1139,16 @@ mod tests {
         assert!(echo_log_failed("text-only response, original audio kept"));
         assert!(echo_log_failed("[2/6] vocal separation unavailable"));
         assert!(!echo_log_failed("[6/6] wrote output.mp4"));
+    }
+    #[test]
+    fn echo_attempt_log_reports_segments_and_failure_category(){
+        use std::io::Write;
+        let mut log=tempfile::tempfile().unwrap();
+        writeln!(log,"[2/6] separating vocals\n      [3/20] 2.0-3.0s gen=1s\nVIDEOROLL_ECHO_ERROR token_limit").unwrap();
+        let progress=echo_log_progress(&log).unwrap();
+        assert_eq!(progress["segments_completed"],3);
+        assert_eq!(progress["segments_total"],20);
+        assert_eq!(echo_failure_category(&log).unwrap(),"token_limit");
     }
     #[test]
     fn progress_matches_native_stage_and_is_bounded() {

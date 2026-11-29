@@ -498,7 +498,7 @@ async fn dubbing_jobs(
 ) -> AppResult<Json<Vec<Value>>> {
     read_visible_task(&state.db, id).await?;
     let rows=sqlx::query(
-        "SELECT j.id,j.task_id,j.workflow_id,j.state,j.payload,j.result,j.operation_key,j.last_error,
+        "SELECT j.id,j.task_id,j.workflow_id,j.state,j.payload,j.result,j.operation_key,j.last_error,j.attempts,j.max_attempts,
            j.created_at,j.updated_at,s.id AS subtitle_job_id,
            r.output_video_key,r.source_video_key,r.source_srt_key,e.render_spec AS p2_spec,e.progress AS p2_progress,e.id AS p2_execution_id
          FROM vr2_jobs j LEFT JOIN vr2_jobs s
@@ -543,6 +543,10 @@ async fn dubbing_jobs(
             "output":{
                 "engine":result.as_ref().and_then(|r|r["engine"].as_str().or_else(||r["dubbing_progress"]["engine"].as_str())).unwrap_or("native"),
                 "stage":result.as_ref().and_then(|r|r["dubbing_progress"]["stage"].as_str()),
+                "attempt":row.try_get::<i32,_>("attempts")?,
+                "max_attempts":row.try_get::<i32,_>("max_attempts")?,
+                "segments_completed":result.as_ref().and_then(|r|r["dubbing_progress"]["segments_completed"].as_u64()),
+                "segments_total":result.as_ref().and_then(|r|r["dubbing_progress"]["segments_total"].as_u64()),
                 "video_key":row.try_get::<Option<String>,_>("output_video_key")?,
                 "subtitle_video_key":row.try_get::<Option<String>,_>("source_video_key")?,
                 "subtitle_srt_key":row.try_get::<Option<String>,_>("source_srt_key")?,

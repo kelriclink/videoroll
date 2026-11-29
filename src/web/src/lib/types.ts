@@ -85,7 +85,10 @@ export type DubbingJob = {
     video_key?: string;
     subtitle_video_key?: string;
     duration?: number;
-    segments_total?: number;
+    segments_total?: number | null;
+    segments_completed?: number | null;
+    attempt?: number;
+    max_attempts?: number;
     youdub?: { task_id: string; stage: string; stages: Array<{ name: string; status: string; progress?: number }> };
     segments?: Record<string, string>;
     speech_units?: Array<{ index: number; source_indices: number[]; start: number; end: number;
