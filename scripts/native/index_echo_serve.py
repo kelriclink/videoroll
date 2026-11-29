@@ -18,6 +18,8 @@ def main():
     parser.add_argument("--revision", required=True)
     parser.add_argument("--port", type=int, default=8094)
     parser.add_argument("--device", default="0")
+    parser.add_argument("--direct-gpu-load", action="store_true",
+                        help="Load translator weights directly on CUDA to avoid a full CPU copy")
     args = parser.parse_args()
     model = args.model_dir.resolve(strict=True)
     upstream = args.upstream.resolve(strict=True)
@@ -47,11 +49,32 @@ def main():
         original_init = Qwen35AudioForCausalLM.__init__
 
         def volta_init(self, *a, **kw):
-            if len(a) >= 4:
-                a = (*a[:3], dtype, *a[4:])
-            else:
-                kw["dtype"] = dtype
-            original_init(self, *a, **kw)
+            import inspect
+            bound = inspect.signature(original_init).bind(self, *a, **kw)
+            bound.arguments["dtype"] = dtype
+            if not args.direct_gpu_load:
+                original_init(*bound.args, **bound.kwargs)
+                return
+            from transformers import AutoModelForCausalLM
+            # Scope the device map to the translator constructor; CV3 keeps
+            # its proven FP32 loading path. A whole-GPU map does not offload.
+            original_descriptor = AutoModelForCausalLM.__dict__.get("from_pretrained")
+            original_from_pretrained = AutoModelForCausalLM.from_pretrained
+
+            def direct_load(cls, path, *pa, **pkw):
+                if Path(path).resolve() == Path(bound.arguments["llm_path"]).resolve():
+                    pkw["device_map"] = {"": 0}
+                    print("[load] translator directly onto CUDA", flush=True)
+                return original_from_pretrained(path, *pa, **pkw)
+
+            AutoModelForCausalLM.from_pretrained = classmethod(direct_load)
+            try:
+                original_init(*bound.args, **bound.kwargs)
+            finally:
+                if original_descriptor is None:
+                    del AutoModelForCausalLM.from_pretrained
+                else:
+                    AutoModelForCausalLM.from_pretrained = original_descriptor
 
         Qwen35AudioForCausalLM.__init__ = volta_init
         torch.backends.cuda.enable_flash_sdp(False)
