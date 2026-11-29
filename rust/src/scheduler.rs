@@ -999,12 +999,23 @@ impl Scheduler {
     }
     /// Optional exact task/workflow scope for a controlled media-only trial.
     pub async fn claim_scoped(&self, scope: Option<(Uuid, Uuid)>) -> AppResult<Option<WorkItem>> {
+        let echo=crate::media::dubbing::echo_selected();
+        let starting=if echo{crate::settings::effective(&self.db,crate::youdub_control_v1::ECHO_GATE).await?}else{Value::Null};
+        let ready=starting["state"]=="starting" && crate::media::dubbing::echo_healthy().await;
         let mut tx = self.db.pool.begin().await?;
         // Serialise admission across V2 workers: the queue settings must
         // actually govern downloads rather than only change a UI number.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
             .execute(&mut *tx)
             .await?;
+        if echo && ready {
+            sqlx::query("UPDATE app_settings SET value_json=jsonb_build_object('state','running'),updated_at=now() WHERE key=$1 AND value_json=$2")
+                .bind(crate::youdub_control_v1::ECHO_GATE).bind(starting).execute(&mut *tx).await?;
+        }
+        let echo_paused:bool=if echo{
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM app_settings WHERE key=$1 AND value_json->>'state' IN('paused','starting'))")
+                .bind(crate::youdub_control_v1::ECHO_GATE).fetch_one(&mut *tx).await?
+        }else{false};
         let raw_limit: Option<Value> = sqlx::query_scalar(
             "SELECT value_json FROM app_settings WHERE key='workflow.youtube_download_concurrency'",
         )
@@ -1020,6 +1031,11 @@ impl Scheduler {
                 WHERE w.state='running' AND t.runtime_owner='rust' AND t.status <> 'canceled'::task_status
                   AND ($4::uuid IS NULL OR (j.task_id=$4 AND j.workflow_id=$5))
                   AND w.current_stage=j.stage AND w.generation=j.generation AND j.attempts<j.max_attempts
+                  AND (NOT $6::bool OR j.stage<>'dubbing' OR NOT COALESCE(
+                    CASE WHEN jsonb_typeof(w.configuration#>'{dubbing,enabled}')='boolean' THEN (w.configuration#>>'{dubbing,enabled}')::boolean END,
+                    CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN (w.configuration->>'auto_dub_p2')::boolean END,
+                    (SELECT value_json->'auto_dub_p2'='true'::jsonb FROM app_settings WHERE key='subtitle.auto_profile'),false)
+                    OR EXISTS(SELECT 1 FROM vr2_jobs sj WHERE sj.workflow_id=w.id AND sj.stage='subtitle' AND sj.state='succeeded' AND sj.result->'no_speech'='true'::jsonb))
                   AND (
                      (j.state='pending' AND j.available_at<=now())
                      OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp()) AND j.stage <> 'publish')
@@ -1053,6 +1069,7 @@ impl Scheduler {
         .bind(max_downloads)
         .bind(scope.map(|s| s.0))
         .bind(scope.map(|s| s.1))
+        .bind(echo_paused)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;

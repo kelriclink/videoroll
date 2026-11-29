@@ -1,0 +1,10 @@
+// Permit only the VideoRoll service user to manage this exact inference unit.
+// No arbitrary unit, daemon-reload, enable/disable, or root shell privilege.
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        subject.user === "videoroll" &&
+        action.lookup("unit") === "videoroll-index-echo.service" &&
+        ["start", "stop", "restart"].indexOf(action.lookup("verb")) !== -1) {
+        return polkit.Result.YES;
+    }
+});

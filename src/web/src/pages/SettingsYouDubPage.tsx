@@ -6,6 +6,7 @@ type NativeStatus = {
   engine: string; installed: boolean; enabled: boolean; accepting_jobs: boolean;
   active_jobs: number; busy: boolean; mode: string; resident: boolean;
   gpu_loaded: boolean | null; message: string;
+  service_state?: string; model?: string; model_revision?: string; running_jobs?: number;
 };
 type Summary = { native: NativeStatus; worker: { state: string } };
 
@@ -42,6 +43,19 @@ export default function SettingsDubbingPage() {
     finally { setBusy(false); }
   }
 
+  async function controlEcho(enabled: boolean, restart = false) {
+    setBusy(true); setError(null); setMessage(null);
+    try {
+      await fetchJson(orchestratorUrl("/settings/dubbing/native"), {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled, restart }),
+      });
+      setMessage(restart ? "已请求重启，正在等待模型就绪。" : enabled ? "已请求启动，正在等待模型就绪。" : "已请求停止；新配音任务将等待启动。");
+      await refresh();
+    } catch (reason) { setError(String(reason)); }
+    finally { setBusy(false); }
+  }
+
   async function switchResidency(resident: boolean) {
     setBusy(true); setError(null); setMessage(null);
     try {
@@ -65,14 +79,22 @@ export default function SettingsDubbingPage() {
       <h2 className="font-semibold">官方 video-dub 独立推理服务</h2>
       <div className="grid gap-3 text-sm md:grid-cols-3">
         <span>环境：{native?.installed ? "已安装" : "尚未就绪"}</span>
-        <span>服务：{native?.accepting_jobs ? "在线" : "未就绪"}</span>
+        <span>模型：{native?.model ?? "未知"}</span>
+        <span>服务：{native?.accepting_jobs ? "在线" : native?.service_state === "failed" ? "异常" : native?.enabled ? "加载中 / 未就绪" : "已暂停"}</span>
+        <span>显存：{native?.gpu_loaded === true ? "已驻留" : native?.gpu_loaded === false ? "已释放" : "未知"}</span>
         <span>任务：{native?.active_jobs ?? 0} 项</span>
         <span>Rust Worker：{state?.worker.state === "active" ? "运行中" : "未运行"}</span>
       </div>
       <p className="text-sm text-slate-600">{native?.message}</p>
-      <p className="text-xs text-slate-500">模型由独立服务管理。YouDub 配置与历史作业保留，不在此页控制其显存驻留。</p>
-      <button type="button" disabled={busy} onClick={() => void refresh()} className="rounded border px-4 py-2 text-sm">刷新</button>
+      <p className="text-xs text-slate-500">停止会释放显存，暂停期间新配音任务排队；执行中的任务不允许停止或重启。原 YouDub 历史作业保留。</p>
+      <div className="flex flex-wrap gap-3">
+        <button type="button" disabled={busy || !native?.installed || native?.accepting_jobs} onClick={() => void controlEcho(true)} className="rounded bg-sky-800 px-4 py-2 text-sm text-white disabled:opacity-50">启动配音</button>
+        <button type="button" disabled={busy || !native?.enabled || (native?.running_jobs ?? 0) > 0} onClick={() => void controlEcho(false)} className="rounded border px-4 py-2 text-sm disabled:opacity-50">停止配音</button>
+        <button type="button" disabled={busy || !native?.enabled || !native?.installed || (native?.running_jobs ?? 0) > 0} onClick={() => void controlEcho(true,true)} className="rounded border px-4 py-2 text-sm disabled:opacity-50">重启模型</button>
+        <button type="button" disabled={busy} onClick={() => void refresh()} className="rounded border px-4 py-2 text-sm">刷新</button>
+      </div>
       {error && <p role="alert" className="break-all text-sm text-red-700">{error}</p>}
+      {message && <p className="text-sm text-emerald-700">{message}</p>}
     </div>
   </section>;
   return <section className="space-y-5">

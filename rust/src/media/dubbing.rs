@@ -996,8 +996,25 @@ mod tests {
             let(sha,size)=registry.sha256(key).await.unwrap();
             sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES($1,$2,$3::asset_kind,$4,$5,$6)").bind(Uuid::new_v4()).bind(task).bind(kind).bind(key).bind(sha).bind(size).execute(&db.pool).await.unwrap();
         }
-        let item=scheduler.claim().await.unwrap().unwrap();
+        // An operator pause must not consume retries or strand P1-only
+        // workflows that intentionally skip the dubbing stage.
+        sqlx::query("INSERT INTO app_settings(key,value_json,version) VALUES($1,$2,1)")
+            .bind(crate::youdub_control_v1::ECHO_GATE).bind(json!({"state":"paused"})).execute(&db.pool).await.unwrap();
+        assert!(scheduler.claim_scoped(Some((task,flow))).await.unwrap().is_none());
+        assert_eq!(sqlx::query_scalar::<_,i32>("SELECT attempts FROM vr2_jobs WHERE id=$1").bind(id).fetch_one(&db.pool).await.unwrap(),0);
+        let (p1_task,p1_flow,p1_id)=(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,priority,retry_count) VALUES($1,'local','own','rendered','rust',0,0)").bind(p1_task).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO pipeline_runs(id,task_id,generation,engine,workflow_name,state,current_stage,request_json) VALUES($1,$2,1,'rust-v2','videoroll.rust.pipeline','running','dubbing',$3)").bind(p1_flow).bind(p1_task).bind(json!({"dubbing":{"enabled":false}})).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO operation_inbox(id,operation_key,runtime_engine,task_id,workflow_id,stage,generation,status,request_json) VALUES($1,$2,'rust-v2',$3,$4,'dubbing',1,'pending','{}')").bind(p1_id).bind(format!("fixture:{p1_id}")).bind(p1_task).bind(p1_flow).execute(&db.pool).await.unwrap();
+        let skipped=scheduler.claim_scoped(Some((p1_task,p1_flow))).await.unwrap().unwrap();
+        assert_eq!(skipped.id,p1_id);
+        assert!(!auto_enabled(&db,&skipped).await.unwrap());
+        scheduler.complete(&skipped,crate::domain::StageOutcome::Skipped{reason:"P1-only test".into()}).await.unwrap();
+        sqlx::query("UPDATE app_settings SET value_json=$2 WHERE key=$1").bind(crate::youdub_control_v1::ECHO_GATE)
+            .bind(json!({"state":"starting","generation":Uuid::new_v4()})).execute(&db.pool).await.unwrap();
+        let item=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
         assert_eq!(item.id,id);
+        assert_eq!(crate::settings::effective(&db,crate::youdub_control_v1::ECHO_GATE).await.unwrap()["state"],"running");
         let result=process(&config,&db,&registry,&item).await.unwrap();
         assert_eq!(result["engine"],"index-echo");
         let output=result["video_key"].as_str().unwrap();

@@ -111,15 +111,32 @@ async fn active_jobs(state: &AppState) -> AppResult<i64> {
     .await?;
     Ok(from_python.saturating_add(from_rust))
 }
+const ECHO_UNIT: &str = "videoroll-index-echo.service";
+pub(crate) const ECHO_GATE: &str = "dubbing.index_echo.control";
+async fn echo_service_state() -> String {
+    let output=tokio::time::timeout(Duration::from_secs(3),Command::new("/usr/bin/systemctl")
+        .args(["show",ECHO_UNIT,"--property=ActiveState","--value"]).kill_on_drop(true).output()).await;
+    match output {
+        Ok(Ok(out)) if out.status.success()=>String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        _=>"unknown".into(),
+    }
+}
 async fn status(state: &AppState) -> AppResult<Value> {
     if crate::media::dubbing::echo_selected(){
         let installed=crate::media::dubbing::echo_installed();
-        let healthy=installed && crate::media::dubbing::echo_healthy().await;
+        let gate=crate::settings::effective(&state.db,ECHO_GATE).await?;
+        let enabled=gate["state"]!="paused";
+        let service=echo_service_state().await;
+        let healthy=installed && enabled && service=="active" && crate::media::dubbing::echo_healthy().await;
         let active=active_jobs(state).await?;
-        return Ok(json!({"engine":"index-echo:s2st","installed":installed,"enabled":true,
+        let running:i64=sqlx::query_scalar("SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-v2' AND stage='dubbing' AND status IN('running','processing','awaiting')").fetch_one(&state.db.pool).await?;
+        let revision=std::env::var("VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION").unwrap_or_default();
+        let model=if revision=="71baf9657268d85049409c857c4a977196ec8bfd"{"9B"}else if revision=="b06ca93bc5643fbf98b6d4cd3e63e67cf403eeea"{"2B"}else{"未知"};
+        return Ok(json!({"engine":"index-echo:s2st","installed":installed,"enabled":enabled,
             "accepting_jobs":healthy,"active_jobs":active,"busy":active>0,
-            "mode":"external_service","resident":true,"gpu_loaded":Value::Null,
-            "message":if healthy{"Index-Echo S2ST 推理服务在线"}else{"Index-Echo S2ST 尚未就绪；请检查独立推理服务"}}))
+            "mode":"external_service","resident":healthy,"gpu_loaded":if healthy{Some(true)}else if service=="inactive"||service=="failed"{Some(false)}else{None},
+            "service_state":service,"model":model,"model_revision":revision,"running_jobs":running,
+            "message":if !enabled{"配音服务已暂停，新配音任务等待启动"}else if healthy{"Index-Echo S2ST 推理服务在线"}else{"Index-Echo S2ST 正在加载或尚未就绪"}}))
     }
     let runtime = runtime_path(state);
     let config: Value = match tokio::fs::read(runtime.join("videoroll-control.json")).await {
@@ -160,6 +177,8 @@ struct EngineControl {
     enabled: bool,
     #[serde(default)]
     resident: Option<bool>,
+    #[serde(default)]
+    restart: bool,
 }
 fn bridge_path(state: &AppState) -> PathBuf {
     if let Some(path) = state
@@ -417,7 +436,54 @@ async fn configure_native(
     Json(body): Json<EngineControl>,
 ) -> AppResult<Json<Value>> {
     if crate::media::dubbing::echo_selected(){
-        return Err(AppError::Conflict("Index-Echo is controlled by its independent service; YouDub controls are inactive".into()))
+        if body.resident.is_some() || (body.restart && !body.enabled){
+            return Err(AppError::Invalid("invalid Index-Echo service control".into()))
+        }
+        if body.enabled && !crate::media::dubbing::echo_installed(){
+            return Err(AppError::Conflict("Index-Echo runtime not installed".into()))
+        }
+        let runtime=std::env::var_os("VIDEOROLL_V2_INDEX_ECHO_RUNTIME").map(PathBuf::from)
+            .ok_or_else(||AppError::Unavailable("Index-Echo runtime missing".into()))?;
+        if !runtime.is_absolute() || runtime==Path::new("/"){return Err(AppError::Invalid("invalid Index-Echo runtime".into()))}
+        tokio::fs::create_dir_all(&runtime).await?;
+        let control=OpenOptions::new().create(true).read(true).write(true).truncate(false)
+            .open(runtime.join(".videoroll-index-echo-control.lock"))?;
+        use std::os::fd::AsRawFd;
+        if unsafe{libc::flock(control.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{
+            return Err(AppError::Conflict("Index-Echo service control is busy".into()))
+        }
+        let mut tx=state.db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))").execute(&mut *tx).await?;
+        let active:i64=sqlx::query_scalar("SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-v2' AND stage='dubbing' AND status IN('running','processing','awaiting')").fetch_one(&mut *tx).await?;
+        if (!body.enabled||body.restart) && active>0{
+            return Err(AppError::Conflict("配音任务正在执行，禁止停止或重启".into()))
+        }
+        // Close admission before changing a process. An interrupted request
+        // leaves queued jobs waiting, never consuming attempts against a stopped model.
+        sqlx::query("INSERT INTO app_settings(key,value_json,version) VALUES($1,$2,1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=now()")
+            .bind(ECHO_GATE).bind(json!({"state":"paused"})).execute(&mut *tx).await?;
+        tx.commit().await?;
+        // A restart must stop the old listener before publishing a new
+        // starting generation: otherwise an old health response could
+        // re-open admission while systemd is about to stop the process.
+        let verbs=if body.restart{vec!["stop","start"]}else if body.enabled{vec!["start"]}else{vec!["stop"]};
+        for verb in verbs{
+            let mut command=Command::new("/usr/bin/systemctl");
+            command.arg("--no-ask-password");
+            if verb=="start"{command.arg("--no-block");}
+            let output=tokio::time::timeout(Duration::from_secs(100),command
+                .args([verb,ECHO_UNIT]).kill_on_drop(true).output()).await
+                .map_err(|_|AppError::Unavailable("Index-Echo systemd control timed out".into()))??;
+            if !output.status.success(){
+                return Err(AppError::Unavailable(format!("Index-Echo systemd control rejected: {}",String::from_utf8_lossy(&output.stderr).chars().take(300).collect::<String>())))
+            }
+        }
+        if body.enabled{
+            sqlx::query("UPDATE app_settings SET value_json=$2,updated_at=now() WHERE key=$1")
+                .bind(ECHO_GATE).bind(json!({"state":"starting","generation":uuid::Uuid::new_v4()})).execute(&state.db.pool).await?;
+        }
+        drop(control);
+        return Ok(Json(status(&state).await?))
     }
     let runtime = runtime_path(&state);
     // Python uses flock on this exact same file. The file guard is held
