@@ -739,6 +739,15 @@ fn echo_log_progress(log:&std::fs::File)->AppResult<Value>{
     }
     Ok(json!({"engine":"index-echo","current_stage":phase,"segments_completed":completed,"segments_total":total_segments,"stages":[{"name":phase,"status":"running","progress":progress}]}))
 }
+// P1's display SRT can contain both languages or readability splits.
+ // Use the canonical translated timeline, retaining its original timing.
+fn translated_tts_srt(snapshot:&Value)->AppResult<String>{
+    let mut cues:Vec<crate::subtitles::SubtitleCue>=serde_json::from_value(snapshot["translated"].clone())
+        .map_err(|_|AppError::Conflict("YouDub requires the canonical translated subtitle timeline".into()))?;
+    if cues.is_empty(){return Err(AppError::Conflict("translated subtitle timeline is empty".into()));}
+    for cue in &mut cues{cue.secondary_text=None;}
+    crate::subtitles::to_srt(&cues)
+}
 pub async fn process(
     config: &Config,
     db: &Database,
@@ -779,6 +788,10 @@ pub async fn process(
     let srt_key = if video_only{String::new()}else{latest_asset_key(db, job.task_id, "subtitle_srt")
         .await?
         .ok_or_else(|| AppError::NotFound("P2 requires translated subtitle_srt".into()))?};
+    if !video_only {
+        let completed_srt:Option<String>=sqlx::query_scalar("SELECT result->>'srt_key' FROM vr2_jobs WHERE workflow_id=$1 AND stage='subtitle' AND state='succeeded'").bind(job.workflow_id).fetch_optional(&db.pool).await?.flatten();
+        if completed_srt.as_ref().is_some_and(|key|key!=&srt_key){return Err(AppError::Conflict("completed subtitle result differs from latest subtitle asset; restart dubbing with current subtitles".into()));}
+    }
     let video_key = latest_asset_key(db, job.task_id, "video_raw")
         .await?
         .ok_or_else(|| AppError::NotFound("P2 requires original video_raw".into()))?;
@@ -840,6 +853,43 @@ pub async fn process(
             if !crate::storage::task_asset_key(job.task_id,&key){return Err(AppError::Conflict("sentence reference belongs to another task".into()));}
             source_pin["reference_srt_sha256"]=json!(registry.sha256(&key).await?.0);
             source_pin["reference_srt_key"]=json!(key);
+        }
+    }
+    // New native jobs synthesize the primary translation only. Preserve
+    // prior pins exactly so old interrupted tasks remain safely resumable.
+    let mut tts_srt=None;
+    if !echo {
+        let prior=match fs::read(&pin).await{
+            Ok(bytes)=>Some(serde_json::from_slice::<Value>(&bytes).map_err(|_|AppError::Conflict("YouDub source pin is invalid".into()))?),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+            Err(e)=>return Err(e.into())
+        };
+        if prior.as_ref().is_none_or(|p|p.get("tts_srt_sha256").is_some()){
+            if let Some(prefix)=srt_key.strip_suffix("/subtitle.srt").filter(|k|k.starts_with(&format!("v2/sub/{}/",job.task_id))){
+                use sha2::{Digest,Sha256};
+                let key=format!("{prefix}/segments.json");
+                let expected:Option<String>=sqlx::query_scalar("SELECT sha256 FROM assets WHERE task_id=$1 AND kind::text='segments_json' AND storage_key=$2 ORDER BY created_at DESC LIMIT 1").bind(job.task_id).bind(&key).fetch_optional(&db.pool).await?.flatten();
+                let path=registry.resolve_existing(&key).await?;
+                if fs::metadata(&path).await?.len()>32*1024*1024{return Err(AppError::Invalid("translated timeline exceeds size limit".into()));}
+                let bytes=fs::read(&path).await?;
+                let hash=hex::encode(Sha256::digest(&bytes));
+                if expected.as_deref()!=Some(hash.as_str()){return Err(AppError::Conflict("translated timeline checksum mismatch or unregistered".into()));}
+                let snapshot:Value=serde_json::from_slice(&bytes).map_err(|_|AppError::Conflict("translated timeline invalid".into()))?;
+                if let Some(source)=snapshot["source_video_sha256"].as_str(){
+                    if source_pin["video_sha256"].as_str()!=Some(source){return Err(AppError::Conflict("translated timeline belongs to a different source video".into()));}
+                }
+                let content=translated_tts_srt(&snapshot)?;
+                source_pin["tts_segments_key"]=json!(key);
+                source_pin["tts_segments_sha256"]=json!(hash);
+                source_pin["tts_srt_sha256"]=json!(hex::encode(Sha256::digest(content.as_bytes())));
+                // Private temporary file; the bridge copies it into its
+                // persistent task input. It is never a new business asset.
+                let mut temp=tempfile::NamedTempFile::new()?;
+                use std::io::Write;
+                temp.write_all(content.as_bytes())?;
+                temp.as_file().sync_all()?;
+                tts_srt=Some(temp);
+            }
         }
     }
     let pinned = match fs::read(&pin).await {
@@ -962,7 +1012,7 @@ pub async fn process(
             let video = video
                 .to_str()
                 .ok_or_else(|| AppError::Invalid("YouDub video path is not UTF-8".into()))?;
-            let srt = srt.as_ref().ok_or_else(||AppError::Conflict("YouDub requires SRT".into()))?
+            let srt = tts_srt.as_ref().map(|f|f.path()).or(srt.as_deref()).ok_or_else(||AppError::Conflict("YouDub requires SRT".into()))?
                 .to_str()
                 .ok_or_else(|| AppError::Invalid("YouDub SRT path is not UTF-8".into()))?;
             let mut args = vec![
@@ -1007,6 +1057,9 @@ pub async fn process(
         return Err(AppError::Unavailable(
             "YouDub did not report completed status".into(),
         ));
+    }
+    if let Some(key)=source_pin["tts_segments_key"].as_str(){
+        if registry.sha256(key).await?.0!=source_pin["tts_segments_sha256"].as_str().unwrap_or(""){return Err(AppError::Conflict("translated timeline changed during dubbing".into()));}
     }
     // A source may be replaced while the model is running. Do not attach
     // audio or video generated from the old snapshot to a new source.
@@ -1241,6 +1294,13 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn youdub_uses_canonical_primary_translation_without_readability_splits(){
+        let snapshot=json!({"translated":[{"start_ms":1000,"end_ms":8000,"text":"完整中文译稿，不应朗读原文。","secondary_text":"Do not read the English source."}],"render_display":[{"start_ms":1000,"end_ms":4000,"text":"完整中文译稿"}]});
+        let text=translated_tts_srt(&snapshot).unwrap();
+        assert_eq!(text,"1\n00:00:01,000 --> 00:00:08,000\n完整中文译稿，不应朗读原文。\n\n");
+        assert!(translated_tts_srt(&json!({"translated":[]})).is_err());
     }
     #[test]
     fn reference_quality_flags_nasa_omission_and_missing_transcript(){
