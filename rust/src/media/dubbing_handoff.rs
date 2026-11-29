@@ -1,5 +1,6 @@
 //! Audio-only YouDub handoff. Freeze media and render profile in the existing
-//! render_executions row. Only the remote renderer may settle the P2 video.
+//! render_executions row for remote rendering, or reuse the local native
+//! renderer without ever asking YouDub to encode video frames.
 use crate::{AppError, AppResult, Config, Database, domain::WorkItem, storage::AssetRegistry};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -97,6 +98,119 @@ async fn probe_audio(config: &Config, path: &Path) -> AppResult<()> {
         return Err(AppError::Invalid("YouDub output is not valid audio".into()));
     }
     Ok(())
+}
+
+/// A private, durable local render receipt makes retries reuse the exact
+/// same output bytes, even when hardware encoders are nondeterministic.
+pub(crate) async fn render_local(
+    config:&Config,runtime:&Path,job:&WorkItem,source:&Path,
+    result:&Value,profile:&super::ffmpeg::RenderProfile,scale:u32,
+)->AppResult<(PathBuf,Value)>{
+    use sha2::{Digest,Sha256};
+    use super::ffmpeg::{probe_video,transcode,mux_soft_sub,mux_dubbing_audio};
+    let root=fs::canonicalize(runtime).await?;
+    let mixed=inside(&root,result,"mixed_audio").await?;
+    let voice=inside(&root,result,"voice_audio").await?;
+    let srt=inside(&root,result,"aligned_srt").await?;
+    probe_audio(config,&mixed).await?;
+    probe_audio(config,&voice).await?;
+    if fs::metadata(&srt).await?.len()>16*1024*1024{return Err(AppError::Invalid("aligned SRT too large".into()));}
+    let raw=fs::read_to_string(&srt).await?;
+    let cues=crate::subtitles::parse_srt(&raw)?;
+    if cues.is_empty(){return Err(AppError::Invalid("aligned SRT contains no cues".into()));}
+    async fn hash(path:&Path)->AppResult<String>{
+        use tokio::io::AsyncReadExt;
+        let mut f=fs::File::open(path).await?;
+        let mut h=Sha256::new();let mut buf=vec![0u8;65536];
+        loop{let n=f.read(&mut buf).await?;if n==0{break}h.update(&buf[..n]);}
+        Ok(hex::encode(h.finalize()))
+    }
+    let identity=json!({"schema":1,"source":hash(source).await?,"mixed":hash(&mixed).await?,
+        "voice":hash(&voice).await?,"aligned":hex::encode(Sha256::digest(raw.as_bytes())),"profile":profile,"font_scale":scale});
+    let folder=root.join(".videoroll-local-render").join(job.id.to_string());
+    fs::create_dir_all(&folder).await?;
+    let soft=!profile.burn_in && profile.soft_sub;
+    let output=folder.join(if soft{"video.mkv"}else{"video.mp4"});
+    let receipt=folder.join("receipt.json");
+    match fs::read(&receipt).await{
+        Ok(bytes)=>{
+            let prior:Value=serde_json::from_slice(&bytes).map_err(|_|AppError::Conflict("invalid local P2 render receipt".into()))?;
+            if prior["identity"]!=identity || prior["sha256"].as_str()!=Some(hash(&output).await?.as_str()){
+                return Err(AppError::Conflict("local P2 render receipt changed".into()));
+            }
+            return Ok((output,prior["metrics"].clone()));
+        },
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into())
+    }
+    let work=tempfile::tempdir_in(&folder)?;
+    let remux=work.path().join("original-with-dub.mp4");
+    mux_dubbing_audio(config,source,&mixed,&remux).await?;
+    let candidate=work.path().join(if soft{"final.mkv"}else{"final.mp4"});
+    let mut metrics=if profile.burn_in{
+        let probe=probe_video(&config.ffprobe_binary,source).await?;
+        let stream=probe["streams"].as_array().and_then(|s|s.iter().find(|v|v["codec_type"]=="video")).ok_or_else(||AppError::Invalid("missing source dimensions".into()))?;
+        let w=stream["width"].as_u64().unwrap_or(1920).clamp(160,16384) as u32;
+        let h=stream["height"].as_u64().unwrap_or(1080).clamp(120,16384) as u32;
+        let size=((48*h+540)/1080).clamp(12,120);
+        let ass=work.path().join("aligned.ass");
+        fs::write(&ass,crate::subtitles::to_ass_scaled(&cues,w,h,"Arial",size,false,scale,100)?).await?;
+        transcode(config,&remux,&candidate,Some(&ass),profile).await?
+    }else if soft{
+        mux_soft_sub(config,&remux,&srt,&candidate).await?
+    }else{
+        fs::rename(&remux,&candidate).await?;
+        json!({"encoder":"copy","pipeline":"audio_remux"})
+    };
+    let probe=probe_video(&config.ffprobe_binary,&candidate).await?;
+    if !probe["streams"].as_array().is_some_and(|s|s.iter().any(|v|v["codec_type"]=="video") && s.iter().any(|v|v["codec_type"]=="audio")){
+        return Err(AppError::Invalid("local P2 lacks video or audio".into()));
+    }
+    metrics["source_video_copied_before_render"]=json!(true);
+    metrics["audio_mode"]=json!("copy");
+    metrics["render_location"]=json!("local");
+    let sha=hash(&candidate).await?;
+    fs::File::open(&candidate).await?.sync_all().await?;
+    fs::rename(&candidate,&output).await?;
+    let pending=work.path().join("receipt.json");
+    fs::write(&pending,serde_json::to_vec(&json!({"identity":identity,"sha256":sha,"metrics":metrics})).map_err(|_|AppError::Invalid("P2 receipt encode failed".into()))?).await?;
+    fs::File::open(&pending).await?.sync_all().await?;
+    fs::rename(&pending,&receipt).await?;
+    Ok((output,metrics))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn local_youdub_render_real_media(){
+    let Ok(dir)=std::env::var("VIDEOROLL_TEST_YOUDUB_RENDER_FIXTURE")else{return};
+    let root=PathBuf::from(dir);
+    let config=Config::from_env().unwrap();
+    let source=root.join("source.mp4");
+    let result=json!({"mixed_audio":root.join("tmp/audio_mixed.m4a"),"voice_audio":root.join("voice.wav"),"aligned_srt":root.join("aligned.srt")});
+    let mut job=WorkItem{id:Uuid::new_v4(),workflow_id:Uuid::new_v4(),task_id:Uuid::new_v4(),stage:crate::domain::Stage::Dubbing,generation:1,operation_key:"fixture".into(),lease_token:Uuid::new_v4(),attempts:1,max_attempts:1,payload:json!({})};
+    async fn stream_hash(config:&Config,path:&Path)->String{
+        let result=Command::new(&config.ffmpeg_binary).args(["-v","error","-i"]).arg(path).args(["-map","0:v:0","-c:v","copy","-f","streamhash","-"]).output().await.unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    }
+    let source_hash=stream_hash(&config,&source).await;
+    for (burn,soft) in [(true,false),(false,true),(false,false)]{
+        job.id=Uuid::new_v4();
+        let profile=super::ffmpeg::RenderProfile{burn_in:burn,soft_sub:soft,video_codec:"av1".into(),use_intel_gpu:true,..Default::default()};
+        let (output,metrics)=render_local(&config,&root,&job,&source,&result,&profile,100).await.unwrap();
+        assert_eq!(metrics["encoder"],if burn{"av1_vaapi"}else{"copy"});
+        let probe=Command::new(&config.ffprobe_binary).args(["-v","error","-show_entries","stream=codec_type,codec_name,sample_rate,channels:format=duration","-of","json"]).arg(&output).output().await.unwrap();
+        assert!(probe.status.success());
+        let p:Value=serde_json::from_slice(&probe.stdout).unwrap();
+        assert!(p["streams"].as_array().unwrap().iter().any(|s|s["codec_type"]=="audio" && s["sample_rate"]=="48000" && s["channels"]==2));
+        if !burn{
+            assert_eq!(stream_hash(&config,&output).await,source_hash,"video packet stream changed");
+        }
+        if soft{assert!(super::ffmpeg::is_soft_sub_media(&super::ffmpeg::probe_video(&config.ffprobe_binary,&output).await.unwrap()));}
+        let (again,prior)=render_local(&config,&root,&job,&source,&result,&profile,100).await.unwrap();
+        assert_eq!(again,output);assert_eq!(prior,metrics);
+        println!("P2 burn={burn} soft={soft} path={} metrics={} probe={}",output.display(),metrics,p);
+    }
 }
 
 pub(crate) async fn enqueue(

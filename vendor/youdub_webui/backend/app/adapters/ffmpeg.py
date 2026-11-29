@@ -256,9 +256,10 @@ def mix_dubbing_audio(dubbing_file: Path, bgm_file: Path, session: Path) -> Path
         subprocess.run([
             ffmpeg_binary(), "-y", "-i", str(dubbing_file.resolve()),
             "-i", str(bgm_file.resolve()), "-filter_complex",
-            "[0:a]volume=1.0[a0];[1:a]volume=0.30[a1];"
-            "[a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]",
-            "-map", "[aout]", "-c:a", "aac", str(pending),
+            "[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.0[a0];"
+            "[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.30[a1];"
+            "[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:level=false:latency=true[aout]",
+            "-map", "[aout]", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(pending),
         ], check=True)
         pending.replace(output)
         return output

@@ -28,6 +28,7 @@ RUNTIME = Path(os.getenv("VIDEOROLL_YOUDUB_RUNTIME", "/DATA/youdub-runtime")).re
 def upstream_version() -> str:
     names = ("backend/app/pipeline.py", "backend/app/adapters/voxcpm.py",
              "backend/app/adapters/demucs.py", "backend/app/adapters/audio.py",
+             "backend/app/adapters/ffmpeg.py", "backend/app/adapters/local_video.py",
              "submodule/demucs/demucs/api.py")
     digest = hashlib.sha256()
     for name in names:
@@ -40,16 +41,27 @@ def prepare() -> dict:
     """Stage upstream code, but never replace live tasks or their outputs."""
     version_file = RUNTIME / ".source_sha256"
     version = upstream_version()
-    if version_file.is_file() and version_file.read_text().strip() == version:
-        return {"runtime": str(RUNTIME), "version": version, "changed": False}
     db_path = RUNTIME / "data" / "youdub.sqlite"
-    if db_path.is_file():
+    fresh = not db_path.is_file()
+    unfinished = 0
+    if not fresh:
         with sqlite3.connect(db_path) as db:
-            unfinished = db.execute(
-                "SELECT count(*) FROM tasks WHERE status IN ('running','queued')"
-            ).fetchone()[0]
-        if unfinished:
-            raise RuntimeError(f"Refusing to update YouDub with {unfinished} active tasks")
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )}
+            fresh = not tables
+            if not fresh:
+                if "tasks" not in tables:
+                    raise RuntimeError("YouDub database is not a recognized runtime")
+                unfinished = db.execute(
+                    "SELECT count(*) FROM tasks WHERE status IN ('running','queued')"
+                ).fetchone()[0]
+    if version_file.is_file() and version_file.read_text().strip() == version:
+        if fresh:
+            load_upstream(initialize_db=True)
+        return {"runtime": str(RUNTIME), "version": version, "changed": False}
+    if unfinished:
+        raise RuntimeError(f"Refusing to update YouDub with {unfinished} active tasks")
     RUNTIME.mkdir(parents=True, exist_ok=True)
     for rel in ("backend", "submodule/demucs/demucs", "submodule/demucs/conf"):
         incoming = RUNTIME / (".incoming-" + rel.replace("/", "-"))
@@ -67,6 +79,8 @@ def prepare() -> dict:
         if previous.exists():
             shutil.rmtree(previous)
     shutil.copyfile(SOURCE / "LICENSE", RUNTIME / "LICENSE")
+    if fresh:
+        load_upstream(initialize_db=True)
     version_file.write_text(version + "\n")
     return {"runtime": str(RUNTIME), "version": version, "changed": True}
 

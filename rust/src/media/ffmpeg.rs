@@ -1201,7 +1201,7 @@ pub(crate) fn is_soft_sub_media(probe:&Value)->bool{
     probe["format"]["format_name"].as_str().is_some_and(|s|s.split(',').any(|f|f=="matroska"))
         && probe["streams"].as_array().is_some_and(|s|s.iter().any(|v|v["codec_type"]=="subtitle" && v["codec_name"]=="subrip"))
 }
-async fn mux_soft_sub(config:&Config,input:&Path,srt:&Path,output:&Path)->AppResult<Value>{
+pub(crate) async fn mux_soft_sub(config:&Config,input:&Path,srt:&Path,output:&Path)->AppResult<Value>{
     let args=vec!["-hide_banner".into(),"-nostdin".into(),"-y".into(),"-v".into(),"error".into(),
         "-i".into(),input.to_string_lossy().into_owned(),"-i".into(),srt.to_string_lossy().into_owned(),
         "-map".into(),"0:v:0".into(),"-map".into(),"0:a?".into(),"-map".into(),"1:0".into(),
@@ -1211,6 +1211,16 @@ async fn mux_soft_sub(config:&Config,input:&Path,srt:&Path,output:&Path)->AppRes
     let probe=probe_video(&config.ffprobe_binary,output).await?;
     if !is_soft_sub_media(&probe){return Err(AppError::Conflict("soft subtitle output lacks MKV/SRT track".into()))}
     Ok(json!({"encoder":"copy","pipeline":"soft_sub_mkv","subtitle_overlay_mode":"soft_sub"}))
+}
+/// Replace only the audio stream. Keeping the original video packet stream
+/// also preserves its codec, frame rate, dimensions and adaptive bitrate input.
+pub(crate) async fn mux_dubbing_audio(config:&Config,video:&Path,audio:&Path,output:&Path)->AppResult<()>{
+    let args=vec!["-hide_banner".into(),"-nostdin".into(),"-y".into(),"-v".into(),"error".into(),
+        "-i".into(),video.to_string_lossy().into_owned(),"-i".into(),audio.to_string_lossy().into_owned(),
+        "-map".into(),"0:v:0".into(),"-map".into(),"1:a:0".into(),
+        "-c:v".into(),"copy".into(),"-c:a".into(),"copy".into(),"-movflags".into(),"+faststart".into(),
+        "-f".into(),"mp4".into(),output.to_string_lossy().into_owned()];
+    run_ffmpeg(config,&args,"dubbing audio stream replacement").await
 }
 // Current native subtitle receipts, including no-speech and SRT-only,
 // outrank task-wide asset history. Historical/reused inputs without a

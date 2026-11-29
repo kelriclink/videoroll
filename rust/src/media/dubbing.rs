@@ -170,6 +170,7 @@ fn native_progress(value: &Value) -> (String, u64) {
         "tts" => "synthesizing",
         "merge_audio" | "split_audio" => "aligning",
         "merge_video" => "mixing",
+        "render_video" => "rendering",
         _ => "preparing",
     };
     (status.into(), progress)
@@ -805,7 +806,20 @@ pub async fn process(
     }
     let native_id=if echo{echo_id}else{legacy_id};
     let id = native_id.to_string();
-    let dest_key = format!("v2/dubbing/{}/{}.mp4", job.task_id, job.id);
+    let prior_pin=runtime.join(".videoroll-source-pins").join(format!("{id}.json"));
+    let previous=match fs::read(&prior_pin).await{
+        Ok(bytes)=>Some(serde_json::from_slice::<Value>(&bytes).map_err(|_|AppError::Conflict("dubbing pin invalid".into()))?),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+        Err(e)=>return Err(e.into())
+    };
+    let local_profile:Option<super::ffmpeg::RenderProfile>=if echo{None}else if let Some(p)=previous.as_ref(){
+        p.get("local_render_profile").map(|v|serde_json::from_value(v.clone()).map_err(|_|AppError::Conflict("invalid pinned P2 render profile".into()))).transpose()?
+    }else if !config.remote_renderer_enabled{
+        Some(super::ffmpeg::profile(db,job).await?)
+    }else{None};
+    let font_scale=if let Some(p)=previous.as_ref(){p["local_font_scale"].as_u64().unwrap_or(100) as u32}else if local_profile.is_some(){super::asr::settings(db,job).await?.primary_font_scale_percent}else{100};
+    let ext=if local_profile.as_ref().is_some_and(|p|!p.burn_in&&p.soft_sub){"mkv"}else{"mp4"};
+    let dest_key = format!("v2/dubbing/{}/{}.{ext}", job.task_id, job.id);
     let dest = registry.resolve_existing(&dest_key).await?;
     let existing=sqlx::query("SELECT source_video_key,source_srt_key,output_video_key,model_job_id FROM vr2_dubbing_runs WHERE job_id=$1")
         .bind(job.id).fetch_optional(&db.pool).await?;
@@ -815,6 +829,10 @@ pub async fn process(
         "video_sha256":registry.sha256(&video_key).await?.0,
         "srt_sha256":if video_only{Value::Null}else{json!(registry.sha256(&srt_key).await?.0)}
     });
+    if let Some(p)=&local_profile{
+        source_pin["local_render_profile"]=json!(p);
+        source_pin["local_font_scale"]=json!(font_scale);
+    }
     let pin_dir = runtime.join(".videoroll-source-pins");
     let pin = pin_dir.join(format!("{id}.json"));
     if echo{
@@ -935,8 +953,9 @@ pub async fn process(
                 let outcome =
                     ensure_task_asset(db, registry, job.task_id, job, "video_dubbed", &dest_key)
                         .await?;
-                let quality:Option<Value>=sqlx::query_scalar("SELECT result->'quality_segments' FROM vr2_jobs WHERE id=$1").bind(job.id).fetch_one(&db.pool).await?;
-                return Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"},"quality_segments":quality}));
+                let prior:Option<Value>=sqlx::query_scalar("SELECT result FROM vr2_jobs WHERE id=$1").bind(job.id).fetch_one(&db.pool).await?;
+                let prior=prior.unwrap_or_default();
+                return Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"},"quality_segments":prior["quality_segments"],"render_metrics":prior["render_metrics"]}));
             }
             return Err(AppError::Conflict(
                 "YouDub output checksum is absent or mismatched".into(),
@@ -1026,11 +1045,11 @@ pub async fn process(
                 "--direction",
                 "en-zh",
             ];
-            if config.remote_renderer_enabled
+            if local_profile.is_some() || (config.remote_renderer_enabled
                 && std::env::var("VIDEOROLL_V2_YOUDUB_AUDIO_ONLY")
                     .ok()
                     .as_deref()
-                    == Some("1")
+                    == Some("1"))
             {
                 args.push("--audio-only");
             }
@@ -1070,7 +1089,7 @@ pub async fn process(
             "YouDub inputs changed during inference".into(),
         ));
     }
-    if final_result["audio_only"] == true {
+    if final_result["audio_only"] == true && local_profile.is_none() {
         let ticket = super::dubbing_handoff::enqueue(
             config,
             db,
@@ -1085,11 +1104,15 @@ pub async fn process(
         .await?;
         return Ok(json!({"remote_render_ticket":ticket}));
     }
-    let output = final_result
-        .get("output_video")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .ok_or_else(|| AppError::Unavailable("YouDub output path absent".into()))?;
+    let (output,render_metrics)=if let Some(profile)=&local_profile{
+        if final_result["audio_only"]!=true{return Err(AppError::Conflict("expected audio-only YouDub result".into()));}
+        active_lease(db,job).await?;
+        save_progress(db,job,&json!({"current_stage":"render_video","stages":[{"name":"audio","status":"succeeded"},{"name":"render_video","status":"running","progress":98}]})).await?;
+        super::dubbing_handoff::render_local(config,runtime,job,&video,&final_result,profile,font_scale).await?
+    }else{
+        (final_result.get("output_video").and_then(Value::as_str).map(PathBuf::from)
+            .ok_or_else(|| AppError::Unavailable("YouDub output path absent".into()))?,Value::Null)
+    };
     // The adapter must never import arbitrary paths returned by a third-party script.
     let root = fs::canonicalize(runtime).await?;
     let source = fs::canonicalize(&output).await?;
@@ -1171,10 +1194,17 @@ pub async fn process(
         ));
     }
     let quality=final_result.get("quality_segments").cloned();
-    if echo {
-        // Keep transcript evidence durable even if the worker dies between
-        // asset installation and scheduler settlement.
-        sqlx::query("UPDATE operation_inbox SET result_json=COALESCE(result_json,'{}'::jsonb)||$2::jsonb WHERE id=$1 AND lease_token=$3 AND status='running'").bind(job.id).bind(json!({"quality_segments":quality})).bind(job.lease_token).execute(&db.pool).await?;
+    if echo || local_profile.is_some() {
+        // Preserve render metrics/transcripts for a crash after asset
+        // installation but before scheduler settlement.
+        sqlx::query("UPDATE operation_inbox SET result_json=COALESCE(result_json,'{}'::jsonb)||$2::jsonb WHERE id=$1 AND lease_token=$3 AND status='running'").bind(job.id).bind(json!({"quality_segments":quality,"render_metrics":render_metrics})).bind(job.lease_token).execute(&db.pool).await?;
+    }
+    if local_profile.is_some(){
+        // The immutable installed asset is now authoritative; don't retain
+        // a second full video in the YouDub runtime indefinitely.
+        if let Err(e)=fs::remove_dir_all(runtime.join(".videoroll-local-render").join(job.id.to_string())).await{
+            tracing::warn!(job_id=%job.id,error=%e,"local P2 render cache cleanup failed");
+        }
     }
     if echo{
         // After immutable asset/proof commit, remove only this owned work
@@ -1183,7 +1213,7 @@ pub async fn process(
             tracing::warn!(job_id=%job.id,error=%e,"Index-Echo temporary work cleanup failed");
         }
     }
-    Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"},"quality_segments":quality}))
+    Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"},"quality_segments":quality,"render_metrics":render_metrics}))
 }
 #[cfg(test)]
 mod tests {
@@ -1200,6 +1230,86 @@ mod tests {
         }
         std::fs::write(&path,"../other").unwrap();
         assert!(echo_selected_revision(&path,initial).is_err());
+    }
+    #[tokio::test]
+    async fn youdub_local_render_real_postgres_video(){
+        let Ok(url)=std::env::var("VIDEOROLL_TEST_YOUDUB_LOCAL_DB_URL")else{return};
+        let parsed=reqwest::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+        assert_eq!(parsed.path(),"/videoroll_test");
+        assert!(!echo_selected());
+        let db=Database::connect(&url).await.unwrap();
+        sqlx::raw_sql(include_str!("../../tests/bootstrap_legacy_for_integration.sql")).execute(&db.pool).await.unwrap();
+        db.migrate().await.unwrap();
+        let mut config=Config::from_env().unwrap();
+        config.remote_renderer_enabled=false;
+        let runtime=PathBuf::from(std::env::var("VIDEOROLL_TEST_YOUDUB_LOCAL_RUNTIME").unwrap());
+        config.youdub_runtime=Some(runtime.clone());
+        assert!(!fs::try_exists(runtime.join("data/youdub.sqlite")).await.unwrap());
+        fs::create_dir_all(&config.storage_root).await.unwrap();
+        let registry=AssetRegistry::new(db.clone(),config.storage_root.clone());
+        let scheduler=crate::scheduler::Scheduler::new(db.clone(),Duration::from_secs(1800));
+        let (task,flow,id)=(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,priority,retry_count) VALUES($1,'local','own','rendered','rust',0,0)").bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO pipeline_runs(id,task_id,generation,engine,workflow_name,state,current_stage,request_json) VALUES($1,$2,1,'rust-v2','videoroll.rust.pipeline','running','dubbing',$3)").bind(flow).bind(task).bind(json!({"dubbing":{"enabled":true},"auto_publish":false,"render":{"burn_in":true,"soft_sub":false,"video_codec":"av1","use_intel_gpu":true}})).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO operation_inbox(id,operation_key,runtime_engine,task_id,workflow_id,stage,generation,status,request_json) VALUES($1,$2,'rust-v2',$3,$4,'dubbing',1,'pending','{}')").bind(id).bind(format!("fixture:{id}")).bind(task).bind(flow).execute(&db.pool).await.unwrap();
+        let video_key=format!("v2/raw/{task}/source.mp4");
+        let prefix=format!("v2/sub/{task}/{}",Uuid::new_v4());
+        let srt_key=format!("{prefix}/subtitle.srt");
+        let segments_key=format!("{prefix}/segments.json");
+        let video=registry.resolve_existing(&video_key).await.unwrap();
+        fs::create_dir_all(video.parent().unwrap()).await.unwrap();
+        fs::copy(std::env::var("VIDEOROLL_TEST_YOUDUB_LOCAL_VIDEO").unwrap(),&video).await.unwrap();
+        let cue=json!({"start_ms":0,"end_ms":4500,"text":"它与大气中的水汽含量有何关系？水汽又会改变天气，","secondary_text":"English must not be read."});
+        let cue2=json!({"start_ms":4500,"end_ms":8650,"text":"天气会影响土地利用，进而改变尘埃的多少。","secondary_text":"English must not be read."});
+        let srt=registry.resolve_existing(&srt_key).await.unwrap();
+        fs::create_dir_all(srt.parent().unwrap()).await.unwrap();
+        let rows:Vec<crate::subtitles::SubtitleCue>=serde_json::from_value(json!([cue,cue2])).unwrap();
+        fs::write(&srt,crate::subtitles::to_srt(&rows).unwrap()).await.unwrap();
+        fs::write(registry.resolve_existing(&segments_key).await.unwrap(),serde_json::to_vec(&json!({"translated":rows,"source_video_sha256":registry.sha256(&video_key).await.unwrap().0})).unwrap()).await.unwrap();
+        for (kind,key) in [("video_raw",&video_key),("subtitle_srt",&srt_key),("segments_json",&segments_key)]{
+            let(sha,size)=registry.sha256(key).await.unwrap();
+            sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES($1,$2,$3::asset_kind,$4,$5,$6)").bind(Uuid::new_v4()).bind(task).bind(kind).bind(key).bind(sha).bind(size).execute(&db.pool).await.unwrap();
+        }
+        let item=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+        let result=process(&config,&db,&registry,&item).await.unwrap();
+        assert_eq!(result["engine"],"youdub");
+        assert_eq!(result["render_metrics"]["encoder"],"av1_vaapi");
+        assert_eq!(result["render_metrics"]["audio_mode"],"copy");
+        let key=result["video_key"].as_str().unwrap();
+        let output=registry.resolve_existing(key).await.unwrap();
+        let native=result["native_id"].as_str().unwrap();
+        let handoff=command(&config,&runtime,&bridge_args("--status",native)).await.unwrap();
+        assert_eq!(handoff["audio_only"],true);
+        let status_path=Path::new(handoff["mixed_audio"].as_str().unwrap());
+        let session=status_path.parent().unwrap().parent().unwrap();
+        assert!(!session.join("media/video_source.mp4").exists() && !session.join("media/video_final.mp4").exists());
+        let uploaded=fs::read_to_string(runtime.join("workfolder/_uploads").join(native).join("subtitle/translated.srt")).await.unwrap();
+        assert!(!uploaded.contains("English must not be read"));
+        let probe=Command::new(&config.ffprobe_binary).args(["-v","error","-show_entries","stream=codec_name,codec_type,sample_rate,channels:format=duration","-of","json"]).arg(&output).output().await.unwrap();
+        assert!(probe.status.success());
+        let p:Value=serde_json::from_slice(&probe.stdout).unwrap();
+        assert!(p["streams"].as_array().unwrap().iter().any(|s|s["codec_name"]=="av1"));
+        assert!(p["streams"].as_array().unwrap().iter().any(|s|s["codec_type"]=="audio" && s["sample_rate"]=="48000" && s["channels"]==2));
+        println!("local YouDub full pipeline: {} {}",result["render_metrics"],p);
+        let first=registry.sha256(key).await.unwrap();
+        let replay=process(&config,&db,&registry,&item).await.unwrap();
+        assert_eq!(registry.sha256(key).await.unwrap(),first);
+        assert_eq!(replay["render_metrics"]["encoder"],"av1_vaapi");
+        for soft in [false,true]{
+            let mut other=item.clone();
+            other.id=Uuid::new_v4();
+            let profile=super::super::ffmpeg::RenderProfile{burn_in:false,soft_sub:soft,..Default::default()};
+            let (path,metrics)=super::super::dubbing_handoff::render_local(&config,&runtime,&other,&video,&handoff,&profile,100).await.unwrap();
+            assert_eq!(metrics["encoder"],"copy");
+            let p=probe_video(&config.ffprobe_binary,&path).await.unwrap();
+            assert!(p["streams"].as_array().unwrap().iter().any(|s|s["codec_name"]=="h264"));
+            if soft{assert!(super::super::ffmpeg::is_soft_sub_media(&p));}
+            let (again,again_metrics)=super::super::dubbing_handoff::render_local(&config,&runtime,&other,&video,&handoff,&profile,100).await.unwrap();
+            assert_eq!(again,path);assert_eq!(again_metrics,metrics);
+            println!("P2 copy mode soft={soft} validated");
+        }
+        scheduler.complete(&item,crate::domain::StageOutcome::Completed{result}).await.unwrap();
     }
     #[tokio::test]
     async fn index_echo_real_postgres_video(){
