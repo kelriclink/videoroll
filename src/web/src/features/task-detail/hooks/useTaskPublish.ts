@@ -338,7 +338,7 @@ export function useTaskPublish({
     }
     const ok = await confirm({
       title: "向现有 B 站稿件追加 P2",
-      message: `将使用已完成的 YouDub 成品，仅向稿件 ${job.bvid ?? job.aid} 追加 P2。不会重新投稿 P1；将先检查作者稿件分 P，若已存在 P2 则拒绝重复编辑。`,
+      message: `将使用已完成的配音成品，仅向稿件 ${job.bvid ?? job.aid} 追加 P2。不会重新投稿 P1；将先检查作者稿件分 P，若已存在 P2 则拒绝重复编辑。`,
       confirmLabel: "确认追加 P2",
       tone: "warning",
     });

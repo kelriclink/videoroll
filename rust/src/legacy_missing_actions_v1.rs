@@ -286,7 +286,7 @@ async fn auto_dubbing(
             "automatic P2 needs Chinese subtitles and source video".into(),
         ));
     }
-    if state.config.youdub_bridge.is_none() || state.config.youdub_python.is_none() {
+    if !crate::media::dubbing::configured(&state.config) {
         return Err(AppError::Unavailable(
             "native YouDub runtime is not configured".into(),
         ));

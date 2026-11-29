@@ -1,0 +1,23 @@
+[Unit]
+Description=VideoRoll Index-Echo S2ST inference
+After=network.target
+
+[Service]
+Type=simple
+User=videoroll
+Group=videoroll
+EnvironmentFile=/opt/videoroll/config/index-echo.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/videoroll/current
+ExecStart=/4t/index-echo-model-venv/bin/python -u /opt/videoroll/current/scripts/native/index_echo_serve.py --model-dir ${INDEX_ECHO_MODEL_DIR} --upstream ${INDEX_ECHO_UPSTREAM} --revision ${INDEX_ECHO_MODEL_REVISION} --port 8094 --device 0
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+KillMode=control-group
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

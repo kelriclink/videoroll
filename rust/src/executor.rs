@@ -232,7 +232,7 @@ impl Executor {
                 Ok(StageOutcome::Skipped{reason:"no credible speech: P2 was not generated".into()})
             }
             Stage::Dubbing
-                if self.config.youdub_bridge.is_some() && self.config.youdub_python.is_some() =>
+                if crate::media::dubbing::configured(&self.config) =>
             {
                 let result =
                     crate::media::dubbing::process(&self.config, &self.db, &self.registry, item)

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Load the official S2ST export without altering its downloaded files.
+
+Volta uses FP16 for the speech translator, eager/torch attention, and
+keeps the official CosyVoice3 FP32 compatibility path. This adapter does
+not assert model compatibility: run real speech acceptance before enabling.
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model-dir", required=True, type=Path)
+    parser.add_argument("--upstream", required=True, type=Path)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--port", type=int, default=8094)
+    parser.add_argument("--device", default="0")
+    args = parser.parse_args()
+    model = args.model_dir.resolve(strict=True)
+    upstream = args.upstream.resolve(strict=True)
+    if not (model / "modeling_dubbing.py").is_file():
+        parser.error("official model export missing")
+    if not (upstream / "deploy/serve_s2st.py").is_file():
+        parser.error("official S2ST service missing")
+    if len(args.revision) != 40 or any(c not in "0123456789abcdef" for c in args.revision):
+        parser.error("model revision must be an immutable commit SHA")
+    os.environ["CUDA_VISIBLE_DEVICES"] = args.device
+    os.environ["DUBBING_HOME"] = str(model)
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    sys.path[:0] = [str(model / "code/stlm"), str(model), str(upstream / "deploy")]
+
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available")
+    major, minor = torch.cuda.get_device_capability(0)
+    if f"sm_{major}{minor}" not in torch.cuda.get_arch_list():
+        raise RuntimeError("installed PyTorch wheel does not include GPU architecture")
+    dtype = torch.float16 if major < 8 else torch.bfloat16
+    if major < 8:
+        # Do not globally replace torch.bfloat16; only the translator
+        # constructor is adapted. The bundled CV3 patch retains FP32.
+        from audio_model import Qwen35AudioForCausalLM
+        original_init = Qwen35AudioForCausalLM.__init__
+
+        def volta_init(self, *a, **kw):
+            if len(a) >= 4:
+                a = (*a[:3], dtype, *a[4:])
+            else:
+                kw["dtype"] = dtype
+            original_init(self, *a, **kw)
+
+        Qwen35AudioForCausalLM.__init__ = volta_init
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_math_sdp(True)
+        # Torch 2.6's private empty-state planner fails to select exact
+        # keys when the checkpoint has no planner_data. Allocate only the
+        # named tensors and use the public flat-state loader instead.
+        from torch.distributed.checkpoint import DefaultLoadPlanner, load_state_dict
+        from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+        from torch.distributed.checkpoint import state_dict_loader
+        original_load = state_dict_loader._load_state_dict_from_keys
+
+        def load_flat_keys(keys=None, *, storage_reader=None, **kwargs):
+            if storage_reader is None or not isinstance(keys, set) or not keys:
+                return original_load(keys, storage_reader=storage_reader, **kwargs)
+            metadata = storage_reader.read_metadata()
+            if metadata.planner_data:
+                return original_load(keys, storage_reader=storage_reader, **kwargs)
+            state = {}
+            for key in sorted(keys):
+                meta = metadata.state_dict_metadata[key]
+                if not isinstance(meta, TensorStorageMetadata):
+                    raise RuntimeError(f"unexpected non-tensor checkpoint key: {key}")
+                state[key] = torch.empty(meta.size, dtype=meta.properties.dtype, device="cpu")
+            load_state_dict(state, storage_reader=storage_reader, no_dist=True,
+                            planner=DefaultLoadPlanner(flatten_state_dict=False,
+                                                       allow_partial_load=True))
+            if set(state) != keys:
+                raise RuntimeError("checkpoint key selection failed")
+            return state
+
+        state_dict_loader._load_state_dict_from_keys = load_flat_keys
+    print(f"Index-Echo GPU {torch.cuda.get_device_name(0)}; ST dtype={dtype}; torch={torch.__version__}", flush=True)
+
+    from serve_s2st import build_app
+    app = build_app(str(model))
+    # Include exact model/runtime identity in the service's health response.
+    # Keep all other upstream endpoints unchanged.
+    from fastapi import Request
+
+    @app.middleware("http")
+    async def health_identity(request: Request, call_next):
+        if request.url.path == "/healthz" and request.method == "GET":
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"ok": True, "langs": ["en", "es", "ja", "ko", "zh"],
+                                 "model_revision": args.revision,
+                                 "translator_dtype": str(dtype),
+                                 "gpu": torch.cuda.get_device_name(0),
+                                 "allocated_bytes": torch.cuda.memory_allocated(0),
+                                 "reserved_bytes": torch.cuda.memory_reserved(0),
+                                 "peak_allocated_bytes": torch.cuda.max_memory_allocated(0)})
+        return await call_next(request)
+
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

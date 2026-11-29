@@ -541,6 +541,8 @@ async fn dubbing_jobs(
             "operation_key":row.try_get::<String,_>("operation_key")?,
             "request":row.try_get::<Value,_>("payload")?,
             "output":{
+                "engine":result.as_ref().and_then(|r|r["engine"].as_str().or_else(||r["dubbing_progress"]["engine"].as_str())).unwrap_or("native"),
+                "stage":result.as_ref().and_then(|r|r["dubbing_progress"]["stage"].as_str()),
                 "video_key":row.try_get::<Option<String>,_>("output_video_key")?,
                 "subtitle_video_key":row.try_get::<Option<String>,_>("source_video_key")?,
                 "subtitle_srt_key":row.try_get::<Option<String>,_>("source_srt_key")?,

@@ -112,6 +112,15 @@ async fn active_jobs(state: &AppState) -> AppResult<i64> {
     Ok(from_python.saturating_add(from_rust))
 }
 async fn status(state: &AppState) -> AppResult<Value> {
+    if crate::media::dubbing::echo_selected(){
+        let installed=crate::media::dubbing::echo_installed();
+        let healthy=installed && crate::media::dubbing::echo_healthy().await;
+        let active=active_jobs(state).await?;
+        return Ok(json!({"engine":"index-echo:s2st","installed":installed,"enabled":true,
+            "accepting_jobs":healthy,"active_jobs":active,"busy":active>0,
+            "mode":"external_service","resident":true,"gpu_loaded":Value::Null,
+            "message":if healthy{"Index-Echo S2ST 推理服务在线"}else{"Index-Echo S2ST 尚未就绪；请检查独立推理服务"}}))
+    }
     let runtime = runtime_path(state);
     let config: Value = match tokio::fs::read(runtime.join("videoroll-control.json")).await {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
@@ -407,6 +416,9 @@ async fn configure_native(
     State(state): State<AppState>,
     Json(body): Json<EngineControl>,
 ) -> AppResult<Json<Value>> {
+    if crate::media::dubbing::echo_selected(){
+        return Err(AppError::Conflict("Index-Echo is controlled by its independent service; YouDub controls are inactive".into()))
+    }
     let runtime = runtime_path(&state);
     // Python uses flock on this exact same file. The file guard is held
     // across model validation, busy check and process/config updates.

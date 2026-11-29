@@ -749,12 +749,12 @@ async fn manual_dubbing(
     Json(request): Json<DubbingPayload>,
 ) -> AppResult<Json<ManualJobResponse>> {
     read_task(&state.db, id).await?;
-    if request.model_path != "youdub:voxcpm2"
+    if !matches!(request.model_path.as_str(),"youdub:voxcpm2"|"index-echo:s2st")
         || request.voice != "reference"
         || request.preview_only
     {
         return Err(AppError::Invalid(
-            "only native YouDub VoxCPM2 reference voice without legacy previews is supported"
+            "only configured full-video native dubbing without legacy previews is supported"
                 .into(),
         ));
     }
@@ -763,10 +763,11 @@ async fn manual_dubbing(
             "operation_key must be 1..255 bytes".into(),
         ));
     }
-    if state.config.youdub_bridge.is_none() || state.config.youdub_python.is_none() {
-        return Err(AppError::Unavailable(
-            "V2 isolated YouDub bridge is not configured".into(),
-        ));
+    if !crate::media::dubbing::configured(&state.config) {
+        return Err(AppError::Unavailable("native dubbing backend is not configured".into()));
+    }
+    if request.model_path=="index-echo:s2st" && !crate::media::dubbing::echo_selected(){
+        return Err(AppError::Conflict("Index-Echo is not the selected backend".into()));
     }
     let subtitle_belongs: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id

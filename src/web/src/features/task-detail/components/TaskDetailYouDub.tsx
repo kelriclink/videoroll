@@ -9,7 +9,7 @@ import { InlineNotice, TechnicalDetails } from "../../../components/ui";
 import { presentTaskError } from "../../../lib/taskPresentation";
 
 type NativeControl = {
-  installed: boolean; enabled: boolean; accepting_jobs: boolean;
+  engine?: string; installed: boolean; enabled: boolean; accepting_jobs: boolean;
   active_jobs: number; busy: boolean; message: string;
 };
 type EngineStatus = { native: NativeControl; worker: { state: string } };
@@ -17,8 +17,8 @@ const ACTIVE = new Set(["queued", "preparing", "synthesizing", "aligning",
                         "mixing", "pause_requested", "cancel_requested"]);
 const LABELS: Record<string, string> = {
   queued: "排队中", preparing: "正在准备 / 分离原声",
-  synthesizing: "VoxCPM2 正在生成语音", aligning: "YouDub 正在对齐声音",
-  mixing: "YouDub 正在混音 / 合成视频", succeeded: "已完成",
+  synthesizing: "正在生成配音", aligning: "正在对齐声音",
+  mixing: "正在混音 / 合成视频", succeeded: "已完成",
   failed: "失败（可断点恢复）", canceled: "已取消", paused: "已暂停",
   pause_requested: "正在暂停", cancel_requested: "正在取消",
   preview_ready: "旧版试听记录（只读）", needs_review: "旧版待审核记录（只读）",
@@ -56,6 +56,8 @@ export function TaskDetailDubbing({
     subtitles[0]?.id ?? "";
   const latest = jobs[0];
   const active = jobs.some((job) => ACTIVE.has(job.status));
+  const echo = status?.native.engine === "index-echo:s2st";
+  const engineName = echo ? "Index-Echo S2ST" : "YouDub · VoxCPM2";
   const ready = status?.native.accepting_jobs && status.worker.state === "active";
   const canSubmit = Boolean(ready && selectedSubtitle && rawVideos.length === 1 &&
     !active && !busy && task?.status !== "CANCELED");
@@ -87,11 +89,11 @@ export function TaskDetailDubbing({
         subtitle_job_id: selectedSubtitle,
         subtitle_video_key: rawVideos[0].storage_key,
         operation_key: createYouDubOperationKey(),
-        model_path: "youdub:voxcpm2",
-        voice: "reference", retain_original_audio: false,
+        model_path: echo ? "index-echo:s2st" : "youdub:voxcpm2",
+        voice: "reference",
         preview_only: false,
       });
-      setNotice(`YouDub 原生任务已提交：${job.job_id.slice(0, 8)}，会自动执行完整视频。`);
+      setNotice(`配音任务已提交：${job.job_id.slice(0, 8)}，会自动执行完整视频。`);
       await refresh();
     } catch (reason) {
       setError(String(reason));
@@ -102,7 +104,7 @@ export function TaskDetailDubbing({
     setBusy(true); setError(null); setNotice(null);
     try {
       await tasksApi.retryDubbing(taskId, job.id);
-      setNotice("已提交原生 YouDub 断点恢复，保留此前成功的阶段输出。");
+      setNotice("已提交配音重试，原有成品保留。");
       await refresh();
     } catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
@@ -119,12 +121,13 @@ export function TaskDetailDubbing({
   }
 
   const drawJob = (job: DubbingJob) => {
-    const native = job.request.model_path === "youdub:voxcpm2";
+    const native = Boolean(job.output.engine) || ["youdub:voxcpm2","index-echo:s2st"].includes(job.request.model_path ?? "");
+    const label = job.output.engine === "index-echo" || job.request.model_path === "index-echo:s2st" ? "Index-Echo S2ST" : job.output.engine === "native" ? "原生配音" : "YouDub · VoxCPM2";
     const audio = (assets ?? []).find((asset) => asset.storage_key === job.output.audio_key);
     const video = (assets ?? []).find((asset) => asset.storage_key === job.output.video_key);
     return <div key={job.id} className="rounded border p-3 space-y-2">
       <div className="flex items-center justify-between gap-2">
-        <strong>{native ? "YouDub · VoxCPM2" : "旧版配音记录（不可再次执行）"} · {LABELS[job.status] ?? job.status}</strong>
+        <strong>{native ? label : "旧版配音记录（不可再次执行）"} · {LABELS[job.status] ?? job.status}</strong>
         <span className="font-mono text-xs text-slate-500">{job.id.slice(0, 8)}</span>
       </div>
       <div className="h-2 overflow-hidden rounded bg-slate-200">
@@ -160,12 +163,12 @@ export function TaskDetailDubbing({
   return <section className="space-y-4 rounded border border-slate-200 bg-white p-4 text-slate-900 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100">
     <div className="flex items-center justify-between gap-3">
       <div>
-        <h3 className="font-semibold text-lg">YouDub · 原生中文配音</h3>
-        <p className="text-sm text-slate-600">VoxCPM2 + Demucs + YouDub 原生全局对齐、混音与 MP4。已删除旧逐句 TTS 操作。</p>
+        <h3 className="font-semibold text-lg">{engineName} · 中文配音</h3>
+        <p className="text-sm text-slate-600">{echo ? "官方 video-dub：直接翻译原语音、分段对齐、混音并输出 MP4；中文稿仅用于关联 P1。" : "VoxCPM2 + Demucs + YouDub 原生全局对齐、混音与 MP4。"}</p>
       </div>
       <Link to="/settings/dubbing" className="text-sm text-sky-700 underline">引擎管理</Link>
     </div>
-    <p className="text-sm">模型：{status?.native.installed ? "VoxCPM2 已安装" : "未就绪"} ·
+    <p className="text-sm">模型：{status?.native.installed ? "环境已安装" : "未就绪"} ·
       控制：{status?.native.enabled ? "已启用" : "未启用"} ·
       Worker：{status?.worker.state === "active" ? "运行中" : "未运行"}</p>
     <div className="grid gap-3 md:grid-cols-2">
@@ -184,11 +187,11 @@ export function TaskDetailDubbing({
     </div>
     <button type="button" disabled={!canSubmit} onClick={() => void start()}
       className="rounded bg-sky-800 px-4 py-2 text-sm text-white disabled:opacity-50">
-      {busy ? "正在提交…" : "开始完整 YouDub 配音"}
+      {busy ? "正在提交…" : "开始完整视频配音"}
     </button>
     <button type="button" onClick={() => { void refresh(); void refreshAssets(); }}
       disabled={busy} className="ml-2 rounded border px-4 py-2 text-sm">刷新状态</button>
-    {!ready && <p className="text-sm text-amber-700">先在「引擎管理」中启用 YouDub，并确保配音任务 Worker 正常运行。</p>}
+    {!ready && <p className="text-sm text-amber-700">请在「引擎管理」中检查当前配音后端与 Worker 状态。</p>}
     {error ? (
       <InlineNotice title="配音操作失败" tone="danger">
         <TechnicalDetails className="mt-2"><div className="break-all font-mono">{error}</div></TechnicalDetails>

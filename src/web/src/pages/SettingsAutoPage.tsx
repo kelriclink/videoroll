@@ -819,7 +819,7 @@ export default function SettingsAutoPage() {
           <div className="mt-4 rounded border border-sky-200 bg-sky-50 p-3 text-sm space-y-3">
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={autoDubP2} onChange={(e) => setAutoDubP2(e.target.checked)} />
-              将 YouDub 中文配音加入自动处理流程（独立于自动投稿）
+              将中文配音加入自动处理流程（使用当前配音后端，独立于自动投稿）
             </label>
             <label className="block">
               <span className="mb-1 block text-xs text-slate-600">配音 P2 标题前缀（仅改变 P2 分 P 标题）</span>

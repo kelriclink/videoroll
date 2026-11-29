@@ -142,10 +142,10 @@ export function useTaskDetailController(taskId: string | undefined) {
       },
       ...(showAutoDub ? [{
         label: "中文配音",
-        detail: dubDone ? "YouDub 配音完成，P1/P2 已准备投稿"
-          : dubFailed ? `YouDub ${dubbingJob?.status}：${dubbingJob?.error_message ?? "需要处理后继续"}`
-          : dubActive ? `YouDub ${dubbingJob?.progress ?? 0}% · ${dubbingJob?.output.youdub?.stage ?? "准备中"}`
-          : hasFinalVideo ? "等待进入 YouDub 任务队列" : "等待字幕与渲染完成",
+        detail: dubDone ? "配音完成，P1/P2 已准备投稿"
+          : dubFailed ? `配音 ${dubbingJob?.status}：${dubbingJob?.error_message ?? "需要处理后继续"}`
+          : dubActive ? `配音 ${dubbingJob?.progress ?? 0}% · ${dubbingJob?.output.stage ?? dubbingJob?.output.youdub?.stage ?? "准备中"}`
+          : hasFinalVideo ? "等待进入配音任务队列" : "等待字幕与渲染完成",
         state: (dubDone ? "done" : dubFailed ? "failed" : dubActive ? "active" : "pending") as WorkflowStep["state"],
       }] : []),
       {
@@ -201,7 +201,7 @@ export function useTaskDetailController(taskId: string | undefined) {
     const autoDub = dubbingJobs.find((job) => job.request.auto_p2_source === "video_pipeline");
     if (autoDub && autoDub.status === "failed") {
       return {
-        title: "YouDub 自动配音失败",
+        title: "自动配音失败",
         description: autoDub.error_message ?? "配音失败，主工作流没有进入 B站投稿阶段。",
         primaryLabel: "查看配音详情",
         primaryTone: "warning" as const,
@@ -212,7 +212,7 @@ export function useTaskDetailController(taskId: string | undefined) {
     }
     if (autoDub && ["queued", "preparing", "synthesizing", "aligning", "mixing"].includes(autoDub.status)) {
       return {
-        title: `YouDub 配音中 · ${autoDub.progress}%`,
+        title: `配音中 · ${autoDub.progress}%`,
         description: "正在自动生成 P2，完成后将 P1/P2 一次提交给 B站，当前还没有开始投稿。",
         primaryLabel: "查看配音进度",
         primaryTone: "primary" as const,

@@ -80,9 +80,9 @@ export function TaskDetailPublish({ controller }: { controller: TaskDetailContro
           if (!job) return null;
           const done = job.status === "succeeded";
           const failed = ["failed", "canceled", "paused"].includes(job.status);
-          const stage = job.output.youdub?.stage ?? "等待加载";
+          const stage = job.output.stage ?? job.output.youdub?.stage ?? "等待加载";
           return <div className={`mt-3 rounded border p-3 text-sm ${failed ? "border-rose-200 bg-rose-50 text-rose-800" : "border-sky-200 bg-sky-50 text-sky-900"}`}>
-            <strong>{done ? "YouDub 配音完成，正在进入双分 P 投稿" : failed ? "自动 YouDub 配音未完成，尚未投稿" : "自动 YouDub 配音中 · 尚未提交 B站稿件"}</strong>
+            <strong>{done ? "配音完成，正在进入双分 P 投稿" : failed ? "自动配音未完成，尚未投稿" : "自动配音中 · 尚未提交 B站稿件"}</strong>
             <div className="mt-1 text-xs">{job.progress}% · {stage} · 任务 {job.id.slice(0, 8)}</div>
             {job.error_message ? (
               <TechnicalDetails className="mt-2" summary={presentTaskError(job.error_message)?.title ?? "配音异常"}>
@@ -153,7 +153,7 @@ export function TaskDetailPublish({ controller }: { controller: TaskDetailContro
             <span>
               <strong>投稿双分 P（P1 中文字幕 + P2 中文配音）</strong>
               <span className="mt-1 block text-xs text-slate-500">
-                P1 使用任务已完成的字幕视频，P2 使用同任务一个成功 YouDub 作业的配音成品；两份视频均就绪后才提交一次 B 站稿件。
+                P1 使用任务已完成的字幕视频，P2 使用同任务一个成功配音作业的成品；两份视频均就绪后才提交一次 B 站稿件。
                 未勾选时保持原有单视频投稿行为。
               </span>
             </span>

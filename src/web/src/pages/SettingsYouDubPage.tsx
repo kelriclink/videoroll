@@ -58,6 +58,23 @@ export default function SettingsDubbingPage() {
   }
 
   const native = state?.native;
+  const echo = native?.engine === "index-echo:s2st";
+  if (echo) return <section className="space-y-5">
+    <h1 className="text-xl font-semibold">中文配音 · Index-Echo S2ST</h1>
+    <div className="rounded border bg-white p-4 space-y-3">
+      <h2 className="font-semibold">官方 video-dub 独立推理服务</h2>
+      <div className="grid gap-3 text-sm md:grid-cols-3">
+        <span>环境：{native?.installed ? "已安装" : "尚未就绪"}</span>
+        <span>服务：{native?.accepting_jobs ? "在线" : "未就绪"}</span>
+        <span>任务：{native?.active_jobs ?? 0} 项</span>
+        <span>Rust Worker：{state?.worker.state === "active" ? "运行中" : "未运行"}</span>
+      </div>
+      <p className="text-sm text-slate-600">{native?.message}</p>
+      <p className="text-xs text-slate-500">模型由独立服务管理。YouDub 配置与历史作业保留，不在此页控制其显存驻留。</p>
+      <button type="button" disabled={busy} onClick={() => void refresh()} className="rounded border px-4 py-2 text-sm">刷新</button>
+      {error && <p role="alert" className="break-all text-sm text-red-700">{error}</p>}
+    </div>
+  </section>;
   return <section className="space-y-5">
     <div>
       <h1 className="text-xl font-semibold">中文配音 · YouDub 引擎管理</h1>

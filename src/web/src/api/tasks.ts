@@ -51,7 +51,7 @@ export type PlayoutAssetLink = {
 
 export type DubbingRequest = {
   subtitle_job_id: string; subtitle_video_key: string; operation_key: string;
-  voice: string; model_path: string; retain_original_audio: boolean;
+  voice: string; model_path: string; retain_original_audio?: boolean;
   preview_only?: boolean; instruct?: string; temperature?: number; top_p?: number;
   batch_size?: 1 | 2 | 4; mix_mode?: "replace" | "original_low" | "background_only";
   reference_profile_id?: string | null; cosy_mode?: "cross_lingual" | "zero_shot" | "instruct";

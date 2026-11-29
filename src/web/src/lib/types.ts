@@ -79,6 +79,8 @@ export type DubbingJob = {
       debug_timing?: boolean; max_audio_speed?: number | null; auto_group_speech?: boolean; auto_rewrite_speech?: boolean };
   };
   output: {
+    engine?: string;
+    stage?: string | null;
     audio_key?: string;
     video_key?: string;
     subtitle_video_key?: string;

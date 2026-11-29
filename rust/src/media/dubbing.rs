@@ -176,14 +176,15 @@ fn native_progress(value: &Value) -> (String, u64) {
 }
 async fn save_progress(db: &Database, job: &WorkItem, value: &Value) -> AppResult<()> {
     let (phase, progress) = native_progress(value);
+    let engine=value["engine"].as_str().unwrap_or("youdub");
     let stage = value["current_stage"]
         .as_str()
         .unwrap_or("")
         .chars()
         .take(64)
         .collect::<String>();
-    let rows=sqlx::query("UPDATE operation_inbox j SET result_json=jsonb_set(COALESCE(j.result_json,'{}'::jsonb),'{dubbing_progress}',jsonb_build_object('phase',$3::text,'progress',GREATEST($4::int,CASE WHEN jsonb_typeof(j.result_json#>'{dubbing_progress,progress}')='number' THEN (j.result_json#>>'{dubbing_progress,progress}')::int ELSE 0 END),'stage',$5::text),true),updated_at=now() WHERE j.id=$1 AND j.lease_token=$2 AND j.runtime_engine='rust-v2' AND j.status='running' AND j.lease_until>now() AND EXISTS(SELECT 1 FROM pipeline_runs w WHERE w.id=j.workflow_id AND w.state='running')")
-        .bind(job.id).bind(job.lease_token).bind(phase).bind(progress as i32).bind(stage).execute(&db.pool).await?.rows_affected();
+    let rows=sqlx::query("UPDATE operation_inbox j SET result_json=jsonb_set(COALESCE(j.result_json,'{}'::jsonb),'{dubbing_progress}',jsonb_build_object('phase',$3::text,'progress',GREATEST($4::int,CASE WHEN jsonb_typeof(j.result_json#>'{dubbing_progress,progress}')='number' THEN (j.result_json#>>'{dubbing_progress,progress}')::int ELSE 0 END),'stage',$5::text,'engine',$6::text),true),updated_at=now() WHERE j.id=$1 AND j.lease_token=$2 AND j.runtime_engine='rust-v2' AND j.status='running' AND j.lease_until>now() AND EXISTS(SELECT 1 FROM pipeline_runs w WHERE w.id=j.workflow_id AND w.state='running')")
+        .bind(job.id).bind(job.lease_token).bind(phase).bind(progress as i32).bind(stage).bind(engine).execute(&db.pool).await?.rows_affected();
     if rows != 1 {
         return Err(AppError::Conflict(
             "YouDub lease lost while reporting progress".into(),
@@ -427,6 +428,180 @@ async fn run_monitored(
     active_lease(db, job).await?;
     self::command(config, runtime, &bridge_args("--status", id)).await
 }
+/// Only an explicit operator selection switches new jobs. Existing pins
+/// keep their original backend so retries cannot replace historical P2.
+pub(crate) fn echo_selected()->bool{
+    std::env::var("VIDEOROLL_V2_DUBBING_BACKEND").as_deref()==Ok("index-echo")
+}
+pub fn configured(config:&Config)->bool{
+    echo_selected() || (config.youdub_bridge.is_some() && config.youdub_python.is_some())
+}
+fn echo_path(name:&str)->AppResult<PathBuf>{
+    let p=std::env::var_os(name).map(PathBuf::from).ok_or_else(||AppError::Unavailable(format!("{name} missing")))?;
+    if !p.is_absolute(){return Err(AppError::Invalid(format!("{name} must be absolute")))}
+    Ok(p)
+}
+pub(crate) fn echo_url()->AppResult<String>{
+    let raw=std::env::var("VIDEOROLL_V2_INDEX_ECHO_URL").unwrap_or_else(|_|"http://127.0.0.1:8094".into());
+    let u=reqwest::Url::parse(&raw).map_err(|_|AppError::Invalid("Index-Echo URL invalid".into()))?;
+    if u.scheme()!="http" || u.host_str()!=Some("127.0.0.1") || !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some() || u.path()!="/"{
+        return Err(AppError::Invalid("Index-Echo service must be a loopback HTTP origin".into()))
+    }
+    Ok(u.as_str().trim_end_matches('/').to_owned())
+}
+async fn echo_sha(path:&Path)->AppResult<String>{
+    use sha2::{Digest,Sha256};
+    use tokio::io::AsyncReadExt;
+    let mut f=fs::File::open(path).await?;
+    let mut h=Sha256::new();let mut buf=vec![0u8;1024*1024];
+    loop{let n=f.read(&mut buf).await?;if n==0{break}h.update(&buf[..n]);}
+    Ok(hex::encode(h.finalize()))
+}
+fn validate_echo_manifest(rows:&Value,duration:f64)->AppResult<()>{
+    let rows=rows.as_array().filter(|v|!v.is_empty()).ok_or_else(||AppError::Unavailable("Index-Echo returned no translated segments".into()))?;
+    let mut previous=0.;
+    for row in rows{
+        let start=row["start"].as_f64().unwrap_or(-1.);
+        let end=row["end"].as_f64().unwrap_or(-1.);
+        if !start.is_finite()||!end.is_finite()||start<0.||start+0.02<previous||end<=start||end>duration+0.5
+            ||row["text"].as_str().is_none_or(|s|s.trim().is_empty()){
+            return Err(AppError::Unavailable("Index-Echo segment missing translation or has invalid timing".into()))
+        }
+        previous=end;
+    }
+    Ok(())
+}
+fn echo_duration(info:&Value)->AppResult<f64>{
+    let duration=info["format"]["duration"].as_str().and_then(|s|s.parse::<f64>().ok()).filter(|d|d.is_finite()&&*d>0.).ok_or_else(||AppError::Unavailable("Index-Echo media duration invalid".into()))?;
+    if !info["streams"].as_array().is_some_and(|s|s.iter().any(|v|v["codec_type"]=="audio")&&s.iter().any(|v|v["codec_type"]=="video")){
+        return Err(AppError::Unavailable("Index-Echo requires video and audio streams".into()))
+    }
+    Ok(duration)
+}
+async fn validate_echo_output(config:&Config,output:&Path,manifest:&Path,duration:f64)->AppResult<()>{
+    let actual=echo_duration(&probe_video(&config.ffprobe_binary,output).await?)?;
+    if (actual-duration).abs()>1.0{return Err(AppError::Unavailable("Index-Echo output duration differs from source".into()))}
+    let bytes=fs::metadata(manifest).await?.len();
+    if bytes>32*1024*1024{return Err(AppError::Invalid("Index-Echo manifest exceeds limit".into()))}
+    let rows:Value=serde_json::from_slice(&fs::read(manifest).await?).map_err(|_|AppError::Unavailable("Index-Echo manifest invalid".into()))?;
+    validate_echo_manifest(&rows,duration)
+}
+pub(crate) fn echo_installed()->bool{
+    ["VIDEOROLL_V2_INDEX_ECHO_PYTHON","VIDEOROLL_V2_INDEX_ECHO_SCRIPT","VIDEOROLL_V2_INDEX_ECHO_UPSTREAM"]
+        .iter().all(|name|echo_path(name).is_ok_and(|p|p.exists()))
+        && echo_path("VIDEOROLL_V2_INDEX_ECHO_RUNTIME").is_ok()
+        && std::env::var("VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION").is_ok_and(|s|!s.trim().is_empty())
+}
+pub(crate) async fn echo_healthy()->bool{
+    let Ok(origin)=echo_url()else{return false};
+    let Ok(client)=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(3)).build()else{return false};
+    let Ok(response)=client.get(format!("{origin}/healthz")).send().await else{return false};
+    if !response.status().is_success(){return false}
+    let Ok(revision)=std::env::var("VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION")else{return false};
+    response.json::<Value>().await.is_ok_and(|v|v["ok"]==true && v["model_revision"]==revision
+        && v["langs"].as_array().is_some_and(|a|a.iter().any(|lang|lang=="zh")))
+}
+async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&str,video:&Path,source_info:&Value,source_pin:&Value)->AppResult<Value>{
+    let python=echo_path("VIDEOROLL_V2_INDEX_ECHO_PYTHON")?;
+    let script=echo_path("VIDEOROLL_V2_INDEX_ECHO_SCRIPT")?;
+    let upstream=echo_path("VIDEOROLL_V2_INDEX_ECHO_UPSTREAM")?;
+    let revision=source_pin["model_revision"].as_str().ok_or_else(||AppError::Invalid("Index-Echo model revision missing".into()))?;
+    let origin=echo_url()?;
+    let duration=echo_duration(source_info)?;
+    let work=runtime.join(id);
+    fs::create_dir_all(&work).await?;
+    if fs::canonicalize(&work).await?.parent()!=Some(fs::canonicalize(runtime).await?.as_path()){
+        return Err(AppError::Invalid("Index-Echo work path escaped runtime".into()))
+    }
+    let output=work.join("output.mp4");
+    let manifest=work.join("output.segments.json");
+    let receipt=work.join("completed.json");
+    if fs::try_exists(&receipt).await?{
+        let bytes=fs::read(&receipt).await?;
+        let proof:Value=serde_json::from_slice(&bytes).map_err(|_|AppError::Conflict("Index-Echo completion receipt invalid".into()))?;
+        validate_echo_output(config,&output,&manifest,duration).await?;
+        if proof["sha256"]!=echo_sha(&output).await? || proof["manifest_sha256"]!=echo_sha(&manifest).await?{
+            return Err(AppError::Conflict("Index-Echo cached output checksum differs".into()))
+        }
+        return Ok(json!({"status":"succeeded","output_video":output}))
+    }
+    // Require a live model service. Never silently fall back to YouDub.
+    save_progress(db,job,&json!({"engine":"index-echo","current_stage":"preparing","stages":[]})).await?;
+    if !echo_healthy().await{return Err(AppError::Unavailable("Index-Echo service not ready".into()))}
+    let attempt=tempfile::Builder::new().prefix("attempt-").tempdir_in(&work)?;
+    let candidate=attempt.path().join("output.mp4");
+    let segments=attempt.path().join("output.segments.json");
+    let log=tempfile::tempfile_in(attempt.path())?;
+    let mut paths=vec![python.parent().ok_or_else(||AppError::Invalid("Index-Echo Python parent missing".into()))?.to_path_buf()];
+    if let Some(path)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&path));}
+    let path=std::env::join_paths(paths).map_err(|_|AppError::Invalid("Index-Echo PATH invalid".into()))?;
+    let mut command=Command::new(python);
+    command.arg("-u").arg(script).arg("--upstream").arg(upstream)
+        .arg("--checkpoint-dir").arg(work.join("segments"))
+        .arg("--revision").arg(revision).arg(video)
+        .args(["--lang","zh","--s2st-url",&origin,"--workers","1","--vad","silero","--srt","--output"]).arg(&candidate)
+        .env("PATH",path).env("TMPDIR",attempt.path()).env("CUDA_VISIBLE_DEVICES","").stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log.try_clone()?)).kill_on_drop(true).process_group(0);
+    active_lease(db,job).await?;
+    let mut child=command.spawn()?;let mut group=OwnedGroup(child.id());
+    let limit=Duration::from_secs((duration*30.).clamp(1800.,86400.) as u64);
+    let deadline=tokio::time::Instant::now()+limit;
+    let mut tick=tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let outcome=loop{
+        tokio::select!{
+            exited=child.wait()=>{let result=exited?;group.0=None;break Ok(result)}
+            _=tick.tick()=>{
+                if tokio::time::Instant::now()>deadline{break Err(AppError::Unavailable("Index-Echo dubbing deadline exceeded".into()))}
+                if let Err(e)=active_lease(db,job).await{break Err(e)}
+                let progress=echo_log_progress(&log)?;
+                if let Err(e)=save_progress(db,job,&progress).await{break Err(e)}
+            }
+        }
+    };
+    let exit=match outcome{Ok(v)=>v,Err(e)=>{drop(group);let _=child.wait().await;return Err(e)}};
+    if !exit.success(){return Err(AppError::Unavailable(format!("Index-Echo client exited with {exit}")))}
+    // Upstream intentionally retains source audio on a failed segment.
+    // That is NOT a successful P2. Reject partial/text-only and missing
+    // separation rather than accidentally publishing the original voice.
+    let size=log.metadata()?.len();
+    if size>32*1024*1024{return Err(AppError::Unavailable("Index-Echo log exceeds validation limit".into()))}
+    use std::io::{Read,Seek,SeekFrom};
+    let mut scan=log.try_clone()?;scan.seek(SeekFrom::Start(0))?;let mut raw=Vec::new();scan.read_to_end(&mut raw)?;
+    let text=String::from_utf8_lossy(&raw);
+    if echo_log_failed(&text){return Err(AppError::Unavailable("Index-Echo reported incomplete dubbing or vocal separation".into()))}
+    validate_echo_output(config,&candidate,&segments,duration).await?;
+    active_lease(db,job).await?;
+    fs::File::open(&candidate).await?.sync_all().await?;
+    fs::File::open(&segments).await?.sync_all().await?;
+    fs::rename(&candidate,&output).await?;fs::rename(&segments,&manifest).await?;
+    let proof=json!({"sha256":echo_sha(&output).await?,"manifest_sha256":echo_sha(&manifest).await?});
+    let tmp=receipt.with_extension(format!("{}.partial",Uuid::new_v4()));
+    fs::write(&tmp,serde_json::to_vec(&proof).map_err(|_|AppError::Invalid("Index-Echo receipt encode failed".into()))?).await?;
+    fs::File::open(&tmp).await?.sync_all().await?;fs::rename(&tmp,&receipt).await?;
+    Ok(json!({"status":"succeeded","output_video":output}))
+}
+fn echo_log_failed(text:&str)->bool{
+    ["FAILED,","fell back to original voice","text-only response","vocal separation unavailable"].iter().any(|s|text.contains(s))
+}
+fn echo_log_progress(log:&std::fs::File)->AppResult<Value>{
+    // pread avoids moving the child's shared output file offset.
+    use std::os::unix::fs::FileExt;
+    let size=log.metadata()?.len();let mut buf=vec![0u8;size.min(65536) as usize];
+    let offset=size.saturating_sub(buf.len() as u64);
+    let n=log.read_at(&mut buf,offset)?;buf.truncate(n);
+    let text=String::from_utf8_lossy(&buf);
+    let mut phase="preparing";let mut progress=5.;
+    for line in text.lines(){
+        if line.starts_with("[5/6]"){phase="merge_audio";progress=85.;}
+        else if line.starts_with("[6/6]"){phase="merge_video";progress=99.;}
+        else if let Some(v)=line.trim_start().strip_prefix('[').and_then(|s|s.split_once(']')).map(|(a,_)|a)
+            && let Some((a,b))=v.split_once('/') && let (Ok(i),Ok(total))=(a.parse::<f64>(),b.parse::<f64>()) && total>0. && i<=total && line.starts_with("      ["){
+                phase="tts";progress=10.+70.*i/total;
+            }
+    }
+    Ok(json!({"engine":"index-echo","current_stage":phase,"stages":[{"name":phase,"status":"running","progress":progress}]}))
+}
 pub async fn process(
     config: &Config,
     db: &Database,
@@ -447,10 +622,16 @@ pub async fn process(
     {
         return Ok(json!({"skipped":"no credible speech: P2 was not generated"}));
     }
-    let runtime = config.youdub_runtime.as_deref().ok_or_else(|| {
-        AppError::Unavailable("separate YouDub v2 runtime directory must be configured".into())
-    })?;
+    let legacy_id=Uuid::new_v5(&Uuid::NAMESPACE_OID,format!("VideoRoll-v2-YouDub:{}",job.workflow_id).as_bytes());
+    let echo_id=Uuid::new_v5(&Uuid::NAMESPACE_OID,format!("VideoRoll-v2-IndexEcho:{}",job.workflow_id).as_bytes());
+    let echo_root=std::env::var_os("VIDEOROLL_V2_INDEX_ECHO_RUNTIME").map(PathBuf::from);
+    let old_pinned=match config.youdub_runtime.as_ref(){Some(p)=>fs::try_exists(p.join(".videoroll-source-pins").join(format!("{legacy_id}.json"))).await?,None=>false};
+    let echo_pinned=match echo_root.as_ref(){Some(p)=>fs::try_exists(p.join(".videoroll-source-pins").join(format!("{echo_id}.json"))).await?,None=>false};
+    if old_pinned&&echo_pinned{return Err(AppError::Conflict("multiple dubbing backend pins".into()))}
+    let echo=echo_pinned||(!old_pinned&&echo_selected());
+    let runtime=if echo{echo_root.as_deref()}else{config.youdub_runtime.as_deref()}.ok_or_else(||AppError::Unavailable("selected dubbing runtime is not configured".into()))?;
     ensure_isolated_runtime(runtime)?;
+    if echo && config.youdub_runtime.as_deref()==Some(runtime){return Err(AppError::Invalid("Index-Echo and YouDub runtime must be separate".into()))}
     let srt_key = latest_asset_key(db, job.task_id, "subtitle_srt")
         .await?
         .ok_or_else(|| AppError::NotFound("P2 requires translated subtitle_srt".into()))?;
@@ -465,21 +646,32 @@ pub async fn process(
             "P2 source media or subtitles are invalid".into(),
         ));
     }
-    let native_id = Uuid::new_v5(
-        &Uuid::NAMESPACE_OID,
-        format!("VideoRoll-v2-YouDub:{}", job.workflow_id).as_bytes(),
-    );
+    let native_id=if echo{echo_id}else{legacy_id};
     let id = native_id.to_string();
     let dest_key = format!("v2/dubbing/{}/{}.mp4", job.task_id, job.id);
     let dest = registry.resolve_existing(&dest_key).await?;
     let existing=sqlx::query("SELECT source_video_key,source_srt_key,output_video_key,model_job_id FROM vr2_dubbing_runs WHERE job_id=$1")
         .bind(job.id).fetch_optional(&db.pool).await?;
     use sqlx::Row;
-    let source_pin = json!({
+    let mut source_pin = json!({
         "schema":1,"native_id":native_id,"video_key":video_key,"srt_key":srt_key,
         "video_sha256":registry.sha256(&video_key).await?.0,
         "srt_sha256":registry.sha256(&srt_key).await?.0
     });
+    if echo{
+        let revision=std::env::var("VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION").map_err(|_|AppError::Unavailable("Index-Echo model revision missing".into()))?;
+        if revision.trim().is_empty(){return Err(AppError::Invalid("Index-Echo model revision empty".into()))}
+        source_pin["engine"]=json!("index-echo");
+        source_pin["model_revision"]=json!(revision);
+        source_pin["script_sha256"]=json!(echo_sha(&echo_path("VIDEOROLL_V2_INDEX_ECHO_SCRIPT")?).await?);
+        let upstream=echo_path("VIDEOROLL_V2_INDEX_ECHO_UPSTREAM")?;
+        let mut hashes=serde_json::Map::new();
+        for rel in ["dub_video.py","index_dub/s2st.py","index_dub/media.py","index_dub/separate.py","index_dub/segment.py","index_dub/timeline.py","index_dub/subtitles.py"]{
+            hashes.insert(rel.into(),json!(echo_sha(&upstream.join(rel)).await?));
+        }
+        source_pin["upstream_sha256"]=Value::Object(hashes);
+        source_pin["target"]=json!("zh");
+    }
     let pin_dir = runtime.join(".videoroll-source-pins");
     let pin = pin_dir.join(format!("{id}.json"));
     let pinned = match fs::read(&pin).await {
@@ -525,20 +717,24 @@ pub async fn process(
                 let outcome =
                     ensure_task_asset(db, registry, job.task_id, job, "video_dubbed", &dest_key)
                         .await?;
-                return Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome}));
+                return Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"}}));
             }
             return Err(AppError::Conflict(
                 "YouDub output checksum is absent or mismatched".into(),
             ));
         }
     }
-    let _gpu = gpu_slot(runtime, db, job).await?;
+    // Both dubbing adapters share the original admission lock if present.
+    // The resident Index-Echo service must be sized independently; do not
+    // enable it while old YouDub inference still needs the same VRAM.
+    let lock_root=config.youdub_runtime.as_deref().unwrap_or(runtime);
+    let _gpu = gpu_slot(lock_root, db, job).await?;
     active_lease(db, job).await?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).await?;
     }
     // The dedicated v2 runtime is persistent, and can resume YouDub stages.
-    command(config, runtime, &["--prepare"]).await?;
+    if !echo{command(config,runtime,&["--prepare"]).await?;}
     // Keep the input identity durable across creation, interrupted copies,
     // retries and native status recovery. Never attach an old model result
     // to a changed subtitle/source just because the workflow UUID matches.
@@ -557,6 +753,14 @@ pub async fn process(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
+    let final_result=if echo{
+        if !pinned{
+            let tmp=pin.with_extension(format!("{}.partial",Uuid::new_v4()));
+            fs::write(&tmp,serde_json::to_vec(&source_pin).map_err(|_|AppError::Invalid("Index-Echo pin encode failed".into()))?).await?;
+            fs::File::open(&tmp).await?.sync_all().await?;fs::rename(&tmp,&pin).await?;
+        }
+        run_echo(config,db,job,runtime,&id,&video,&video_info,&source_pin).await?
+    }else{
     let state = match command(config, runtime, &bridge_args("--status", &id)).await {
         Ok(value) if pinned || existing.is_some() => value,
         Ok(_) => {
@@ -616,7 +820,7 @@ pub async fn process(
         Err(error) => return Err(error),
     };
     let status = state.get("status").and_then(Value::as_str).unwrap_or("");
-    let final_result = match status {
+    match status {
         "succeeded" => state,
         "queued" | "paused" => run_monitored(config, db, job, runtime, &id, registry).await?,
         "failed" => {
@@ -628,6 +832,7 @@ pub async fn process(
                 "YouDub has non-resumable state {other}; manual reconciliation required"
             )));
         }
+    }
     };
     if final_result.get("status").and_then(Value::as_str) != Some("succeeded") {
         return Err(AppError::Unavailable(
@@ -743,11 +948,70 @@ pub async fn process(
             "native YouDub output differs from already persisted proof".into(),
         ));
     }
-    Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome}))
+    if echo{
+        // After immutable asset/proof commit, remove only this owned work
+        // directory. The source pin stays for completed-job replay.
+        if let Err(e)=fs::remove_dir_all(runtime.join(&id)).await{
+            tracing::warn!(job_id=%job.id,error=%e,"Index-Echo temporary work cleanup failed");
+        }
+    }
+    Ok(json!({"native_id":native_id,"video_key":dest_key,"result":outcome,"engine":if echo{"index-echo"}else{"youdub"}}))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn index_echo_real_postgres_video(){
+        let Ok(url)=std::env::var("VIDEOROLL_TEST_INDEX_ECHO_DB_URL")else{return};
+        let parsed=reqwest::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+        assert_eq!(parsed.path(),"/videoroll_test");
+        assert!(echo_selected() && echo_healthy().await);
+        let db=Database::connect(&url).await.unwrap();
+        sqlx::raw_sql(include_str!("../../tests/bootstrap_legacy_for_integration.sql"))
+            .execute(&db.pool).await.unwrap();
+        db.migrate().await.unwrap();
+        let temp=tempfile::tempdir().unwrap();
+        let mut config=Config::from_env().unwrap();
+        config.storage_root=temp.path().join("storage");
+        config.youdub_runtime=None;
+        config.youdub_python=None;
+        config.youdub_bridge=None;
+        fs::create_dir_all(&config.storage_root).await.unwrap();
+        let registry=AssetRegistry::new(db.clone(),config.storage_root.clone());
+        let scheduler=crate::scheduler::Scheduler::new(db.clone(),Duration::from_secs(600));
+        let (task,flow,id)=(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,priority,retry_count) VALUES($1,'local','own','rendered','rust',0,0)").bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO pipeline_runs(id,task_id,generation,engine,workflow_name,state,current_stage,request_json) VALUES($1,$2,1,'rust-v2','videoroll.rust.pipeline','running','dubbing',$3)").bind(flow).bind(task).bind(json!({"dubbing":{"enabled":true},"auto_publish":false})).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO operation_inbox(id,operation_key,runtime_engine,task_id,workflow_id,stage,generation,status,request_json) VALUES($1,$2,'rust-v2',$3,$4,'dubbing',1,'pending','{}')").bind(id).bind(format!("fixture:{id}")).bind(task).bind(flow).execute(&db.pool).await.unwrap();
+        let video_key=format!("v2/raw/{task}/source.mp4");
+        let srt_key=format!("v2/subtitles/{task}/source.srt");
+        let video=registry.resolve_existing(&video_key).await.unwrap();
+        let srt=registry.resolve_existing(&srt_key).await.unwrap();
+        fs::create_dir_all(video.parent().unwrap()).await.unwrap();
+        fs::create_dir_all(srt.parent().unwrap()).await.unwrap();
+        fs::copy(std::env::var("VIDEOROLL_TEST_INDEX_ECHO_VIDEO").unwrap(),&video).await.unwrap();
+        fs::write(&srt,"1\n00:00:00,900 --> 00:00:03,600\n配音测试\n\n").await.unwrap();
+        for (kind,key) in [("video_raw",&video_key),("subtitle_srt",&srt_key)]{
+            let(sha,size)=registry.sha256(key).await.unwrap();
+            sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES($1,$2,$3::asset_kind,$4,$5,$6)").bind(Uuid::new_v4()).bind(task).bind(kind).bind(key).bind(sha).bind(size).execute(&db.pool).await.unwrap();
+        }
+        let item=scheduler.claim().await.unwrap().unwrap();
+        assert_eq!(item.id,id);
+        let result=process(&config,&db,&registry,&item).await.unwrap();
+        assert_eq!(result["engine"],"index-echo");
+        let output=result["video_key"].as_str().unwrap();
+        let path=registry.resolve_existing(output).await.unwrap();
+        assert_eq!(echo_duration(&probe_video(&config.ffprobe_binary,&path).await.unwrap()).unwrap(),8.0);
+        let first=registry.sha256(output).await.unwrap();
+        let again=process(&config,&db,&registry,&item).await.unwrap();
+        assert_eq!(again["video_key"],result["video_key"]);
+        assert_eq!(registry.sha256(output).await.unwrap(),first);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM vr2_dubbing_runs WHERE job_id=$1").bind(id).fetch_one(&db.pool).await.unwrap(),1);
+        scheduler.complete(&item,crate::domain::StageOutcome::Completed{result}).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT state FROM vr2_jobs WHERE id=$1").bind(id).fetch_one(&db.pool).await.unwrap(),"succeeded");
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM vr2_jobs WHERE workflow_id=$1 AND stage='publish' AND state='pending'").bind(flow).fetch_one(&db.pool).await.unwrap(),1);
+    }
     #[test]
     fn auto_dubbing_does_not_depend_on_publish_policy(){
         for publish in [false,true]{
@@ -761,6 +1025,17 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn echo_manifest_rejects_partial_translation_and_invalid_timing(){
+        assert!(validate_echo_manifest(&json!([{"start":0.,"end":1.,"text":"你好"},{"start":1.,"end":2.,"text":"世界"}]),2.).is_ok());
+        for rows in [json!([]),json!([{"start":0.,"end":1.,"text":""}]),json!([{"start":0.,"end":3.,"text":"你好"}]),json!([{"start":1.,"end":2.,"text":"你好"},{"start":0.,"end":1.,"text":"世界"}])]{
+            assert!(validate_echo_manifest(&rows,2.).is_err());
+        }
+        assert!(echo_log_failed("      [1/3] 0.0-1.0s FAILED, keeping original audio"));
+        assert!(echo_log_failed("text-only response, original audio kept"));
+        assert!(echo_log_failed("[2/6] vocal separation unavailable"));
+        assert!(!echo_log_failed("[6/6] wrote output.mp4"));
     }
     #[test]
     fn progress_matches_native_stage_and_is_bounded() {
