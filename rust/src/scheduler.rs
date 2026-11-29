@@ -131,7 +131,9 @@ impl Scheduler {
             .execute(&mut *tx)
             .await?;
         if let Some((source,token,_))=scan.as_ref(){
-            let owned:Option<Uuid>=sqlx::query_scalar("SELECT id FROM youtube_sources WHERE id=$1 AND enabled AND scan_lock_owner=$2 AND scan_lock_until>clock_timestamp() FOR UPDATE")
+            // The enabled flag gates periodic claims, not a scan that already
+            // owns a lease (including manual scans of disabled sources).
+            let owned:Option<Uuid>=sqlx::query_scalar("SELECT id FROM youtube_sources WHERE id=$1 AND scan_lock_owner=$2 AND scan_lock_until>clock_timestamp() FOR UPDATE")
                 .bind(source).bind(token).fetch_optional(&mut *tx).await?;
             if owned.is_none(){return Err(AppError::Conflict("YouTube source scan lease lost".into()));}
         }
@@ -2010,6 +2012,37 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn disabled_source_scan_creates_tasks_only_under_valid_lease() {
+        let Ok(url)=std::env::var("VIDEOROLL_TEST_SCAN_INTAKE_DB_URL") else{return};
+        let parsed=reqwest::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+        assert_eq!(parsed.path(),"/videoroll_test");
+        let db=Database::connect(&url).await.unwrap();
+        sqlx::raw_sql(include_str!("../tests/bootstrap_legacy_for_integration.sql")).execute(&db.pool).await.unwrap();
+        db.migrate().await.unwrap();
+        let scheduler=Scheduler::new(db.clone(),Duration::from_secs(300));
+        let source=Uuid::new_v4();
+        sqlx::query("INSERT INTO youtube_sources(id,source_type,source_id,enabled) VALUES($1,'channel','UC12345678901234567890',false)").bind(source).execute(&db.pool).await.unwrap();
+        let (token,_)=crate::sources::claim_scan(&db,source).await.unwrap();
+        let url="https://www.youtube.com/watch?v=0123456789A";
+        let (task,flow,duplicate,error)=scheduler.create_scanned_youtube_task(url,"authorized",true,None,None,source,&token).await.unwrap();
+        assert!(!duplicate && error.is_none() && flow.is_some());
+        let (same,flow,duplicate,error)=scheduler.create_scanned_youtube_task(url,"authorized",true,None,None,source,&token).await.unwrap();
+        assert_eq!(same.id,task.id);
+        assert!(duplicate && flow.is_none() && error.is_none());
+        let second="https://www.youtube.com/watch?v=0123456789B";
+        assert!(matches!(scheduler.create_scanned_youtube_task(second,"authorized",false,None,None,source,"wrong-token").await,Err(AppError::Conflict(_))));
+        sqlx::query("UPDATE youtube_sources SET scan_lock_until=now()-interval '1 second' WHERE id=$1").bind(source).execute(&db.pool).await.unwrap();
+        assert!(matches!(scheduler.create_scanned_youtube_task(second,"authorized",false,None,None,source,&token).await,Err(AppError::Conflict(_))));
+        let (new_token,_)=crate::sources::claim_scan(&db,source).await.unwrap();
+        let (_,flow,duplicate,error)=scheduler.create_scanned_youtube_task(second,"authorized",false,None,None,source,&new_token).await.unwrap();
+        assert!(!duplicate && flow.is_none() && error.is_none());
+        let enabled:bool=sqlx::query_scalar("SELECT enabled FROM youtube_sources WHERE id=$1").bind(source).fetch_one(&db.pool).await.unwrap();
+        assert!(!enabled);
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM ingested_videos WHERE platform='youtube'").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(count,2);
+    }
     #[tokio::test]
     async fn exhausted_lease_and_asset_real_postgres() {
         let Ok(url) = std::env::var("VIDEOROLL_TEST_EXHAUSTED_LEASE_DB_URL") else {

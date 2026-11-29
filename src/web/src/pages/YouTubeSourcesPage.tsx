@@ -23,6 +23,36 @@ function formatTime(value?: string | null): string {
   return date.toLocaleString();
 }
 
+function ScanSummary({ source }: { source: YouTubeSource }) {
+  const error = source.last_scan_error;
+  const time = source.scan_running
+    ? source.last_scan_started_at
+    : source.last_scan_finished_at ?? source.last_scan_started_at;
+  return (
+    <div className="min-w-0 space-y-1 text-xs">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span className={source.scan_running ? "font-medium text-blue-700" : error ? "font-medium text-rose-700" : "font-medium text-slate-700"}>
+          {source.scan_running ? "扫描中" : error ? "扫描异常" : time ? "已完成" : "未扫描"}
+        </span>
+        {time ? <span className="text-slate-500">{formatTime(time)}</span> : null}
+      </div>
+      {!source.scan_running && time ? (
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-slate-600">
+          <span>发现 <strong className="tabular-nums">{source.last_scan_discovered_count}</strong></span>
+          <span>新建 <strong className="tabular-nums">{source.last_scan_created_count}</strong></span>
+          <span>启动 <strong className="tabular-nums">{source.last_scan_started_pipeline_count}</strong></span>
+        </div>
+      ) : null}
+      {!source.scan_running && error ? (
+        <details className="max-w-xs text-rose-700">
+          <summary className="cursor-pointer">查看异常详情</summary>
+          <div className="mt-1 whitespace-pre-wrap break-all">{error}</div>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
 function currentValue<T>(source: YouTubeSource, draft: SourceDraft | undefined, key: keyof SourceDraft, fallback: T): T {
   const value = draft?.[key];
   return (value ?? ((source as unknown as Record<string, unknown>)[key as string] ?? fallback)) as T;
@@ -370,12 +400,8 @@ export default function YouTubeSourcesPage() {
                     <input className="mt-1 w-full min-w-0 rounded border px-2 py-2 text-sm" value={rowProofUrl ?? ""}
                       placeholder="proof_url（可选）" onChange={(e) => updateDraft(source.id, { proof_url: e.target.value })} />
                   </label>
-                  <div className="space-y-1 rounded-md bg-slate-50 p-3 text-xs text-slate-700">
-                    <div>{source.scan_running ? "正在扫描，结果完成后自动更新" : "最近扫描：" + formatTime(source.last_scan_finished_at ?? source.last_scan_started_at)}</div>
-                    <div>本次发现 {source.last_scan_discovered_count} / 新建 {source.last_scan_created_count} / 启动 {source.last_scan_started_pipeline_count}</div>
-                    <div>最近非空扫描发现 {source.last_nonempty_discovered_count || source.last_scan_discovered_count}</div>
-                    <div>升级后累计：成功 {source.total_scan_count ?? 0} 次 / 新建 {source.total_created_count ?? 0} / 启动 {source.total_started_pipeline_count ?? 0} / 失败 {source.total_failed_scan_count ?? 0} 次</div>
-                    {source.last_scan_error ? <div className="break-words text-rose-700">最近扫描异常：{source.last_scan_error}</div> : null}
+                  <div className="rounded-md bg-slate-50 p-3">
+                    <ScanSummary source={source} />
                   </div>
                   <div className="grid grid-cols-3 gap-2">
                     <button className="rounded border px-2 py-2 text-sm disabled:opacity-50" disabled={Boolean(busyMap[`save:${source.id}`])} onClick={() => saveSource(source)}>保存</button>
@@ -397,7 +423,7 @@ export default function YouTubeSourcesPage() {
                   <th className="py-2 pr-3">License</th>
                   <th className="py-2 pr-3">Scan</th>
                   <th className="py-2 pr-3">Auto</th>
-                  <th className="py-2 pr-3">Last Scan</th>
+                  <th className="py-2 pr-3">扫描状态</th>
                   <th className="py-2 pr-3">Actions</th>
                 </tr>
               </thead>
@@ -483,15 +509,7 @@ export default function YouTubeSourcesPage() {
                         </label>
                       </td>
                       <td className="py-3 pr-3">
-                        <div className="text-xs text-slate-700">{source.scan_running ? `扫描中：${formatTime(source.last_scan_started_at)}` : source.last_scan_finished_at ? `完成：${formatTime(source.last_scan_finished_at)}` : source.last_scan_started_at ? `开始：${formatTime(source.last_scan_started_at)}` : "未扫描"}</div>
-                        <div className="mt-1 text-xs text-slate-500">
-                          本次发现 {source.last_scan_discovered_count} / 新建 {source.last_scan_created_count} / 启动 {source.last_scan_started_pipeline_count} / 跳过 {source.last_scan_skipped_duplicates}
-                        </div>
-                        <div className="mt-1 text-xs text-slate-500">最近非空扫描发现 {source.last_nonempty_discovered_count || source.last_scan_discovered_count}</div>
-                        <div className="mt-1 text-xs text-slate-500">
-                          升级后累计：成功 {source.total_scan_count ?? 0} 次 / 新建 {source.total_created_count ?? 0} / 启动 {source.total_started_pipeline_count ?? 0} / 失败 {source.total_failed_scan_count ?? 0} 次
-                        </div>
-                        {source.last_scan_error ? <div className="mt-1 max-w-xs break-all text-xs text-rose-700">{source.last_scan_error}</div> : null}
+                        <ScanSummary source={source} />
                       </td>
                       <td className="py-3 pr-3">
                         <div className="flex flex-col gap-2">
