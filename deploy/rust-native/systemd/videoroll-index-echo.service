@@ -8,6 +8,7 @@ User=videoroll
 Group=videoroll
 EnvironmentFile=/opt/videoroll/config/index-echo.env
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=INDEX_ECHO_SELECTION_FILE=/4t/videoroll-index-echo-runtime/model-selection
 WorkingDirectory=/opt/videoroll/current
 ExecStart=/4t/index-echo-model-venv/bin/python -u /opt/videoroll/current/scripts/native/index_echo_serve.py --model-dir ${INDEX_ECHO_MODEL_DIR} --upstream ${INDEX_ECHO_UPSTREAM} --revision ${INDEX_ECHO_MODEL_REVISION} --port 8094 --device 0
 Restart=on-failure

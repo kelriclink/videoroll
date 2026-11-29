@@ -127,15 +127,23 @@ async fn status(state: &AppState) -> AppResult<Value> {
         let gate=crate::settings::effective(&state.db,ECHO_GATE).await?;
         let enabled=gate["state"]!="paused";
         let service=echo_service_state().await;
-        let healthy=installed && enabled && service=="active" && crate::media::dubbing::echo_healthy().await;
-        let active=active_jobs(state).await?;
+        let health=if installed && service=="active"{crate::media::dubbing::echo_health().await}else{None};
+        let healthy=enabled && health.is_some();
         let running:i64=sqlx::query_scalar("SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-v2' AND stage='dubbing' AND status IN('running','processing','awaiting')").fetch_one(&state.db.pool).await?;
-        let revision=std::env::var("VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION").unwrap_or_default();
+        let revision=crate::media::dubbing::echo_revision().unwrap_or_default();
         let model=if revision=="71baf9657268d85049409c857c4a977196ec8bfd"{"9B"}else if revision=="b06ca93bc5643fbf98b6d4cd3e63e67cf403eeea"{"2B"}else{"未知"};
         return Ok(json!({"engine":"index-echo:s2st","installed":installed,"enabled":enabled,
-            "accepting_jobs":healthy,"active_jobs":active,"busy":active>0,
-            "mode":"external_service","resident":healthy,"gpu_loaded":if healthy{Some(true)}else if service=="inactive"||service=="failed"{Some(false)}else{None},
+            "accepting_jobs":healthy,"active_jobs":running,"busy":running>0,
+            "mode":"external_service","resident":health.is_some(),"gpu_loaded":if health.is_some(){Some(true)}else if service=="inactive"||service=="failed"{Some(false)}else{None},
             "service_state":service,"model":model,"model_revision":revision,"running_jobs":running,
+            "gpu_reserved_bytes":health.as_ref().and_then(|h|h.get("reserved_bytes")),
+            "gpu_allocated_bytes":health.as_ref().and_then(|h|h.get("allocated_bytes")),
+            "gpu_peak_bytes":health.as_ref().and_then(|h|h.get("peak_allocated_bytes")),
+            "translator_dtype":health.as_ref().and_then(|h|h.get("translator_dtype")),
+            "cold_start_seconds":health.as_ref().and_then(|h|h.get("cold_start_seconds")),
+            "last_request_seconds":health.as_ref().and_then(|h|h.get("last_request_seconds")),
+            "successful_requests":health.as_ref().and_then(|h|h.get("successful_requests")),
+            "failed_requests":health.as_ref().and_then(|h|h.get("failed_requests")),
             "message":if !enabled{"配音服务已暂停，新配音任务等待启动"}else if healthy{"Index-Echo S2ST 推理服务在线"}else{"Index-Echo S2ST 正在加载或尚未就绪"}}))
     }
     let runtime = runtime_path(state);
@@ -179,6 +187,8 @@ struct EngineControl {
     resident: Option<bool>,
     #[serde(default)]
     restart: bool,
+    #[serde(default)]
+    model: Option<String>,
 }
 fn bridge_path(state: &AppState) -> PathBuf {
     if let Some(path) = state
@@ -436,7 +446,7 @@ async fn configure_native(
     Json(body): Json<EngineControl>,
 ) -> AppResult<Json<Value>> {
     if crate::media::dubbing::echo_selected(){
-        if body.resident.is_some() || (body.restart && !body.enabled){
+        if body.resident.is_some() || ((body.restart || body.model.is_some()) && !body.enabled){
             return Err(AppError::Invalid("invalid Index-Echo service control".into()))
         }
         if body.enabled && !crate::media::dubbing::echo_installed(){
@@ -452,11 +462,25 @@ async fn configure_native(
         if unsafe{libc::flock(control.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{
             return Err(AppError::Conflict("Index-Echo service control is busy".into()))
         }
+        let switching=if let Some(model)=body.model.as_deref(){
+            let revision=crate::media::dubbing::echo_model_revision(model)
+                .ok_or_else(||AppError::Invalid("invalid Index-Echo model".into()))?;
+            let path=PathBuf::from("/4t/ai-models").join(format!("Index-Echo-S2ST-{model}"));
+            if !path.join("modeling_dubbing.py").is_file() || !path.join("config.json").is_file()
+                || !path.join("stlm_llm").is_dir() || !path.join("stlm_ckpt").is_dir()
+                || !path.join("cosyvoice3").is_dir()
+                || (model=="9B" && !path.join("SHA256SUMS.txt").is_file()){
+                return Err(AppError::Conflict("selected Index-Echo export not installed".into()))
+            }
+            crate::media::dubbing::echo_revision()?!=revision
+        }else{false};
         let mut tx=state.db.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))").execute(&mut *tx).await?;
         let active:i64=sqlx::query_scalar("SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-v2' AND stage='dubbing' AND status IN('running','processing','awaiting')").fetch_one(&mut *tx).await?;
-        if (!body.enabled||body.restart) && active>0{
-            return Err(AppError::Conflict("配音任务正在执行，禁止停止或重启".into()))
+        let claimed:i64=sqlx::query_scalar("SELECT count(*) FROM vr2_jobs WHERE stage='dubbing' AND (state IN ('running','awaiting') OR ($1 AND state='pending' AND attempts>0))")
+            .bind(switching).fetch_one(&mut *tx).await?;
+        if (!body.enabled||body.restart||switching) && (active>0||claimed>0){
+            return Err(AppError::Conflict("配音任务正在执行或存在待恢复任务，禁止停止、重启或切换模型".into()))
         }
         // Close admission before changing a process. An interrupted request
         // leaves queued jobs waiting, never consuming attempts against a stopped model.
@@ -466,8 +490,16 @@ async fn configure_native(
         // A restart must stop the old listener before publishing a new
         // starting generation: otherwise an old health response could
         // re-open admission while systemd is about to stop the process.
-        let verbs=if body.restart{vec!["stop","start"]}else if body.enabled{vec!["start"]}else{vec!["stop"]};
+        let verbs=if body.restart||switching{vec!["stop","start"]}else if body.enabled{vec!["start"]}else{vec!["stop"]};
         for verb in verbs{
+            if verb=="start" && switching{
+                let selected=body.model.as_deref().expect("validated model");
+                let tmp=runtime.join(format!(".model-selection-{}",uuid::Uuid::new_v4()));
+                tokio::fs::write(&tmp,selected).await?;
+                tokio::fs::File::open(&tmp).await?.sync_all().await?;
+                tokio::fs::rename(&tmp,runtime.join("model-selection")).await?;
+                tokio::fs::File::open(&runtime).await?.sync_all().await?;
+            }
             let mut command=Command::new("/usr/bin/systemctl");
             command.arg("--no-ask-password");
             if verb=="start"{command.arg("--no-block");}
@@ -484,6 +516,9 @@ async fn configure_native(
         }
         drop(control);
         return Ok(Json(status(&state).await?))
+    }
+    if body.model.is_some(){
+        return Err(AppError::Invalid("model selection requires Index-Echo".into()))
     }
     let runtime = runtime_path(&state);
     // Python uses flock on this exact same file. The file guard is held

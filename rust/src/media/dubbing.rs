@@ -486,21 +486,42 @@ async fn validate_echo_output(config:&Config,output:&Path,manifest:&Path,duratio
     let rows:Value=serde_json::from_slice(&fs::read(manifest).await?).map_err(|_|AppError::Unavailable("Index-Echo manifest invalid".into()))?;
     validate_echo_manifest(&rows,duration)
 }
+pub(crate) fn echo_model_revision(model:&str)->Option<&'static str>{
+    match model{
+        "2B"=>Some("b06ca93bc5643fbf98b6d4cd3e63e67cf403eeea"),
+        "9B"=>Some("71baf9657268d85049409c857c4a977196ec8bfd"),
+        _=>None,
+    }
+}
+fn echo_selected_revision(path:&Path, bootstrap:impl FnOnce()->AppResult<String>)->AppResult<String>{
+    match std::fs::read_to_string(path){
+        Ok(model)=>echo_model_revision(model.trim()).map(str::to_owned)
+            .ok_or_else(||AppError::Invalid("invalid Index-Echo model selection".into())),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>bootstrap(),
+        Err(e)=>Err(e.into()),
+    }
+}
+pub(crate) fn echo_revision()->AppResult<String>{
+    let path=echo_path("VIDEOROLL_V2_INDEX_ECHO_RUNTIME")?.join("model-selection");
+    echo_selected_revision(&path,||std::env::var("VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION")
+        .map_err(|_|AppError::Unavailable("Index-Echo model revision missing".into())))
+}
 pub(crate) fn echo_installed()->bool{
     ["VIDEOROLL_V2_INDEX_ECHO_PYTHON","VIDEOROLL_V2_INDEX_ECHO_SCRIPT","VIDEOROLL_V2_INDEX_ECHO_UPSTREAM"]
         .iter().all(|name|echo_path(name).is_ok_and(|p|p.exists()))
         && echo_path("VIDEOROLL_V2_INDEX_ECHO_RUNTIME").is_ok()
-        && std::env::var("VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION").is_ok_and(|s|!s.trim().is_empty())
+        && echo_revision().is_ok_and(|s|!s.trim().is_empty())
 }
-pub(crate) async fn echo_healthy()->bool{
-    let Ok(origin)=echo_url()else{return false};
-    let Ok(client)=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(3)).build()else{return false};
-    let Ok(response)=client.get(format!("{origin}/healthz")).send().await else{return false};
-    if !response.status().is_success(){return false}
-    let Ok(revision)=std::env::var("VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION")else{return false};
-    response.json::<Value>().await.is_ok_and(|v|v["ok"]==true && v["model_revision"]==revision
-        && v["langs"].as_array().is_some_and(|a|a.iter().any(|lang|lang=="zh")))
+pub(crate) async fn echo_health()->Option<Value>{
+    let origin=echo_url().ok()?;
+    let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(3)).build().ok()?;
+    let response=client.get(format!("{origin}/healthz")).send().await.ok()?.error_for_status().ok()?;
+    let revision=echo_revision().ok()?;
+    let value=response.json::<Value>().await.ok()?;
+    (value["ok"]==true && value["model_revision"]==revision
+        && value["langs"].as_array().is_some_and(|a|a.iter().any(|lang|lang=="zh"))).then_some(value)
 }
+pub(crate) async fn echo_healthy()->bool{echo_health().await.is_some()}
 async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&str,video:&Path,source_info:&Value,source_pin:&Value)->AppResult<Value>{
     let python=echo_path("VIDEOROLL_V2_INDEX_ECHO_PYTHON")?;
     let script=echo_path("VIDEOROLL_V2_INDEX_ECHO_SCRIPT")?;
@@ -527,6 +548,9 @@ async fn run_echo(config:&Config,db:&Database,job:&WorkItem,runtime:&Path,id:&st
     }
     // Require a live model service. Never silently fall back to YouDub.
     save_progress(db,job,&json!({"engine":"index-echo","current_stage":"preparing","stages":[]})).await?;
+    if echo_revision()?!=revision{
+        return Err(AppError::Conflict("Index-Echo task is pinned to a different model; select the original model before retrying".into()))
+    }
     if !echo_healthy().await{return Err(AppError::Unavailable("Index-Echo service not ready".into()))}
     let attempt=tempfile::Builder::new().prefix("attempt-").tempdir_in(&work)?;
     let candidate=attempt.path().join("output.mp4");
@@ -658,8 +682,21 @@ pub async fn process(
         "video_sha256":registry.sha256(&video_key).await?.0,
         "srt_sha256":registry.sha256(&srt_key).await?.0
     });
+    let pin_dir = runtime.join(".videoroll-source-pins");
+    let pin = pin_dir.join(format!("{id}.json"));
     if echo{
-        let revision=std::env::var("VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION").map_err(|_|AppError::Unavailable("Index-Echo model revision missing".into()))?;
+        // An existing source pin is authoritative for replay, including
+        // after a global model switch. A cached receipt may be reused
+        // without loading its original model; new inference may not.
+        let revision=match fs::read(&pin).await{
+            Ok(bytes)=>{
+                let previous:Value=serde_json::from_slice(&bytes).map_err(|_|AppError::Conflict("Index-Echo source pin is invalid".into()))?;
+                previous["model_revision"].as_str().filter(|v|echo_model_revision("2B")==Some(*v)||echo_model_revision("9B")==Some(*v))
+                    .ok_or_else(||AppError::Conflict("Index-Echo pinned revision is invalid".into()))?.to_owned()
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>echo_revision()?,
+            Err(e)=>return Err(e.into()),
+        };
         if revision.trim().is_empty(){return Err(AppError::Invalid("Index-Echo model revision empty".into()))}
         source_pin["engine"]=json!("index-echo");
         source_pin["model_revision"]=json!(revision);
@@ -672,8 +709,6 @@ pub async fn process(
         source_pin["upstream_sha256"]=Value::Object(hashes);
         source_pin["target"]=json!("zh");
     }
-    let pin_dir = runtime.join(".videoroll-source-pins");
-    let pin = pin_dir.join(format!("{id}.json"));
     let pinned = match fs::read(&pin).await {
         Ok(bytes) => {
             let previous: Value = serde_json::from_slice(&bytes)
@@ -960,6 +995,19 @@ pub async fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn echo_model_selection_is_persistent_and_fails_closed(){
+        let temp=tempfile::tempdir().unwrap();
+        let path=temp.path().join("model-selection");
+        let initial=||Ok(echo_model_revision("2B").unwrap().to_owned());
+        assert_eq!(echo_selected_revision(&path,initial).unwrap(),echo_model_revision("2B").unwrap());
+        for model in ["9B","2B"]{
+            std::fs::write(&path,model).unwrap();
+            assert_eq!(echo_selected_revision(&path,initial).unwrap(),echo_model_revision(model).unwrap());
+        }
+        std::fs::write(&path,"../other").unwrap();
+        assert!(echo_selected_revision(&path,initial).is_err());
+    }
     #[tokio::test]
     async fn index_echo_real_postgres_video(){
         let Ok(url)=std::env::var("VIDEOROLL_TEST_INDEX_ECHO_DB_URL")else{return};

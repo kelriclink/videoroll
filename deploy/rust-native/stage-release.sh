@@ -24,7 +24,9 @@ install -m 0755 "$nginx" "$out/bin/nginx"
 install -m 0644 "$mime" "$out/share/nginx/mime.types"
 cp -a "$repo/src/web/dist" "$out/web"
 cp -a "$repo/deploy/rust-native/." "$out/deploy/rust-native/"
-install -m 0755 "$repo/scripts/native/youdub_bridge.py" "$out/scripts/native/youdub_bridge.py"
+for script in youdub_bridge.py index_echo_serve.py index_echo_bridge.py index_echo_benchmark.py; do
+  install -m 0755 "$repo/scripts/native/$script" "$out/scripts/native/$script"
+done
 cp -a "$repo/vendor/youdub_webui" "$out/vendor/"
 git -C "$repo" rev-parse HEAD > "$out/SOURCE_REVISION"
 (cd "$out"; find bin web deploy scripts vendor share -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)

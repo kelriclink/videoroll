@@ -6,6 +6,7 @@ import argparse
 import base64
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -16,14 +17,22 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--url", default="http://127.0.0.1:8094")
     p.add_argument("--output-dir", required=True, type=Path)
+    p.add_argument("--workers", type=int, choices=(1, 2, 3, 4), default=1,
+                   help="Concurrent HTTP requests, not native GPU batch inference")
+    p.add_argument("--expect-revision", help="Require this immutable model revision")
     p.add_argument("samples", nargs="+", type=Path)
     a = p.parse_args()
     a.output_dir.mkdir(parents=True, exist_ok=True)
     before = requests.get(a.url + "/healthz", timeout=10)
     before.raise_for_status()
-    results = []
+    before_value = before.json()
+    revision = before_value.get("model_revision")
+    if not before_value.get("ok") or not revision or (a.expect_revision and revision != a.expect_revision):
+        raise RuntimeError("unexpected model service revision")
     import soundfile as sf
-    for i, sample in enumerate(a.samples):
+
+    def sample_one(item):
+        i, sample = item
         info = sf.info(sample)
         seconds = info.frames / info.samplerate
         started = time.monotonic()
@@ -39,16 +48,32 @@ def main():
         path = a.output_dir / f"{i:02d}-{sample.stem}.zh.wav"
         path.write_bytes(wav)
         out = sf.info(path)
-        results.append({"sample": str(sample), "source_seconds": seconds,
-                        "output_seconds": out.frames / out.samplerate,
-                        "wall_seconds": wall, "rtf": wall / seconds,
-                        "source_text": value.get("zh"), "translation": value.get("text"),
-                        "hit_eos": value.get("hit_eos"), "output": str(path)})
-        print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+        return {"sample": str(sample), "source_seconds": seconds,
+                "output_seconds": out.frames / out.samplerate,
+                "wall_seconds": wall, "rtf": wall / seconds,
+                "source_text": value.get("zh"), "translation": value.get("text"),
+                "hit_eos": value.get("hit_eos"), "output": str(path)}
+
+    started = time.monotonic()
+    if a.workers == 1:
+        results = [sample_one(item) for item in enumerate(a.samples)]
+    else:
+        with ThreadPoolExecutor(max_workers=a.workers) as pool:
+            results = list(pool.map(sample_one, enumerate(a.samples)))
+    wall = time.monotonic() - started
     after = requests.get(a.url + "/healthz", timeout=10)
     after.raise_for_status()
+    after_value = after.json()
+    if not after_value.get("ok") or after_value.get("model_revision") != revision:
+        raise RuntimeError("model revision changed during benchmark")
+    for result in results:
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+    summary = {"workers": a.workers, "wall_seconds": wall,
+               "total_source_seconds": sum(r["source_seconds"] for r in results)}
+    summary["aggregate_rtf"] = wall / summary["total_source_seconds"]
+    print(json.dumps(summary, ensure_ascii=False), flush=True)
     (a.output_dir / "benchmark.json").write_text(json.dumps(
-        {"before": before.json(), "after": after.json(), "samples": results},
+        {"before": before_value, "after": after_value, "summary": summary, "samples": results},
         ensure_ascii=False, indent=2))
 
 

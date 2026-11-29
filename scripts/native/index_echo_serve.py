@@ -8,10 +8,31 @@ not assert model compatibility: run real speech acceptance before enabling.
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 
+MODEL_REVISIONS = {
+    "2B": "b06ca93bc5643fbf98b6d4cd3e63e67cf403eeea",
+    "9B": "71baf9657268d85049409c857c4a977196ec8bfd",
+}
+
+
+def selected_model(model_dir, revision, selection_file=None):
+    """Return the effective local export and immutable revision, without CUDA."""
+    if selection_file is None:
+        return model_dir, revision
+    try:
+        selected = Path(selection_file).read_text().strip()
+    except FileNotFoundError:
+        return model_dir, revision
+    if selected not in MODEL_REVISIONS:
+        raise ValueError("invalid Index-Echo model selection")
+    return model_dir.parent / f"Index-Echo-S2ST-{selected}", MODEL_REVISIONS[selected]
+
+
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", required=True, type=Path)
     parser.add_argument("--upstream", required=True, type=Path)
@@ -21,6 +42,13 @@ def main():
     parser.add_argument("--direct-gpu-load", action="store_true",
                         help="Load translator weights directly on CUDA to avoid a full CPU copy")
     args = parser.parse_args()
+    try:
+        args.model_dir, args.revision = selected_model(
+            args.model_dir, args.revision, os.environ.get("INDEX_ECHO_SELECTION_FILE"))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.revision == MODEL_REVISIONS["9B"]:
+        args.direct_gpu_load = True
     model = args.model_dir.resolve(strict=True)
     upstream = args.upstream.resolve(strict=True)
     if not (model / "modeling_dubbing.py").is_file():
@@ -112,6 +140,8 @@ def main():
 
     from serve_s2st import build_app
     app = build_app(str(model))
+    cold_start_seconds = time.monotonic() - started
+    metrics = {"successful_requests": 0, "failed_requests": 0, "last_request_seconds": None}
     # Include exact model/runtime identity in the service's health response.
     # Keep all other upstream endpoints unchanged.
     from fastapi import Request
@@ -126,8 +156,23 @@ def main():
                                  "gpu": torch.cuda.get_device_name(0),
                                  "allocated_bytes": torch.cuda.memory_allocated(0),
                                  "reserved_bytes": torch.cuda.memory_reserved(0),
-                                 "peak_allocated_bytes": torch.cuda.max_memory_allocated(0)})
-        return await call_next(request)
+                                 "peak_allocated_bytes": torch.cuda.max_memory_allocated(0),
+                                 "cold_start_seconds": round(cold_start_seconds, 3),
+                                 **metrics})
+        if request.url.path != "/s2st" or request.method != "POST":
+            return await call_next(request)
+        begin = time.monotonic()
+        try:
+            response = await call_next(request)
+        except Exception:
+            metrics["failed_requests"] += 1
+            raise
+        if response.status_code < 400:
+            metrics["successful_requests"] += 1
+            metrics["last_request_seconds"] = round(time.monotonic() - begin, 3)
+        else:
+            metrics["failed_requests"] += 1
+        return response
 
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info")
