@@ -269,7 +269,7 @@ pub(crate) async fn audit_catalog(member:&Client,origin:&reqwest::Url,limit:usiz
                 if let [(topic,mission,_,_)]=matches.as_slice(){
                     row["topic_id"]=json!(topic);row["mission_id"]=json!(mission);
                     let fixture:ArchiveMeta=serde_json::from_value(json!({"title":"活动资格只读检查","typeid":171,"tags":["科普"],"copyright":2,"source":"https://www.youtube.com/"})).map_err(|_|AppError::Invalid("activity audit metadata invalid".into()))?;
-                    row["repost_rule_check"]=json!(detail_ok&&resolve_candidate(&fixture,&combined,&rows,true).is_some());
+                    row["repost_rule_check"]=json!(detail_ok&&resolve_candidate(&fixture,&combined,&rows).is_some());
                 }
             },
             Err(_)=>row["creator_search"]=json!("unavailable"),
@@ -308,7 +308,7 @@ async fn search_topics(client:&Client,origin:&str,name:&str)->AppResult<Vec<Valu
     }
     Ok(rows)
 }
-fn resolve_candidate(meta:&ArchiveMeta,c:&Candidate,rows:&[Value],external:bool)->Option<ArchiveMeta>{
+fn resolve_candidate(meta:&ArchiveMeta,c:&Candidate,rows:&[Value])->Option<ArchiveMeta>{
     let matches=rows.iter().filter_map(creator_topic).filter(|(id,mission,name,_)|name==&c.name &&
         (if let Some(expected)=c.topic{*id==expected && (c.public.is_none() || *mission==c.mission)}else{mission.is_some()})).collect::<Vec<_>>();
     let [(id,mission,name,rules)]=matches.as_slice() else{return None};
@@ -320,7 +320,7 @@ fn resolve_candidate(meta:&ArchiveMeta,c:&Candidate,rows:&[Value],external:bool)
         let combined=format!("{rules} {}",c.description);
         if rules.chars().count()<8 || rules==name || blocked_activity_rules(&combined) ||
             ["仅收原创","只收原创","原创限定","非原创不参与","转载不参与","粉丝数","先加入活动","参加资格需","首次公开","指定前缀","指定后缀","投稿≥"].iter().any(|s|combined.contains(s)){return None}
-        if (external || selected.copyright==2) && !["允许转载","转载作品可参与","转载作品可以参与","转载可参加","转载可参与"].iter().any(|s|rules.contains(s)){return None}
+        if selected.copyright==2 && !["允许转载","转载作品可参与","转载作品可以参与","转载可参加","转载可参与"].iter().any(|s|rules.contains(s)){return None}
     }
     verify_creator_result(&selected,&json!(rows)).ok()?;
     selected.validate().ok()?;
@@ -538,7 +538,9 @@ pub(crate) async fn auto_select(db:&Database,config:&Config,member:&Client,origi
     let client=public_client()?;
     let external:bool=sqlx::query_scalar("SELECT source_type::text='youtube' FROM tasks WHERE id=$1").bind(task).fetch_one(&db.pool).await?;
     let summary:Option<String>=sqlx::query_scalar("SELECT value_json->>'summary' FROM app_settings WHERE key=$1").bind(format!("bilibili.tags.{task}")).fetch_optional(&db.pool).await?.flatten();
-    let video=json!({"title":bounded(&meta.title,80),"desc":bounded(&meta.desc,1200),"tags":meta.tags,"typeid":meta.typeid,"copyright":meta.copyright,"external_source":external,"summary":bounded(summary.as_deref().unwrap_or(""),1500)});
+    audit["copyright"]=json!(meta.copyright);
+    audit["requires_repost_permission"]=json!(meta.copyright==2);
+    let video=json!({"title":bounded(&meta.title,80),"desc":bounded(&meta.desc,1200),"tags":meta.tags,"typeid":meta.typeid,"copyright":meta.copyright,"external_source":external,"requires_repost_permission":meta.copyright==2,"summary":bounded(summary.as_deref().unwrap_or(""),1500)});
     let started=std::time::Instant::now();
     let mut candidates=BTreeMap::new();
     let mut order=Vec::new();
@@ -641,7 +643,7 @@ pub(crate) async fn auto_select(db:&Database,config:&Config,member:&Client,origi
             let Some(rows)=entry["rows"].as_array()else{rejected.insert(reference,status.into());continue};
             // The cached pair is used for selection only. verify_remote is
             // still required immediately before submission.
-            if status!="mapped_repost_allowed" && !(status=="repost_permission_unverified" && !external && meta.copyright!=2) {rejected.insert(reference,status.into());continue}
+            if status!="mapped_repost_allowed" && !(status=="repost_permission_unverified" && meta.copyright==1) {rejected.insert(reference,status.into());continue}
             let Some((topic,mission,actual,_))=rows.first().and_then(creator_topic)else{rejected.insert(reference,"invalid_cached_pair".into());continue};
             c.topic=Some(topic);c.mission=mission;c.name=actual;
             c.description=entry["public_rules"].as_str().unwrap_or("").to_owned();
@@ -650,7 +652,7 @@ pub(crate) async fn auto_select(db:&Database,config:&Config,member:&Client,origi
             let Ok(rows)=search_topics(member,member_origin,&c.name).await else{rejected.insert(reference,"creator detail unavailable".into());continue};
             rows
         };
-        if let Some(selected)=resolve_candidate(meta,&c,&rows,external){
+        if let Some(selected)=resolve_candidate(meta,&c,&rows){
             let rules=rows.iter().filter_map(creator_topic).find(|(id,_,_,_)|Some(*id)==selected.topic_id).map(|(_,_,_,rules)|bounded(&rules,1600)).unwrap_or_default();
             checked.insert(reference.clone(),(selected,json!({"ref":reference,"kind":if c.public.is_some(){"activity"}else{"topic"},"name":c.name,"rules":rules})));
         }else{
@@ -784,18 +786,36 @@ mod tests {
         let topic=topic_candidate(&row).unwrap();
         let candidates=BTreeMap::from([(public.reference.clone(),public.clone()),(topic.reference.clone(),topic.clone())]);
         assert_eq!(shortlist_refs(&json!({"refs":["mission:999","topic:301","public:999","topic:666"]}),&candidates),vec!["topic:301","public:999"]);
-        let selected=resolve_candidate(&meta,&public,&[row.clone()],true).unwrap();
+        let selected=resolve_candidate(&meta,&public,&[row.clone()]).unwrap();
         assert_eq!((selected.topic_id,selected.mission_id),(Some(301),Some(901)));
-        let regular=resolve_candidate(&meta,&topic,&[row.clone()],true).unwrap();
+        let regular=resolve_candidate(&meta,&topic,&[row.clone()]).unwrap();
         assert_eq!((regular.topic_id,regular.mission_id),(Some(301),None));
-        assert!(resolve_candidate(&meta,&public,&[row.clone(),row.clone()],true).is_none());
-        assert!(resolve_candidate(&meta,&public,&[json!({"topic_id":301,"topic_name":"魔兽世界活动","act_protocol":"允许转载作品参与"})],true).is_none());
-        assert!(resolve_candidate(&meta,&public,&[json!({"topic_id":301,"mission_id":901,"topic_name":"魔兽世界活动","act_protocol":"仅限原创，不允许转载"})],true).is_none());
+        assert!(resolve_candidate(&meta,&public,&[row.clone(),row.clone()]).is_none());
+        assert!(resolve_candidate(&meta,&public,&[json!({"topic_id":301,"topic_name":"魔兽世界活动","act_protocol":"允许转载作品参与"})]).is_none());
+        assert!(resolve_candidate(&meta,&public,&[json!({"topic_id":301,"mission_id":901,"topic_name":"魔兽世界活动","act_protocol":"仅限原创，不允许转载"})]).is_none());
         let mut restricted=public.clone();restricted.description="需要报名审核".into();
-        assert!(resolve_candidate(&meta,&restricted,&[row],true).is_none());
+        assert!(resolve_candidate(&meta,&restricted,&[row]).is_none());
         assert!(active_public(&json!({"id":999,"name":"魔兽世界活动","state":1,"stime":100,"etime":200}),201).is_none());
         assert!(relevant_public("魔兽世界谁是恰饭王","魔兽世界新版本"));
         assert!(!relevant_public("有奖活动","游戏视频 有奖活动"));
+    }
+    #[test]
+    fn repost_permission_depends_on_effective_archive_copyright(){
+        let mut meta=metadata();meta.topic_id=None;meta.mission_id=None;
+        let public=active_public(&json!({"id":999,"name":"魔兽世界活动","state":1,"stime":100,"etime":200}),150).unwrap();
+        let row=json!({"topic_id":301,"mission_id":901,"topic_name":"魔兽世界活动","act_protocol":"面向所有符合活动要求的视频创作者"});
+        assert_eq!(mapping_status(&[row.clone()],""),"repost_permission_unverified");
+        assert!(resolve_candidate(&meta,&public,&[row.clone()]).is_none());
+        meta.copyright=1;meta.source.clear();
+        let selected=resolve_candidate(&meta,&public,&[row.clone()]).unwrap();
+        assert_eq!(selected.copyright,1);
+        assert_eq!(selected.mission_id,Some(901));
+        verify_creator_result(&selected,&json!([row.clone()])).unwrap();
+        for rules in ["仅限原创作品，符合活动条件才能投稿","需要报名审核，面向全部创作者"]{
+            let mut restricted=row.clone();restricted["act_protocol"]=json!(rules);
+            assert!(resolve_candidate(&meta,&public,&[restricted.clone()]).is_none());
+            assert!(verify_creator_result(&selected,&json!([restricted])).is_err());
+        }
     }
     fn metadata() -> ArchiveMeta {
         serde_json::from_value(json!({
