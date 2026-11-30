@@ -58,7 +58,7 @@ def main(argv: list[str]) -> int:
         manifest.write_text(json.dumps(record), encoding="utf-8")
         print(json.dumps(record))
         return 0
-    if mode == "--resume":
+    if mode in ("--resume", "--recover"):
         record = json.loads(manifest.read_text(encoding="utf-8"))
         record["status"] = "queued"
         manifest.write_text(json.dumps(record), encoding="utf-8")

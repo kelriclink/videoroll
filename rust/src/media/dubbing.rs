@@ -1061,9 +1061,17 @@ pub async fn process(
     match status {
         "succeeded" => state,
         "queued" | "paused" => run_monitored(config, db, job, runtime, &id, registry).await?,
-        "failed" => {
-            command(config, runtime, &bridge_args("--resume", &id)).await?;
-            run_monitored(config, db, job, runtime, &id, registry).await?
+        "failed" | "running" => {
+            active_lease(db, job).await?;
+            let recovered = tokio::time::timeout(
+                Duration::from_secs(30),
+                command(config, runtime, &bridge_args("--recover", &id)),
+            ).await.map_err(|_| AppError::Unavailable("YouDub recovery probe timed out".into()))??;
+            match recovered["status"].as_str() {
+                Some("succeeded") => recovered,
+                Some("queued" | "paused") => run_monitored(config, db, job, runtime, &id, registry).await?,
+                _ => return Err(AppError::Conflict("YouDub recovery did not establish an idle resumable task".into())),
+            }
         }
         other => {
             return Err(AppError::Unavailable(format!(

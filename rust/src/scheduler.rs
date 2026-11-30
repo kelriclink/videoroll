@@ -987,6 +987,35 @@ impl Scheduler {
         }
         Ok(count)
     }
+    /// Release expired subtitle leases even if every execution slot is busy.
+    /// Fence the original operation and its UI projection in one transaction.
+    pub async fn requeue_expired_subtitles(&self) -> AppResult<u64> {
+        let mut tx = self.db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
+            .execute(&mut *tx).await?;
+        let count = sqlx::query_scalar::<_, i64>(
+            "WITH candidates AS (
+                SELECT j.id,j.operation_key FROM operation_inbox j
+                JOIN pipeline_runs w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
+                WHERE j.runtime_engine='rust-v2' AND j.stage='subtitle' AND j.status='running'
+                  AND j.lease_until<=clock_timestamp() AND j.attempt_count<j.max_attempts
+                  AND w.state='running' AND w.generation=j.generation AND w.current_stage=j.stage
+                  AND t.runtime_owner='rust' AND t.status<>'canceled'
+                ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE OF j SKIP LOCKED
+             ), reset AS (
+                UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_until=NULL,
+                    available_at=now(),updated_at=now()
+                FROM candidates c WHERE j.id=c.id RETURNING j.id,j.operation_key
+             ), mirrored AS (
+                UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,
+                    heartbeat_at=NULL,updated_at=now()
+                FROM reset r WHERE s.id=r.id AND s.operation_key=r.operation_key
+                AND s.status='running' RETURNING s.id
+             ) SELECT count(*) FROM reset"
+        ).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(count as u64)
+    }
     /// A crashed worker consumes its claimed attempt, just like a normal
     /// stage failure. Terminalize only the current reversible stage after
     /// the last lease expired; paused/canceled/older generations are untouched.
@@ -1067,6 +1096,13 @@ impl Scheduler {
         .await?;
         let max_downloads =
             crate::subtitle_queue_v1::read_concurrency(&raw_limit.unwrap_or(Value::Null));
+        let stage_limit = |key: &str, default: i64| {
+            std::env::var(key).ok().and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(default).clamp(1, 32)
+        };
+        let subtitle_limit = stage_limit("VIDEOROLL_V2_SUBTITLE_SLOTS", 3);
+        let render_limit = stage_limit("VIDEOROLL_V2_RENDER_SLOTS", 1);
+        let publish_limit = stage_limit("VIDEOROLL_V2_PUBLISH_SLOTS", 1);
         let row = sqlx::query(
             r#"WITH next AS (
                 SELECT j.id FROM vr2_jobs j
@@ -1105,7 +1141,27 @@ impl Scheduler {
                           AND op.status='processing' AND op.lease_until>now())
                     ) < $3
                   )
-                ORDER BY t.priority DESC, j.available_at, j.created_at
+                  AND (j.stage NOT IN ('subtitle','render','publish') OR
+                    (SELECT count(*) FROM vr2_jobs x
+                     JOIN vr2_workflows f ON f.id=x.workflow_id
+                     JOIN tasks owner ON owner.id=x.task_id
+                     WHERE x.stage=j.stage AND x.id<>j.id
+                     AND x.state='running' AND x.lease_until>clock_timestamp()
+                     AND f.state='running' AND f.generation=x.generation
+                     AND f.current_stage=x.stage AND owner.runtime_owner='rust'
+                     AND owner.status<>'canceled'::task_status)
+                    < CASE j.stage WHEN 'subtitle' THEN $7::bigint WHEN 'render' THEN $8::bigint ELSE $9::bigint END)
+                -- A bounded duration penalty favors shorter pending dubbing jobs;
+                -- it cannot indefinitely defer long jobs or preempt a live run.
+                ORDER BY t.priority DESC,
+                  j.available_at + CASE WHEN j.stage='dubbing' THEN
+                    LEAST(interval '30 minutes', GREATEST(interval '0 seconds',
+                      COALESCE((SELECT a.duration_ms FROM assets a
+                        WHERE a.task_id=j.task_id AND a.kind='video_raw'::asset_kind
+                        ORDER BY a.created_at DESC,a.id DESC LIMIT 1),0)::double precision
+                      * interval '1 millisecond'))
+                    ELSE interval '0 seconds' END,
+                  j.created_at,j.id
                 FOR UPDATE OF j SKIP LOCKED LIMIT 1
             ) UPDATE vr2_jobs j SET state='running',lease_token=$1,
                 lease_until=clock_timestamp()+($2 * interval '1 second'),
@@ -1121,6 +1177,9 @@ impl Scheduler {
         .bind(scope.map(|s| s.0))
         .bind(scope.map(|s| s.1))
         .bind(echo_paused)
+        .bind(subtitle_limit)
+        .bind(render_limit)
+        .bind(publish_limit)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;

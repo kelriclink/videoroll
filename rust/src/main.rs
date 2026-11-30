@@ -251,6 +251,14 @@ async fn main() -> anyhow::Result<()> {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
+                    match trace_scheduler.requeue_expired_subtitles().await {
+                        Ok(n) if n > 0 => tracing::info!(requeued=n,"expired subtitle leases returned to queue"),
+                        Ok(_) => {},
+                        Err(error) => tracing::warn!(%error,"expired subtitle requeue unavailable"),
+                    }
+                    if let Err(error) = trace_scheduler.reconcile_exhausted_jobs().await {
+                        tracing::warn!(%error,"expired stage recovery unavailable");
+                    }
                     if let Err(error) = trace_scheduler.reconcile_translation_traces().await {
                         tracing::warn!(%error,"translation trace recovery unavailable");
                     }

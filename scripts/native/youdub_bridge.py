@@ -8,6 +8,7 @@ Does not implement any replacement TTS or alignment algorithm.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -179,6 +180,13 @@ def status(task_id: str) -> dict:
 
 
 def run(task_id: str) -> dict:
+    # A resident or on-demand runner owns this lock for its whole execution.
+    with (RUNTIME / ".native-pipeline.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return run_locked(task_id)
+
+
+def run_locked(task_id: str) -> dict:
     _, _, pipeline = load_upstream()
     current = status(task_id)
     if current["status"] not in ("queued", "paused"):
@@ -219,6 +227,33 @@ def interrupt(task_id: str) -> dict:
     database.update_task(task_id, status='failed',
                          error_message='Interrupted by VideoRoll controller')
     return status(task_id)
+
+
+def recover(task_id: str) -> dict:
+    # Rust already owns the GPU admission lock and its fenced job lease.
+    # Never rewrite a running pipeline's state while native execution exists.
+    with (RUNTIME / ".native-pipeline.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if RESIDENT_SOCKET.exists():
+            # The resident server is single threaded: a ping reply establishes
+            # that it is idle, including compatibility with pre-lock versions.
+            try:
+                resident_request("ping", timeout=2)
+            except (ConnectionRefusedError, FileNotFoundError):
+                # A service restart can leave its Unix socket behind. Never
+                # interpret a timeout (busy resident) as a dead runner.
+                pid_file = RUNTIME / "voxcpm-resident.pid"
+                if pid_file.exists():
+                    pid = int(pid_file.read_text().strip())
+                    if pid < 2 or Path(f"/proc/{pid}").exists():
+                        raise RuntimeError("Resident process still exists; recovery deferred")
+        prior = status(task_id)
+        if prior["status"] == "running":
+            interrupt(task_id)
+            return resume(task_id)
+        if prior["status"] == "failed":
+            return resume(task_id)
+        return prior
 
 
 RESIDENT_SOCKET = RUNTIME / "voxcpm-resident.sock"
@@ -313,7 +348,7 @@ def serve_resident() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    for value in ("prepare", "create", "run", "status", "resume", "interrupt", "serve"):
+    for value in ("prepare", "create", "run", "status", "resume", "interrupt", "recover", "serve"):
         mode.add_argument("--" + value, action="store_true")
     parser.add_argument("--audio-only", action="store_true")
     parser.add_argument("--video", type=Path)
@@ -346,6 +381,8 @@ def main() -> None:
         result = resume(a.task_id)
     elif a.interrupt:
         result = interrupt(a.task_id)
+    elif a.recover:
+        result = recover(a.task_id)
     else:
         if os.getenv("VIDEOROLL_YOUDUB_RESIDENT", "0") == "1":
             result = resident_request("run", a.task_id, timeout=3)

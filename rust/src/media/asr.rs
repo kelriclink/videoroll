@@ -1774,6 +1774,18 @@ async fn translation_chat(
     }
     unreachable!("bounded translation fallback")
 }
+// Log a bounded category instead of upstream bodies or prompt contents.
+fn translation_shrink_reason(error: &AppError) -> &'static str {
+    match error {
+        AppError::Upstream(e) if e.is_timeout() => "timeout",
+        AppError::Upstream(e) if e.is_connect() => "connection",
+        AppError::Upstream(_) => "transport",
+        AppError::Unavailable(s) if s.contains("context budget") => "context_budget",
+        AppError::Unavailable(s) if s.contains(" HTTP ") => "upstream_http",
+        AppError::Unavailable(_) => "response_format_or_mapping",
+        _ => "other",
+    }
+}
 fn can_shrink_translation(error: &AppError) -> bool {
     match error {
         AppError::Upstream(e) => e.is_timeout() || e.is_connect() || e.is_request() || e.is_body(),
@@ -1926,6 +1938,24 @@ async fn translate_batch(
     enable_summary: bool,
     checkpoint: Option<(&Path, &str)>,
 ) -> AppResult<(Vec<String>, Value, String)> {
+    let mut width = batch.len().max(1);
+    translate_batch_adaptive(db, job, client, provider, profile, batch,
+        research_context, batch_context, enable_summary, checkpoint, &mut width).await
+}
+
+async fn translate_batch_adaptive(
+    db: &Database,
+    job: &WorkItem,
+    client: &Client,
+    provider: &crate::providers::TranslationProvider,
+    profile: &SubtitleProfile,
+    batch: &[SubtitleCue],
+    research_context: &str,
+    batch_context: Option<&Value>,
+    enable_summary: bool,
+    checkpoint: Option<(&Path, &str)>,
+    preferred_width: &mut usize,
+) -> AppResult<(Vec<String>, Value, String)> {
     let mut partial = PartialTranslation {
         // Older partial files may contain context from incomplete responses.
         revision: 2,
@@ -1955,7 +1985,12 @@ async fn translate_batch(
     let mut pending = std::collections::VecDeque::from(missing_runs(&partial.rows, 0, batch.len()));
     // Bounded binary subdivision plus one targeted repair per attempted subset.
     let mut remaining = batch.len().saturating_mul(4).max(1);
-    while let Some((start, end)) = pending.pop_front() {
+    while let Some((start, mut end)) = pending.pop_front() {
+        let capped = start.saturating_add((*preferred_width).max(1)).min(end);
+        if capped < end {
+            pending.push_front((capped, end));
+            end = capped;
+        }
         if remaining == 0 {
             return Err(AppError::Unavailable(
                 "translation subdivision budget exhausted".into(),
@@ -1980,9 +2015,10 @@ async fn translate_batch(
             Ok(v) => v,
             Err(e) if end - start > 1 && can_shrink_translation(&e) => {
                 let mid = start + (end - start) / 2;
+                *preferred_width = (*preferred_width).min((mid-start).max(1));
                 pending.push_front((mid, end));
                 pending.push_front((start, mid));
-                tracing::warn!(job_id=%job.id,batch=end-start,"translation batch reduced after recoverable error");
+                tracing::warn!(job_id=%job.id,batch=end-start,next_width=*preferred_width,error_kind=translation_shrink_reason(&e),"translation batch reduced after recoverable error");
                 continue;
             }
             Err(e) => return Err(e),
@@ -3621,6 +3657,9 @@ async fn process_inner(
         translation_scenes = json!({"soft_gap_seconds":scenes.soft,"hard_gap_seconds":scenes.hard,"scenes":scenes.scenes,"batches":batches});
         let context_fingerprint = fingerprint(&json!(&original))?;
         let mut translated = Vec::with_capacity(cues.len());
+        // Preserve scene/checkpoint boundaries while learning a request width
+        // from failures. The next batch does not repeat a known oversized request.
+        let mut preferred_width = width.min(16);
         for (index, (start, end)) in batches.into_iter().enumerate() {
             let batch = &original[start..end];
             let mut context = scenes.context(&original, start, end, &translated);
@@ -3721,7 +3760,8 @@ async fn process_inner(
                     } else if let Some(model) = model.as_ref() {
                         let progress_checkpoint =
                             workspace.join(format!("translation-{index:05}.progress.json"));
-                        let (mut values, update, summary) = translate_batch(
+                        let previous_width = preferred_width;
+                        let (mut values, update, summary) = translate_batch_adaptive(
                             db,
                             job,
                             &client,
@@ -3732,8 +3772,12 @@ async fn process_inner(
                             Some(&context_payload),
                             enable_summary,
                             Some((&progress_checkpoint, &identity)),
+                            &mut preferred_width,
                         )
                         .await?;
+                        if preferred_width == previous_width {
+                            preferred_width = (preferred_width + 1).min(width);
+                        }
                         let issues =
                             crate::media::translation_quality::issues(batch, &values, &constraints);
                         if issues.iter().any(|v| v["type"] != "number_mismatch") {
