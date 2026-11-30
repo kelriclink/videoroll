@@ -508,11 +508,13 @@ async fn scan(State(state): State<AppState>, Path(id): Path<Uuid>) -> AppResult<
     ))
 }
 pub async fn scan_due(config: &Config, db: &Database, scheduler: &Scheduler) -> AppResult<u64> {
+    if Scheduler::queue_paused(db).await? { return Ok(0); }
     let ids=sqlx::query_scalar::<_,Uuid>(
         "SELECT id FROM youtube_sources WHERE enabled=true AND (COALESCE(last_scan_finished_at,last_scan_started_at) IS NULL OR COALESCE(last_scan_finished_at,last_scan_started_at)+scan_interval_minutes*interval '1 minute'<=now()) AND (scan_lock_until IS NULL OR scan_lock_until<now()) ORDER BY COALESCE(last_scan_finished_at,last_scan_started_at,created_at),id"
     ).fetch_all(&db.pool).await?;
     let mut count=0u64;
     for id in ids {
+        if Scheduler::queue_paused(db).await? { break; }
         let Some((token,_))=claim_scan_inner(db,id,false).await? else{continue;};
         match scan_claimed(config,db,scheduler,id,&token,None,None,None).await {
             Ok(_)=>count+=1,

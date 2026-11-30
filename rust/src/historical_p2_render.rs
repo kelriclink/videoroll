@@ -217,6 +217,7 @@ impl Claim {
 }
 async fn claim(db: &Database) -> AppResult<Option<Claim>> {
     let mut tx = db.pool.begin().await?;
+    if crate::scheduler::Scheduler::queue_paused_tx(&mut tx).await? { return Ok(None); }
     // Serialize claims for this bounded local recovery lane; never hold a
     // transaction while FFmpeg runs. Lease renewal is independent of the codec.
     let gate: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(841019327::bigint)")

@@ -408,6 +408,7 @@ async fn claim(
         return Ok(empty());
     }
     let mut tx = s.db.pool.begin().await?;
+    if crate::scheduler::Scheduler::queue_paused_tx(&mut tx).await? { return Ok(empty()); }
     let worker=sqlx::query(
         "SELECT enabled,draining,max_concurrency,status,last_seen_at,capabilities FROM vr2_render_workers WHERE id=$1 FOR UPDATE"
     ).bind(id).fetch_one(&mut *tx).await?;

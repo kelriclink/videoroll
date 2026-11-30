@@ -420,10 +420,13 @@ pub async fn reconcile_expired(db: &Database) -> AppResult<()> {
     Ok(())
 }
 async fn claim(db: &Database) -> AppResult<Option<(SyncRecord, Uuid)>> {
+    let mut tx = db.pool.begin().await?;
+    if crate::scheduler::Scheduler::queue_paused_tx(&mut tx).await? { return Ok(None); }
     let token = Uuid::new_v4();
     let record=sqlx::query_as::<_,SyncRecord>(
         "WITH next AS (SELECT publish_job_id FROM vr2_bilibili_subtitle_syncs WHERE state IN ('pending','retry') AND next_attempt_at<=now() FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE vr2_bilibili_subtitle_syncs s SET state='running',attempts=attempts+1,lease_token=$1,lease_until=now()+interval '5 minutes',updated_at=now() FROM next WHERE s.publish_job_id=next.publish_job_id RETURNING s.publish_job_id,s.task_id,s.workflow_id,s.source_key,s.source_checksum,s.aid,s.bvid,s.expected_parts,s.state,s.submitted,s.attempts,s.next_attempt_at,s.inflight_cid,s.last_error"
-    ).bind(token).fetch_optional(&db.pool).await?;
+    ).bind(token).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
     Ok(record.map(|r| (r, token)))
 }
 

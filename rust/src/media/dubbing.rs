@@ -966,7 +966,7 @@ pub async fn process(
     // The resident Index-Echo service must be sized independently; do not
     // enable it while old YouDub inference still needs the same VRAM.
     let lock_root=config.youdub_runtime.as_deref().unwrap_or(runtime);
-    let _gpu = gpu_slot(lock_root, db, job).await?;
+    let gpu = gpu_slot(lock_root, db, job).await?;
     active_lease(db, job).await?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).await?;
@@ -1085,6 +1085,10 @@ pub async fn process(
             "YouDub did not report completed status".into(),
         ));
     }
+    // The native runner has settled and all subsequent paths are job-owned
+    // artifacts and CPU/VAAPI rendering. Let the next job use the V100 now.
+    // Retain the conservative lock for Index-Echo until its whole job settles.
+    let _echo_gpu = if echo { Some(gpu) } else { drop(gpu); None };
     if let Some(key)=source_pin["tts_segments_key"].as_str(){
         if registry.sha256(key).await?.0!=source_pin["tts_segments_sha256"].as_str().unwrap_or(""){return Err(AppError::Conflict("translated timeline changed during dubbing".into()));}
     }

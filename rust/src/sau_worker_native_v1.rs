@@ -159,6 +159,7 @@ async fn claim(state: &SauState, cfg: &PublishConfig) -> AppResult<Option<Work>>
     let task: Uuid = c.try_get("task_id")?;
     let account: Option<Uuid> = c.try_get("account_id")?;
     let mut tx = state.pool.begin().await?;
+    if crate::scheduler::Scheduler::queue_paused_tx(&mut tx).await? { return Ok(None); }
     // Serialize claims even if a second instance is accidentally pointed
     // at the same DB with a different cookie directory.
     sqlx::query(

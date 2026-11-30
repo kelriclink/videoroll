@@ -389,6 +389,7 @@ fn owned_p1(owner: &Value, aid: i64, recorded_cid: Option<i64>) -> AppResult<boo
 }
 async fn claim(db: &Database) -> AppResult<Option<AppendRecord>> {
     let mut tx = db.pool.begin().await?;
+    if crate::scheduler::Scheduler::queue_paused_tx(&mut tx).await? { return Ok(None); }
     let row = sqlx::query_as::<_, AppendRecord>(&format!(
         "{LOOKUP} WHERE state IN ('queued','uploaded') ORDER BY created_at
          FOR UPDATE SKIP LOCKED LIMIT 1"

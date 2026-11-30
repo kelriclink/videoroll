@@ -425,6 +425,7 @@ fn accepted_state(raw: &str) -> AppResult<&'static str> {
 }
 async fn claim(db: &Database) -> AppResult<Option<SocialIntent>> {
     let mut tx = db.pool.begin().await?;
+    if crate::scheduler::Scheduler::queue_paused_tx(&mut tx).await? { return Ok(None); }
     let record = sqlx::query_as::<_, SocialIntent>(&format!(
         "SELECT {PROJECTION} FROM vr2_social_publish_intents
          WHERE state='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1"

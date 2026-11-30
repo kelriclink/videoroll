@@ -5,6 +5,9 @@ use std::time::Duration;
 use uuid::Uuid;
 use videoroll_v2::{Database, scheduler::Scheduler};
 
+// These tests share the disposable database's admission settings.
+static QUEUE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn simultaneous_worker_claims_respect_download_setting() {
     if std::env::var("VIDEOROLL_V2_TEST_QUEUE_CLAIM")
@@ -21,6 +24,7 @@ async fn simultaneous_worker_claims_respect_download_setting() {
         "refuse scheduler mutation on any other database"
     );
     let db = Database::connect(&uri).await.unwrap();
+    let _serial=QUEUE_TEST_LOCK.lock().await;
     let original: Option<Value> = sqlx::query_scalar(
         "SELECT value_json FROM app_settings WHERE key='workflow.youtube_download_concurrency'",
     )
@@ -42,8 +46,8 @@ async fn simultaneous_worker_claims_respect_download_setting() {
         let workflow = Uuid::new_v4();
         let job = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO tasks(id,source_type,source_license,status,priority)
-             VALUES($1,'local','own','created',$2)",
+            "INSERT INTO tasks(id,source_type,source_license,status,priority,retry_count)
+             VALUES($1,'local','own','created',$2,0)",
         )
         .bind(task)
         .bind(idx)
@@ -67,8 +71,8 @@ async fn simultaneous_worker_claims_respect_download_setting() {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state)
-             VALUES($1,$2,$3,'download',1,$4,'pending')",
+            "INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state,payload)
+             VALUES($1,$2,$3,'download',1,$4,'pending','{}'::jsonb)",
         )
         .bind(job)
         .bind(workflow)
@@ -176,4 +180,96 @@ async fn simultaneous_worker_claims_respect_download_setting() {
             .unwrap();
     }
     println!("PASS: simultaneous PostgreSQL leases enforce shared download cap 1→2");
+}
+
+#[tokio::test]
+async fn global_pause_preserves_job_and_attempt_budget() {
+    if std::env::var("VIDEOROLL_V2_TEST_QUEUE_CLAIM").ok().as_deref()!=Some("1") {return;}
+    let uri=std::env::var("DATABASE_URL").expect("test database URL");
+    assert_eq!(uri.rsplit('/').next(),Some("videoroll_test"),"refuse mutations on production");
+    let db=Database::connect(&uri).await.unwrap();
+    let _serial=QUEUE_TEST_LOCK.lock().await;
+    let scheduler=Scheduler::new(db.clone(),Duration::from_secs(180));
+    // The database is disposable. Establish deterministic admission capacity.
+    sqlx::query("INSERT INTO app_settings(key,value_json,version) VALUES('workflow.youtube_download_concurrency',$1,1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json")
+        .bind(json!({"max_concurrent":2})).execute(&db.pool).await.unwrap();
+    let task=Uuid::new_v4();
+    let flow=Uuid::new_v4();
+    let id=Uuid::new_v4();
+    sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,priority,retry_count) VALUES($1,'local','own','created',100,0)")
+        .bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE tasks SET runtime_owner='rust',runtime_origin='local_upload' WHERE id=$1")
+        .bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage) VALUES($1,$2,1,'running','download')")
+        .bind(flow).bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state,payload) VALUES($1,$2,$3,'download',1,$4,'pending','{}'::jsonb)")
+        .bind(id).bind(flow).bind(task).bind(format!("global-pause-test-{task}")).execute(&db.pool).await.unwrap();
+
+    scheduler.set_queue_paused(true).await.unwrap();
+    assert!(Scheduler::queue_paused(&db).await.unwrap());
+    assert!(scheduler.claim_scoped(Some((task,flow))).await.unwrap().is_none());
+    // A fresh scheduler instance must see the same persistent state.
+    let scheduler=Scheduler::new(db.clone(),Duration::from_secs(180));
+    assert!(scheduler.claim_scoped(Some((task,flow))).await.unwrap().is_none());
+    scheduler.set_queue_paused(false).await.unwrap();
+    let first=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+    assert_eq!(first.id,id);
+    scheduler.set_queue_paused(true).await.unwrap();
+    scheduler.suspend_claim(&first).await.unwrap();
+    assert!(scheduler.claim_scoped(Some((task,flow))).await.unwrap().is_none());
+    assert!(scheduler.suspend_claim(&first).await.is_err(),"old lease must not suspend twice");
+    scheduler.set_queue_paused(false).await.unwrap();
+    let second=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+    assert_eq!(second.id,first.id);
+    assert_eq!(second.workflow_id,first.workflow_id);
+    assert_eq!(second.generation,first.generation);
+    assert_eq!(second.attempts,first.attempts);
+    assert_ne!(second.lease_token,first.lease_token);
+    assert!(scheduler.suspend_claim(&first).await.is_err(),"stale lease must not alter resumed job");
+    sqlx::query("DELETE FROM workflow_events WHERE workflow_id=$1").bind(flow).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM vr2_jobs WHERE task_id=$1").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM vr2_workflows WHERE task_id=$1").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE tasks SET runtime_owner='python',runtime_origin=NULL WHERE id=$1").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM tasks WHERE id=$1").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM app_settings WHERE key IN ('workflow.global_pause','workflow.youtube_download_concurrency')").execute(&db.pool).await.unwrap();
+    println!("PASS: durable global pause, fenced resume, unchanged job/generation/attempts");
+}
+
+#[tokio::test]
+async fn dubbing_pipeline_cap() {
+    if std::env::var("VIDEOROLL_V2_TEST_QUEUE_CLAIM").ok().as_deref()!=Some("1") {return;}
+    let uri=std::env::var("DATABASE_URL").expect("test database URL");
+    assert_eq!(uri.rsplit('/').next(),Some("videoroll_test"));
+    let _serial=QUEUE_TEST_LOCK.lock().await;
+    let db=Database::connect(&uri).await.unwrap();
+    let s=Scheduler::new(db.clone(),Duration::from_secs(180));
+    let expected=std::env::var("VIDEOROLL_V2_DUBBING_SLOTS").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(1).clamp(1,2);
+    let mut ids=Vec::new();
+    for i in 0..3 {
+        let task=Uuid::new_v4();
+        let flow=Uuid::new_v4();
+        sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,priority,retry_count) VALUES($1,'local','own','created',100,0)")
+            .bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE tasks SET runtime_owner='rust',runtime_origin='local_upload' WHERE id=$1")
+            .bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration) VALUES($1,$2,1,'running','dubbing',$3)")
+            .bind(flow).bind(task).bind(json!({"auto_dub_p2":true})).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state,payload) VALUES($1,$2,$3,'dubbing',1,$4,'pending','{}'::jsonb)")
+            .bind(Uuid::new_v4()).bind(flow).bind(task).bind(format!("dub-cap-{i}-{task}")).execute(&db.pool).await.unwrap();
+        ids.push(task);
+    }
+    let mut handles=Vec::new();
+    for _ in 0..6 {
+        let s=s.clone();
+        handles.push(tokio::spawn(async move {s.claim().await.unwrap()}));
+    }
+    let mut claimed=0;
+    for h in handles {if h.await.unwrap().is_some(){claimed+=1;}}
+    assert_eq!(claimed,expected,"dubbing pipeline cap");
+    sqlx::query("DELETE FROM workflow_events WHERE workflow_id IN (SELECT id FROM vr2_workflows WHERE task_id=ANY($1))").bind(&ids).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM vr2_jobs WHERE task_id=ANY($1)").bind(&ids).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM vr2_workflows WHERE task_id=ANY($1)").bind(&ids).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE tasks SET runtime_owner='python',runtime_origin=NULL WHERE id=ANY($1)").bind(&ids).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM tasks WHERE id=ANY($1)").bind(&ids).execute(&db.pool).await.unwrap();
+    println!("PASS: concurrent dubbing admissions capped at {expected}");
 }

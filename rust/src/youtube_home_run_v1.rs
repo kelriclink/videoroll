@@ -418,6 +418,7 @@ pub(crate) async fn run(State(state): State<AppState>) -> AppResult<Json<Value>>
 /// restart. No side effects when disabled, not yet due, or another runtime owns
 /// the original Python lease.
 pub async fn run_due(state: &AppState) -> AppResult<bool> {
+    if crate::scheduler::Scheduler::queue_paused(&state.db).await? { return Ok(false); }
     let executed = run_inner(state, false).await?.is_some();
     Ok(executed)
 }

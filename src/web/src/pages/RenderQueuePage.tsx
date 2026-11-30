@@ -29,6 +29,8 @@ type TaskQueueItem = {
 type TaskQueue = {
   settings: {
     scheduler: "hatchet" | "rust-v2";
+    paused?: boolean;
+    dubbing_slots?: number;
     subtitle_worker_slots: number;
     download_concurrency: number;
     active_downloads: number;
@@ -109,6 +111,9 @@ export default function RenderQueuePage() {
   const [error, setError] = useState<string | null>(null);
   const [downloadConcurrency, setDownloadConcurrency] = useState<number>(2);
   const [saving, setSaving] = useState(false);
+  const [pauseSaving, setPauseSaving] = useState(false);
+  const [pauseError, setPauseError] = useState<string | null>(null);
+  const paused = queue?.settings.paused === true;
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const queueRef = useRef<TaskQueue | null>(null);
   const downloadInputDirtyRef = useRef(false);
@@ -143,6 +148,24 @@ export default function RenderQueuePage() {
     }
   }, []);
 
+  const togglePause = useCallback(async () => {
+    if (!queueRef.current || pauseSaving) return;
+    setPauseSaving(true);
+    setPauseError(null);
+    try {
+      await fetchJson(`${ORCHESTRATOR_URL}/subtitle/task_queue/pause`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paused: !queueRef.current.settings.paused }),
+      });
+      await refresh();
+    } catch (e: unknown) {
+      setPauseError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPauseSaving(false);
+    }
+  }, [pauseSaving, refresh]);
+
   const saveDownloadConcurrency = useCallback(async () => {
     const value = Math.trunc(downloadConcurrency);
     if (!Number.isFinite(value) || value < 1 || value > 16) {
@@ -170,6 +193,8 @@ export default function RenderQueuePage() {
   useEffect(() => {
     void refresh();
     void refreshBroker();
+    const timer = window.setInterval(() => { void refresh(); }, 5000);
+    return () => window.clearInterval(timer);
   }, [refresh, refreshBroker]);
 
   const scheduleRefresh = useCallback(() => {
@@ -249,8 +274,17 @@ export default function RenderQueuePage() {
       <PageHeader
         title="处理队列"
         description="查看正在执行和等待处理的业务阶段。底层调度器、作业 ID 与原始错误放在技术详情中。"
-        actions={<Button onClick={() => { void refresh(); void refreshBroker(); }}>刷新</Button>}
+        actions={<div className="flex flex-wrap gap-2">
+          <Button tone="primary" disabled={!queue || pauseSaving} onClick={() => { void togglePause(); }}>
+            {pauseSaving ? "正在保存…" : paused ? "恢复全部任务" : "暂停全部任务"}
+          </Button>
+          <Button onClick={() => { void refresh(); void refreshBroker(); }}>刷新</Button>
+        </div>}
       />
+      {pauseError ? <InlineNotice title="暂停状态未能更新" tone="danger">{pauseError}</InlineNotice> : null}
+      {paused ? <InlineNotice title={queue?.running_count ? "正在安全暂停处理队列" : "处理队列已暂停"} tone="info">
+        不再领取新任务。可恢复任务保留原工作流及断点，已开始的外部投稿或远程执行安全结算后停止。点击“恢复全部任务”继续。
+      </InlineNotice> : null}
 
       {error ? (
         <InlineNotice title="处理队列未能刷新" tone="danger">
@@ -269,7 +303,7 @@ export default function RenderQueuePage() {
           <Metric label="等待下载" value={queue?.settings.pending_downloads ?? 0} />
           <button type="button" aria-pressed={dubbingOnly} onClick={toggleDubbing} className={`rounded-lg border p-3 text-left transition-colors ${dubbingOnly ? "border-sky-600 bg-sky-50 dark:bg-sky-950" : "hover:border-sky-500"}`}>
             <Metric label="中文配音（点击查看）" value={queue ? dubbingTasks.length : "—"} />
-            <span className="text-xs text-slate-500">运行 {dubbingTasks.filter(t => t.state === "running").length} · 等待 {dubbingTasks.filter(t => t.state === "queued").length}</span>
+            <span className="text-xs text-slate-500">运行 {dubbingTasks.filter(t => t.state === "running").length} / {queue?.settings.dubbing_slots ?? 1} · 等待 {dubbingTasks.filter(t => t.state === "queued").length}</span>
           </button>
         </div>
         <div className="mt-5 flex flex-wrap items-end gap-3 border-t border-slate-200 pt-4 text-sm dark:border-slate-800">
@@ -342,7 +376,7 @@ export default function RenderQueuePage() {
                 <div key={t.task_id} className="min-w-0 space-y-2 rounded-lg border border-slate-200 p-3 text-sm">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-medium">{priorityLabel(t.priority)}</span>
-                    <span className="text-xs">{queueStateLabel(t.state)}</span>
+                    <span className="text-xs">{paused && t.state === "queued" ? "全局暂停" : queueStateLabel(t.state)}</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span>{queueStageLabel(t.stage)}</span><span className="font-mono">{t.progress}%</span>
@@ -384,7 +418,7 @@ export default function RenderQueuePage() {
                 {visibleTasks.map((t) => (
                   <tr key={t.task_id} className="border-t">
                     <td className="py-2 pr-3 text-xs" title={`VideoRoll priority=${t.priority}`}>{priorityLabel(t.priority)}</td>
-                    <td className="py-2 pr-3 text-xs">{queueStateLabel(t.state)}</td>
+                    <td className="py-2 pr-3 text-xs">{paused && t.state === "queued" ? "全局暂停" : queueStateLabel(t.state)}</td>
                     <td className="py-2 pr-3 text-xs">{queueStageLabel(t.stage)}</td>
                     <td className="py-2 pr-3 font-mono text-xs">{t.progress}%</td>
                     <td className="py-2 pr-3 text-xs whitespace-nowrap">{elapsedLabel(t.stage_elapsed_seconds)}</td>

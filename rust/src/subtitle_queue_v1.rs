@@ -77,6 +77,8 @@ pub(crate) async fn settings_snapshot(state: &AppState) -> AppResult<Value> {
     // The native API remains native even when no job is queued.
     Ok(json!({
         "scheduler":"rust-v2",
+        "paused":crate::scheduler::Scheduler::queue_paused(&state.db).await?,
+        "dubbing_slots":std::env::var("VIDEOROLL_V2_DUBBING_SLOTS").ok().and_then(|v|v.parse::<i64>().ok()).unwrap_or(1).clamp(1,2),
         "subtitle_worker_slots":state.config.worker_count,
         "download_concurrency":concurrency,
         "active_downloads":legacy_active+v2_active,
@@ -397,9 +399,9 @@ async fn queue_get(
         'task_status',t.status::text,'priority',t.priority,
         'state',CASE WHEN j.state='awaiting' OR (j.state='running' AND j.lease_until>now()) THEN 'running' ELSE 'queued' END,
         'stage',CASE WHEN j.state='awaiting' OR (j.state='running' AND j.lease_until>now()) THEN 'dubbing' ELSE 'waiting_dubbing' END,
-        'progress',CASE WHEN j.state='running' AND j.lease_until>now() AND jsonb_typeof(j.result#>'{dubbing_progress,progress}')='number' THEN LEAST(99,GREATEST(0,(j.result#>>'{dubbing_progress,progress}')::int)) ELSE 0 END,
+        'progress',CASE WHEN jsonb_typeof(j.result#>'{dubbing_progress,progress}')='number' THEN LEAST(99,GREATEST(0,(j.result#>>'{dubbing_progress,progress}')::int)) ELSE 0 END,
         'attempt',j.attempts,'max_attempts',j.max_attempts,
-        'dubbing_progress',CASE WHEN j.state='running' AND j.lease_until>now() THEN j.result->'dubbing_progress' ELSE NULL END,
+        'dubbing_progress',j.result->'dubbing_progress',
         'stage_elapsed_seconds',GREATEST(0,EXTRACT(EPOCH FROM now()-j.created_at)::bigint),
         'error_message',j.last_error,'created_at',j.created_at,'updated_at',j.updated_at)
         FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
@@ -481,8 +483,16 @@ pub(crate) async fn broker_snapshot(state: &AppState) -> AppResult<Value> {
 async fn queue_broker(State(state): State<AppState>) -> AppResult<Json<Value>> {
     Ok(Json(broker_snapshot(&state).await?))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueuePauseUpdate { paused: bool }
+async fn queue_pause_put(State(state): State<AppState>, Json(payload): Json<QueuePauseUpdate>) -> AppResult<Json<Value>> {
+    state.scheduler.set_queue_paused(payload.paused).await?;
+    Ok(Json(json!({"paused":crate::scheduler::Scheduler::queue_paused(&state.db).await?})))
+}
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/subtitle/task_queue/pause",axum::routing::put(queue_pause_put))
         .route("/subtitle/task_queue", get(queue_get))
         .route(
             "/subtitle/task_queue/settings",

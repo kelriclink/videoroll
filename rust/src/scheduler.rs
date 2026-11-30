@@ -43,6 +43,60 @@ impl Scheduler {
     pub async fn reconcile_translation_traces(&self) -> AppResult<u64> {
         crate::media::translation_trace::reap(&self.db).await
     }
+    /// Global execution gate is stored in PostgreSQL, not process memory.
+    pub async fn queue_paused(db: &Database) -> AppResult<bool> {
+        Ok(sqlx::query_scalar("SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings WHERE key='workflow.global_pause'),false)")
+            .fetch_one(&db.pool).await?)
+    }
+    /// Other durable consumers share the main scheduler's admission fence.
+    pub async fn queue_paused_tx(tx: &mut Transaction<'_, Postgres>) -> AppResult<bool> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
+            .execute(&mut **tx).await?;
+        Ok(sqlx::query_scalar("SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings WHERE key='workflow.global_pause'),false)")
+            .fetch_one(&mut **tx).await?)
+    }
+    pub async fn set_queue_paused(&self, paused: bool) -> AppResult<()> {
+        let mut tx = self.db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO app_settings(key,value_json,version) VALUES('workflow.global_pause',jsonb_build_object('paused',$1::boolean),1)
+            ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=app_settings.version+1,updated_at=now()
+            WHERE app_settings.value_json IS DISTINCT FROM EXCLUDED.value_json")
+            .bind(paused).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Release only the exact lease stopped by a cooperative global pause.
+    /// Preserve the workflow, job identity, artifacts, progress and retry budget.
+    pub async fn suspend_claim(&self, item: &WorkItem) -> AppResult<()> {
+        if !matches!(item.stage, Stage::Download | Stage::Subtitle | Stage::Render | Stage::Dubbing) {
+            return Err(AppError::Conflict("stage cannot be interrupted by global pause".into()));
+        }
+        let mut tx = self.db.pool.begin().await?;
+        sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE")
+            .bind(item.task_id).fetch_one(&mut *tx).await?;
+        sqlx::query("SELECT id FROM pipeline_runs WHERE id=$1 FOR UPDATE")
+            .bind(item.workflow_id).fetch_one(&mut *tx).await?;
+        let changed=sqlx::query("UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL,
+            attempt_count=GREATEST(0,attempt_count-1),available_at=now(),updated_at=now()
+            FROM pipeline_runs w,tasks t WHERE j.id=$1 AND j.lease_token=$2 AND j.status='running'
+            AND j.runtime_engine='rust-v2' AND j.workflow_id=$3 AND j.generation=$4 AND j.task_id=$5 AND j.stage=$6
+            AND w.id=j.workflow_id AND w.generation=j.generation AND w.state='running'
+            AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.request_json->'parallel_youdub'='true'::jsonb OR w.request_json->'parallel_echo'='true'::jsonb)))
+            AND w.engine='rust-v2' AND t.id=j.task_id AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status")
+            .bind(item.id).bind(item.lease_token).bind(item.workflow_id).bind(item.generation).bind(item.task_id).bind(item.stage.as_str())
+            .execute(&mut *tx).await?.rows_affected();
+        if changed!=1 {return Err(AppError::Conflict("pause lease no longer owned".into()))}
+        if item.stage==Stage::Subtitle {
+            sqlx::query("UPDATE subtitle_jobs SET status='queued',lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now()
+                WHERE id=$1 AND operation_key=$2 AND status::text='running'")
+                .bind(item.id).bind(&item.operation_key).execute(&mut *tx).await?;
+        }
+        Self::event(&mut tx,item.workflow_id,Some(item.id),"job.global_paused",json!({"stage":item.stage})).await?;
+        tx.commit().await?;
+        Ok(())
+    }
     fn lease_seconds(&self) -> i64 {
         self.lease.as_secs().clamp(30, 3600) as i64
     }
@@ -1081,6 +1135,12 @@ impl Scheduler {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
             .execute(&mut *tx)
             .await?;
+        let paused:bool=sqlx::query_scalar("SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings WHERE key='workflow.global_pause'),false)")
+            .fetch_one(&mut *tx).await?;
+        if paused {
+            tx.commit().await?;
+            return Ok(None);
+        }
         if echo && ready {
             sqlx::query("UPDATE app_settings SET value_json=jsonb_build_object('state','running'),updated_at=now() WHERE key=$1 AND value_json=$2")
                 .bind(crate::youdub_control_v1::ECHO_GATE).bind(starting).execute(&mut *tx).await?;
@@ -1103,6 +1163,8 @@ impl Scheduler {
         let subtitle_limit = stage_limit("VIDEOROLL_V2_SUBTITLE_SLOTS", 3);
         let render_limit = stage_limit("VIDEOROLL_V2_RENDER_SLOTS", 1);
         let publish_limit = stage_limit("VIDEOROLL_V2_PUBLISH_SLOTS", 1);
+        // Pipeline concurrency is distinct from the single native GPU lock.
+        let dubbing_limit = stage_limit("VIDEOROLL_V2_DUBBING_SLOTS", 1).min(2);
         let row = sqlx::query(
             r#"WITH next AS (
                 SELECT j.id FROM vr2_jobs j
@@ -1116,7 +1178,7 @@ impl Scheduler {
                     CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN (w.configuration->>'auto_dub_p2')::boolean END,
                     (SELECT value_json->'auto_dub_p2'='true'::jsonb FROM app_settings WHERE key='subtitle.auto_profile'),false)
                     OR EXISTS(SELECT 1 FROM vr2_jobs sj WHERE sj.workflow_id=w.id AND sj.stage='subtitle' AND sj.state='succeeded' AND sj.result->'no_speech'='true'::jsonb)
-                    OR NOT EXISTS(SELECT 1 FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id))
+                    OR (SELECT count(*) FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id)<$10::bigint)
                   AND (NOT $6::bool OR j.stage<>'dubbing' OR NOT COALESCE(
                     CASE WHEN jsonb_typeof(w.configuration#>'{dubbing,enabled}')='boolean' THEN (w.configuration#>>'{dubbing,enabled}')::boolean END,
                     CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN (w.configuration->>'auto_dub_p2')::boolean END,
@@ -1180,6 +1242,7 @@ impl Scheduler {
         .bind(subtitle_limit)
         .bind(render_limit)
         .bind(publish_limit)
+        .bind(dubbing_limit)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;

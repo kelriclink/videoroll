@@ -419,10 +419,23 @@ impl Executor {
                     // The heartbeat may wait on a row lock held by the stage.
                     // Poll both futures concurrently; awaiting inside the tick
                     // branch would suspend the transaction that must release it.
+                    // Remote handoffs and publication must settle rather than
+                    // be canceled after the remote side may have accepted work.
+                    let interruptible = matches!(job.stage,Stage::Download | Stage::Subtitle | Stage::Render | Stage::Dubbing)
+                        && !self.config.remote_renderer_enabled && self.config.worker_gateway.is_none();
+                    let mut suspended = false;
                     let outcome = drive_stage(&mut future, async {
-                        let mut tick = interval(Duration::from_secs(30));
+                        let mut tick = interval(Duration::from_secs(5));
+                        let mut last_heartbeat = None;
                         loop {
                             tick.tick().await;
+                            if interruptible && Scheduler::queue_paused(&self.db).await.unwrap_or(false) {
+                                suspended = true;
+                                return Err(AppError::Conflict("global queue paused".into()));
+                            }
+                            let now=tokio::time::Instant::now();
+                            if last_heartbeat.is_some_and(|t| now-t<Duration::from_secs(30)) {continue;}
+                            last_heartbeat=Some(now);
                             match self.scheduler.heartbeat(&job).await {
                                 Ok(true) => {},
                                 Ok(false) => return Err(AppError::Conflict("worker lease lost during stage".into())),
@@ -436,6 +449,10 @@ impl Executor {
                         crate::media::translation_trace::interrupt(&self.db, &job).await;
                     }
                     let commit = match outcome {
+                        Err(_) if suspended => {
+                            info!(job_id=%job.id,stage=%job.stage.as_str(),"stage suspended by global queue pause");
+                            self.scheduler.suspend_claim(&job).await
+                        }
                         Ok(result) => self.scheduler.complete(&job, result).await,
                         Err(err) => {
                             error!(job_id=%job.id,error=%err,"stage execution failed");
