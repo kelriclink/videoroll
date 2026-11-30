@@ -320,7 +320,9 @@ async fn build_spec(s: &AppState, exec: &ExecutionInfo, mode: &str) -> AppResult
             srt,
         )
     };
-    let ass=crate::media::ffmpeg::prepared_render_ass(&s.db,&s.storage,task_id,job.id).await?.or(ass);
+    let prepared=crate::media::ffmpeg::prepared_render_ass(&s.db,&s.storage,task_id,job.id).await?;
+    let prepared=if prepared.is_some(){prepared}else{crate::media::ffmpeg::legacy_prepared_render_ass(&s.db,&s.storage,task_id,job.id).await?};
+    let ass=prepared.or(ass);
     if profile.burn_in && ass.is_none() && srt.is_some(){
         return Err(AppError::Conflict("hard subtitle render lacks prepared ASS; restart render stage".into()));
     }

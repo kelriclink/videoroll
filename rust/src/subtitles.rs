@@ -62,7 +62,9 @@ fn format_srt(ms: u64) -> String {
     )
 }
 fn format_ass(ms: u64) -> String {
-    let centis = ms / 10;
+    let whole = ms / 10;
+    let rem = ms % 10;
+    let centis = whole + u64::from(rem > 5 || (rem == 5 && whole % 2 != 0));
     let sec = centis / 100;
     format!(
         "{}:{:02}:{:02}.{:02}",
@@ -200,6 +202,101 @@ fn escape_ass_text(input: &str) -> String {
         .replace('\r', "\n")
         .replace('\n', r"\N")
 }
+// Keep the original Python layout policy: width-based portrait layout,
+// character-width wrapping, separate bilingual styles and proportional margins.
+fn char_width_units(ch: char) -> f64 {
+    use icu_properties::{CodePointMapData, props::{EastAsianWidth, GeneralCategory, GeneralCategoryGroup}};
+    if ch.is_whitespace() { return 0.28; }
+    if matches!(CodePointMapData::<EastAsianWidth>::new().get(ch), EastAsianWidth::Wide | EastAsianWidth::Fullwidth) { return 0.9; }
+    if ch.is_ascii() {
+        return if "ilI.,'`!|:;".contains(ch) { 0.3 } else if "MW@#%&".contains(ch) { 0.84 } else { 0.56 };
+    }
+    if GeneralCategoryGroup::Punctuation.contains(CodePointMapData::<GeneralCategory>::new().get(ch)) { 0.42 } else { 0.68 }
+}
+fn text_width_units(text: &str) -> f64 { text.chars().map(char_width_units).sum() }
+
+fn wrap_ass_lines(text: &str, limit: f64) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in text.replace('\r', "").split('\n') {
+        let mut current = String::new();
+        let mut units = 0.0;
+        let mut tokens = Vec::<String>::new();
+        let mut last_space = None;
+        for ch in raw.trim().chars() {
+            let space = ch.is_whitespace();
+            if last_space != Some(space) { tokens.push(String::new()); last_space = Some(space); }
+            tokens.last_mut().unwrap().push(ch);
+        }
+        for token in tokens {
+            if token.chars().all(char::is_whitespace) {
+                if current.is_empty() || current.ends_with(' ') { continue; }
+                if units + 0.28 <= limit { current.push(' '); units += 0.28; }
+                else { lines.push(current.trim_end().to_owned()); current.clear(); units = 0.0; }
+                continue;
+            }
+            let width = text_width_units(&token);
+            if !current.is_empty() && units + width <= limit {
+                current.push_str(&token); units += width; continue;
+            }
+            if !current.is_empty() { lines.push(current.trim_end().to_owned()); current.clear(); units = 0.0; }
+            if width <= limit { current = token; units = width; continue; }
+            for ch in token.chars() {
+                let width = char_width_units(ch);
+                if !current.is_empty() && units + width > limit {
+                    lines.push(std::mem::take(&mut current)); units = 0.0;
+                }
+                current.push(ch); units += width;
+            }
+        }
+        if !current.trim().is_empty() { lines.push(current.trim_end().to_owned()); }
+    }
+    lines
+}
+
+pub fn video_ass(
+    cues: &[SubtitleCue], width: u32, height: u32, bilingual: bool,
+    primary_percent: u32, secondary_percent: u32,
+) -> AppResult<String> {
+    validate(cues)?;
+    if !(25..=300).contains(&primary_percent) || !(25..=300).contains(&secondary_percent) {
+        return Err(AppError::Invalid("invalid subtitle font scale".into()));
+    }
+    // Match Python's minimum virtual canvas and round-to-even.
+    if width > 16384 || height > 16384 { return Err(AppError::Invalid("invalid ASS canvas dimensions".into())); }
+    let w = width.max(320);
+    let h = height.max(320);
+    let portrait = h > w;
+    let round = |v: f64| v.round_ties_even() as u32;
+    let margin_x = round(w as f64 * if portrait { 0.055 } else { 0.052 }).max(36);
+    let margin_v = round(h as f64 * if portrait { 0.06 } else { 0.055 }).max(48);
+    let base = round(w.min(h) as f64 * if portrait { 0.052 } else { 0.054 }).max(32);
+    let primary = round(base as f64 * (primary_percent as f64 / 100.0)).max(12);
+    let secondary = round(round(base as f64 * 0.68).max(22) as f64 * (secondary_percent as f64 / 100.0)).max(10);
+    let limit = |size: u32| ((w.saturating_sub(2 * margin_x)) as f64 / size as f64).max(10.0);
+    let style = |name: &str, size: u32| {
+        let outline = round(size as f64 * 0.035).max(1);
+        format!("Style: {name},Noto Sans CJK SC,{size},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,{outline},0,2,{margin_x},{margin_x},{margin_v},1\n")
+    };
+    let mut result = format!("[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
+    result.push_str(&style("Default", primary));
+    if bilingual { result.push_str(&style("Secondary", secondary)); }
+    result.push_str("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for cue in cues {
+        // Escape model-supplied ASS overrides before inserting trusted style tags.
+        let main = wrap_ass_lines(&cue.text, limit(primary));
+        let aux = if bilingual { wrap_ass_lines(cue.secondary_text.as_deref().unwrap_or(""), limit(secondary)) } else { Vec::new() };
+        let mut lines = Vec::new();
+        for line in main {
+            let escaped = escape_ass_text(&line);
+            lines.push(if aux.is_empty() { escaped } else { format!(r"{{\rDefault}}{escaped}") });
+        }
+        for line in aux { lines.push(format!(r"{{\rSecondary}}{}", escape_ass_text(&line))); }
+        if lines.is_empty() { continue; }
+        result.push_str(&format!("Dialogue: 0,{},{},Default,,0,0,0,,{}\n", format_ass(cue.start_ms), format_ass(cue.end_ms), lines.join(r"\N")));
+    }
+    Ok(result)
+}
+
 pub fn to_ass(
     cues: &[SubtitleCue],
     width: u32,
@@ -302,6 +399,24 @@ mod tests {
         assert!(to_ass_scaled(&cues,1920,1080,"Arial",48,true,100,301).is_err());
         assert_eq!(to_ass(&cues,1920,1080,"Arial",48,true).unwrap(),
             to_ass_scaled(&cues,1920,1080,"Arial",48,true,100,100).unwrap());
+    }
+    #[test]
+    fn python_layout_portrait_landscape_square_and_scaling() {
+        let cues=[SubtitleCue{start_ms:0,end_ms:1000,text:"这是一段非常长的中文测试字幕用于验证竖屏字幕自动换行以及安全边距".into(),secondary_text:Some("This is a long English secondary subtitle line for layout verification.".into()),confidence:None}];
+        for (w,h,size,margin_x,margin_v) in [(1080,1920,56,59,115),(720,1280,37,40,77),(1920,1080,58,100,59),(1080,1080,58,56,59),(3840,2160,117,200,119)] {
+            let ass=video_ass(&cues,w,h,true,100,100).unwrap();
+            assert!(ass.contains(&format!("PlayResX: {w}\nPlayResY: {h}\nWrapStyle: 2")));
+            assert!(ass.contains(&format!("Style: Default,Noto Sans CJK SC,{size},")));
+            assert!(ass.contains(&format!(",2,{margin_x},{margin_x},{margin_v},1")));
+            assert!(ass.contains(r"\N{\rSecondary}"));
+        }
+        let ass=video_ass(&cues,1920,1080,true,150,125).unwrap();
+        assert!(ass.contains("Style: Default,Noto Sans CJK SC,87,"));
+        assert!(ass.contains("Style: Secondary,Noto Sans CJK SC,49,"));
+        assert!(wrap_ass_lines("中文中文中文中文", 3.6).iter().all(|line|text_width_units(line)<=3.6+1e-8));
+        assert_eq!(wrap_ass_lines("one two three", 4.0), vec!["one two","three"]);
+        let escaped=video_ass(&[SubtitleCue{start_ms:0,end_ms:1000,text:r"{\pos(0,0)}".into(),secondary_text:None,confidence:None}],1080,1920,false,100,100).unwrap();
+        assert!(!escaped.contains(r"{\pos(0,0)}"));
     }
     #[test]
     fn malformed_timestamp_is_not_silently_clamped() {

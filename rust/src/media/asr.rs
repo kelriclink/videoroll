@@ -5,7 +5,7 @@ use crate::{
     domain::WorkItem,
     media::ffmpeg::{ensure_task_asset, latest_asset_key, probe_video, write_task_asset},
     storage::AssetRegistry,
-    subtitles::{SubtitleCue, to_ass_scaled, to_srt},
+    subtitles::{SubtitleCue, video_ass, to_srt},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, Url, multipart};
@@ -2789,7 +2789,14 @@ async fn process_selective(
         &snapshot.metadata["context_memory"],
     );
     let srt = to_srt(&display)?;
-    let ass = to_ass_scaled(&display,1920,1080,"Arial",48,profile.bilingual,profile.primary_font_scale_percent,profile.secondary_font_scale_percent)?;
+    let source_key=if let Some(digest)=snapshot.metadata["source_video_sha256"].as_str(){
+        sqlx::query_scalar::<_,String>("SELECT storage_key FROM assets WHERE task_id=$1 AND kind::text='video_raw' AND sha256=$2 ORDER BY created_at DESC,id DESC LIMIT 1").bind(job.task_id).bind(digest).fetch_optional(&db.pool).await?
+    }else{latest_asset_key(db,job.task_id,"video_raw").await?};
+    let (w,h)=if let Some(raw)=source_key {
+        let path=registry.resolve_existing(&raw).await?;
+        probe_video(&config.ffprobe_binary,&path).await.map(|v|super::ffmpeg::ass_dimensions(&v)).unwrap_or((1920,1080))
+    }else{(1920,1080)};
+    let ass = video_ass(&display,w,h,profile.bilingual,profile.primary_font_scale_percent,profile.secondary_font_scale_percent)?;
     let want_ass=profile.formats.iter().any(|v|v=="ass");
     for (key, body, kind) in [
         (&segments_key, None::<&[u8]>, "segments_json"),
@@ -3881,7 +3888,8 @@ async fn process_inner(
     let quality =
         super::readability::report(&original, &cues, &display, display_profile, &rolling_memory);
     let srt = to_srt(&display)?;
-    let ass = to_ass_scaled(&display,1920,1080,"Arial",48,profile.bilingual,profile.primary_font_scale_percent,profile.secondary_font_scale_percent)?;
+    let (w,h)=super::ffmpeg::ass_dimensions(&probe);
+    let ass = video_ass(&display,w,h,profile.bilingual,profile.primary_font_scale_percent,profile.secondary_font_scale_percent)?;
     let aligned = original.len() == cues.len()
         && original
             .iter()
@@ -4045,7 +4053,7 @@ mod tests {
         let render_profile=super::super::ffmpeg::profile(&db,&render_job).await.unwrap();
         let generated=super::super::ffmpeg::prepare_render_ass(&config,&db,&store,&render_job,&render_profile).await.unwrap().unwrap();
         let ass=fs::read_to_string(store.resolve_existing(&generated).await.unwrap()).await.unwrap();
-        assert!(ass.contains("PlayResX: 160")&&ass.contains("PlayResY: 120")&&ass.contains("Style: Default,Arial,24,"),"{ass}");
+        assert!(ass.contains("PlayResX: 320")&&ass.contains("PlayResY: 320")&&ass.contains("Style: Default,Noto Sans CJK SC,64,"),"{ass}");
         assert_eq!(super::super::ffmpeg::prepared_render_ass(&db,&store,task,render_job.id).await.unwrap(),Some(generated));
         sqlx::query("UPDATE pipeline_runs SET request_json=jsonb_set(request_json,'{render,burn_in}','false'::jsonb) WHERE id=$1").bind(flow).execute(&db.pool).await.unwrap();
         let media=super::super::ffmpeg::render(&config,&db,&store,&render_job).await.unwrap();

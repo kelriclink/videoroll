@@ -164,6 +164,7 @@ export type PublishActionPayload = {
 export type VersionedPublishSettings = {
   default_meta: Record<string, unknown>;
   upload_workers?: number;
+  subtitle_sync_enabled?: boolean;
   version?: string | number | null;
 };
 

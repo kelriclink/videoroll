@@ -2970,6 +2970,7 @@ dependencies = [
  "hex",
  "hmac",
  "http",
+ "icu_properties",
  "ipnet",
  "libc",
  "md5",

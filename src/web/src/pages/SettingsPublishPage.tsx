@@ -232,6 +232,23 @@ export default function SettingsPublishPage() {
     }
   }
 
+  async function saveSubtitleSync(enabled: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      await fetchJson<PublishSettings>(`${ORCHESTRATOR_URL}/bilibili/publish/settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subtitle_sync_enabled: enabled }),
+      });
+      await refresh();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function saveUploadWorkers() {
     setBusy(true);
     setError(null);
@@ -508,6 +525,13 @@ export default function SettingsPublishPage() {
           </label>
         </div>
 
+        <label className="mt-4 flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={settings?.subtitle_sync_enabled ?? true}
+            disabled={busy || !settings}
+            onChange={(event) => void saveSubtitleSync(event.target.checked)} />
+          投稿后自动同步 SRT 字幕到 B 站
+        </label>
+        <div className="mt-1 text-xs text-slate-500">独立提交 P1/P2 简体中文字幕草稿，不影响已经成功的投稿。</div>
         <div className="mt-4 text-sm font-semibold">Cookies 登录</div>
         <div className="mt-2 text-xs text-slate-500">
           说明：此处保存的是用于 B 站接口调用的 Cookie（加密存储，后端不会回显）。请从浏览器开发者工具复制整段 Cookie。

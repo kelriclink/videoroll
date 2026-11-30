@@ -1302,10 +1302,19 @@ impl Scheduler {
                 ));
             }
             let standalone = crate::bilibili_publish_v1::mark_confirmed(tx, item, &result).await?;
-            // Subtitle drafts are reconciled from confirmed publish receipts by
-            // the independent outbox worker. NEVER execute subtitle SQL inside
-            // the publication settlement transaction: a failed PostgreSQL
-            // statement would poison it and obscure a successful upload.
+            // Enqueue and hold the SRT before cleanup can run. A savepoint
+            // isolates optional subtitle failure from confirmed publication.
+            if result["native_bilibili"]==true && !matches!(std::env::var("VIDEOROLL_V2_BILIBILI_SUBTITLES").ok().as_deref(),Some("false"|"0")) {
+                sqlx::query("SAVEPOINT bili_subtitle_optional").execute(&mut **tx).await?;
+                match crate::bili_subtitles::enqueue_locked(tx,item,&result).await {
+                    Ok(_) => {},
+                    Err(error) => {
+                        sqlx::query("ROLLBACK TO SAVEPOINT bili_subtitle_optional").execute(&mut **tx).await?;
+                        tracing::warn!(job_id=%item.id,%error,"optional subtitle enqueue deferred; publication remains confirmed");
+                    }
+                }
+                sqlx::query("RELEASE SAVEPOINT bili_subtitle_optional").execute(&mut **tx).await?;
+            }
             if standalone {
                 sqlx::query("UPDATE tasks SET status='published'::task_status,error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1 AND status <> 'canceled'::task_status")
                     .bind(item.task_id).execute(&mut **tx).await?;

@@ -137,7 +137,8 @@ pub(crate) fn view(stored: &Value) -> Value {
         .unwrap_or(4)
         .clamp(1, 8);
     json!({"default_meta":meta,"upload_workers":workers,
-           "ai_activity_enabled":stored.get("ai_activity_enabled").and_then(Value::as_bool)==Some(true)})
+           "ai_activity_enabled":stored.get("ai_activity_enabled").and_then(Value::as_bool)==Some(true),
+           "subtitle_sync_enabled":stored.get("subtitle_sync_enabled").and_then(Value::as_bool).unwrap_or(true)})
 }
 async fn read(State(state): State<AppState>) -> AppResult<Json<Value>> {
     Ok(Json(view(&settings::effective(&state.db, KEY).await?)))
@@ -148,6 +149,7 @@ struct Update {
     default_meta: Option<Value>,
     upload_workers: Option<i64>,
     ai_activity_enabled: Option<bool>,
+    subtitle_sync_enabled: Option<bool>,
 }
 async fn write(
     State(state): State<AppState>,
@@ -177,7 +179,8 @@ async fn write(
     }
     let changed = normalized.is_some()
         || update.upload_workers.is_some()
-        || update.ai_activity_enabled.is_some();
+        || update.ai_activity_enabled.is_some()
+        || update.subtitle_sync_enabled.is_some();
     if let Some(meta) = normalized {
         stored["default_meta"] = meta;
     }
@@ -186,6 +189,9 @@ async fn write(
     }
     if let Some(enabled) = update.ai_activity_enabled {
         stored["ai_activity_enabled"] = json!(enabled);
+    }
+    if let Some(enabled) = update.subtitle_sync_enabled {
+        stored["subtitle_sync_enabled"] = json!(enabled);
     }
     if changed {
         sqlx::query(

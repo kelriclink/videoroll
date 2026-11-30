@@ -87,12 +87,15 @@ pub async fn enqueue_locked(
     item: &WorkItem,
     receipt: &Value,
 ) -> AppResult<bool> {
+    let enabled:Option<bool>=sqlx::query_scalar("SELECT (value_json->>'subtitle_sync_enabled')::boolean FROM app_settings WHERE key='bilibili.publish'").fetch_optional(&mut **tx).await?.flatten();
+    let local:Option<bool>=sqlx::query_scalar("SELECT (value_json->>'enabled')::boolean FROM app_settings WHERE key=$1").bind(format!("bilibili.subtitle_sync.{}",item.id)).fetch_optional(&mut **tx).await?.flatten();
+    if enabled==Some(false) || local==Some(false) {return Ok(false)}
     if receipt.get("native_bilibili").and_then(Value::as_bool) != Some(true) {
         return Ok(false);
     }
     let aid = receipt
         .get("aid")
-        .and_then(Value::as_i64)
+        .and_then(|v|v.as_i64().or_else(||v.as_str().and_then(|s|s.parse().ok())))
         .filter(|v| *v > 0)
         .ok_or_else(|| {
             AppError::Invalid(
@@ -109,9 +112,14 @@ pub async fn enqueue_locked(
         .and_then(Value::as_i64)
         .filter(|v| (1..=2).contains(v))
         .ok_or_else(|| AppError::Invalid("invalid Bilibili archive parts".into()))?;
+    // Prefer the current generation's SRT receipt; never substitute an older
+    // subtitle for an explicitly no-speech or missing current-generation asset.
+    let subtitle:Option<Value>=sqlx::query_scalar("SELECT result FROM vr2_jobs WHERE workflow_id=$1 AND task_id=$2 AND stage='subtitle' AND state='succeeded' ORDER BY finished_at DESC LIMIT 1").bind(item.workflow_id).bind(item.task_id).fetch_optional(&mut **tx).await?;
+    if subtitle.as_ref().is_some_and(|v|v["no_speech"]==true){return Ok(false)}
+    let pinned=subtitle.as_ref().and_then(|v|v["srt_key"].as_str());
     let source:Option<String>=sqlx::query_scalar(
-        "SELECT a.storage_key FROM assets a JOIN storage_objects o ON o.storage_key=a.storage_key AND o.state='live' WHERE a.task_id=$1 AND a.kind::text='subtitle_srt' ORDER BY a.created_at DESC,a.id DESC LIMIT 1"
-    ).bind(item.task_id).fetch_optional(&mut **tx).await?;
+        "SELECT a.storage_key FROM assets a JOIN storage_objects o ON o.storage_key=a.storage_key AND o.state='live' WHERE a.task_id=$1 AND a.kind::text='subtitle_srt' AND ($2::text IS NULL OR a.storage_key=$2) ORDER BY a.created_at DESC,a.id DESC LIMIT 1 FOR UPDATE OF o"
+    ).bind(item.task_id).bind(pinned).fetch_optional(&mut **tx).await?;
     let Some(source) = source else {
         // The source had no credible speech, or no verified SRT was generated.
         return Ok(false);
@@ -527,9 +535,10 @@ async fn run_claimed(
     Ok(())
 }
 pub async fn tick(config: &Config, db: &Database, store: &AssetRegistry) -> AppResult<bool> {
-    if !config.native_bilibili_allowed {
+    if !config.native_bilibili_allowed || !config.native_bilibili_subtitles {
         return Ok(false);
     }
+    if crate::settings::effective(db,"bilibili.publish").await?["subtitle_sync_enabled"]==false {return Ok(false)}
     reconcile_expired(db).await?;
     recover_confirmed(db, store, 30).await?;
     let Some((record, token)) = claim(db).await? else {

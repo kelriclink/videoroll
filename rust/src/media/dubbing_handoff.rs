@@ -127,7 +127,7 @@ pub(crate) async fn render_local(
     }
     let identity=json!({"schema":1,"source":hash(source).await?,"mixed":hash(&mixed).await?,
         "voice":hash(&voice).await?,"aligned":hex::encode(Sha256::digest(raw.as_bytes())),"profile":profile,"font_scale":scale});
-    let folder=root.join(".videoroll-local-render").join(job.id.to_string());
+    let folder=root.join(if profile.burn_in {".videoroll-local-render-layout-v2"} else {".videoroll-local-render"}).join(job.id.to_string());
     fs::create_dir_all(&folder).await?;
     let soft=!profile.burn_in && profile.soft_sub;
     let output=folder.join(if soft{"video.mkv"}else{"video.mp4"});
@@ -149,12 +149,9 @@ pub(crate) async fn render_local(
     let candidate=work.path().join(if soft{"final.mkv"}else{"final.mp4"});
     let mut metrics=if profile.burn_in{
         let probe=probe_video(&config.ffprobe_binary,source).await?;
-        let stream=probe["streams"].as_array().and_then(|s|s.iter().find(|v|v["codec_type"]=="video")).ok_or_else(||AppError::Invalid("missing source dimensions".into()))?;
-        let w=stream["width"].as_u64().unwrap_or(1920).clamp(160,16384) as u32;
-        let h=stream["height"].as_u64().unwrap_or(1080).clamp(120,16384) as u32;
-        let size=((48*h+540)/1080).clamp(12,120);
+        let (w,h)=super::ffmpeg::ass_dimensions(&probe);
         let ass=work.path().join("aligned.ass");
-        fs::write(&ass,crate::subtitles::to_ass_scaled(&cues,w,h,"Arial",size,false,scale,100)?).await?;
+        fs::write(&ass,crate::subtitles::video_ass(&cues,w,h,false,scale,100)?).await?;
         transcode(config,&remux,&candidate,Some(&ass),profile).await?
     }else if soft{
         mux_soft_sub(config,&remux,&srt,&candidate).await?
@@ -247,7 +244,16 @@ pub(crate) async fn enqueue(
     let mixed_key = format!("{prefix}/mixed.m4a");
     let voice_key = format!("{prefix}/voice.wav");
     let srt_key = format!("{prefix}/aligned.srt");
-    let ass_key = format!("{prefix}/aligned.ass");
+    // Existing dispatch receipts are immutable. New dispatches use a distinct
+    // layout-versioned asset so they cannot reuse a stale landscape script.
+    let previous_spec:Option<Value>=sqlx::query_scalar("SELECT render_spec FROM render_executions WHERE job_id=$1 AND runtime_engine='rust-v2'").bind(job.id).fetch_optional(&db.pool).await?;
+    let old_ass_key=format!("{prefix}/aligned.ass");
+    let new_ass_key=format!("{prefix}/aligned-layout-v2.ass");
+    let ass_key=if let Some(spec)=&previous_spec {
+        let key=spec["request"]["ass_key"].as_str().ok_or_else(||AppError::Conflict("P2 handoff ASS receipt missing".into()))?;
+        if key!=old_ass_key && key!=new_ass_key {return Err(AppError::Conflict("P2 handoff ASS identity differs".into()))}
+        key.to_owned()
+    }else{new_ass_key};
     let (mixed_proof, voice_proof, srt_proof) = tokio::try_join!(
         snapshot(store, &mixed, &mixed_key),
         snapshot(store, &voice, &voice_key),
@@ -260,11 +266,20 @@ pub(crate) async fn enqueue(
             "aligned SRT changed during handoff".into(),
         ));
     }
-    let ass = crate::subtitles::to_ass(&cues, 1920, 1080, "Arial", 48, false)?;
-    let tempdir = tempfile::tempdir()?;
-    let ass_file = tempdir.path().join("aligned.ass");
-    fs::write(&ass_file, ass).await?;
-    let ass_proof = snapshot(store, &ass_file, &ass_key).await?;
+    let ass_proof = if previous_spec.is_some() {
+        // Verify the immutable old artifact against its frozen dispatch below.
+        store.sha256(&ass_key).await?
+    } else {
+        let source = store.resolve_existing(source_key).await?;
+        let media = super::ffmpeg::probe_video(&config.ffprobe_binary, &source).await?;
+        let (w,h) = super::ffmpeg::ass_dimensions(&media);
+        let scale = super::asr::settings(db,job).await?.primary_font_scale_percent;
+        let ass = crate::subtitles::video_ass(&cues,w,h,false,scale,100)?;
+        let tempdir = tempfile::tempdir()?;
+        let ass_file = tempdir.path().join("aligned.ass");
+        fs::write(&ass_file, ass).await?;
+        snapshot(store, &ass_file, &ass_key).await?
+    };
     let source_proof = store.sha256(source_key).await?;
     let source_srt_proof = store.sha256(source_srt_key).await?;
     let id = Uuid::new_v5(

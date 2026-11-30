@@ -77,6 +77,12 @@ pub async fn latest_asset_key(
         "SELECT storage_key FROM assets WHERE task_id=$1 AND kind::text=$2 ORDER BY created_at DESC,id DESC LIMIT 1"
     ).bind(task_id).bind(kind).fetch_optional(&db.pool).await?)
 }
+pub(crate) fn ass_dimensions(media: &Value) -> (u32,u32) {
+    let stream = media["streams"].as_array().and_then(|s|s.iter().find(|v|v["codec_type"]=="video"));
+    let dim = |key: &str, fallback: u32| stream.and_then(|s|s[key].as_u64()).filter(|&v|v>0).and_then(|v|u32::try_from(v).ok()).unwrap_or(fallback);
+    (dim("width",1920),dim("height",1080))
+}
+
 pub async fn probe_video(binary: &Path, path: &Path) -> AppResult<Value> {
     let output = Command::new(binary)
         .arg("-v")
@@ -1251,32 +1257,60 @@ pub(crate) async fn prepare_render_ass(config:&Config,db:&Database,registry:&Ass
     }
     let receipt:Option<(Uuid,Value)>=sqlx::query_as("SELECT id,result FROM vr2_jobs WHERE workflow_id=$1 AND task_id=$2 AND generation=$3 AND stage='subtitle' AND state='succeeded'")
         .bind(job.workflow_id).bind(job.task_id).bind(job.generation).fetch_optional(&db.pool).await?;
-    let Some((subtitle_id,result))=receipt else{return Ok(None)};
-    if result["no_speech"]==true{return Ok(None)}
-    let key=format!("v2/sub/{}/{subtitle_id}/segments.json",job.task_id);
-    if result["segments_key"].as_str()!=Some(key.as_str()){return Ok(None)}
-    crate::subtitle_resume_v1::asset_digest(db,registry,job.task_id,"segments_json",&key).await?;
-    current_render_subtitles(db,registry,job.task_id,job.workflow_id).await?.ok_or_else(||AppError::Conflict("render subtitle receipt incomplete".into()))?;
-    let path=registry.resolve_existing(&key).await?;
-    if fs::metadata(&path).await?.len()>32*1024*1024{return Err(AppError::Invalid("subtitle snapshot too large".into()))}
-    let snapshot:Value=serde_json::from_slice(&fs::read(path).await?).map_err(|_|AppError::Conflict("render snapshot invalid".into()))?;
-    let Some(display)=snapshot.get("render_display") else{return Ok(None)};
-    let cues:Vec<crate::subtitles::SubtitleCue>=serde_json::from_value(display.clone()).map_err(|_|AppError::Conflict("render display snapshot invalid".into()))?;
+    if receipt.as_ref().is_some_and(|(_,result)|result["no_speech"]==true){return Ok(None)}
+    let mut native_display=None;
+    if let Some((subtitle_id,result))=receipt {
+        let key=format!("v2/sub/{}/{subtitle_id}/segments.json",job.task_id);
+        if result["segments_key"].as_str()==Some(key.as_str()) {
+            crate::subtitle_resume_v1::asset_digest(db,registry,job.task_id,"segments_json",&key).await?;
+            current_render_subtitles(db,registry,job.task_id,job.workflow_id).await?.ok_or_else(||AppError::Conflict("render subtitle receipt incomplete".into()))?;
+            let path=registry.resolve_existing(&key).await?;
+            if fs::metadata(&path).await?.len()>32*1024*1024{return Err(AppError::Invalid("subtitle snapshot too large".into()))}
+            let snapshot:Value=serde_json::from_slice(&fs::read(path).await?).map_err(|_|AppError::Conflict("render snapshot invalid".into()))?;
+            if let Some(display)=snapshot.get("render_display") {
+                let cues:Vec<crate::subtitles::SubtitleCue>=serde_json::from_value(display.clone()).map_err(|_|AppError::Conflict("render display snapshot invalid".into()))?;
+                native_display=Some((cues,snapshot["render_bilingual"]==true));
+            }
+        }
+    }
+    let explicit=crate::social_publish::explicit_render_inputs(db,registry,job.task_id,job.workflow_id).await?;
+    let pinned=crate::subtitle_resume_v1::render_inputs(db,registry,job.task_id,job.workflow_id).await?;
+    let (raw,existing_ass,srt)=if let Some(inputs)=explicit {inputs}
+        else if let Some((raw,ass,srt))=pinned {(raw,ass,Some(srt))}
+        else {
+            let (ass,srt)=if let Some(pair)=current_render_subtitles(db,registry,job.task_id,job.workflow_id).await? {pair}
+                else {(latest_asset_key(db,job.task_id,"subtitle_ass").await?,latest_asset_key(db,job.task_id,"subtitle_srt").await?)};
+            if native_display.is_none() && ass.is_none() && srt.is_none(){return Ok(None)}
+            let raw=latest_asset_key(db,job.task_id,"video_raw").await?.ok_or_else(||AppError::NotFound("render source missing".into()))?;
+            (raw,ass,srt)
+        };
+    let (cues,bilingual)=if let Some(display)=native_display {display} else {
+        // Preserve externally supplied ASS and Python-generated legacy ASS.
+        // Only rebuild our own generated scripts or missing scripts from SRT.
+        if existing_ass.as_ref().is_some_and(|key|!key.starts_with(&format!("v2/sub/{}/",job.task_id)) && !key.starts_with(&format!("v2/render/{}/",job.task_id))){return Ok(None)}
+        let Some(srt)=srt else{return Ok(None)};
+        let path=registry.resolve_existing(&srt).await?;
+        if fs::metadata(&path).await?.len()>32*1024*1024{return Err(AppError::Invalid("render SRT too large".into()))}
+        (crate::subtitles::parse_srt(&fs::read_to_string(path).await?)?,false)
+    };
     let p=super::asr::settings(db,job).await?;
-    let raw=if let Some((raw,_,_))=crate::social_publish::explicit_render_inputs(db,registry,job.task_id,job.workflow_id).await?{raw}
-        else if let Some((raw,_,_))=crate::subtitle_resume_v1::render_inputs(db,registry,job.task_id,job.workflow_id).await?{raw}
-        else{latest_asset_key(db,job.task_id,"video_raw").await?.ok_or_else(||AppError::NotFound("render source missing".into()))?};
     let media=probe_video(&config.ffprobe_binary,&registry.resolve_existing(&raw).await?).await?;
-    let stream=media["streams"].as_array().and_then(|s|s.iter().find(|v|v["codec_type"]=="video")).ok_or_else(||AppError::Invalid("missing video dimensions".into()))?;
-    let w=stream["width"].as_u64().unwrap_or(1920).clamp(160,16384) as u32;
-    let h=stream["height"].as_u64().unwrap_or(1080).clamp(120,16384) as u32;
-    let size=((48*h+540)/1080).clamp(12,120);
-    let ass=crate::subtitles::to_ass_scaled(&cues,w,h,"Arial",size,snapshot["render_bilingual"]==true,p.primary_font_scale_percent,p.secondary_font_scale_percent)?;
-    let out=format!("v2/render/{}/{}/subtitle.ass",job.task_id,job.id);
+    let (w,h)=ass_dimensions(&media);
+    let ass=crate::subtitles::video_ass(&cues,w,h,bilingual,p.primary_font_scale_percent,p.secondary_font_scale_percent)?;
+    let out=format!("v2/render/{}/{}/subtitle-layout-v2.ass",job.task_id,job.id);
     write_task_asset(db,registry,job,"subtitle_ass",&out,ass.as_bytes()).await?;
     Ok(Some(out))
 }
 pub(crate) async fn prepared_render_ass(db:&Database,registry:&AssetRegistry,task:Uuid,job:Uuid)->AppResult<Option<String>>{
+    let key=format!("v2/render/{task}/{job}/subtitle-layout-v2.ass");
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1 AND kind::text='subtitle_ass' AND storage_key=$2)").bind(task).bind(&key).fetch_one(&db.pool).await?;
+    if !exists{return Ok(None)}
+    crate::subtitle_resume_v1::asset_digest(db,registry,task,"subtitle_ass",&key).await?;
+    Ok(Some(key))
+}
+// Old, already queued remote dispatches may still reference the previous
+// immutable layout. Never use this fallback when preparing a new render.
+pub(crate) async fn legacy_prepared_render_ass(db:&Database,registry:&AssetRegistry,task:Uuid,job:Uuid)->AppResult<Option<String>>{
     let key=format!("v2/render/{task}/{job}/subtitle.ass");
     let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1 AND kind::text='subtitle_ass' AND storage_key=$2)").bind(task).bind(&key).fetch_one(&db.pool).await?;
     if !exists{return Ok(None)}
@@ -1340,6 +1374,7 @@ pub async fn render(
               latest_asset_key(db,job.task_id,"subtitle_srt").await?)};
     // Match the remote worker: hard subtitles take precedence when both
     // switches are on; otherwise mux a separate SRT track.
+    let versioned_layout=generated.is_some();
     let ass=generated.or(ass);
     let burn=cfg.burn_in && (ass.is_some() || srt.is_some());
     let soft=!burn && cfg.soft_sub && srt.is_some();
@@ -1353,7 +1388,8 @@ pub async fn render(
         return ensure_task_asset(db, registry, job.task_id, job, "video_final", &source_key).await;
     }
     let extension=if soft{"mkv"}else{"mp4"};
-    let output_key = format!("v2/render/{}/{}.{extension}", job.task_id, job.id);
+    let suffix=if versioned_layout && burn {"-layout-v2"} else {""};
+    let output_key = format!("v2/render/{}/{}{suffix}.{extension}", job.task_id, job.id);
     let output = registry.resolve_existing(&output_key).await?;
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).await?;
