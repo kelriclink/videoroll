@@ -277,6 +277,17 @@ fn pid_matches(_pid: u32, _bridge: &Path) -> AppResult<bool> {
     ))
 }
 async fn gpu_free_megabytes() -> AppResult<i64> {
+    // NVIDIA driver/device initialization can briefly fail after a reboot.
+    // Retry the probe, not the inference job, and never bypass the VRAM gate.
+    let mut result=probe_gpu_free_megabytes().await;
+    for _ in 0..2 {
+        if result.is_ok(){break;}
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        result=probe_gpu_free_megabytes().await;
+    }
+    result
+}
+async fn probe_gpu_free_megabytes() -> AppResult<i64> {
     let mut command = Command::new("nvidia-smi");
     command
         .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])

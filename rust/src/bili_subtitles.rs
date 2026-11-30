@@ -463,6 +463,12 @@ async fn run_claimed(
     if raw.len() as i64 != size || hex::encode(sha2::Sha256::digest(&raw)) != sha {
         return Err(AppError::Conflict("SRT data changed during sync".into()));
     }
+    // Keep the immutable source checksum as the per-CID idempotency key;
+    // only the outgoing copy is normalized for platform constraints.
+    let upload = crate::subtitles::bili_upload_srt(&raw)?;
+    if upload.len() as u64 > MAX_SUBTITLE_SIZE {
+        return Err(AppError::Invalid("Bilibili upload SRT is oversized".into()));
+    }
     sqlx::query(
         "UPDATE vr2_bilibili_subtitle_syncs SET source_checksum=$1 WHERE publish_job_id=$2 AND lease_token=$3 AND state='running' AND lease_until>now()"
     ).bind(&sha).bind(record.publish_job_id).bind(token).execute(&db.pool).await?;
@@ -500,7 +506,7 @@ async fn run_claimed(
         if renewed != 1 {
             return Err(AppError::Conflict("subtitle sync lease expired".into()));
         }
-        let location = upload_srt(&client, &base, &csrf, raw.clone()).await?;
+        let location = upload_srt(&client, &base, &csrf, upload.clone()).await?;
         // Durable irreversible boundary. Crash/timeout from here is UNKNOWN;
         // the worker must not create a second draft automatically.
         let updated=sqlx::query(

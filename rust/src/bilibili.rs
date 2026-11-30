@@ -378,7 +378,10 @@ pub async fn archive_spec(
 
     let saved = crate::publish_meta::saved(db,registry,job.task_id).await?;
     let draft = match saved.or_else(|| profile.pointer("/publish/bilibili").cloned()) {
-        Some(value) => value,
+        Some(mut value) => {
+            crate::publish_meta::complete_auto_partition(db,&mut value).await?;
+            value
+        },
         None => {
             // Single-platform automatic Bilibili follows the same source
             // draft as mixed publication. Explicit and saved drafts retain

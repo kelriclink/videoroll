@@ -149,6 +149,61 @@ pub fn to_srt(cues: &[SubtitleCue]) -> AppResult<String> {
     }
     Ok(out)
 }
+/// Normalize an independent Bilibili upload copy, never the timeline used by
+/// local rendering or dubbing. Observed API 79008 rejects oversized cues.
+/// 180 UTF-16 units is a conservative compatibility ceiling, not an API claim.
+pub(crate) fn bili_upload_srt(raw: &[u8]) -> AppResult<Vec<u8>> {
+    const LIMIT: usize = 180;
+    let text = std::str::from_utf8(raw).map_err(|_| AppError::Invalid("Bilibili SRT is not UTF-8".into()))?;
+    let cues = parse_srt(text.trim_start_matches('\u{feff}'))?;
+    validate(&cues)?;
+    if cues.is_empty() { return Err(AppError::Invalid("Bilibili SRT has no cues".into())); }
+    if cues.iter().all(|cue| cue.text.encode_utf16().count() <= LIMIT) { return Ok(raw.to_vec()); }
+    let mut out = Vec::new();
+    for cue in cues {
+        let units = cue.text.encode_utf16().count();
+        if units <= LIMIT { out.push(cue); continue; }
+        let mut chunks: Vec<String> = Vec::new();
+        let mut rest = cue.text.as_str();
+        while !rest.is_empty() {
+            let mut used = 0;
+            let mut end = 0;
+            let mut preferred = 0;
+            for (i,ch) in rest.char_indices() {
+                let n = ch.len_utf16();
+                if used+n > LIMIT { break; }
+                used += n;
+                end = i+ch.len_utf8();
+                if used >= LIMIT/2 && (ch.is_whitespace() || "，。！？；、,.!?;".contains(ch)) {
+                    preferred = end;
+                }
+            }
+            if end < rest.len() && preferred > 0 { end = preferred; }
+            if end == 0 { return Err(AppError::Invalid("Bilibili SRT cannot split cue".into())); }
+            let chunk = rest[..end].trim();
+            if !chunk.is_empty() { chunks.push(chunk.to_owned()); }
+            rest = &rest[end..];
+        }
+        let count = chunks.len() as u64;
+        let duration = cue.end_ms-cue.start_ms;
+        if count == 0 || duration < count*100 {
+            return Err(AppError::Invalid("Bilibili oversized subtitle has insufficient duration for safe splitting".into()));
+        }
+        let mut start = cue.start_ms;
+        // Allocate time proportionally while reserving at least 100 ms per cue.
+        let weights: Vec<u64> = chunks.iter().map(|s| s.encode_utf16().count() as u64).collect();
+        let total: u64 = weights.iter().sum();
+        let extra = duration-count*100;
+        let mut cumulative=0;
+        for (i,chunk) in chunks.into_iter().enumerate() {
+            cumulative+=weights[i];
+            let end = if i+1==weights.len() {cue.end_ms} else {cue.start_ms+100*(i as u64+1)+((extra as u128*cumulative as u128)/total as u128) as u64};
+            out.push(SubtitleCue{start_ms:start,end_ms:end,text:chunk,secondary_text:None,confidence:None});
+            start=end;
+        }
+    }
+    Ok(to_srt(&out)?.into_bytes())
+}
 pub fn validate(cues: &[SubtitleCue]) -> AppResult<()> {
     if cues.len() > 250_000 {
         return Err(AppError::Invalid("too many subtitle cues".into()));
@@ -417,6 +472,23 @@ mod tests {
         assert_eq!(wrap_ass_lines("one two three", 4.0), vec!["one two","three"]);
         let escaped=video_ass(&[SubtitleCue{start_ms:0,end_ms:1000,text:r"{\pos(0,0)}".into(),secondary_text:None,confidence:None}],1080,1920,false,100,100).unwrap();
         assert!(!escaped.contains(r"{\pos(0,0)}"));
+    }
+    #[test]
+    fn bili_upload_splits_oversized_cue_without_changing_source() {
+        let text="中文，".repeat(120);
+        let cue=SubtitleCue{start_ms:123,end_ms:10123,text:text.clone(),secondary_text:None,confidence:None};
+        let source=to_srt(&[cue]).unwrap();
+        let upload=bili_upload_srt(source.as_bytes()).unwrap();
+        let cues=parse_srt(std::str::from_utf8(&upload).unwrap()).unwrap();
+        assert!(cues.len()>1);
+        assert!(cues.iter().all(|c|c.text.encode_utf16().count()<=180 && c.end_ms-c.start_ms>=100));
+        assert_eq!(cues[0].start_ms,123);
+        assert_eq!(cues.last().unwrap().end_ms,10123);
+        assert!(cues.windows(2).all(|p|p[0].end_ms==p[1].start_ms));
+        assert_eq!(cues.iter().map(|c|c.text.as_str()).collect::<String>(),text);
+        assert_eq!(bili_upload_srt(&upload).unwrap(),upload);
+        let ordinary=b"1\n00:00:00,000 --> 00:00:01,000\nhello\n\n";
+        assert_eq!(bili_upload_srt(ordinary).unwrap(),ordinary);
     }
     #[test]
     fn malformed_timestamp_is_not_silently_clamped() {

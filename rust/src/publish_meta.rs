@@ -829,11 +829,28 @@ mod content_analysis_tests {
     }
 }
 
+pub(crate) async fn complete_auto_partition(db:&Database,meta:&mut Value)->AppResult<()> {
+    // Missing historical category inherits the original configured template.
+    // Invalid or explicitly selected categories remain subject to validation.
+    if meta.is_object() && meta.get("typeid").is_none() {
+        if let Some(tid)=meta.get("tid").cloned() {
+            meta["typeid"]=tid;
+        } else {
+            let defaults=crate::bilibili_settings_v1::view(&crate::settings::effective(db,"bilibili.publish").await?);
+            meta["typeid"]=defaults["default_meta"]["typeid"].clone();
+        }
+    }
+    Ok(())
+}
 pub(crate) async fn automatic_draft(state: &AppState, id: Uuid, analyze_bilibili: bool) -> AppResult<Value> {
     if analyze_bilibili && !matches!(tokio::time::timeout(std::time::Duration::from_secs(240),ensure_content_analysis(state,id)).await,Ok(Ok(()))) {
         tracing::warn!(task_id=%id,"optional publication content analysis unavailable; preserving tag fallback");
     }
-    if let Some(meta) = saved(&state.db, &state.storage,id).await? {
+    if let Some(mut meta) = saved(&state.db, &state.storage,id).await? {
+        // Historical automatic drafts can predate partition metadata. Match
+        // the original default template when the field was omitted; never
+        // overwrite an explicitly selected (or explicitly invalid) category.
+        if analyze_bilibili { complete_auto_partition(&state.db,&mut meta).await?; }
         return Ok(meta);
     }
     build_draft(
