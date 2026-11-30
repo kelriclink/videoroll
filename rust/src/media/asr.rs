@@ -1641,9 +1641,34 @@ async fn atomic_write(db: &Database, job: &WorkItem, path: &Path, body: &[u8]) -
     tx.commit().await?;
     Ok(())
 }
-fn parse_translation_partial(content: &str, count: usize) -> AppResult<Vec<String>> {
-    let parsed: Value = serde_json::from_str(content.trim())
+// Accept a single JSON object with common model wrappers, never arbitrary
+// prose, multiple objects, or truncated JSON.
+fn translation_json(content: &str) -> AppResult<Value> {
+    let mut text=content.trim().trim_start_matches('\u{feff}').trim();
+    if text.starts_with("<think>") {
+        if let Some((_,rest))=text.split_once("</think>") {text=rest.trim();}
+    }
+    if let Some(rest)=text.strip_prefix("```json").or_else(||text.strip_prefix("```JSON")).or_else(||text.strip_prefix("```")) {
+        if let Some(body)=rest.trim().strip_suffix("```") {text=body.trim();}
+    }
+    let value:Value=serde_json::from_str(text)
         .map_err(|_| AppError::Unavailable("translation is not a JSON object".into()))?;
+    if !value.is_object(){return Err(AppError::Unavailable("translation is not a JSON object".into()));}
+    Ok(value)
+}
+#[cfg(test)]
+#[test]
+fn translation_json_wrappers_are_strict() {
+    let body=r#"{"items":[{"i":0,"text":"你好"}]}"#;
+    assert!(translation_json(body).is_ok());
+    assert!(translation_json(&format!("```json\n{body}\n```")).is_ok());
+    assert!(translation_json(&format!("<think>reasoning</think>\n```json\n{body}\n```")).is_ok());
+    assert!(translation_json(&format!("{body}{body}")).is_err());
+    assert!(translation_json("not JSON").is_err());
+    assert!(translation_json("[]").is_err());
+}
+fn parse_translation_partial(content: &str, count: usize) -> AppResult<Vec<String>> {
+    let parsed = translation_json(content)?;
     let entries = parsed
         .get("items")
         .and_then(Value::as_array)
@@ -2202,9 +2227,16 @@ async fn translate_batch_once(
                     .pointer("/choices/0/message/content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::Unavailable("translation content missing".into()))?;
-                let translated = parse_translation_partial(content, batch.len())?;
-                let parsed: Value = serde_json::from_str(content.trim())
-                    .map_err(|_| AppError::Unavailable("translation JSON invalid".into()))?;
+                let translated = match parse_translation_partial(content, batch.len()) {
+                    Ok(rows)=>rows,
+                    Err(error) if attempt+1<attempts && batch.len()==1 => {
+                        tracing::warn!(attempt,error_kind=translation_shrink_reason(&error),"retry malformed single-row translation");
+                        sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    Err(error)=>return Err(error)
+                };
+                let parsed = translation_json(content)?;
                 let update = if batch_context.is_some() {
                     parsed["context_update"].clone()
                 } else {
@@ -2302,8 +2334,7 @@ async fn repair_translation(
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::Unavailable("translation repair content missing".into()))?;
-    let parsed: Value = serde_json::from_str(content.trim())
-        .map_err(|_| AppError::Unavailable("invalid translation repair JSON".into()))?;
+    let parsed = translation_json(content)?;
     let entries = parsed["items"]
         .as_array()
         .ok_or_else(|| AppError::Unavailable("translation repair mapping absent".into()))?;

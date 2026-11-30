@@ -297,6 +297,7 @@ async fn probe_gpu_free_megabytes() -> AppResult<i64> {
         .map_err(|_| AppError::Conflict("nvidia-smi GPU memory query timed out".into()))?
         .map_err(|e| AppError::Conflict(format!("nvidia-smi unavailable: {e}")))?;
     if !output.status.success() {
+        tracing::warn!(status=%output.status,stderr=%String::from_utf8_lossy(&output.stderr).chars().take(250).collect::<String>(),"NVIDIA readiness probe failed");
         return Err(AppError::Conflict(
             "nvidia-smi GPU memory query failed".into(),
         ));

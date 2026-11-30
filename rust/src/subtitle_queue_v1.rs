@@ -251,6 +251,7 @@ async fn queue_get(
         let mut render_id: Option<Uuid> = row.try_get("render_id")?;
         let v_id: Option<Uuid> = row.try_get("v_id")?;
         let mut dubbing_progress:Option<Value>=None;
+        let mut render_progress:Option<Value>=None;
         if v_id.is_some() {
             let v_stage: String = row.try_get("v_stage")?;
             let v_state: String = row.try_get("v_state")?;
@@ -299,6 +300,9 @@ async fn queue_get(
             }
             if stage == "render" || stage == "waiting_render" {
                 render_id = v_id;
+                let result:Option<Value>=row.try_get("v_result")?;
+                render_progress=result.and_then(|v|v.get("render_progress").cloned());
+                if let Some(v)=render_progress.as_ref().and_then(|r|r["progress"].as_f64()){progress=v.clamp(0.0,99.0) as i32;}
             }
         } else if render_id.is_some() {
             let status: String = row.try_get("render_state")?;
@@ -368,7 +372,7 @@ async fn queue_get(
         items.push(json!({
            "task_id":task_id,"state":state,"stage":stage,
            "task_status":row.try_get::<String,_>("task_status")?,"task_title":row.try_get::<Option<String>,_>("task_title")?,
-           "dubbing_progress":dubbing_progress,
+           "dubbing_progress":dubbing_progress,"render_progress":render_progress,"native_job_id":v_id,
            "priority":priority,"subtitle_job_id":subtitle_id,
            "render_job_id":render_id,"progress":progress.clamp(0,100),
            "stage_elapsed_seconds":secs_since(since,now),
@@ -393,8 +397,8 @@ async fn queue_get(
     // One task may be translating/rendering while Index-Echo is running.
     // Keep the original task-deduplicated queue and independently expose the
     // real dubbing operations; do not derive this panel from the P1 cursor.
-    let dubbing_tasks=sqlx::query_scalar::<_,Value>(r#"SELECT jsonb_build_object(
-        'task_id',t.id,'dubbing_job_id',j.id,
+    let mut dubbing_tasks=sqlx::query_scalar::<_,Value>(r#"SELECT jsonb_build_object(
+        'task_id',t.id,'dubbing_job_id',j.id,'native_job_id',j.id,
         'task_title',COALESCE(NULLIF(title.value_json->>'translated_title',''),NULLIF(title.value_json->>'source_title',''),t.publish_meta_json->>'title',t.source_url),
         'task_status',t.status::text,'priority',t.priority,
         'state',CASE WHEN j.state='awaiting' OR (j.state='running' AND j.lease_until>now()) THEN 'running' ELSE 'queued' END,
@@ -412,6 +416,38 @@ async fn queue_get(
           AND t.runtime_owner='rust' AND t.status::text<>'canceled'
         ORDER BY (j.state='running' AND j.lease_until>now()) DESC NULLS LAST,t.priority DESC,j.created_at LIMIT $1"#)
         .bind(limit).fetch_all(&state.db.pool).await?;
+    // Historical attempts without claim events remain explicitly unknown.
+    // Fetch one bounded aggregate for both views instead of a query per row.
+    let ids=items.iter().chain(dubbing_tasks.iter()).filter_map(|v|v["native_job_id"].as_str().and_then(|s|Uuid::parse_str(s).ok())).collect::<Vec<_>>();
+    let timing=sqlx::query_as::<_,(Uuid,Value)>(r#"WITH events AS (
+        SELECT e.job_id,e.kind,e.created_at,e.details,
+          lead(e.kind) OVER part AS next_kind,lead(e.created_at) OVER part AS next_at,lead(e.details) OVER part AS next_details
+        FROM workflow_events e WHERE e.workflow_id IN (SELECT workflow_id FROM vr2_jobs WHERE id=ANY($1)) AND e.job_id=ANY($1) AND e.kind IN ('job.claimed','job.succeeded','job.failed_attempt','job.global_paused','job.infrastructure_deferred','job.awaiting','job.operator_recovered','job.reboot_recovered')
+        WINDOW part AS(PARTITION BY e.job_id ORDER BY e.created_at,e.id)
+      ), observed AS (
+        SELECT job_id,min(created_at) FILTER(WHERE kind='job.claimed') AS first_claim,
+          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.claimed' AND (next_kind IN ('job.succeeded','job.failed_attempt','job.global_paused','job.infrastructure_deferred','job.awaiting') OR next_kind IS NULL) AND COALESCE(next_details->>'reason','')<>'lease_attempt_budget_exhausted') AS execution,
+          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.failed_attempt' AND details->>'state'='pending') AS retry_wait,
+          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.infrastructure_deferred') AS infrastructure_wait,
+          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.global_paused') AS pause_wait,
+          sum(extract(epoch from next_at-created_at)) FILTER(WHERE kind='job.claimed' AND (next_kind IN ('job.claimed','job.reboot_recovered') OR next_details->>'reason'='lease_attempt_budget_exhausted')) AS interrupted_unknown,
+          count(*) FILTER(WHERE kind='job.claimed') AS claims
+        FROM events GROUP BY job_id
+      )
+      SELECT j.id,jsonb_build_object(
+        'initial_queue_seconds',GREATEST(0,extract(epoch from COALESCE(j.started_at,now())-j.created_at)::bigint),
+        'observed_execution_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.execution,0)::bigint END,
+        'observed_retry_wait_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.retry_wait,0)::bigint END,
+        'observed_infrastructure_wait_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.infrastructure_wait,0)::bigint END,
+        'observed_pause_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.pause_wait,0)::bigint END,
+        'interrupted_unattributed_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.interrupted_unknown,0)::bigint END,
+        'partial_history',o.first_claim IS NULL OR j.started_at<o.first_claim-interval '1 second')
+      FROM vr2_jobs j LEFT JOIN observed o ON o.job_id=j.id WHERE j.id=ANY($1)"#)
+      .bind(&ids).fetch_all(&state.db.pool).await?;
+    let timing=timing.into_iter().collect::<std::collections::HashMap<_,_>>();
+    for row in items.iter_mut().chain(dubbing_tasks.iter_mut()){
+        if let Some(v)=row["native_job_id"].as_str().and_then(|s|Uuid::parse_str(s).ok()).and_then(|id|timing.get(&id)){row["timing"]=v.clone();}
+    }
     Ok(Json(json!({
         "settings":settings_snapshot(&state).await?,
         "running_count":running,"queued_count":queued,"tasks":items,"dubbing_tasks":dubbing_tasks

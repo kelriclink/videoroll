@@ -161,8 +161,8 @@ pub(crate) fn plan_event_cache(
     if boundaries.len() < 2 {
         return (None, "insufficient-event-boundaries".into());
     }
-    if boundaries.len() > 4096 {
-        return (None, format!("too-many-states:{}>4096", boundaries.len()));
+    if boundaries.len() > 8192 {
+        return (None, format!("too-many-states:{}>8192", boundaries.len()));
     }
     let frames = (duration_seconds * fps).ceil() as u64 + 1;
     if frames < 90 {
@@ -368,7 +368,7 @@ mod tests {
                 .starts_with("high-churn:")
         );
         let mut many = String::new();
-        for i in 0..2049 {
+        for i in 0..4097 {
             let start = i * 10;
             let end = start + 5;
             many.push_str(&format!(
@@ -382,7 +382,7 @@ mod tests {
             ));
         }
         assert!(
-            plan_event_cache(&ass(&many), "15/1", 300.0)
+            plan_event_cache(&ass(&many), "15/1", 600.0)
                 .1
                 .starts_with("too-many-states:")
         );

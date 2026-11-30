@@ -9,7 +9,31 @@ use std::{
     time::Instant,
 };
 use tempfile::Builder;
-use tokio::{fs, process::Command};
+use tokio::{fs, process::Command, io::{AsyncBufReadExt, BufReader, AsyncReadExt}};
+
+// Per-task scope isolates telemetry for simultaneous native renders.
+tokio::task_local! {
+    static RENDER_TELEMETRY: RenderTelemetryOwned;
+}
+struct RenderTelemetryOwned {
+    db: Database,
+    job_id: Uuid,
+    lease_token: Uuid,
+    duration: f64,
+}
+async fn write_render_progress(telemetry: &RenderTelemetryOwned, frame: i64, fps: f64, speed: f64, seconds: f64, label: &str) {
+    let percent=if telemetry.duration>0.0 {(seconds/telemetry.duration*100.0).clamp(0.0,99.0)}else{0.0};
+    let eta=if speed>0.0 && telemetry.duration>0.0 {Some(((telemetry.duration-seconds).max(0.0)/speed).round() as u64)}else{None};
+    let report=json!({"frame":frame,"fps":fps,"speed":speed,"encoded_seconds":seconds,"duration_seconds":telemetry.duration,"progress":percent,"eta_seconds":eta,"operation":label,"observed_at":chrono::Utc::now()});
+    let result=tokio::time::timeout(std::time::Duration::from_secs(2),sqlx::query(
+        "UPDATE operation_inbox SET result_json=COALESCE(result_json,'{}'::jsonb)||jsonb_build_object('render_progress',$3::jsonb) WHERE id=$1 AND lease_token=$2 AND status='running' AND lease_until>now()"
+    ).bind(telemetry.job_id).bind(telemetry.lease_token).bind(report).execute(&telemetry.db.pool)).await;
+    if !matches!(result,Ok(Ok(_))){tracing::debug!("render telemetry write deferred");}
+}
+async fn with_render_progress<T>(db:&Database,job:&WorkItem,duration:f64,future:impl std::future::Future<Output=AppResult<T>>)->AppResult<T>{
+    let t=RenderTelemetryOwned{db:db.clone(),job_id:job.id,lease_token:job.lease_token,duration};
+    RENDER_TELEMETRY.scope(t,future).await
+}
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -363,16 +387,45 @@ async fn ffmpeg_filter_available(config: &Config, name: &str) -> bool {
         .any(|line| line.split_whitespace().nth(1) == Some(name))
 }
 async fn run_ffmpeg(config: &Config, args: &[String], label: &str) -> AppResult<()> {
-    let output = Command::new(&config.ffmpeg_binary)
-        .args(args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let telemetry=RENDER_TELEMETRY.try_with(|t|RenderTelemetryOwned{db:t.db.clone(),job_id:t.job_id,lease_token:t.lease_token,duration:t.duration}).ok();
+    let encode=matches!(label,"VAAPI subtitle overlay"|"VAAPI legacy subtitle render"|"software render"|"soft subtitle mux");
+    let (status,stderr_bytes)=if let Some(t)=telemetry.filter(|_|encode){
+        let mut child=Command::new(&config.ffmpeg_binary)
+            .args(["-progress","pipe:1","-nostats","-stats_period","5"])
+            .args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .kill_on_drop(true).spawn()?;
+        let stdout=child.stdout.take().ok_or_else(||AppError::Unavailable("FFmpeg progress pipe absent".into()))?;
+        let mut stderr=child.stderr.take().ok_or_else(||AppError::Unavailable("FFmpeg error pipe absent".into()))?;
+        let progress=async {
+            let mut lines=BufReader::new(stdout).lines();
+            let (mut frame,mut fps,mut speed,mut seconds)=(0i64,0.0f64,0.0f64,0.0f64);
+            while let Some(line)=lines.next_line().await?{
+                if let Some((key,value))=line.split_once('='){
+                    match key {
+                        "frame"=>frame=value.trim().parse().unwrap_or(0),
+                        "fps"=>fps=value.trim().parse().unwrap_or(0.0),
+                        "speed"=>speed=value.trim().trim_end_matches('x').parse().unwrap_or(0.0),
+                        "out_time_us"=>seconds=value.trim().parse::<f64>().unwrap_or(0.0)/1_000_000.0,
+                        "progress"=>{write_render_progress(&t,frame,fps,speed,seconds.max(0.0),label).await;},
+                        _=>{}
+                    }
+                }
+            }
+            Ok::<(),std::io::Error>(())
+        };
+        let errors=async {
+            let mut tail=Vec::new();let mut chunk=[0u8;8192];
+            loop {let n=stderr.read(&mut chunk).await?;if n==0{break;}tail.extend_from_slice(&chunk[..n]);if tail.len()>8192{tail.drain(..tail.len()-8192);}}
+            Ok::<Vec<u8>,std::io::Error>(tail)
+        };
+        let (_,stderr_bytes,status)=tokio::try_join!(progress,errors,child.wait())?;
+        (status,stderr_bytes)
+    }else{
+        let output=Command::new(&config.ffmpeg_binary).args(args).stdin(Stdio::null()).kill_on_drop(true).output().await?;
+        (output.status,output.stderr)
+    };
+    if status.success() { return Ok(()); }
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let detail = stderr
         .chars()
         .rev()
@@ -381,11 +434,8 @@ async fn run_ffmpeg(config: &Config, args: &[String], label: &str) -> AppResult<
         .chars()
         .rev()
         .collect::<String>();
-    tracing::warn!(operation=label,status=%output.status,stderr=%detail,"FFmpeg media operation failed");
-    Err(AppError::Unavailable(format!(
-        "FFmpeg {label} failed with {}",
-        output.status
-    )))
+    tracing::warn!(operation=label,status=%status,stderr=%detail,"FFmpeg media operation failed");
+    Err(AppError::Unavailable(format!("FFmpeg {label} failed with {status}")))
 }
 async fn vaapi_decode_preflight(
     config: &Config,
@@ -587,10 +637,12 @@ async fn build_event_cache(
     for path in &frames {
         cache_bytes = cache_bytes.saturating_add(fs::metadata(path).await?.len());
     }
-    if cache_bytes > 256 * 1024 * 1024 {
-        tracing::warn!(
-            cache_bytes,
-            "ASS event cache exceeds 256 MiB; using live overlay"
+    // PNG cache is disk-backed, not a resident RGBA frame buffer.
+    // Bound disk use per render and preserve the fallback on oversized inputs.
+    let max_cache_mib=std::env::var("VIDEOROLL_V2_ASS_CACHE_MIB").ok().and_then(|v|v.parse::<u64>().ok()).unwrap_or(512).clamp(64,1024);
+    if cache_bytes > max_cache_mib * 1024 * 1024 {
+        tracing::warn!(cache_bytes,max_cache_mib,
+            "ASS event cache exceeds configured disk budget; using live overlay"
         );
         return Ok(None);
     }
@@ -1366,7 +1418,8 @@ pub async fn render(
             .ok_or_else(|| AppError::NotFound("render input video_raw asset missing".into()))?
     };
     let input = registry.resolve_existing(&source_key).await?;
-    probe_video(&config.ffprobe_binary, &input).await?;
+    let input_probe=probe_video(&config.ffprobe_binary, &input).await?;
+    let duration=input_probe["format"]["duration"].as_str().and_then(|v|v.parse::<f64>().ok()).unwrap_or(0.0);
     let (ass,srt)=if let Some((_,ass,srt))=explicit{(ass,srt)}
         else if let Some((_,ass,srt))=pinned{(ass,Some(srt))}
         else if let Some(inputs)=current{inputs}
@@ -1407,9 +1460,10 @@ pub async fn render(
                 .parent()
                 .ok_or_else(|| AppError::Invalid("render output parent missing".into()))?,
         )?;
-    let mut render_metrics = if soft{
-        mux_soft_sub(config,&input,subtitle.as_deref().ok_or_else(||AppError::Conflict("soft subtitle input missing".into()))?,temp.path()).await?
-    }else{transcode(config, &input, temp.path(), subtitle.as_deref(), &cfg).await?};
+    let mut render_metrics = with_render_progress(db,job,duration,async {
+        if soft{mux_soft_sub(config,&input,subtitle.as_deref().ok_or_else(||AppError::Conflict("soft subtitle input missing".into()))?,temp.path()).await}
+        else{transcode(config, &input, temp.path(), subtitle.as_deref(), &cfg).await}
+    }).await?;
     let tick=Instant::now();
     let output_probe=probe_video(&config.ffprobe_binary, temp.path()).await?;
     render_metrics["output_probe_seconds"]=json!(tick.elapsed().as_secs_f64());

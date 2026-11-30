@@ -144,6 +144,7 @@ async fn simultaneous_worker_claims_respect_download_setting() {
     .unwrap();
     assert_eq!(running, 2);
     // Keep test fixtures and config out of subsequent smoke stages.
+    sqlx::query("DELETE FROM workflow_events WHERE workflow_id IN (SELECT id FROM vr2_workflows WHERE task_id=ANY($1))").bind(&ids).execute(&db.pool).await.unwrap();
     sqlx::query("DELETE FROM vr2_jobs WHERE task_id=ANY($1)")
         .bind(&ids)
         .execute(&db.pool)
@@ -226,6 +227,20 @@ async fn global_pause_preserves_job_and_attempt_budget() {
     assert_eq!(second.attempts,first.attempts);
     assert_ne!(second.lease_token,first.lease_token);
     assert!(scheduler.suspend_claim(&first).await.is_err(),"stale lease must not alter resumed job");
+    scheduler.defer_claim(&second,Some("GPU readiness fixture")).await.unwrap();
+    assert!(scheduler.claim_scoped(Some((task,flow))).await.unwrap().is_none(),"infrastructure retry must back off");
+    let (attempts,delay):(i32,bool)=sqlx::query_as("SELECT attempts,available_at>now() FROM vr2_jobs WHERE id=$1").bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(attempts,0);
+    assert!(delay);
+    sqlx::query("UPDATE vr2_jobs SET available_at=now() WHERE id=$1").bind(id).execute(&db.pool).await.unwrap();
+    let third=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+    assert_eq!(third.attempts,first.attempts);
+    sqlx::query("UPDATE workflow_events SET details=jsonb_set(details,'{boot_id}',to_jsonb('old-test-boot'::text)) WHERE job_id=$1 AND kind='job.claimed' AND details->>'lease_token'=$2").bind(id).bind(third.lease_token.to_string()).execute(&db.pool).await.unwrap();
+    assert_eq!(scheduler.recover_after_reboot().await.unwrap(),1);
+    let fourth=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+    assert_eq!(fourth.attempts,first.attempts);
+    assert_ne!(fourth.lease_token,third.lease_token);
+    assert_eq!(scheduler.recover_after_reboot().await.unwrap(),0);
     sqlx::query("DELETE FROM workflow_events WHERE workflow_id=$1").bind(flow).execute(&db.pool).await.unwrap();
     sqlx::query("DELETE FROM vr2_jobs WHERE task_id=$1").bind(task).execute(&db.pool).await.unwrap();
     sqlx::query("DELETE FROM vr2_workflows WHERE task_id=$1").bind(task).execute(&db.pool).await.unwrap();
@@ -272,4 +287,37 @@ async fn dubbing_pipeline_cap() {
     sqlx::query("UPDATE tasks SET runtime_owner='python',runtime_origin=NULL WHERE id=ANY($1)").bind(&ids).execute(&db.pool).await.unwrap();
     sqlx::query("DELETE FROM tasks WHERE id=ANY($1)").bind(&ids).execute(&db.pool).await.unwrap();
     println!("PASS: concurrent dubbing admissions capped at {expected}");
+}
+
+#[tokio::test]
+async fn recover_exact_failed_subtitle_keeps_generation() {
+    if std::env::var("VIDEOROLL_V2_TEST_QUEUE_CLAIM").ok().as_deref()!=Some("1") {return;}
+    let uri=std::env::var("DATABASE_URL").expect("test database URL");
+    assert_eq!(uri.rsplit('/').next(),Some("videoroll_test"));
+    let _serial=QUEUE_TEST_LOCK.lock().await;
+    let db=Database::connect(&uri).await.unwrap();
+    let scheduler=Scheduler::new(db.clone(),Duration::from_secs(180));
+    let task=Uuid::new_v4();let flow=Uuid::new_v4();let id=Uuid::new_v4();
+    let temp=tempfile::tempdir().unwrap();
+    let key=format!("v2/raw/{task}/source.mp4");
+    let path=temp.path().join(&key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path,b"fixture media").unwrap();
+    let registry=videoroll_v2::storage::AssetRegistry::new(db.clone(),temp.path().to_path_buf());
+    sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,priority,retry_count) VALUES($1,'local','own','failed',100,0)").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE tasks SET runtime_owner='rust',runtime_origin='local_upload' WHERE id=$1").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage) VALUES($1,$2,1,'failed','subtitle')").bind(flow).bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state,payload,attempts,max_attempts,last_error,finished_at) VALUES($1,$2,$3,'subtitle',1,$4,'failed','{}',5,5,'stage is not available: translation is not a JSON object',now())").bind(id).bind(flow).bind(task).bind(format!("recover:{task}")).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES($1,$2,'video_raw',$3,$4,13)").bind(Uuid::new_v4()).bind(task).bind(&key).bind("0".repeat(64)).execute(&db.pool).await.unwrap();
+    scheduler.recover_failed_media(id,&registry).await.unwrap();
+    let (state,generation,attempts):(String,i32,i32)=sqlx::query_as("SELECT state,generation,attempts FROM vr2_jobs WHERE id=$1").bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!((state,generation,attempts),("pending".to_owned(),1,0));
+    assert!(scheduler.recover_failed_media(id,&registry).await.is_err());
+    sqlx::query("DELETE FROM workflow_events WHERE workflow_id=$1").bind(flow).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM vr2_jobs WHERE task_id=$1").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM vr2_workflows WHERE task_id=$1").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM assets WHERE task_id=$1").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE tasks SET runtime_owner='python',runtime_origin=NULL WHERE id=$1").bind(task).execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM tasks WHERE id=$1").bind(task).execute(&db.pool).await.unwrap();
+    println!("PASS: exact failed subtitle resumed with same job and generation");
 }

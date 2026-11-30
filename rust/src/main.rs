@@ -30,6 +30,11 @@ enum Command {
     },
     /// Start durable workflow workers. Requires a separate testing database.
     Worker,
+    /// Recover a specifically identified failed media operation, retaining checkpoints.
+    RecoverFailedMedia {
+        #[arg(long)]
+        job:uuid::Uuid,
+    },
     /// Process only one explicitly identified media-only workflow without global maintenance.
     TrialWorker {
         #[arg(long)]
@@ -241,8 +246,20 @@ async fn main() -> anyhow::Result<()> {
             let storage = AssetRegistry::new(db.clone(), config.storage_root.clone());
             Executor::new(config.clone(), db, scheduler, storage).auto_worker(task, workflow).await?;
         }
+        Command::RecoverFailedMedia {job}=>{
+            let scheduler=Scheduler::new(db.clone(),config.job_lease);
+            let storage=AssetRegistry::new(db.clone(),config.storage_root.clone());
+            scheduler.recover_failed_media(job,&storage).await?;
+            tracing::info!(%job,"checkpoint recovery admitted");
+        }
         Command::Worker => {
             let scheduler = Scheduler::new(db.clone(), config.job_lease);
+            if !config.remote_renderer_enabled && config.worker_gateway.is_none(){
+                match scheduler.recover_after_reboot().await{
+                    Ok(count)=>tracing::info!(count,"local previous-boot recovery completed"),
+                    Err(error)=>tracing::warn!(%error,"previous-boot recovery unavailable"),
+                }
+            }
             let storage = AssetRegistry::new(db.clone(), config.storage_root.clone());
             let maintenance_store = storage.clone();
             let trace_scheduler = scheduler.clone();

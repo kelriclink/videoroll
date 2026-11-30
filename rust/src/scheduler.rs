@@ -70,6 +70,11 @@ impl Scheduler {
     /// Release only the exact lease stopped by a cooperative global pause.
     /// Preserve the workflow, job identity, artifacts, progress and retry budget.
     pub async fn suspend_claim(&self, item: &WorkItem) -> AppResult<()> {
+        self.defer_claim(item, None).await
+    }
+
+    // Only explicitly recognized, replay-safe infrastructure failures reach this path.
+    pub async fn defer_claim(&self, item: &WorkItem, infrastructure: Option<&str>) -> AppResult<()> {
         if !matches!(item.stage, Stage::Download | Stage::Subtitle | Stage::Render | Stage::Dubbing) {
             return Err(AppError::Conflict("stage cannot be interrupted by global pause".into()));
         }
@@ -79,13 +84,14 @@ impl Scheduler {
         sqlx::query("SELECT id FROM pipeline_runs WHERE id=$1 FOR UPDATE")
             .bind(item.workflow_id).fetch_one(&mut *tx).await?;
         let changed=sqlx::query("UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL,
-            attempt_count=GREATEST(0,attempt_count-1),available_at=now(),updated_at=now()
-            FROM pipeline_runs w,tasks t WHERE j.id=$1 AND j.lease_token=$2 AND j.status='running'
+            attempt_count=GREATEST(0,attempt_count-1),available_at=now()+CASE WHEN $7::text IS NULL THEN interval '0 seconds' ELSE interval '60 seconds' END,
+            last_error=COALESCE($7,j.last_error),updated_at=now()
+            FROM pipeline_runs w,tasks t WHERE j.id=$1 AND j.lease_token=$2 AND j.status='running' AND j.lease_until>now()
             AND j.runtime_engine='rust-v2' AND j.workflow_id=$3 AND j.generation=$4 AND j.task_id=$5 AND j.stage=$6
             AND w.id=j.workflow_id AND w.generation=j.generation AND w.state='running'
             AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.request_json->'parallel_youdub'='true'::jsonb OR w.request_json->'parallel_echo'='true'::jsonb)))
             AND w.engine='rust-v2' AND t.id=j.task_id AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status")
-            .bind(item.id).bind(item.lease_token).bind(item.workflow_id).bind(item.generation).bind(item.task_id).bind(item.stage.as_str())
+            .bind(item.id).bind(item.lease_token).bind(item.workflow_id).bind(item.generation).bind(item.task_id).bind(item.stage.as_str()).bind(infrastructure)
             .execute(&mut *tx).await?.rows_affected();
         if changed!=1 {return Err(AppError::Conflict("pause lease no longer owned".into()))}
         if item.stage==Stage::Subtitle {
@@ -93,10 +99,82 @@ impl Scheduler {
                 WHERE id=$1 AND operation_key=$2 AND status::text='running'")
                 .bind(item.id).bind(&item.operation_key).execute(&mut *tx).await?;
         }
-        Self::event(&mut tx,item.workflow_id,Some(item.id),"job.global_paused",json!({"stage":item.stage})).await?;
+        Self::event(&mut tx,item.workflow_id,Some(item.id),if infrastructure.is_some(){"job.infrastructure_deferred"}else{"job.global_paused"},json!({"stage":item.stage,"reason":infrastructure})).await?;
         tx.commit().await?;
         Ok(())
     }
+    /// Reopen only an exact failed local media operation, preserving its
+    /// checkpoint identity and the publication ledger. Never retry submission.
+    pub async fn recover_failed_media(&self, id:Uuid, registry:&crate::storage::AssetRegistry) -> AppResult<()> {
+        let mut tx=self.db.pool.begin().await?;
+        let (task,flow):(Uuid,Uuid)=sqlx::query_as("SELECT task_id,workflow_id FROM vr2_jobs WHERE id=$1").bind(id).fetch_one(&mut *tx).await?;
+        sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE").bind(task).fetch_one(&mut *tx).await?;
+        sqlx::query("SELECT id FROM pipeline_runs WHERE id=$1 FOR UPDATE").bind(flow).fetch_one(&mut *tx).await?;
+        let row=sqlx::query("SELECT j.stage,j.attempts,j.last_error,w.configuration,t.status::text AS task_status FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
+          WHERE j.id=$1 AND j.state='failed' AND j.lease_token IS NULL AND j.lease_until IS NULL AND j.attempts>=j.max_attempts AND w.state='failed' AND w.generation=j.generation AND w.current_stage=j.stage
+          AND t.runtime_owner='rust' AND t.stopped_status IS NULL AND t.source_license::text<>'unknown'
+          AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)
+          AND NOT EXISTS(SELECT 1 FROM vr2_jobs other WHERE other.task_id=t.id AND other.state IN ('pending','running','awaiting','unknown'))
+          AND NOT EXISTS(SELECT 1 FROM publish_batches b WHERE b.task_id=t.id AND b.state::text<>'succeeded')
+          FOR UPDATE OF j").bind(id).fetch_optional(&mut *tx).await?.ok_or_else(||AppError::Conflict("failed operation is not safely recoverable".into()))?;
+        let stage:String=row.try_get("stage")?;
+        let error:String=row.try_get("last_error")?;
+        let configuration:Value=row.try_get("configuration")?;
+        let status:String=row.try_get("task_status")?;
+        let eligible=match stage.as_str(){
+            "subtitle"=>status=="failed" && (error=="stage attempt budget exhausted after worker lease expiry" || error=="stage is not available: translation is not a JSON object")
+                && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1) OR EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1)").bind(task).fetch_one(&mut *tx).await?,
+            "dubbing"=>status=="published" && (error.starts_with("conflict: nvidia-smi GPU memory query") || error.starts_with("conflict: GPU free VRAM is only "))
+                && configuration["post_publish_auto_append"]==true
+                && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM vr2_jobs p WHERE p.workflow_id=$1 AND p.stage='publish' AND p.state='succeeded' AND p.id::text=$2) AND (SELECT count(*) FROM publish_jobs WHERE task_id=$3 AND state::text='published' AND bvid IS NOT NULL AND NOT upload_active)=1 AND NOT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$3 AND (state::text<>'published' OR upload_active)) AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE task_id=$3)")
+                  .bind(flow).bind(configuration["post_publish_p2"].as_str()).bind(task).fetch_one(&mut *tx).await?,
+            _=>false
+        };
+        if !eligible{return Err(AppError::Conflict("failure or publication evidence does not permit checkpoint recovery".into()));}
+        let keys=sqlx::query_scalar::<_,String>("SELECT DISTINCT ON (kind) storage_key FROM assets WHERE task_id=$1 AND (kind::text='video_raw' OR ($2='dubbing' AND kind::text='subtitle_srt')) ORDER BY kind,created_at DESC,id DESC").bind(task).bind(&stage).fetch_all(&mut *tx).await?;
+        if keys.len()!=if stage=="dubbing"{2}else{1}{return Err(AppError::Conflict("required source assets missing".into()));}
+        for key in keys{let path=registry.resolve_existing(&key).await?;if !tokio::fs::metadata(path).await.is_ok_and(|m|m.is_file()&&m.len()>0){return Err(AppError::Conflict("required source file absent".into()));}}
+        let attempts:i32=row.try_get("attempts")?;
+        sqlx::query("UPDATE vr2_jobs SET state='pending',attempts=0,last_error=NULL,finished_at=NULL,available_at=now(),updated_at=now() WHERE id=$1 AND state='failed'").bind(id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE vr2_workflows SET state='running',last_error=NULL,updated_at=now() WHERE id=$1 AND state='failed'").bind(flow).execute(&mut *tx).await?;
+        if stage=="subtitle" {
+            sqlx::query("UPDATE subtitle_jobs SET status='queued',error_message=NULL,lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now() WHERE id=$1 AND status::text='failed'").bind(id).execute(&mut *tx).await?;
+            sqlx::query("UPDATE tasks SET status='downloaded'::task_status,error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1 AND status='failed'::task_status").bind(task).execute(&mut *tx).await?;
+        }
+        Self::event(&mut tx,flow,Some(id),"job.operator_recovered",json!({"stage":stage,"previous_attempts":attempts,"previous_error":error})).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// On the same physical host, a persisted claim from a different boot
+    /// proves the local executor is gone. Refund that interrupted attempt
+    /// before exhausted-lease reconciliation; never apply to publish.
+    pub async fn recover_after_reboot(&self)->AppResult<u64>{
+        let Ok(boot)=std::fs::read_to_string("/proc/sys/kernel/random/boot_id")else{return Ok(0)};
+        let Ok(host)=std::fs::read_to_string("/etc/hostname")else{return Ok(0)};
+        let rows=sqlx::query_as::<_,(Uuid,Uuid,Uuid,Uuid)>("SELECT j.id,j.task_id,j.workflow_id,j.lease_token FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
+          WHERE j.state='running' AND j.lease_token IS NOT NULL AND j.stage IN ('download','subtitle','render','dubbing') AND w.state='running' AND w.generation=j.generation
+          AND EXISTS(SELECT 1 FROM workflow_events e WHERE e.workflow_id=w.id AND e.job_id=j.id AND e.kind='job.claimed' AND e.details->>'lease_token'=j.lease_token::text AND e.details->>'host'=$1 AND e.details->>'boot_id'<>$2)")
+          .bind(host.trim()).bind(boot.trim()).fetch_all(&self.db.pool).await?;
+        let mut count=0;
+        for (id,task,flow,token) in rows{
+            let mut tx=self.db.pool.begin().await?;
+            sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE").bind(task).fetch_one(&mut *tx).await?;
+            sqlx::query("SELECT id FROM pipeline_runs WHERE id=$1 FOR UPDATE").bind(flow).fetch_one(&mut *tx).await?;
+            let stage=sqlx::query_scalar::<_,String>("UPDATE operation_inbox j SET status='pending',attempt_count=GREATEST(0,attempt_count-1),lease_token=NULL,lease_owner=NULL,lease_until=NULL,available_at=now(),updated_at=now() FROM pipeline_runs w,tasks t
+              WHERE j.id=$1 AND j.lease_token=$2 AND j.status='running' AND j.runtime_engine='rust-v2' AND j.stage IN ('download','subtitle','render','dubbing')
+              AND w.id=j.workflow_id AND w.state='running' AND w.generation=j.generation AND t.id=j.task_id AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status RETURNING j.stage")
+              .bind(id).bind(token).fetch_optional(&mut *tx).await?;
+            if let Some(stage)=stage{
+                if stage=="subtitle"{sqlx::query("UPDATE subtitle_jobs SET status='queued',lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now() WHERE id=$1 AND status::text='running'").bind(id).execute(&mut *tx).await?;}
+                Self::event(&mut tx,flow,Some(id),"job.reboot_recovered",json!({"stage":stage,"reason":"previous host boot ended"})).await?;
+                count+=1;
+            }
+            tx.commit().await?;
+        }
+        Ok(count)
+    }
+
     fn lease_seconds(&self) -> i64 {
         self.lease.as_secs().clamp(30, 3600) as i64
     }
@@ -1167,7 +1245,7 @@ impl Scheduler {
         let dubbing_limit = stage_limit("VIDEOROLL_V2_DUBBING_SLOTS", 1).min(2);
         let row = sqlx::query(
             r#"WITH next AS (
-                SELECT j.id FROM vr2_jobs j
+                SELECT j.id,j.state AS prior_state,j.lease_until AS prior_lease_until FROM vr2_jobs j
                 JOIN vr2_workflows w ON w.id=j.workflow_id
                 JOIN tasks t ON t.id=j.task_id
                 WHERE w.state='running' AND t.runtime_owner='rust' AND t.status <> 'canceled'::task_status
@@ -1228,10 +1306,11 @@ impl Scheduler {
             ) UPDATE vr2_jobs j SET state='running',lease_token=$1,
                 lease_until=clock_timestamp()+($2 * interval '1 second'),
                 attempts=attempts+1,started_at=COALESCE(started_at,now()),
-                result=CASE WHEN j.stage='dubbing' THEN COALESCE(j.result,'{}'::jsonb)-'dubbing_progress' ELSE j.result END,
+                result=CASE WHEN j.stage='dubbing' THEN COALESCE(j.result,'{}'::jsonb)-'dubbing_progress'
+                            WHEN j.stage='render' THEN COALESCE(j.result,'{}'::jsonb)-'render_progress' ELSE j.result END,
                 updated_at=now() FROM next WHERE j.id=next.id
                 RETURNING j.id,j.workflow_id,j.task_id,j.stage,j.generation,j.operation_key,
-                          j.lease_token,j.attempts,j.max_attempts,j.payload"#,
+                          j.lease_token,j.attempts,j.max_attempts,j.payload,next.prior_state,next.prior_lease_until"#,
         )
         .bind(Uuid::new_v4())
         .bind(self.lease_seconds())
@@ -1245,6 +1324,15 @@ impl Scheduler {
         .bind(dubbing_limit)
         .fetch_optional(&mut *tx)
         .await?;
+        if let Some(r)=row.as_ref(){
+            Self::event(&mut tx,r.try_get("workflow_id")?,Some(r.try_get("id")?),"job.claimed",
+                json!({"stage":r.try_get::<String,_>("stage")?,"attempts":r.try_get::<i32,_>("attempts")?,
+                    "previous_state":r.try_get::<String,_>("prior_state")?,
+                    "previous_lease_until":r.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("prior_lease_until")?,
+                    "lease_token":r.try_get::<Uuid,_>("lease_token")?,
+                    "boot_id":std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|v|v.trim().to_owned()),
+                    "host":std::fs::read_to_string("/etc/hostname").ok().map(|v|v.trim().to_owned())})).await?;
+        }
         tx.commit().await?;
         let Some(row) = row else { return Ok(None) };
         let name: String = row.try_get("stage")?;

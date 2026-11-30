@@ -23,9 +23,30 @@ async fn drive_stage<T>(
     }
 }
 
+// Classify only known replay-safe infrastructure faults. Do not refund
+// arbitrary conflicts, malformed model output or irreversible publication.
+fn infrastructure_reason(stage: Stage, err: &AppError) -> Option<&'static str> {
+    if !matches!(stage,Stage::Download|Stage::Subtitle|Stage::Render|Stage::Dubbing) {return None;}
+    match err {
+        AppError::Conflict(s) if stage==Stage::Dubbing && (s.starts_with("nvidia-smi GPU memory query") || s.starts_with("nvidia-smi unavailable:") || s.starts_with("GPU free VRAM is only "))=>Some("GPU not ready"),
+        AppError::Upstream(e) if matches!(stage,Stage::Download|Stage::Subtitle) && (e.is_connect() || e.is_timeout())=>Some("upstream connection unavailable"),
+        AppError::Unavailable(s) if stage==Stage::Subtitle && [" HTTP 429"," HTTP 502"," HTTP 503"," HTTP 504"].iter().any(|code|s.contains(code))=>Some("subtitle provider temporarily unavailable"),
+        AppError::Io(e) if e.raw_os_error()==Some(libc::ENOSPC)=>Some("disk space unavailable"),
+        _=>None
+    }
+}
+
 #[cfg(test)]
 mod heartbeat_tests {
     use super::*;
+
+    #[test]
+    fn infrastructure_classification_is_narrow(){
+        assert!(infrastructure_reason(Stage::Dubbing,&AppError::Conflict("nvidia-smi GPU memory query failed".into())).is_some());
+        assert!(infrastructure_reason(Stage::Subtitle,&AppError::Unavailable("translation provider HTTP 503".into())).is_some());
+        assert!(infrastructure_reason(Stage::Subtitle,&AppError::Unavailable("translation is not a JSON object".into())).is_none());
+        assert!(infrastructure_reason(Stage::Publish,&AppError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC))).is_none());
+    }
 
     #[tokio::test]
     async fn heartbeat_waiting_for_stage_lock_does_not_suspend_stage() {
@@ -454,6 +475,11 @@ impl Executor {
                             self.scheduler.suspend_claim(&job).await
                         }
                         Ok(result) => self.scheduler.complete(&job, result).await,
+                        Err(ref err) if interruptible && infrastructure_reason(job.stage,err).is_some() => {
+                            let reason=infrastructure_reason(job.stage,err).unwrap();
+                            warn!(job_id=%job.id,reason,"infrastructure not ready; deferring without consuming an attempt");
+                            self.scheduler.defer_claim(&job,Some(reason)).await
+                        }
                         Err(err) => {
                             error!(job_id=%job.id,error=%err,"stage execution failed");
                             self.scheduler.fail(&job, &err.to_string()).await

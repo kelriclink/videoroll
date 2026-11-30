@@ -21,6 +21,8 @@ type TaskQueueItem = {
   render_job_id?: string | null;
   progress: number;
   stage_elapsed_seconds: number;
+  render_progress?: { fps?: number; speed?: number; eta_seconds?: number | null; observed_at?: string } | null;
+  timing?: { initial_queue_seconds?: number; observed_execution_seconds?: number | null; observed_retry_wait_seconds?: number | null; observed_infrastructure_wait_seconds?: number | null; observed_pause_seconds?: number | null; interrupted_unattributed_seconds?: number | null; partial_history?: boolean };
   error_message?: string | null;
   created_at: string;
   updated_at: string;
@@ -73,6 +75,17 @@ const BROKER_QUEUE_LABELS: Record<string, string> = {
   celery: "默认队列（应保持为空）",
 };
 
+function renderTelemetryLabel(t: TaskQueueItem): string {
+  const r=t.render_progress;
+  if (!r) return "";
+  return [r.fps!=null?`${r.fps.toFixed(1)} FPS`:"",r.speed!=null?`${r.speed.toFixed(2)}x`:"",r.eta_seconds!=null?`预计剩余 ${elapsedLabel(r.eta_seconds)}`:""].filter(Boolean).join(" · ");
+}
+function timingLabel(t: TaskQueueItem): string {
+  const s=t.timing;
+  if (!s) return "";
+  const f=(v:number|null|undefined)=>v==null?"未知":elapsedLabel(v);
+  return `初始排队 ${f(s.initial_queue_seconds)} · 实测执行 ${f(s.observed_execution_seconds)} · 重试等待 ${f(s.observed_retry_wait_seconds)} · 基础设施等待 ${f(s.observed_infrastructure_wait_seconds)} · 暂停 ${f(s.observed_pause_seconds)} · 中断未归因 ${f(s.interrupted_unattributed_seconds)}${s.partial_history?"（历史记录不完整）":""}`;
+}
 function brokerAgeLabel(seconds: number | null): string {
   if (seconds === null) return "未知";
   if (seconds < 60) return `${seconds} 秒`;
@@ -386,7 +399,9 @@ export default function RenderQueuePage() {
                   </div>
                   <Link to={`/tasks/${t.task_id}`} className="inline-block break-words text-xs text-sky-700 underline">{t.task_title || `任务 ${t.task_id.slice(0, 8)}`}</Link>
                   {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {t.dubbing_progress?.stage || "等待阶段详情"}{t.attempt ? ` · 尝试 ${t.attempt}/${t.max_attempts ?? "?"}` : ""}{t.dubbing_progress?.segments_total != null ? ` · ${t.dubbing_progress.segments_completed ?? 0}/${t.dubbing_progress.segments_total} 段` : ""}</div>}
+                  {t.render_progress && <div className="text-xs text-slate-500">{renderTelemetryLabel(t)}</div>}
                   <div className="text-xs text-slate-500">本阶段累计（含排队）：{elapsedLabel(t.stage_elapsed_seconds)}</div>
+                  {t.timing && <div className="text-xs text-slate-500">{timingLabel(t)}</div>}
                   <div className="break-words text-xs text-slate-500">字幕 {t.subtitle_job_id?.slice(0, 8) ?? "-"} · 渲染 {t.render_job_id?.slice(0, 8) ?? "-"}</div>
                   <div className="text-xs text-slate-500">更新 {new Date(t.updated_at).toLocaleString()}</div>
                   {t.error_message ? (
@@ -420,8 +435,8 @@ export default function RenderQueuePage() {
                     <td className="py-2 pr-3 text-xs" title={`VideoRoll priority=${t.priority}`}>{priorityLabel(t.priority)}</td>
                     <td className="py-2 pr-3 text-xs">{paused && t.state === "queued" ? "全局暂停" : queueStateLabel(t.state)}</td>
                     <td className="py-2 pr-3 text-xs">{queueStageLabel(t.stage)}</td>
-                    <td className="py-2 pr-3 font-mono text-xs">{t.progress}%</td>
-                    <td className="py-2 pr-3 text-xs whitespace-nowrap">{elapsedLabel(t.stage_elapsed_seconds)}</td>
+                    <td className="py-2 pr-3 font-mono text-xs">{t.progress}%{t.render_progress && <div className="text-slate-500">{renderTelemetryLabel(t)}</div>}</td>
+                    <td className="py-2 pr-3 text-xs">{elapsedLabel(t.stage_elapsed_seconds)}{t.timing && <div className="text-slate-500 max-w-xs">{timingLabel(t)}</div>}</td>
                     <td className="py-2 pr-3">
                       <Link className="text-xs text-slate-900 hover:underline" to={`/tasks/${t.task_id}`}>
                         {t.task_title || t.task_id.slice(0, 8)}
