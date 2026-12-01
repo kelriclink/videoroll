@@ -120,14 +120,24 @@ impl SourceRecovery {
     pub(crate) fn from_asset(asset: &crate::domain::AssetInfo, video_id: String) -> Option<Self> {
         let sha = asset.sha256.as_deref()?;
         let size = asset.size_bytes?;
-        if size <= 0 || sha.len()!=64 || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-            || asset.kind!="video_raw"
-            || !asset.storage_key.starts_with(&format!("v2/raw/{}/",asset.task_id))
-            || AssetRegistry::checked_key(&asset.storage_key).is_err() {
+        if size <= 0
+            || sha.len() != 64
+            || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || asset.kind != "video_raw"
+            || !asset
+                .storage_key
+                .starts_with(&format!("v2/raw/{}/", asset.task_id))
+            || AssetRegistry::checked_key(&asset.storage_key).is_err()
+        {
             return None;
         }
-        Some(Self { asset_id:asset.id, storage_key:asset.storage_key.clone(),
-            sha256:sha.to_ascii_lowercase(),size_bytes:size,video_id })
+        Some(Self {
+            asset_id: asset.id,
+            storage_key: asset.storage_key.clone(),
+            sha256: sha.to_ascii_lowercase(),
+            size_bytes: size,
+            video_id,
+        })
     }
 }
 pub async fn download_youtube(
@@ -152,29 +162,47 @@ pub async fn download_youtube(
     };
     let recovery: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT configuration->'source_recovery' FROM vr2_workflows WHERE id=$1",
-    ).bind(job.workflow_id).fetch_one(&db.pool).await?;
-    let recovery: Option<SourceRecovery> = recovery.map(serde_json::from_value).transpose()
-        .map_err(|_|AppError::Conflict("invalid source recovery proof".into()))?;
+    )
+    .bind(job.workflow_id)
+    .fetch_one(&db.pool)
+    .await?;
+    let recovery: Option<SourceRecovery> = recovery
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| AppError::Conflict("invalid source recovery proof".into()))?;
     if let Some(proof) = &recovery {
         let raw = sqlx::query_as::<_,crate::domain::AssetInfo>(
             "SELECT id,task_id,kind::text AS kind,storage_key,sha256,size_bytes,duration_ms,created_at
              FROM assets WHERE task_id=$1 AND kind::text='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1",
         ).bind(job.task_id).fetch_optional(&db.pool).await?;
-        let current = raw.as_ref().and_then(|a| SourceRecovery::from_asset(a,
-            source.as_deref().and_then(|u|youtube_video_id(u).ok()).unwrap_or_default()));
-        if current.as_ref()!=Some(proof) {
-            return Err(AppError::Conflict("historical source identity changed during recovery".into()));
+        let current = raw.as_ref().and_then(|a| {
+            SourceRecovery::from_asset(
+                a,
+                source
+                    .as_deref()
+                    .and_then(|u| youtube_video_id(u).ok())
+                    .unwrap_or_default(),
+            )
+        });
+        if current.as_ref() != Some(proof) {
+            return Err(AppError::Conflict(
+                "historical source identity changed during recovery".into(),
+            ));
         }
         let path = registry.resolve_existing(&proof.storage_key).await?;
         match fs::symlink_metadata(&path).await {
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
-            Ok(meta) if meta.is_file() && meta.len()>0 => {},
-            Ok(_) => return Err(AppError::Conflict("historical source path is not a nonempty regular file".into())),
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+            Ok(_) => {
+                return Err(AppError::Conflict(
+                    "historical source path is not a nonempty regular file".into(),
+                ));
+            }
         }
     }
     let rel_dir = if recovery.is_some() {
-        format!("v2/raw/{}/recovery-{}", job.task_id,job.workflow_id)
+        format!("v2/raw/{}/recovery-{}", job.task_id, job.workflow_id)
     } else {
         format!("v2/raw/{}", job.task_id)
     };
@@ -260,14 +288,30 @@ pub async fn download_youtube(
         .replace('\\', "/");
     let (digest, size) = registry.sha256(&key).await?;
     // Original reporter reserves 99 for storing; 100 only follows commit.
-    crate::download_runtime::record(db,job,&crate::download_runtime::Progress{
-        downloaded_bytes:size,total_bytes:Some(size),speed_bytes_per_second:None,
-        eta_seconds:None,percent:99,
-    }).await?;
-    // The downloader emits its own info JSON from the same extraction that
-    // produced the video. Avoid a second network request after media succeeds.
+    crate::download_runtime::record(
+        db,
+        job,
+        &crate::download_runtime::Progress {
+            downloaded_bytes: size,
+            total_bytes: Some(size),
+            speed_bytes_per_second: None,
+            eta_seconds: None,
+            percent: 99,
+        },
+    )
+    .await?;
+    // Reuse the downloader's sidecar when intact; otherwise recover metadata
+    // with yt-dlp's metadata-only mode without transferring the media again.
     let info_path = video.with_extension("info.json");
-    let downloaded_info = crate::youtube_meta::read_downloaded_info(registry, &info_path, &source).await?;
+    let downloaded_info = crate::youtube_meta::recover_downloaded_info(
+        db,
+        registry,
+        config,
+        &info_path,
+        &source,
+        job.task_id,
+    )
+    .await?;
     if let Some((old_key, expected, expected_size)) = missing_source {
         if !expected.eq_ignore_ascii_case(&digest) || expected_size.is_some_and(|v| v != size) {
             return Err(AppError::Conflict("redownloaded source differs from historical asset; reconcile before using derived media".into()));
@@ -283,7 +327,9 @@ pub async fn download_youtube(
                 ));
             }
             if !scheduler.heartbeat(job).await? {
-                return Err(AppError::Conflict("download lease lost before source restoration".into()));
+                return Err(AppError::Conflict(
+                    "download lease lost before source restoration".into(),
+                ));
             }
             // Link rather than rename: never overwrite a source restored by
             // another process after the existence check. Both paths are under
@@ -297,12 +343,24 @@ pub async fn download_youtube(
     }
     // Match Python: cover failure never discards the successfully downloaded
     // video or prior cover asset. Prepare outside the database transaction.
-    let mut cover=if let Some(info)=downloaded_info.as_ref(){
-        match crate::youtube_meta::prepare_downloaded_cover(db,registry,config,job.task_id,info).await {
-            Ok(v)=>v,Err(_)=>{tracing::warn!(task_id=%job.task_id,"YouTube cover unavailable; keeping existing cover");None}
+    let mut cover = if let Some(info) = downloaded_info.as_ref() {
+        match crate::youtube_meta::prepare_downloaded_cover(db, registry, config, job.task_id, info)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                tracing::warn!(task_id=%job.task_id,"YouTube cover unavailable; keeping existing cover");
+                None
+            }
         }
-    }else{None};
-    if !scheduler.heartbeat(job).await?{return Err(AppError::Conflict("download lease lost before asset registration".into()));}
+    } else {
+        None
+    };
+    if !scheduler.heartbeat(job).await? {
+        return Err(AppError::Conflict(
+            "download lease lost before asset registration".into(),
+        ));
+    }
     registry
         .register(
             &key,
@@ -321,12 +379,20 @@ pub async fn download_youtube(
     if let Some(info) = downloaded_info.as_ref() {
         crate::youtube_meta::persist_downloaded_info(&mut tx, job.task_id, info, &source).await?;
     }
-    let registered_cover=if let Some(c)=cover.as_ref(){crate::youtube_meta::persist_downloaded_cover(&mut tx,job.task_id,c).await?}else{false};
+    let registered_cover = if let Some(c) = cover.as_ref() {
+        crate::youtube_meta::persist_downloaded_cover(&mut tx, job.task_id, c).await?
+    } else {
+        false
+    };
     sqlx::query(
         "UPDATE tasks SET status='downloaded'::task_status,error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1 AND status IN ('created'::task_status,'ingested'::task_status)"
     ).bind(job.task_id).execute(&mut *tx).await?;
     tx.commit().await?;
-    if registered_cover {if let Some(c)=cover.as_mut(){c.committed();}}
+    if registered_cover {
+        if let Some(c) = cover.as_mut() {
+            c.committed();
+        }
+    }
     Ok(serde_json::json!({"storage_key":key,"sha256":digest,"size_bytes":size}))
 }
 #[cfg(test)]
@@ -334,23 +400,27 @@ mod tests {
     use super::*;
     #[test]
     fn recovery_requires_task_owned_native_raw_and_digest() {
-        let task=Uuid::new_v4();
-        let mut asset=crate::domain::AssetInfo {
-            id:Uuid::new_v4(),task_id:task,kind:"video_raw".into(),
-            storage_key:format!("v2/raw/{task}/native/source.mp4"),
-            sha256:Some("AB".repeat(32)),size_bytes:Some(42),duration_ms:None,
-            created_at:chrono::Utc::now(),
+        let task = Uuid::new_v4();
+        let mut asset = crate::domain::AssetInfo {
+            id: Uuid::new_v4(),
+            task_id: task,
+            kind: "video_raw".into(),
+            storage_key: format!("v2/raw/{task}/native/source.mp4"),
+            sha256: Some("AB".repeat(32)),
+            size_bytes: Some(42),
+            duration_ms: None,
+            created_at: chrono::Utc::now(),
         };
-        let proof=SourceRecovery::from_asset(&asset,"0123456789A".into()).unwrap();
-        assert_eq!(proof.sha256,"ab".repeat(32));
-        asset.storage_key=format!("v2/raw/{}/source.mp4",Uuid::new_v4());
-        assert!(SourceRecovery::from_asset(&asset,"0123456789A".into()).is_none());
-        asset.storage_key=format!("v2/raw/{task}/source.mp4");
-        asset.sha256=None;
-        assert!(SourceRecovery::from_asset(&asset,"0123456789A".into()).is_none());
-        asset.sha256=Some("ab".repeat(32));
-        asset.size_bytes=Some(0);
-        assert!(SourceRecovery::from_asset(&asset,"0123456789A".into()).is_none());
+        let proof = SourceRecovery::from_asset(&asset, "0123456789A".into()).unwrap();
+        assert_eq!(proof.sha256, "ab".repeat(32));
+        asset.storage_key = format!("v2/raw/{}/source.mp4", Uuid::new_v4());
+        assert!(SourceRecovery::from_asset(&asset, "0123456789A".into()).is_none());
+        asset.storage_key = format!("v2/raw/{task}/source.mp4");
+        asset.sha256 = None;
+        assert!(SourceRecovery::from_asset(&asset, "0123456789A".into()).is_none());
+        asset.sha256 = Some("ab".repeat(32));
+        asset.size_bytes = Some(0);
+        assert!(SourceRecovery::from_asset(&asset, "0123456789A".into()).is_none());
     }
     #[test]
     fn youtube_validation_is_not_an_arbitrary_ssrf_gate() {
