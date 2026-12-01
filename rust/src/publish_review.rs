@@ -15,6 +15,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 const KEY: &str = "publish.review.settings";
@@ -184,6 +185,10 @@ fn plain_subtitle(raw: &str) -> String {
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+const MAX_REVIEW_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
+fn subtitle_size_allowed(size: u64) -> bool {
+    size <= MAX_REVIEW_SUBTITLE_BYTES
+}
 async fn subtitle_content(db: &Database, storage: &AssetRegistry, id: Uuid) -> AppResult<String> {
     let key: Option<String> = sqlx::query_scalar(
         "SELECT storage_key FROM assets WHERE task_id=$1 AND kind='subtitle_srt'::asset_kind
@@ -196,11 +201,14 @@ async fn subtitle_content(db: &Database, storage: &AssetRegistry, id: Uuid) -> A
         return Ok(String::new());
     };
     let path = storage.resolve_existing(&key).await?;
-    let metadata = tokio::fs::metadata(&path).await?;
-    if metadata.len() > 256_000 {
+    let file = tokio::fs::File::open(path).await?;
+    let mut bytes = Vec::new();
+    file.take(MAX_REVIEW_SUBTITLE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if !subtitle_size_allowed(bytes.len() as u64) {
         return Err(AppError::Invalid("subtitle too large for AI review".into()));
     }
-    let bytes = tokio::fs::read(path).await?;
     let raw =
         String::from_utf8(bytes).map_err(|_| AppError::Invalid("subtitle UTF8 invalid".into()))?;
     Ok(plain_subtitle(&raw))
@@ -495,10 +503,10 @@ async fn read_review(
             .fetch_optional(&state.db.pool)
             .await?;
     if let Some((saved_fingerprint, mut result)) = saved
-        && let Some(meta) = crate::publish_meta::saved(&state.db,&state.storage,id).await?
+        && let Some(meta) = crate::publish_meta::saved(&state.db, &state.storage, id).await?
     {
         let subtitle = subtitle_content(&state.db, &state.storage, id).await?;
-        let fingerprint = fingerprint(&meta, &cfg, &limited(&subtitle, 12000))?;
+        let fingerprint = fingerprint(&meta, &cfg, &subtitle)?;
         if saved_fingerprint == fingerprint {
             result["enabled"] = json!(enabled);
             return Ok(Json(result));
@@ -527,7 +535,7 @@ async fn run_review(
         .get("meta")
         .filter(|v| v.is_object())
         .cloned()
-        .or(crate::publish_meta::saved(&state.db,&state.storage,id).await?)
+        .or(crate::publish_meta::saved(&state.db, &state.storage, id).await?)
         .ok_or_else(|| AppError::Invalid("publish review requires Bilibili metadata".into()))?;
     let meta = crate::publish_meta::normalized(meta)?;
     let parsed: crate::bilibili::ArchiveMeta = serde_json::from_value(meta.clone())
@@ -564,6 +572,17 @@ mod tests {
         assert_ne!(
             fingerprint(&json!({}), &json!({}), &full).unwrap(),
             fingerprint(&json!({}), &json!({}), &format!("{full}x")).unwrap()
+        );
+    }
+    #[test]
+    fn long_subtitles_exceed_legacy_limit_without_losing_full_text_review() {
+        assert!(subtitle_size_allowed(256_001));
+        assert!(subtitle_size_allowed(MAX_REVIEW_SUBTITLE_BYTES));
+        assert!(!subtitle_size_allowed(MAX_REVIEW_SUBTITLE_BYTES + 1));
+        let full = format!("{}危险内容", "中".repeat(300_000));
+        assert_eq!(
+            blocked_words("", "", &full, &["危险内容".into()]),
+            vec!["危险内容"]
         );
     }
     #[test]
