@@ -108,6 +108,7 @@ fn legacy_allowed(method: &Method, path: &str) -> bool {
         (
             &M::PUT,
             ["subtitle", "asr" | "translate" | "task_queue", "settings"]
+            | ["subtitle", "task_queue", "pause"]
             | ["subtitle", "auto", "profile"],
         ) => true,
         (
@@ -229,6 +230,7 @@ mod tests {
             (Method::POST, "/bilibili/archive/type/recommend"),
             (Method::PUT, "/bilibili/publish/settings"),
             (Method::GET, "/subtitle/task_queue/settings"),
+            (Method::PUT, "/subtitle/task_queue/pause"),
             (Method::POST, "/subtitle/models/upload"),
             (Method::PUT, "/subtitle/translate/model-providers/openai_1"),
             (Method::DELETE, "/subtitle/models/model"),
@@ -241,6 +243,8 @@ mod tests {
         }
         for (method, path) in [
             (Method::POST, "/bilibili/auth/me"),
+            (Method::GET, "/subtitle/task_queue/pause"),
+            (Method::PUT, "/subtitle/task_queue/pause/extra"),
             (Method::GET, "/subtitle/agents/runs/not-a-uuid"),
             (Method::PUT, "/subtitle/translate/model-providers/a.b"),
             (Method::DELETE, "/subtitle/translate/model-providers/a/b"),
@@ -324,6 +328,12 @@ mod tests {
                 "/api/v1/subtitle/task_queue/settings",
                 "",
                 StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::PUT,
+                "/api/v1/subtitle/task_queue/pause",
+                "{",
+                StatusCode::BAD_REQUEST,
             ),
             (
                 Method::POST,
