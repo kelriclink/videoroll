@@ -433,8 +433,13 @@ async fn asr_put(State(state): State<AppState>, Json(body): Json<Value>) -> AppR
     tx.commit().await?;
     Ok(Json(view(&json!(value))))
 }
+async fn asr_runtime(State(state):State<AppState>)->Json<Value>{
+    Json(crate::asr_broker::status(&state.config.storage_root).await)
+}
 pub fn router() -> Router<AppState> {
     Router::new().route("/subtitle/asr/settings", get(asr_get).put(asr_put))
+        .route("/subtitle/asr/runtime",get(asr_runtime))
+
 }
 #[cfg(test)]
 mod tests {

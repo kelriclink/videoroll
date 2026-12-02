@@ -188,6 +188,28 @@ export default function SettingsASRPage() {
   const [asrDefaults, setAsrDefaults] = useState<ASRDefaults | null>(null);
   const [models, setModels] = useState<WhisperModelInfo[] | null>(null);
   const [intelHardware, setIntelHardware] = useState<IntelHardwareProbe | null>(null);
+  type ASRResident = { pid: number | null; model: string | null; kind: string; device: string; idle_seconds: number };
+  type ASRPool = { engine: string; configured: boolean; queued: number; running: number; completed: number; failed: number; canceled: number; last_ms: number; mean_ms: number; last_model: string; last_device: string; residents: ASRResident[] | null };
+  type ASRRuntime = { state: string; pid?: number; uptime_seconds?: number; transport: string; max_inflight?: number; backends: ASRPool[] };
+  const [runtime, setRuntime] = useState<ASRRuntime | null>(null);
+  useEffect(() => {
+    let active = true;
+    let pending = false;
+    async function poll() {
+      if (pending) return;
+      pending = true;
+      try {
+        const data = await fetchJson<ASRRuntime>(`${ORCHESTRATOR_URL}/subtitle/asr/runtime`);
+        if (active) setRuntime(data);
+      } catch {
+        if (active) setRuntime(null);
+      } finally { pending = false; }
+    }
+    void poll();
+    const timer = window.setInterval(poll, 3000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
+
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -352,6 +374,43 @@ export default function SettingsASRPage() {
         <h2 className="text-xl font-semibold tracking-tight text-slate-950">语音识别（ASR）</h2>
         <div className="mt-1 text-sm text-slate-600">管理默认 ASR 引擎、模型路径与 OpenVINO 参数；本地模型目录也可用于上传 OpenVINO Whisper 导出模型。</div>
         {error ? <div className="mt-3 text-sm text-rose-700">{error}</div> : null}
+      </div>
+
+      <div className="vr-section">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-semibold">统一 ASR 推理管理进程</div>
+            <div className="mt-1 text-xs text-slate-500">Rust 子进程 · 本机 Unix Socket · 每 3 秒刷新 · 不启动模型</div>
+          </div>
+          <div className={["text-sm font-medium",runtime?.state === "online" ? "text-emerald-700" : "text-slate-500"].join(" ")}>
+            {runtime?.state === "online" ? "在线" : runtime ? "离线" : "状态不可用"}
+          </div>
+        </div>
+        {runtime?.state === "online" ? (
+          <>
+            <div className="mt-2 text-xs text-slate-500">PID {runtime.pid} · 运行 {Math.floor((runtime.uptime_seconds ?? 0)/60)} 分钟 · 请求容量 {runtime.max_inflight ?? "-"}（含等待）</div>
+            <div className="mt-3 grid gap-3 lg:grid-cols-2">
+              {runtime.backends.map(pool => (
+                <div className="rounded border border-slate-200 p-3" key={pool.engine}>
+                  <div className="flex justify-between gap-2 text-sm">
+                    <span className="font-medium">{pool.engine === "cuda-whisper" ? "CUDA Whisper" : "OpenVINO / VAD"}</span>
+                    <span className={pool.configured ? "text-emerald-700" : "text-slate-500"}>{!pool.configured ? "未配置" : pool.running ? "执行中" : pool.queued ? "等待资源" : "空闲"}</span>
+                  </div>
+                  <div className="mt-2 text-xs text-slate-600">最近模型：{pool.last_model || "未加载"} · 设备：{pool.last_device || "-"}</div>
+                  <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
+                    {[["等待", pool.queued], ["执行", pool.running], ["成功", pool.completed], ["失败", pool.failed], ["取消", pool.canceled], ["平均耗时", pool.completed ? `${(pool.mean_ms/1000).toFixed(2)}s` : "-"]].map(([label,value]) => (
+                      <div key={label} className="rounded bg-slate-50 p-2"><div className="text-slate-500">{label}</div><div className="mt-1 text-sm font-medium">{value}</div></div>
+                    ))}
+                  </div>
+                  <div className="mt-3 text-xs text-slate-600">
+                    {pool.residents === null ? "常驻会话正在更新" : pool.residents.length ? pool.residents.map(r => <div key={r.pid ?? r.kind}>{r.model || r.kind} · {r.device} · PID {r.pid} · 空闲 {r.idle_seconds}s</div>) : pool.running ? "推理会话执行中" : "无空闲常驻会话"}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="mt-2 text-xs text-slate-500">统计自管理进程启动起累计，包含 ASR 窗口及 VAD 请求；平均耗时含后端模型准备与推理，不含管理队列等待。</div>
+          </>
+        ) : <div className="mt-3 text-sm text-slate-500">管理进程未启动或当前版本尚未提供运行状态。</div>}
       </div>
 
       <div className="vr-section">

@@ -36,6 +36,7 @@ pub mod legacy_missing_actions_v1;
 pub mod legacy_reliability_v1;
 pub mod legacy_service_v1;
 pub mod local_inference;
+pub mod asr_broker;
 pub mod local_worker_enroll_v1;
 pub mod maintenance_publish_timeout_v1;
 pub mod maintenance_terminal_storage_v1;

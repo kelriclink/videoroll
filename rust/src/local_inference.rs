@@ -163,6 +163,7 @@ impl Session {
             cmd.arg("-u").arg(script);
         }
         cmd.arg("--serve");
+
         for name in [
             "PATH",
             "LD_LIBRARY_PATH",
@@ -418,6 +419,22 @@ pub async fn asr_settings(engine: &str, model: &str, settings: &Value) -> AppRes
        "vad_threshold":settings["openvino_vad_threshold"].as_f64().unwrap_or(0.5).clamp(0.1,0.95)}),
     )
 }
+pub(crate) async fn resident_snapshot()->(Value,Value){
+    fn entry(s:&Session)->Value{
+        let model=&s.key["model"];
+        json!({"pid":s.child.id(),"model":model["model_path"].as_str().and_then(|p|Path::new(p).file_name()).and_then(|p|p.to_str()),
+            "kind":model["kind"],"device":model["device"],"idle_seconds":s.last_used.elapsed().as_secs()})
+    }
+    let ov=match SESSIONS.try_lock(){
+        Ok(mut pool)=>json!(pool.iter_mut().filter_map(|s|if matches!(s.child.try_wait(),Ok(None)){Some(entry(s))}else{None}).collect::<Vec<_>>()),
+        Err(_)=>Value::Null,
+    };
+    let cuda=match CUDA_SESSION.try_lock(){
+        Ok(mut pool)=>json!(pool.as_mut().and_then(|s|if matches!(s.child.try_wait(),Ok(None)){Some(entry(s))}else{None}).into_iter().collect::<Vec<_>>()),
+        Err(_)=>Value::Null,
+    };
+    (ov,cuda)
+}
 async fn invoke_cuda(request:&Value,timeout:Duration)->AppResult<Value>{
     let executable=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")?;
     let runtime=native_runtime_root("VIDEOROLL_V2_YOUDUB_RUNTIME","/DATA/videoroll-rust-youdub")?;
@@ -453,6 +470,13 @@ async fn invoke_cuda(request:&Value,timeout:Duration)->AppResult<Value>{
     }).await.map_err(|_|unavailable("CUDA ASR deadline exceeded (inference or GPU admission)"))?
 }
 pub async fn invoke(request: &Value, timeout: Duration) -> AppResult<Value> {
+    if matches!(request["kind"].as_str(),Some("asr"|"vad")) {
+        return crate::asr_broker::invoke(request,timeout).await;
+    }
+    invoke_direct(request,timeout).await
+}
+// Only the child broker uses this entry for local ASR/VAD.
+pub(crate) async fn invoke_direct(request: &Value, timeout: Duration) -> AppResult<Value> {
     if request["kind"]=="asr" && request["engine"]=="cuda-whisper" {
         return invoke_cuda(request,timeout).await;
     }

@@ -30,6 +30,8 @@ enum Command {
     },
     /// Start durable workflow workers. Requires a separate testing database.
     Worker,
+    /// Internal child-owned local ASR broker (no database or HTTP).
+    AsrBroker { #[arg(long)] root: std::path::PathBuf },
     /// Recover a specifically identified failed media operation, retaining checkpoints.
     RecoverFailedMedia {
         #[arg(long)]
@@ -181,11 +183,16 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let cli = Cli::parse();
+    if let Command::AsrBroker { root } = &cli.command {
+        videoroll_v2::asr_broker::serve(root.clone()).await?;
+        return Ok(());
+    }
     let config = Arc::new(Config::from_env()?);
     videoroll_v2::outbox_dispatcher::validate_config(&config)?;
     videoroll_v2::native_deployment::validate(&config)?;
     let db = Database::connect(&config.database_url).await?;
     match cli.command {
+        Command::AsrBroker { .. } => unreachable!(),
         Command::Migrate => db.migrate().await?,
         Command::Api => {
             tokio::spawn(videoroll_v2::realtime::listen_commits(
@@ -253,6 +260,9 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(%job,"checkpoint recovery admitted");
         }
         Command::Worker => {
+            if let Err(error)=videoroll_v2::asr_broker::warm_start().await {
+                tracing::warn!(%error, "ASR broker startup deferred");
+            }
             let scheduler = Scheduler::new(db.clone(), config.job_lease);
             if !config.remote_renderer_enabled && config.worker_gateway.is_none(){
                 match scheduler.recover_after_reboot().await{
