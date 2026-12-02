@@ -73,7 +73,13 @@ async fn active_lease(db: &Database, job: &WorkItem) -> AppResult<()> {
     }
     Ok(())
 }
-async fn gpu_slot(runtime: &Path, db: &Database, job: &WorkItem) -> AppResult<std::fs::File> {
+pub(crate) fn parallel_phases_enabled() -> bool {
+    std::env::var("VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL").as_deref()==Ok("1") && !echo_selected()
+}
+async fn gpu_slot(runtime: &Path, db: &Database, job: &WorkItem, shared: bool) -> AppResult<std::fs::File> {
+    phase_slot(runtime, db, job, ".videoroll-native-gpu.lock", shared).await
+}
+async fn phase_slot(runtime: &Path, db: &Database, job: &WorkItem, name: &str, shared: bool) -> AppResult<std::fs::File> {
     fs::create_dir_all(runtime).await?;
     // This is the same per-runtime flock used by the old Python adapter.
     // Never hold a SQL transaction during GPU admission or inference.
@@ -82,11 +88,11 @@ async fn gpu_slot(runtime: &Path, db: &Database, job: &WorkItem) -> AppResult<st
         .write(true)
         .create(true)
         .truncate(false)
-        .open(runtime.join(".videoroll-native-gpu.lock"))?;
+        .open(runtime.join(name))?;
     use std::os::fd::AsRawFd;
     loop {
         active_lease(db, job).await?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), (if shared {libc::LOCK_SH} else {libc::LOCK_EX}) | libc::LOCK_NB) } == 0 {
             return Ok(file);
         }
         let error = std::io::Error::last_os_error();
@@ -168,6 +174,8 @@ fn native_progress(value: &Value) -> (String, u64) {
         .clamp(1., 96.) as u64;
     let status = match stage {
         "tts" => "synthesizing",
+        "waiting_demucs" | "waiting_voxcpm" => "waiting_gpu",
+        "waiting_merge_audio" => "waiting_cpu",
         "merge_audio" | "split_audio" => "aligning",
         "merge_video" => "mixing",
         "render_video" => "rendering",
@@ -300,12 +308,73 @@ impl Drop for ResidentGuard {
     }
 }
 async fn run_monitored(
+    config: &Config, db: &Database, job: &WorkItem, runtime: &Path,
+    id: &str, registry: &AssetRegistry,
+) -> AppResult<Value> {
+    if !parallel_phases_enabled() {
+        return run_monitored_phase(config,db,job,runtime,id,registry,"--run").await;
+    }
+    // Each phase independently holds its lane admission lock. The original
+    // global lock is shared by these native jobs, but excludes legacy users.
+    let mut current=command(config,runtime,&bridge_args("--status",id)).await?;
+    if !native_stage_complete(&current,"separate") {
+        save_progress(db,job,&json!({"current_stage":"waiting_demucs"})).await?;
+        let lane=phase_slot(runtime,db,job,".videoroll-demucs-slot.lock",false).await?;
+        wait_phase_memory(db,job).await?;
+        current=run_monitored_phase(config,db,job,runtime,id,registry,"--run-separate").await?;
+        if current["status"]!="paused" || !native_stage_complete(&current,"separate") {
+            return Err(AppError::Conflict("YouDub separation receipt missing".into()));
+        }
+        drop(lane);
+    }
+    if !native_stage_complete(&current,"tts") {
+        save_progress(db,job,&json!({"current_stage":"waiting_voxcpm"})).await?;
+        let lane=phase_slot(runtime,db,job,".videoroll-voxcpm-slot.lock",false).await?;
+        wait_phase_memory(db,job).await?;
+        current=run_monitored_phase(config,db,job,runtime,id,registry,"--run").await?;
+        if current["status"]!="paused" || !native_stage_complete(&current,"tts") {
+            return Err(AppError::Conflict("YouDub TTS receipt missing".into()));
+        }
+        drop(lane);
+    }
+    // Audio alignment and mixing are CPU work; neither model lane is held.
+    save_progress(db,job,&json!({"current_stage":"waiting_merge_audio"})).await?;
+    let _lane=phase_slot(runtime,db,job,".videoroll-merge-slot.lock",false).await?;
+    run_monitored_phase(config,db,job,runtime,id,registry,"--run-merge").await
+}
+fn native_stage_complete(value:&Value,stage:&str)->bool {
+    value["stages"].as_array().is_some_and(|rows|rows.iter().any(|s|
+        s["name"]==stage && matches!(s["status"].as_str(),Some("succeeded"|"skipped"))))
+}
+async fn wait_phase_memory(db:&Database,job:&WorkItem)->AppResult<()> {
+    // The tested hardware has 32 GiB. Reserve >=12 GiB before either phase;
+    // the two admitted lanes cannot reserve an unbounded number of models.
+    loop {
+        active_lease(db,job).await?;
+        let raw=tokio::time::timeout(Duration::from_secs(5),Command::new("nvidia-smi")
+            .args(["--query-gpu=memory.total,memory.free","--format=csv,noheader,nounits"])
+            .kill_on_drop(true).output()).await
+            .map_err(|_|AppError::Unavailable("GPU phase admission probe timed out".into()))??;
+        let data=String::from_utf8_lossy(&raw.stdout);
+        let mut rows=data.lines();
+        let values=rows.next().unwrap_or("").split(',').map(|s|s.trim().parse::<i64>())
+            .collect::<Result<Vec<_>,_>>();
+        let values=values.map_err(|_|AppError::Unavailable("GPU phase admission probe failed".into()))?;
+        if !raw.status.success() || values.len()!=2 || rows.next().is_some() || values[0]<30000 {
+            return Err(AppError::Conflict("parallel YouDub phases require one GPU with at least 30000 MiB".into()));
+        }
+        if values[1]>=12000 {return Ok(());}
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+async fn run_monitored_phase(
     config: &Config,
     db: &Database,
     job: &WorkItem,
     runtime: &Path,
     id: &str,
     registry: &AssetRegistry,
+    mode: &str,
 ) -> AppResult<Value> {
     let python = config
         .youdub_python
@@ -324,7 +393,7 @@ async fn run_monitored(
     if control["enabled"].as_bool() == Some(false) {
         return Err(AppError::Unavailable("YouDub disabled".into()));
     }
-    let resident = control["resident"]
+    let resident = mode=="--run" && control["resident"]
         .as_bool()
         .unwrap_or_else(|| std::env::var("VIDEOROLL_YOUDUB_RESIDENT").as_deref() == Ok("1"));
     let mut resident_guard = if resident {
@@ -351,7 +420,7 @@ async fn run_monitored(
         }
         Some(ResidentGuard::capture(runtime, bridge)?)
     } else {
-        if fs::symlink_metadata(runtime.join("voxcpm-resident.sock"))
+        if mode=="--run" && fs::symlink_metadata(runtime.join("voxcpm-resident.sock"))
             .await
             .is_ok()
         {
@@ -365,7 +434,7 @@ async fn run_monitored(
     let mut command = Command::new(python);
     command
         .arg(bridge)
-        .args(bridge_args("--run", id))
+        .args(bridge_args(mode, id))
         .env("VIDEOROLL_YOUDUB_RUNTIME", runtime)
         .env("VIDEOROLL_YOUDUB_STATUS_PROTOCOL", "2")
         .env(
@@ -966,7 +1035,7 @@ pub async fn process(
     // The resident Index-Echo service must be sized independently; do not
     // enable it while old YouDub inference still needs the same VRAM.
     let lock_root=config.youdub_runtime.as_deref().unwrap_or(runtime);
-    let gpu = gpu_slot(lock_root, db, job).await?;
+    let gpu = gpu_slot(lock_root, db, job, !echo && parallel_phases_enabled()).await?;
     active_lease(db, job).await?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).await?;

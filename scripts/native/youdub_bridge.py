@@ -15,6 +15,7 @@ import os
 import socket
 import socketserver
 from pathlib import Path
+from contextlib import contextmanager
 import shutil
 import sqlite3
 import sys
@@ -29,6 +30,7 @@ RUNTIME = Path(os.getenv("VIDEOROLL_YOUDUB_RUNTIME", "/DATA/youdub-runtime")).re
 def upstream_version() -> str:
     names = ("backend/app/pipeline.py", "backend/app/adapters/voxcpm.py",
              "backend/app/adapters/demucs.py", "backend/app/adapters/audio.py",
+             "backend/app/database.py", "backend/app/stage_reset.py",
              "backend/app/adapters/ffmpeg.py", "backend/app/adapters/local_video.py",
              "submodule/demucs/demucs/api.py")
     digest = hashlib.sha256()
@@ -38,7 +40,42 @@ def upstream_version() -> str:
     return digest.hexdigest()
 
 
+def parallel_phases() -> bool:
+    return (os.getenv("VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL") == "1"
+            and os.getenv("VIDEOROLL_V2_DUBBING_BACKEND") != "index-echo")
+
+
+@contextmanager
+def task_guard(task_id: str):
+    # Shared mode excludes all legacy whole-pipeline executions. A second,
+    # exclusive per-task lock fences recovery against the exact live task.
+    task_id = str(uuid.UUID(task_id))
+    with (RUNTIME / ".native-pipeline.lock").open("a") as outer:
+        fcntl.flock(outer, (fcntl.LOCK_SH if parallel_phases() else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        if not parallel_phases():
+            yield
+            return
+        folder = RUNTIME / ".native-task-locks"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        with (folder / f"{task_id}.lock").open("a") as own:
+            fcntl.flock(own, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+
 def prepare() -> dict:
+    """Serialize runtime preparation; never update live backend code."""
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    with (RUNTIME / ".native-prepare.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        version_file = RUNTIME / ".source_sha256"
+        if version_file.is_file() and version_file.read_text().strip() == upstream_version() and (RUNTIME / "data/youdub.sqlite").is_file():
+            return _prepare_locked()
+        with (RUNTIME / ".native-pipeline.lock").open("a") as pipeline_lock:
+            fcntl.flock(pipeline_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _prepare_locked()
+
+
+def _prepare_locked() -> dict:
     """Stage upstream code, but never replace live tasks or their outputs."""
     version_file = RUNTIME / ".source_sha256"
     version = upstream_version()
@@ -181,20 +218,51 @@ def status(task_id: str) -> dict:
     return result
 
 
-def run(task_id: str) -> dict:
-    # A resident or on-demand runner owns this lock for its whole execution.
-    with (RUNTIME / ".native-pipeline.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return run_locked(task_id)
+def run(task_id: str, *, separation_only: bool = False, merge_only: bool = False) -> dict:
+    if separation_only and merge_only:
+        raise ValueError("Conflicting phase selection")
+    if (separation_only or merge_only) and not parallel_phases():
+        raise RuntimeError("Independent phases require parallel phase mode")
+    with task_guard(task_id):
+        if not parallel_phases():
+            return run_locked(task_id)
+        # A separate execution lock remains held even if a Rust controller
+        # dies before its child process has stopped.
+        lane = "demucs" if separation_only else "merge" if merge_only else "voxcpm"
+        with (RUNTIME / f".native-{lane}-execution.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return run_locked(task_id, separation_only=separation_only, merge_only=merge_only)
 
 
-def run_locked(task_id: str) -> dict:
+def run_locked(task_id: str, *, separation_only: bool = False, merge_only: bool = False) -> dict:
     _, _, pipeline = load_upstream()
     current = status(task_id)
     if current["status"] not in ("queued", "paused"):
         raise RuntimeError(f"Cannot start {current['status']} YouDub task")
-    pipeline.PipelineRunner(str(uuid.UUID(task_id))).run()
+    if parallel_phases() and not separation_only and not any(
+        s["name"] == "separate" and s["status"] in ("succeeded", "skipped")
+        for s in current["stages"]
+    ):
+        raise RuntimeError("VoxCPM phase requires a completed separation receipt")
+    if merge_only and not any(
+        s["name"] == "tts" and s["status"] in ("succeeded", "skipped")
+        for s in current["stages"]
+    ):
+        raise RuntimeError("Merge phase requires a completed TTS receipt")
+    runner = pipeline.PipelineRunner(str(uuid.UUID(task_id)))
+    boundary = "separate" if separation_only else "tts" if parallel_phases() and not merge_only else None
+    if boundary is None:
+        runner.run()
+    else:
+        runner.run(stop_after=boundary)
     result = status(task_id)
+    if boundary:
+        if result["status"] != "paused" or not any(
+            s["name"] == boundary and s["status"] in ("succeeded", "skipped")
+            for s in result["stages"]
+        ):
+            raise RuntimeError(f"{boundary} phase did not reach durable boundary: {result['error']}")
+        return result
     if result["status"] != "succeeded":
         raise RuntimeError(f"YouDub {result['status']}: {result['error']}")
     output = Path(result["output_video"])
@@ -234,9 +302,10 @@ def interrupt(task_id: str) -> dict:
 def recover(task_id: str) -> dict:
     # Rust already owns the GPU admission lock and its fenced job lease.
     # Never rewrite a running pipeline's state while native execution exists.
-    with (RUNTIME / ".native-pipeline.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if RESIDENT_SOCKET.exists():
+    with task_guard(task_id):
+        # The exact task lock is sufficient in phase mode. Pinging a
+        # resident serving another task would incorrectly block recovery.
+        if not parallel_phases() and RESIDENT_SOCKET.exists():
             # The resident server is single threaded: a ping reply establishes
             # that it is idle, including compatibility with pre-lock versions.
             try:
@@ -350,7 +419,7 @@ def serve_resident() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    for value in ("prepare", "create", "run", "status", "resume", "interrupt", "recover", "serve"):
+    for value in ("prepare", "create", "run", "run-separate", "run-merge", "status", "resume", "interrupt", "recover", "serve"):
         mode.add_argument("--" + value, action="store_true")
     parser.add_argument("--audio-only", action="store_true")
     parser.add_argument("--video", type=Path)
@@ -385,6 +454,10 @@ def main() -> None:
         result = interrupt(a.task_id)
     elif a.recover:
         result = recover(a.task_id)
+    elif a.run_separate:
+        result = run(a.task_id, separation_only=True)
+    elif a.run_merge:
+        result = run(a.task_id, merge_only=True)
     else:
         if os.getenv("VIDEOROLL_YOUDUB_RESIDENT", "0") == "1":
             result = resident_request("run", a.task_id, timeout=3)

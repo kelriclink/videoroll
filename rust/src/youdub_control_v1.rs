@@ -163,6 +163,7 @@ async fn status(state: &AppState) -> AppResult<Value> {
         Some(false)
     };
     let mut result=engine_status_payload(ready, enabled, resident, active, loaded);
+    result["parallel_phases"]=json!(crate::media::dubbing::parallel_phases_enabled());
     result["tts_auto_batch"]=json!(config["tts_auto_batch"].as_bool().unwrap_or(true));
     result["tts_batch_size"]=json!(config["tts_batch_size"].as_u64().filter(|n|(1..=32).contains(n)).unwrap_or(32));
     Ok(result)

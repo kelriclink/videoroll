@@ -73,7 +73,9 @@ class PipelineRunner:
             "merge_video": self._merge_video,
         }
 
-    def run(self) -> None:
+    def run(self, *, stop_after: str | None = None) -> None:
+        if stop_after not in (None, "separate", "tts"):
+            raise ValueError("Unsupported pipeline phase boundary")
         task = database.get_task(self.task_id)
         if not task:
             return
@@ -101,19 +103,33 @@ class PipelineRunner:
                 stage_status = self._stage_status(stage.name)
                 if stage_status == "skipped":
                     self.log(f"[{stage.name}] Reused skipped stage")
+                    if stage.name == stop_after:
+                        database.update_task(self.task_id, status="paused")
+                        return
                     continue
                 if stage_status == "succeeded":
                     database.update_task(self.task_id, current_stage=stage.name)
                     database.update_stage(self.task_id, stage.name, progress=100)
                     self._restore_cached_stage(stage.name, database.get_task(self.task_id))
                     self.log(f"[{stage.name}] Reused cached output")
+                    if stage.name == stop_after:
+                        database.update_task(self.task_id, status="paused")
+                        return
                     continue
                 database.update_task(self.task_id, current_stage=stage.name)
                 current_task = database.get_task(self.task_id)
                 if self._should_skip_stage(stage.name, output_mode, current_task):
                     self._skip_stage(stage.name, output_mode)
+                    if stage.name == stop_after:
+                        database.update_task(self.task_id, status="paused")
+                        return
                     continue
                 self._run_stage(stage.name)
+                if stage.name == stop_after:
+                    # Commit the stage receipt before making the next phase eligible.
+                    database.update_task(self.task_id, status="paused")
+                    self.log(f"[{stage.name}] Durable phase boundary reached")
+                    return
                 if execution_mode == "manual" and stage != STAGES[-1]:
                     database.update_task(self.task_id, status="paused")
                     self.log(f"Paused after [{stage.name}], waiting for manual continue")

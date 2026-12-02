@@ -1243,11 +1243,21 @@ impl Scheduler {
         let publish_limit = stage_limit("VIDEOROLL_V2_PUBLISH_SLOTS", 1);
         // Pipeline concurrency is distinct from the single native GPU lock.
         let dubbing_limit = stage_limit("VIDEOROLL_V2_DUBBING_SLOTS", 1).min(2);
+        // Keep one slot available for short media when two dubbing slots
+        // exist. Unknown durations are conservatively classified as long.
+        // Manual task priority and the existing bounded age penalty remain.
+        let long_ms=std::env::var("VIDEOROLL_V2_DUBBING_LONG_MINUTES").ok()
+            .and_then(|s|s.parse::<i64>().ok()).unwrap_or(30).clamp(5,240)*60000;
         let row = sqlx::query(
             r#"WITH next AS (
                 SELECT j.id,j.state AS prior_state,j.lease_until AS prior_lease_until FROM vr2_jobs j
                 JOIN vr2_workflows w ON w.id=j.workflow_id
                 JOIN tasks t ON t.id=j.task_id
+                LEFT JOIN LATERAL (
+                    SELECT a.duration_ms FROM assets a
+                    WHERE a.task_id=j.task_id AND a.kind='video_raw'::asset_kind
+                    ORDER BY a.created_at DESC,a.id DESC LIMIT 1
+                ) media ON true
                 WHERE w.state='running' AND t.runtime_owner='rust' AND t.status <> 'canceled'::task_status
                   AND ($4::uuid IS NULL OR (j.task_id=$4 AND j.workflow_id=$5))
                   AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=j.generation AND j.attempts<j.max_attempts
@@ -1257,6 +1267,22 @@ impl Scheduler {
                     (SELECT value_json->'auto_dub_p2'='true'::jsonb FROM app_settings WHERE key='subtitle.auto_profile'),false)
                     OR EXISTS(SELECT 1 FROM vr2_jobs sj WHERE sj.workflow_id=w.id AND sj.stage='subtitle' AND sj.state='succeeded' AND sj.result->'no_speech'='true'::jsonb)
                     OR (SELECT count(*) FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id)<$10::bigint)
+                  AND (j.stage<>'dubbing' OR $10::bigint<2
+                    OR (media.duration_ms>0 AND media.duration_ms<=$11::bigint)
+                    OR NOT EXISTS (
+                        SELECT 1 FROM vr2_jobs lj JOIN vr2_workflows lw ON lw.id=lj.workflow_id
+                        JOIN tasks lt ON lt.id=lj.task_id
+                        LEFT JOIN LATERAL (
+                            SELECT a.duration_ms FROM assets a WHERE a.task_id=lj.task_id
+                              AND a.kind='video_raw'::asset_kind
+                            ORDER BY a.created_at DESC,a.id DESC LIMIT 1
+                        ) lm ON true
+                        WHERE lj.id<>j.id AND lj.stage='dubbing' AND lj.state='running'
+                          AND lj.lease_until>clock_timestamp() AND lw.state='running'
+                          AND lw.generation=lj.generation AND lt.runtime_owner='rust'
+                          AND lt.status<>'canceled'::task_status
+                          AND (lm.duration_ms IS NULL OR lm.duration_ms<=0 OR lm.duration_ms>$11::bigint)
+                    ))
                   AND (NOT $6::bool OR j.stage<>'dubbing' OR NOT COALESCE(
                     CASE WHEN jsonb_typeof(w.configuration#>'{dubbing,enabled}')='boolean' THEN (w.configuration#>>'{dubbing,enabled}')::boolean END,
                     CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN (w.configuration->>'auto_dub_p2')::boolean END,
@@ -1296,9 +1322,7 @@ impl Scheduler {
                 ORDER BY t.priority DESC,
                   j.available_at + CASE WHEN j.stage='dubbing' THEN
                     LEAST(interval '30 minutes', GREATEST(interval '0 seconds',
-                      COALESCE((SELECT a.duration_ms FROM assets a
-                        WHERE a.task_id=j.task_id AND a.kind='video_raw'::asset_kind
-                        ORDER BY a.created_at DESC,a.id DESC LIMIT 1),0)::double precision
+                      COALESCE(NULLIF(media.duration_ms,0),$11::bigint)::double precision
                       * interval '1 millisecond'))
                     ELSE interval '0 seconds' END,
                   j.created_at,j.id
@@ -1322,6 +1346,7 @@ impl Scheduler {
         .bind(render_limit)
         .bind(publish_limit)
         .bind(dubbing_limit)
+        .bind(long_ms)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(r)=row.as_ref(){
@@ -2369,6 +2394,47 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn dubbing_long_short_admission_real_postgres() {
+        let Ok(url)=std::env::var("VIDEOROLL_TEST_DUB_LANES_DB_URL") else{return};
+        let parsed=reqwest::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+        assert_eq!(parsed.path(),"/videoroll_test");
+        assert_eq!(std::env::var("VIDEOROLL_V2_DUBBING_SLOTS").as_deref(),Ok("2"));
+        let db=Database::connect(&url).await.unwrap();
+        sqlx::raw_sql(include_str!("../tests/bootstrap_legacy_for_integration.sql")).execute(&db.pool).await.unwrap();
+        db.migrate().await.unwrap();
+        let scheduler=Scheduler::new(db.clone(),Duration::from_secs(300));
+        async fn fixture(db:&Database,duration:Option<i64>)->(Uuid,Uuid) {
+            let task=Uuid::new_v4();
+            let flow=Uuid::new_v4();
+            sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,priority,retry_count) VALUES($1,'local','own','published','rust',0,0)").bind(task).execute(&db.pool).await.unwrap();
+            sqlx::query("INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration) VALUES($1,$2,1,'running','dubbing',$3)").bind(flow).bind(task).bind(json!({"auto_dub_p2":true})).execute(&db.pool).await.unwrap();
+            if let Some(duration)=duration {
+                let key=format!("v2/raw/{task}/source.mp4");
+                let sha="a".repeat(64);
+                sqlx::query("INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until) VALUES($1,$2,10,'live',now()+interval '2 days')").bind(&key).bind(&sha).execute(&db.pool).await.unwrap();
+                sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes,duration_ms) VALUES($1,$2,'video_raw'::asset_kind,$3,$4,10,$5)").bind(Uuid::new_v4()).bind(task).bind(&key).bind(&sha).bind(duration).execute(&db.pool).await.unwrap();
+            }
+            let mut tx=db.pool.begin().await.unwrap();
+            Scheduler::insert_job(&mut tx,flow,task,1,Stage::Dubbing).await.unwrap();
+            tx.commit().await.unwrap();
+            (task,flow)
+        }
+        let long_a=fixture(&db,Some(60*60000)).await;
+        let long_b=fixture(&db,Some(45*60000)).await;
+        let unknown=fixture(&db,None).await;
+        let short=fixture(&db,Some(10*60000)).await;
+        let a=scheduler.claim_scoped(Some(long_a)).await.unwrap().unwrap();
+        assert!(scheduler.claim_scoped(Some(long_b)).await.unwrap().is_none());
+        assert!(scheduler.claim_scoped(Some(unknown)).await.unwrap().is_none());
+        let b=scheduler.claim_scoped(Some(short)).await.unwrap().unwrap();
+        assert_eq!(a.stage,Stage::Dubbing);
+        assert_eq!(b.stage,Stage::Dubbing);
+        assert!(scheduler.claim_scoped(Some(long_b)).await.unwrap().is_none());
+        sqlx::query("UPDATE vr2_jobs SET state='failed',lease_token=NULL,lease_until=NULL WHERE id=$1").bind(a.id).execute(&db.pool).await.unwrap();
+        assert_eq!(scheduler.claim_scoped(Some(long_b)).await.unwrap().unwrap().task_id,long_b.0);
+    }
     // A real PostgreSQL fixture exercises both completion orders, the
     // independent worker leases, asset proof, and the append ledger.
     // No Bilibili network operation is made by this test.
