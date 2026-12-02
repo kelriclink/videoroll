@@ -1363,7 +1363,6 @@ async fn groq_no_speech(config: &Config, path: &Path) -> bool {
 // Keep the original local Whisper speech-confidence gate before semantic
 // regrouping. Word-level timestamps are passed by the model adapter; Rust
 // remains responsible for cue formation and cross-window stitching.
-#[cfg(test)]
 fn local_whisper_response(mut payload: Value, seconds: f64) -> AppResult<AsrResponse> {
     if payload["word_timestamps"] != true {
         return serde_json::from_value(payload)
@@ -1435,6 +1434,9 @@ async fn run_asr(
         }else{None};
         selective_lease(db,job).await?;
         let response = crate::local_inference::invoke(&request, Duration::from_secs(600)).await?;
+        if request["engine"]=="cuda-whisper" {
+            return local_whisper_response(response,seconds);
+        }
         return serde_json::from_value(response)
             .map_err(|_| AppError::Unavailable("local ASR response schema invalid".into()));
     }
@@ -2443,7 +2445,7 @@ pub async fn runtime_asr_config(
         .and_then(|v| v["asr_engine"].as_str())
         .filter(|s| *s != "auto");
     if explicit == Some("faster-whisper") {
-        return Err(AppError::Invalid("local Faster-Whisper retired; select OpenVINO".into()));
+        return Err(AppError::Invalid("legacy Faster-Whisper engine retired; select OpenVINO or cuda-whisper".into()));
     }
     let mut stored = stored.unwrap_or_else(|| json!({}));
     if let Some(engine) = explicit {
@@ -2551,7 +2553,7 @@ pub async fn runtime_asr_config(
             );
             Ok(Some(out))
         }
-        "openvino" => {
+        "openvino" | "cuda-whisper" => {
             let mut local = crate::local_inference::asr_settings(engine, model, &read).await?;
             local["default_language"] = read["default_language"].clone();
             out.local_asr = Some(local);
@@ -3506,7 +3508,11 @@ async fn process_inner(
                 let words = response.timed_words.clone();
                 let mut vad_spans = Vec::new();
                 let mut result = normalize_asr(response, offset_ms, 0, (duration * 1000.) as u64)?;
-                if !result.is_empty() && crate::local_inference::configured() {
+                // CUDA Whisper already runs Silero VAD and supplies original
+                // word timestamps. Do not serialize its completion behind the
+                // OpenVINO subprocess exchange gate for a redundant VAD pass.
+                if !result.is_empty() && crate::local_inference::configured()
+                    && !config.local_asr.as_ref().is_some_and(|v|v["engine"]=="cuda-whisper") {
                     let options = config.asr_request_options.as_ref().unwrap_or(&Value::Null);
                     let threshold = options["groq_vad_threshold"]
                         .as_f64()

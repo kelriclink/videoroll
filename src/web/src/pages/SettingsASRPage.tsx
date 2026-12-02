@@ -24,6 +24,7 @@ type WhisperSettings = {
   whisper_num_workers_effective: number;
   faster_whisper_installed: boolean;
   openvino_installed: boolean;
+  cuda_asr_installed?: boolean;
   external_whisper_base_url: string;
   external_whisper_model: string;
   external_whisper_api_key_set: boolean;
@@ -118,6 +119,8 @@ function asrDefaultsSnapshot(defaults: ASRDefaults): string {
     defaultEngine: defaults.default_engine || "openvino",
     defaultLanguage: defaults.default_language || "auto",
     effectiveDefaultModel: defaults.default_model || "",
+    cudaComputeType: defaults.cuda_compute_type || "float16",
+    cudaNumBeams: String(defaults.cuda_num_beams ?? 1),
     openvinoDevice: defaults.openvino_device?.trim() || "GPU",
     openvinoNumBeams: String(Math.max(1, Number(defaults.openvino_num_beams || 1))),
     openvinoMaxNewTokens: String(Math.max(1, Number(defaults.openvino_max_new_tokens || 448))),
@@ -154,6 +157,8 @@ export default function SettingsASRPage() {
     defaultEngine, setDefaultEngine,
     defaultLanguage, setDefaultLanguage,
     defaultModel, setDefaultModel,
+    cudaComputeType, setCudaComputeType,
+    cudaNumBeams, setCudaNumBeams,
     openvinoDevice, setOpenvinoDevice,
     openvinoNumBeams, setOpenvinoNumBeams,
     openvinoMaxNewTokens, setOpenvinoMaxNewTokens,
@@ -234,6 +239,8 @@ export default function SettingsASRPage() {
     defaultEngine,
     defaultLanguage,
     effectiveDefaultModel,
+    cudaComputeType,
+    cudaNumBeams: String(Math.min(8, Math.max(1, Number.parseInt(cudaNumBeams, 10) || 1))),
     openvinoDevice,
     openvinoNumBeams: String(Math.max(1, Number.parseInt(openvinoNumBeams || "1", 10) || 1)),
     openvinoMaxNewTokens: String(Math.max(1, Number.parseInt(openvinoMaxNewTokens || "448", 10) || 448)),
@@ -301,6 +308,8 @@ export default function SettingsASRPage() {
           default_engine: defaultEngine,
           default_language: defaultLanguage,
           default_model: effectiveDefaultModel,
+          cuda_compute_type: cudaComputeType,
+          cuda_num_beams: Math.min(8, Math.max(1, Number.parseInt(cudaNumBeams, 10) || 1)),
           openvino_device: openvinoDevice,
           openvino_num_beams: openvinoNumBeamsValue,
           openvino_max_new_tokens: openvinoMaxNewTokensValue,
@@ -410,6 +419,10 @@ export default function SettingsASRPage() {
               <div className="text-xs text-slate-500">OpenVINO GenAI 运行时</div>
               <div className={["mt-1 text-sm font-medium", settings.openvino_installed ? "text-emerald-700" : "text-rose-700"].join(" ")}>{settings.openvino_installed ? "已安装" : "未安装"}</div>
             </div>
+            <div className="rounded border p-3">
+              <div className="text-xs text-slate-500">CUDA Whisper 运行时</div>
+              <div className={["mt-1 text-sm font-medium", settings.cuda_asr_installed ? "text-emerald-700" : "text-rose-700"].join(" ")}>{settings.cuda_asr_installed ? "已安装" : "未安装"}</div>
+            </div>
             <div className="rounded border p-3 lg:col-span-2">
               <div className="text-xs text-slate-500">ASR 模型目录 <span className="font-mono text-[10px] text-slate-400">SUBTITLE_WHISPER_MODEL_DIR</span></div>
               <div className="mt-1 font-mono text-sm">{settings.whisper_model_dir}</div>
@@ -444,13 +457,36 @@ export default function SettingsASRPage() {
         </div>
 
         {!asrDefaults ? <div className="mt-2 text-sm text-slate-500">加载中…</div> : null}
+        {defaultEngine === "cuda-whisper" ? (
+          <div className="mt-3 grid gap-3 rounded border p-3 lg:grid-cols-2">
+            <label className="block text-sm">
+              CUDA 计算精度
+              <select className="mt-1 block w-full rounded border px-2 py-2" value={cudaComputeType} onChange={(e) => setCudaComputeType(e.target.value)}>
+                <option value="float16">FP16</option>
+                <option value="int8_float16">INT8 权重 / FP16 计算</option>
+              </select>
+            </label>
+            <label className="block text-sm">
+              Beam size
+              <input className="mt-1 block w-full rounded border px-2 py-2" type="number" min={1} max={8} value={cudaNumBeams} onChange={(e) => setCudaNumBeams(e.target.value)} />
+            </label>
+            <div className="text-xs text-slate-500 lg:col-span-2">CUDA 设备 0，使用本地 CTranslate2 模型目录（例如 large-v3），不自动下载或回退到 CPU。VAD 阈值沿用下方本地识别设置。</div>
+          </div>
+        ) : null}
+
 
         <div className="mt-3 grid gap-3 lg:grid-cols-2">
           <label className="block">
             <div className="mb-1 text-xs text-slate-600">默认引擎</div>
-            <select className="w-full rounded border px-3 py-2 text-sm" value={defaultEngine} onChange={(e) => setDefaultEngine(e.target.value)}>
+            <select className="w-full rounded border px-3 py-2 text-sm" value={defaultEngine} onChange={(e) => {
+              const next = e.target.value;
+              if (next === "cuda-whisper" && defaultEngine !== next) setDefaultModel("large-v3");
+              else if (defaultEngine === "cuda-whisper" && next !== defaultEngine) setDefaultModel("");
+              setDefaultEngine(next);
+            }}>
 
               <option value="openvino">openvino（方案2 / Intel Arc）</option>
+                  <option value="cuda-whisper">CUDA Whisper（NVIDIA / V100）</option>
               <option value="external-whisper">在线 Whisper（自建 faster-whisper / OpenAI 兼容）</option>
               <option value="groq-whisper">groq-whisper（GroqCloud，自动切片）</option>
               <option value="cloudflare-workers-ai">cloudflare-workers-ai（原生时间轴）</option>
@@ -503,7 +539,7 @@ export default function SettingsASRPage() {
               </div>
             ) : null}
             <div className="mt-2 text-xs text-slate-500">
-              `openvino` 需要填写一个已导出的 OpenVINO Whisper 模型目录路径；在线 Whisper 使用下方配置的远程服务地址与模型名。
+              `openvino` 使用 OpenVINO 模型目录；`cuda-whisper` 使用 CTranslate2 模型目录（large-v3）；在线 Whisper 使用远程地址与模型名。
             </div>
           </label>
 

@@ -686,6 +686,7 @@ export default function SettingsAutoPage() {
                   {asrEngine === "mock" ? <option value="mock">开发兼容配置：mock</option> : null}
 
                   <option value="openvino">OpenVINO（Intel）</option>
+                  <option value="cuda-whisper">CUDA Whisper（NVIDIA / V100）</option>
                   <option value="external-whisper">OpenAI 兼容 Whisper 服务</option>
                   <option value="groq-whisper">GroqCloud Whisper</option>
                   <option value="cloudflare-workers-ai">Cloudflare Workers AI</option>

@@ -10,6 +10,7 @@ const KEY: &str = "subtitle.asr";
 const ENGINES: &[&str] = &[
     "mock",
     "openvino",
+    "cuda-whisper",
     "external-whisper",
     "groq-whisper",
     "cloudflare-workers-ai",
@@ -79,6 +80,7 @@ pub(crate) fn view(v: &Value) -> Value {
     }
     let model_default = match engine.as_str() {
         "openvino" => env("SUBTITLE_OPENVINO_MODEL", ""),
+        "cuda-whisper" => env("SUBTITLE_CUDA_WHISPER_MODEL", "large-v3"),
         "external-whisper" => env("SUBTITLE_EXTERNAL_WHISPER_MODEL", "whisper-1"),
         "groq-whisper" => env("SUBTITLE_GROQ_WHISPER_MODEL", "whisper-large-v3-turbo"),
         "cloudflare-workers-ai" => env(
@@ -136,6 +138,9 @@ pub(crate) fn view(v: &Value) -> Value {
        "default_engine":engine,
        "default_language":string(v,"default_language","auto"),
        "default_model":model,
+       "cuda_device_index":integer(v,"cuda_device_index",0,0,0),
+       "cuda_compute_type":string(v,"cuda_compute_type","float16"),
+       "cuda_num_beams":integer(v,"cuda_num_beams",1,1,8),
        "openvino_device":string(v,"openvino_device",&env("SUBTITLE_OPENVINO_DEVICE","GPU")),
        "openvino_num_beams":integer(v,"openvino_num_beams",env_n("SUBTITLE_OPENVINO_NUM_BEAMS",1),1,i64::MAX),
        "openvino_max_new_tokens":integer(v,"openvino_max_new_tokens",env_n("SUBTITLE_OPENVINO_MAX_NEW_TOKENS",448),1,i64::MAX),
@@ -251,6 +256,17 @@ pub(crate) fn patch(stored: &mut Map<String, Value>, body: &Value) -> AppResult<
                 } else {
                     stored.insert(key.clone(), json!(s));
                 }
+            }
+            "cuda_compute_type" => {
+                if !matches!(value.as_str(),Some("float16"|"int8_float16")){return Err(bad("invalid CUDA precision"));}
+                stored.insert(key.clone(),value.clone());
+            }
+            "cuda_device_index" | "cuda_num_beams" => {
+                let n=value.as_i64().ok_or_else(||bad("CUDA integer required"))?;
+                if (key=="cuda_device_index" && n!=0)||(key=="cuda_num_beams" && !(1..=8).contains(&n)){
+                    return Err(bad("CUDA device or beam size outside supported range"));
+                }
+                stored.insert(key.clone(),value.clone());
             }
             "default_language" | "default_model" | "openvino_device" | "model_download_proxy" => {
                 let s = value
@@ -423,6 +439,19 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cuda_settings_and_validation(){
+        let mut v=Map::new();
+        patch(&mut v,&json!({"default_engine":"cuda-whisper","cuda_compute_type":"int8_float16","cuda_num_beams":3})).unwrap();
+        let read=view(&json!(v));
+        assert_eq!(read["default_engine"],"cuda-whisper");
+        assert_eq!(read["default_model"],"large-v3");
+        assert_eq!(read["cuda_compute_type"],"int8_float16");
+        assert_eq!(read["cuda_num_beams"],3);
+        assert!(patch(&mut v,&json!({"cuda_device_index":1})).is_err());
+        assert!(patch(&mut v,&json!({"cuda_compute_type":"bfloat16"})).is_err());
+        assert!(patch(&mut v,&json!({"cuda_num_beams":9})).is_err());
+    }
     #[test]
     fn views_and_updates() {
         let mut values = Map::new();

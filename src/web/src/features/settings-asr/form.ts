@@ -4,6 +4,8 @@ export type ASRDefaults = {
   default_engine: string;
   default_language: string;
   default_model: string;
+  cuda_compute_type?: string;
+  cuda_num_beams?: number;
   openvino_device: string;
   openvino_num_beams: number;
   openvino_max_new_tokens: number;
@@ -39,6 +41,8 @@ export type ASRFormState = {
   defaultEngine: string;
   defaultLanguage: string;
   defaultModel: string;
+  cudaComputeType: string;
+  cudaNumBeams: string;
   openvinoDevice: string;
   openvinoNumBeams: string;
   openvinoMaxNewTokens: string;
@@ -74,6 +78,8 @@ export const initialASRForm: ASRFormState = {
   defaultEngine: "openvino",
   defaultLanguage: "auto",
   defaultModel: "",
+  cudaComputeType: "float16",
+  cudaNumBeams: "1",
   openvinoDevice: "GPU",
   openvinoNumBeams: "1",
   openvinoMaxNewTokens: "448",
@@ -114,6 +120,8 @@ export function asrFormReducer(state: ASRFormState, action: ASRFormAction): ASRF
     defaultEngine: defaults.default_engine || state.defaultEngine,
     defaultLanguage: defaults.default_language || state.defaultLanguage,
     defaultModel: typeof defaults.default_model === "string" ? defaults.default_model : state.defaultModel,
+    cudaComputeType: defaults.cuda_compute_type || "float16",
+    cudaNumBeams: String(defaults.cuda_num_beams ?? 1),
     openvinoDevice: defaults.openvino_device?.trim() || state.openvinoDevice,
     openvinoNumBeams:
       typeof defaults.openvino_num_beams === "number" && defaults.openvino_num_beams > 0
@@ -203,6 +211,8 @@ export function useASRForm() {
     setDefaultEngine: setField("defaultEngine"),
     setDefaultLanguage: setField("defaultLanguage"),
     setDefaultModel: setField("defaultModel"),
+    setCudaComputeType: setField("cudaComputeType"),
+    setCudaNumBeams: setField("cudaNumBeams"),
     setOpenvinoDevice: setField("openvinoDevice"),
     setOpenvinoNumBeams: setField("openvinoNumBeams"),
     setOpenvinoMaxNewTokens: setField("openvinoMaxNewTokens"),

@@ -19,6 +19,11 @@ const MAX_RESPONSE: usize = 12 * 1024 * 1024;
 static EXCHANGE_GATE: Mutex<()> = Mutex::const_new(());
 static SESSIONS: Mutex<Vec<Session>> = Mutex::const_new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+// CUDA ASR has an independent exchange and resident pool, so it can run
+// concurrently with OpenVINO ASR/VAD on another accelerator.
+static CUDA_EXCHANGE_GATE: Mutex<()> = Mutex::const_new(());
+static CUDA_SESSION: Mutex<Option<Session>> = Mutex::const_new(None);
+
 
 struct Session {
     key: Value,
@@ -127,6 +132,9 @@ async fn model_identity(request: &Value) -> AppResult<Value> {
         "model_path",
         "device",
         "compute_type",
+        "device_index",
+        "bridge_revision",
+        "model_revision",
         "cpu_threads",
         "num_workers",
     ] {
@@ -139,7 +147,7 @@ async fn model_identity(request: &Value) -> AppResult<Value> {
             use std::os::unix::fs::MetadataExt;
             // Atomic model replacement changes the directory inode. Changes to
             // files inside a live model are not supported during inference.
-            key["model_revision"] =
+            key["directory_revision"] =
                 json!([meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()]);
         }
     }
@@ -148,7 +156,13 @@ async fn model_identity(request: &Value) -> AppResult<Value> {
 impl Session {
     fn spawn(key: Value, executable: &Path, lock: &Path) -> AppResult<Self> {
         let mut cmd = Command::new(executable);
-        cmd.arg("--serve").env_clear();
+        cmd.env_clear();
+        let cuda = key["model"]["engine"] == "cuda-whisper";
+        if cuda {
+            let script=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_BRIDGE", "/opt/videoroll/current/scripts/native/cuda_asr.py")?;
+            cmd.arg("-u").arg(script);
+        }
+        cmd.arg("--serve");
         for name in [
             "PATH",
             "LD_LIBRARY_PATH",
@@ -163,7 +177,17 @@ impl Session {
                 cmd.env(name, v);
             }
         }
-        {
+        if cuda {
+            let libroot=native_runtime_root("VIDEOROLL_V2_CUDA_LIBRARY_ROOT","/DATA/youdub-runtime/venv/lib/python3.12/site-packages/nvidia")?;
+            let libraries=std::env::join_paths([libroot.join("cublas/lib"),libroot.join("cudnn/lib"),libroot.join("cuda_runtime/lib"),libroot.join("nvjitlink/lib")])
+                .map_err(|_|AppError::Invalid("invalid CUDA library path".into()))?;
+            let root=native_runtime_root("SUBTITLE_WHISPER_MODEL_DIR","/models/whisper")?;
+            cmd.env("LD_LIBRARY_PATH",libraries)
+                .env("VIDEOROLL_CUDA_ASR_MODEL_ROOT",root)
+                .env("VIDEOROLL_CUDA_ASR_GPU_LOCK",lock)
+                .env("OMP_NUM_THREADS","4").env("OPENBLAS_NUM_THREADS","1")
+                .env("PYTHONNOUSERSITE","1");
+        } else {
             let ov = native_runtime_root("VIDEOROLL_V2_OPENVINO_RUNTIME", "/opt/videoroll/runtime/openvino-2026.4.1")?;
             let vad = native_runtime_root("VIDEOROLL_V2_SILERO_RUNTIME", "/opt/videoroll/runtime/silero-v6-ort-1.30.0")?;
             let libraries = std::env::join_paths([ov.join("runtime/3rdparty/tbb/lib"), ov.join("runtime/lib/intel64")])
@@ -179,7 +203,7 @@ impl Session {
             .env("VIDEOROLL_LOCAL_GPU_SLOTS", gpu_lock_slots().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if cuda {Stdio::inherit()} else {Stdio::null()})
             .kill_on_drop(true);
         #[cfg(target_os = "linux")]
         unsafe {
@@ -329,7 +353,40 @@ pub async fn model_path(root: &Path, model: &str, embedding: bool) -> AppResult<
     }
     Ok(path)
 }
+pub fn cuda_configured() -> bool {
+    Path::new(&env("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")).is_file()
+        && Path::new(&env("VIDEOROLL_V2_CUDA_ASR_BRIDGE","/opt/videoroll/current/scripts/native/cuda_asr.py")).is_file()
+}
 pub async fn asr_settings(engine: &str, model: &str, settings: &Value) -> AppResult<Value> {
+    if engine=="cuda-whisper" {
+        let executable=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")?;
+        let bridge=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_BRIDGE","/opt/videoroll/current/scripts/native/cuda_asr.py")?;
+        if !executable.is_file() || !bridge.is_file() {
+            return Err(unavailable("CUDA Whisper runtime not installed"));
+        }
+        let root=PathBuf::from(env("SUBTITLE_WHISPER_MODEL_DIR","/models/whisper"));
+        let path=model_path(&root,model,false).await?;
+        if !path.join("model.bin").is_file() || !path.join("config.json").is_file() {
+            return Err(AppError::Invalid("CUDA Whisper requires a CTranslate2 model directory".into()));
+        }
+        let device_index=settings["cuda_device_index"].as_i64().unwrap_or(0);
+        if device_index!=0 {
+            return Err(AppError::Invalid("CUDA Whisper v1 supports device index 0".into()));
+        }
+        let precision=settings["cuda_compute_type"].as_str().unwrap_or("float16");
+        if !matches!(precision,"float16"|"int8_float16"){
+            return Err(AppError::Invalid("unsupported CUDA Whisper compute type".into()));
+        }
+        let model_file=tokio::fs::metadata(path.join("model.bin")).await?;
+        let bridge_bytes=tokio::fs::read(&bridge).await?;
+        use sha2::{Digest,Sha256};
+        use std::os::unix::fs::MetadataExt;
+        return Ok(json!({"kind":"asr","engine":engine,"model_path":path,"device":"cuda","device_index":device_index,
+            "model_revision":[model_file.dev(),model_file.ino(),model_file.len(),model_file.mtime(),model_file.mtime_nsec()],
+            "bridge_revision":hex::encode(Sha256::digest(bridge_bytes)),
+            "compute_type":precision,"num_beams":settings["cuda_num_beams"].as_i64().unwrap_or(1).clamp(1,8),
+            "vad_enabled":true,"vad_threshold":settings["openvino_vad_threshold"].as_f64().unwrap_or(0.5).clamp(0.1,0.95)}));
+    }
     if !configured() {
         return Err(AppError::Unavailable(
             "local inference runtime is not configured".into(),
@@ -361,7 +418,44 @@ pub async fn asr_settings(engine: &str, model: &str, settings: &Value) -> AppRes
        "vad_threshold":settings["openvino_vad_threshold"].as_f64().unwrap_or(0.5).clamp(0.1,0.95)}),
     )
 }
+async fn invoke_cuda(request:&Value,timeout:Duration)->AppResult<Value>{
+    let executable=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")?;
+    let runtime=native_runtime_root("VIDEOROLL_V2_YOUDUB_RUNTIME","/DATA/videoroll-rust-youdub")?;
+    let lock=runtime.join(".videoroll-native-gpu.lock");
+    let bridge=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_BRIDGE","/opt/videoroll/current/scripts/native/cuda_asr.py")?;
+    let input=serde_json::to_vec(request).map_err(|_|AppError::Invalid("CUDA ASR request invalid".into()))?;
+    if input.len()>MAX_REQUEST{return Err(AppError::Invalid("CUDA ASR request too large".into()));}
+    tokio::time::timeout(timeout.clamp(Duration::from_secs(1),Duration::from_secs(1800)),async{
+        let _gate=CUDA_EXCHANGE_GATE.lock().await;
+        let key=json!({"model":model_identity(request).await?,"executable":executable,"bridge":bridge,"gpu_lock":lock});
+        let previous=CUDA_SESSION.lock().await.take();
+        let mut session=match previous{
+            Some(mut s) if s.key==key => {
+                if let Some(t)=s.idle_task.take(){t.abort();}
+                if s.child.try_wait()?.is_none(){s}else{Session::spawn(key,&executable,&lock)?}
+            }
+            Some(s)=>{evict(s).await;Session::spawn(key,&executable,&lock)?}
+            None=>Session::spawn(key,&executable,&lock)?,
+        };
+        let result=session.exchange(&input).await?;
+        session.last_used=Instant::now();
+        let generation=NEXT_ID.fetch_add(1,Ordering::Relaxed);
+        session.idle_generation=generation;
+        session.idle_task=Some(tokio::spawn(async move{
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut pool=CUDA_SESSION.lock().await;
+            if pool.as_ref().is_some_and(|s|s.idle_generation==generation){
+                if let Some(mut s)=pool.take(){let _=s.child.kill().await;}
+            }
+        }).abort_handle());
+        *CUDA_SESSION.lock().await=Some(session);
+        Ok(result)
+    }).await.map_err(|_|unavailable("CUDA ASR deadline exceeded (inference or GPU admission)"))?
+}
 pub async fn invoke(request: &Value, timeout: Duration) -> AppResult<Value> {
+    if request["kind"]=="asr" && request["engine"]=="cuda-whisper" {
+        return invoke_cuda(request,timeout).await;
+    }
     if !native_supported(request) {
         return Err(AppError::Invalid("unsupported local inference backend; use OpenVINO".into()));
     }

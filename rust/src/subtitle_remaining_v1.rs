@@ -298,6 +298,7 @@ async fn subtitle_settings(State(state): State<AppState>) -> AppResult<Json<Valu
         // Python package-presence flags do not apply to the native replacement.
         "faster_whisper_installed":false,
         "openvino_installed":crate::local_inference::configured(),
+        "cuda_asr_installed":crate::local_inference::cuda_configured(),
         "external_whisper_base_url":runtime["external_whisper_base_url"],
         "external_whisper_model":runtime["external_whisper_model"],
         "external_whisper_api_key_set":runtime["external_whisper_api_key_set"],
