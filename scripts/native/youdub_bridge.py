@@ -99,6 +99,8 @@ def load_upstream(*, initialize_db: bool = False):
     os.environ.setdefault("WORKFOLDER", str(RUNTIME / "workfolder"))
     os.environ.setdefault("MODEL_CACHE_DIR", str(RUNTIME / "models"))
     from backend.app import config, database, pipeline
+    from voxcpm_batch import install
+    install(RUNTIME)
     config.ensure_runtime_dirs()
     if initialize_db:
         database.init_db()

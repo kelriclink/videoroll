@@ -162,9 +162,10 @@ async fn status(state: &AppState) -> AppResult<Value> {
     } else {
         Some(false)
     };
-    Ok(engine_status_payload(
-        ready, enabled, resident, active, loaded,
-    ))
+    let mut result=engine_status_payload(ready, enabled, resident, active, loaded);
+    result["tts_auto_batch"]=json!(config["tts_auto_batch"].as_bool().unwrap_or(true));
+    result["tts_batch_size"]=json!(config["tts_batch_size"].as_u64().filter(|n|(1..=32).contains(n)).unwrap_or(32));
+    Ok(result)
 }
 async fn get_native(State(state): State<AppState>) -> AppResult<Json<Value>> {
     Ok(Json(status(&state).await?))
@@ -229,9 +230,16 @@ fn checked_runtime(runtime: &Path) -> AppResult<()> {
     Ok(())
 }
 fn write_control(runtime: &Path, enabled: bool, resident: bool) -> AppResult<()> {
+    let mut config=control_config(runtime);
+    if !config.is_object(){config=json!({});}
+    config["enabled"]=json!(enabled);
+    config["resident"]=json!(resident);
+    persist_control(runtime,&config)
+}
+fn persist_control(runtime: &Path, config: &Value) -> AppResult<()> {
     let path = runtime.join("videoroll-control.json");
     let mut tmp = tempfile::NamedTempFile::new_in(runtime)?;
-    serde_json::to_writer(&mut tmp, &json!({"enabled":enabled,"resident":resident}))
+    serde_json::to_writer(&mut tmp, config)
         .map_err(|e| AppError::Invalid(format!("invalid YouDub control JSON: {e}")))?;
     tmp.write_all(b"\n")?;
     tmp.as_file().sync_all()?;
@@ -583,9 +591,36 @@ async fn configure_native(
     drop(guard);
     Ok(Json(status(&state).await?))
 }
+#[derive(Debug, Deserialize)]
+struct BatchControl {
+    tts_auto_batch: bool,
+    tts_batch_size: usize,
+}
+async fn configure_batch(State(state): State<AppState>, Json(body): Json<BatchControl>) -> AppResult<Json<Value>> {
+    if !(1..=32).contains(&body.tts_batch_size) {
+        return Err(AppError::Invalid("VoxCPM2 batch size must be 1–32".into()));
+    }
+    if crate::media::dubbing::echo_selected(){
+        return Err(AppError::Invalid("batch settings require VoxCPM2".into()));
+    }
+    let runtime=runtime_path(&state);
+    let root=runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        checked_runtime(&root)?;
+        let lock=OpenOptions::new().create(true).read(true).write(true).open(root.join(".videoroll-control.lock"))?;
+        lock.lock()?;
+        let mut config=control_config(&root);
+        if !config.is_object(){config=json!({});}
+        config["tts_auto_batch"]=json!(body.tts_auto_batch);
+        config["tts_batch_size"]=json!(body.tts_batch_size);
+        persist_control(&root,&config)
+    }).await.map_err(|e| AppError::Unavailable(format!("YouDub batch settings lock failed: {e}")))??;
+    Ok(Json(status(&state).await?))
+}
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/settings/dubbing", get(get_settings))
+        .route("/settings/dubbing/batch", axum::routing::put(configure_batch))
         .route(
             "/settings/dubbing/native",
             get(get_native).put(configure_native),
