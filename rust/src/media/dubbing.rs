@@ -76,6 +76,11 @@ async fn active_lease(db: &Database, job: &WorkItem) -> AppResult<()> {
 pub(crate) fn parallel_phases_enabled() -> bool {
     std::env::var("VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL").as_deref()==Ok("1") && !echo_selected()
 }
+pub(crate) fn cpu_extra_slots() -> i64 {
+    if parallel_phases_enabled() {
+        std::env::var("VIDEOROLL_V2_DUBBING_CPU_EXTRA").ok().and_then(|v|v.parse::<i64>().ok()).unwrap_or(1).clamp(0,1)
+    } else {0}
+}
 async fn gpu_slot(runtime: &Path, db: &Database, job: &WorkItem, shared: bool) -> AppResult<std::fs::File> {
     phase_slot(runtime, db, job, ".videoroll-native-gpu.lock", shared).await
 }
@@ -192,8 +197,11 @@ async fn save_progress(db: &Database, job: &WorkItem, value: &Value) -> AppResul
         .chars()
         .take(64)
         .collect::<String>();
-    let rows=sqlx::query("UPDATE operation_inbox j SET result_json=jsonb_set(COALESCE(j.result_json,'{}'::jsonb),'{dubbing_progress}',jsonb_build_object('phase',$3::text,'progress',CASE WHEN j.result_json#>>'{dubbing_progress,attempt}'=($7::int)::text THEN GREATEST($4::int,CASE WHEN jsonb_typeof(j.result_json#>'{dubbing_progress,progress}')='number' THEN (j.result_json#>>'{dubbing_progress,progress}')::int ELSE 0 END) ELSE $4::int END,'stage',$5::text,'engine',$6::text,'attempt',$7::int,'segments_completed',$8::int,'segments_total',$9::int),true),updated_at=now() WHERE j.id=$1 AND j.lease_token=$2 AND j.runtime_engine='rust-v2' AND j.status='running' AND j.lease_until>now() AND EXISTS(SELECT 1 FROM pipeline_runs w WHERE w.id=j.workflow_id AND w.state='running')")
-        .bind(job.id).bind(job.lease_token).bind(phase).bind(progress as i32).bind(stage).bind(engine).bind(job.attempts).bind(value["segments_completed"].as_i64().map(|v|v as i32)).bind(value["segments_total"].as_i64().map(|v|v as i32)).execute(&db.pool).await?.rows_affected();
+    let stage_row=value["stages"].as_array().and_then(|rows|rows.iter().find(|v|v["name"].as_str()==Some(stage.as_str())));
+    let stage_progress=stage_row.and_then(|r|r["progress"].as_i64()).map(|n|n.clamp(0,100) as i32);
+    let message=stage_row.and_then(|r|r["message"].as_str()).map(|s|s.chars().take(300).collect::<String>());
+    let rows=sqlx::query("UPDATE operation_inbox j SET result_json=jsonb_set(COALESCE(j.result_json,'{}'::jsonb),'{dubbing_progress}',jsonb_build_object('phase',$3::text,'progress',CASE WHEN j.result_json#>>'{dubbing_progress,attempt}'=($7::int)::text THEN GREATEST($4::int,CASE WHEN jsonb_typeof(j.result_json#>'{dubbing_progress,progress}')='number' THEN (j.result_json#>>'{dubbing_progress,progress}')::int ELSE 0 END) ELSE $4::int END,'stage',$5::text,'engine',$6::text,'attempt',$7::int,'segments_completed',$8::int,'segments_total',$9::int,'stage_progress',$10::int,'message',$11::text),true) || CASE WHEN $12::bool THEN jsonb_build_object('dubbing_cpu_ready',true) ELSE '{}'::jsonb END,updated_at=now() WHERE j.id=$1 AND j.lease_token=$2 AND j.runtime_engine='rust-v2' AND j.status='running' AND j.lease_until>now() AND EXISTS(SELECT 1 FROM pipeline_runs w WHERE w.id=j.workflow_id AND w.state='running')")
+        .bind(job.id).bind(job.lease_token).bind(phase).bind(progress as i32).bind(stage).bind(engine).bind(job.attempts).bind(value["segments_completed"].as_i64().map(|v|v as i32)).bind(value["segments_total"].as_i64().map(|v|v as i32)).bind(stage_progress).bind(message).bind(value["cpu_ready"].as_bool()==Some(true)).execute(&db.pool).await?.rows_affected();
     if rows != 1 {
         return Err(AppError::Conflict(
             "YouDub lease lost while reporting progress".into(),
@@ -318,9 +326,26 @@ async fn run_monitored(
     // global lock is shared by these native jobs, but excludes legacy users.
     let mut current=command(config,runtime,&bridge_args("--status",id)).await?;
     if !native_stage_complete(&current,"separate") {
-        save_progress(db,job,&json!({"current_stage":"waiting_demucs"})).await?;
+        let mut waiting=current.clone(); waiting["current_stage"]=json!("waiting_demucs");
+        save_progress(db,job,&waiting).await?;
         let lane=phase_slot(runtime,db,job,".videoroll-demucs-slot.lock",false).await?;
         wait_phase_memory(db,job).await?;
+        // Start the resident while Demucs is loading/processing, rather than
+        // making TTS pay cold-start latency after separation. Failure to warm
+        // up is nonfatal; the normal TTS admission path rechecks readiness.
+        if std::env::var("VIDEOROLL_V2_YOUDUB_PRELOAD").as_deref()!=Ok("0") {
+            if let Ok(raw)=fs::read(runtime.join("videoroll-control.json")).await {
+                if let Ok(control)=serde_json::from_slice::<Value>(&raw) {
+                    if control["enabled"].as_bool()!=Some(false) && control["resident"].as_bool()==Some(true) {
+                        let state=crate::api::AppState{config:std::sync::Arc::new(config.clone()),db:db.clone(),
+                            scheduler:crate::scheduler::Scheduler::new(db.clone(),config.job_lease),storage:registry.clone()};
+                        if let Err(error)=crate::youdub_control_v1::start_resident(&state,runtime).await {
+                            tracing::warn!(%error, "VoxCPM preloading deferred");
+                        }
+                    }
+                }
+            }
+        }
         current=run_monitored_phase(config,db,job,runtime,id,registry,"--run-separate").await?;
         if current["status"]!="paused" || !native_stage_complete(&current,"separate") {
             return Err(AppError::Conflict("YouDub separation receipt missing".into()));
@@ -328,7 +353,8 @@ async fn run_monitored(
         drop(lane);
     }
     if !native_stage_complete(&current,"tts") {
-        save_progress(db,job,&json!({"current_stage":"waiting_voxcpm"})).await?;
+        let mut waiting=current.clone(); waiting["current_stage"]=json!("waiting_voxcpm");
+        save_progress(db,job,&waiting).await?;
         let lane=phase_slot(runtime,db,job,".videoroll-voxcpm-slot.lock",false).await?;
         wait_phase_memory(db,job).await?;
         current=run_monitored_phase(config,db,job,runtime,id,registry,"--run").await?;
@@ -338,7 +364,10 @@ async fn run_monitored(
         drop(lane);
     }
     // Audio alignment and mixing are CPU work; neither model lane is held.
-    save_progress(db,job,&json!({"current_stage":"waiting_merge_audio"})).await?;
+    let mut merge_progress=current;
+    merge_progress["current_stage"]=json!("waiting_merge_audio");
+    merge_progress["cpu_ready"]=json!(true);
+    save_progress(db,job,&merge_progress).await?;
     let _lane=phase_slot(runtime,db,job,".videoroll-merge-slot.lock",false).await?;
     run_monitored_phase(config,db,job,runtime,id,registry,"--run-merge").await
 }
@@ -1153,6 +1182,14 @@ pub async fn process(
         return Err(AppError::Unavailable(
             "YouDub did not report completed status".into(),
         ));
+    }
+    // A recovered completed native task can skip run_monitored entirely;
+    // release its GPU admission budget too, after the successful receipt.
+    if !echo && parallel_phases_enabled() {
+        let mut ready=final_result.clone();
+        ready["current_stage"]=json!("render_video");
+        ready["cpu_ready"]=json!(true);
+        save_progress(db,job,&ready).await?;
     }
     // The native runner has settled and all subsequent paths are job-owned
     // artifacts and CPU/VAAPI rendering. Let the next job use the V100 now.

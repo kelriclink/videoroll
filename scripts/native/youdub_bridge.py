@@ -182,25 +182,31 @@ def create(video: Path, srt: Path, *, direction: str = "en-zh",
 
 
 def status(task_id: str) -> dict:
-    _, database, _ = load_upstream()
     task_id = str(uuid.UUID(task_id))
-    for attempt in range(4):
-        try:
-            task = database.get_task(task_id)
-            break
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower() or attempt == 3:
-                raise
-            # This is an ordinary read; a concurrent SQLite writer may hold
-            # the database briefly while finishing a stage checkpoint.
-            time.sleep(0.25 * (attempt + 1))
-    if not task:
-        raise LookupError(f"Unknown YouDub task {task_id}")
+    # Read only the durable DTO. No torch, librosa, adapters, schema DDL,
+    # permission repair or model initialization on a progress poll.
+    db_path = RUNTIME / "data/youdub.sqlite"
+    uri = "file:" + quote(str(db_path), safe="/") + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT id,status,current_stage,session_path,final_video_path,error_message FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"Unknown YouDub task {task_id}")
+        task = dict(row)
+        task["stages"] = [dict(r) for r in conn.execute(
+            "SELECT name,status,progress,error_message,last_message,started_at,completed_at FROM task_stages WHERE task_id=? ORDER BY CASE name WHEN 'download' THEN 1 WHEN 'separate' THEN 2 WHEN 'asr' THEN 3 WHEN 'asr_fix' THEN 4 WHEN 'translate' THEN 5 WHEN 'split_audio' THEN 6 WHEN 'tts' THEN 7 WHEN 'merge_audio' THEN 8 WHEN 'merge_video' THEN 9 ELSE 99 END", (task_id,))]
+    finally:
+        conn.close()
     result = {
         "id": task_id, "status": task["status"],
         "current_stage": task.get("current_stage"),
         "stages": [{"name": entry["name"], "status": entry["status"],
                     "progress": entry.get("progress"),
+                    "message": entry.get("last_message"),
+                    "started_at": entry.get("started_at"),
+                    "completed_at": entry.get("completed_at"),
                     "error": entry.get("error_message")}
                    for entry in task["stages"]],
         "output_video": task.get("final_video_path"),

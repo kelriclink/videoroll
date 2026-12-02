@@ -394,6 +394,19 @@ async fn stop_resident(runtime: &Path, bridge: &Path) -> AppResult<()> {
     Ok(())
 }
 pub(crate) async fn start_resident(state: &AppState, runtime: &Path) -> AppResult<bool> {
+    // All callers (API control and worker preload/TTS) serialize process
+    // creation. No duplicate model can race between PID check and spawn.
+    let launch_lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(runtime.join(".videoroll-resident-start.lock"))?;
+    use std::os::fd::AsRawFd;
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
+    loop {
+        if unsafe{libc::flock(launch_lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0 {break;}
+        let error=io::Error::last_os_error();
+        if error.kind()!=io::ErrorKind::WouldBlock{return Err(error.into());}
+        if tokio::time::Instant::now()>=deadline{return Err(AppError::Conflict("resident startup lock busy".into()));}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let bridge = fs::canonicalize(bridge_path(state))
         .map_err(|_| AppError::Conflict("YouDub bridge is missing".into()))?;
     if !bridge.is_file() {

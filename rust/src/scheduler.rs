@@ -1243,6 +1243,10 @@ impl Scheduler {
         let publish_limit = stage_limit("VIDEOROLL_V2_PUBLISH_SLOTS", 1);
         // Pipeline concurrency is distinct from the single native GPU lock.
         let dubbing_limit = stage_limit("VIDEOROLL_V2_DUBBING_SLOTS", 1).min(2);
+        // One additional admitted workflow can use the independent CPU lane
+        // while the original two GPU-bound workflows make progress. Only a
+        // fenced TTS completion receipt releases the GPU admission budget.
+        let cpu_extra=crate::media::dubbing::cpu_extra_slots();
         // Keep one slot available for short media when two dubbing slots
         // exist. Unknown durations are conservatively classified as long.
         // Manual task priority and the existing bounded age penalty remain.
@@ -1266,7 +1270,11 @@ impl Scheduler {
                     CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN (w.configuration->>'auto_dub_p2')::boolean END,
                     (SELECT value_json->'auto_dub_p2'='true'::jsonb FROM app_settings WHERE key='subtitle.auto_profile'),false)
                     OR EXISTS(SELECT 1 FROM vr2_jobs sj WHERE sj.workflow_id=w.id AND sj.stage='subtitle' AND sj.state='succeeded' AND sj.result->'no_speech'='true'::jsonb)
-                    OR (SELECT count(*) FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id)<$10::bigint)
+                    OR (
+                      (SELECT count(*) FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id AND dw.generation=dj.generation)<($10::bigint+$12::bigint)
+                      AND (SELECT count(*) FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id AND dw.generation=dj.generation
+                        AND NOT ($12::bigint>0 AND COALESCE(dj.result->'dubbing_cpu_ready'='true'::jsonb,false)))<$10::bigint
+                    ))
                   AND (j.stage<>'dubbing' OR $10::bigint<2
                     OR (media.duration_ms>0 AND media.duration_ms<=$11::bigint)
                     OR NOT EXISTS (
@@ -1281,6 +1289,7 @@ impl Scheduler {
                           AND lj.lease_until>clock_timestamp() AND lw.state='running'
                           AND lw.generation=lj.generation AND lt.runtime_owner='rust'
                           AND lt.status<>'canceled'::task_status
+                          AND NOT ($12::bigint>0 AND COALESCE(lj.result->'dubbing_cpu_ready'='true'::jsonb,false))
                           AND (lm.duration_ms IS NULL OR lm.duration_ms<=0 OR lm.duration_ms>$11::bigint)
                     ))
                   AND (NOT $6::bool OR j.stage<>'dubbing' OR NOT COALESCE(
@@ -1330,7 +1339,7 @@ impl Scheduler {
             ) UPDATE vr2_jobs j SET state='running',lease_token=$1,
                 lease_until=clock_timestamp()+($2 * interval '1 second'),
                 attempts=attempts+1,started_at=COALESCE(started_at,now()),
-                result=CASE WHEN j.stage='dubbing' THEN COALESCE(j.result,'{}'::jsonb)-'dubbing_progress'
+                result=CASE WHEN j.stage='dubbing' THEN COALESCE(j.result,'{}'::jsonb)-'dubbing_progress'-'dubbing_cpu_ready'
                             WHEN j.stage='render' THEN COALESCE(j.result,'{}'::jsonb)-'render_progress' ELSE j.result END,
                 updated_at=now() FROM next WHERE j.id=next.id
                 RETURNING j.id,j.workflow_id,j.task_id,j.stage,j.generation,j.operation_key,
@@ -1347,6 +1356,7 @@ impl Scheduler {
         .bind(publish_limit)
         .bind(dubbing_limit)
         .bind(long_ms)
+        .bind(cpu_extra)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(r)=row.as_ref(){
@@ -2432,8 +2442,20 @@ mod tests {
         assert_eq!(a.stage,Stage::Dubbing);
         assert_eq!(b.stage,Stage::Dubbing);
         assert!(scheduler.claim_scoped(Some(long_b)).await.unwrap().is_none());
-        sqlx::query("UPDATE vr2_jobs SET state='failed',lease_token=NULL,lease_until=NULL WHERE id=$1").bind(a.id).execute(&db.pool).await.unwrap();
-        assert_eq!(scheduler.claim_scoped(Some(long_b)).await.unwrap().unwrap().task_id,long_b.0);
+        if crate::media::dubbing::parallel_phases_enabled() {
+            // A verified CPU handoff frees a GPU admission, even for a long
+            // video. The total cap still prevents a fourth live workflow.
+            sqlx::query("UPDATE vr2_jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object('dubbing_cpu_ready',true) WHERE id=$1 AND lease_token=$2")
+                .bind(a.id).bind(a.lease_token).execute(&db.pool).await.unwrap();
+            let c=scheduler.claim_scoped(Some(long_b)).await.unwrap().unwrap();
+            assert_eq!(c.task_id,long_b.0);
+            assert!(scheduler.claim_scoped(Some(unknown)).await.unwrap().is_none());
+            let short_b=fixture(&db,Some(8*60000)).await;
+            assert!(scheduler.claim_scoped(Some(short_b)).await.unwrap().is_none());
+        } else {
+            sqlx::query("UPDATE vr2_jobs SET state='failed',lease_token=NULL,lease_until=NULL WHERE id=$1").bind(a.id).execute(&db.pool).await.unwrap();
+            assert_eq!(scheduler.claim_scoped(Some(long_b)).await.unwrap().unwrap().task_id,long_b.0);
+        }
     }
     // A real PostgreSQL fixture exercises both completion orders, the
     // independent worker leases, asset proof, and the append ledger.

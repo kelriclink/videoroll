@@ -79,6 +79,7 @@ pub(crate) async fn settings_snapshot(state: &AppState) -> AppResult<Value> {
         "scheduler":"rust-v2",
         "paused":crate::scheduler::Scheduler::queue_paused(&state.db).await?,
         "dubbing_slots":std::env::var("VIDEOROLL_V2_DUBBING_SLOTS").ok().and_then(|v|v.parse::<i64>().ok()).unwrap_or(1).clamp(1,2),
+        "dubbing_cpu_extra":crate::media::dubbing::cpu_extra_slots(),
         "subtitle_worker_slots":state.config.worker_count,
         "download_concurrency":concurrency,
         "active_downloads":legacy_active+v2_active,

@@ -13,7 +13,7 @@ type TaskQueueItem = {
   task_status?: string;
   attempt?: number;
   max_attempts?: number;
-  dubbing_progress?: { engine?: string; stage?: string; phase?: string; progress?: number; segments_completed?: number | null; segments_total?: number | null } | null;
+  dubbing_progress?: { engine?: string; stage?: string; phase?: string; progress?: number; segments_completed?: number | null; segments_total?: number | null; stage_progress?: number | null; message?: string | null } | null;
   state: string;
   stage: string;
   priority: number;
@@ -28,11 +28,22 @@ type TaskQueueItem = {
   updated_at: string;
 };
 
+function dubbingStageLabel(stage?: string): string {
+  const labels: Record<string, string> = {
+    waiting_demucs: "等待人声分离", separate: "人声分离", waiting_voxcpm: "等待语音合成",
+    loading_model: "加载模型", split_audio: "参考音频切分", tts: "语音合成",
+    waiting_merge_audio: "等待 CPU 对齐", merge_audio: "音频对齐",
+    merge_video: "混音封装", render_video: "视频渲染",
+  };
+  return stage ? labels[stage] ?? stage : "等待阶段详情";
+}
+
 type TaskQueue = {
   settings: {
     scheduler: "hatchet" | "rust-v2";
     paused?: boolean;
     dubbing_slots?: number;
+    dubbing_cpu_extra?: number;
     subtitle_worker_slots: number;
     download_concurrency: number;
     active_downloads: number;
@@ -316,7 +327,7 @@ export default function RenderQueuePage() {
           <Metric label="等待下载" value={queue?.settings.pending_downloads ?? 0} />
           <button type="button" aria-pressed={dubbingOnly} onClick={toggleDubbing} className={`rounded-lg border p-3 text-left transition-colors ${dubbingOnly ? "border-sky-600 bg-sky-50 dark:bg-sky-950" : "hover:border-sky-500"}`}>
             <Metric label="中文配音（点击查看）" value={queue ? dubbingTasks.length : "—"} />
-            <span className="text-xs text-slate-500">运行 {dubbingTasks.filter(t => t.state === "running").length} / {queue?.settings.dubbing_slots ?? 1} · 等待 {dubbingTasks.filter(t => t.state === "queued").length}</span>
+            <span className="text-xs text-slate-500">运行 {dubbingTasks.filter(t => t.state === "running").length} / {(queue?.settings.dubbing_slots ?? 1) + (queue?.settings.dubbing_cpu_extra ?? 0)} · GPU 准入 {queue?.settings.dubbing_slots ?? 1} · CPU 额外 {queue?.settings.dubbing_cpu_extra ?? 0} · 等待 {dubbingTasks.filter(t => t.state === "queued").length}</span>
           </button>
         </div>
         <div className="mt-5 flex flex-wrap items-end gap-3 border-t border-slate-200 pt-4 text-sm dark:border-slate-800">
@@ -398,7 +409,7 @@ export default function RenderQueuePage() {
                     <div className="h-full rounded bg-sky-600" style={{ width: `${Math.max(0, Math.min(t.progress, 100))}%` }} />
                   </div>
                   <Link to={`/tasks/${t.task_id}`} className="inline-block break-words text-xs text-sky-700 underline">{t.task_title || `任务 ${t.task_id.slice(0, 8)}`}</Link>
-                  {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {t.dubbing_progress?.stage || "等待阶段详情"}{t.attempt ? ` · 尝试 ${t.attempt}/${t.max_attempts ?? "?"}` : ""}{t.dubbing_progress?.segments_total != null ? ` · ${t.dubbing_progress.segments_completed ?? 0}/${t.dubbing_progress.segments_total} 段` : ""}</div>}
+                  {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {dubbingStageLabel(t.dubbing_progress?.stage)}{t.dubbing_progress?.stage_progress != null ? ` · 阶段 ${t.dubbing_progress.stage_progress}%` : ""}{t.attempt ? ` · 尝试 ${t.attempt}/${t.max_attempts ?? "?"}` : ""}{t.dubbing_progress?.message ? ` · ${t.dubbing_progress.message}` : ""}{t.dubbing_progress?.segments_total != null ? ` · ${t.dubbing_progress.segments_completed ?? 0}/${t.dubbing_progress.segments_total} 段` : ""}</div>}
                   {t.render_progress && <div className="text-xs text-slate-500">{renderTelemetryLabel(t)}</div>}
                   <div className="text-xs text-slate-500">本阶段累计（含排队）：{elapsedLabel(t.stage_elapsed_seconds)}</div>
                   {t.timing && <div className="text-xs text-slate-500">{timingLabel(t)}</div>}
@@ -441,7 +452,7 @@ export default function RenderQueuePage() {
                       <Link className="text-xs text-slate-900 hover:underline" to={`/tasks/${t.task_id}`}>
                         {t.task_title || t.task_id.slice(0, 8)}
                       </Link>
-                      {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {t.dubbing_progress?.stage || "等待阶段详情"}{t.attempt ? ` · 尝试 ${t.attempt}/${t.max_attempts ?? "?"}` : ""}{t.dubbing_progress?.segments_total != null ? ` · ${t.dubbing_progress.segments_completed ?? 0}/${t.dubbing_progress.segments_total} 段` : ""}</div>}
+                      {dubbingOnly && <div className="text-xs text-slate-500">{t.task_status?.toLowerCase() === "published" ? "P1 已投稿 · " : ""}{t.dubbing_progress?.engine || "配音"} · {dubbingStageLabel(t.dubbing_progress?.stage)}{t.dubbing_progress?.stage_progress != null ? ` · 阶段 ${t.dubbing_progress.stage_progress}%` : ""}{t.attempt ? ` · 尝试 ${t.attempt}/${t.max_attempts ?? "?"}` : ""}{t.dubbing_progress?.message ? ` · ${t.dubbing_progress.message}` : ""}{t.dubbing_progress?.segments_total != null ? ` · ${t.dubbing_progress.segments_completed ?? 0}/${t.dubbing_progress.segments_total} 段` : ""}</div>}
                     </td>
                     <td className="py-2 pr-3 font-mono text-xs">{t.subtitle_job_id ? t.subtitle_job_id.slice(0, 8) : "-"}</td>
                     <td className="py-2 pr-3 font-mono text-xs">{t.render_job_id ? t.render_job_id.slice(0, 8) : "-"}</td>

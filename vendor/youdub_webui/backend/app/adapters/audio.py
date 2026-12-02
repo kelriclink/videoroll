@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from importlib.metadata import version, PackageNotFoundError
 from pathlib import Path
 
 import numpy as np
@@ -35,10 +40,10 @@ def split_audio_by_translation(vocals_file: Path, translation_file: Path, sessio
 
 
 def _audio_duration(file: Path) -> tuple[float, int]:
-    import librosa
-
-    y, sr = librosa.load(str(file), sr=None)
-    return len(y) / sr, sr
+    info = sf.info(file)
+    if info.samplerate <= 0 or info.frames <= 0:
+        raise ValueError(f"Invalid audio segment: {file}")
+    return info.frames / info.samplerate, info.samplerate
 
 
 def _load_audio(file: Path) -> tuple[np.ndarray, int]:
@@ -95,71 +100,181 @@ def _silence(seconds: float, sample_rate: int) -> np.ndarray:
     return np.zeros(int(seconds * sample_rate), dtype=np.float32)
 
 
-def merge_tts_audio(translation_file: Path, tts_dir: Path, session: Path) -> tuple[Path, Path]:
+def _digest(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _sync(path: Path) -> None:
+    with path.open("rb") as f:
+        os.fsync(f.fileno())
+
+
+def _sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _version(package: str) -> str:
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        return "unavailable"
+
+
+def _alignment_workers() -> int:
+    try:
+        return max(1, min(8, int(os.getenv("VIDEOROLL_ALIGNMENT_WORKERS", "4"))))
+    except ValueError:
+        return 4
+
+
+def _request(segment, duration, base, real_start_ms, sample_rate):
+    if is_original_audio(segment):
+        return ("original", max(0, int(round(
+            (segment["end_time"] - segment["start_time"]) * sample_rate / 1000
+        ))), None)
+    speed = base * _local_factor(duration, base, (segment["end_time"] - real_start_ms) / 1000)
+    return ("tts", speed, duration * speed)
+
+
+def _cached_segment(path, source_hash, request, sample_rate, cache_dir, signature):
+    # Exact parameters, not an approximate ratio. A speculative result can be
+    # reused only when the real timeline produces the identical request.
+    identity = [signature, source_hash, request, sample_rate]
+    key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    wav = cache_dir / f"{path.stem}-{key}.wav"
+    receipt = wav.with_suffix(".json")
+    try:
+        record = json.loads(receipt.read_text(encoding="utf-8"))
+        if record["key"] == key and _digest(wav) == record["sha256"]:
+            y, rate = sf.read(wav, dtype="float32")
+            if rate == sample_rate and y.ndim == 1 and len(y) == record["frames"] and np.isfinite(y).all():
+                return y, True
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        pass
+    with tempfile.TemporaryDirectory(prefix=".stretch-", dir=cache_dir) as tmp:
+        tmp = Path(tmp)
+        if request[0] == "original":
+            y, rate = _load_audio(path)
+            y = _resample(y, rate, sample_rate)[:request[1]]
+        else:
+            y, rate = _stretch_segment(path, request[1], request[2], tmp)
+            y = _resample(y, rate, sample_rate)
+        y = np.asarray(y, dtype=np.float32)
+        if y.ndim != 1 or not np.isfinite(y).all():
+            raise ValueError(f"Invalid aligned samples: {path.name}")
+        pending = tmp / "result.wav"
+        sf.write(pending, y, sample_rate, subtype="FLOAT")
+        _sync(pending)
+        record = {"key": key, "frames": len(y), "sha256": _digest(pending)}
+        marker = tmp / "result.json"
+        marker.write_text(json.dumps(record), encoding="utf-8")
+        _sync(marker)
+        pending.replace(wav)
+        marker.replace(receipt)
+        _sync_dir(cache_dir)
+    return y, False
+
+
+def merge_tts_audio(translation_file: Path, tts_dir: Path, session: Path, progress_callback=None) -> tuple[Path, Path]:
     dubbing_file = session / "tmp" / "audio_dubbing.wav"
     timings_file = session / "metadata" / "timings.json"
-    cache_dir = session / "segments" / "stretched"
+    cache_dir = session / "segments" / "stretched" / ".alignment-v2"
     dubbing_file.parent.mkdir(parents=True, exist_ok=True)
     timings_file.parent.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    if dubbing_file.exists() and timings_file.exists():
-        return dubbing_file, timings_file
-
     data = json.loads(translation_file.read_text(encoding="utf-8"))
     translation = data["translation"]
+    if not translation:
+        raise ValueError("No translation segments to align")
     tts_files = [tts_dir / f"{i:04d}.wav" for i in range(1, len(translation) + 1)]
     for path in tts_files:
-        if not path.exists():
+        if not path.is_file():
             raise FileNotFoundError(f"Missing TTS segment: {path}")
 
     _, sample_rate = _audio_duration(tts_files[0])
     base = _base_speed_factor(translation, tts_files)
-
-    final_audio = np.zeros(0, dtype=np.float32)
-    last_end_ms = 0.0
-    for segment, tts_file in zip(translation, tts_files):
-        last_end_ms = final_audio.shape[0] / sample_rate * 1000.0
-        real_start_ms = max(float(segment["start_time"]), last_end_ms)
-        if real_start_ms > last_end_ms:
-            final_audio = np.concatenate(
-                [final_audio, _silence((real_start_ms - last_end_ms) / 1000.0, sample_rate)]
-            )
-
-        if is_original_audio(segment):
-            y, source_rate = _load_audio(tts_file)
-            y = _resample(y, source_rate, sample_rate)
-            desired_samples = max(
-                0,
-                int(
-                    round(
-                        (segment["end_time"] - segment["start_time"])
-                        * sample_rate
-                        / 1000
-                    )
-                ),
-            )
-            y = y[:desired_samples]
-            real_end_ms = real_start_ms + len(y) / sample_rate * 1000.0
-        else:
-            current_sec, _ = _audio_duration(tts_file)
-            desired_sec = (segment["end_time"] - real_start_ms) / 1000.0
-            speed = base * _local_factor(current_sec, base, desired_sec)
-            target_sec = current_sec * speed
-            y, source_rate = _stretch_segment(tts_file, speed, target_sec, cache_dir)
-            y = _resample(y, source_rate, sample_rate)
-            adjusted_sec = len(y) / sample_rate
-            real_end_ms = max(
-                real_start_ms + adjusted_sec * 1000.0,
-                float(segment["end_time"]),
-            )
-
-        final_audio = np.concatenate([final_audio, y])
-        segment["actual_start_time"] = int(real_start_ms)
-        segment["actual_end_time"] = int(real_end_ms)
-
-    sf.write(str(dubbing_file), final_audio, sample_rate)
-    timings_file.write_text(
-        json.dumps({"translation": translation}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return dubbing_file, timings_file
+    durations = [_audio_duration(p)[0] for p in tts_files]
+    signature = ["alignment-v2", _version("audiostretchy"), _version("librosa"), _version("soundfile")]
+    workers = _alignment_workers()
+    # Use RF64 for potentially large files, retaining WAV for normal clips.
+    estimated = max(float(s["end_time"]) for s in translation)/1000 + sum(durations)*1.32
+    fmt = "RF64" if estimated*sample_rate*2 >= 3_800_000_000 else "WAV"
+    pending_audio = dubbing_file.with_name(".audio_dubbing.pending.wav")
+    pending_timings = timings_file.with_name(".timings.pending.json")
+    pending_audio.unlink(missing_ok=True)
+    pending_timings.unlink(missing_ok=True)
+    count = len(translation)
+    cursor = hits = predictions = misses = 0
+    silence = np.zeros(65536, dtype=np.float32)
+    def notify(done):
+        if progress_callback:
+            progress_callback(min(99, int(done/count*100)), f"Aligning audio {done}/{count} clips (cache hits {hits}, workers {workers})")
+    try:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="align") as pool, sf.SoundFile(
+            pending_audio, "w", samplerate=sample_rate, channels=1, subtype="PCM_16", format=fmt
+        ) as writer:
+            # Bound resident samples and queued native stretch calls. The
+            # timeline remains strictly sequential; only likely independent
+            # transforms are speculated in parallel.
+            width = max(1, workers*2)
+            for start in range(0, count, width):
+                end = min(count, start+width)
+                hashes = list(pool.map(_digest, tts_files[start:end]))
+                futures = []
+                for j in range(start, end):
+                    request = _request(translation[j], durations[j], base, float(translation[j]["start_time"]), sample_rate)
+                    future = pool.submit(_cached_segment, tts_files[j], hashes[j-start], request, sample_rate, cache_dir, signature)
+                    futures.append((request, future))
+                for j, (predicted, future) in enumerate(futures, start):
+                    segment = translation[j]
+                    last_end_ms = cursor / sample_rate * 1000.0
+                    real_start_ms = max(float(segment["start_time"]), last_end_ms)
+                    gap = int((real_start_ms-last_end_ms)/1000.0*sample_rate)
+                    while gap > 0:
+                        n = min(gap, len(silence))
+                        writer.write(silence[:n])
+                        cursor += n
+                        gap -= n
+                    actual = _request(segment, durations[j], base, real_start_ms, sample_rate)
+                    if actual == predicted:
+                        y, hit = future.result()
+                        predictions += 1
+                    else:
+                        # Finish/cancel the speculative attempt before running a
+                        # different ratio; never change the original timing rule.
+                        if not future.cancel():
+                            try:
+                                future.result()
+                            except Exception:
+                                # The discarded speculative ratio is not part of the output.
+                                pass
+                        y, hit = _cached_segment(tts_files[j], hashes[j-start], actual, sample_rate, cache_dir, signature)
+                        misses += 1
+                    hits += int(hit)
+                    writer.write(y)
+                    cursor += len(y)
+                    real_end_ms = real_start_ms + len(y)/sample_rate*1000.0
+                    if not is_original_audio(segment):
+                        real_end_ms = max(real_end_ms, float(segment["end_time"]))
+                    segment["actual_start_time"] = int(real_start_ms)
+                    segment["actual_end_time"] = int(real_end_ms)
+                    notify(j+1)
+        _sync(pending_audio)
+        pending_timings.write_text(json.dumps({"translation":translation}, ensure_ascii=False, indent=2), encoding="utf-8")
+        _sync(pending_timings)
+        pending_audio.replace(dubbing_file)
+        pending_timings.replace(timings_file)
+        _sync_dir(dubbing_file.parent)
+        _sync_dir(timings_file.parent)
+        if progress_callback:
+            progress_callback(100, f"Aligned {count}/{count} clips (cache hits {hits})")
+        print(f"VideoRoll alignment clips={count} frames={cursor} cache_hits={hits} parallel_matches={predictions} recomputed={misses} workers={workers}", flush=True)
+        return dubbing_file, timings_file
+    finally:
+        pending_audio.unlink(missing_ok=True)
+        pending_timings.unlink(missing_ok=True)
