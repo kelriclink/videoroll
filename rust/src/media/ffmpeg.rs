@@ -30,7 +30,7 @@ async fn write_render_progress(telemetry: &RenderTelemetryOwned, frame: i64, fps
     ).bind(telemetry.job_id).bind(telemetry.lease_token).bind(report).execute(&telemetry.db.pool)).await;
     if !matches!(result,Ok(Ok(_))){tracing::debug!("render telemetry write deferred");}
 }
-async fn with_render_progress<T>(db:&Database,job:&WorkItem,duration:f64,future:impl std::future::Future<Output=AppResult<T>>)->AppResult<T>{
+pub(crate) async fn with_render_progress<T>(db:&Database,job:&WorkItem,duration:f64,future:impl std::future::Future<Output=AppResult<T>>)->AppResult<T>{
     let t=RenderTelemetryOwned{db:db.clone(),job_id:job.id,lease_token:job.lease_token,duration};
     RENDER_TELEMETRY.scope(t,future).await
 }
@@ -1038,8 +1038,16 @@ pub async fn transcode(
         render_gpu_auto_enabled(),
     );
     let mut gpu_fallback_reason = None;
+    let mut admission_wait_seconds=0.0;
     if gpu_requested {
         if let Some(device) = device.as_deref() {
+            // P1, P2 and local re-render all enter the same physical-device lane.
+            let wait_started=Instant::now();
+            if let Ok(t)=RENDER_TELEMETRY.try_with(|t|RenderTelemetryOwned{db:t.db.clone(),job_id:t.job_id,lease_token:t.lease_token,duration:t.duration}){
+                write_render_progress(&t,0,0.0,0.0,0.0,"waiting_hardware_render").await;
+            }
+            let _lane=super::hardware_admission::acquire(&config.storage_root,device,super::hardware_admission::Lane::Render).await?;
+            admission_wait_seconds=wait_started.elapsed().as_secs_f64();
             let probe_started=Instant::now();
             let probe=probe_video(&config.ffprobe_binary,source).await?;
             let probe_seconds=probe_started.elapsed().as_secs_f64();
@@ -1059,7 +1067,10 @@ pub async fn transcode(
                     metrics["gpu_device"] = json!(device);
                     metrics["gpu_auto_enabled"] = json!(render_gpu_auto_enabled());
                     metrics["input_probe_seconds"]=json!(probe_seconds);
-                    metrics["transcode_seconds"]=json!(transcode_started.elapsed().as_secs_f64());
+                    metrics["hardware_admission_wait_seconds"]=json!(admission_wait_seconds);
+                    let wall=transcode_started.elapsed().as_secs_f64();
+                    metrics["transcode_seconds"]=json!((wall-admission_wait_seconds).max(0.0));
+                    metrics["transcode_wall_seconds"]=json!(wall);
                     return Ok(metrics);
                 }
                 Err(error) => {
@@ -1086,7 +1097,9 @@ pub async fn transcode(
         "subtitle_overlay_mode":if subtitles.is_some(){"cpu-libass"}else{"none"},
         "gpu_requested":gpu_requested,
         "audio_mode":"copy",
-        "transcode_seconds":transcode_started.elapsed().as_secs_f64()
+         "transcode_seconds":(transcode_started.elapsed().as_secs_f64()-admission_wait_seconds).max(0.0),
+        "transcode_wall_seconds":transcode_started.elapsed().as_secs_f64(),
+        "hardware_admission_wait_seconds":admission_wait_seconds
     });
     if let Some(reason) = gpu_fallback_reason {
         metrics["gpu_fallback_reason"] = json!(reason);

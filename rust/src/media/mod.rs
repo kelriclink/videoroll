@@ -3,6 +3,7 @@ pub(crate) mod asr_overlap;
 pub mod dubbing;
 pub(crate) mod dubbing_handoff;
 pub mod ffmpeg;
+pub(crate) mod hardware_admission;
 pub mod index_translate;
 pub(crate) mod render_optimization;
 pub mod translation_context;

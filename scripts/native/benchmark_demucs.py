@@ -48,18 +48,30 @@ def main():
     p.add_argument("--start", type=float, default=30)
     p.add_argument("--seconds", type=float, default=30)
     p.add_argument("--trials", type=int, default=2)
+    p.add_argument("--allow-idle-resident", action="store_true", help="permit only the verified idle VoxCPM resident, with exclusive production locks")
     args=p.parse_args()
     if args.start < 0 or not 5 <= args.seconds <= 120 or not 1 <= args.trials <= 5:
         p.error("require start>=0, 5<=seconds<=120, 1<=trials<=5")
     # Never bypass production GPU admission. Refuse rather than wait on a job.
-    with (args.runtime/".videoroll-native-gpu.lock").open("a") as lock:
+    with (args.runtime/".videoroll-native-gpu.lock").open("a") as lock, (args.runtime/".native-pipeline.lock").open("a") as pipeline_lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            for gate in (lock, pipeline_lock):
+                fcntl.flock(gate, fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
-            raise SystemExit("Production GPU is busy; benchmark not started.")
-        gpu=subprocess.check_output(["nvidia-smi","--query-gpu=memory.used","--format=csv,noheader,nounits"],text=True)
-        if int(gpu.splitlines()[0]) > 1024:
-            raise SystemExit("GPU is not isolated; benchmark not started.")
+            raise SystemExit("Production GPU or native pipeline is busy; benchmark not started.")
+        gpu=subprocess.check_output(["nvidia-smi","--query-gpu=memory.used,memory.free,utilization.gpu","--format=csv,noheader,nounits"],text=True).splitlines()
+        if len(gpu)!=1:
+            raise SystemExit("Benchmark requires one NVIDIA GPU")
+        used,free,util=map(int,gpu[0].split(","))
+        if used>1024:
+            if not args.allow_idle_resident or free<12000 or util!=0:
+                raise SystemExit("GPU is not isolated; benchmark not started.")
+            pid=int((args.runtime/"voxcpm-resident.pid").read_text())
+            cmd=(Path("/proc")/str(pid)/"cmdline").read_bytes().split(b"\0")
+            apps=subprocess.check_output(["nvidia-smi","--query-compute-apps=pid","--format=csv,noheader,nounits"],text=True).splitlines()
+            if set(apps)!={str(pid)} or b"--serve" not in cmd or not any(b"youdub_bridge.py" in c for c in cmd):
+                raise SystemExit("Unrecognized GPU resident; benchmark not started.")
+            print(json.dumps({"idle_resident_pid":pid,"reserved_mib":used,"free_mib":free}),flush=True)
         sys.path.insert(0,str(args.runtime/"submodule/demucs"))
         import torch
         from demucs.api import Separator

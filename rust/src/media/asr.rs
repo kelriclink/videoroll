@@ -1430,6 +1430,10 @@ async fn run_asr(
     if let Some(mut request) = config.local_asr.clone() {
         request["audio"] = json!(path);
         request["language"] = json!(lang);
+        let _lane=if let Some(device)=super::hardware_admission::asr_device(&request)?{
+            Some(super::hardware_admission::acquire(&config.storage_root,&device,super::hardware_admission::Lane::Asr).await?)
+        }else{None};
+        selective_lease(db,job).await?;
         let response = crate::local_inference::invoke(&request, Duration::from_secs(600)).await?;
         return serde_json::from_value(response)
             .map_err(|_| AppError::Unavailable("local ASR response schema invalid".into()));

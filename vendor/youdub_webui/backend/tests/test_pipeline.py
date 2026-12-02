@@ -985,7 +985,7 @@ def test_audio_only_merge_video_mixes_audio_without_video_encode(monkeypatch, tm
     runner.artifacts.timings_file = session / "metadata" / "timings.json"
     monkeypatch.setattr(runner, "_local_info", lambda: {"audio_only": True})
     monkeypatch.setattr(runner, "stage_message", lambda *_: None)
-    monkeypatch.setattr(adapter, "mix_dubbing_audio", lambda *_: mixed)
+    monkeypatch.setattr(adapter, "mix_dubbing_audio", lambda *_args, **_kwargs: mixed)
     monkeypatch.setattr(adapter, "write_srt", lambda *_: session / "metadata" / "subtitles.zh.srt")
     monkeypatch.setattr(adapter, "merge_video", lambda *_args, **_kwargs: (_ for _ in ()).throw(
         AssertionError("audio-only must not encode video")))

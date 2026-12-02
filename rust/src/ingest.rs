@@ -140,6 +140,14 @@ impl SourceRecovery {
         })
     }
 }
+async fn source_duration_ms(config:&Config,path:&Path)->AppResult<i64>{
+    let probe=tokio::time::timeout(std::time::Duration::from_secs(30),crate::media::ffmpeg::probe_video(&config.ffprobe_binary,path)).await.map_err(|_|AppError::Unavailable("source probe timed out".into()))??;
+    duration_ms_from_probe(&probe)
+}
+fn duration_ms_from_probe(probe:&serde_json::Value)->AppResult<i64>{
+    let seconds=probe["format"]["duration"].as_str().and_then(|v|v.parse::<f64>().ok()).filter(|s|s.is_finite()&&*s>=0.1&&*s<(i64::MAX as f64)/1000.).ok_or_else(||AppError::Invalid("source duration invalid".into()))?;
+    Ok((seconds*1000.).round() as i64)
+}
 pub async fn download_youtube(
     db: &Database,
     registry: &AssetRegistry,
@@ -234,7 +242,10 @@ pub async fn download_youtube(
                 return Err(AppError::Conflict("registered source checksum/size mismatch; reconcile source before retry".into()));
             }
             let path=registry.resolve_existing(&key).await?;
-            tokio::time::timeout(std::time::Duration::from_secs(30),crate::media::ffmpeg::probe_video(&config.ffprobe_binary,&path)).await.map_err(|_|AppError::Unavailable("source probe timed out".into()))??;
+            let duration_ms=source_duration_ms(config,&path).await?;
+            if !scheduler.heartbeat(job).await? {return Err(AppError::Conflict("download lease lost before duration update".into()));}
+            sqlx::query("UPDATE assets SET duration_ms=$1 WHERE task_id=$2 AND kind='video_raw'::asset_kind AND storage_key=$3 AND (sha256 IS NULL OR lower(sha256)=lower($4)) AND (size_bytes IS NULL OR size_bytes=$5)")
+                .bind(duration_ms).bind(job.task_id).bind(&key).bind(&actual).bind(size).execute(&db.pool).await?;
             // A previous worker may have committed its legacy Asset but crashed
             // before registering the v2 ownership link. Reconcile it on reuse.
             // Legacy paths stay outside v2 GC jurisdiction.
@@ -287,6 +298,7 @@ pub async fn download_youtube(
         .to_string_lossy()
         .replace('\\', "/");
     let (digest, size) = registry.sha256(&key).await?;
+    let duration_ms=source_duration_ms(config,&video).await?;
     // Original reporter reserves 99 for storing; 100 only follows commit.
     crate::download_runtime::record(
         db,
@@ -373,9 +385,11 @@ pub async fn download_youtube(
     // A successful download can be re-delivered. Register the same asset at most once.
     let mut tx = db.pool.begin().await?;
     sqlx::query(
-        "INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) SELECT $1,$2,'video_raw'::asset_kind,$3,$4,$5 WHERE NOT EXISTS(SELECT 1 FROM assets WHERE task_id=$2 AND kind='video_raw'::asset_kind AND storage_key=$3)"
-    ).bind(Uuid::new_v4()).bind(job.task_id).bind(&key).bind(&digest).bind(size)
+        "INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes,duration_ms) SELECT $1,$2,'video_raw'::asset_kind,$3,$4,$5,$6 WHERE NOT EXISTS(SELECT 1 FROM assets WHERE task_id=$2 AND kind='video_raw'::asset_kind AND storage_key=$3)"
+    ).bind(Uuid::new_v4()).bind(job.task_id).bind(&key).bind(&digest).bind(size).bind(duration_ms)
         .execute(&mut *tx).await?;
+    sqlx::query("UPDATE assets SET duration_ms=$1 WHERE task_id=$2 AND kind='video_raw'::asset_kind AND storage_key=$3 AND (sha256 IS NULL OR lower(sha256)=lower($4)) AND (size_bytes IS NULL OR size_bytes=$5)")
+        .bind(duration_ms).bind(job.task_id).bind(&key).bind(&digest).bind(size).execute(&mut *tx).await?;
     if let Some(info) = downloaded_info.as_ref() {
         crate::youtube_meta::persist_downloaded_info(&mut tx, job.task_id, info, &source).await?;
     }
@@ -398,6 +412,14 @@ pub async fn download_youtube(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_duration_uses_media_probe_not_download_metadata(){
+        use serde_json::json;
+        assert_eq!(duration_ms_from_probe(&json!({"format":{"duration":"15900.1234"}})).unwrap(),15900123);
+        for invalid in ["N/A","NaN","inf","0","-10"]{
+            assert!(duration_ms_from_probe(&json!({"format":{"duration":invalid}})).is_err());
+        }
+    }
     #[test]
     fn recovery_requires_task_owned_native_raw_and_digest() {
         let task = Uuid::new_v4();

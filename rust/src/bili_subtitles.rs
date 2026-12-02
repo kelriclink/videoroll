@@ -255,10 +255,10 @@ fn cookie_client(cookie: &str) -> AppResult<Client> {
         .build()
         .map_err(Into::into)
 }
-async fn bili_json(mut response: reqwest::Response) -> AppResult<Value> {
+async fn bili_json(mut response: reqwest::Response, operation: &str) -> AppResult<Value> {
     if !response.status().is_success() {
         return Err(AppError::Unavailable(format!(
-            "Bilibili subtitle API HTTP {}",
+            "Bilibili subtitle {operation} HTTP {}",
             response.status()
         )));
     }
@@ -279,7 +279,7 @@ async fn bili_json(mut response: reqwest::Response) -> AppResult<Value> {
         .map_err(|_| AppError::Unavailable("invalid Bilibili response".into()))?;
     if value.get("code").and_then(Value::as_i64) != Some(0) {
         return Err(AppError::Unavailable(format!(
-            "Bilibili subtitle API rejected operation (code {})",
+            "Bilibili subtitle {operation} rejected operation (code {})",
             value.get("code").and_then(Value::as_i64).unwrap_or(-1)
         )));
     }
@@ -327,7 +327,7 @@ async fn upload_srt(client: &Client, base: &Url, csrf: &str, raw: Vec<u8>) -> Ap
         .multipart(form)
         .send()
         .await?;
-    let parsed = bili_json(response).await?;
+    let parsed = bili_json(response, "upload_srt").await?;
     let location = parsed
         .pointer("/data/location")
         .and_then(Value::as_str)
@@ -359,7 +359,7 @@ async fn pre_save(
         ])
         .send()
         .await?;
-    bili_json(response).await?;
+    bili_json(response, "draft_preSave").await?;
     Ok(())
 }
 fn backoff_seconds(attempt: i32) -> i64 {
@@ -424,7 +424,14 @@ async fn claim(db: &Database) -> AppResult<Option<(SyncRecord, Uuid)>> {
     if crate::scheduler::Scheduler::queue_paused_tx(&mut tx).await? { return Ok(None); }
     let token = Uuid::new_v4();
     let record=sqlx::query_as::<_,SyncRecord>(
-        "WITH next AS (SELECT publish_job_id FROM vr2_bilibili_subtitle_syncs WHERE state IN ('pending','retry') AND next_attempt_at<=now() FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE vr2_bilibili_subtitle_syncs s SET state='running',attempts=attempts+1,lease_token=$1,lease_until=now()+interval '5 minutes',updated_at=now() FROM next WHERE s.publish_job_id=next.publish_job_id RETURNING s.publish_job_id,s.task_id,s.workflow_id,s.source_key,s.source_checksum,s.aid,s.bvid,s.expected_parts,s.state,s.submitted,s.attempts,s.next_attempt_at,s.inflight_cid,s.last_error"
+        "WITH next AS (SELECT s0.publish_job_id FROM vr2_bilibili_subtitle_syncs s0
+        WHERE s0.state IN ('pending','retry') AND s0.next_attempt_at<=now()
+        AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends a
+          WHERE a.publish_job_id=s0.publish_job_id AND
+            (a.state IN ('queued','uploading','uploaded','submitting')
+             OR (a.state='published' AND s0.expected_parts=1)))
+        ORDER BY s0.next_attempt_at,s0.publish_job_id
+        FOR UPDATE OF s0 SKIP LOCKED LIMIT 1) UPDATE vr2_bilibili_subtitle_syncs s SET state='running',attempts=attempts+1,lease_token=$1,lease_until=now()+interval '5 minutes',updated_at=now() FROM next WHERE s.publish_job_id=next.publish_job_id RETURNING s.publish_job_id,s.task_id,s.workflow_id,s.source_key,s.source_checksum,s.aid,s.bvid,s.expected_parts,s.state,s.submitted,s.attempts,s.next_attempt_at,s.inflight_cid,s.last_error"
     ).bind(token).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
     Ok(record.map(|r| (r, token)))
@@ -482,6 +489,7 @@ async fn run_claimed(
             .query(&[("aid", record.aid)])
             .send()
             .await?,
+        "archive_view",
     )
     .await?;
     if page_data
@@ -498,6 +506,12 @@ async fn run_claimed(
         ));
     }
     let cids = archive_cids(&page_data, record.expected_parts)?;
+    let expected_still_current:bool=sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE publish_job_id=$1 AND state='published' AND $2::smallint=1)"
+    ).bind(record.publish_job_id).bind(record.expected_parts).fetch_one(&db.pool).await?;
+    if !expected_still_current {
+        return Err(AppError::Unavailable("P2 confirmed; waiting for subtitle outbox part reconciliation".into()));
+    }
     for cid in cids {
         let token_key = completed_token(cid, &sha);
         if record.submitted.get(&token_key).is_some() {

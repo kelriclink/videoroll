@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import shutil
+import tempfile
 import re
 import subprocess
 import uuid
@@ -246,25 +250,98 @@ def subtitle_filter(video_file: Path, subtitle_file: Path, session: Path) -> str
     return f"subtitles=filename='{sub_path}':force_style='{style}'"
 
 
-def mix_dubbing_audio(dubbing_file: Path, bgm_file: Path, session: Path) -> Path:
-    """Mix both audio stems without touching encoded video frames."""
+def _mix_digest(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _mix_sync(path: Path) -> None:
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def mix_dubbing_audio(dubbing_file: Path, bgm_file: Path, session: Path, progress_callback=None) -> Path:
+    """Bounded-memory FFmpeg mix, with a content-verified durable receipt."""
+    import soundfile as sf
+
     tmp_dir = session / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     output = (tmp_dir / "audio_mixed.m4a").resolve()
     pending = (tmp_dir / "audio_mixed.pending.m4a").resolve()
+    receipt = output.with_suffix(".mix.json")
+    marker = receipt.with_suffix(".pending.json")
+    executable = Path(shutil.which(ffmpeg_binary()) or ffmpeg_binary()).resolve()
+    st = executable.stat()
+    identity = {"revision": 1, "voice": _mix_digest(dubbing_file),
+                "bgm": _mix_digest(bgm_file), "ffmpeg": str(executable),
+                "ffmpeg_size": st.st_size, "ffmpeg_mtime_ns": st.st_mtime_ns}
+    duration = max(sf.info(dubbing_file).duration, sf.info(bgm_file).duration)
+    def notify(percent, message):
+        if progress_callback:
+            progress_callback(percent, message)
     try:
-        subprocess.run([
-            ffmpeg_binary(), "-y", "-i", str(dubbing_file.resolve()),
-            "-i", str(bgm_file.resolve()), "-filter_complex",
-            "[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.0[a0];"
-            "[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.30[a1];"
-            "[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:level=false:latency=true[aout]",
-            "-map", "[aout]", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(pending),
-        ], check=True)
+        saved = json.loads(receipt.read_text(encoding="utf-8"))
+        if saved["identity"] == identity and saved["size"] == output.stat().st_size and saved["sha256"] == _mix_digest(output):
+            notify(100, "Verified mixed audio cache")
+            return output
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    receipt.unlink(missing_ok=True)
+    pending.unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    args = [
+        str(executable), "-nostdin", "-y", "-nostats", "-loglevel", "error",
+        "-progress", "pipe:1", "-stats_period", "2",
+        "-i", str(dubbing_file.resolve()), "-i", str(bgm_file.resolve()),
+        "-filter_complex",
+        "[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.0[a0];"
+        "[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.30[a1];"
+        "[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:level=false:latency=true[aout]",
+        "-map", "[aout]", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(pending),
+    ]
+    try:
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
+            text=True, encoding="utf-8", errors="replace"
+        ) as child:
+            try:
+                seconds = 0.0
+                speed = ""
+                assert child.stdout is not None
+                for line in child.stdout:
+                    key, _, value = line.strip().partition("=")
+                    if key == "out_time_us":
+                        try: seconds = max(0.0, int(value)/1_000_000)
+                        except ValueError: pass
+                    elif key == "speed":
+                        speed = value
+                    elif key == "progress":
+                        percent = min(99, int(100*seconds/duration)) if duration > 0 else 0
+                        notify(percent, f"Mixing AAC {seconds:.0f}/{duration:.0f}s · {speed}")
+                if child.wait() != 0:
+                    errors.seek(max(0, errors.seek(0, os.SEEK_END)-4096))
+                    raise RuntimeError("FFmpeg mix failed: "+errors.read().decode(errors="replace"))
+            except BaseException:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+                raise
+        if pending.stat().st_size <= 0:
+            raise RuntimeError("Empty mixed audio output")
+        _mix_sync(pending)
+        record = {"identity":identity,"size":pending.stat().st_size,"sha256":_mix_digest(pending)}
+        marker.write_text(json.dumps(record),encoding="utf-8")
+        _mix_sync(marker)
         pending.replace(output)
+        marker.replace(receipt)
+        fd = os.open(tmp_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try: os.fsync(fd)
+        finally: os.close(fd)
+        notify(100, "Mixed audio ready")
         return output
     finally:
         pending.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
 
 
 def merge_video(

@@ -21,7 +21,7 @@ type TaskQueueItem = {
   render_job_id?: string | null;
   progress: number;
   stage_elapsed_seconds: number;
-  render_progress?: { fps?: number; speed?: number; eta_seconds?: number | null; observed_at?: string } | null;
+  render_progress?: { operation?: string; progress?: number; fps?: number; speed?: number; eta_seconds?: number | null; observed_at?: string } | null;
   timing?: { initial_queue_seconds?: number; observed_execution_seconds?: number | null; observed_retry_wait_seconds?: number | null; observed_infrastructure_wait_seconds?: number | null; observed_pause_seconds?: number | null; interrupted_unattributed_seconds?: number | null; partial_history?: boolean };
   error_message?: string | null;
   created_at: string;
@@ -90,7 +90,8 @@ const BROKER_QUEUE_LABELS: Record<string, string> = {
 function renderTelemetryLabel(t: TaskQueueItem): string {
   const r=t.render_progress;
   if (!r) return "";
-  return [r.fps!=null?`${r.fps.toFixed(1)} FPS`:"",r.speed!=null?`${r.speed.toFixed(2)}x`:"",r.eta_seconds!=null?`预计剩余 ${elapsedLabel(r.eta_seconds)}`:""].filter(Boolean).join(" · ");
+  if (r.operation === "waiting_hardware_render") return "等待共享硬件渲染槽";
+  return [r.progress!=null?`编码 ${r.progress.toFixed(1)}%`:"",r.fps!=null?`${r.fps.toFixed(1)} FPS`:"",r.speed!=null?`${r.speed.toFixed(2)}x`:"",r.eta_seconds!=null?`预计剩余 ${elapsedLabel(r.eta_seconds)}`:""].filter(Boolean).join(" · ");
 }
 function timingLabel(t: TaskQueueItem): string {
   const s=t.timing;

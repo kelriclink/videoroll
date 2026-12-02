@@ -1226,7 +1226,10 @@ pub async fn process(
         if final_result["audio_only"]!=true{return Err(AppError::Conflict("expected audio-only YouDub result".into()));}
         active_lease(db,job).await?;
         save_progress(db,job,&json!({"current_stage":"render_video","stages":[{"name":"audio","status":"succeeded"},{"name":"render_video","status":"running","progress":98}]})).await?;
-        super::dubbing_handoff::render_local(config,runtime,job,&video,&final_result,profile,font_scale).await?
+        let media=super::ffmpeg::probe_video(&config.ffprobe_binary,&video).await?;
+        let duration=media["format"]["duration"].as_str().and_then(|v|v.parse::<f64>().ok()).unwrap_or(0.);
+        super::ffmpeg::with_render_progress(db,job,duration,
+            super::dubbing_handoff::render_local(config,runtime,job,&video,&final_result,profile,font_scale)).await?
     }else{
         (final_result.get("output_video").and_then(Value::as_str).map(PathBuf::from)
             .ok_or_else(|| AppError::Unavailable("YouDub output path absent".into()))?,Value::Null)

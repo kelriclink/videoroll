@@ -391,8 +391,11 @@ async fn claim(db: &Database) -> AppResult<Option<AppendRecord>> {
     let mut tx = db.pool.begin().await?;
     if crate::scheduler::Scheduler::queue_paused_tx(&mut tx).await? { return Ok(None); }
     let row = sqlx::query_as::<_, AppendRecord>(&format!(
-        "{LOOKUP} WHERE state IN ('queued','uploaded') ORDER BY created_at
-         FOR UPDATE SKIP LOCKED LIMIT 1"
+        "{LOOKUP} WHERE state IN ('queued','uploaded')
+         AND NOT EXISTS (SELECT 1 FROM vr2_bilibili_subtitle_syncs s
+           WHERE s.publish_job_id=vr2_bilibili_p2_appends.publish_job_id
+             AND s.state IN ('running','submitting'))
+         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1"
     ))
     .fetch_optional(&mut *tx)
     .await?;
@@ -693,6 +696,12 @@ pub async fn resume_uploaded(config:&Config,db:&Database,publish:Uuid,expected_p
 /// for this secondary edit, and P1 remains confirmed.
 pub async fn tick(config: &Config, db: &Database, store: &AssetRegistry) -> AppResult<bool> {
     if let Err(error)=reconcile_automatic_append(db,store).await {tracing::warn!(%error,"automatic P2 reconciliation deferred");}
+    // A previously running subtitle sync may have prevented the earlier
+    // reconciliation from seeing the confirmed P2. Revisit it even when
+    // there is no new append to claim.
+    if let Err(error)=reconcile_p2_subtitles(db,30).await {
+        tracing::warn!(%error,"P2 subtitle reconciliation deferred");
+    }
     let Some(row) = claim(db).await? else {
         return Ok(false);
     };

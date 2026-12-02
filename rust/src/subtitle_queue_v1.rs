@@ -292,6 +292,7 @@ async fn queue_get(
             }
             if matches!(stage.as_str(),"dubbing"|"waiting_dubbing") {
                 let result:Option<Value>=row.try_get("v_result")?;
+                render_progress=result.as_ref().and_then(|v|v.get("render_progress").cloned());
                 dubbing_progress=result.and_then(|v|v.get("dubbing_progress").cloned());
                 progress=if stage=="dubbing"{dubbing_progress.as_ref().and_then(|v|v["progress"].as_i64()).unwrap_or(0).clamp(0,99) as i32}else{0};
             }
@@ -408,7 +409,7 @@ async fn queue_get(
         'stage',CASE WHEN j.state='awaiting' OR (j.state='running' AND j.lease_until>now()) THEN 'dubbing' ELSE 'waiting_dubbing' END,
         'progress',CASE WHEN jsonb_typeof(j.result#>'{dubbing_progress,progress}')='number' THEN LEAST(99,GREATEST(0,(j.result#>>'{dubbing_progress,progress}')::int)) ELSE 0 END,
         'attempt',j.attempts,'max_attempts',j.max_attempts,
-        'dubbing_progress',j.result->'dubbing_progress',
+        'dubbing_progress',j.result->'dubbing_progress','render_progress',j.result->'render_progress',
         'stage_elapsed_seconds',GREATEST(0,EXTRACT(EPOCH FROM now()-j.created_at)::bigint),
         'error_message',j.last_error,'created_at',j.created_at,'updated_at',j.updated_at)
         FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id

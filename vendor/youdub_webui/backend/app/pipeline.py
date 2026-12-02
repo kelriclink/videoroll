@@ -611,6 +611,7 @@ class PipelineRunner:
             from .adapters.ffmpeg import mix_dubbing_audio, write_srt
             self.artifacts.final_video = mix_dubbing_audio(
                 _require(dubbing_file, "dubbing_file"), _require(bgm_file, "bgm_file"), session,
+                progress_callback=lambda progress,message: self.stage_progress("merge_video",progress,message),
             )
             write_srt(subtitle_source, session)
             self.stage_message("merge_video", "Audio-only handoff: mixed soundtrack and aligned SRT ready; video untouched")
