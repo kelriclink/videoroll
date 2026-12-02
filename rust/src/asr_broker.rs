@@ -139,6 +139,8 @@ async fn ensure(root: &Path) -> AppResult<UnixStream> {
                 | "SUBTITLE_WHISPER_MODEL_DIR"
                 | "VIDEOROLL_V2_STORAGE_ROOT"
                 | "VIDEOROLL_V2_YOUDUB_RUNTIME"
+                | "VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL"
+                | "VIDEOROLL_V2_DUBBING_BACKEND"
                 | "VIDEOROLL_V2_OPENVINO_RUNTIME"
                 | "VIDEOROLL_V2_SILERO_RUNTIME"
         ) || name.starts_with("VIDEOROLL_V2_LOCAL_INFERENCE_")
@@ -229,18 +231,50 @@ fn choose_backend(
         _ => Some(("openvino", "openvino_shorter_queue")),
     }
 }
+// Opt-in only: the fixed envelopes sum to 30 GiB. A non-phased or
+// alternate dubbing backend must keep the original exclusive fence.
+pub(crate) fn cuda_overlap_enabled() -> bool {
+    std::env::var("VIDEOROLL_V2_CUDA_ASR_OVERLAP").as_deref() == Ok("1")
+        && std::env::var("VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL").as_deref() == Ok("1")
+        && std::env::var("VIDEOROLL_V2_DUBBING_BACKEND").as_deref() != Ok("index-echo")
+}
 async fn cuda_available() -> bool {
     let runtime = std::env::var_os("VIDEOROLL_V2_YOUDUB_RUNTIME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/DATA/videoroll-rust-youdub"));
     // This is a nonblocking observation only, not a replacement for
     // the backend's exclusive GPU admission fence.
-    let Ok(gate) = lock(&runtime.join(".videoroll-native-gpu.lock")) else {
+    let Ok(gate) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(runtime.join(".videoroll-native-gpu.lock"))
+    else {
         return false;
     };
+    let mode = if cuda_overlap_enabled() {
+        libc::LOCK_SH
+    } else {
+        libc::LOCK_EX
+    };
+    if unsafe { libc::flock(gate.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+        return false;
+    }
+    if cuda_overlap_enabled() {
+        let Ok(lane) = lock(&runtime.join(".videoroll-cuda-asr-slot.lock")) else {
+            return false;
+        };
+        drop(lane);
+    }
     drop(gate);
     let mut cmd = Command::new("nvidia-smi");
-    cmd.args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+    let query = if cuda_overlap_enabled() {
+        "--query-gpu=memory.total,memory.free"
+    } else {
+        "--query-gpu=memory.free"
+    };
+    cmd.args([query, "--format=csv,noheader,nounits"])
         .kill_on_drop(true);
     let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
         return false;
@@ -250,11 +284,18 @@ async fn cuda_available() -> bool {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut rows = text.lines();
-    let free = rows
-        .next()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    free >= 10000 && rows.next().is_none()
+    let first = rows.next().unwrap_or("");
+    if rows.next().is_some() {
+        return false;
+    }
+    if cuda_overlap_enabled() {
+        let vals = first
+            .split(',')
+            .map(|v| v.trim().parse::<u64>())
+            .collect::<Result<Vec<_>, _>>();
+        return vals.is_ok_and(|v| v.len() == 2 && v[0] >= 30720 && v[1] >= 10000);
+    }
+    first.trim().parse::<u64>().is_ok_and(|free| free >= 10000)
 }
 pub async fn status(root: &Path) -> Value {
     let result = tokio::time::timeout(Duration::from_secs(2), async {
@@ -367,7 +408,8 @@ impl Broker {
     async fn snapshot(&self) -> Value {
         let (ov, cuda) = crate::local_inference::resident_snapshot().await;
         json!({"state":"online","pid":std::process::id(),"uptime_seconds":self.started.elapsed().as_secs(),
-            "transport":"unix-framed-json","max_inflight":32,"auto_balance":true,"backends":[
+            "transport":"unix-framed-json","max_inflight":32,"auto_balance":true,
+            "cuda_overlap":{"enabled":cuda_overlap_enabled(),"asr_mib":6144,"demucs_mib":8192,"voxcpm_mib":12288,"reserve_mib":4096,"allocator_enforced":false},"backends":[
                 self.ov.snapshot("openvino",crate::local_inference::configured(),ov),
                 self.cuda.snapshot("cuda-whisper",crate::local_inference::cuda_configured(),cuda)]})
     }

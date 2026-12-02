@@ -13,6 +13,8 @@ import struct
 import subprocess
 import sys
 import wave
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 MAX_REQUEST = 256 * 1024
@@ -43,6 +45,62 @@ def write_frame(stream, data):
     stream.write(struct.pack(">I", len(payload)))
     stream.write(payload)
     stream.flush()
+
+
+# Experimental static peak envelopes, not allocator-enforced quotas.
+# All three resident/active models are budgeted even when one is idle.
+OVERLAP_BUDGET = {"asr": 6144, "demucs": 8192, "voxcpm": 12288, "reserve": 4096}
+
+
+def gpu_memory():
+    rows = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
+        text=True, timeout=5).splitlines()
+    if len(rows) != 1:
+        raise RuntimeError("CUDA ASR requires a single physical GPU")
+    total, free = map(int, rows[0].split(","))
+    return total, free
+
+
+def overlap_profile(request, model_path, frames):
+    return (os.getenv("VIDEOROLL_CUDA_ASR_OVERLAP") == "1"
+            and model_path.name == "large-v3"
+            and request.get("compute_type", "float16") == "float16"
+            and int(request.get("device_index", 0)) == 0
+            and int(request.get("num_beams", 1)) == 1
+            and frames <= 120 * 16000)
+
+
+@contextmanager
+def gpu_admission(lock, shared, warm):
+    """Same global legacy fence, plus a single ASR lane in shared mode.
+
+    The other two lanes are already serialized by Rust. Fixed peak envelopes
+    include the idle resident allocations; sampled headroom is an extra
+    gate, not an atomic VRAM allocator. Only tested profiles can share.
+    """
+    with lock.open("a") as gpu:
+        fcntl.flock(gpu, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        if not shared:
+            yield
+            return
+        with (lock.parent / ".videoroll-cuda-asr-slot.lock").open("a") as lane:
+            fcntl.flock(lane, fcntl.LOCK_EX)
+            total, free = gpu_memory()
+            if total < sum(OVERLAP_BUDGET.values()):
+                raise RuntimeError("CUDA overlap budget exceeds GPU capacity")
+            # Recheck warm requests too: another process may have consumed
+            # memory since this model was loaded. Outer IPC deadline bounds wait.
+            minimum = 6144 if warm else 10000
+            deadline = time.monotonic() + 120
+            while free < minimum:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("CUDA overlap memory admission timed out")
+                time.sleep(0.5)
+                total, free = gpu_memory()
+                if total < sum(OVERLAP_BUDGET.values()):
+                    raise RuntimeError("CUDA overlap device capacity changed")
+            yield
 
 
 def transcribe(request):
@@ -80,8 +138,8 @@ def transcribe(request):
     # The legacy and phased YouDub runners both obey this GPU fence.
     # CUDA ASR does not take the OpenVINO exchange lock or DRM lane.
     lock = Path(os.environ["VIDEOROLL_CUDA_ASR_GPU_LOCK"])
-    with lock.open("a") as gpu:
-        fcntl.flock(gpu, fcntl.LOCK_EX)
+    shared = overlap_profile(request, model_path, frames)
+    with gpu_admission(lock, shared, _KEY == key):
         import ctranslate2
         from faster_whisper import WhisperModel
         if index >= ctranslate2.get_cuda_device_count():

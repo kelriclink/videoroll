@@ -186,6 +186,7 @@ impl Session {
             cmd.env("LD_LIBRARY_PATH",libraries)
                 .env("VIDEOROLL_CUDA_ASR_MODEL_ROOT",root)
                 .env("VIDEOROLL_CUDA_ASR_GPU_LOCK",lock)
+                .env("VIDEOROLL_CUDA_ASR_OVERLAP",if crate::asr_broker::cuda_overlap_enabled(){"1"}else{"0"})
                 .env("OMP_NUM_THREADS","4").env("OPENBLAS_NUM_THREADS","1")
                 .env("PYTHONNOUSERSITE","1");
         } else {

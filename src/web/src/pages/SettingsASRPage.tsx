@@ -190,7 +190,7 @@ export default function SettingsASRPage() {
   const [intelHardware, setIntelHardware] = useState<IntelHardwareProbe | null>(null);
   type ASRResident = { pid: number | null; model: string | null; kind: string; device: string; idle_seconds: number };
   type ASRPool = { engine: string; configured: boolean; queued: number; running: number; completed: number; failed: number; canceled: number; last_ms: number; mean_ms: number; last_model: string; last_device: string; residents: ASRResident[] | null };
-  type ASRRuntime = { assignments?: {task_id:string;engine:string;reason:string;mode:string}[]; auto_balance?: boolean; state: string; pid?: number; uptime_seconds?: number; transport: string; max_inflight?: number; backends: ASRPool[] };
+  type ASRRuntime = { cuda_overlap?: {enabled:boolean;asr_mib:number;demucs_mib:number;voxcpm_mib:number;reserve_mib:number;allocator_enforced:boolean}; assignments?: {task_id:string;engine:string;reason:string;mode:string}[]; auto_balance?: boolean; state: string; pid?: number; uptime_seconds?: number; transport: string; max_inflight?: number; backends: ASRPool[] };
   const [runtime, setRuntime] = useState<ASRRuntime | null>(null);
   useEffect(() => {
     let active = true;
@@ -408,6 +408,11 @@ export default function SettingsASRPage() {
                 </div>
               ))}
             </div>
+            {runtime.cuda_overlap ? <div className="mt-3 rounded border p-3 text-xs text-slate-600">
+              <div className="font-medium">V100 并行准入：{runtime.cuda_overlap.enabled ? "实验模式" : "独占模式"}</div>
+              <div className="mt-1">规划预算：ASR {runtime.cuda_overlap.asr_mib} MiB · Demucs {runtime.cuda_overlap.demucs_mib} MiB · VoxCPM2 {runtime.cuda_overlap.voxcpm_mib} MiB · 安全余量 {runtime.cuda_overlap.reserve_mib} MiB</div>
+              <div className="mt-1">预算为准入规划，并非 CUDA 硬显存分区。</div>
+            </div> : null}
             {runtime.assignments?.length ? <div className="mt-3 rounded border p-3 text-xs">
               <div className="mb-2 font-medium">当前视频设备分配</div>
               {runtime.assignments.map(a => <div className="flex flex-wrap justify-between gap-2 py-1" key={a.task_id + a.engine}>
