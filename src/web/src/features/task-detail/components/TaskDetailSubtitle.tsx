@@ -51,6 +51,8 @@ export function TaskDetailSubtitle({ controller }: { controller: TaskDetailContr
     setTranslateStyle,
     translateEnableSummary,
     setTranslateEnableSummary,
+    translateParallelism,
+    setTranslateParallelism,
     openaiKeySet,
     isYouTubeTask,
     submitSubtitleJob,
@@ -223,6 +225,16 @@ export function TaskDetailSubtitle({ controller }: { controller: TaskDetailContr
                 </select>
               </label>
 
+              {translateProvider === "openai" && (
+                <label className="block md:col-span-2">
+                  <div className="mb-1 text-xs text-slate-600">本视频并行翻译数</div>
+                  <select className="w-full rounded border px-3 py-2 text-sm" value={translateParallelism ?? 0}
+                    onChange={(e) => setTranslateParallelism(Number(e.target.value) || null)}>
+                    <option value={0}>跟随全局设置</option>
+                    {Array.from({length:8},(_,i)=>i+1).map(n=><option key={n} value={n}>{n} 路{n===1?"（串行）":""}</option>)}
+                  </select>
+                </label>
+              )}
               <label className="flex items-center gap-2 text-sm md:col-span-2">
                 <input
                   type="checkbox"
@@ -230,7 +242,7 @@ export function TaskDetailSubtitle({ controller }: { controller: TaskDetailContr
                   onChange={(e) => setTranslateEnableSummary(e.target.checked)}
                   disabled={translateProvider !== "openai"}
                 />
-                dynamic summary（仅 openai）
+                全视频预摘要 / 串行滚动摘要（仅 OpenAI 兼容模型）
               </label>
 
               {isYouTubeTask ? (

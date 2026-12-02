@@ -60,6 +60,7 @@ export function useTaskSubtitle({
   const [modelProviders, setModelProviders] = useState<ModelProvider[]>([]);
   const [translateStyle, setTranslateStyle] = useState("口语自然");
   const [translateEnableSummary, setTranslateEnableSummary] = useState(true);
+  const [translateParallelism, setTranslateParallelism] = useState<number | null>(null);
   const [openaiKeySet, setOpenaiKeySet] = useState<boolean | null>(null);
   const [subtitleQuality, setSubtitleQuality] = useState<SubtitleQualityResponse | null>(null);
   const [translationContext, setTranslationContext] = useState<TranslationContextResponse | null>(null);
@@ -230,6 +231,7 @@ export function useTaskSubtitle({
             target_lang: targetLang,
             translate_style: translateStyle,
             translate_enable_summary: translateProvider === "openai" ? translateEnableSummary : null,
+            translate_parallelism: translateProvider === "openai" ? translateParallelism : null,
             bilingual,
         });
       }
@@ -290,6 +292,8 @@ export function useTaskSubtitle({
     setTranslateStyle,
     translateEnableSummary,
     setTranslateEnableSummary,
+    translateParallelism,
+    setTranslateParallelism,
     openaiKeySet,
     submitSubtitleJob,
     subtitleQuality,

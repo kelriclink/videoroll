@@ -7,6 +7,7 @@ import {
   type EmbeddingModelInfo,
   type EmbeddingRuntimeStatus,
   type TranslateSettings,
+  type ModelProvider,
 } from "../../api/translate";
 import {
   formToUpdatePayload,
@@ -35,6 +36,7 @@ export function useSettingsTranslateController() {
   const [embeddingModels, setEmbeddingModels] = useState<EmbeddingModelInfo[]>([]);
   const [embeddingRuntime, setEmbeddingRuntime] = useState<EmbeddingRuntimeStatus | null>(null);
   const [agentSkills, setAgentSkills] = useState<AgentSkillInfo[]>([]);
+  const [summaryProviders, setSummaryProviders] = useState<ModelProvider[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<TranslateSettingsTab>("translation");
@@ -53,10 +55,11 @@ export function useSettingsTranslateController() {
     setError(null);
     try {
       const nextSettings = await translateApi.settings();
-      const [localModels, skills, runtime] = await Promise.all([
+      const [localModels, skills, runtime, providers] = await Promise.all([
         translateApi.embeddingModels(nextSettings.rag_embedding_model_dir).catch(() => []),
         translateApi.agentSkills().catch(() => []),
         translateApi.embeddingRuntime().catch(() => null),
+        translateApi.modelProviders().catch(() => []),
       ]);
       const nextForm = settingsToForm(nextSettings, {
         test: formRef.current.test,
@@ -71,6 +74,7 @@ export function useSettingsTranslateController() {
       setEmbeddingModels(localModels);
       setAgentSkills(skills);
       setEmbeddingRuntime(runtime);
+      setSummaryProviders(providers);
     } catch (error: unknown) {
       setError(error instanceof Error ? error.message : String(error));
     }
@@ -231,6 +235,8 @@ export function useSettingsTranslateController() {
     setDefaultTargetLang: (value: string) => update("patchTranslation", { targetLang: value }),
     setDefaultStyle: (value: string) => update("patchTranslation", { style: value }),
     setDefaultBatchSize: (value: number) => update("patchTranslation", { batchSize: value }),
+    setDefaultParallelism: (value: number) => update("patchTranslation", { parallelism: value }),
+    setSummaryModel: (provider: string, model: string) => update("patchTranslation", { summaryModelProviderId: provider, summaryModelId: model }),
     setDefaultMaxRetries: (value: number) => update("patchTranslation", { maxRetries: value }),
     setDefaultEnableSummary: (value: boolean) => update("patchTranslation", { enableSummary: value }),
     setRagEnabled: (value: boolean) => update("patchRag", { enabled: value }),
@@ -299,6 +305,10 @@ export function useSettingsTranslateController() {
     defaultTargetLang: form.translation.targetLang,
     defaultStyle: form.translation.style,
     defaultBatchSize: form.translation.batchSize,
+    defaultParallelism: form.translation.parallelism,
+    summaryModelProviderId: form.translation.summaryModelProviderId,
+    summaryModelId: form.translation.summaryModelId,
+    summaryProviders,
     defaultMaxRetries: form.translation.maxRetries,
     defaultEnableSummary: form.translation.enableSummary,
     indexSettings: form.index,

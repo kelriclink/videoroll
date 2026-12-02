@@ -18,6 +18,9 @@ export type TranslateFormState = {
     targetLang: string;
     style: string;
     batchSize: number;
+    parallelism: number;
+    summaryModelProviderId: string;
+    summaryModelId: string;
     maxRetries: number;
     enableSummary: boolean;
   };
@@ -82,6 +85,9 @@ export const initialTranslateForm: TranslateFormState = {
     targetLang: "zh",
     style: "口语自然",
     batchSize: 50,
+    parallelism: 4,
+    summaryModelProviderId: "",
+    summaryModelId: "",
     maxRetries: 2,
     enableSummary: true,
   },
@@ -177,6 +183,9 @@ export function settingsToForm(
       targetLang: settings.default_target_lang,
       style: settings.default_style,
       batchSize: settings.default_batch_size,
+      parallelism: settings.default_parallelism ?? 4,
+      summaryModelProviderId: settings.summary_model_provider_id ?? "",
+      summaryModelId: settings.summary_model_id ?? "",
       maxRetries: settings.default_max_retries ?? 0,
       enableSummary: settings.default_enable_summary,
     },
@@ -247,6 +256,9 @@ export function formToUpdatePayload(form: TranslateFormState, secrets: SecretDra
     default_target_lang: form.translation.targetLang,
     default_style: form.translation.style,
     default_batch_size: form.translation.batchSize,
+    default_parallelism: form.translation.parallelism,
+    summary_model_provider_id: form.translation.summaryModelProviderId,
+    summary_model_id: form.translation.summaryModelId,
     default_max_retries: form.translation.maxRetries,
     default_enable_summary: form.translation.enableSummary,
     index_temperature: form.index.temperature,

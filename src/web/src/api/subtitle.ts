@@ -58,6 +58,7 @@ export type SubtitleSubmitPayload = {
   target_lang: string;
   translate_style: string;
   translate_enable_summary: boolean | null;
+  translate_parallelism?: number | null;
   bilingual: boolean;
 };
 

@@ -66,6 +66,8 @@ pub(crate) fn view(raw: &Value) -> Value {
         "default_provider",
         "default_target_lang",
         "default_style",
+        "summary_model_provider_id",
+        "summary_model_id",
         "index_domain",
         "index_glossary",
         "index_instruction",
@@ -81,6 +83,7 @@ pub(crate) fn view(raw: &Value) -> Value {
     }
     for key in [
         "default_batch_size",
+        "default_parallelism",
         "default_max_retries",
         "index_max_tokens",
         "index_batch_size",
@@ -190,6 +193,7 @@ fn int_bounds(key: &str) -> Option<(i64, i64)> {
         "index_batch_size" => Some((1, 30)),
         "index_context_chars" => Some((4000, 100000)),
         "default_batch_size" => Some((1, i64::MAX)),
+        "default_parallelism" => Some((1, 8)),
         "default_max_retries" => Some((0, 10)),
         "rag_top_k" | "rag_dictionary_top_k" => Some((0, 30)),
         "rag_embedding_dimensions" => Some((1, 4096)),
@@ -252,6 +256,11 @@ pub(crate) fn patch(data: &mut Map<String, Value>, body: &Value) -> AppResult<()
             }
         }
         match key.as_str() {
+            "summary_model_provider_id" | "summary_model_id" => {
+                let id=value.as_str().filter(|s|s.len()<=1024 && !s.chars().any(char::is_control))
+                    .ok_or_else(||bad("invalid summary model identifier"))?;
+                data.insert(key.clone(),json!(id.trim()));
+            }
             "rag_embedding_api_key" => set_secret(&mut embed, value)?,
             key if key.starts_with("openai_") || key.starts_with("cerebras_") || key == "openai" => {
                 return Err(bad("retired model connection settings; use model services"));
@@ -298,6 +307,7 @@ pub(crate) fn patch(data: &mut Map<String, Value>, body: &Value) -> AppResult<()
     }
     for (key, min, max) in [
         ("default_batch_size", 1, i64::MAX),
+        ("default_parallelism", 1, 8),
         ("default_max_retries", 0, 10),
         ("rag_top_k", 0, 30),
         ("rag_embedding_dimensions", 1, 4096),
@@ -436,6 +446,14 @@ async fn write(State(state): State<AppState>, Json(body): Json<Value>) -> AppRes
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     patch(&mut stored, &body)?;
+    let summary_provider=stored.get("summary_model_provider_id").and_then(Value::as_str).unwrap_or("");
+    let summary_model=stored.get("summary_model_id").and_then(Value::as_str).unwrap_or("");
+    if !summary_provider.is_empty() || !summary_model.is_empty() {
+        if summary_provider.is_empty() || summary_model.is_empty() || summary_provider=="index_translate" || summary_provider=="legacy" {
+            return Err(bad("select both summary provider and model, or inherit the translation model"));
+        }
+        crate::providers::resolve(&state.db,&state.config,summary_provider,summary_model).await?;
+    }
     sqlx::query(
         "INSERT INTO app_settings(key,value_json,version) VALUES($1,$2,1)
       ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=now()",
@@ -455,7 +473,13 @@ mod tests {
     use super::*;
     #[test]
     fn normalizes() {
-        assert_eq!(view(&json!({})).as_object().unwrap().len(), 57);
+        assert_eq!(view(&json!({})).as_object().unwrap().len(), 60);
+        assert_eq!(view(&json!({}))["default_parallelism"],4);
+        let mut parallel=Map::new();
+        patch(&mut parallel,&json!({"default_parallelism":6,"summary_model_provider_id":"fixture","summary_model_id":"summary"})).unwrap();
+        assert_eq!(view(&json!(parallel.clone()))["default_parallelism"],6);
+        assert_eq!(view(&json!(parallel.clone()))["summary_model_id"],"summary");
+        assert!(patch(&mut parallel,&json!({"default_parallelism":9})).is_err());
         let mut m = Map::new();
         patch(
             &mut m,

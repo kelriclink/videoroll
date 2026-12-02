@@ -68,6 +68,8 @@ pub(crate) struct SubtitleAction {
     #[serde(default)]
     translate_batch_size: Option<i32>,
     #[serde(default)]
+    translate_parallelism: Option<i32>,
+    #[serde(default)]
     translate_enable_summary: Option<bool>,
     #[serde(default)]
     translate_glossary: Option<Value>,
@@ -87,6 +89,9 @@ pub(crate) fn subtitle_config(request: SubtitleAction) -> AppResult<Value> {
         return Err(AppError::Invalid(
             "translation batch size must be 1..50".into(),
         ));
+    }
+    if request.translate_parallelism.is_some_and(|n| !(1..=8).contains(&n)) {
+        return Err(AppError::Invalid("translation parallelism must be 1..8".into()));
     }
     // Local inference may be explicitly selected. Other engine-specific
     // selectors stay rejected until their request semantics are migrated.
@@ -143,6 +148,7 @@ pub(crate) fn subtitle_config(request: SubtitleAction) -> AppResult<Value> {
         "translate_batch_size",
         request.translate_batch_size
     );
+    put!(subtitle, "translate_parallelism", request.translate_parallelism);
     put!(
         subtitle,
         "translate_enable_summary",

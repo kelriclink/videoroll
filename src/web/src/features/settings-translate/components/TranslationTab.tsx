@@ -9,6 +9,12 @@ export function TranslationTab({ controller }: { controller: SettingsTranslateCo
     setDefaultStyle,
     defaultBatchSize,
     setDefaultBatchSize,
+    defaultParallelism,
+    setDefaultParallelism,
+    summaryModelProviderId,
+    summaryModelId,
+    setSummaryModel,
+    summaryProviders,
     defaultMaxRetries,
     setDefaultMaxRetries,
     defaultEnableSummary,
@@ -61,6 +67,21 @@ export function TranslationTab({ controller }: { controller: SettingsTranslateCo
             />
           </label>
           <label>
+            <div className="mb-1 text-xs text-slate-500">每个视频并行翻译请求数（1–8）</div>
+            <input type="number" min={1} max={8} className="vr-input w-full" value={defaultParallelism}
+              onChange={(event) => setDefaultParallelism(Math.max(1, Math.min(8, Number(event.target.value) || 1)))} />
+          </label>
+          <label>
+            <div className="mb-1 text-xs text-slate-500">全视频预摘要模型</div>
+            <select className="vr-input w-full" value={JSON.stringify([summaryModelProviderId, summaryModelId])}
+              onChange={(event) => { const [provider, model] = JSON.parse(event.target.value) as [string,string]; setSummaryModel(provider, model); }}>
+              <option value={JSON.stringify(["",""])}>跟随当前翻译模型</option>
+              {summaryProviders.filter(p => p.api_type !== "index_translate").flatMap(p => p.models.map(m => (
+                <option key={JSON.stringify([p.id,m.id])} value={JSON.stringify([p.id,m.id])}>{p.name} / {m.id}</option>
+              )))}
+            </select>
+          </label>
+          <label>
             <div className="mb-1 text-xs text-slate-500">单批最大重试次数</div>
             <input
               type="number"
@@ -77,7 +98,7 @@ export function TranslationTab({ controller }: { controller: SettingsTranslateCo
               checked={defaultEnableSummary}
               onChange={(event) => setDefaultEnableSummary(event.target.checked)}
             />
-            在长视频翻译批次之间保留摘要上下文
+            启用摘要：并行模式先生成全视频摘要，串行模式保留滚动摘要
           </label>
         </div>
       </TechnicalDetails>

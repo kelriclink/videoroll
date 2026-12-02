@@ -35,6 +35,9 @@ export type TranslateSettings = {
   default_target_lang: string;
   default_style: string;
   default_batch_size: number;
+  default_parallelism?: number;
+  summary_model_provider_id?: string;
+  summary_model_id?: string;
   default_max_retries: number;
   default_enable_summary: boolean;
   index_temperature: number;

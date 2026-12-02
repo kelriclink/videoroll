@@ -125,6 +125,20 @@ impl ScenePlan {
         }
         out
     }
+    /// Pack contiguous short scenes without discarding their original boundaries.
+    pub fn packed_batches(&self, cues: &[SubtitleCue], width: usize) -> Vec<(usize, usize)> {
+        let mut packed: Vec<(usize, usize)> = Vec::new();
+        for (start,end) in self.batches(cues,width) {
+            if let Some(last)=packed.last_mut() {
+                if last.1==start && end-last.0<=width.max(1) {
+                    last.1=end;
+                    continue;
+                }
+            }
+            packed.push((start,end));
+        }
+        packed
+    }
     pub fn context(
         &self,
         cues: &[SubtitleCue],
@@ -137,7 +151,10 @@ impl ScenePlan {
             .map(|i| json!({"idx":i+1,"text":take(&clean(&cues[i].text),240)}))
             .collect::<Vec<_>>();
         let scene=self.scenes.iter().enumerate().find(|(_,s)|s.0<=start&&start<s.1).map(|(id,(a,b))|json!({"scene_id":id+1,"segment_start":a+1,"segment_end":b,"time_start":cues[*a].start_ms as f64/1000.,"time_end":cues[b-1].end_ms as f64/1000.,"batch_offset":start-a,"batch_count":end-start}));
-        json!({"batch":{"segment_start":start+1,"segment_end":end},"previous_source":previous,"next_source":following,"scene":scene,"adaptive_scene_profile":{"soft_gap_seconds":self.soft,"hard_gap_seconds":self.hard}})
+        let scene_boundaries=self.scenes.iter().enumerate().filter(|(_,s)|s.0<end&&s.1>start).map(|(id,(a,b))|json!({"scene_id":id+1,"segment_start":a+1,"segment_end":b,"batch_start":start.max(*a)+1,"batch_end":end.min(*b)})).collect::<Vec<_>>();
+        let mut context=json!({"batch":{"segment_start":start+1,"segment_end":end},"previous_source":previous,"next_source":following,"scene":scene,"adaptive_scene_profile":{"soft_gap_seconds":self.soft,"hard_gap_seconds":self.hard}});
+        if scene_boundaries.len()>1 {context["scene_boundaries"]=json!(scene_boundaries);}
+        context
     }
 }
 // NFKC and Unicode lowercase; explicitly account for common casefold
@@ -377,6 +394,25 @@ pub fn merge_context(base: &Value, update: &Value, batch: &[SubtitleCue], scene_
         out["recent_scene"] = json!({"scene_id":scene_id.max(1),"summary":summary});
     }
     out
+}
+/// Merge a completed parallel batch deterministically, retaining the canonical
+/// names and translations already chosen by the video overview/earlier waves.
+pub fn merge_parallel_context(base:&Value, update:&Value, batch:&[SubtitleCue], scene_id:u64)->Value {
+    let mut merged=merge_context(base,update,batch,scene_id);
+    for (kind,key,target) in [("characters","name","target_name"),("terminology","source","target"),("ambiguities","term","resolution")] {
+        if let Some(rows)=merged[kind].as_array_mut(){
+            for row in rows {
+                let name=norm(row[key].as_str().unwrap_or(""));
+                if let Some(old)=base[kind].as_array().and_then(|r|r.iter().find(|r| norm(r[key].as_str().unwrap_or(""))==name)) {
+                    if old[target].as_str().is_some_and(|s| !s.trim().is_empty()) {row[target]=old[target].clone();}
+                }
+            }
+        }
+    }
+    for key in ["topic","style_notes"] {
+        if base[key].as_str().is_some_and(|s|!s.trim().is_empty()) {merged[key]=base[key].clone();}
+    }
+    merged
 }
 pub const UNKNOWN_CONTEXT_WINDOW: u64 = 32_768;
 pub const RUNNING_SUMMARY_CHARS: usize = 2_000;
@@ -625,10 +661,24 @@ mod tests {
         let p = ScenePlan::new(&c);
         assert_eq!(p.scenes, vec![(0, 2), (2, 3)]);
         assert_eq!(p.batches(&c, 24), p.scenes);
+        assert_eq!(p.packed_batches(&c, 24), vec![(0,3)]);
+        assert_eq!(p.packed_batches(&c, 2), vec![(0,2),(2,3)]);
+        let ctx=p.context(&c,0,3,&[]);
+        assert_eq!(ctx["scene_boundaries"].as_array().unwrap().len(),2);
+        assert_eq!(ctx["scene_boundaries"][1]["batch_start"],3);
         assert_eq!(
             p.context(&c, 2, 3, &["一".into(), "二".into()])["previous_source"][1]["translation"],
             "二"
         );
+    }
+    #[test]
+    fn parallel_context_preserves_canonical_terms() {
+        let batch=vec![cue(0,1000,"Alice resistor capacitor")];
+        let base=merge_context(&Value::Null,&json!({"characters":[{"name":"Alice","target_name":"爱丽丝"}],"terminology":[{"source":"resistor","target":"电阻"}]}),&batch,1);
+        let next=merge_parallel_context(&base,&json!({"characters":[{"name":"Alice","target_name":"艾丽斯"}],"terminology":[{"source":"resistor","target":"电阻器"},{"source":"capacitor","target":"电容"}]}),&batch,2);
+        assert_eq!(next["characters"][0]["target_name"],"爱丽丝");
+        assert_eq!(next["terminology"][0]["target"],"电阻");
+        assert_eq!(next["terminology"][1]["target"],"电容");
     }
     #[test]
     fn normalization_and_quality() {

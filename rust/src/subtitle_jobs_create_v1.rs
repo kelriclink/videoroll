@@ -322,6 +322,7 @@ pub(crate) fn config(request: &Value) -> AppResult<(Uuid, String, Value)> {
             ("provider", "translate_provider"),
             ("style", "translate_style"),
             ("batch_size", "translate_batch_size"),
+            ("parallelism", "translate_parallelism"),
             ("enable_summary", "translate_enable_summary"),
             ("bilingual", "bilingual"),
         ] {

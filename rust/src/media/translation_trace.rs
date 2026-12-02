@@ -52,8 +52,10 @@ impl Trace {
         let result=async {
             let mut tx=fenced(db,&trace.job).await?;
             // A previous attempt may have been interrupted by worker death.
-            sqlx::query("UPDATE translation_agent_runs SET status='interrupted',finished_at=now(),updated_at=now(),error='worker interrupted' WHERE agent_type='subtitle_translation_thinking' AND status='running' AND checkpoint->>'native_job_id'=$1")
-                .bind(trace.job.id.to_string()).execute(&mut *tx).await?;
+            // Sibling parallel requests share this lease; only traces belonging
+            // to a previous lease are stale. Keep every sibling independently live.
+            sqlx::query("UPDATE translation_agent_runs SET status='interrupted',finished_at=now(),updated_at=now(),error='worker interrupted' WHERE agent_type='subtitle_translation_thinking' AND status='running' AND checkpoint->>'native_job_id'=$1 AND checkpoint->>'native_lease' IS DISTINCT FROM $2")
+                .bind(trace.job.id.to_string()).bind(trace.job.lease_token.to_string()).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO translation_agent_runs(id,agent_type,status,task_id,term,domain,query,checkpoint,lease_owner) VALUES($1,'subtitle_translation_thinking','running',$2,'字幕翻译 Think','subtitle_translation',$3,$4,$5)")
                 .bind(trace.id).bind(trace.job.task_id).bind(&trace.model).bind(json!({"native_job_id":trace.job.id,"native_lease":trace.job.lease_token,"operation":operation})).bind(trace.job.lease_token.to_string()).execute(&mut *tx).await?;
             trace.event(&mut tx,"agent_run.started","translation_thinking.started","running",json!({})).await?;
@@ -297,6 +299,9 @@ mod tests {
             .await
             .unwrap();
         let orphan_id = orphan.id;
+        let sibling=SUBTITLE_JOB.scope(job.clone(),Trace::start(&db,"fixture","subtitle_translate")).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM translation_agent_runs WHERE id=$1").bind(orphan_id).fetch_one(&db.pool).await.unwrap(),"running");
+        sibling.finish(true).await;
         drop(orphan);
         sqlx::query("UPDATE operation_inbox SET lease_until=now()-interval '1 minute' WHERE id=$1")
             .bind(job.id)
