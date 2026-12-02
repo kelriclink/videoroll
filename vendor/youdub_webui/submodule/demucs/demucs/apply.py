@@ -8,6 +8,7 @@ Code to apply a model to a mix. It will handle chunking with overlaps and
 inteprolation between chunks, as well as the "shift trick".
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import copy
 import random
 from threading import Lock
@@ -150,7 +151,8 @@ def apply_model(model: tp.Union[BagOfModels, Model],
                 num_workers: int = 0, segment: tp.Optional[float] = None,
                 pool=None, lock=None,
                 callback: tp.Optional[tp.Callable[[dict], None]] = None,
-                callback_arg: tp.Optional[dict] = None) -> th.Tensor:
+                callback_arg: tp.Optional[dict] = None,
+                compute_gate: tp.Optional[tp.Callable] = None) -> th.Tensor:
     """
     Apply model to a given mixture.
 
@@ -175,6 +177,12 @@ def apply_model(model: tp.Union[BagOfModels, Model],
         device = mix.device
     else:
         device = th.device(device)
+    # VideoRoll's opt-in cooperative compute gate. The CPU mix/accumulator
+    # contract is important: only model transfer, leaf inference, and GPU
+    # weighting are admitted units. Recursion itself must not hold the gate.
+    if compute_gate is not None and mix.device.type != "cpu":
+        raise ValueError("cooperative Demucs requires a CPU mixture")
+    gate = compute_gate if compute_gate is not None else nullcontext
     if pool is None:
         if num_workers > 0 and device.type == 'cpu':
             pool = ThreadPoolExecutor(num_workers)
@@ -195,6 +203,7 @@ def apply_model(model: tp.Union[BagOfModels, Model],
         'pool': pool,
         'segment': segment,
         'lock': lock,
+        'compute_gate': compute_gate,
     }
     out: tp.Union[float, th.Tensor]
     res: tp.Union[float, th.Tensor]
@@ -211,27 +220,35 @@ def apply_model(model: tp.Union[BagOfModels, Model],
                         _replace_dict(d, ("model_idx_in_bag", i))) if callback else None)
             )
             original_model_device = next(iter(sub_model.parameters())).device
-            sub_model.to(device)
+            with gate():
+                sub_model.to(device)
 
             res = apply_model(sub_model, mix, **kwargs, callback_arg=callback_arg)
             out = res
-            sub_model.to(original_model_device)
-            for k, inst_weight in enumerate(model_weights):
-                out[:, k, :, :] *= inst_weight
-                totals[k] += inst_weight
-            estimates += out
-            del out
+            with gate():
+                sub_model.to(original_model_device)
+            with gate() if out.device.type != "cpu" else nullcontext():
+                for k, inst_weight in enumerate(model_weights):
+                    out[:, k, :, :] *= inst_weight
+                    totals[k] += inst_weight
+                estimates += out
+                del out
             callback_arg["model_idx_in_bag"] += 1
 
         assert isinstance(estimates, th.Tensor)
-        for k in range(estimates.shape[1]):
-            estimates[:, k, :, :] /= totals[k]
+        with gate() if estimates.device.type != "cpu" else nullcontext():
+            for k in range(estimates.shape[1]):
+                estimates[:, k, :, :] /= totals[k]
         return estimates
 
     if "models" not in callback_arg:
         callback_arg["models"] = 1
-    model.to(device)
-    model.eval()
+    # Leaf setup is covered by its own forward lease. For recursive
+    # branches, transfer separately so no lease is nested.
+    if shifts or split:
+        with gate():
+            model.to(device)
+            model.eval()
     assert transition_power >= 1, "transition_power < 1 leads to weird behavior."
     batch, channels, length = mix.shape
     if shifts:
@@ -250,8 +267,10 @@ def apply_model(model: tp.Union[BagOfModels, Model],
                 )
             res = apply_model(model, shifted, **kwargs, callback_arg=callback_arg)
             shifted_out = res
-            out += shifted_out[..., max_shift - offset:]
-        out /= shifts
+            with gate() if shifted_out.device.type != "cpu" else nullcontext():
+                out += shifted_out[..., max_shift - offset:]
+        with gate() if isinstance(out, th.Tensor) and out.device.type != "cpu" else nullcontext():
+            out /= shifts
         assert isinstance(out, th.Tensor)
         return out
     elif split:
@@ -268,12 +287,13 @@ def apply_model(model: tp.Union[BagOfModels, Model],
         # We start from a triangle shaped weight, with maximal weight in the middle
         # of the segment. Then we normalize and take to the power `transition_power`.
         # Large values of transition power will lead to sharper transitions.
-        weight = th.cat([th.arange(1, segment_length // 2 + 1, device=device),
-                         th.arange(segment_length - segment_length // 2, 0, -1, device=device)])
-        assert len(weight) == segment_length
-        # If the overlap < 50%, this will translate to linear transition when
-        # transition_power is 1.
-        weight = (weight / weight.max())**transition_power
+        with gate():
+            weight = th.cat([th.arange(1, segment_length // 2 + 1, device=device),
+                             th.arange(segment_length - segment_length // 2, 0, -1, device=device)])
+            assert len(weight) == segment_length
+            # If the overlap < 50%, this will translate to linear transition when
+            # transition_power is 1.
+            weight = (weight / weight.max())**transition_power
         futures = []
         for offset in offsets:
             chunk = TensorChunk(mix, offset, segment_length)
@@ -292,9 +312,10 @@ def apply_model(model: tp.Union[BagOfModels, Model],
                 pool.shutdown(wait=True, cancel_futures=True)
                 raise
             chunk_length = chunk_out.shape[-1]
-            out[..., offset:offset + segment_length] += (
-                weight[:chunk_length] * chunk_out).to(mix.device)
-            sum_weight[offset:offset + segment_length] += weight[:chunk_length].to(mix.device)
+            with gate():
+                out[..., offset:offset + segment_length] += (
+                    weight[:chunk_length] * chunk_out).to(mix.device)
+                sum_weight[offset:offset + segment_length] += weight[:chunk_length].to(mix.device)
         assert sum_weight.min() > 0
         out /= sum_weight
         assert isinstance(out, th.Tensor)
@@ -309,14 +330,17 @@ def apply_model(model: tp.Union[BagOfModels, Model],
             valid_length = length
         mix = tensor_chunk(mix)
         assert isinstance(mix, TensorChunk)
-        padded_mix = mix.padded(valid_length).to(device)
-        with lock:
-            if callback is not None:
-                callback(_replace_dict(callback_arg, ("state", "start")))  # type: ignore
-        with th.no_grad():
-            out = model(padded_mix)
-        with lock:
-            if callback is not None:
-                callback(_replace_dict(callback_arg, ("state", "end")))  # type: ignore
-        assert isinstance(out, th.Tensor)
-        return center_trim(out, length)
+        with gate():
+            model.to(device)
+            model.eval()
+            padded_mix = mix.padded(valid_length).to(device)
+            with lock:
+                if callback is not None:
+                    callback(_replace_dict(callback_arg, ("state", "start")))  # type: ignore
+            with th.no_grad():
+                out = model(padded_mix)
+            with lock:
+                if callback is not None:
+                    callback(_replace_dict(callback_arg, ("state", "end")))  # type: ignore
+            assert isinstance(out, th.Tensor)
+            return center_trim(out, length)

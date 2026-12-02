@@ -111,3 +111,82 @@ actual waiting latency could be much longer. Production implementation
 would require cooperative lane admission at safe chunk/batch boundaries,
 not simply a change to the existing whole-job lock. No production
 configuration or deployment was changed by this benchmark.
+
+## Adaptive cooperative admission prototype
+
+The new prototype is opt-in and remains disabled in production. It requires
+VIDEOROLL_V2_CUDA_ASR_OVERLAP=1, VIDEOROLL_V2_CUDA_ASR_ADAPTIVE=1 and phased
+YouDub. Existing non-phased/exclusive modes are retained. All Worker/API/
+resident processes must use the same release and environment before enabling.
+Never enable only the ASR side against old, non-cooperating YouDub processes.
+
+The ASR broker normally requests shared compute. It considers a warm,
+eligible Large-v3 FP16/beam-1 CUDA request for priority when at least two
+window requests (including the current one) are queued, or the current
+request has waited at least 5 seconds for the pool. The broker overrides
+any client-supplied priority flag. An ASR group allows at most four
+priority attempts and a 15-second soft elapsed budget; requests release
+the gate at the end of each window, not across IPC calls. A group is not
+a guaranteed reservation of four consecutive windows. After four attempts
+or a budget overrun, wait 20 seconds before attempting another priority
+group. A cold load or a failed/canceled attempt counts toward the budget
+but cannot obtain a warm-model exclusive compute lease.
+
+A shared lock on the compute gate covers normal ASR, Demucs chunks
+and VoxCPM2 batches, including prompt preparation and retry splits.
+YouDub resident loading also uses the gate. The legacy whole-stage
+GPU fence and existing independent phase locks remain in place.
+Priority obtains an exclusive intent lock and then exclusive compute
+lock, draining active shared units; no new shared unit can bypass it
+while draining. Try for at most 2 seconds, then release intent and fall
+back to shared admission. All locks release on process exit. Never use
+SIGSTOP or force a running GPU kernel to yield. The soft budget is
+checked between windows and cannot bound the runtime of one kernel.
+The 20-second cooldown prevents repeated priority drains, not a hard
+GPU time entitlement or guaranteed dubbing latency.
+
+Demucs still uses the existing 600-second persisted chunks; its compute
+gate now covers internal model transfers, individual split-window forwards,
+GPU weights and overlap accumulation/copy operations, not the outer chunk.
+CUDA synchronization before lease release prevents asynchronous kernel
+work from leaking into the ASR priority interval. CPU accumulation and
+checkpoint persistence remain unchanged. The original fallback TTS path
+uses a shared lease around the entire call; batched TTS uses one per batch.
+No chunk sizes, overlap, SHIFTS, model parameters, or checkpoint identities
+are changed. The gate is only supplied for the existing CPU-mixture,
+split-inference CUDA path; unsupported cooperative input is rejected.
+A long TTS batch or slow Demucs unit can still cause priority fallback.
+Static VRAM envelopes and sampling checks are unchanged, not CUDA quotas.
+This does not remove the larger-workload release gate described above.
+
+Web status: enabled, requested priority windows, granted exclusive
+windows, parallel fallbacks, other outcomes, group attempts, and remaining
+cooldown. Counts are broker-lifetime statistics; non-priority work is
+tracked in existing per-backend counters.
+
+Validation: test_gpu_cooperative exercises real cross-process shared
+overlap, bounded fallback, exclusive intent preventing new entrants,
+process-death lock release, warm-only priority, and legacy behavior.
+Existing Demucs receipt recovery, SQLite contention, TTS alignment,
+phase scheduling and mixed-audio tests also run. No production GPU is
+interrupted; real adaptive long-load throughput remains unverified.
+
+
+### Fine-grained Demucs gate validation
+
+The checked-out Demucs recursion was exercised with real PyTorch CPU tensors,
+two lightweight models, three random shifts and overlapping split windows.
+With identical seeds, gated and original output tensors and the full callback
+sequence were exactly equal (113 forwards, 244 leases). Exceptions release
+the gate; unsupported non-split requests are rejected. All 17 Python
+regression tests and two Rust burst-policy tests passed. The Rust type check
+and web production build also passed in the preceding implementation round.
+
+The new benchmark_demucs_compute_gate.py is a reproducible real-pretrained
+V100 A/B harness. It acquires both production fences exclusively, requires an
+idle GPU, compares identical input copies and seeds with/without gates, and
+records wall time, maximum and median compute-unit duration, allocator peak
+and per-stem error. It supports audio excerpts up to 600 seconds. The attempt
+on 2026-12-02 was skipped because production still held the GPU lock, so real
+model output equivalence, fine-grained gate overhead and long-load ASR latency
+remain unverified. Do not enable the experimental profile on that basis alone.

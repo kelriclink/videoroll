@@ -238,6 +238,103 @@ pub(crate) fn cuda_overlap_enabled() -> bool {
         && std::env::var("VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL").as_deref() == Ok("1")
         && std::env::var("VIDEOROLL_V2_DUBBING_BACKEND").as_deref() != Ok("index-echo")
 }
+pub(crate) fn cuda_adaptive_enabled() -> bool {
+    cuda_overlap_enabled() && std::env::var("VIDEOROLL_V2_CUDA_ASR_ADAPTIVE").as_deref() == Ok("1")
+}
+
+const BURST_MAX_WINDOWS: u8 = 4;
+const BURST_BUDGET: Duration = Duration::from_secs(15);
+const BURST_COOLDOWN: Duration = Duration::from_secs(20);
+const BURST_IDLE_GAP: Duration = Duration::from_secs(3);
+const BURST_WAIT_THRESHOLD: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct BurstState {
+    started: Option<Instant>,
+    last_finished: Option<Instant>,
+    cooldown_until: Option<Instant>,
+    attempts: u8,
+    requested: u64,
+    granted: u64,
+    fallback: u64,
+    other: u64,
+}
+impl BurstState {
+    fn reset_group(&mut self) {
+        self.started = None;
+        self.attempts = 0;
+    }
+    fn cool_down(&mut self, now: Instant) {
+        self.reset_group();
+        self.cooldown_until = Some(now + BURST_COOLDOWN);
+    }
+    fn reserve(&mut self, now: Instant, pressure: bool) -> bool {
+        if self.cooldown_until.is_some_and(|t| now < t) {
+            return false;
+        }
+        if self
+            .started
+            .is_some_and(|t| now.saturating_duration_since(t) >= BURST_BUDGET)
+            || self.attempts >= BURST_MAX_WINDOWS
+        {
+            self.cool_down(now);
+            return false;
+        }
+        if self
+            .last_finished
+            .is_some_and(|t| now.saturating_duration_since(t) >= BURST_IDLE_GAP)
+        {
+            self.reset_group();
+        }
+        if !pressure {
+            return false;
+        }
+        if self.started.is_none() {
+            self.started = Some(now);
+        }
+        self.attempts += 1;
+        self.requested += 1;
+        true
+    }
+    fn finish(&mut self, now: Instant, mode: &str) {
+        self.last_finished = Some(now);
+        match mode {
+            "burst" => self.granted += 1,
+            "parallel_fallback" => self.fallback += 1,
+            _ => self.other += 1,
+        }
+        // Never terminate a kernel at the deadline. Cooldown begins after
+        // completion/cancellation of the last admitted window.
+        if self.attempts >= BURST_MAX_WINDOWS
+            || self
+                .started
+                .is_some_and(|t| now.saturating_duration_since(t) >= BURST_BUDGET)
+        {
+            self.cool_down(now);
+        }
+    }
+    fn snapshot(&self) -> Value {
+        json!({"enabled":cuda_adaptive_enabled(),"max_windows":BURST_MAX_WINDOWS,
+            "budget_ms":BURST_BUDGET.as_millis(),"cooldown_ms":BURST_COOLDOWN.as_millis(),
+            "drain_ms":2000,"wait_threshold_ms":BURST_WAIT_THRESHOLD.as_millis(),
+            "requested":self.requested,"granted":self.granted,"fallback":self.fallback,"other":self.other,
+            "group_attempts":self.attempts,
+            "cooldown_remaining_ms":self.cooldown_until.map(|t|t.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(0)})
+    }
+}
+struct BurstAttempt<'a> {
+    state: &'a StdMutex<BurstState>,
+    mode: String,
+}
+impl Drop for BurstAttempt<'_> {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap()
+            .finish(Instant::now(), &self.mode);
+    }
+}
+
 async fn cuda_available() -> bool {
     let runtime = std::env::var_os("VIDEOROLL_V2_YOUDUB_RUNTIME")
         .map(PathBuf::from)
@@ -403,13 +500,15 @@ struct Broker {
     slots: Semaphore,
     started: Instant,
     root: PathBuf,
+    burst: StdMutex<BurstState>,
 }
 impl Broker {
     async fn snapshot(&self) -> Value {
         let (ov, cuda) = crate::local_inference::resident_snapshot().await;
+        let adaptive = self.burst.lock().unwrap().snapshot();
         json!({"state":"online","pid":std::process::id(),"uptime_seconds":self.started.elapsed().as_secs(),
             "transport":"unix-framed-json","max_inflight":32,"auto_balance":true,
-            "cuda_overlap":{"enabled":cuda_overlap_enabled(),"asr_mib":6144,"demucs_mib":8192,"voxcpm_mib":12288,"reserve_mib":4096,"allocator_enforced":false},"backends":[
+            "cuda_overlap":{"enabled":cuda_overlap_enabled(),"asr_mib":6144,"demucs_mib":8192,"voxcpm_mib":12288,"reserve_mib":4096,"allocator_enforced":false},"cuda_adaptive":adaptive,"backends":[
                 self.ov.snapshot("openvino",crate::local_inference::configured(),ov),
                 self.cuda.snapshot("cuda-whisper",crate::local_inference::cuda_configured(),cuda)]})
     }
@@ -453,8 +552,34 @@ impl Broker {
             } else {
                 None
             };
+            let mut local = req.clone();
+            // This flag is internal; a caller cannot grant itself priority.
+            let eligible = req["engine"] == "cuda-whisper"
+                && req["compute_type"].as_str().unwrap_or("float16") == "float16"
+                && req["num_beams"].as_i64().unwrap_or(1) == 1
+                && req["model_path"]
+                    .as_str()
+                    .and_then(|p| Path::new(p).file_name())
+                    .and_then(|p| p.to_str())
+                    == Some("large-v3");
+            let mut attempt = None;
+            if eligible && cuda_adaptive_enabled() {
+                let pressure = pool.stats.lock().unwrap().queued >= 2
+                    || guard.start.elapsed() >= BURST_WAIT_THRESHOLD;
+                if self.burst.lock().unwrap().reserve(Instant::now(), pressure) {
+                    attempt = Some(BurstAttempt {
+                        state: &self.burst,
+                        mode: "failed_or_canceled".into(),
+                    });
+                }
+            }
+            local["gpu_burst"] = json!(attempt.is_some());
             guard.start(req);
-            crate::local_inference::invoke_direct(req, deadline).await
+            let result = crate::local_inference::invoke_direct(&local, deadline).await;
+            if let (Some(a), Ok(v)) = (&mut attempt, &result) {
+                a.mode = v["gpu_admission"].as_str().unwrap_or("unknown").to_owned();
+            }
+            result
         })
         .await
         .unwrap_or_else(|_| Err(unavailable("ASR inference or admission deadline exceeded")));
@@ -539,6 +664,7 @@ pub async fn serve(root: PathBuf) -> AppResult<()> {
         slots: Semaphore::new(32),
         started: Instant::now(),
         root,
+        burst: StdMutex::new(BurstState::default()),
     });
     let connections = Arc::new(Semaphore::new(64));
     let mut stdin = tokio::io::stdin();
@@ -584,5 +710,36 @@ mod selection_tests {
             "cuda-whisper"
         );
         assert!(choose_backend(false, false, 0, 0, true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+    #[test]
+    fn bounded_attempts_and_cooldown_after_last_completion() {
+        let t = Instant::now();
+        let mut p = BurstState::default();
+        assert!(!p.reserve(t, false));
+        for i in 0..4 {
+            let start = t + Duration::from_secs(i * 2);
+            assert!(p.reserve(start, true));
+            p.finish(start + Duration::from_secs(1), "burst");
+        }
+        assert_eq!(p.granted, 4);
+        assert!(!p.reserve(t + Duration::from_secs(26), true));
+        assert!(p.reserve(t + Duration::from_secs(27), true));
+    }
+    #[test]
+    fn long_window_and_fallback_consume_budget() {
+        let t = Instant::now();
+        let mut p = BurstState::default();
+        assert!(p.reserve(t, true));
+        p.finish(t + Duration::from_secs(16), "parallel_fallback");
+        assert_eq!(p.fallback, 1);
+        assert!(!p.reserve(t + Duration::from_secs(35), true));
+        assert!(p.reserve(t + Duration::from_secs(36), true));
+        p.finish(t + Duration::from_secs(37), "failed_or_canceled");
+        assert_eq!(p.other, 1);
     }
 }

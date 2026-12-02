@@ -239,7 +239,7 @@ class Separator:
         return wav
 
     def separate_tensor(
-        self, wav: th.Tensor, sr: Optional[int] = None
+        self, wav: th.Tensor, sr: Optional[int] = None, *, compute_gate=None
     ) -> Tuple[th.Tensor, Dict[str, th.Tensor]]:
         """
         Separate a loaded tensor.
@@ -262,6 +262,8 @@ class Separator:
         -----
         Use this function with cautiousness. This function does not provide data verifying.
         """
+        if compute_gate is not None and (not self._split or wav.device.type != "cpu"):
+            raise ValueError("cooperative Demucs requires split inference with a CPU mixture")
         if sr is not None and sr != self.samplerate:
             wav = convert_audio(wav, sr, self._samplerate, self._audio_channels)
         ref = wav.mean(0)
@@ -281,6 +283,7 @@ class Separator:
                     self._callback_arg, ("audio_length", wav.shape[1])
                 ),
                 progress=self._progress,
+                compute_gate=compute_gate,
             )
         if out is None:
             raise KeyboardInterrupt

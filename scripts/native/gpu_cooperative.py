@@ -1,0 +1,82 @@
+"""Cooperative V100 compute boundaries; never stop a live GPU kernel.
+
+Lock order: legacy GPU fence -> backend lane -> intent -> compute.
+A priority requester may drain the current shared units for at most two
+seconds. If a long unit cannot finish, it falls back to normal overlap.
+All leases are kernel-owned flock descriptors, not persistent flags.
+"""
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import time
+
+DRAIN_SECONDS = 2.0
+
+
+def dubbing_enabled():
+    return (os.getenv("VIDEOROLL_V2_CUDA_ASR_OVERLAP") == "1"
+            and os.getenv("VIDEOROLL_V2_CUDA_ASR_ADAPTIVE") == "1"
+            and os.getenv("VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL") == "1"
+            and os.getenv("VIDEOROLL_V2_DUBBING_BACKEND") != "index-echo")
+
+
+def try_lock(file, mode, deadline):
+    while True:
+        try:
+            fcntl.flock(file, mode | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(min(.025, max(0, deadline-time.monotonic())))
+
+
+@contextmanager
+def compute_unit(runtime, priority=False, drain_seconds=DRAIN_SECONDS):
+    root=Path(runtime)
+    with (root/".videoroll-gpu-intent-v1.lock").open("a") as intent, (
+            root/".videoroll-gpu-compute-v1.lock").open("a") as compute:
+        if priority:
+            deadline=time.monotonic()+drain_seconds
+            if try_lock(intent,fcntl.LOCK_EX,deadline):
+                if try_lock(compute,fcntl.LOCK_EX,deadline):
+                    try:
+                        yield "burst"
+                    finally:
+                        fcntl.flock(compute,fcntl.LOCK_UN)
+                        fcntl.flock(intent,fcntl.LOCK_UN)
+                    return
+                fcntl.flock(intent,fcntl.LOCK_UN)
+        # Holding intent only while entering prevents new shared work from
+        # bypassing a pending burst. Kernel release also handles process death.
+        fcntl.flock(intent,fcntl.LOCK_SH)
+        fcntl.flock(compute,fcntl.LOCK_SH)
+        fcntl.flock(intent,fcntl.LOCK_UN)
+        try:
+            yield "parallel_fallback" if priority else "parallel"
+        finally:
+            fcntl.flock(compute,fcntl.LOCK_UN)
+
+
+@contextmanager
+def dubbing_unit(runtime=None):
+    if not dubbing_enabled():
+        yield "disabled"
+        return
+    if runtime is None:
+        runtime=os.environ["VIDEOROLL_YOUDUB_RUNTIME"]
+    with compute_unit(runtime) as mode:
+        yield mode
+
+@contextmanager
+def torch_dubbing_unit(runtime=None):
+    """Hold the shared gate until any launched PyTorch work has completed."""
+    with dubbing_unit(runtime) as mode:
+        try:
+            yield mode
+        finally:
+            if mode != "disabled":
+                import torch
+                if torch.cuda.is_initialized():
+                    torch.cuda.synchronize()

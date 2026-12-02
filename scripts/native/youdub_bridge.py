@@ -32,11 +32,14 @@ def upstream_version() -> str:
              "backend/app/adapters/demucs.py", "backend/app/adapters/audio.py",
              "backend/app/database.py", "backend/app/stage_reset.py",
              "backend/app/adapters/ffmpeg.py", "backend/app/adapters/local_video.py",
-             "submodule/demucs/demucs/api.py")
+             "submodule/demucs/demucs/api.py", "submodule/demucs/demucs/apply.py")
     digest = hashlib.sha256()
     for name in names:
         digest.update(name.encode())
         digest.update((SOURCE / name).read_bytes())
+    for name in ("gpu_cooperative.py","voxcpm_batch.py"):
+        digest.update(name.encode())
+        digest.update(Path(__file__).with_name(name).read_bytes())
     return digest.hexdigest()
 
 
@@ -383,7 +386,9 @@ def serve_resident() -> None:
             "resident task finally", (("backend.app.adapters.whisper_asr", "Whisper"),),
         )
     gpu_memory.release_task_memory = _release_nonresident_task
-    voxcpm._load_model()  # real GPU residency; startup fails on OOM
+    from gpu_cooperative import torch_dubbing_unit
+    with torch_dubbing_unit(RUNTIME):
+        voxcpm._load_model()  # real GPU residency; startup fails on OOM
     if RESIDENT_SOCKET.exists():
         try:
             resident_request("ping", timeout=0.5)

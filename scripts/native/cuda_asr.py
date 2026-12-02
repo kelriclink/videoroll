@@ -72,7 +72,7 @@ def overlap_profile(request, model_path, frames):
 
 
 @contextmanager
-def gpu_admission(lock, shared, warm):
+def gpu_admission(lock, shared, warm, priority=False):
     """Same global legacy fence, plus a single ASR lane in shared mode.
 
     The other two lanes are already serialized by Rust. Fixed peak envelopes
@@ -82,7 +82,7 @@ def gpu_admission(lock, shared, warm):
     with lock.open("a") as gpu:
         fcntl.flock(gpu, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         if not shared:
-            yield
+            yield "exclusive"
             return
         with (lock.parent / ".videoroll-cuda-asr-slot.lock").open("a") as lane:
             fcntl.flock(lane, fcntl.LOCK_EX)
@@ -100,7 +100,14 @@ def gpu_admission(lock, shared, warm):
                 total, free = gpu_memory()
                 if total < sum(OVERLAP_BUDGET.values()):
                     raise RuntimeError("CUDA overlap device capacity changed")
-            yield
+            if os.getenv("VIDEOROLL_CUDA_ASR_ADAPTIVE")=="1":
+                from gpu_cooperative import compute_unit
+                # Loading weights can take tens of seconds. Never grant
+                # cold loads the short latency-priority lease.
+                with compute_unit(lock.parent,priority=bool(priority and warm)) as mode:
+                    yield mode
+            else:
+                yield "parallel"
 
 
 def transcribe(request):
@@ -139,7 +146,7 @@ def transcribe(request):
     # CUDA ASR does not take the OpenVINO exchange lock or DRM lane.
     lock = Path(os.environ["VIDEOROLL_CUDA_ASR_GPU_LOCK"])
     shared = overlap_profile(request, model_path, frames)
-    with gpu_admission(lock, shared, _KEY == key):
+    with gpu_admission(lock, shared, _KEY == key, request.get("gpu_burst") is True) as admission:
         import ctranslate2
         from faster_whisper import WhisperModel
         if index >= ctranslate2.get_cuda_device_count():
@@ -186,7 +193,7 @@ def transcribe(request):
                                      for w in (segment.words or [])
                                      if math.isfinite(w.start) and math.isfinite(w.end) and w.end>w.start]})
         return {"segments": result, "text": " ".join(s["text"] for s in result),
-                "language": info.language, "word_timestamps": True}
+                 "language": info.language, "word_timestamps": True, "gpu_admission": admission}
 
 
 def main():

@@ -139,10 +139,16 @@ def install(runtime):
     from backend.app.adapters import voxcpm as adapter
     if getattr(adapter.generate_tts,"_videoroll_batch",False):return
     original=adapter.generate_tts
+    from gpu_cooperative import torch_dubbing_unit as dubbing_unit
+    def fallback(*args,**kwargs):
+        # Non-batch fallback keeps a shared lease for the original call.
+        # Short ASR requests fall back to overlap rather than blocking it.
+        with dubbing_unit(runtime):
+            return original(*args,**kwargs)
     def generate(translation_file,vocals_dir,session,progress_callback=None,*,original_vocals_file=None):
         enabled,size=options(runtime)
         if not enabled or size==1:
-            return original(translation_file,vocals_dir,session,progress_callback,original_vocals_file=original_vocals_file)
+            return fallback(translation_file,vocals_dir,session,progress_callback,original_vocals_file=original_vocals_file)
         import torch
         import soundfile as sf
         from pydub import AudioSegment
@@ -151,11 +157,12 @@ def install(runtime):
         def path(i):return output/f"{i:04d}.wav"
         pending=[(i,item) for i,item in enumerate(items,1) if not path(i).is_file() and not adapter.is_original_audio(item)]
         if not pending:
-            return original(translation_file,vocals_dir,session,progress_callback,original_vocals_file=original_vocals_file)
-        adapter._require_available_voxcpm_gpu_memory()
-        model=adapter._load_model();net=model.tts_model
+            return fallback(translation_file,vocals_dir,session,progress_callback,original_vocals_file=original_vocals_file)
+        with dubbing_unit(runtime):
+            adapter._require_available_voxcpm_gpu_memory()
+            model=adapter._load_model();net=model.tts_model
         if net.__class__.__name__!="VoxCPM2Model" or not str(net.device).startswith("cuda"):
-            return original(translation_file,vocals_dir,session,progress_callback,original_vocals_file=original_vocals_file)
+            return fallback(translation_file,vocals_dir,session,progress_callback,original_vocals_file=original_vocals_file)
         min_ms=int(os.getenv("VOXCPM_MIN_REFERENCE_MS","1200"))
         fallbacks,global_fallback=adapter._fallback_references(vocals_dir,items,min_ms)
         steps=int(os.getenv("VOXCPM_INFERENCE_TIMESTEPS","10"));cfg=float(os.getenv("VOXCPM_CFG_VALUE","2.0"))
@@ -228,7 +235,11 @@ def install(runtime):
                     single(r,c)
             print(f"VideoRoll TTS batch={len(chunk)} elapsed={time.monotonic()-start:.3f}s completed={completed}/{total}",flush=True)
         print(f"VideoRoll TTS batching enabled max_batch={size} pending={len(rows)}",flush=True)
-        for chunk in groups(rows,size):process(chunk)
+        for chunk in groups(rows,size):
+            # Includes prompt construction, recursive OOM splitting and
+            # independent retries; no nested leases in process().
+            with dubbing_unit(runtime):
+                process(chunk)
         return output
     generate._videoroll_batch=True
     adapter.generate_tts=generate

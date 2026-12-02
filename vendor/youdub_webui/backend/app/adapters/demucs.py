@@ -283,6 +283,7 @@ def _separate_window(
     writers: dict[str, sf.SoundFile],
     tails: dict[str, np.ndarray | None],
     peaks: dict[str, float],
+    compute_gate=None,
 ) -> None:
     """Infer and write one window while retaining only overlap tails on return."""
     window = None
@@ -307,7 +308,10 @@ def _separate_window(
         )
         window_channels_first = np.ascontiguousarray(window.T)
         mix = torch_module.from_numpy(window_channels_first)
-        origin, stems = separator.separate_tensor(mix, sample_rate)
+        if compute_gate is None:
+            origin, stems = separator.separate_tensor(mix, sample_rate)
+        else:
+            origin, stems = separator.separate_tensor(mix, sample_rate, compute_gate=compute_gate)
 
         vocals = stems.get("vocals")
         if vocals is None:
@@ -412,13 +416,22 @@ def separate_audio(
     writers = None
     tails = None
     try:
-        separator = Separator(
-            model="htdemucs_ft",
-            device=_device(),
-            progress=True,
-            shifts=shifts,
-            callback=report_progress,
-        )
+        from contextlib import nullcontext
+        compute_gate = None
+        dubbing_unit = nullcontext
+        if os.getenv("VIDEOROLL_V2_CUDA_ASR_ADAPTIVE") == "1" and os.getenv("VIDEOROLL_YOUDUB_RUNTIME"):
+            from gpu_cooperative import dubbing_enabled, torch_dubbing_unit
+            if dubbing_enabled() and str(_device()).startswith("cuda"):
+                dubbing_unit = torch_dubbing_unit
+                compute_gate = torch_dubbing_unit
+        with dubbing_unit():
+            separator = Separator(
+                model="htdemucs_ft",
+                device=_device(),
+                progress=True,
+                shifts=shifts,
+                callback=report_progress,
+            )
         sample_rate = separator.samplerate
         channels = separator.audio_channels
         _extract_audio(video_file, source_wav, sample_rate, channels)
@@ -468,7 +481,7 @@ def separate_audio(
                             reader=reader, separator=separator, torch_module=torch,
                             sample_rate=sample_rate, own_start=own_start, own_stop=own_stop,
                             window_stop=window_stop, writers={"vocals": vocals_writer, "bgm": bgm_writer},
-                            tails=tails, peaks=peaks,
+                            tails=tails, peaks=peaks, compute_gate=compute_gate,
                         )
                     _commit_checkpoint(checkpoint, index, window, identity, tails, peaks)
                 vocal_parts.append(vocals_raw)
