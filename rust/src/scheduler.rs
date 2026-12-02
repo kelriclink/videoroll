@@ -31,6 +31,82 @@ pub(crate) struct BulkResumeGuard {
     pub raw_key: Option<String>,
 }
 
+// Conservative fingerprint: normalize whitespace, but do not merge unrelated
+// failures with different codes or messages. Hashes avoid duplicating secrets.
+const ERROR_PAUSE_WINDOW: i64 = 300;
+const ERROR_PAUSE_THRESHOLD: usize = 3;
+const ERROR_PAUSE_SAMPLE_LIMIT: usize = 256;
+
+fn repeated_error_state(current: &Value, task: Uuid, stage: &str, error: &str, now: i64) -> Option<Value> {
+    use sha2::{Digest, Sha256};
+    if current["paused"] == true {
+        return None;
+    }
+    let normalized = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let fingerprint = hex::encode(Sha256::digest(normalized.as_bytes()));
+    let task = task.to_string();
+    let mut samples = current["samples"].as_array().cloned().unwrap_or_default();
+    samples.retain(|sample| {
+        sample["at"].as_i64().is_some_and(|at| at >= now-ERROR_PAUSE_WINDOW && at <= now)
+            && !(sample["stage"] == stage && sample["fingerprint"] == fingerprint && sample["task"] == task)
+    });
+    samples.push(json!({"stage":stage,"fingerprint":fingerprint,"task":task,"at":now}));
+    let count = samples.iter().filter(|sample| sample["stage"] == stage && sample["fingerprint"] == fingerprint).count();
+    if count >= ERROR_PAUSE_THRESHOLD {
+        return Some(json!({"paused":true,"source":"repeated_error","stage":stage,"count":count,
+            "window_seconds":ERROR_PAUSE_WINDOW,"triggered_at":now}));
+    }
+    if samples.len() > ERROR_PAUSE_SAMPLE_LIMIT {
+        samples.drain(..samples.len()-ERROR_PAUSE_SAMPLE_LIMIT);
+    }
+    Some(json!({"paused":false,"samples":samples}))
+}
+
+#[cfg(test)]
+mod repeated_error_tests {
+    use super::*;
+
+    #[test]
+    fn distinct_tasks_same_stage_and_error_trip_only_inside_window() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let start = json!({"paused":false});
+        let one = repeated_error_state(&start,a,"download","network timeout",1000).unwrap();
+        let duplicate = repeated_error_state(&one,a,"download","network  timeout",1010).unwrap();
+        assert_eq!(duplicate["samples"].as_array().unwrap().len(),1);
+        let different_stage = repeated_error_state(&duplicate,b,"render","network timeout",1020).unwrap();
+        let different_error = repeated_error_state(&different_stage,b,"download","access denied",1021).unwrap();
+        let two = repeated_error_state(&different_error,b,"download","network timeout",1022).unwrap();
+        assert_eq!(two["paused"],false);
+        let trip = repeated_error_state(&two,c,"download","network timeout",1030).unwrap();
+        assert_eq!(trip["paused"],true);
+        assert_eq!(trip["count"],3);
+        assert_eq!(trip["source"],"repeated_error");
+        assert!(trip.get("samples").is_none());
+        assert!(repeated_error_state(&trip,c,"download","network timeout",1040).is_none());
+        let expired = repeated_error_state(&two,c,"download","network timeout",1400).unwrap();
+        assert_eq!(expired["paused"],false);
+        assert_eq!(expired["samples"].as_array().unwrap().len(),1);
+        let resumed = repeated_error_state(&start,c,"download","network timeout",1040).unwrap();
+        assert_eq!(resumed["paused"],false);
+    }
+
+    #[test]
+    fn sample_history_is_bounded_and_manual_pause_is_untouched() {
+        let mut state = json!({"paused":false});
+        for i in 0..300 {
+            state = repeated_error_state(&state,Uuid::new_v4(),"download",&format!("error {i}"),1000).unwrap();
+        }
+        assert_eq!(state["samples"].as_array().unwrap().len(),ERROR_PAUSE_SAMPLE_LIMIT);
+        assert_eq!(state["paused"],false);
+        assert!(repeated_error_state(&json!({"paused":true}),Uuid::new_v4(),"download","network timeout",1000).is_none());
+    }
+}
+
 #[derive(Clone)]
 pub struct Scheduler {
     db: Database,
@@ -48,6 +124,30 @@ impl Scheduler {
         Ok(sqlx::query_scalar("SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings WHERE key='workflow.global_pause'),false)")
             .fetch_one(&db.pool).await?)
     }
+    /// Return only operator-visible pause metadata, not the internal samples.
+    pub async fn queue_pause_info(db: &Database) -> AppResult<Value> {
+        Ok(sqlx::query_scalar("SELECT COALESCE((SELECT value_json-'samples' FROM app_settings WHERE key='workflow.global_pause'),jsonb_build_object('paused',false))")
+            .fetch_one(&db.pool).await?)
+    }
+
+    // Caller holds the same admission fence as claim and manual pause/resume.
+    // Persist samples and the pause decision atomically with the accepted failure.
+    async fn record_queue_failure(tx: &mut Transaction<'_, Postgres>, task: Uuid, stage: &str, error: &str) -> AppResult<bool> {
+        let current: Value = sqlx::query_scalar("SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='workflow.global_pause'),jsonb_build_object('paused',false))")
+            .fetch_one(&mut **tx).await?;
+        let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+            .fetch_one(&mut **tx).await?;
+        let Some(next) = repeated_error_state(&current, task, stage, error, now) else { return Ok(false); };
+        let triggered = next["paused"] == true;
+        sqlx::query("INSERT INTO app_settings(key,value_json,version) VALUES('workflow.global_pause',$1,1)
+            ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=app_settings.version+1,updated_at=now()")
+            .bind(&next).execute(&mut **tx).await?;
+        if triggered {
+            tracing::warn!(stage, count=3, "global queue automatically paused after repeated errors");
+        }
+        Ok(triggered)
+    }
+
     /// Other durable consumers share the main scheduler's admission fence.
     pub async fn queue_paused_tx(tx: &mut Transaction<'_, Postgres>) -> AppResult<bool> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
@@ -79,6 +179,9 @@ impl Scheduler {
             return Err(AppError::Conflict("stage cannot be interrupted by global pause".into()));
         }
         let mut tx = self.db.pool.begin().await?;
+        if infrastructure.is_some() {
+            Self::queue_paused_tx(&mut tx).await?;
+        }
         sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE")
             .bind(item.task_id).fetch_one(&mut *tx).await?;
         sqlx::query("SELECT id FROM pipeline_runs WHERE id=$1 FOR UPDATE")
@@ -100,6 +203,9 @@ impl Scheduler {
                 .bind(item.id).bind(&item.operation_key).execute(&mut *tx).await?;
         }
         Self::event(&mut tx,item.workflow_id,Some(item.id),if infrastructure.is_some(){"job.infrastructure_deferred"}else{"job.global_paused"},json!({"stage":item.stage,"reason":infrastructure})).await?;
+        if let Some(reason) = infrastructure {
+            Self::record_queue_failure(&mut tx,item.task_id,item.stage.as_str(),reason).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -1796,6 +1902,7 @@ impl Scheduler {
             return Err(AppError::Invalid("external render ticket missing".into()));
         }
         let mut tx = self.db.pool.begin().await?;
+        Self::queue_paused_tx(&mut tx).await?;
         let peek = sqlx::query("SELECT task_id,workflow_id,stage FROM vr2_jobs WHERE id=$1")
             .bind(job_id)
             .fetch_optional(&mut *tx)
@@ -1859,6 +1966,7 @@ impl Scheduler {
         .await?;
         sqlx::query("UPDATE tasks SET status='failed'::task_status,error_code='V2_REMOTE_RENDER_FAILED',error_message=$1,updated_at=now() WHERE id=$2 AND status NOT IN ('canceled'::task_status,'published'::task_status)")
             .bind(&message).bind(task_id).execute(&mut *tx).await?;
+        Self::record_queue_failure(&mut tx,task_id,&peek.try_get::<String,_>("stage")?,error).await?;
         Self::event(
             &mut tx,
             workflow_id,
@@ -1872,6 +1980,8 @@ impl Scheduler {
     }
     pub async fn fail(&self, item: &WorkItem, error: &str) -> AppResult<()> {
         let mut tx = self.db.pool.begin().await?;
+        // Acquire before task/workflow locks, matching claim's lock order.
+        Self::queue_paused_tx(&mut tx).await?;
         let task:Option<Uuid>=sqlx::query_scalar("SELECT id FROM tasks WHERE id=$1 AND runtime_owner='rust' AND status<>'canceled'::task_status FOR UPDATE").bind(item.task_id).fetch_optional(&mut *tx).await?;
         if task.is_none() {
             return Err(AppError::Conflict("stale stage failure ignored".into()));
@@ -1894,7 +2004,11 @@ impl Scheduler {
         let attempts: i32 = row.try_get("attempts")?;
         let max: i32 = row.try_get("max_attempts")?;
         let unknown = item.stage.has_irreversible_external_effect();
-        let failed = attempts >= max || unknown;
+        let triggered = Self::record_queue_failure(&mut tx,item.task_id,item.stage.as_str(),error).await?;
+        // The triggering local media job can safely resume from its checkpoint;
+        // never reopen an irreversible publication or unknown receipt.
+        let preserve_attempt = triggered && !unknown && matches!(item.stage, Stage::Download | Stage::Subtitle | Stage::Render | Stage::Dubbing);
+        let failed = (attempts >= max && !preserve_attempt) || unknown;
         let target = if unknown {
             "unknown"
         } else if failed {
@@ -1904,9 +2018,9 @@ impl Scheduler {
         };
         // Retry delay is bounded; stage execution itself is lease-protected.
         let retry_seconds = std::cmp::min(900, 15 * 2i64.pow(attempts.clamp(0, 5) as u32));
-        sqlx::query("UPDATE vr2_jobs SET state=$1,last_error=$2,lease_token=NULL,lease_until=NULL,available_at=now()+($3*interval '1 second'),updated_at=now(),finished_at=CASE WHEN $4 THEN now() ELSE NULL END WHERE id=$5")
+        sqlx::query("UPDATE vr2_jobs SET state=$1,last_error=$2,lease_token=NULL,lease_until=NULL,available_at=now()+($3*interval '1 second'),updated_at=now(),finished_at=CASE WHEN $4 THEN now() ELSE NULL END,attempts=CASE WHEN $6 THEN GREATEST(0,attempts-1) ELSE attempts END WHERE id=$5")
             .bind(target).bind(error.chars().take(2000).collect::<String>())
-            .bind(retry_seconds).bind(failed).bind(item.id).execute(&mut *tx).await?;
+            .bind(if preserve_attempt {0} else {retry_seconds}).bind(failed).bind(item.id).bind(preserve_attempt).execute(&mut *tx).await?;
         if item.stage == Stage::Subtitle {
             let statement=if failed {
                 "UPDATE subtitle_jobs SET status='failed',error_message=$3,lease_owner=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND operation_key=$2"
@@ -1935,7 +2049,7 @@ impl Scheduler {
             }
         }
         Self::event(&mut tx,item.workflow_id,Some(item.id), if unknown {"job.unknown"} else {"job.failed_attempt"},
-            json!({"stage":item.stage,"attempts":attempts,"state":target,"error":error.chars().take(800).collect::<String>()})).await?;
+            json!({"stage":item.stage,"attempts":attempts,"state":target,"auto_paused":triggered,"error":error.chars().take(800).collect::<String>()})).await?;
         tx.commit().await?;
         Ok(())
     }

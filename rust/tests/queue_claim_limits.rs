@@ -184,6 +184,62 @@ async fn simultaneous_worker_claims_respect_download_setting() {
 }
 
 #[tokio::test]
+async fn repeated_failures_trip_durable_global_pause_and_reset_on_resume() {
+    if std::env::var("VIDEOROLL_V2_TEST_QUEUE_CLAIM").ok().as_deref()!=Some("1") {return;}
+    let uri=std::env::var("DATABASE_URL").expect("test database URL");
+    assert_eq!(uri.rsplit('/').next(),Some("videoroll_test"),"refuse mutations on production");
+    let db=Database::connect(&uri).await.unwrap();
+    let _serial=QUEUE_TEST_LOCK.lock().await;
+    db.migrate().await.unwrap();
+    let scheduler=Scheduler::new(db.clone(),Duration::from_secs(180));
+    scheduler.set_queue_paused(false).await.unwrap();
+    let mut ids=Vec::new();
+    for _ in 0..4 {
+        let task=Uuid::new_v4();
+        let flow=Uuid::new_v4();
+        let job=Uuid::new_v4();
+        sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,priority,retry_count) VALUES($1,'local','own','created',100,0)")
+            .bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE tasks SET runtime_owner='rust',runtime_origin='local_upload' WHERE id=$1")
+            .bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage) VALUES($1,$2,1,'running','download')")
+            .bind(flow).bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state,payload,max_attempts) VALUES($1,$2,$3,'download',1,$4,'pending','{}'::jsonb,3)")
+            .bind(job).bind(flow).bind(task).bind(format!("error-pause-test-{task}")).execute(&db.pool).await.unwrap();
+        ids.push((task,flow,job));
+    }
+    let message=format!("fixture repeated network outage {}",Uuid::new_v4());
+    for (idx,(task,flow,job)) in ids.iter().take(3).enumerate() {
+        let work=scheduler.claim_scoped(Some((*task,*flow))).await.unwrap().unwrap();
+        assert_eq!(work.id,*job);
+        scheduler.fail(&work,&message).await.unwrap();
+        assert_eq!(Scheduler::queue_paused(&db).await.unwrap(),idx==2);
+        assert!(scheduler.fail(&work,&message).await.is_err(),"stale lease must not count");
+    }
+    let fresh=Scheduler::new(db.clone(),Duration::from_secs(180));
+    let info=Scheduler::queue_pause_info(&db).await.unwrap();
+    assert_eq!(info["source"],"repeated_error");
+    assert_eq!(info["count"],3);
+    assert!(info.get("samples").is_none());
+    assert!(fresh.claim_scoped(Some((ids[3].0,ids[3].1))).await.unwrap().is_none());
+    let attempts:i32=sqlx::query_scalar("SELECT attempts FROM vr2_jobs WHERE id=$1")
+        .bind(ids[2].2).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(attempts,0,"triggering media job must preserve retry budget");
+    fresh.set_queue_paused(false).await.unwrap();
+    let work=fresh.claim_scoped(Some((ids[3].0,ids[3].1))).await.unwrap().unwrap();
+    fresh.fail(&work,&message).await.unwrap();
+    assert!(!Scheduler::queue_paused(&db).await.unwrap(),"old samples must not trip after resume");
+    for (task,flow,_) in ids {
+        sqlx::query("DELETE FROM workflow_events WHERE workflow_id=$1").bind(flow).execute(&db.pool).await.unwrap();
+        sqlx::query("DELETE FROM vr2_jobs WHERE task_id=$1").bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("DELETE FROM vr2_workflows WHERE task_id=$1").bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE tasks SET runtime_owner='python',runtime_origin=NULL WHERE id=$1").bind(task).execute(&db.pool).await.unwrap();
+        sqlx::query("DELETE FROM tasks WHERE id=$1").bind(task).execute(&db.pool).await.unwrap();
+    }
+    sqlx::query("DELETE FROM app_settings WHERE key='workflow.global_pause'").execute(&db.pool).await.unwrap();
+}
+
+#[tokio::test]
 async fn global_pause_preserves_job_and_attempt_budget() {
     if std::env::var("VIDEOROLL_V2_TEST_QUEUE_CLAIM").ok().as_deref()!=Some("1") {return;}
     let uri=std::env::var("DATABASE_URL").expect("test database URL");

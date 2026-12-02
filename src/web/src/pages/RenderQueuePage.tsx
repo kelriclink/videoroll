@@ -42,6 +42,7 @@ type TaskQueue = {
   settings: {
     scheduler: "hatchet" | "rust-v2";
     paused?: boolean;
+    pause_info?: { source?: string; stage?: string; count?: number; window_seconds?: number; triggered_at?: number };
     dubbing_slots?: number;
     dubbing_cpu_extra?: number;
     subtitle_worker_slots: number;
@@ -306,7 +307,8 @@ export default function RenderQueuePage() {
         </div>}
       />
       {pauseError ? <InlineNotice title="暂停状态未能更新" tone="danger">{pauseError}</InlineNotice> : null}
-      {paused ? <InlineNotice title={queue?.running_count ? "正在安全暂停处理队列" : "处理队列已暂停"} tone="info">
+      {paused ? <InlineNotice title={queue?.settings.pause_info?.source === "repeated_error" ? "重复错误触发自动暂停" : queue?.running_count ? "正在安全暂停处理队列" : "处理队列已暂停"} tone="info">
+        {queue?.settings.pause_info?.source === "repeated_error" ? <p>阶段 {queue.settings.pause_info.stage} 在 {queue.settings.pause_info.window_seconds} 秒内有 {queue.settings.pause_info.count} 个不同任务报告相同错误。请检查任务错误后手动恢复。</p> : null}
         不再领取新任务。可恢复任务保留原工作流及断点，已开始的外部投稿或远程执行安全结算后停止。点击“恢复全部任务”继续。
       </InlineNotice> : null}
 

@@ -75,9 +75,11 @@ pub(crate) async fn settings_snapshot(state: &AppState) -> AppResult<Value> {
     let v2_active: i64 = own.try_get("active")?;
     let v2_pending: i64 = own.try_get("pending")?;
     // The native API remains native even when no job is queued.
+    let pause = crate::scheduler::Scheduler::queue_pause_info(&state.db).await?;
     Ok(json!({
         "scheduler":"rust-v2",
-        "paused":crate::scheduler::Scheduler::queue_paused(&state.db).await?,
+        "paused":pause["paused"]==true,
+        "pause_info":pause,
         "dubbing_slots":std::env::var("VIDEOROLL_V2_DUBBING_SLOTS").ok().and_then(|v|v.parse::<i64>().ok()).unwrap_or(1).clamp(1,2),
         "dubbing_cpu_extra":crate::media::dubbing::cpu_extra_slots(),
         "subtitle_worker_slots":state.config.worker_count,
