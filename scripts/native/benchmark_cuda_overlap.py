@@ -55,6 +55,22 @@ def child(kind, root):
                 return {"clips":len(result),"audio_seconds":sum(len(w)/net.sample_rate for w,e in result),"peak_allocated_mib":round(torch.cuda.max_memory_allocated()/2**20)}
             run()
     (root/f"{kind}.ready").touch()
+    # Burst experiment uses two equal dubbing work units and one ASR burst
+    # per trial. The controller releases units only at safe work boundaries.
+    if os.environ.get("VR_BENCH_BURST")=="1":
+        trials=int(os.environ["VR_BENCH_TRIALS"])
+        modes=("parallel","asr_first","boundary_insert")
+        for trial in range(trials):
+            for mode in (modes if trial%2==0 else tuple(reversed(modes))):
+                for unit in range(1 if kind=="asr" else 2):
+                    tag=f"{kind}.{trial}.{mode}.{unit}"
+                    while not (root/f"{tag}.go").exists():time.sleep(.025)
+                    start=time.monotonic();result=run();end=time.monotonic()
+                    result.update(kind=kind,mode=mode,trial=trial,unit=unit,seconds=end-start,start=start,end=end)
+                    target=root/f"{tag}.json";pending=target.with_suffix(".pending")
+                    pending.write_text(json.dumps(result,ensure_ascii=False));pending.replace(target)
+        while not (root/"exit").exists():time.sleep(.05)
+        return
     for mode in ("serial","parallel"):
         flag=root/f"{kind}.{mode}.go"
         while not flag.exists():time.sleep(.05)
@@ -78,6 +94,8 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--child",choices=["asr","demucs","voxcpm"])
     p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--burst",action="store_true",help="compare parallel, ASR first and boundary insertion")
+    p.add_argument("--trials",type=int,default=1,choices=[1,2,3])
     p.add_argument("--runtime",type=Path,default=Path("/DATA/videoroll-rust-youdub"))
     p.add_argument("--asr-model",type=Path,default=Path("/DATA/videoroll/data/models/whisper/large-v3"))
     p.add_argument("--asr-audio",type=Path)
@@ -105,6 +123,8 @@ def main():
         env=os.environ.copy()
         env.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",OMP_NUM_THREADS="4",MKL_NUM_THREADS="4",OPENBLAS_NUM_THREADS="1",VOXCPM_MODEL_DIR=str(a.voxcpm_model.resolve(strict=True)),VOXCPM_OPTIMIZE="false",VIDEOROLL_CUDA_ASR_MODEL_ROOT=str(a.asr_model.resolve(strict=True).parent),VIDEOROLL_CUDA_ASR_GPU_LOCK=str(root/"isolated-asr.lock"))
         env.update(VR_BENCH_RUNTIME=str(runtime),VR_BENCH_ASR_MODEL=str(a.asr_model.resolve(strict=True)),VR_BENCH_ASR_AUDIO=str(a.asr_audio.resolve(strict=True)),VR_BENCH_MIXTURE=str(a.mixture.resolve(strict=True)),VR_BENCH_REFERENCE=str(a.reference.resolve(strict=True)))
+        if a.burst:
+            env.update(VR_BENCH_BURST="1",VR_BENCH_TRIALS=str(a.trials))
         libs=a.cuda_libraries
         env["LD_LIBRARY_PATH"]=":".join(str(libs/p/"lib") for p in ("cublas","cudnn","cuda_runtime","nvjitlink"))
         kinds=["asr","demucs","voxcpm"]
@@ -132,6 +152,44 @@ def main():
                 procs[k]=subprocess.Popen([py,str(Path(__file__).resolve()),"--child",k,"--output",str(root)],env=env,stdout=log,stderr=log)
                 wait([root/f"{k}.ready"],f"load_{k}")
                 print("READY",k,query(),flush=True)
+            if a.burst:
+                results=[]
+                modes=("parallel","asr_first","boundary_insert")
+                for trial in range(a.trials):
+                    for mode in (modes if trial%2==0 else tuple(reversed(modes))):
+                        name=f"{trial}.{mode}"
+                        tags=[f"{k}.{name}.{i}" for k in kinds for i in range(1 if k=="asr" else 2)]
+                        asr=[tags[0]]
+                        first=[f"{k}.{name}.0" for k in kinds[1:]]
+                        second=[f"{k}.{name}.1" for k in kinds[1:]]
+                        def release(tags):
+                            for tag in tags:(root/f"{tag}.go").touch()
+                        def await_units(tags):
+                            wait([root/f"{tag}.json" for tag in tags],name,seconds=180)
+                        start=time.monotonic()
+                        if mode=="parallel":
+                            release(tags)
+                        elif mode=="asr_first":
+                            release(asr);await_units(asr);release(first+second)
+                        else:
+                            release(first);await_units(first);release(asr);await_units(asr);release(second)
+                        await_units(tags)
+                        units=[json.loads((root/f"{tag}.json").read_text()) for tag in tags]
+                        row={"trial":trial,"mode":mode,"wall_seconds":max(u["end"] for u in units)-start,
+                             "asr_completion":units[0]["end"]-start,
+                             "asr_compute":units[0]["seconds"],
+                             "demucs_completion":max(u["end"] for u in units if u["kind"]=="demucs")-start,
+                             "voxcpm_completion":max(u["end"] for u in units if u["kind"]=="voxcpm")-start,
+                             "demucs_compute":sum(u["seconds"] for u in units if u["kind"]=="demucs"),
+                             "voxcpm_compute":sum(u["seconds"] for u in units if u["kind"]=="voxcpm"),
+                             "peak_mib":phase_peak[name],"units":units}
+                        results.append(row)
+                        assert row["units"][0]["text"]==results[0]["units"][0]["text"]
+                        assert all(u.get("clips")==32 for u in units if u["kind"]=="voxcpm")
+                        print("BURST",json.dumps({k:v for k,v in row.items() if k!="units"}),flush=True)
+                        (root/"burst-results.json").write_text(json.dumps(results,ensure_ascii=False,indent=2))
+                print("BURST_COMPLETE",json.dumps({"peak_mib":peak,"trials":a.trials}),flush=True)
+                return
             for k in kinds:
                 (root/f"{k}.serial.go").touch()
                 wait([root/f"{k}.serial.json"],"serial_"+k)

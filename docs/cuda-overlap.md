@@ -68,3 +68,46 @@ and explicit audio paths:
 
 It refuses to start when production locks or GPU compute are occupied.
 The updated script samples actual free memory for the emergency stop.
+
+## ASR burst scheduling experiment (2026-12-02 16:51–16:57 CST)
+
+Run the same benchmark with --burst --trials 2. Three warm model
+processes are retained throughout. Each trial has four repetitions of
+the same 120-second ASR sample, two 15-second Demucs computations
+(SHIFTS 3), and two VoxCPM2 batches of 32 (247.68 s output total).
+Trial order is reversed for the second repetition. Exclusive production
+locks are held during the isolated experiment.
+
+Parallel releases all work immediately; each dubbing lane starts its
+second unit independently. ASR first runs all four ASR requests before
+releasing both dubbing lanes. Boundary insertion waits for both first
+dubbing units, executes the ASR burst exclusively, and releases the
+second dubbing units. No GPU process is forcibly suspended. Completion
+times are elapsed from the start of each trial and include scheduling
+wait; compute times only cover the released units.
+
+| Mode (mean of 2) | ASR completion | ASR compute | Demucs completion | TTS completion / makespan |
+| --- | ---: | ---: | ---: | ---: |
+| Parallel | 23.908 s | 23.906 s | 27.770 s | 33.211 s |
+| ASR first | 9.932 s | 9.908 s | 29.490 s | 42.388 s |
+| Boundary insertion | 25.767 s | 10.042 s | 36.099 s | 40.831 s |
+
+ASR first lowers ASR completion latency 58.46%, increases overall
+makespan 27.63% (throughput -21.65% approximately). Boundary insertion
+is worse than parallel in both ASR latency (+7.78%) and makespan
+(+22.94%). All six trials produced identical first-window transcript
+text and identical aggregate TTS durations; all 384 clips were finite
+and non-silent; all Demucs outputs finite. Sampled peak 13,511 MiB in
+each trial; no OOM. The test is not a quality equivalence benchmark.
+Raw timing JSON: /DATA/youdub-runtime/cuda-burst-20261202-1651/burst-results.json.
+
+Recommendation: preserve parallel throughput by default when qualified,
+and reserve short ASR-first bursts for subtitle latency-sensitive work.
+Consider a bounded quantum of 2–4 windows and a fairness limit as
+future policy, not as measured optimum. Do not attempt SIGSTOP or
+preemption inside an active GPU kernel. The boundary test models
+short work units, whereas production Demucs commits 600 s chunks;
+actual waiting latency could be much longer. Production implementation
+would require cooperative lane admission at safe chunk/batch boundaries,
+not simply a change to the existing whole-job lock. No production
+configuration or deployment was changed by this benchmark.
