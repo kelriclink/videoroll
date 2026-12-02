@@ -1064,13 +1064,18 @@ pub async fn process(
     // The resident Index-Echo service must be sized independently; do not
     // enable it while old YouDub inference still needs the same VRAM.
     let lock_root=config.youdub_runtime.as_deref().unwrap_or(runtime);
-    let gpu = gpu_slot(lock_root, db, job, !echo && parallel_phases_enabled()).await?;
+    let render_ready:bool=sqlx::query_scalar("SELECT COALESCE(result->'local_render_ready'='true'::jsonb,false) FROM vr2_jobs WHERE id=$1 AND lease_token=$2")
+        .bind(job.id).bind(job.lease_token).fetch_one(&db.pool).await?;
+    if render_ready && (echo || local_profile.is_none()){return Err(AppError::Conflict("local render handoff profile changed".into()));}
+    // A render continuation can only read a previously completed native
+    // receipt, never acquire a GPU inference slot or start synthesis again.
+    let gpu=if render_ready{None}else{Some(gpu_slot(lock_root, db, job, !echo && parallel_phases_enabled()).await?)};
     active_lease(db, job).await?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).await?;
     }
     // The dedicated v2 runtime is persistent, and can resume YouDub stages.
-    if !echo{command(config,runtime,&["--prepare"]).await?;}
+    if !echo && !render_ready{command(config,runtime,&["--prepare"]).await?;}
     // Keep the input identity durable across creation, interrupted copies,
     // retries and native status recovery. Never attach an old model result
     // to a changed subtitle/source just because the workflow UUID matches.
@@ -1105,6 +1110,7 @@ pub async fn process(
             ));
         }
         Err(error) if missing_task(&error) => {
+            if render_ready{return Err(AppError::Conflict("local render handoff native receipt absent".into()));}
             if existing.is_some() {
                 return Err(AppError::Conflict(
                     "previously confirmed YouDub task is absent".into(),
@@ -1156,6 +1162,7 @@ pub async fn process(
         Err(error) => return Err(error),
     };
     let status = state.get("status").and_then(Value::as_str).unwrap_or("");
+    if render_ready && status!="succeeded"{return Err(AppError::Conflict("local render handoff native receipt no longer completed".into()));}
     match status {
         "succeeded" => state,
         "queued" | "paused" => run_monitored(config, db, job, runtime, &id, registry).await?,
@@ -1225,6 +1232,11 @@ pub async fn process(
     let (output,render_metrics)=if let Some(profile)=&local_profile{
         if final_result["audio_only"]!=true{return Err(AppError::Conflict("expected audio-only YouDub result".into()));}
         active_lease(db,job).await?;
+        if !render_ready{
+            if !fs::try_exists(&pin).await?{return Err(AppError::Conflict("local render handoff requires durable source pin".into()));}
+            let seconds=super::ffmpeg::estimated_render_seconds(&video_info,profile);
+            return Ok(json!({"local_render_ready_seconds":seconds.ceil() as u64}));
+        }
         save_progress(db,job,&json!({"current_stage":"render_video","stages":[{"name":"audio","status":"succeeded"},{"name":"render_video","status":"running","progress":98}]})).await?;
         let media=super::ffmpeg::probe_video(&config.ffprobe_binary,&video).await?;
         let duration=media["format"]["duration"].as_str().and_then(|v|v.parse::<f64>().ok()).unwrap_or(0.);
@@ -1323,8 +1335,11 @@ pub async fn process(
     if local_profile.is_some(){
         // The immutable installed asset is now authoritative; don't retain
         // a second full video in the YouDub runtime indefinitely.
-        if let Err(e)=fs::remove_dir_all(runtime.join(".videoroll-local-render").join(job.id.to_string())).await{
-            tracing::warn!(job_id=%job.id,error=%e,"local P2 render cache cleanup failed");
+        let folder=if local_profile.as_ref().is_some_and(|p|p.burn_in){".videoroll-local-render-layout-v2"}else{".videoroll-local-render"};
+        if let Err(e)=fs::remove_dir_all(runtime.join(folder).join(job.id.to_string())).await{
+            if e.kind()!=std::io::ErrorKind::NotFound{
+                tracing::warn!(job_id=%job.id,error=%e,"local P2 render cache cleanup failed");
+            }
         }
     }
     if echo{
@@ -1392,6 +1407,10 @@ mod tests {
             let(sha,size)=registry.sha256(key).await.unwrap();
             sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES($1,$2,$3::asset_kind,$4,$5,$6)").bind(Uuid::new_v4()).bind(task).bind(kind).bind(key).bind(sha).bind(size).execute(&db.pool).await.unwrap();
         }
+        let item=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
+        let ready=process(&config,&db,&registry,&item).await.unwrap();
+        assert!(ready["local_render_ready_seconds"].as_u64().is_some());
+        scheduler.complete(&item,crate::domain::StageOutcome::LocalRenderReady{estimated_seconds:ready["local_render_ready_seconds"].as_u64().unwrap()}).await.unwrap();
         let item=scheduler.claim_scoped(Some((task,flow))).await.unwrap().unwrap();
         let result=process(&config,&db,&registry,&item).await.unwrap();
         assert_eq!(result["engine"],"youdub");

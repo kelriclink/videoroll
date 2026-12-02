@@ -258,7 +258,9 @@ impl Executor {
                 let result =
                     crate::media::dubbing::process(&self.config, &self.db, &self.registry, item)
                         .await?;
-                if let Some(ticket)=result.get("remote_render_ticket").and_then(serde_json::Value::as_str) {
+                if let Some(estimate)=result.get("local_render_ready_seconds").and_then(serde_json::Value::as_u64) {
+                    Ok(StageOutcome::LocalRenderReady{estimated_seconds:estimate})
+                } else if let Some(ticket)=result.get("remote_render_ticket").and_then(serde_json::Value::as_str) {
                     Ok(StageOutcome::Awaiting {ticket:ticket.to_owned()})
                 } else if let Some(reason) = result.get("skipped").and_then(serde_json::Value::as_str) {
                     Ok(StageOutcome::Skipped {

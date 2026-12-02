@@ -508,7 +508,7 @@ impl Broker {
         let adaptive = self.burst.lock().unwrap().snapshot();
         json!({"state":"online","pid":std::process::id(),"uptime_seconds":self.started.elapsed().as_secs(),
             "transport":"unix-framed-json","max_inflight":32,"auto_balance":true,
-            "cuda_overlap":{"enabled":cuda_overlap_enabled(),"asr_mib":6144,"demucs_mib":8192,"voxcpm_mib":12288,"reserve_mib":4096,"allocator_enforced":false},"cuda_adaptive":adaptive,"backends":[
+            "cuda_overlap":{"enabled":cuda_overlap_enabled(),"asr_mib":6144,"demucs_mib":8192,"voxcpm_mib":12288,"reserve_mib":4096,"allocator_enforced":false},"cuda_adaptive":adaptive,"cuda_idle_seconds":crate::local_inference::cuda_idle_seconds(),"backends":[
                 self.ov.snapshot("openvino",crate::local_inference::configured(),ov),
                 self.cuda.snapshot("cuda-whisper",crate::local_inference::cuda_configured(),cuda)]})
     }

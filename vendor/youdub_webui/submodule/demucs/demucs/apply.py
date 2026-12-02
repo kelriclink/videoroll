@@ -152,7 +152,8 @@ def apply_model(model: tp.Union[BagOfModels, Model],
                 pool=None, lock=None,
                 callback: tp.Optional[tp.Callable[[dict], None]] = None,
                 callback_arg: tp.Optional[dict] = None,
-                compute_gate: tp.Optional[tp.Callable] = None) -> th.Tensor:
+                compute_gate: tp.Optional[tp.Callable] = None,
+                shift_offsets: tp.Optional[tp.Sequence[int]] = None) -> th.Tensor:
     """
     Apply model to a given mixture.
 
@@ -208,6 +209,8 @@ def apply_model(model: tp.Union[BagOfModels, Model],
     out: tp.Union[float, th.Tensor]
     res: tp.Union[float, th.Tensor]
     if isinstance(model, BagOfModels):
+        if shift_offsets is not None:
+            raise ValueError("explicit shift offsets are per submodel")
         # Special treatment for bag of model.
         # We explicitely apply multiple times `apply_model` so that the random shifts
         # are different for each model.
@@ -258,8 +261,10 @@ def apply_model(model: tp.Union[BagOfModels, Model],
         assert isinstance(mix, TensorChunk)
         padded_mix = mix.padded(length + 2 * max_shift)
         out = 0.
+        if shift_offsets is not None and (len(shift_offsets) != shifts or any(not 0 <= i <= max_shift for i in shift_offsets)):
+            raise ValueError("invalid explicit Demucs shift offsets")
         for shift_idx in range(shifts):
-            offset = random.randint(0, max_shift)
+            offset = random.randint(0, max_shift) if shift_offsets is None else shift_offsets[shift_idx]
             shifted = TensorChunk(padded_mix, offset, length + max_shift - offset)
             kwargs["callback"] = (
                     (lambda d, i=shift_idx: callback(_replace_dict(d, ("shift_idx", i)))

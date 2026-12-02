@@ -122,6 +122,7 @@ pub enum StageOutcome {
     Completed { result: Value },
     Skipped { reason: String },
     Awaiting { ticket: String },
+    LocalRenderReady { estimated_seconds: u64 },
 }
 impl StageOutcome {
     pub fn result_payload(&self) -> Value {
@@ -129,6 +130,7 @@ impl StageOutcome {
             Self::Completed { result } => result.clone(),
             Self::Skipped { reason } => serde_json::json!({"skipped":reason}),
             Self::Awaiting { ticket } => serde_json::json!({"ticket":ticket}),
+            Self::LocalRenderReady { estimated_seconds } => serde_json::json!({"local_render_ready":true,"estimated_render_seconds":estimated_seconds}),
         }
     }
 }

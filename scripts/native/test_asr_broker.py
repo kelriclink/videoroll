@@ -72,6 +72,8 @@ def alive(pid):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--binary",required=True,type=Path)
+    parser.add_argument("--idle-test",action="store_true",
+        help="verify default reuse past the old 60s deadline and configured expiry")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="vr-asr-broker-") as tmp:
         root=Path(tmp); path=root/".asr-broker-v1/ipc.sock"
@@ -144,10 +146,40 @@ def main():
             invalid=rpc(path,{"op":"infer","request":{"kind":"other"}})
             assert not invalid["ok"] and invalid["error_kind"]=="invalid",invalid
             print("PASS active cancellation, recovery, invalid request handling",flush=True)
+            if args.idle_test:
+                status=rpc(path,{"op":"status"})["result"]
+                assert status["cuda_idle_seconds"]==300,status
+                r=rpc(path,infer("cuda-whisper",model))
+                assert r["ok"]
+                warm_pid=r["result"]["pid"]
+                pids.append(warm_pid)
+                time.sleep(65)
+                assert alive(warm_pid),"model evicted at old 60s deadline"
+                r=rpc(path,infer("cuda-whisper",model))
+                assert r["ok"] and r["result"]["pid"]==warm_pid
+                print("PASS default 300s idle: resident reused after 65s",flush=True)
         finally:
             child.stdin.close()
             child.wait(timeout=10)
         until(lambda:not path.exists() and all(not alive(pid) for pid in pids))
         print("PASS parent EOF closes broker, socket and backend children",flush=True)
+        if args.idle_test:
+            env["VIDEOROLL_V2_CUDA_ASR_IDLE_SECONDS"]="30"
+            child=subprocess.Popen(argv,env=env,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL)
+            try:
+                until(lambda:path.is_socket())
+                assert rpc(path,{"op":"status"})["result"]["cuda_idle_seconds"]==30
+                r=rpc(path,infer("cuda-whisper",model))
+                assert r["ok"]
+                pid=r["result"]["pid"]
+                time.sleep(20)
+                r=rpc(path,infer("cuda-whisper",model))
+                assert r["ok"] and r["result"]["pid"]==pid
+                time.sleep(15)
+                assert alive(pid),"old eviction timer was not canceled"
+                until(lambda:not alive(pid) and not snapshot(path)["cuda-whisper"]["residents"],timeout=20)
+                print("PASS configured idle timeout, timer reset, eventual child eviction",flush=True)
+            finally:
+                child.stdin.close();child.wait(timeout=10)
 
 if __name__=="__main__":main()

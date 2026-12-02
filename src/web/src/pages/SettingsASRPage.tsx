@@ -190,7 +190,7 @@ export default function SettingsASRPage() {
   const [intelHardware, setIntelHardware] = useState<IntelHardwareProbe | null>(null);
   type ASRResident = { pid: number | null; model: string | null; kind: string; device: string; idle_seconds: number };
   type ASRPool = { engine: string; configured: boolean; queued: number; running: number; completed: number; failed: number; canceled: number; last_ms: number; mean_ms: number; last_model: string; last_device: string; residents: ASRResident[] | null };
-  type ASRRuntime = { cuda_adaptive?: {enabled:boolean;max_windows:number;budget_ms:number;cooldown_ms:number;drain_ms:number;wait_threshold_ms:number;requested:number;granted:number;fallback:number;other:number;group_attempts:number;cooldown_remaining_ms:number}; cuda_overlap?: {enabled:boolean;asr_mib:number;demucs_mib:number;voxcpm_mib:number;reserve_mib:number;allocator_enforced:boolean}; assignments?: {task_id:string;engine:string;reason:string;mode:string}[]; auto_balance?: boolean; state: string; pid?: number; uptime_seconds?: number; transport: string; max_inflight?: number; backends: ASRPool[] };
+  type ASRRuntime = { cuda_idle_seconds?:number; cuda_adaptive?: {enabled:boolean;max_windows:number;budget_ms:number;cooldown_ms:number;drain_ms:number;wait_threshold_ms:number;requested:number;granted:number;fallback:number;other:number;group_attempts:number;cooldown_remaining_ms:number}; cuda_overlap?: {enabled:boolean;asr_mib:number;demucs_mib:number;voxcpm_mib:number;reserve_mib:number;allocator_enforced:boolean}; assignments?: {task_id:string;engine:string;reason:string;mode:string}[]; auto_balance?: boolean; state: string; pid?: number; uptime_seconds?: number; transport: string; max_inflight?: number; backends: ASRPool[] };
   const [runtime, setRuntime] = useState<ASRRuntime | null>(null);
   useEffect(() => {
     let active = true;
@@ -413,6 +413,7 @@ export default function SettingsASRPage() {
               <div className="mt-1">规划预算：ASR {runtime.cuda_overlap.asr_mib} MiB · Demucs {runtime.cuda_overlap.demucs_mib} MiB · VoxCPM2 {runtime.cuda_overlap.voxcpm_mib} MiB · 安全余量 {runtime.cuda_overlap.reserve_mib} MiB</div>
               <div className="mt-1">预算为准入规划，并非 CUDA 硬显存分区。</div>
             </div> : null}
+            {runtime.cuda_idle_seconds ? <div className="mt-2 text-xs text-slate-600">CUDA 模型空闲保留 {runtime.cuda_idle_seconds}s</div> : null}
             {runtime.cuda_adaptive ? <div className="mt-3 rounded border p-3 text-xs text-slate-600">
               <div className="font-medium">ASR 自适应突发：{runtime.cuda_adaptive.enabled ? "实验模式" : "关闭"}</div>
               <div className="mt-1">每组最多 {runtime.cuda_adaptive.max_windows} 个窗口 · {runtime.cuda_adaptive.budget_ms/1000}s 软预算 · 安全边界等待 {runtime.cuda_adaptive.drain_ms/1000}s · 配音冷却 {runtime.cuda_adaptive.cooldown_ms/1000}s</div>

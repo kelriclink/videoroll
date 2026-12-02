@@ -437,6 +437,10 @@ pub(crate) async fn resident_snapshot()->(Value,Value){
     };
     (ov,cuda)
 }
+pub(crate) fn cuda_idle_seconds()->u64{
+    std::env::var("VIDEOROLL_V2_CUDA_ASR_IDLE_SECONDS").ok()
+        .and_then(|v|v.parse::<u64>().ok()).unwrap_or(300).clamp(30,900)
+}
 async fn invoke_cuda(request:&Value,timeout:Duration)->AppResult<Value>{
     let executable=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")?;
     let runtime=native_runtime_root("VIDEOROLL_V2_YOUDUB_RUNTIME","/DATA/videoroll-rust-youdub")?;
@@ -461,7 +465,8 @@ async fn invoke_cuda(request:&Value,timeout:Duration)->AppResult<Value>{
         let generation=NEXT_ID.fetch_add(1,Ordering::Relaxed);
         session.idle_generation=generation;
         session.idle_task=Some(tokio::spawn(async move{
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            let seconds=cuda_idle_seconds();
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
             let mut pool=CUDA_SESSION.lock().await;
             if pool.as_ref().is_some_and(|s|s.idle_generation==generation){
                 if let Some(mut s)=pool.take(){let _=s.child.kill().await;}

@@ -1021,6 +1021,15 @@ fn render_gpu_requested(
 ) -> bool {
     profile_explicit || (device_available && auto_enabled)
 }
+// Estimate from the actual source, not the video's duration alone.
+pub(crate) fn estimated_render_seconds(probe:&Value,profile:&RenderProfile)->f64{
+    let duration=probe["format"]["duration"].as_str().and_then(|s|s.parse::<f64>().ok()).filter(|n|n.is_finite()&&*n>0.).unwrap_or(1800.);
+    let stream=probe["streams"].as_array().and_then(|v|v.iter().find(|s|s["codec_type"]=="video"));
+    let pixels=stream.map(|s|s["width"].as_f64().unwrap_or(1920.)*s["height"].as_f64().unwrap_or(1080.)).unwrap_or(1920.*1080.);
+    let fps=stream.and_then(|s|s["avg_frame_rate"].as_str()).and_then(|s|{let (a,b)=s.split_once('/')?;Some(a.parse::<f64>().ok()?/b.parse::<f64>().ok()?)}).filter(|n|n.is_finite()&&*n>0.).unwrap_or(30.);
+    let codec=if profile.video_codec.to_ascii_lowercase().contains("av1"){1.0}else{0.8};
+    (duration/2.5*(pixels/(1920.*1080.)).clamp(0.25,16.)*(fps/30.).clamp(0.5,4.)*codec).clamp(1.,86400.)
+}
 pub async fn transcode(
     config: &Config,
     source: &Path,
@@ -1042,15 +1051,16 @@ pub async fn transcode(
     if gpu_requested {
         if let Some(device) = device.as_deref() {
             // P1, P2 and local re-render all enter the same physical-device lane.
+            let probe_started=Instant::now();
+            let probe=probe_video(&config.ffprobe_binary,source).await?;
+            let probe_seconds=probe_started.elapsed().as_secs_f64();
+            let estimate=estimated_render_seconds(&probe,profile);
             let wait_started=Instant::now();
             if let Ok(t)=RENDER_TELEMETRY.try_with(|t|RenderTelemetryOwned{db:t.db.clone(),job_id:t.job_id,lease_token:t.lease_token,duration:t.duration}){
                 write_render_progress(&t,0,0.0,0.0,0.0,"waiting_hardware_render").await;
             }
-            let _lane=super::hardware_admission::acquire(&config.storage_root,device,super::hardware_admission::Lane::Render).await?;
+            let _lane=super::hardware_admission::acquire_render(&config.storage_root,device,estimate).await?;
             admission_wait_seconds=wait_started.elapsed().as_secs_f64();
-            let probe_started=Instant::now();
-            let probe=probe_video(&config.ffprobe_binary,source).await?;
-            let probe_seconds=probe_started.elapsed().as_secs_f64();
             let target=adaptive_av1_bitrate(profile,&probe);
             let mut result=render_intel_gpu(config, source, output, subtitles, profile, device,&probe,target).await;
             if target.is_some() && result.is_err() {
@@ -1068,6 +1078,8 @@ pub async fn transcode(
                     metrics["gpu_auto_enabled"] = json!(render_gpu_auto_enabled());
                     metrics["input_probe_seconds"]=json!(probe_seconds);
                     metrics["hardware_admission_wait_seconds"]=json!(admission_wait_seconds);
+                    metrics["estimated_render_seconds"]=json!(estimate);
+                    metrics["hardware_queue_policy"]=json!("bounded_cost_with_aging");
                     let wall=transcode_started.elapsed().as_secs_f64();
                     metrics["transcode_seconds"]=json!((wall-admission_wait_seconds).max(0.0));
                     metrics["transcode_wall_seconds"]=json!(wall);

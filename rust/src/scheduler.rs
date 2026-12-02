@@ -1371,17 +1371,18 @@ impl Scheduler {
                 WHERE w.state='running' AND t.runtime_owner='rust' AND t.status <> 'canceled'::task_status
                   AND ($4::uuid IS NULL OR (j.task_id=$4 AND j.workflow_id=$5))
                   AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=j.generation AND j.attempts<j.max_attempts
-                  AND (j.stage<>'dubbing' OR NOT COALESCE(
+                  AND (j.stage<>'dubbing' OR j.result->'local_render_ready'='true'::jsonb OR NOT COALESCE(
                     CASE WHEN jsonb_typeof(w.configuration#>'{dubbing,enabled}')='boolean' THEN (w.configuration#>>'{dubbing,enabled}')::boolean END,
                     CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN (w.configuration->>'auto_dub_p2')::boolean END,
                     (SELECT value_json->'auto_dub_p2'='true'::jsonb FROM app_settings WHERE key='subtitle.auto_profile'),false)
                     OR EXISTS(SELECT 1 FROM vr2_jobs sj WHERE sj.workflow_id=w.id AND sj.stage='subtitle' AND sj.state='succeeded' AND sj.result->'no_speech'='true'::jsonb)
                     OR (
-                      (SELECT count(*) FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id AND dw.generation=dj.generation)<($10::bigint+$12::bigint)
+                      (SELECT count(*) FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id AND dw.generation=dj.generation AND NOT COALESCE(dj.result->'local_render_ready'='true'::jsonb,false))<($10::bigint+$12::bigint)
                       AND (SELECT count(*) FROM vr2_jobs dj JOIN vr2_workflows dw ON dw.id=dj.workflow_id WHERE dj.stage='dubbing' AND dj.state='running' AND dj.lease_until>now() AND dw.state='running' AND dj.id<>j.id AND dw.generation=dj.generation
+                        AND NOT COALESCE(dj.result->'local_render_ready'='true'::jsonb,false)
                         AND NOT ($12::bigint>0 AND COALESCE(dj.result->'dubbing_cpu_ready'='true'::jsonb,false)))<$10::bigint
                     ))
-                  AND (j.stage<>'dubbing' OR $10::bigint<2
+                  AND (j.stage<>'dubbing' OR j.result->'local_render_ready'='true'::jsonb OR $10::bigint<2
                     OR (media.duration_ms>0 AND media.duration_ms<=$11::bigint)
                     OR NOT EXISTS (
                         SELECT 1 FROM vr2_jobs lj JOIN vr2_workflows lw ON lw.id=lj.workflow_id
@@ -1395,6 +1396,7 @@ impl Scheduler {
                           AND lj.lease_until>clock_timestamp() AND lw.state='running'
                           AND lw.generation=lj.generation AND lt.runtime_owner='rust'
                           AND lt.status<>'canceled'::task_status
+                          AND NOT COALESCE(lj.result->'local_render_ready'='true'::jsonb,false)
                           AND NOT ($12::bigint>0 AND COALESCE(lj.result->'dubbing_cpu_ready'='true'::jsonb,false))
                           AND (lm.duration_ms IS NULL OR lm.duration_ms<=0 OR lm.duration_ms>$11::bigint)
                     ))
@@ -1422,6 +1424,19 @@ impl Scheduler {
                           AND op.status='processing' AND op.lease_until>now())
                     ) < $3
                   )
+                  -- Ready local P2 continuations share the same renderer
+                  -- admission count as P1; no native dubbing slot is held.
+                  AND (NOT (j.stage='render' OR (j.stage='dubbing' AND COALESCE(j.result->'local_render_ready'='true'::jsonb,false))) OR
+                    (SELECT count(*) FROM vr2_jobs x JOIN vr2_workflows f ON f.id=x.workflow_id
+                      WHERE x.id<>j.id AND x.state='running' AND x.lease_until>clock_timestamp()
+                      AND f.state='running' AND f.generation=x.generation
+                      AND (x.stage='render' OR (x.stage='dubbing' AND x.result->'local_render_ready'='true'::jsonb)))<$8::bigint)
+                  -- Bound disk backlog of ready audio artifacts without
+                  -- forcing a renderer to occupy a native dubbing slot.
+                  AND (j.stage<>'dubbing' OR j.result->'local_render_ready'='true'::jsonb OR
+                    (SELECT count(*) FROM vr2_jobs x JOIN vr2_workflows f ON f.id=x.workflow_id
+                     WHERE x.stage='dubbing' AND x.id<>j.id AND x.state IN ('pending','running')
+                      AND f.state='running' AND f.generation=x.generation AND x.result->'local_render_ready'='true'::jsonb)<GREATEST(4,$8::bigint*2))
                   AND (j.stage NOT IN ('subtitle','render','publish') OR
                     (SELECT count(*) FROM vr2_jobs x
                      JOIN vr2_workflows f ON f.id=x.workflow_id
@@ -1435,7 +1450,12 @@ impl Scheduler {
                 -- A bounded duration penalty favors shorter pending dubbing jobs;
                 -- it cannot indefinitely defer long jobs or preempt a live run.
                 ORDER BY t.priority DESC,
-                  j.available_at + CASE WHEN j.stage='dubbing' THEN
+                  j.available_at + CASE WHEN j.stage='render' OR (j.stage='dubbing' AND j.result->'local_render_ready'='true'::jsonb) THEN
+                    LEAST(interval '20 minutes',GREATEST(interval '0 seconds',
+                      COALESCE(CASE WHEN jsonb_typeof(j.result->'estimated_render_seconds')='number' THEN (j.result->>'estimated_render_seconds')::double precision END,
+                         COALESCE(NULLIF(media.duration_ms,0),$11::bigint)::double precision/2500.0)
+                      * interval '1 second'))
+                    WHEN j.stage='dubbing' THEN
                     LEAST(interval '30 minutes', GREATEST(interval '0 seconds',
                       COALESCE(NULLIF(media.duration_ms,0),$11::bigint)::double precision
                       * interval '1 millisecond'))
@@ -1445,7 +1465,8 @@ impl Scheduler {
             ) UPDATE vr2_jobs j SET state='running',lease_token=$1,
                 lease_until=clock_timestamp()+($2 * interval '1 second'),
                 attempts=attempts+1,started_at=COALESCE(started_at,now()),
-                result=CASE WHEN j.stage='dubbing' THEN COALESCE(j.result,'{}'::jsonb)-'dubbing_progress'-'dubbing_cpu_ready'-'render_progress'
+                result=CASE WHEN j.stage='dubbing' AND j.result->'local_render_ready'='true'::jsonb THEN COALESCE(j.result,'{}'::jsonb)-'render_progress'
+                            WHEN j.stage='dubbing' THEN COALESCE(j.result,'{}'::jsonb)-'dubbing_progress'-'dubbing_cpu_ready'-'render_progress'
                             WHEN j.stage='render' THEN COALESCE(j.result,'{}'::jsonb)-'render_progress' ELSE j.result END,
                 updated_at=now() FROM next WHERE j.id=next.id
                 RETURNING j.id,j.workflow_id,j.task_id,j.stage,j.generation,j.operation_key,
@@ -1585,6 +1606,24 @@ impl Scheduler {
                     json!({"ticket":ticket}),
                 )
                 .await?;
+            }
+            StageOutcome::LocalRenderReady { estimated_seconds } => {
+                if item.stage!=Stage::Dubbing || !allow_awaiting{return Err(AppError::Conflict("local render handoff requires an owned dubbing job".into()));}
+                let changed=sqlx::query("UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL,
+                    attempt_count=GREATEST(0,attempt_count-1),available_at=now(),
+                    result_json=COALESCE(j.result_json,'{}'::jsonb)||jsonb_build_object('local_render_ready',true,'estimated_render_seconds',$2::bigint,'local_render_ready_at',now()),
+                    updated_at=now() FROM pipeline_runs w,tasks t
+                    WHERE j.id=$1 AND j.status='running' AND j.lease_token=$3 AND j.lease_until>clock_timestamp()
+                    AND j.runtime_engine='rust-v2' AND j.stage='dubbing' AND j.workflow_id=$4 AND j.task_id=$5 AND j.generation=$6
+                    AND NOT COALESCE(j.result_json->'local_render_ready'='true'::jsonb,false)
+                    AND w.id=j.workflow_id AND w.task_id=j.task_id AND w.generation=j.generation AND w.engine='rust-v2' AND w.state='running'
+                    AND (w.current_stage='dubbing' OR w.request_json->'parallel_youdub'='true'::jsonb)
+                    AND t.id=j.task_id AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status")
+                    .bind(item.id).bind(estimated_seconds.clamp(1,86400) as i64).bind(item.lease_token)
+                    .bind(item.workflow_id).bind(item.task_id).bind(item.generation)
+                    .execute(&mut *tx).await?.rows_affected();
+                if changed!=1{return Err(AppError::Conflict("local render handoff lost lease".into()));}
+                Self::event(&mut tx,item.workflow_id,Some(item.id),"job.local_render_ready",json!({"estimated_seconds":estimated_seconds})).await?;
             }
             completed @ (StageOutcome::Completed { .. } | StageOutcome::Skipped { .. }) => {
                 Self::settle_locked(&mut tx, item, completed.result_payload()).await?;
@@ -2570,6 +2609,63 @@ mod tests {
             sqlx::query("UPDATE vr2_jobs SET state='failed',lease_token=NULL,lease_until=NULL WHERE id=$1").bind(a.id).execute(&db.pool).await.unwrap();
             assert_eq!(scheduler.claim_scoped(Some(long_b)).await.unwrap().unwrap().task_id,long_b.0);
         }
+    }
+    #[tokio::test]
+    async fn unified_render_admission_real_postgres(){
+        let Ok(url)=std::env::var("VIDEOROLL_TEST_RENDER_LANES_DB_URL") else{return};
+        let parsed=reqwest::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+        assert_eq!(parsed.path(),"/videoroll_test");
+        assert_eq!(std::env::var("VIDEOROLL_V2_RENDER_SLOTS").as_deref(),Ok("1"));
+        assert_eq!(std::env::var("VIDEOROLL_V2_DUBBING_SLOTS").as_deref(),Ok("1"));
+        let db=Database::connect(&url).await.unwrap();
+        sqlx::raw_sql(include_str!("../tests/bootstrap_legacy_for_integration.sql")).execute(&db.pool).await.unwrap();
+        db.migrate().await.unwrap();
+        let scheduler=Scheduler::new(db.clone(),Duration::from_secs(300));
+        async fn fixture(db:&Database,stage:Stage)->(Uuid,Uuid){
+            let task=Uuid::new_v4();
+            let flow=Uuid::new_v4();
+            sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,priority,retry_count) VALUES($1,'local','own','published','rust',0,0)").bind(task).execute(&db.pool).await.unwrap();
+            sqlx::query("INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration) VALUES($1,$2,1,'running',$3,$4)")
+                .bind(flow).bind(task).bind(stage.as_str()).bind(json!({"auto_dub_p2":true})).execute(&db.pool).await.unwrap();
+            let mut tx=db.pool.begin().await.unwrap();
+            Scheduler::insert_job(&mut tx,flow,task,1,stage).await.unwrap();
+            tx.commit().await.unwrap();
+            (task,flow)
+        }
+        let p1=fixture(&db,Stage::Render).await;
+        let p1b=fixture(&db,Stage::Render).await;
+        let p2=fixture(&db,Stage::Dubbing).await;
+        let p2b=fixture(&db,Stage::Dubbing).await;
+        let first=scheduler.claim_scoped(Some(p1)).await.unwrap().unwrap();
+        let d=scheduler.claim_scoped(Some(p2)).await.unwrap().unwrap();
+        assert!(scheduler.claim_scoped(Some(p2b)).await.unwrap().is_none());
+        scheduler.complete(&d,StageOutcome::LocalRenderReady{estimated_seconds:60}).await.unwrap();
+        let (status,attempts,ready):(String,i32,bool)=sqlx::query_as("SELECT state,attempts,result->'local_render_ready'='true'::jsonb FROM vr2_jobs WHERE id=$1")
+            .bind(d.id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!((status,attempts,ready),("pending".into(),d.attempts-1,true));
+        // P1 occupies the shared renderer; P2 cannot claim a renderer,
+        // but its old native dubbing capacity is immediately available.
+        assert!(scheduler.claim_scoped(Some(p2)).await.unwrap().is_none());
+        let native=scheduler.claim_scoped(Some(p2b)).await.unwrap().unwrap();
+        assert_eq!(native.stage,Stage::Dubbing);
+        sqlx::query("UPDATE vr2_jobs SET state='failed',lease_token=NULL,lease_until=NULL WHERE id=$1").bind(first.id).execute(&db.pool).await.unwrap();
+        let encode=scheduler.claim_scoped(Some(p2)).await.unwrap().unwrap();
+        assert_eq!(encode.id,d.id);
+        assert_ne!(encode.lease_token,d.lease_token);
+        assert_eq!(encode.attempts,d.attempts);
+        assert!(scheduler.claim_scoped(Some(p1b)).await.unwrap().is_none());
+        scheduler.suspend_claim(&encode).await.unwrap();
+        let ready:bool=sqlx::query_scalar("SELECT result->'local_render_ready'='true'::jsonb FROM vr2_jobs WHERE id=$1").bind(encode.id).fetch_one(&db.pool).await.unwrap();
+        assert!(ready,"pause must preserve the native completion marker");
+        let retry=scheduler.claim_scoped(Some(p2)).await.unwrap().unwrap();
+        assert_eq!(retry.id,d.id);
+        assert_eq!(retry.attempts,d.attempts);
+        assert!(scheduler.complete(&d,StageOutcome::LocalRenderReady{estimated_seconds:1}).await.is_err());
+        // A continuation cannot enter a second handoff, even with its live lease.
+        assert!(scheduler.complete(&retry,StageOutcome::LocalRenderReady{estimated_seconds:1}).await.is_err());
+        assert!(scheduler.heartbeat(&retry).await.unwrap());
+        println!("PASS durable P2 handoff, same job identity, no retry cost, separate native slot, shared P1/P2 renderer, pause/resume and stale lease");
     }
     // A real PostgreSQL fixture exercises both completion orders, the
     // independent worker leases, asset proof, and the append ledger.

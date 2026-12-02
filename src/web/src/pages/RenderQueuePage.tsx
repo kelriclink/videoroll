@@ -21,8 +21,10 @@ type TaskQueueItem = {
   render_job_id?: string | null;
   progress: number;
   stage_elapsed_seconds: number;
+  local_render_ready?: boolean;
+  estimated_render_seconds?: number | null;
   render_progress?: { operation?: string; progress?: number; fps?: number; speed?: number; eta_seconds?: number | null; observed_at?: string } | null;
-  timing?: { initial_queue_seconds?: number; observed_execution_seconds?: number | null; observed_retry_wait_seconds?: number | null; observed_infrastructure_wait_seconds?: number | null; observed_pause_seconds?: number | null; interrupted_unattributed_seconds?: number | null; partial_history?: boolean };
+  timing?: { initial_queue_seconds?: number; observed_execution_seconds?: number | null; observed_retry_wait_seconds?: number | null; observed_infrastructure_wait_seconds?: number | null; observed_pause_seconds?: number | null; observed_render_queue_seconds?: number | null; interrupted_unattributed_seconds?: number | null; partial_history?: boolean };
   error_message?: string | null;
   created_at: string;
   updated_at: string;
@@ -89,6 +91,7 @@ const BROKER_QUEUE_LABELS: Record<string, string> = {
 
 function renderTelemetryLabel(t: TaskQueueItem): string {
   const r=t.render_progress;
+  if (!r && t.local_render_ready) return "P2 音频完成 · 独立渲染队列" + (t.estimated_render_seconds ? " · 预计编码 " + elapsedLabel(t.estimated_render_seconds) : "");
   if (!r) return "";
   if (r.operation === "waiting_hardware_render") return "等待共享硬件渲染槽";
   return [r.progress!=null?`编码 ${r.progress.toFixed(1)}%`:"",r.fps!=null?`${r.fps.toFixed(1)} FPS`:"",r.speed!=null?`${r.speed.toFixed(2)}x`:"",r.eta_seconds!=null?`预计剩余 ${elapsedLabel(r.eta_seconds)}`:""].filter(Boolean).join(" · ");
@@ -97,7 +100,7 @@ function timingLabel(t: TaskQueueItem): string {
   const s=t.timing;
   if (!s) return "";
   const f=(v:number|null|undefined)=>v==null?"未知":elapsedLabel(v);
-  return `初始排队 ${f(s.initial_queue_seconds)} · 实测执行 ${f(s.observed_execution_seconds)} · 重试等待 ${f(s.observed_retry_wait_seconds)} · 基础设施等待 ${f(s.observed_infrastructure_wait_seconds)} · 暂停 ${f(s.observed_pause_seconds)} · 中断未归因 ${f(s.interrupted_unattributed_seconds)}${s.partial_history?"（历史记录不完整）":""}`;
+  return `初始排队 ${f(s.initial_queue_seconds)} · 实测执行 ${f(s.observed_execution_seconds)} · 重试等待 ${f(s.observed_retry_wait_seconds)} · 基础设施等待 ${f(s.observed_infrastructure_wait_seconds)} · P2 渲染排队 ${f(s.observed_render_queue_seconds)} · 暂停 ${f(s.observed_pause_seconds)} · 中断未归因 ${f(s.interrupted_unattributed_seconds)}${s.partial_history?"（历史记录不完整）":""}`;
 }
 function brokerAgeLabel(seconds: number | null): string {
   if (seconds === null) return "未知";
@@ -330,7 +333,7 @@ export default function RenderQueuePage() {
           <Metric label="等待下载" value={queue?.settings.pending_downloads ?? 0} />
           <button type="button" aria-pressed={dubbingOnly} onClick={toggleDubbing} className={`rounded-lg border p-3 text-left transition-colors ${dubbingOnly ? "border-sky-600 bg-sky-50 dark:bg-sky-950" : "hover:border-sky-500"}`}>
             <Metric label="中文配音（点击查看）" value={queue ? dubbingTasks.length : "—"} />
-            <span className="text-xs text-slate-500">运行 {dubbingTasks.filter(t => t.state === "running").length} / {(queue?.settings.dubbing_slots ?? 1) + (queue?.settings.dubbing_cpu_extra ?? 0)} · GPU 准入 {queue?.settings.dubbing_slots ?? 1} · CPU 额外 {queue?.settings.dubbing_cpu_extra ?? 0} · 等待 {dubbingTasks.filter(t => t.state === "queued").length}</span>
+            <span className="text-xs text-slate-500">配音运行 {dubbingTasks.filter(t => t.state === "running" && !t.local_render_ready).length} / {(queue?.settings.dubbing_slots ?? 1) + (queue?.settings.dubbing_cpu_extra ?? 0)} · GPU 准入 {queue?.settings.dubbing_slots ?? 1} · CPU 额外 {queue?.settings.dubbing_cpu_extra ?? 0} · 等待配音 {dubbingTasks.filter(t => t.state === "queued" && !t.local_render_ready).length} · P2 渲染 {dubbingTasks.filter(t=>t.local_render_ready).length}</span>
           </button>
         </div>
         <div className="mt-5 flex flex-wrap items-end gap-3 border-t border-slate-200 pt-4 text-sm dark:border-slate-800">

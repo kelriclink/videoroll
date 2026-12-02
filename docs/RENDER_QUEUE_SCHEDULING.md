@@ -1,0 +1,134 @@
+# Shared local rendering admission and P2 continuation
+
+## Motivation
+
+The 2026-12-02 seven-video production batch showed mean P1 hardware
+admission wait of 13.65 min versus 6.05 min encoding. P2 averaged 10 min
+hardware wait and 3.46 min encoding. Native audio inference was already
+separate from the A380 physical lock, but the waiting P2 still held a
+dubbing workflow slot.
+
+## Durable handoff
+
+A successful local audio-only YouDub operation now returns
+`StageOutcome::LocalRenderReady`. The existing operation_inbox row is
+returned to pending with a cleared lease, its native task ID and source pin
+unchanged, and its normal handoff claim attempt refunded. The readiness
+marker, estimated render seconds, and handoff timestamp are stored in
+result_json. No extra business table is required.
+
+The handoff must have a current lease, matching workflow/task/generation,
+a live parent, and no prior readiness marker. A second claim of this
+same operation uses the shared render admission count, not the native
+dubbing or extra CPU admission count. It validates the same source pin
+and completed native status and does not start inference or take the
+native GPU slot. Missing or changed inputs fail closed. Pausing releases
+the current lease and preserves readiness; the original render receipt
+and immutable asset proofs govern replay. An already started encode is
+not preempted by arrival of a shorter one. No remote renderer or
+Index-Echo handoff contract is replaced by this path.
+
+The cap is VIDEOROLL_V2_RENDER_SLOTS for admitted P1 and local-ready P2
+operations combined. New dubbing admissions are also throttled when
+there are at least max(4, 2 * render_slots) ready local P2 operations;
+already admitted audio tasks may finish, so this is not a strict
+artifact-count quota.
+
+## Ordering
+
+The durable claimant first considers task priority and then bounded
+age-adjusted estimated cost. P1 jobs without a stored estimate use
+duration as the initial proxy. Ready P2 jobs have an actual media probe
+estimate. Once a GPU encode is admitted, both enter the same per-DRM
+queue with a cost estimate derived from duration, pixel count, frame
+rate and codec. The 1080p30 AV1 reference heuristic is 2.5x realtime,
+with bounded resolution/frame-rate multipliers. It is a heuristic,
+not a measured prediction for every encoder setting.
+
+The device queue ranks tickets by enqueue timestamp + min(estimated
+compute seconds, 1200). The selector lock serializes selection and
+ticket creation. Each pending ticket has an owner flock; cancellation
+removes its ticket and dead processes leave reclaimable tickets. The
+existing exclusive physical render lock remains the final fence.
+Only jobs admitted by the database scheduler can participate in the
+device queue. This is bounded cost-with-aging, not strict global
+shortest-job-first, and not dual-encoder enablement.
+
+## Monitoring and rollback
+
+The task queue includes local_render_ready, estimated_render_seconds,
+and observed_render_queue_seconds. Native dubbing counts exclude ready
+P2 render continuations. Device admission and encoding metrics are still
+reported separately. Successful P2 output cleanup selects the actual
+hard/soft subtitle layout directory after immutable output installation.
+
+No schema migration is needed. An older controller does not interpret
+the new readiness marker as a separate lane; use the normal pause and
+drain procedure for rollback. Existing model inputs and receipts remain
+the authoritative checkpoints.
+
+## Other performance changes
+
+CUDA idle residency defaults to 300 s instead of 60 s, configurable
+with VIDEOROLL_V2_CUDA_ASR_IDLE_SECONDS (30–900 s). The broker status
+and ASR page expose the effective setting. This trades idle VRAM for
+fewer cold loads; it does not make model compute intrinsically faster.
+
+Translation sends authoritative terminology constraints once rather than
+duplicating them inside the reference context, parses the response JSON
+once, and clarifies per-row translation instructions. All existing
+quality, targeted repair, context budgeting and checkpoint checks are
+retained. No measured provider throughput improvement is claimed yet.
+
+Demucs dual-model ensemble execution remains an experimental harness,
+not a production adapter change. It preserves explicit random shift
+draws, per-model weighting and accumulation order, and bounds concurrent
+models to two. Run a GPU comparison only with an isolated idle GPU.
+Do not lower SHIFTS or enable concurrent ensemble execution without
+real-model quality and memory validation.
+
+## Reproduction
+
+- Rust: scheduler::tests::unified_render_admission_real_postgres
+  (requires a disposable videoroll_test PostgreSQL instance).
+- Rust: media::hardware_admission::tests.
+- scripts/native/test_p2_local_render_handoff.sh <Rust lib test binary>:
+  isolated database, simulated completed native audio, real local
+  encoder, output replay, soft-subtitle and copy-mode validation.
+- scripts/native/test_asr_broker.py --binary <binary> --idle-test:
+  simulated model processes, real Rust broker and idle timers.
+- scripts/native/test_demucs_ensemble.py: tiny deterministic model bag
+  regression; scripts/native/benchmark_demucs_ensemble.py: real GPU
+  experimental comparison, refuses occupied accelerators.
+
+
+## Qualification on 2026-12-02
+
+- Full Rust test harness: 329 passed (environment-gated integrations
+  separately executed). Real PostgreSQL shared renderer and handoff
+  tests passed, including duplicate handoff rejection and stale leases.
+- Isolated real A380 local P2 test with a completed-audio fixture:
+  9 s source, 4.108 s transcode, 0.023 s device wait; AV1 video,
+  AAC 48 kHz stereo, soft-subtitle and copy paths, replay and single
+  native create confirmed. No model inference was repeated.
+- Translation database/HTTP recovery plus context and quality tests:
+  10 passed. No live provider speed claim.
+- Compiled broker with simulated model processes: default 300 s
+  retains the identical resident PID after 65 s; configured 30 s
+  expires correctly and a new request resets the eviction timer.
+- Production web build and targeted lint passed.
+- Demucs first real dual-model experiment failed output tolerance.
+  Investigation found zero-valued sinusoidal position shifts consume
+  Python random draws in every forward. The experimental planner now
+  reproduces that interleaved draw sequence, rejects unsupported
+  random positional shifts and sparse attention, and passes a dedicated
+  position-dependent test.
+- Repeated 30 s htdemucs_ft isolated GPU A/B, SHIFTS=3, four models,
+  two streams: original 10.346/10.255 s, parallel 6.680/6.640 s.
+  Mean elapsed 10.300 vs 6.660 s (35.3% reduction). Both trials
+  bitwise identical. Maximum PyTorch allocated peaks 652.3 vs
+  1058.0 MiB; these are allocator values, not whole-card VRAM.
+  Evidence /DATA/youdub-runtime/demucs-ensemble-20261202-2235/results.json.
+  The ensemble prototype remains disconnected from production. Long
+  600 s chunks, cooperative GPU leases, cancellation, and concurrent
+  ASR/TTS memory/throughput still require qualification.

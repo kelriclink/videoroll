@@ -255,6 +255,8 @@ async fn queue_get(
         let v_id: Option<Uuid> = row.try_get("v_id")?;
         let mut dubbing_progress:Option<Value>=None;
         let mut render_progress:Option<Value>=None;
+        let mut local_render_ready=false;
+        let mut estimated_render_seconds=None::<u64>;
         if v_id.is_some() {
             let v_stage: String = row.try_get("v_stage")?;
             let v_state: String = row.try_get("v_state")?;
@@ -292,6 +294,8 @@ async fn queue_get(
             }
             if matches!(stage.as_str(),"dubbing"|"waiting_dubbing") {
                 let result:Option<Value>=row.try_get("v_result")?;
+                local_render_ready=result.as_ref().is_some_and(|v|v["local_render_ready"]==true);
+                estimated_render_seconds=result.as_ref().and_then(|v|v["estimated_render_seconds"].as_u64());
                 render_progress=result.as_ref().and_then(|v|v.get("render_progress").cloned());
                 dubbing_progress=result.and_then(|v|v.get("dubbing_progress").cloned());
                 progress=if stage=="dubbing"{dubbing_progress.as_ref().and_then(|v|v["progress"].as_i64()).unwrap_or(0).clamp(0,99) as i32}else{0};
@@ -377,6 +381,7 @@ async fn queue_get(
            "task_id":task_id,"state":state,"stage":stage,
            "task_status":row.try_get::<String,_>("task_status")?,"task_title":row.try_get::<Option<String>,_>("task_title")?,
            "dubbing_progress":dubbing_progress,"render_progress":render_progress,"native_job_id":v_id,
+           "local_render_ready":local_render_ready,"estimated_render_seconds":estimated_render_seconds,
            "priority":priority,"subtitle_job_id":subtitle_id,
            "render_job_id":render_id,"progress":progress.clamp(0,100),
            "stage_elapsed_seconds":secs_since(since,now),
@@ -410,6 +415,8 @@ async fn queue_get(
         'progress',CASE WHEN jsonb_typeof(j.result#>'{dubbing_progress,progress}')='number' THEN LEAST(99,GREATEST(0,(j.result#>>'{dubbing_progress,progress}')::int)) ELSE 0 END,
         'attempt',j.attempts,'max_attempts',j.max_attempts,
         'dubbing_progress',j.result->'dubbing_progress','render_progress',j.result->'render_progress',
+        'local_render_ready',COALESCE(j.result->'local_render_ready'='true'::jsonb,false),
+        'estimated_render_seconds',j.result->'estimated_render_seconds',
         'stage_elapsed_seconds',GREATEST(0,EXTRACT(EPOCH FROM now()-j.created_at)::bigint),
         'error_message',j.last_error,'created_at',j.created_at,'updated_at',j.updated_at)
         FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
@@ -426,14 +433,15 @@ async fn queue_get(
     let timing=sqlx::query_as::<_,(Uuid,Value)>(r#"WITH events AS (
         SELECT e.job_id,e.kind,e.created_at,e.details,
           lead(e.kind) OVER part AS next_kind,lead(e.created_at) OVER part AS next_at,lead(e.details) OVER part AS next_details
-        FROM workflow_events e WHERE e.workflow_id IN (SELECT workflow_id FROM vr2_jobs WHERE id=ANY($1)) AND e.job_id=ANY($1) AND e.kind IN ('job.claimed','job.succeeded','job.failed_attempt','job.global_paused','job.infrastructure_deferred','job.awaiting','job.operator_recovered','job.reboot_recovered')
+        FROM workflow_events e WHERE e.workflow_id IN (SELECT workflow_id FROM vr2_jobs WHERE id=ANY($1)) AND e.job_id=ANY($1) AND e.kind IN ('job.claimed','job.succeeded','job.failed_attempt','job.global_paused','job.infrastructure_deferred','job.local_render_ready','job.awaiting','job.operator_recovered','job.reboot_recovered')
         WINDOW part AS(PARTITION BY e.job_id ORDER BY e.created_at,e.id)
       ), observed AS (
         SELECT job_id,min(created_at) FILTER(WHERE kind='job.claimed') AS first_claim,
-          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.claimed' AND (next_kind IN ('job.succeeded','job.failed_attempt','job.global_paused','job.infrastructure_deferred','job.awaiting') OR next_kind IS NULL) AND COALESCE(next_details->>'reason','')<>'lease_attempt_budget_exhausted') AS execution,
+          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.claimed' AND (next_kind IN ('job.succeeded','job.failed_attempt','job.global_paused','job.infrastructure_deferred','job.local_render_ready','job.awaiting') OR next_kind IS NULL) AND COALESCE(next_details->>'reason','')<>'lease_attempt_budget_exhausted') AS execution,
           sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.failed_attempt' AND details->>'state'='pending') AS retry_wait,
           sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.infrastructure_deferred') AS infrastructure_wait,
           sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.global_paused') AS pause_wait,
+          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.local_render_ready') AS render_wait,
           sum(extract(epoch from next_at-created_at)) FILTER(WHERE kind='job.claimed' AND (next_kind IN ('job.claimed','job.reboot_recovered') OR next_details->>'reason'='lease_attempt_budget_exhausted')) AS interrupted_unknown,
           count(*) FILTER(WHERE kind='job.claimed') AS claims
         FROM events GROUP BY job_id
@@ -444,6 +452,7 @@ async fn queue_get(
         'observed_retry_wait_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.retry_wait,0)::bigint END,
         'observed_infrastructure_wait_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.infrastructure_wait,0)::bigint END,
         'observed_pause_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.pause_wait,0)::bigint END,
+        'observed_render_queue_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.render_wait,0)::bigint END,
         'interrupted_unattributed_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.interrupted_unknown,0)::bigint END,
         'partial_history',o.first_claim IS NULL OR j.started_at<o.first_claim-interval '1 second')
       FROM vr2_jobs j LEFT JOIN observed o ON o.job_id=j.id WHERE j.id=ANY($1)"#)
