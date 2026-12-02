@@ -81,29 +81,49 @@ def synthesize(net,items,steps=10,cfg=2.0):
             h=enc[idx,positions-1]
             res,kv=net.residual_lm(inputs_embeds=net.fusion_concat_proj(torch.cat((enc,am.unsqueeze(-1)*fe),dim=-1)),is_causal=True);net.residual_lm.kv_cache.fill_caches(kv);del kv
             rh=res[idx,positions-1];prefix=feat[idx,positions-1]
-            seq=[]; done=torch.zeros(b,dtype=torch.bool,device=net.device)
+            # Output history is indexed by the original row, never by the compacted
+            # GPU lane. Each completed lane is retired before the next LM/DiT call.
+            history=feat.new_empty((b,max(caps),net.patch_size,net.audio_vae.latent_dim))
+            active=idx
             counts=torch.zeros(b,dtype=torch.long,device=net.device)
             limits=torch.tensor(caps,device=net.device)
             slots=torch.arange(capacity,device=net.device)[None,None,None,:]
+            row_steps=0
+            compactions=0
             for i in range(max(caps)):
+                row_steps+=active.numel()
                 pred=net.feat_decoder(mu=torch.cat((net.lm_to_dit_proj(h),net.res_to_dit_proj(rh)),dim=-1),patch_size=net.patch_size,cond=prefix.transpose(1,2).contiguous(),n_timesteps=steps,cfg_value=cfg).transpose(1,2)
-                seq.append(pred.unsqueeze(1));prefix=pred
-                emb=net.enc_to_lm_proj(net.feat_encoder(pred.unsqueeze(1)))[:,0,:]
-                stop=(net.stop_head(net.stop_actn(net.stop_proj(h))).argmax(dim=-1)==1) if i>2 else torch.zeros_like(done)
+                history[:,i].index_copy_(0,active,pred)
+                stop=(net.stop_head(net.stop_actn(net.stop_proj(h))).argmax(dim=-1)==1) if i>2 else torch.zeros_like(limits,dtype=torch.bool)
                 stop=stop|((i+1)>=limits)
-                counts=torch.where(stop&~done,i+1,counts);done=done|stop
-                if bool(done.all()): break
-                # Finished rows keep a safe position and are ignored on decode.
-                pos=torch.minimum(positions+i,positions+limits-1)
+                # A nonzero produces the one host-visible size needed for compaction.
+                keep=(~stop).nonzero(as_tuple=True)[0]
+                if keep.numel()!=active.numel():
+                    counts.index_copy_(0,active,torch.where(stop,i+1,0).to(counts.dtype))
+                    if not keep.numel(): break
+                    compactions+=1
+                    for lm in lm_pair:
+                        # StaticKVCache layout: [K/V, layers, batch, heads, length, dim].
+                        lm.kv_cache.kv_cache=lm.kv_cache.kv_cache.index_select(2,keep)
+                    active=active.index_select(0,keep)
+                    positions=positions.index_select(0,keep)
+                    limits=limits.index_select(0,keep)
+                    pred=pred.index_select(0,keep)
+                prefix=pred
+                emb=net.enc_to_lm_proj(net.feat_encoder(pred.unsqueeze(1)))[:,0,:]
+                pos=positions+i
                 mask=slots<=pos[:,None,None,None]
                 h=net.fsq_layer(_step(net.base_lm,emb,pos,mask))
                 rh=_step(net.residual_lm,net.fusion_concat_proj(torch.cat((h,emb),dim=-1)),pos,mask)
-            seq=torch.cat(seq,dim=1);out=[]
+            # Retired rows retain their own frame count and are decoded separately.
+            fixed_steps=b*(i+1)
+            print(f"VideoRoll TTS compact lanes={b} steps={i+1} row_steps={row_steps}/{fixed_steps} retired={b} compactions={compactions}",flush=True)
+            out=[]
             for j,k in enumerate(counts.cpu().tolist()):
                 if k<=0 or k>=rows[j][4]*6:
                     out.append((None,"badcase length"));continue
                 try:
-                    wav=net.audio_vae.decode(rearrange(seq[j:j+1,:k],"b t p d -> b d (t p)").float()).squeeze().cpu().numpy().reshape(-1)
+                    wav=net.audio_vae.decode(rearrange(history[j:j+1,:k],"b t p d -> b d (t p)").float()).squeeze().cpu().numpy().reshape(-1)
                     out.append((wav,None) if valid(wav) else (None,"invalid waveform"))
                 except (RuntimeError,ValueError) as e:
                     out.append((None,str(e)))
