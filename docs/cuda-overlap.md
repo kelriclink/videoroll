@@ -190,3 +190,41 @@ and per-stem error. It supports audio excerpts up to 600 seconds. The attempt
 on 2026-12-02 was skipped because production still held the GPU lock, so real
 model output equivalence, fine-grained gate overhead and long-load ASR latency
 remain unverified. Do not enable the experimental profile on that basis alone.
+
+
+## Production qualification (2026-12-02)
+
+The real V100 acceptance harness scripts/native/benchmark_cuda_adaptive.py
+exercised the actual Rust broker and deployed Demucs/VoxCPM2 implementations
+with an isolated socket and compute gates. An exclusive production GPU,
+pipeline and resident-launch fence allowed the verified idle VoxCPM2 resident
+to be released without interrupting the three existing video encoders.
+Test configuration: Large-v3 FP16 beam 1, htdemucs_ft SHIFTS 3,
+VoxCPM2 FP16 batch 32. All source audio fixtures are local to link.
+
+* A/B with 60 s actual stereo input: original 18.246 s; gated 18.187 s;
+  four stems bit-identical; 300 leases; maximum 0.139 s, median 0.00654 s.
+  Single pair, not a statistically significant acceleration result.
+* One real 600 s Demucs block concurrent with four TTS batches and two
+  ASR waves: 235.218 s separation, 2,508 compute leases, maximum 0.517 s,
+  median 0.00988 s, cumulative gate wait 12.781 s. All four stems finite.
+* 128 valid synthesized clips totaling 683.52 s, 114.234 s total batch
+  wall time (overlaps other work). Eight queued ASR requests over repeated
+  120 s windows succeeded and transcript hashes matched warmup.
+* Actual broker requested five priority windows: three granted, two
+  safe parallel fallbacks while TTS held its batch boundary, zero other.
+  Three successful warm burst windows took approximately 2.88, 3.21,
+  2.95 s by adjacent completion times. A cold request after idle eviction
+  took 53.51 s, including concurrent model load/inference and queue time.
+* Sampled GPU maximum 15,195 MiB; minimum reported free 17,300 MiB;
+  no OOM, no errors. Total long-workload wall time 236.03 s.
+
+Evidence: /DATA/youdub-runtime/adaptive-20261202-1851/acceptance.json.
+The harness exited successfully and the accelerator returned to 0 MiB used.
+This qualifies the tested profile for opt-in production activation with
+existing conservative memory gates, bounded priority and exclusive fallback.
+It does not establish a universal throughput gain or a hard VRAM quota;
+larger or different models, nonstandard ASR parameters, and prolonged
+mixed production load still need monitoring. TTS validation checks finite,
+non-silent clips rather than human-perceived quality. Only the 60 s Demucs
+sample is bitwise A/B; the 600 s run checks successful finite output.
