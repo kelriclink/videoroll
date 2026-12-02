@@ -1,411 +1,106 @@
 # VideoRoll
 
-VideoRoll 是一个面向**已获授权视频**的模块化处理、字幕翻译与多平台发布系统。它把视频接入、ASR、RAG/Agent 研究、字幕翻译、渲染、审核、投稿、播控和运维监控放进同一条可恢复、可追踪的流水线。
+VideoRoll 是面向已获授权视频的自动化处理、字幕翻译、中文配音、多平台投稿及播控系统。通过统一 Web 界面管理从视频接入到发布、资源回收的完整工作流，也支持逐阶段人工控制。
 
-当前文档基线：**2026-09-20**。
+**当前文档基线：2026-12-02，main `ccfd926`。** 当前主线采用 Rust 原生业务控制、PostgreSQL 持久化队列和原有 React 界面；Python VideoRoll、Celery、Hatchet 不再是该运行架构的必需调度组件。第三方 Python 推理与浏览器引擎仍按需要保留。
 
-> 只处理你拥有版权、已获授权或明确允许再分发的内容。VideoRoll 不用于绕过平台限制、规避版权控制或批量搬运未授权内容。
+> 仅处理自有版权、已获得授权或明确允许再分发的内容。遵守来源及目标平台的使用规则，不绕过访问或版权限制。
 
-## 核心能力
+## 核心功能
 
-- **视频接入**：YouTube 单条 URL、频道/播放列表源扫描、首页推荐扫描、本地视频上传、Remote API。
-- **ASR**：faster-whisper、OpenVINO GenAI、External Whisper-compatible、Groq Whisper、Cloudflare Workers AI。
-- **Intel GPU**：OpenVINO ASR、Intel GPU 运行诊断，以及通过 /dev/dri 的相关硬件加速路径。
-- **字幕翻译**：OpenAI-compatible / Cerebras-compatible 接口、批次摘要、thinking trace、断点续译。
-- **RAG Agent**：术语发现、字典、Wikipedia、SearXNG、网页抓取、Agent Skills、工具策略、预算/并发/超时/取消。
-- **翻译质量链**：Translation Plan、Translation Memory、术语/数字校验、失败 block 定向修复。
-- **知识库与向量检索**：PostgreSQL + pgvector、Embedding 模型管理、批量重建、向量维度/HNSW 运行诊断。
-- **字幕与渲染**：SRT、ASS、软字幕封装、硬字幕压制、渲染队列。
-- **发布**：Bilibili，以及基于 social-auto-upload 的抖音、小红书、快手投稿。
-- **播控**：集成 ffplayout，同源访问 /playout/，成品可直接加入播控媒体库。
-- **运维**：AI Token/成本/错误统计、统一告警、系统资源、任务队列、Agent trace、发布状态与恢复。
-- **可靠性**：durable outbox/inbox、幂等 operation key、lease/heartbeat、任务 stop/resume、translation checkpoint。
-- **实时 UI**：WebSocket 推送增量状态；PostgreSQL 始终是最终状态源。
+| 模块 | 能力 |
+|---|---|
+| 视频接入 | YouTube URL、频道/播放列表订阅、首页推荐扫描、自动模式、本地上传、Remote API；独立 yt-dlp 下载 |
+| 字幕识别 | Rust 原生 OpenVINO Whisper / Silero VAD、外部 Whisper 兼容及云端提供方；分段识别、检查点及质量诊断 |
+| 翻译 | 模型提供方管理、Index-Translate、OpenAI 兼容接口、视频与场景摘要、并行翻译、术语和数字校验、断点续译 |
+| RAG / Agent | 词典、知识库、pgvector、Embedding、术语研究、网页/搜索/Wikipedia 工具、结构化 Translation Plan 与 Translation Memory |
+| 中文配音 | YouDub（VoxCPM2 + Demucs），直接使用 VideoRoll 中文译稿，音频分离、语音生成、对齐混音、分阶段持久恢复；独立配音队列 |
+| 视频渲染 | SRT / ASS、动态 ASS、横竖屏排版、硬字幕、软字幕 MKV、H.264/HEVC/AV1、Intel VAAPI 与远程 Render Worker |
+| B 站投稿 | 账号与 Cookie 管理、封面/标题/简介/分区、AI 审核及活动匹配、双 P 合并与 P2 追加、独立原生字幕同步 |
+| 其他平台 | Rust 管理 SAU 登录、账号检查和投稿任务，保留 social-auto-upload 浏览器引擎，支持其对应平台 |
+| 播控 | 集成 ffplayout，成品媒体导入及播控管理 |
+| 运维 | PostgreSQL 队列健康、阶段状态、进度与耗时、资源/GPU、AI 用量、告警、手动暂停和重复错误自动暂停、重试与恢复 |
 
-## 处理链
+完整功能与实现边界：[功能手册](docs/FEATURES.md)。近期技术改造与性能优化：[优化记录](docs/OPTIMIZATIONS.md)。
+
+## 工作流
 
 ```text
-YouTube / Local upload / Remote API
-                 │
-                 ▼
-            Orchestrator
-                 │
-        ┌────────┴────────┐
-        │                 │
-        ▼                 ▼
-  youtube-ingest     subtitle-service
-                          │
-                          ▼
-                         ASR
-                          │
-                          ▼
-              RAG / Agent research
-                          │
-                          ▼
-                 Translation Plan
-                          │
-             ┌────────────┴────────────┐
-             │                         │
-             ▼                         ▼
-      Translation Memory         RAG knowledge
-             │                         │
-             └────────────┬────────────┘
-                          ▼
-                    Draft translation
-                          │
-                          ▼
-             Term / Number validation
-                          │
-                 failed blocks only
-                          ▼
-                    Targeted repair
-                          │
-                          ▼
-                  SRT / ASS / Render
-                          │
-                  ┌───────┴────────┐
-                  ▼                ▼
-             Publish batch     ffplayout
+YouTube / 本地上传 / Remote API
+                 |
+          Rust 接入与持久调度
+                 |
+              下载/导入
+                 |
+          ASR → RAG/翻译 → 字幕
+                 |
+           +-----+----------------------+
+           |                            |
+       P1 字幕渲染              YouDub 中文配音（可选）
+           |                 分离 → TTS → 对齐/混音
+           |                            |
+           |                        P2 渲染
+           +-------------+--------------+
+                         |
+                 审核与投稿协调
+             P1/P2 合并或先 P1 后追加 P2
+                         |
+               独立字幕同步 / 资源回收
 ```
 
-## 运行架构
+P1 与 P2 可独立推进，P2 配音使用已有中文译稿，不要求先完成 P1 投稿；是否合并取决于稿件状态和配置。外部投稿回执不确定时不盲目重发。单个阶段失败不等同于整条流水线必须重做。
 
-生产 Compose 当前包含 **15 个服务**：
+## 当前架构
 
-| 类别 | 服务 |
+| 层 | 组件 |
 |---|---|
-| Web / API | `web`, `orchestrator` |
-| 字幕 | `subtitle-service`, `subtitle-worker`, `subtitle-control-worker` |
-| 接入 | `youtube-ingest` |
-| Bilibili | `bilibili-publisher`, `publish-worker` |
-| 社交平台 | `social-publisher-api`, `social-publisher-worker`, `social-publisher-scheduler` |
-| 可靠性 | `outbox-dispatcher`, `redis` |
-| 外网出口 | `egress-gateway` |
-| 播控 | `ffplayout` |
+| API、业务与调度 | Rust 2024、Axum、Tokio、SQLx |
+| 持久化 | PostgreSQL、pgvector、任务/工作流/作业/回执、租约与幂等操作 |
+| 前端 | React 18、TypeScript、Vite、Nginx；WebSocket 实时更新 |
+| 下载与媒体 | yt-dlp、FFmpeg/FFprobe、可选 aria2c、VAAPI |
+| 本地推理 | Rust 原生 OpenVINO 适配器、Whisper、Silero VAD、向量推理 |
+| 第三方运行时 | YouDub、VoxCPM2、Demucs、SAU/Playwright、ffplayout |
+| 运维 | Linux systemd 原生部署、反向代理 HTTPS、远程渲染协议 |
 
-浏览器默认只访问 Web：
+PostgreSQL 是业务状态与恢复依据；沿用旧版业务表，并通过 Rust 工作流账本管理执行。Web 网关维持既有 /api 与 Worker 接口兼容路径，内部 API 不直接暴露公网。旧 Python/Compose 源码与文档保留用于历史对照，并不表示需要同时运行两套业务消费者。
 
-```text
-Browser
-  │
-  ▼
-web / nginx
-  ├── /api/*            ──► orchestrator
-  ├── /api/ws/*         ──► orchestrator WebSocket
-  ├── /playout/*        ──► ffplayout
-  ├── /social-login/*   ──► social-publisher-api noVNC
-  └── /social-publish/* ──► social-publisher-worker noVNC
-```
-
-生产默认只有 `web` 发布宿主机端口；内部 API 通过 Compose 网络通信。
-
-详细说明见 [架构文档](docs/ARCHITECTURE.md)。
-
-## 技术栈
-
-| 层 | 技术 |
-|---|---|
-| Backend | Python 3.12, FastAPI, Uvicorn |
-| Database | PostgreSQL, SQLAlchemy 2, Alembic, pgvector |
-| Queue / realtime | Redis 7, Celery 5, Redis Pub/Sub |
-| Frontend | React 18, TypeScript, Vite, Nginx |
-| Media | FFmpeg, VAAPI, ffplayout |
-| ASR | faster-whisper, OpenVINO GenAI, cloud Whisper providers |
-| Embedding | sentence-transformers, optimum-intel, OpenAI-compatible embedding |
-| Ingest | yt-dlp |
-| Social publish | social-auto-upload, Chromium/Patchright |
-
-## 快速开始
-
-### 1. 克隆
+## 开发与部署
 
 ```bash
-git clone git@github.com:kelriclink/videoroll.git
+git clone --recurse-submodules https://github.com/kelriclink/videoroll.git
 cd videoroll
-git submodule update --init --recursive
-```
-
-`social-auto-upload` 是构建 social-publisher 镜像所需的固定 Git submodule。
-
-### 2. 准备 PostgreSQL
-
-生产 Compose 不内置 PostgreSQL。请准备 PostgreSQL，并启用 pgvector。
-
-从 [.env.example](.env.example) 开始配置：
-
-```dotenv
-DATABASE_URL=postgresql+psycopg://USER:PASSWORD@HOST:5432/videoroll
-```
-
-### 3. 启动开发环境
-
-```bash
-./scripts/dev_up.sh
-```
-
-首次运行时，如果 `.env` 不存在，脚本会：
-
-- 从 `.env.example` 创建本地环境文件；
-- 生成唯一的 `INTERNAL_API_SECRET`；
-- 生成唯一的 `ADMIN_BOOTSTRAP_SECRET`；
-- 写入当前 UID/GID；
-- 创建必要的数据目录。
-
-默认入口：
-
-```text
-Web UI   http://localhost:3000
-API docs http://localhost:3000/api/docs
-```
-
-常用命令：
-
-```bash
-./scripts/dev_health.sh
-./scripts/dev_logs.sh
-./scripts/dev_down.sh
-./scripts/dev_web.sh
-```
-
-## 首次配置
-
-打开 Web 后先完成管理员初始化，然后从“设置”中配置：
-
-1. **自动模式**：输出格式、字幕方式、ASR、翻译、自动投稿策略。
-2. **YouTube**：代理、Cookies、兼容模式、首页扫描。
-3. **投稿**：Bilibili Cookies、社交平台账号、默认投稿模板。
-4. **ASR**：本地/云端引擎、模型、OpenVINO 设备。
-5. **翻译 / RAG**：模型接口、Agent、Embedding、知识库。
-6. **审核**：屏蔽词与 AI 审核规则。
-7. **存储**：资源保留策略。
-8. **API**：Remote API Token。
-
-设置页支持未保存状态提示和离开保护，避免切换页面时误丢草稿。
-
-## 翻译与 RAG
-
-VideoRoll 的研究结果不是简单附加到 prompt 尾部，而是进入结构化质量链：
-
-```text
-Research
-  ↓
-Translation Plan
-  ↓
-terminology constraints + Translation Memory + context
-  ↓
-draft translation
-  ↓
-validation
-  ↓
-targeted repair for failed blocks
-  ↓
-final translation
-```
-
-Translation Plan 支持：
-
-- `hard`：必须使用的术语；
-- `preferred`：优先采用的研究译法；
-- `contextual`：仅在对应上下文生效；
-- block applicability、aliases、confidence、TM examples。
-
-Translation Memory 当前信任边界：
-
-- 同一个 Task 内可以召回机器生成的 TM；
-- 跨 Task 只召回标记为 `approved` 的 memory。
-
-## Embedding 与 pgvector
-
-Embedding 页面显示真实运行状态，而不仅是配置值：
-
-- Provider / Model / Device；
-- 配置维度；
-- pgvector 版本；
-- 数据库列类型；
-- 当前模型向量数量；
-- 按模型和维度统计的向量分布；
-- HNSW 是否存在、是否适用于当前查询；
-- 当前实际使用 `HNSW`、`Exact scan` 或 `Unavailable`。
-
-知识库允许历史模型、不同维度向量共存，因此数据库列可以是通用 `vector`。查询会显式按模型和 `vector_dims()` 过滤；没有匹配 ANN 索引时会回退到精确余弦扫描。
-
-## Intel GPU / OpenVINO
-
-生产环境统一使用：
-
-```bash
-./scripts/prod_compose.sh up -d --no-build --remove-orphans
-```
-
-`prod_compose.sh` 会检查：
-
-- `docker-compose.intel.yml`；
-- `/dev/dri/renderD128`；
-- `INTEL_GPU_RENDER_GID`；
-- `SUBTITLE_ASR_ENGINE`。
-
-满足条件时自动合并 Intel override，避免容器重建后丢失 DRM 设备或 render group。
-
-ASR 设置页还会显示 OpenVINO 实际枚举到的设备，用于区分：
-
-```text
-配置写了 GPU
-≠
-容器真的能使用 GPU
-```
-
-## 原生部署
-
-Linux 生产环境支持独立 systemd 服务，不需要 Docker 运行时。首次准备五个 Python 3.12 环境、浏览器和原生二进制，后续通过带校验清单的应用小包更新；模型、媒体和运行依赖不随包传输。
-
-```bash
-# 在构建机打包当前源码，可附带已构建的前端
-python3 scripts/native/releases.py --output dist/videoroll-native.tar.gz --web-dist src/web/dist
-
-# 在已安装原生环境的服务器上预览、应用和回滚
-sudo videorollctl update --bundle /path/to/videoroll-native.tar.gz
-sudo videorollctl update --bundle /path/to/videoroll-native.tar.gz --apply
-sudo videorollctl rollback --apply
-```
-
-首次安装、Compose 切换、数据库与依赖升级边界见 [原生部署指南](docs/NATIVE_DEPLOYMENT.md)。
-
-## Docker 生产离线部署
-
-构建完整离线镜像包：
-
-```bash
-git submodule update --init --recursive
-
-ENV_FILE=/path/to/production.env \
-INCLUDE_BASE_IMAGES=1 \
-./scripts/build_export_prod.sh
-```
-
-目标机：
-
-```bash
-sha256sum -c videoroll-prod-bundle-*.tar.sha256
-docker load -i videoroll-prod-bundle-*.tar
-
-./scripts/prod_compose.sh config -q
-./scripts/prod_compose.sh up -d --no-build --remove-orphans
-./scripts/prod_compose.sh ps
-```
-
-完整目录、迁移、GPU、验证和回滚流程见 [部署指南](docs/DEPLOYMENT.md)。
-
-## 数据与持久化
-
-默认宿主机布局：
-
-```text
-data/
-├── models/
-├── redis/
-├── storage/
-│   └── playout-media/
-└── ffplayout/
-    ├── db/
-    ├── logs/
-    ├── playlists/
-    └── public/
-```
-
-PostgreSQL 是唯一必须备份的业务状态源。Redis 仅承担可重建队列/实时运行状态，本地媒体、模型缓存和 ffplayout 状态也可按需重建。
-
-不要提交：
-
-- `.env`；
-- API Key / Cookie / Remote API Token；
-- 数据库密码；
-- 数据库导出的明文平台凭据或 Cookie；
-- 平台 storage_state；
-- 用户素材或生产日志。
-
-## 可靠性模型
-
-VideoRoll 不把“发 Celery 消息”当成业务事务本身。
-
-```text
-DB transaction
-   │
-   ├── domain state
-   └── outbox_events
-           │
-           ▼
-    outbox-dispatcher
-           │
-           ▼
-         Celery
-           │
-           ▼
-   operation_inbox / worker lease
-```
-
-主要机制：
-
-- durable outbox；
-- operation inbox；
-- operation key / idempotency；
-- worker lease / heartbeat；
-- task stop / resume；
-- translation checkpoint；
-- agent checkpoint + append-only trace；
-- Remote API durable idempotency record。
-
-## 开发与验证
-
-后端：
-
-```bash
-python -m pytest -q
-```
-
-前端：
-
-```bash
+# Rust 后端检查与编译
+cargo check --manifest-path rust/Cargo.toml --locked
+cargo build --manifest-path rust/Cargo.toml --release --locked --bins
+# Web 前端（Node 22）
 cd src/web
 npm ci
-npm run lint
-npm test
 npm run build
 ```
 
-Compose：
+部署需要独立 PostgreSQL 及按功能配置的 pgvector、FFmpeg、下载器、模型与浏览器依赖。请阅读 [Rust 原生部署说明](deploy/rust-native/README.md) 及 [环境模板](deploy/rust-native/videoroll.env.example)，按实际部署核对服务端口、数据目录、权限和 GPU；示例配置不等同于生产实值。数据库迁移、历史所有权接管和正式启动应单独审核，禁止两套业务消费者并行处理同一批任务。
+
+首次登录后，在设置中配置 YouTube 来源与下载、自动模式、ASR、翻译及 RAG、配音、投稿与审核、存储、Remote API。真实平台发布需要有效授权与相应开关。请勿提交 Cookie、API Key、生产配置或模型权重。
+
+## 验证
 
 ```bash
-docker compose -f docker-compose.yml config --quiet
-docker compose -f compose.yml config --quiet
+cargo test --manifest-path rust/Cargo.toml --locked
+cd src/web
+npm run lint
+npm run test
 ```
 
-CI 会运行：
-
-- Backend pytest；
-- PostgreSQL + pgvector migration tests；
-- ffplayout gateway contract；
-- security smoke；
-- frontend ESLint / Vitest / production build；
-- Compose config；
-- core/subtitle Docker dependency-boundary smoke。
+另有隔离数据库和模拟平台验收：`bash rust/scripts/smoke-isolated.sh`（从仓库根目录执行）。隔离测试通过不代表真实 GPU、外部模型或第三方账号投稿已经验收。GitHub Actions 当前保留手动构建及检查入口。
 
 ## 文档
 
-从 [docs/README.md](docs/README.md) 开始。
+- [文档索引](docs/README.md)
+- [完整功能手册](docs/FEATURES.md)
+- [优化与改造记录](docs/OPTIMIZATIONS.md)
+- [Rust 部署](deploy/rust-native/README.md)
+- [配音阶段调度](docs/youdub-phase-scheduling.md)
+- [Remote API](docs/REMOTE_API.md)
+- [第三方参考项目](docs/REFERENCES.md)
 
-| 文档 | 内容 |
-|---|---|
-| [PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | 当前产品、领域模型与流水线规格 |
-| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | 服务边界、网络、可靠性、翻译/RAG 数据流 |
-| [DEPLOYMENT.md](docs/DEPLOYMENT.md) | 开发/生产部署、迁移、Intel GPU、回滚 |
-| [DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) | 代码结构、测试、扩展规则 |
-| [REMOTE_API.md](docs/REMOTE_API.md) | Remote API 合约与幂等语义 |
-| [realtime-events.md](docs/realtime-events.md) | WebSocket 实时事件 |
-| [AGENT_SKILLS.md](docs/AGENT_SKILLS.md) | Agent Skill 格式与安全边界 |
-| [social-publisher.md](docs/social-publisher.md) | 抖音/小红书/快手账号和投稿 |
-| [SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) | 当前安全控制与剩余风险 |
-| [REFERENCES.md](docs/REFERENCES.md) | 上游项目与依赖来源 |
-
-## 合规说明
-
-仓库中的第三方组件、子模块和集成项目各自遵循其上游许可证。部署者需要自行确认素材授权、平台条款、账号使用权限以及适用法律。
+旧版设计和分阶段迁移审计见 [Rust 历史记录](rust/README.md) 与 `rust/docs/`，不得直接将早期迁移进度当作当前主线状态。
