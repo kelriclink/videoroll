@@ -36,6 +36,11 @@ export type TranslateSettings = {
   default_style: string;
   default_batch_size: number;
   default_parallelism?: number;
+  default_auto_shrink?: boolean;
+  default_auto_recover?: boolean;
+  default_merge_short_scenes?: boolean;
+  default_share_memory?: boolean;
+  default_resume_checkpoints?: boolean;
   summary_model_provider_id?: string;
   summary_model_id?: string;
   default_max_retries: number;

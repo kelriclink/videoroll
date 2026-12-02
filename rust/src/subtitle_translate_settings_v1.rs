@@ -98,6 +98,11 @@ pub(crate) fn view(raw: &Value) -> Value {
     }
     for key in [
         "default_enable_summary",
+        "default_auto_shrink",
+        "default_auto_recover",
+        "default_merge_short_scenes",
+        "default_share_memory",
+        "default_resume_checkpoints",
         "rag_enabled",
         "rag_auto_discover_terms",
         "rag_auto_learn_terms",
@@ -192,7 +197,7 @@ fn int_bounds(key: &str) -> Option<(i64, i64)> {
         "index_max_tokens" => Some((128, 16384)),
         "index_batch_size" => Some((1, 30)),
         "index_context_chars" => Some((4000, 100000)),
-        "default_batch_size" => Some((1, i64::MAX)),
+        "default_batch_size" => Some((1, 50)),
         "default_parallelism" => Some((1, 8)),
         "default_max_retries" => Some((0, 10)),
         "rag_top_k" | "rag_dictionary_top_k" => Some((0, 30)),
@@ -238,6 +243,9 @@ pub(crate) fn patch(data: &mut Map<String, Value>, body: &Value) -> AppResult<()
     for (key, value) in body {
         if value.is_null() {
             continue;
+        }
+        if matches!(key.as_str(), "default_auto_shrink" | "default_auto_recover" | "default_merge_short_scenes" | "default_share_memory" | "default_resume_checkpoints" | "default_enable_summary") && !value.is_boolean() {
+            return Err(bad("translation settings requires boolean"));
         }
         if let Some((low, high)) = int_bounds(key) {
             let x = value
@@ -306,7 +314,7 @@ pub(crate) fn patch(data: &mut Map<String, Value>, body: &Value) -> AppResult<()
         }
     }
     for (key, min, max) in [
-        ("default_batch_size", 1, i64::MAX),
+        ("default_batch_size", 1, 50),
         ("default_parallelism", 1, 8),
         ("default_max_retries", 0, 10),
         ("rag_top_k", 0, 30),
@@ -473,7 +481,17 @@ mod tests {
     use super::*;
     #[test]
     fn normalizes() {
-        assert_eq!(view(&json!({})).as_object().unwrap().len(), 60);
+        assert_eq!(view(&json!({})).as_object().unwrap().len(), 65);
+        for key in ["default_auto_shrink","default_auto_recover","default_merge_short_scenes","default_share_memory","default_resume_checkpoints"] {
+            assert_eq!(view(&json!({}))[key], true);
+            let mut m=Map::new();
+            let mut payload=Map::new();
+            payload.insert(key.into(),json!(false));
+            patch(&mut m,&Value::Object(payload.clone())).unwrap();
+            assert_eq!(view(&json!(m.clone()))[key],false);
+            payload.insert(key.into(),json!("false"));
+            assert!(patch(&mut m,&Value::Object(payload)).is_err());
+        }
         assert_eq!(view(&json!({}))["default_parallelism"],4);
         let mut parallel=Map::new();
         patch(&mut parallel,&json!({"default_parallelism":6,"summary_model_provider_id":"fixture","summary_model_id":"summary"})).unwrap();

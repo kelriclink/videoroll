@@ -96,6 +96,20 @@ describe("settingsToForm", () => {
 });
 
 describe("formToUpdatePayload", () => {
+  it("round-trips every translation optimization toggle, including false", () => {
+    const flags = {
+      default_auto_shrink: false,
+      default_auto_recover: false,
+      default_merge_short_scenes: false,
+      default_share_memory: false,
+      default_resume_checkpoints: false,
+    };
+    const payload = formToUpdatePayload(settingsToForm(serverSettings(flags)), { embeddingApiKey: "" });
+    expect(payload).toMatchObject(flags);
+    expect(formToUpdatePayload(initialTranslateForm, { embeddingApiKey: "" })).toMatchObject(
+      Object.fromEntries(Object.keys(flags).map(key => [key, true]))
+    );
+  });
   it("omits blank secrets and includes newly entered secrets", () => {
     const blank = formToUpdatePayload(initialTranslateForm, { embeddingApiKey: "" });
     expect(blank).not.toHaveProperty("openai_api_key");

@@ -11,6 +11,8 @@ export function TranslationTab({ controller }: { controller: SettingsTranslateCo
     setDefaultBatchSize,
     defaultParallelism,
     setDefaultParallelism,
+    translationOptimizations,
+    setTranslationOptimization,
     summaryModelProviderId,
     summaryModelId,
     setSummaryModel,
@@ -61,9 +63,10 @@ export function TranslationTab({ controller }: { controller: SettingsTranslateCo
             <input
               type="number"
               min={1}
+              max={50}
               className="vr-input w-full"
               value={defaultBatchSize}
-              onChange={(event) => setDefaultBatchSize(parseInt(event.target.value || "1", 10))}
+              onChange={(event) => setDefaultBatchSize(Math.max(1, Math.min(50, parseInt(event.target.value || "1", 10))))}
             />
           </label>
           <label>
@@ -100,6 +103,18 @@ export function TranslationTab({ controller }: { controller: SettingsTranslateCo
             />
             启用摘要：并行模式先生成全视频摘要，串行模式保留滚动摘要
           </label>
+          {([["autoShrink", "自动缩小失败批次", "请求出现可恢复错误时拆分批次；关闭后按原批次失败。"],
+            ["autoRecover", "批次自动扩容", "连续成功后逐步恢复请求宽度，避免长期小批次。"],
+            ["mergeShortScenes", "合并短场景", "并行模式将连续短场景合入同一批次，保留场景边界。"],
+            ["shareMemory", "波次间共享结构化记忆", "合并新发现的人名与术语；关闭后仍保留全视频预摘要和词典。"],
+            ["resumeCheckpoints", "复用翻译断点", "关闭后重新翻译，不删除已有检查点；仍保存新进度。"]] as const).map(([key,title,description])=>(
+            <label key={key} className="flex items-start gap-2 text-sm sm:col-span-2">
+              <input type="checkbox" className="mt-1" checked={translationOptimizations[key]}
+                onChange={event=>setTranslationOptimization(key,event.target.checked)} />
+              <span>{title}<span className="block text-xs text-slate-500">{description}</span></span>
+            </label>
+          ))}
+          <p className="text-xs text-slate-500 sm:col-span-2">修改后保存。新启动的字幕翻译读取当前设置；单视频指定并发数优先。Index-Translate 保留串行模式。</p>
         </div>
       </TechnicalDetails>
 

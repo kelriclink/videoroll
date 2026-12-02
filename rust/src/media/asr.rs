@@ -142,6 +142,9 @@ pub(crate) async fn settings(db: &Database, job: &WorkItem) -> AppResult<Subtitl
             target.insert(k.clone(), v.clone());
         }
     }
+    // The translation settings page is the global summary authority; an explicit task override still wins below.
+    let global_translate=crate::settings::effective(db,"subtitle.translate").await?;
+    if let Some(enabled)=global_translate["default_enable_summary"].as_bool(){v["translate_enable_summary"]=json!(enabled);}
     let workflow: Option<Value> =
         sqlx::query_scalar("SELECT configuration FROM vr2_workflows WHERE id=$1")
             .bind(job.workflow_id)
@@ -1990,7 +1993,7 @@ async fn translate_batch(
 ) -> AppResult<(Vec<String>, Value, String)> {
     let mut width = batch.len().max(1);
     translate_batch_adaptive(db, job, client, provider, profile, batch,
-        research_context, batch_context, enable_summary, checkpoint, &mut width).await
+        research_context, batch_context, enable_summary, checkpoint, &mut width, true, true).await
 }
 
 async fn translate_batch_adaptive(
@@ -2005,6 +2008,8 @@ async fn translate_batch_adaptive(
     enable_summary: bool,
     checkpoint: Option<(&Path, &str)>,
     preferred_width: &mut usize,
+    auto_shrink: bool,
+    resume_checkpoints: bool,
 ) -> AppResult<(Vec<String>, Value, String)> {
     let mut partial = PartialTranslation {
         // Older partial files may contain context from incomplete responses.
@@ -2014,7 +2019,7 @@ async fn translate_batch_adaptive(
         update: Value::Null,
         summary: String::new(),
     };
-    if let Some((path, id)) = checkpoint {
+    if let Some((path, id)) = checkpoint.filter(|_| resume_checkpoints) {
         if fs::metadata(path)
             .await
             .is_ok_and(|m| m.len() <= 8 * 1024 * 1024)
@@ -2063,7 +2068,7 @@ async fn translate_batch_adaptive(
         .await;
         let (mut values, update, summary) = match result {
             Ok(v) => v,
-            Err(e) if end - start > 1 && can_shrink_translation(&e) => {
+            Err(e) if auto_shrink && end - start > 1 && can_shrink_translation(&e) => {
                 let mid = start + (end - start) / 2;
                 *preferred_width = (*preferred_width).min((mid-start).max(1));
                 pending.push_front((mid, end));
@@ -2131,7 +2136,7 @@ async fn translate_batch_adaptive(
             .await
             {
                 Ok(repaired) => values = repaired,
-                Err(e) if can_shrink_translation(&e) => {
+                Err(e) if auto_shrink && can_shrink_translation(&e) => {
                     tracing::warn!(job_id=%job.id,missing=issues.len(),"targeted translation repair failed; reducing missing subset");
                 }
                 Err(e) => return Err(e),
@@ -2142,7 +2147,9 @@ async fn translate_batch_adaptive(
                 }
             }
             persist_partial_translation(db, job, checkpoint, &partial).await?;
-            for (a, b) in missing_runs(&partial.rows, start, end).into_iter().rev() {
+            let missing=missing_runs(&partial.rows,start,end);
+            if !auto_shrink && !missing.is_empty() {return Err(AppError::Unavailable("translation rows missing; automatic batch reduction disabled".into()));}
+            for (a, b) in missing.into_iter().rev() {
                 if a == start && b == end {
                     if b - a == 1 {
                         return Err(AppError::Unavailable(
@@ -3708,16 +3715,21 @@ async fn process_inner(
             .unwrap_or(24)
             .clamp(1, 50);
         let use_memory = model.is_some() || is_index;
+        let auto_shrink=saved_settings["default_auto_shrink"].as_bool().unwrap_or(true);
+        let auto_recover=saved_settings["default_auto_recover"].as_bool().unwrap_or(true);
+        let merge_short_scenes=saved_settings["default_merge_short_scenes"].as_bool().unwrap_or(true);
+        let share_memory=saved_settings["default_share_memory"].as_bool().unwrap_or(true);
+        let resume_checkpoints=saved_settings["default_resume_checkpoints"].as_bool().unwrap_or(true);
         let scenes = crate::media::translation_context::ScenePlan::new(&original);
         // Preserve the original batch identity for in-flight legacy checkpoints.
-        let legacy_checkpoint = fs::metadata(workspace.join("translation-00000.json")).await.is_ok()
-            || fs::metadata(workspace.join("translation-00000.progress.json")).await.is_ok();
+        let legacy_checkpoint = resume_checkpoints && (fs::metadata(workspace.join("translation-00000.json")).await.is_ok()
+            || fs::metadata(workspace.join("translation-00000.progress.json")).await.is_ok());
         let parallelism = if model.is_some() && !legacy_checkpoint {
             profile.translate_parallelism.or_else(|| saved_settings["default_parallelism"].as_u64().map(|n| n.min(8) as usize)).unwrap_or(4).clamp(1,8)
         } else { 1 };
-        let batches = if parallelism > 1 { scenes.packed_batches(&original, width) }
+        let batches = if parallelism > 1 && merge_short_scenes { scenes.packed_batches(&original, width) }
             else { scenes.batches(&original, width) };
-        translation_scenes = json!({"soft_gap_seconds":scenes.soft,"hard_gap_seconds":scenes.hard,"scenes":scenes.scenes,"batches":batches,"parallelism":parallelism});
+        translation_scenes = json!({"soft_gap_seconds":scenes.soft,"hard_gap_seconds":scenes.hard,"scenes":scenes.scenes,"batches":batches,"parallelism":parallelism,"auto_shrink":auto_shrink,"auto_recover":auto_recover,"merge_short_scenes":merge_short_scenes,"share_memory":share_memory,"resume_checkpoints":resume_checkpoints});
         let context_fingerprint = fingerprint(&json!(&original))?;
         if parallelism > 1 && enable_summary {
             let summary_provider_id=saved_settings["summary_model_provider_id"].as_str().unwrap_or("");
@@ -3730,7 +3742,7 @@ async fn process_inner(
                 "target":profile.target_lang,"style":profile.translate_style,"glossary":profile.translate_glossary}))?;
             let path = workspace.join("translation-video-context-v1.json");
             let cached = fs::read(&path).await.ok().and_then(|raw| serde_json::from_slice::<TranslationCheckpoint>(&raw).ok())
-                .filter(|row| row.revision == 1 && row.fingerprint == summary_id && !row.summary.is_empty());
+                .filter(|row| resume_checkpoints && row.revision == 1 && row.fingerprint == summary_id && !row.summary.is_empty());
             let overview = match cached {
                 Some(row) => row,
                 None => {
@@ -3868,7 +3880,7 @@ async fn process_inner(
                             .ok()
                             .and_then(|raw| serde_json::from_slice::<TranslationCheckpoint>(&raw).ok())
                             .filter(|row| {
-                                row.revision == (if parallelism > 1 {9} else {8})
+                                resume_checkpoints && row.revision == (if parallelism > 1 {9} else {8})
                                     && row.fingerprint == identity
                                     && row.translated.len() == batch.len()
                                     && row.translated.iter().all(|s| !s.trim().is_empty())
@@ -3916,9 +3928,11 @@ async fn process_inner(
                                         enable_summary && parallelism == 1,
                                         Some((&progress_checkpoint, &identity)),
                                         &mut preferred_width,
+                                        auto_shrink,
+                                        resume_checkpoints,
                                     )
                                     .await?;
-                                    if preferred_width == previous_width {
+                                    if auto_recover && preferred_width == previous_width {
                                         preferred_width = (preferred_width + if parallelism > 1 { (preferred_width / 4).max(1) } else { 1 }).min(width);
                                     }
                                     let issues =
@@ -4046,7 +4060,7 @@ async fn process_inner(
                 if parallelism == 1 {
                     rolling_memory=memory;
                     rolling_summary=summary;
-                } else {
+                } else if share_memory {
                     let scene_id=scenes.scenes.iter().position(|&(a,b)|a<=start && start<b).map(|i|i as u64+1).unwrap_or(1);
                     rolling_memory=crate::media::translation_context::merge_parallel_context(&rolling_memory,&memory,&original[start..end],scene_id);
                     crate::media::translation_quality::protect_glossary(&mut rolling_memory,&profile.translate_glossary);

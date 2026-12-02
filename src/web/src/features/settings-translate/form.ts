@@ -20,6 +20,11 @@ export type TranslateFormState = {
     batchSize: number;
     parallelism: number;
     summaryModelProviderId: string;
+    autoShrink: boolean;
+    autoRecover: boolean;
+    mergeShortScenes: boolean;
+    shareMemory: boolean;
+    resumeCheckpoints: boolean;
     summaryModelId: string;
     maxRetries: number;
     enableSummary: boolean;
@@ -87,6 +92,11 @@ export const initialTranslateForm: TranslateFormState = {
     batchSize: 50,
     parallelism: 4,
     summaryModelProviderId: "",
+    autoShrink: true,
+    autoRecover: true,
+    mergeShortScenes: true,
+    shareMemory: true,
+    resumeCheckpoints: true,
     summaryModelId: "",
     maxRetries: 2,
     enableSummary: true,
@@ -185,6 +195,11 @@ export function settingsToForm(
       batchSize: settings.default_batch_size,
       parallelism: settings.default_parallelism ?? 4,
       summaryModelProviderId: settings.summary_model_provider_id ?? "",
+      autoShrink: settings.default_auto_shrink ?? true,
+      autoRecover: settings.default_auto_recover ?? true,
+      mergeShortScenes: settings.default_merge_short_scenes ?? true,
+      shareMemory: settings.default_share_memory ?? true,
+      resumeCheckpoints: settings.default_resume_checkpoints ?? true,
       summaryModelId: settings.summary_model_id ?? "",
       maxRetries: settings.default_max_retries ?? 0,
       enableSummary: settings.default_enable_summary,
@@ -258,6 +273,11 @@ export function formToUpdatePayload(form: TranslateFormState, secrets: SecretDra
     default_batch_size: form.translation.batchSize,
     default_parallelism: form.translation.parallelism,
     summary_model_provider_id: form.translation.summaryModelProviderId,
+    default_auto_shrink: form.translation.autoShrink,
+    default_auto_recover: form.translation.autoRecover,
+    default_merge_short_scenes: form.translation.mergeShortScenes,
+    default_share_memory: form.translation.shareMemory,
+    default_resume_checkpoints: form.translation.resumeCheckpoints,
     summary_model_id: form.translation.summaryModelId,
     default_max_retries: form.translation.maxRetries,
     default_enable_summary: form.translation.enableSummary,
