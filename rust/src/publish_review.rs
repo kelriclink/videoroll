@@ -185,7 +185,9 @@ fn plain_subtitle(raw: &str) -> String {
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
-const MAX_REVIEW_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_REVIEW_SUBTITLE_BYTES: u64 = 64 * 1024 * 1024;
+const REVIEW_BATCH_CHARS: usize = 12000;
+const REVIEW_OVERLAP_CHARS: usize = 300;
 fn subtitle_size_allowed(size: u64) -> bool {
     size <= MAX_REVIEW_SUBTITLE_BYTES
 }
@@ -225,10 +227,26 @@ fn limited(value: &str, max: usize) -> String {
 }
 fn fingerprint(meta: &Value, settings: &Value, subtitle: &str) -> AppResult<String> {
     let buffer =
-        serde_json::to_vec(&json!({"revision":2,"meta":meta,"rules":settings,"subtitle":subtitle}))
+        serde_json::to_vec(&json!({"revision":3,"meta":meta,"rules":settings,"subtitle":subtitle}))
             .map_err(|_| AppError::Invalid("review fingerprint serialization failed".into()))?;
     Ok(hex::encode(Sha256::digest(&buffer)))
 }
+/// Every character belongs to at least one window; overlap carries boundary context.
+fn review_windows(text: &str, width: usize, overlap: usize) -> Vec<&str> {
+    assert!(width > overlap);
+    if text.is_empty() { return vec![""]; }
+    let mut windows = Vec::new();
+    let mut start = 0;
+    loop {
+        let tail = &text[start..];
+        let end = tail.char_indices().nth(width).map(|(n,_)|n).unwrap_or(tail.len());
+        windows.push(&tail[..end]);
+        if end == tail.len() { break; }
+        start += tail.char_indices().nth(width-overlap).unwrap().0;
+    }
+    windows
+}
+
 async fn from_model(
     db: &Database,
     task_id: Uuid,
@@ -251,6 +269,44 @@ async fn from_model(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(provider.timeout_seconds.clamp(10, 120)))
         .build()?;
+    // Use a conservative byte/token upper bound for unknown tokenizers and
+    // reserve space for metadata, rules and the strict JSON response.
+    let overhead = title.len()+summary.len()+rules.len()+4096;
+    let context = provider.context_window.unwrap_or(32768) as usize;
+    let budget = context.saturating_sub(overhead).saturating_sub(1024);
+    if budget < 1024 {
+        return Err(AppError::Unavailable("AI review model context too small for rules and metadata".into()));
+    }
+    let width = REVIEW_BATCH_CHARS.min((budget/4).max(256));
+    let windows=review_windows(subtitle,width,REVIEW_OVERLAP_CHARS.min(width/8));
+    let total=windows.len();
+    let mut risks=Vec::<String>::new();
+    let mut reason=String::new();
+    let mut approved=true;
+    let mut checked=0;
+    for (idx,part) in windows.into_iter().enumerate() {
+        let report=review_model_window(db,task_id,&provider,&client,title,summary,part,rules,idx+1,total).await?;
+        checked+=1;
+        for tag in report["risk_tags"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if risks.len()<20 && !risks.iter().any(|s|s==tag) { risks.push(tag.to_owned()); }
+        }
+        if report["approved"]!=true {
+            approved=false;
+            reason=format!("第 {}/{} 批未通过：{}",idx+1,total,report["reason"].as_str().unwrap_or(""));
+            break;
+        }
+        reason=report["reason"].as_str().unwrap_or("").to_owned();
+    }
+    if approved && total>1 { reason=format!("全部 {} 批审核通过",total); }
+    Ok(json!({"approved":approved,"reason":reason,"risk_tags":risks,"batches_total":total,"batches_checked":checked}))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn review_model_window(
+    db:&Database, task_id:Uuid, provider:&crate::providers::TranslationProvider,
+    client:&reqwest::Client, title:&str, summary:&str, subtitle:&str, rules:&str,
+    index:usize, total:usize,
+)->AppResult<Value>{
     let payload = json!({
         "model":provider.model,
         "temperature":0,
@@ -260,7 +316,7 @@ async fn from_model(
             {"role":"system","content":format!("拒绝规则：{}",limited(rules,4000))},
             {"role":"user","content":json!({"title":limited(title,120),
                  "summary":limited(summary,3000),
-                 "subtitle_excerpt":limited(subtitle,12000)}).to_string()}
+                 "subtitle_batch":subtitle,"batch_index":index,"batch_total":total}).to_string()}
         ]
     });
     let mut request = client.post(provider.endpoint.clone()).json(&payload);
@@ -351,7 +407,6 @@ async fn review(
     let subtitle = subtitle_content(db, storage, id).await?;
     let clean_title = limited(title, 120);
     let clean_summary = limited(summary, 3000);
-    let clean_subtitle = limited(&subtitle, 12000);
     let fp = fingerprint(meta, &settings, &subtitle)?;
     if !enabled {
         return Ok(standard_result(
@@ -386,7 +441,7 @@ async fn review(
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    // Scan the full bounded materials; the AI prompt alone is excerpted.
+    // Scan full materials before applying AI review to all subtitle windows.
     let matched = blocked_words(title, summary, &subtitle, &words);
     let result = if !matched.is_empty() {
         standard_result(
@@ -401,7 +456,7 @@ async fn review(
             Some(&clean_summary),
             subtitle.chars().count(),
         )
-    } else if clean_title.is_empty() && clean_summary.is_empty() && clean_subtitle.is_empty() {
+    } else if clean_title.is_empty() && clean_summary.is_empty() && subtitle.is_empty() {
         standard_result(
             true,
             true,
@@ -421,12 +476,12 @@ async fn review(
             config,
             &clean_title,
             &clean_summary,
-            &clean_subtitle,
+            &subtitle,
             settings["ai_rules"].as_str().unwrap_or(""),
         )
         .await
         {
-            Ok(model) => standard_result(
+            Ok(model) => { let mut report=standard_result(
                 true,
                 true,
                 model["approved"].as_bool(),
@@ -443,7 +498,10 @@ async fn review(
                 Some(&clean_title),
                 Some(&clean_summary),
                 subtitle.chars().count(),
-            ),
+            );
+            report["batches_total"]=model["batches_total"].clone();
+            report["batches_checked"]=model["batches_checked"].clone();
+            report },
             Err(error) => {
                 tracing::warn!(task_id=%id,reason=%error,"review unavailable, conservatively rejecting");
                 standard_result(
@@ -573,6 +631,17 @@ mod tests {
             fingerprint(&json!({}), &json!({}), &full).unwrap(),
             fingerprint(&json!({}), &json!({}), &format!("{full}x")).unwrap()
         );
+    }
+    #[test]
+    fn review_windows_cover_unicode_tail_and_boundaries() {
+        let s=format!("{}危险内容", "中".repeat(30123));
+        let parts=review_windows(&s,12000,300);
+        assert_eq!(parts.len(),3);
+        assert!(parts.last().unwrap().ends_with("危险内容"));
+        let rebuilt=parts.iter().enumerate().map(|(i,p)|if i==0{p.to_string()}else{p.chars().skip(300).collect::<String>()}).collect::<String>();
+        assert_eq!(rebuilt,s);
+        assert!(parts.iter().all(|p|p.chars().count()<=12000));
+        assert_eq!(review_windows("",12000,300),vec![""]);
     }
     #[test]
     fn long_subtitles_exceed_legacy_limit_without_losing_full_text_review() {

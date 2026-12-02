@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,9 +35,13 @@ def connect() -> sqlite3.Connection:
     if Path(DB_PATH).absolute() == Path(config.DB_PATH).absolute():
         ensure_runtime_dirs()
     runtime_security.secure_sqlite_database_file(DB_PATH)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=5.0)
     try:
         runtime_security.secure_sqlite_database_file(DB_PATH)
+        conn.execute("PRAGMA busy_timeout=5000")
+        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
+                raise RuntimeError("YouDub requires SQLite WAL mode")
         conn.row_factory = sqlite3.Row
         return conn
     except Exception:
@@ -655,13 +660,43 @@ def reset_failed_for_resume(task_id: str) -> None:
         )
 
 
+def is_sqlite_busy(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    return (isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)) or (
+        "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()
+    )
+
+
+def _retry_update(statement: str, values: list[Any], *, telemetry: bool = False) -> None:
+    # UPDATE assignments are idempotent; retry the entire transaction,
+    # including commit, never a partially executed multi-statement transaction.
+    attempts = 1 if telemetry else 3
+    for attempt in range(attempts):
+        conn = None
+        try:
+            conn = connect()
+            if telemetry:
+                conn.execute("PRAGMA busy_timeout=250")
+            with conn:
+                conn.execute(statement, values)
+            return
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_busy(exc) or attempt + 1 == attempts:
+                raise
+        finally:
+            if conn is not None:
+                conn.close()
+        time.sleep(0.15 * (2 ** attempt))
+
+
 def update_task(task_id: str, **fields: Any) -> None:
     if not fields:
         return
     assignments = ", ".join(f"{key} = ?" for key in fields)
     values = list(fields.values()) + [task_id]
-    with connect() as conn:
-        conn.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", values)
+    _retry_update(f"UPDATE tasks SET {assignments} WHERE id = ?", values)
 
 
 def update_stage(task_id: str, name: str, **fields: Any) -> None:
@@ -669,8 +704,8 @@ def update_stage(task_id: str, name: str, **fields: Any) -> None:
         return
     assignments = ", ".join(f"{key} = ?" for key in fields)
     values = list(fields.values()) + [task_id, name]
-    with connect() as conn:
-        conn.execute(f"UPDATE task_stages SET {assignments} WHERE task_id = ? AND name = ?", values)
+    _retry_update(f"UPDATE task_stages SET {assignments} WHERE task_id = ? AND name = ?", values,
+                  telemetry=set(fields) == {"progress", "last_message"})
 
 
 def set_setting(key: str, value: str) -> None:

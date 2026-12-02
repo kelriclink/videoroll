@@ -168,7 +168,15 @@ class PipelineRunner:
                 return
             if now - last_at < 2:
                 return
-        database.update_stage(self.task_id, stage, progress=bounded, last_message=message)
+        try:
+            database.update_stage(self.task_id, stage, progress=bounded, last_message=message)
+        except Exception as exc:
+            if not database.is_sqlite_busy(exc):
+                raise
+            # Progress is telemetry, not a stage-completion receipt. A busy
+            # database must not discard completed model computation.
+            logger.warning("Deferred busy SQLite progress update for %s/%s", self.task_id, stage)
+            return
         self._progress_state[stage] = (bounded, now)
 
     def _stage_status(self, stage: str) -> str | None:
