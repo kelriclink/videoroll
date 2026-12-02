@@ -284,6 +284,7 @@ def _separate_window(
     tails: dict[str, np.ndarray | None],
     peaks: dict[str, float],
     compute_gate=None,
+    ensemble_workers=1,
 ) -> None:
     """Infer and write one window while retaining only overlap tails on return."""
     window = None
@@ -311,7 +312,9 @@ def _separate_window(
         if compute_gate is None:
             origin, stems = separator.separate_tensor(mix, sample_rate)
         else:
-            origin, stems = separator.separate_tensor(mix, sample_rate, compute_gate=compute_gate)
+            kwargs={"compute_gate":compute_gate}
+            if ensemble_workers==2:kwargs["ensemble_workers"]=2
+            origin, stems = separator.separate_tensor(mix, sample_rate, **kwargs)
 
         vocals = stems.get("vocals")
         if vocals is None:
@@ -424,6 +427,11 @@ def separate_audio(
             if dubbing_enabled() and str(_device()).startswith("cuda"):
                 dubbing_unit = torch_dubbing_unit
                 compute_gate = torch_dubbing_unit
+        ensemble_workers=1
+        if compute_gate is not None and os.getenv("VIDEOROLL_DEMUCS_ENSEMBLE_WORKERS")=="2":
+            from gpu_cooperative import torch_stream_dubbing_unit
+            compute_gate=torch_stream_dubbing_unit
+            ensemble_workers=2
         with dubbing_unit():
             separator = Separator(
                 model="htdemucs_ft",
@@ -481,7 +489,7 @@ def separate_audio(
                             reader=reader, separator=separator, torch_module=torch,
                             sample_rate=sample_rate, own_start=own_start, own_stop=own_stop,
                             window_stop=window_stop, writers={"vocals": vocals_writer, "bgm": bgm_writer},
-                            tails=tails, peaks=peaks, compute_gate=compute_gate,
+                            tails=tails, peaks=peaks, compute_gate=compute_gate, ensemble_workers=ensemble_workers,
                         )
                     _commit_checkpoint(checkpoint, index, window, identity, tails, peaks)
                 vocal_parts.append(vocals_raw)

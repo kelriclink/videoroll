@@ -40,11 +40,14 @@ def child(kind,root):
     import torch
     import numpy as np
     import soundfile as sf
-    from gpu_cooperative import torch_dubbing_unit
+    from gpu_cooperative import torch_dubbing_unit,torch_stream_dubbing_unit
     torch.set_num_threads(4);torch.set_num_interop_threads(2)
     with torch_dubbing_unit(root):
         if kind=="demucs":
-            sys.path.insert(0,str(Path(os.environ["VR_TEST_RUNTIME"])/"submodule/demucs"))
+            source=Path(os.environ["VR_TEST_RUNTIME"])/"submodule/demucs"
+            if os.getenv("VR_TEST_ENSEMBLE")=="1":
+                source=HERE.parents[1]/"vendor/youdub_webui/submodule/demucs"
+            sys.path.insert(0,str(source))
             from demucs.api import Separator
             model=Separator(model="htdemucs_ft",device="cuda",shifts=3,progress=False)
         else:
@@ -58,25 +61,29 @@ def child(kind,root):
         assert len(data)>=600*rate and data.shape[1]==2
         x=torch.from_numpy(np.ascontiguousarray(data[:600*rate].T))
         timings=[]
+        ensemble=os.getenv("VR_TEST_ENSEMBLE")=="1"
         @contextmanager
         def gate():
             t=time.monotonic()
-            with torch_dubbing_unit(root):
+            with (torch_stream_dubbing_unit(root) if ensemble else torch_dubbing_unit(root)):
                 begin=time.monotonic()
                 try:yield
                 finally:
-                    torch.cuda.synchronize()
+                    if ensemble:torch.cuda.current_stream().synchronize()
+                    else:torch.cuda.synchronize()
                     timings.append((time.monotonic()-begin,begin-t))
-        def run(inp,gated):
+        def run(inp,gated,workers=1):
             random.seed(41);torch.manual_seed(41)
             timings.clear();torch.cuda.reset_peak_memory_stats()
             t=time.monotonic()
             with torch.inference_mode():
-                _,stems=model.separate_tensor(inp.clone(),rate,compute_gate=gate if gated else None)
+                kwargs={"compute_gate":gate if gated else None}
+                if ensemble:kwargs["ensemble_workers"]=workers
+                _,stems=model.separate_tensor(inp.clone(),rate,**kwargs)
             torch.cuda.synchronize()
             elapsed=time.monotonic()-t
             assert all(torch.isfinite(v).all() for v in stems.values())
-            row={"audio_s":inp.shape[-1]/rate,"wall_s":elapsed,"peak_alloc_mib":torch.cuda.max_memory_allocated()/2**20,
+            row={"audio_s":inp.shape[-1]/rate,"wall_s":elapsed,"ensemble_workers_requested":workers,"peak_alloc_mib":torch.cuda.max_memory_allocated()/2**20,
                  "units":len(timings),"max_unit_s":max((v[0] for v in timings),default=0),
                  "median_unit_s":statistics.median([v[0] for v in timings]) if timings else 0,
                  "gate_wait_s":sum(v[1] for v in timings)}
@@ -85,7 +92,7 @@ def child(kind,root):
         (root/"demucs.ready").touch()
         await_file(root/"ab.go")
         a,orig=run(x[:,:rate*60],False)
-        b,gated=run(x[:,:rate*60],True)
+        b,gated=run(x[:,:rate*60],True,2 if ensemble else 1)
         compare={}
         for k,v in orig.items():
             y=gated[k]
@@ -94,10 +101,21 @@ def child(kind,root):
             assert torch.allclose(v,y,rtol=1e-4,atol=1e-5),compare
         del orig,gated
         save(root/"ab.json",{"original":a,"gated":b,"stems":compare})
+        def hashes(stems):
+            return {k:hashlib.sha256(memoryview(v.detach().cpu().contiguous().numpy()).cast("B")).hexdigest() for k,v in stems.items()}
+        if ensemble:
+            baseline,stems=run(x,True,1)
+            baseline["hashes"]=hashes(stems)
+            del stems
+            save(root/"long_baseline.json",baseline)
         await_file(root/"long.go")
         (root/"demucs.started").touch()
-        row,stems=run(x,True)
+        row,stems=run(x,True,2 if ensemble else 1)
         row["stems"]=list(stems)
+        if ensemble:
+            row["hashes"]=hashes(stems)
+            assert row["hashes"]==baseline["hashes"],"600s output hashes differ"
+            row["bitwise_equal"]=True
         save(root/"demucs.json",row)
         del stems
     else:
@@ -119,7 +137,7 @@ def child(kind,root):
                     "audio_s":sum(len(w)/net.sample_rate for w,e in result),"peak_alloc_mib":peak}
         run()
         (root/"voxcpm.ready").touch()
-        await_file(root/"long.go")
+        await_file(root/"tts.go" if os.getenv("VR_TEST_ENSEMBLE")=="1" else root/"long.go")
         (root/"voxcpm.started").touch()
         rows=[]
         for i in range(4):
@@ -141,6 +159,7 @@ def main():
     p.add_argument("--reference",type=Path)
     p.add_argument("--runtime",type=Path,default=Path("/DATA/videoroll-rust-youdub"))
     p.add_argument("--release-idle-resident",action="store_true",help="release a verified sole idle YouDub resident under all production locks")
+    p.add_argument("--ensemble",action="store_true",help="qualify the two-model production path on 600s input")
     a=p.parse_args()
     if a.child:return child(a.child,a.output)
     def terminate(signum,frame):raise SystemExit(128+signum)
@@ -153,7 +172,7 @@ def main():
     assert len(os.fsencode(sockpath))<108
     runtime=a.runtime.resolve(strict=True)
     env=os.environ.copy()
-    env.update(VR_TEST_RUNTIME=str(runtime),VR_TEST_MIXTURE=str(a.mixture.resolve(strict=True)),
+    env.update(VR_TEST_ENSEMBLE="1" if a.ensemble else "0",VR_TEST_RUNTIME=str(runtime),VR_TEST_MIXTURE=str(a.mixture.resolve(strict=True)),
         VR_TEST_REFERENCE=str(a.reference.resolve(strict=True)),HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",
         OMP_NUM_THREADS="4",MKL_NUM_THREADS="4",OPENBLAS_NUM_THREADS="1",
         VIDEOROLL_V2_CUDA_ASR_OVERLAP="1",VIDEOROLL_V2_CUDA_ASR_ADAPTIVE="1",
@@ -249,24 +268,31 @@ def main():
             wait(lambda:(root/"ab.json").exists(),"60s A/B",180)
             ab=read(root/"ab.json")
             print("AB",json.dumps(ab),flush=True)
+            if a.ensemble:
+                wait(lambda:(root/"long_baseline.json").exists(),"600s serial baseline",420)
+                print("BASELINE",json.dumps(read(root/"long_baseline.json")),flush=True)
             # Cold start after potentially >60 s idle must not be a priority lease.
             f=pool.submit(asr);wait(f.done,"asr rewarm",180);ref=f.result()
             assert ref["sha256"]==warm["sha256"]
             (root/"long.go").touch()
             t=time.monotonic()
-            wait(lambda:all((root/f"{k}.started").exists() for k in ("demucs","voxcpm")),"long start",10)
+            wait(lambda:(root/"demucs.started").exists() and (a.ensemble or (root/"voxcpm.started").exists()),"long start",10)
             # Real broker pressure, not caller-supplied priority flags.
             wave1=start_wave(pool)
             wait(lambda:all(f.done() for f in wave1),"concurrent ASR + TTS + Demucs",120)
             w1=[f.result() for f in wave1];print("WAVE1",json.dumps(w1),flush=True)
-            wait(lambda:(root/"voxcpm.json").exists(),"4 TTS batches",180)
-            print("TTS",json.dumps(read(root/"voxcpm.json")),flush=True)
-            # Cooldown elapsed, make a second wave during the long Demucs job.
-            wait(lambda:rpc({"op":"status"})["cuda_adaptive"]["cooldown_remaining_ms"]==0,"cooldown",30)
+            if a.ensemble:
+                (root/"tts.go").touch()
+                wait(lambda:(root/"voxcpm.started").exists(),"TTS start",10)
+            else:
+                wait(lambda:(root/"voxcpm.json").exists(),"4 TTS batches",180)
+                print("TTS",json.dumps(read(root/"voxcpm.json")),flush=True)
+                wait(lambda:rpc({"op":"status"})["cuda_adaptive"]["cooldown_remaining_ms"]==0,"cooldown",30)
             assert not (root/"demucs.json").exists(),"long separation finished before second wave"
             wave2=start_wave(pool)
             wait(lambda:all(f.done() for f in wave2),"ASR + Demucs",120)
             w2=[f.result() for f in wave2];print("WAVE2",json.dumps(w2),flush=True)
+            wait(lambda:(root/"voxcpm.json").exists(),"TTS completion",300)
             wait(lambda:(root/"demucs.json").exists(),"600s Demucs",650)
             dem=read(root/"demucs.json");tts=read(root/"voxcpm.json");status=rpc({"op":"status"})
             assert all(r["sha256"]==warm["sha256"] for r in w1+w2)
@@ -276,6 +302,11 @@ def main():
             result={"ab":ab,"demucs":dem,"tts":tts,"asr_warm":warm,"wave1":w1,"wave2":w2,
                     "peak_mib":peak,"min_free_mib":minfree,"wall_s":time.monotonic()-t,
                     "broker":status["cuda_adaptive"]}
+            if a.ensemble:
+                result["long_baseline"]=read(root/"long_baseline.json")
+                assert dem["bitwise_equal"]
+                assert "ensemble=2" in (root/"demucs.log").read_text()
+                assert "ensemble fallback" not in (root/"demucs.log").read_text()
             save(root/"acceptance.json",result)
             print("ACCEPTANCE",json.dumps(result),flush=True)
         finally:

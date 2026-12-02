@@ -132,3 +132,45 @@ real-model quality and memory validation.
   The ensemble prototype remains disconnected from production. Long
   600 s chunks, cooperative GPU leases, cancellation, and concurrent
   ASR/TTS memory/throughput still require qualification.
+
+
+## Qualified dual-model Demucs production profile
+
+Enable with VIDEOROLL_DEMUCS_ENSEMBLE_WORKERS=2 in the native service
+environment, with the existing adaptive CUDA cooperative gates enabled.
+Default is serial. The qualified htdemucs_ft profile uses four original
+models, SHIFTS=3, two concurrent model streams, the original split/overlap
+algorithm and the exact sequential random-shift sequence. The process
+advances its Python RNG to the original sequential post-window state.
+Checkpoint identity and 600 s ownership remain unchanged. Each stream
+synchronizes before releasing its compute lease; the ASR intent gate
+still drains both active units before exclusive admission. Per-model
+output accumulation retains the original order.
+
+Requires a CUDA device with at least 30 GiB total and 8 GiB free at
+window admission. Unsupported models and low memory use serial inference;
+a CUDA OOM joins both workers, restores the RNG, clears the cache and
+retries the uncommitted window serially. Other failures propagate.
+The existing memory budget is not a hard allocator quota.
+
+Acceptance (2026-12-02, V100, actual htdemucs_ft, actual broker and
+VoxCPM2, unchanged production inputs):
+- 60 s original 17.835 s, dual 11.815 s, all four stems bitwise equal.
+- 600 s serial with other models resident but not computing: 166.805 s.
+- 600 s dual under queued ASR and four TTS batches: 172.396 s, all four
+  stem SHA-256 hashes identical to serial, 2508 compute units, maximum
+  unit 0.553 s. The workload conditions differ; this is not a paired
+  throughput comparison under identical concurrency.
+- Eight 120 s ASR requests succeeded, identical transcript hashes;
+  three actual burst grants. 128 valid TTS clips (683.52 s).
+- Total mixed workload 175.195 s; sampled whole-GPU peak 21678 MiB,
+  minimum free 10817 MiB; no OOM. PyTorch Demucs peak allocated
+  1139.83 MiB. TTS validation checks valid audio, not subjective quality.
+- 20 regression tests passed, plus two additional tests covering
+  aggregate callbacks/RNG continuation and injected OOM/low-memory
+  fallback. Real GPU OOM was not deliberately induced.
+Evidence: /DATA/youdub-runtime/ensemble-accept-20261202-2244/acceptance.json.
+
+Run benchmark_cuda_adaptive.py --ensemble for long-load qualification.
+Set the flag to 1 and safely restart the native service to revert.
+The serial option and prior checkpoints remain compatible.

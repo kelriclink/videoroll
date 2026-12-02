@@ -80,3 +80,15 @@ def torch_dubbing_unit(runtime=None):
                 import torch
                 if torch.cuda.is_initialized():
                     torch.cuda.synchronize()
+
+@contextmanager
+def torch_stream_dubbing_unit(runtime=None):
+    """Demucs explicitly submits each model's work to its own current stream."""
+    with dubbing_unit(runtime) as mode:
+        try:
+            yield mode
+        finally:
+            if mode != "disabled":
+                import torch
+                if torch.cuda.is_initialized():
+                    torch.cuda.current_stream().synchronize()

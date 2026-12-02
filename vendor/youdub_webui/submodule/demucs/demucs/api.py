@@ -239,7 +239,7 @@ class Separator:
         return wav
 
     def separate_tensor(
-        self, wav: th.Tensor, sr: Optional[int] = None, *, compute_gate=None
+        self, wav: th.Tensor, sr: Optional[int] = None, *, compute_gate=None, ensemble_workers=1
     ) -> Tuple[th.Tensor, Dict[str, th.Tensor]]:
         """
         Separate a loaded tensor.
@@ -269,7 +269,14 @@ class Separator:
         ref = wav.mean(0)
         wav -= ref.mean()
         wav /= ref.std() + 1e-8
-        out = apply_model(
+        if ensemble_workers == 2 and self._split and compute_gate is not None:
+            from demucs_ensemble import qualified_ensemble
+            out = qualified_ensemble(self._model,wav[None],
+                segment=self._segment,shifts=self._shifts,overlap=self._overlap,
+                device=self._device,compute_gate=compute_gate,callback=self._callback,
+                callback_arg=_replace_dict(self._callback_arg,("audio_length",wav.shape[1])))
+        else:
+            out = apply_model(
                 self._model,
                 wav[None],
                 segment=self._segment,
@@ -287,8 +294,9 @@ class Separator:
             )
         if out is None:
             raise KeyboardInterrupt
-        out *= ref.std() + 1e-8
-        out += ref.mean()
+        with th.inference_mode():
+            out *= ref.std() + 1e-8
+            out += ref.mean()
         wav *= ref.std() + 1e-8
         wav += ref.mean()
         return (wav, dict(zip(self._model.sources, out[0])))
