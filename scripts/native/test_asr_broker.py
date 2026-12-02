@@ -5,6 +5,7 @@ Run: python3 scripts/native/test_asr_broker.py --binary /path/to/videoroll-v2
 """
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -77,7 +78,12 @@ def main():
         fake=root/"fake.py"; fake.write_text(FAKE);fake.chmod(0o700)
         model=root/"model";model.mkdir()
         runtime=root/"youdub";runtime.mkdir()
-        env={"PATH":os.environ["PATH"],"HOME":tmp,"VIDEOROLL_V2_STORAGE_ROOT":tmp,
+        # Predictable GPU readiness for the automatic policy, without
+        # consulting or touching production accelerators.
+        fake_smi=root/"nvidia-smi"
+        fake_smi.write_text("#!/bin/sh\necho 20000\n")
+        fake_smi.chmod(0o700)
+        env={"PATH":str(root)+":"+os.environ["PATH"],"HOME":tmp,"VIDEOROLL_V2_STORAGE_ROOT":tmp,
              "VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE":str(fake),
              "VIDEOROLL_V2_CUDA_ASR_PYTHON":sys.executable,
              "VIDEOROLL_V2_CUDA_ASR_BRIDGE":str(fake),
@@ -96,6 +102,20 @@ def main():
             duplicate=subprocess.run(argv,input=b"",env=env,capture_output=True,timeout=5)
             assert duplicate.returncode!=0
             assert snapshot(path)==before
+            def select(ov_jobs,cuda_jobs,ov=True,cuda=True):
+                return rpc(path,{"op":"select","openvino":ov,"cuda":cuda,"ov_jobs":ov_jobs,"cuda_jobs":cuda_jobs})
+            assert select(0,0)["result"]["engine"]=="cuda-whisper"
+            assert select(0,1)["result"]["engine"]=="openvino"
+            assert select(3,1)["result"]["engine"]=="cuda-whisper"
+            with (runtime/".videoroll-native-gpu.lock").open("a") as gpu:
+                fcntl.flock(gpu,fcntl.LOCK_EX)
+                assert select(0,0)["result"]["engine"]=="openvino"
+                assert select(0,0,ov=False)["result"]["engine"]=="cuda-whisper"
+            fake_smi.write_text("#!/bin/sh\necho 5000\n")
+            assert select(0,0)["result"]["engine"]=="openvino"
+            assert not select(0,0,ov=False,cuda=False)["ok"]
+            fake_smi.write_text("#!/bin/sh\necho 20000\n")
+            print("PASS automatic backend policy, CUDA fence, memory headroom and unavailable models",flush=True)
             with concurrent.futures.ThreadPoolExecutor(3) as pool:
                 a=pool.submit(rpc,path,infer("openvino",model,1.2))
                 b=pool.submit(rpc,path,infer("cuda-whisper",model,1.2))

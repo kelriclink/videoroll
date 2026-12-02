@@ -274,6 +274,7 @@ export function TaskDetailSubtitle({ controller }: { controller: TaskDetailContr
 
                   <option value="openvino">openvino（方案2 / Intel Arc）</option>
                   <option value="cuda-whisper">CUDA Whisper（NVIDIA / V100）</option>
+                  <option value="auto-local">本地自动负载均衡（CUDA / OpenVINO）</option>
                   <option value="external-whisper">在线 Whisper（使用 ASR 设置中的服务地址）</option>
                   <option value="groq-whisper">groq-whisper（GroqCloud，自动切片）</option>
                   <option value="cloudflare-workers-ai">cloudflare-workers-ai（原生时间轴）</option>

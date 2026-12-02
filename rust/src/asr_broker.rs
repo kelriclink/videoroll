@@ -196,6 +196,66 @@ pub async fn invoke(request: &Value, timeout: Duration) -> AppResult<Value> {
     .await
     .map_err(|_| unavailable("ASR broker deadline exceeded"))?
 }
+/// Selection is advisory; the Worker durably fences and records the
+/// chosen backend before any audio is submitted.
+pub async fn select_backend(
+    ov: bool,
+    cuda: bool,
+    ov_jobs: u64,
+    cuda_jobs: u64,
+) -> AppResult<Value> {
+    tokio::time::timeout(Duration::from_secs(8),async{
+        let mut stream=ensure(&root()?).await?;
+        write_frame(&mut stream,&json!({"op":"select","openvino":ov,"cuda":cuda,"ov_jobs":ov_jobs,"cuda_jobs":cuda_jobs}),MAX_REQUEST).await?;
+        let v=read_frame(&mut stream,MAX_RESPONSE).await?;
+        if v["ok"]==true{Ok(v["result"].clone())}else{Err(unavailable("ASR broker has no eligible backend"))}
+    }).await.map_err(|_|unavailable("ASR backend selection timed out"))?
+}
+fn choose_backend(
+    ov: bool,
+    cuda: bool,
+    ov_jobs: u64,
+    cuda_jobs: u64,
+    cuda_available: bool,
+) -> Option<(&'static str, &'static str)> {
+    match (ov, cuda) {
+        (false, false) => None,
+        (true, false) => Some(("openvino", "only_openvino")),
+        (false, true) => Some(("cuda-whisper", "only_cuda")),
+        (true, true) if !cuda_available => Some(("openvino", "cuda_busy_or_memory")),
+        (true, true) if cuda_jobs == 0 => Some(("cuda-whisper", "cuda_idle")),
+        (true, true) if ov_jobs == 0 => Some(("openvino", "openvino_idle")),
+        (true, true) if cuda_jobs <= ov_jobs => Some(("cuda-whisper", "cuda_preferred_queue")),
+        _ => Some(("openvino", "openvino_shorter_queue")),
+    }
+}
+async fn cuda_available() -> bool {
+    let runtime = std::env::var_os("VIDEOROLL_V2_YOUDUB_RUNTIME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/DATA/videoroll-rust-youdub"));
+    // This is a nonblocking observation only, not a replacement for
+    // the backend's exclusive GPU admission fence.
+    let Ok(gate) = lock(&runtime.join(".videoroll-native-gpu.lock")) else {
+        return false;
+    };
+    drop(gate);
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        .kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut rows = text.lines();
+    let free = rows
+        .next()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    free >= 10000 && rows.next().is_none()
+}
 pub async fn status(root: &Path) -> Value {
     let result = tokio::time::timeout(Duration::from_secs(2), async {
         let mut stream = connect(&endpoint(root)).await?;
@@ -307,7 +367,7 @@ impl Broker {
     async fn snapshot(&self) -> Value {
         let (ov, cuda) = crate::local_inference::resident_snapshot().await;
         json!({"state":"online","pid":std::process::id(),"uptime_seconds":self.started.elapsed().as_secs(),
-            "transport":"unix-framed-json","max_inflight":32,"backends":[
+            "transport":"unix-framed-json","max_inflight":32,"auto_balance":true,"backends":[
                 self.ov.snapshot("openvino",crate::local_inference::configured(),ov),
                 self.cuda.snapshot("cuda-whisper",crate::local_inference::cuda_configured(),cuda)]})
     }
@@ -365,6 +425,28 @@ impl Broker {
             .map_err(|_| unavailable("ASR request read timeout"))??;
         let value = match r["op"].as_str() {
             Some("status") => json!({"ok":true,"result":self.snapshot().await}),
+            Some("select") => {
+                let ov = r["openvino"] == true && crate::local_inference::configured();
+                let cuda = r["cuda"] == true && crate::local_inference::cuda_configured();
+                let ov_load = {
+                    let s = self.ov.stats.lock().unwrap();
+                    s.queued + s.running
+                };
+                let cuda_load = {
+                    let s = self.cuda.stats.lock().unwrap();
+                    s.queued + s.running
+                };
+                let ov_jobs = r["ov_jobs"].as_u64().unwrap_or(0).max(ov_load);
+                let cuda_jobs = r["cuda_jobs"].as_u64().unwrap_or(0).max(cuda_load);
+                let available = cuda && cuda_available().await;
+                match choose_backend(ov, cuda, ov_jobs, cuda_jobs, available) {
+                    Some((engine, reason)) => {
+                        json!({"ok":true,"result":{"engine":engine,"reason":reason,"cuda_available":available,"openvino_jobs":ov_jobs,"cuda_jobs":cuda_jobs}})
+                    }
+                    None => json!({"ok":false,"error":"no eligible ASR backend"}),
+                }
+            }
+
             Some("infer") => {
                 // A canceled Worker request closes the socket. Dropping the
                 // checked-out inference future releases its lane and child.
@@ -432,4 +514,33 @@ pub async fn serve(root: PathBuf) -> AppResult<()> {
     }
     let _ = std::fs::remove_file(&path);
     Ok(())
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    #[test]
+    fn selection_respects_cuda_fence_and_independent_lanes() {
+        assert_eq!(
+            choose_backend(true, true, 0, 0, true).unwrap().0,
+            "cuda-whisper"
+        );
+        assert_eq!(
+            choose_backend(true, true, 0, 1, true).unwrap().0,
+            "openvino"
+        );
+        assert_eq!(
+            choose_backend(true, true, 3, 0, false).unwrap().0,
+            "openvino"
+        );
+        assert_eq!(
+            choose_backend(true, true, 3, 1, true).unwrap().0,
+            "cuda-whisper"
+        );
+        assert_eq!(
+            choose_backend(false, true, 0, 2, false).unwrap().0,
+            "cuda-whisper"
+        );
+        assert!(choose_backend(false, false, 0, 0, true).is_none());
+    }
 }

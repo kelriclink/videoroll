@@ -11,6 +11,7 @@ const ENGINES: &[&str] = &[
     "mock",
     "openvino",
     "cuda-whisper",
+    "auto-local",
     "external-whisper",
     "groq-whisper",
     "cloudflare-workers-ai",
@@ -81,6 +82,7 @@ pub(crate) fn view(v: &Value) -> Value {
     let model_default = match engine.as_str() {
         "openvino" => env("SUBTITLE_OPENVINO_MODEL", ""),
         "cuda-whisper" => env("SUBTITLE_CUDA_WHISPER_MODEL", "large-v3"),
+        "auto-local" => "large-v3".into(),
         "external-whisper" => env("SUBTITLE_EXTERNAL_WHISPER_MODEL", "whisper-1"),
         "groq-whisper" => env("SUBTITLE_GROQ_WHISPER_MODEL", "whisper-large-v3-turbo"),
         "cloudflare-workers-ai" => env(
@@ -433,8 +435,15 @@ async fn asr_put(State(state): State<AppState>, Json(body): Json<Value>) -> AppR
     tx.commit().await?;
     Ok(Json(view(&json!(value))))
 }
-async fn asr_runtime(State(state):State<AppState>)->Json<Value>{
-    Json(crate::asr_broker::status(&state.config.storage_root).await)
+async fn asr_runtime(State(state):State<AppState>)->AppResult<Json<Value>>{
+    let mut snapshot=crate::asr_broker::status(&state.config.storage_root).await;
+    let assigned:Value=sqlx::query_scalar("SELECT COALESCE(jsonb_agg(jsonb_build_object('task_id',j.task_id,'engine',j.result#>>'{asr_assignment,engine}',
+        'reason',j.result#>>'{asr_assignment,reason}','mode',j.result#>>'{asr_assignment,mode}')),'[]'::jsonb)
+        FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id WHERE j.stage='subtitle' AND j.state='running'
+        AND j.lease_until>clock_timestamp() AND w.state='running' AND w.generation=j.generation AND j.result ? 'asr_assignment'")
+        .fetch_one(&state.db.pool).await?;
+    snapshot["assignments"]=assigned;
+    Ok(Json(snapshot))
 }
 pub fn router() -> Router<AppState> {
     Router::new().route("/subtitle/asr/settings", get(asr_get).put(asr_put))

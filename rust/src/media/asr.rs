@@ -2404,6 +2404,65 @@ async fn repair_translation(
 /// Resolve the currently saved Python subtitle.asr configuration when
 /// executing a new subtitle stage, instead of reusing startup-only options.
 /// Non-HTTP engines continue through the external worker path.
+// Resolve a whole-job backend before fingerprinting any ASR window.
+async fn auto_local_asr(config:&Config,db:&Database,job:&WorkItem,settings:&Value)->AppResult<(Value,String)>{
+    let ov_model=std::env::var("SUBTITLE_AUTO_OPENVINO_MODEL").unwrap_or_else(|_|"whisper-large-v3-fp16-ov".into());
+    let cuda_model=std::env::var("SUBTITLE_AUTO_CUDA_MODEL").unwrap_or_else(|_|"large-v3".into());
+    let ov=crate::local_inference::asr_settings("openvino",&ov_model,settings).await.ok();
+    let cuda=crate::local_inference::asr_settings("cuda-whisper",&cuda_model,settings).await.ok();
+    if ov.is_none()&&cuda.is_none(){return Err(AppError::Unavailable("automatic local ASR has no installed model".into()));}
+    // Serialize only the short selection/assignment transaction, not inference.
+    // Assignment survives retries and is scoped to this job generation.
+    let mut tx=db.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:asr-auto-selection'))").execute(&mut *tx).await?;
+    let row:Option<Value>=sqlx::query_scalar("SELECT COALESCE(j.result,'{}'::jsonb) FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
+       WHERE j.id=$1 AND j.lease_token=$2 AND j.generation=$3 AND j.state='running' AND j.lease_until>clock_timestamp()
+         AND w.state='running' AND w.generation=j.generation FOR UPDATE OF j")
+        .bind(job.id).bind(job.lease_token).bind(job.generation).fetch_optional(&mut *tx).await?;
+    let row=row.ok_or_else(||AppError::Conflict("ASR selection lost task lease".into()))?;
+    let prior=&row["asr_assignment"];
+    let pinned=prior["engine"].as_str().filter(|_|prior["generation"].as_i64()==Some(job.generation as i64));
+    let selection=if let Some(engine)=pinned{
+        json!({"engine":engine,"reason":"resume_pinned"})
+    }else{
+        // The pre-broker production version used OpenVINO. Do not discard its
+        // existing windows simply because the default was changed to auto.
+        let workspace=config.storage_root.join(format!("v2/sub/{}/{}/work",job.task_id,job.id));
+        let legacy=std::fs::read_dir(&workspace).ok().is_some_and(|entries|entries.filter_map(Result::ok)
+            .any(|e|e.file_name().to_str().is_some_and(|n|n.starts_with("asr-")&&n.ends_with(".json"))));
+        if legacy && ov.is_some(){
+            json!({"engine":"openvino","reason":"legacy_checkpoint"})
+        }else{
+            let counts:(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE j.result#>>'{asr_assignment,engine}'='openvino'),
+                count(*) FILTER(WHERE j.result#>>'{asr_assignment,engine}'='cuda-whisper')
+                FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
+                WHERE j.stage='subtitle' AND j.state='running' AND j.lease_until>clock_timestamp() AND j.id<>$1
+                AND w.state='running' AND w.generation=j.generation").bind(job.id).fetch_one(&mut *tx).await?;
+            crate::asr_broker::select_backend(ov.is_some(),cuda.is_some(),counts.0 as u64,counts.1 as u64).await?
+        }
+    };
+    let engine=selection["engine"].as_str().ok_or_else(||AppError::Unavailable("ASR backend selection missing".into()))?;
+    let mut chosen=if let Some(model)=prior["model"].as_str().filter(|_|pinned.is_some()){
+        crate::local_inference::asr_settings(engine,model,settings).await?
+    }else{
+        match engine{"openvino"=>ov,"cuda-whisper"=>cuda,_=>None}
+            .ok_or_else(||AppError::Unavailable("selected ASR backend unavailable".into()))?
+    };
+    chosen["default_language"]=settings["default_language"].clone();
+    // Retain the configured absolute model string for legacy OpenVINO
+    // checkpoint identity. Otherwise use the stable canonical directory.
+    let model=prior["model"].as_str().filter(|_|pinned.is_some()).map(str::to_owned)
+        .unwrap_or_else(||chosen["model_path"].as_str().unwrap_or("").to_owned());
+    let assignment=json!({"engine":chosen["engine"],"model":model,"device":chosen["device"],
+        "generation":job.generation,"reason":selection["reason"],"mode":"auto-local"});
+    let rows=sqlx::query("UPDATE vr2_jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object('asr_assignment',$1::jsonb),updated_at=now()
+        WHERE id=$2 AND lease_token=$3 AND generation=$4 AND state='running' AND lease_until>clock_timestamp()")
+        .bind(&assignment).bind(job.id).bind(job.lease_token).bind(job.generation).execute(&mut *tx).await?.rows_affected();
+    if rows!=1{return Err(AppError::Conflict("ASR assignment lease lost".into()));}
+    tx.commit().await?;
+    tracing::info!(task_id=%job.task_id,engine=%chosen["engine"],reason=%selection["reason"],"automatic ASR backend assigned");
+    Ok((chosen,model))
+}
 pub async fn runtime_asr_config(
     config: &Config,
     db: &Database,
@@ -2550,9 +2609,21 @@ pub async fn runtime_asr_config(
             );
             Ok(Some(out))
         }
+        "auto-local" => {
+            let (local,model)=auto_local_asr(config,db,job,&read).await?;
+            out.local_asr=Some(local);
+            out.asr_endpoint=None;
+            out.asr_api_key=None;
+            out.asr_model=model;
+            Ok(Some(out))
+        }
         "openvino" | "cuda-whisper" => {
             let mut local = crate::local_inference::asr_settings(engine, model, &read).await?;
             local["default_language"] = read["default_language"].clone();
+            let assigned=sqlx::query("UPDATE vr2_jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object('asr_assignment',$1::jsonb) WHERE id=$2 AND generation=$3 AND lease_token=$4 AND state='running' AND lease_until>clock_timestamp()")
+                .bind(json!({"engine":engine,"model":model,"generation":job.generation,"mode":"explicit","reason":"explicit"}))
+                .bind(job.id).bind(job.generation).bind(job.lease_token).execute(&db.pool).await?.rows_affected();
+            if assigned!=1{return Err(AppError::Conflict("ASR explicit assignment lease lost".into()));}
             out.local_asr = Some(local);
             out.asr_endpoint = None;
             out.asr_api_key = None;

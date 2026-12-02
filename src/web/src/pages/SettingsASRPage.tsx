@@ -190,7 +190,7 @@ export default function SettingsASRPage() {
   const [intelHardware, setIntelHardware] = useState<IntelHardwareProbe | null>(null);
   type ASRResident = { pid: number | null; model: string | null; kind: string; device: string; idle_seconds: number };
   type ASRPool = { engine: string; configured: boolean; queued: number; running: number; completed: number; failed: number; canceled: number; last_ms: number; mean_ms: number; last_model: string; last_device: string; residents: ASRResident[] | null };
-  type ASRRuntime = { state: string; pid?: number; uptime_seconds?: number; transport: string; max_inflight?: number; backends: ASRPool[] };
+  type ASRRuntime = { assignments?: {task_id:string;engine:string;reason:string;mode:string}[]; auto_balance?: boolean; state: string; pid?: number; uptime_seconds?: number; transport: string; max_inflight?: number; backends: ASRPool[] };
   const [runtime, setRuntime] = useState<ASRRuntime | null>(null);
   useEffect(() => {
     let active = true;
@@ -388,7 +388,7 @@ export default function SettingsASRPage() {
         </div>
         {runtime?.state === "online" ? (
           <>
-            <div className="mt-2 text-xs text-slate-500">PID {runtime.pid} · 运行 {Math.floor((runtime.uptime_seconds ?? 0)/60)} 分钟 · 请求容量 {runtime.max_inflight ?? "-"}（含等待）</div>
+            <div className="mt-2 text-xs text-slate-500">PID {runtime.pid} · 运行 {Math.floor((runtime.uptime_seconds ?? 0)/60)} 分钟 · 请求容量 {runtime.max_inflight ?? "-"}（含等待） · {runtime.auto_balance ? "支持自动分配" : "显式后端"}</div>
             <div className="mt-3 grid gap-3 lg:grid-cols-2">
               {runtime.backends.map(pool => (
                 <div className="rounded border border-slate-200 p-3" key={pool.engine}>
@@ -408,6 +408,12 @@ export default function SettingsASRPage() {
                 </div>
               ))}
             </div>
+            {runtime.assignments?.length ? <div className="mt-3 rounded border p-3 text-xs">
+              <div className="mb-2 font-medium">当前视频设备分配</div>
+              {runtime.assignments.map(a => <div className="flex flex-wrap justify-between gap-2 py-1" key={a.task_id + a.engine}>
+                <span className="font-mono">{a.task_id.slice(0,8)}</span><span>{a.engine}</span><span>{a.mode === "auto-local" ? "自动" : "指定"} · {a.reason}</span>
+              </div>)}
+            </div> : null}
             <div className="mt-2 text-xs text-slate-500">统计自管理进程启动起累计，包含 ASR 窗口及 VAD 请求；平均耗时含后端模型准备与推理，不含管理队列等待。</div>
           </>
         ) : <div className="mt-3 text-sm text-slate-500">管理进程未启动或当前版本尚未提供运行状态。</div>}
@@ -516,7 +522,7 @@ export default function SettingsASRPage() {
         </div>
 
         {!asrDefaults ? <div className="mt-2 text-sm text-slate-500">加载中…</div> : null}
-        {defaultEngine === "cuda-whisper" ? (
+        {["cuda-whisper","auto-local"].includes(defaultEngine) ? (
           <div className="mt-3 grid gap-3 rounded border p-3 lg:grid-cols-2">
             <label className="block text-sm">
               CUDA 计算精度
@@ -529,7 +535,7 @@ export default function SettingsASRPage() {
               Beam size
               <input className="mt-1 block w-full rounded border px-2 py-2" type="number" min={1} max={8} value={cudaNumBeams} onChange={(e) => setCudaNumBeams(e.target.value)} />
             </label>
-            <div className="text-xs text-slate-500 lg:col-span-2">CUDA 设备 0，使用本地 CTranslate2 模型目录（例如 large-v3），不自动下载或回退到 CPU。VAD 阈值沿用下方本地识别设置。</div>
+            <div className="text-xs text-slate-500 lg:col-span-2">CUDA 设备 0。本地自动模式使用预配置的 Large-v3 双后端模型，按整项任务选择设备，不混用断点；不自动下载或回退到 CPU。VAD 阈值沿用下方本地识别设置。</div>
           </div>
         ) : null}
 
@@ -539,13 +545,15 @@ export default function SettingsASRPage() {
             <div className="mb-1 text-xs text-slate-600">默认引擎</div>
             <select className="w-full rounded border px-3 py-2 text-sm" value={defaultEngine} onChange={(e) => {
               const next = e.target.value;
-              if (next === "cuda-whisper" && defaultEngine !== next) setDefaultModel("large-v3");
-              else if (defaultEngine === "cuda-whisper" && next !== defaultEngine) setDefaultModel("");
+              if (next === "auto-local") setDefaultModel("");
+              else if (next === "cuda-whisper" && defaultEngine !== next) setDefaultModel("large-v3");
+              else if (["cuda-whisper","auto-local"].includes(defaultEngine) && next !== defaultEngine) setDefaultModel("");
               setDefaultEngine(next);
             }}>
 
               <option value="openvino">openvino（方案2 / Intel Arc）</option>
                   <option value="cuda-whisper">CUDA Whisper（NVIDIA / V100）</option>
+                  <option value="auto-local">本地自动负载均衡（CUDA / OpenVINO）</option>
               <option value="external-whisper">在线 Whisper（自建 faster-whisper / OpenAI 兼容）</option>
               <option value="groq-whisper">groq-whisper（GroqCloud，自动切片）</option>
               <option value="cloudflare-workers-ai">cloudflare-workers-ai（原生时间轴）</option>
@@ -563,6 +571,7 @@ export default function SettingsASRPage() {
             <input
               className="w-full rounded border px-3 py-2 text-sm"
               value={defaultModel}
+              disabled={defaultEngine === "auto-local"}
               onChange={(e) => setDefaultModel(e.target.value)}
               placeholder="例如 /models/whisper/whisper-large-v3-fp16-ov"
             />

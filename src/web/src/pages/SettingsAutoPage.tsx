@@ -687,6 +687,7 @@ export default function SettingsAutoPage() {
 
                   <option value="openvino">OpenVINO（Intel）</option>
                   <option value="cuda-whisper">CUDA Whisper（NVIDIA / V100）</option>
+                  <option value="auto-local">本地自动负载均衡（CUDA / OpenVINO）</option>
                   <option value="external-whisper">OpenAI 兼容 Whisper 服务</option>
                   <option value="groq-whisper">GroqCloud Whisper</option>
                   <option value="cloudflare-workers-ai">Cloudflare Workers AI</option>
