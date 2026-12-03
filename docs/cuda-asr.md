@@ -59,9 +59,16 @@ The production `subtitle.asr` AppSetting enables the following tested options:
 - `cuda_multilingual=true` — per-segment language detection when the job language is automatic.
 - `cuda_encoder_retry_enabled=true` — reuse encoded GPU features for low-confidence re-decode; the broker disables overlapping CUDA ASR admission while this is active.
 - `cuda_idle_unload_seconds=60` — move idle model weights to CPU after 60 seconds; the Rust CUDA child remains eligible for reuse until its 300-second idle eviction.
+- `cuda_repetition_penalty=1.05` and `cuda_no_repeat_ngram_size=4` are enabled conservatively to discourage repeated decode loops; these are behavior-changing controls and should be reviewed against annotated speech samples.
 - `cuda_compute_type=float16`, `cuda_batch_size=4`, `cuda_auto_batch=true` remain the production baseline.
 
-Repetition controls remain neutral (`cuda_repetition_penalty=1.0`, `cuda_no_repeat_ngram_size=0`). Cross-video request aggregation and asynchronous broker scheduling are not enabled in production; only the lower-level CTranslate2 feasibility test has passed.
+Production release bridge verification on V100:
+
+- 30-second smoke sample: 4.785 s, language `zh`, 3 segments, one durable CT2 batch write, 100% word timestamp coverage.
+- 120-second sample with the low-confidence detector forced for exercising the experimental path: 7.386 s, 14 segments, 3/3 batches used Encoder reuse, 11 candidate segments re-decoded, zero candidates passed the replacement quality gate, 100% word timestamp coverage. The experiment confirms execution and conservative fallback, not a measured accuracy improvement.
+- GPU memory returned to 0 MiB for the test process after each bridge exited.
+
+Production repetition controls are enabled conservatively (`cuda_repetition_penalty=1.05`, `cuda_no_repeat_ngram_size=4`). Cross-video request aggregation and asynchronous broker scheduling are not enabled in production; only the lower-level CTranslate2 feasibility test has passed.
 
 ## Runtime paths
 
