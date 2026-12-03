@@ -35,7 +35,11 @@ while IFS= read -r -d '' script; do
   esac
   install -D -m "$(stat -c '%a' "$script")" "$script" "$out/scripts/native/$relative"
 done < <(find "$repo/scripts/native" -type f -print0)
-cp -a "$repo/vendor/youdub_webui" "$out/vendor/"
+# Runtime code must not include developer-owned Python caches.
+mkdir -p "$out/vendor/youdub_webui"
+(cd "$repo/vendor/youdub_webui" && tar --exclude=__pycache__ --exclude='*.pyc' --exclude='*.pyo' -cf - .) | (cd "$out/vendor/youdub_webui" && tar -xf -)
+# Ensure the service account can traverse/read all staged sources.
+chmod -R a+rX "$out/vendor/youdub_webui"
 git -C "$repo" rev-parse HEAD > "$out/SOURCE_REVISION"
 (cd "$out"; find bin web deploy scripts vendor share -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 echo "staged release: $out (not installed or started)"
