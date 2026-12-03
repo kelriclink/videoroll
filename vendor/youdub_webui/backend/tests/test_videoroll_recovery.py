@@ -62,6 +62,27 @@ class RecoveryTests(unittest.TestCase):
                 finally:
                     writer.close()
 
+    def test_demucs_pcm_identity_ignores_container_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory)/"first.wav"
+            second = Path(directory)/"second.wav"
+            samples = np.arange(100, dtype=np.float32)/200
+            sf.write(first, samples, 100, subtype="FLOAT")
+            raw = bytearray(first.read_bytes())
+            # libsndfile FLOAT WAV files contain a PEAK timestamp. If the
+            # container differs while the decoded samples match, reuse is safe.
+            pos = raw.find(b"PEAK")
+            if pos >= 0:
+                raw[pos+12:pos+16] = b"\x01\x02\x03\x04"
+            else:
+                raw.extend(b"JUNK\x04\x00\x00\x00test")
+                raw[4:8] = (len(raw)-8).to_bytes(4, "little")
+            second.write_bytes(raw)
+            self.assertNotEqual(demucs._sha256(first), demucs._sha256(second))
+            self.assertEqual(demucs._pcm_sha256(first), demucs._pcm_sha256(second))
+            sf.write(second, samples+0.1, 100, subtype="FLOAT")
+            self.assertNotEqual(demucs._pcm_sha256(first), demucs._pcm_sha256(second))
+
     def test_demucs_resume_and_corruption(self):
         rate, channels = 100, 2
         samples = np.stack((np.sin(np.arange(1000)/17), np.cos(np.arange(1000)/13)), axis=1).astype(np.float32)*0.5

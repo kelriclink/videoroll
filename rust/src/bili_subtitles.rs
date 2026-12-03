@@ -129,7 +129,7 @@ pub async fn enqueue_locked(
         "UPDATE operation_inbox SET
            bili_sync_source_key=$4,bili_sync_aid=$5,bili_sync_bvid=$6,
            bili_sync_parts=$7,bili_sync_state='pending',bili_sync_created_at=now(),
-           bili_sync_next_attempt_at=now(),bili_sync_reference_deadline=now()+interval '7 days',
+           bili_sync_next_attempt_at=now()+interval '120 seconds',bili_sync_reference_deadline=now()+interval '7 days',
            updated_at=now()
            WHERE id=$1 AND task_id=$2 AND workflow_id=$3
             AND stage='publish' AND runtime_engine='rust-v2' AND bili_sync_state IS NULL",

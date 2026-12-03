@@ -3487,7 +3487,7 @@ async fn process_inner(
         (WINDOW, OVERLAP)
     };
     let mut asr_identity_inputs = json!({
-        "checkpoint_version":10,"timing_refine_revision":2,"semantic_word_revision":2,"local_word_revision":3,"cuda_asr_runtime_revision":5,"video_sha256":source_digest,
+        "checkpoint_version":10,"timing_refine_revision":2,"semantic_word_revision":2,"local_word_revision":3,"cuda_asr_runtime_revision":6,"video_sha256":source_digest,
         "model":config.asr_model,"asr_endpoint":config.asr_endpoint,"local_asr":config.local_asr,
         "asr_request_options":config.asr_request_options,
         "language":profile.asr_language,"duration_ms":(duration*1000.0).round() as u64,

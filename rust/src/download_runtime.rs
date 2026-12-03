@@ -355,6 +355,14 @@ pub async fn active_progress(
     })
     .transpose()
 }
+// Only a real transfer is eligible. Metadata extraction, completed media
+// muxing and an unknown remaining size must not be classified as low speed.
+fn transfer_is_slow(progress: Option<&Progress>, baseline: i64, elapsed: Duration) -> bool {
+    elapsed>=Duration::from_secs(180) && progress.is_some_and(|p|
+        p.total_bytes.is_some_and(|n|n.saturating_sub(p.downloaded_bytes)>1048576)
+        && (p.downloaded_bytes.saturating_sub(baseline) as f64 / elapsed.as_secs_f64())<32768.0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FailureKind {
     FormatUnavailable,
@@ -362,6 +370,7 @@ enum FailureKind {
     Verification,
     RateLimited,
     Network,
+    Stalled,
     Disk,
     Other,
 }
@@ -373,6 +382,7 @@ impl FailureKind {
             Self::Verification => "authentication or bot verification required",
             Self::RateLimited => "upstream rate limited",
             Self::Network => "network or incomplete transfer",
+            Self::Stalled => "download transfer stalled or persistently slow",
             Self::Disk => "local storage write failed",
             Self::Other => "unclassified extractor failure",
         }
@@ -537,6 +547,7 @@ pub async fn run(
     if let Some(path) = recovered.pop() {
         return Ok(path);
     }
+    let mut retried_stall = false;
     loop {
         if !scheduler.heartbeat(job).await? {
             return Err(AppError::Conflict("download lease lost".into()));
@@ -590,7 +601,15 @@ pub async fn run(
                     });
             }
             Some(error) => {
+                // First try the same backend and URL again so --continue can
+                // reuse the exact partials. Only then change backend.
+                if error == FailureKind::Stalled && !retried_stall {
+                    retried_stall = true;
+                    tracing::info!(job_id=%job.id,backend=backend.dir(),"resuming stalled transfer on same backend");
+                    continue;
+                }
                 if let Some(next) = backend.fallback(error, settings.compatibility) {
+                    retried_stall = false;
                     record(
                         db,
                         job,
@@ -655,6 +674,10 @@ async fn run_attempt(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Isolate yt-dlp and its external downloader so a stalled attempt
+    // cannot leave aria2c/ffmpeg running in the background.
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command.spawn()?;
     let stdout = child
         .stdout
@@ -674,12 +697,40 @@ async fn run_attempt(
     let mut last_p = None::<Progress>;
     let mut reporter = DownloadProgressReporter::default();
     let mut has_closed = false;
+    // Count useful progress, not just progress callbacks. A stalled transfer
+    // must give up its slot even if yt-dlp still emits unchanged byte counts.
+    let mut last_useful = Instant::now();
+    let mut useful_bytes = 0_i64;
+    let mut transfer_finished = false;
+    let mut saw_progress = false;
+    let mut throughput_start = Instant::now();
+    let mut throughput_bytes = 0_i64;
+    let mut stall_poll = interval(Duration::from_secs(10));
     loop {
         tokio::select! {
             line=lines.next(),if !has_closed=>{
                 match line{
                     Some(Ok(line))=>{
                         if let Some((p,finished))=reporter.hook(&line){
+                            if !saw_progress {
+                                throughput_start=Instant::now();
+                                throughput_bytes=p.downloaded_bytes;
+                                last_useful=Instant::now();
+                            }
+                            saw_progress=true;
+                            // Reset on a per-format/attempt restart; avoid a
+                            // stale high-water mark suppressing progress forever.
+                            if p.downloaded_bytes < useful_bytes && p.percent==0 {
+                                useful_bytes=0;
+                                last_useful=Instant::now();
+                                throughput_start=Instant::now();
+                                throughput_bytes=p.downloaded_bytes;
+                            }
+                            if p.downloaded_bytes.saturating_sub(useful_bytes)>=65536 || finished {
+                                useful_bytes=p.downloaded_bytes;
+                                last_useful=Instant::now();
+                            }
+                            transfer_finished=finished && p.percent>=95;
                             if finished || last_record.elapsed()>=Duration::from_millis(500)
                                 || last_p.as_ref().is_none_or(|old|p.percent!=old.percent && (p.percent-old.percent).abs()>=5)
                             {
@@ -717,6 +768,27 @@ async fn run_attempt(
                 }).await;
                 if let Some(p)=last_p.as_ref(){record(db,job,p).await?;}
                 return Ok(None);
+            },
+            _=stall_poll.tick()=>{
+                // Allow metadata extraction and final muxing to complete. Only
+                // interrupt a known active transfer whose bytes stopped advancing.
+                let measured = throughput_start.elapsed();
+                let slow = saw_progress && !transfer_finished && transfer_is_slow(last_p.as_ref(),throughput_bytes,measured);
+                let stalled = saw_progress && !transfer_finished && last_useful.elapsed()>=Duration::from_secs(120);
+                if stalled || slow {
+                    tracing::warn!(job_id=%job.id,bytes=useful_bytes,stall_seconds=last_useful.elapsed().as_secs(),slow,"yt-dlp transfer stalled or persistently slow; retaining backend partials");
+                    #[cfg(unix)]
+                    if let Some(pid)=child.id() {
+                        // The child owns its own process group, not the worker's.
+                        unsafe { libc::kill(-(pid as i32),libc::SIGKILL); }
+                    }
+                    child.kill().await?;
+                    return Ok(Some(FailureKind::Stalled));
+                }
+                if measured>=Duration::from_secs(180) {
+                    throughput_start=Instant::now();
+                    throughput_bytes=last_p.as_ref().map_or(0,|p|p.downloaded_bytes);
+                }
             },
             _=heartbeat.tick()=>{
                 if !scheduler.heartbeat(job).await?{
@@ -874,6 +946,22 @@ print('[download] vr2|100|100|NA|1000|0|100.0%')
         assert!(merged[1].contains("player_client=tv,android_sdkless,web"));
         assert!(extractor_args_from("[]",false,None).is_err());
     }
+    #[test]
+    fn sustained_slow_transfer_requires_known_remaining_bytes_and_duration() {
+        let mut p=Progress{downloaded_bytes:2*1024*1024,total_bytes:Some(20*1024*1024),speed_bytes_per_second:Some(1.),eta_seconds:None,percent:10};
+        assert!(!transfer_is_slow(Some(&p),0,Duration::from_secs(179)));
+        assert!(transfer_is_slow(Some(&p),0,Duration::from_secs(180)));
+        assert!(!transfer_is_slow(None,0,Duration::from_secs(180)));
+        p.downloaded_bytes=8*1024*1024;
+        assert!(!transfer_is_slow(Some(&p),0,Duration::from_secs(180)));
+        p.total_bytes=Some(p.downloaded_bytes+1024);
+        assert!(!transfer_is_slow(Some(&p),p.downloaded_bytes,Duration::from_secs(180)));
+        p.total_bytes=None;
+        assert!(!transfer_is_slow(Some(&p),p.downloaded_bytes,Duration::from_secs(180)));
+        assert_eq!(Backend::Parallel.fallback(FailureKind::Stalled,false),Some(Backend::Native));
+        assert_eq!(Backend::Native.fallback(FailureKind::Stalled,false),None);
+    }
+
     #[test]
     fn downloader_fallback_only_on_safe_categories() {
         assert_eq!(

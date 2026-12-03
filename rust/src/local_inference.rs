@@ -489,16 +489,22 @@ async fn invoke_cuda(request:&Value,timeout:Duration)->AppResult<Value>{
             let deadline=tokio::time::Instant::now()+Duration::from_secs(seconds);
             if (15..=300).contains(&unload_seconds) && unload_seconds < seconds {
                 tokio::time::sleep(Duration::from_secs(unload_seconds)).await;
-                // Do not interfere with another request or block on the GPU fence.
-                if let Ok(_gate)=CUDA_EXCHANGE_GATE.try_lock() {
-                    let mut pool=CUDA_SESSION.lock().await;
-                    if let Some(s)=pool.as_mut().filter(|s|s.idle_generation==generation) {
+                // Retry deferred unloads until eviction or a new request.
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(_gate)=CUDA_EXCHANGE_GATE.try_lock() {
+                        let mut pool=CUDA_SESSION.lock().await;
+                        let Some(s)=pool.as_mut().filter(|s|s.idle_generation==generation) else { return; };
                         let payload=br#"{"kind":"unload"}"#;
-                        if !matches!(tokio::time::timeout(Duration::from_secs(12),s.exchange(payload)).await,Ok(Ok(_))) {
-                            // An incomplete framed exchange cannot be safely reused.
-                            if let Some(mut s)=pool.take(){let _=s.child.kill().await;}
+                        match tokio::time::timeout(Duration::from_secs(12),s.exchange(payload)).await {
+                            Ok(Ok(status)) if status["loaded"] == false => break,
+                            Ok(Ok(_)) => {},
+                            _ => {
+                                if let Some(mut s)=pool.take(){let _=s.child.kill().await;}
+                                return;
+                            }
                         }
                     }
+                    tokio::time::sleep_until((tokio::time::Instant::now()+Duration::from_secs(5)).min(deadline)).await;
                 }
             }
             tokio::time::sleep_until(deadline).await;

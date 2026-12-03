@@ -1455,6 +1455,12 @@ impl Scheduler {
                       COALESCE(CASE WHEN jsonb_typeof(j.result->'estimated_render_seconds')='number' THEN (j.result->>'estimated_render_seconds')::double precision END,
                          COALESCE(NULLIF(media.duration_ms,0),$11::bigint)::double precision/2500.0)
                       * interval '1 second'))
+                    WHEN j.stage='download' THEN
+                    -- A size estimate is normally available only after probing or a
+                    -- previous attempt. Unknown sizes receive a modest penalty;
+                    -- aging limits the maximum advantage of a small download.
+                    LEAST(interval '5 minutes', GREATEST(interval '0 seconds',
+                      COALESCE(NULLIF(t.download_stage_total_bytes,0),268435456)::double precision / 4194304.0 * interval '1 second'))
                     WHEN j.stage='dubbing' THEN
                     LEAST(interval '30 minutes', GREATEST(interval '0 seconds',
                       COALESCE(NULLIF(media.duration_ms,0),$11::bigint)::double precision

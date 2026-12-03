@@ -27,7 +27,7 @@ V100 32GB 的协作准入采用 30 GiB 预算包络：ASR 6 GiB、Demucs 8 GiB�
 - `WhisperModel.transcribe` 支持原生多温度回退、静音幻觉处理、长区间顺序解码；批量模式固定关闭跨片段上下文且只使用首个温度，因此不能简单传参模拟这些能力。
 - `multilingual=True` 支持逐片段语言检测，可作为混合语言视频的可选模式；不应强制改变显式指定的语言。已接入设置，默认关闭，仅自动语言模式生效。
 - `repetition_penalty`、`no_repeat_ngram_size`、`patience` 可用于异常解码的对照实验；重复惩罚（1–1.5）和 N-gram（0–10）已接入设置，默认 1/0 不改变原行为；patience 暂时维持上游默认。真实口语可能本身重复。
-- CTranslate2 的 `encode`、`generate`、`align` 和 `detect_language` 支持复用同一编码特征。当前上游管线内部已利用部分复用，但首次批量识别与第二次顺序识别仍重复编码；新增实验性 Encoder 复用重试：在同一批次中复用已编码的 GPU StorageView 进行更高 Beam 解码，只接受改善低置信度输出的候选；仍保留后续顺序回退。CT2 不暴露 StorageView 批次切片接口，所以当前重复解码整个批次而不是仅部分样本。默认关闭，GPU 独占。
+- CTranslate2 的 `encode`、`generate`、`align` 和 `detect_language` 支持复用同一编码特征。当前上游管线内部已利用部分复用，但首次批量识别与第二次顺序识别仍重复编码；新增实验性 Encoder 复用重试：在同一批次中复用已编码的 GPU StorageView 进行更高 Beam 解码，只接受改善低置信度输出的候选；仍保留后续顺序回退。CT2 不暴露 StorageView 批次切片接口，所以当前重复解码整个批次而不是仅部分样本。默认关闭；新候选版本支持共享 GPU 准入，限制 Batch≤4、Beam≤3，额外重试前检查 8 GiB 空闲显存。
 - `generate(asynchronous=True)`、`inter_threads` 支持并行解码与多 worker；单张 V100 的两个独立音频特征输入已验证双 worker 异步解码，尚未接入生产 broker 的跨视频请求聚合；须测量联合负载后再启用。批量管线实例有可变时间戳状态，不应直接跨线程共享。
 - `unload_model` / `load_model` 已接入可选空闲卸载秒数（0 关闭；15–300 秒）。Rust 在模型空闲且 GPU 锁可用时请求 CT2 把权重移到 CPU，下次推理通过显存准入后重新加载。最终空闲回收仍由 Rust 管理。默认关闭，避免未经联合负载验证的频繁内存迁移。FlashAttention 2、张量并行不纳入当前单张 Volta GPU 的实施范围。
 - 当前仍使用上游 Silero VAD（不是把所有 VAD 运算宣称为 CUDA），CUDA 专属设置控制语音区间提取。Rust 负责全视频检查点，不依赖 OpenVINO ASR。
@@ -57,7 +57,7 @@ The production `subtitle.asr` AppSetting enables the following tested options:
 
 - `cuda_batch_checkpoint_enabled=true` — persist completed CT2 batches.
 - `cuda_multilingual=true` — per-segment language detection when the job language is automatic.
-- `cuda_encoder_retry_enabled=true` — reuse encoded GPU features for low-confidence re-decode; the broker disables overlapping CUDA ASR admission while this is active.
+- `cuda_encoder_retry_enabled=true` — reuse encoded GPU features for low-confidence re-decode; production cc4066d currently disables overlapping CUDA ASR admission while this is active; the next candidate removes this exclusion under bounded admission.
 - `cuda_idle_unload_seconds=60` — move idle model weights to CPU after 60 seconds; the Rust CUDA child remains eligible for reuse until its 300-second idle eviction.
 - `cuda_repetition_penalty=1.05` and `cuda_no_repeat_ngram_size=4` are enabled conservatively to discourage repeated decode loops; these are behavior-changing controls and should be reviewed against annotated speech samples.
 - `cuda_compute_type=float16`, `cuda_batch_size=4`, `cuda_auto_batch=true` remain the production baseline.
@@ -77,3 +77,15 @@ Production repetition controls are enabled conservatively (`cuda_repetition_pena
 - Model root: `SUBTITLE_WHISPER_MODEL_DIR`，默认 `/models/whisper`
 - GPU lock: `VIDEOROLL_V2_YOUDUB_RUNTIME/.videoroll-native-gpu.lock`
 - Library root: `VIDEOROLL_V2_CUDA_LIBRARY_ROOT`，包含 cuBLAS、cuDNN、CUDA runtime 和 nvJitLink 动态库
+
+
+## GPU 调度与端到端瓶颈优化（开发候选版本，尚未部署）
+
+- CPU 音频读取及 Silero VAD 在 GPU fence 外执行；无语音时直接返回。诊断增加 audio_load_ms、vad_ms、gpu_wait_ms、model_load_ms、inference_ms，以及 Rust broker_queue_wait_ms。
+- large-v3 FP16 Beam 1 + Encoder 复用允许共享准入。限制 Batch≤4、复用及顺序重试 Beam≤3，额外重试前检查 8 GiB 空闲显存；低余量保留首轮结果。静态预算和采样不能代替硬配额。检查点区分实际复用 Beam，并提升运行版本。
+- Rust 空闲卸载遇到其他任务持锁时每 5 秒重新尝试，直到 300 秒（或配置的）子进程回收期限；新请求使旧空闲计时失效。
+- V100 验收：故意持有 GPU 独占锁时，60 秒静音音频 789ms 返回（GPU wait/model/inference 均为 0）；120 秒语音强制触发复用，共享准入等待 32ms，冷加载 13.591s，推理 7.328s，3 批/11 候选，无 OOM，词级覆盖率 100%。卸载测试确认共享锁存在时返回 deferred；持续重试仍需生产长负载观察。
+- 下载：120 秒未增加至少 64 KiB 的有效进度、或 180 秒窗口平均低于 32 KiB/s 且已知剩余大于 1 MiB，重启独立进程组并保留部分文件；先同后端续传一次，再按既有回退策略处理。仅在已报告传输进度时启用；未完成的下载估算按大小以最多 5 分钟的 aging 惩罚排序，未知大小按 256 MiB 估算。不同后端仍不混用部分文件。
+- Demucs：已有检查点由 600 秒改为默认 180 秒（可用原环境变量覆盖），10 秒交叠不变；单 CPU 线程预读下一块，GPU 仍顺序处理窗口，保留双模型并行。PCM 指纹忽略 WAV 容器元数据变化，检查点 schema 更新，旧 schema 或旧分块参数的未完成检查点可能需要重算。CPU 故障注入、损坏重算、PCM 指纹测试通过，不宣称实际分离耗时已降低。
+- B 站原生字幕：独立同步账本首次尝试延迟 120 秒，已有 CID/分 P 校验、退避和独立状态保留；平台 404 原因尚未完全确认。
+- 尚未实现真正跨视频 CT2 动态批处理。当前上游 Batch 内部有 per-request 语言/时间轴/对齐状态，不能直接拼接不同视频或共享整个 BatchedInferencePipeline。需要支持按请求隔离特征、对齐状态、检查点、取消与输出拆分后再接入 broker。

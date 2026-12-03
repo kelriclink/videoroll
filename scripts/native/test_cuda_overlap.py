@@ -56,6 +56,7 @@ class OverlapTests(unittest.TestCase):
         with patch.dict(os.environ,{"VIDEOROLL_CUDA_ASR_OVERLAP":"1"}):
             req={"compute_type":"float16","num_beams":1,"device_index":0}
             self.assertTrue(cuda_asr.overlap_profile(req,Path("large-v3"),120*16000))
+            self.assertTrue(cuda_asr.overlap_profile({**req,"encoder_retry_enabled":True},Path("large-v3"),120*16000))
             self.assertFalse(cuda_asr.overlap_profile({**req,"num_beams":5},Path("large-v3"),120*16000))
             self.assertFalse(cuda_asr.overlap_profile(req,Path("large-v3"),121*16000))
             self.assertFalse(cuda_asr.overlap_profile(req,Path("other"),120*16000))

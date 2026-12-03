@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,7 +19,7 @@ from ..devices import resolve_device
 
 
 SHIFTS = 3
-DEFAULT_CHUNK_SECONDS = 600
+DEFAULT_CHUNK_SECONDS = 180
 OVERLAP_SECONDS = 10
 FINALIZE_BLOCK_FRAMES = 1 << 20
 LARGE_WAVE_FORMAT = "RF64"
@@ -57,6 +58,19 @@ def _sha256(path: Path) -> str:
     with path.open("rb") as f:
         while block := f.read(4 * 1024 * 1024):
             digest.update(block)
+    return digest.hexdigest()
+
+
+def _pcm_sha256(path: Path) -> str:
+    """Fingerprint decoded samples, not volatile WAV container metadata."""
+    digest = hashlib.sha256()
+    with sf.SoundFile(path) as reader:
+        digest.update(f"{reader.samplerate}:{reader.channels}:{len(reader)}:f32le".encode())
+        while True:
+            block = reader.read(FINALIZE_BLOCK_FRAMES, dtype="float32", always_2d=True)
+            if not len(block):
+                break
+            digest.update(np.asarray(block, dtype="<f4").tobytes())
     return digest.hexdigest()
 
 
@@ -271,6 +285,16 @@ def _finalize(
                     writer.write(block * scale)
 
 
+def _prefetch_window(path: Path, start: int, stop: int) -> np.ndarray:
+    # Separate file handle: never race the main reader's seek position.
+    with sf.SoundFile(path) as reader:
+        reader.seek(start)
+        samples = reader.read(stop-start, dtype="float32", always_2d=True)
+    if len(samples) != stop-start:
+        raise RuntimeError("Demucs prefetch returned incomplete audio")
+    return samples
+
+
 def _separate_window(
     *,
     reader: sf.SoundFile,
@@ -285,6 +309,7 @@ def _separate_window(
     peaks: dict[str, float],
     compute_gate=None,
     ensemble_workers=1,
+    prefetched=None,
 ) -> None:
     """Infer and write one window while retaining only overlap tails on return."""
     window = None
@@ -301,12 +326,13 @@ def _separate_window(
     previous = None
     completed = False
     try:
-        reader.seek(own_start)
-        window = reader.read(
-            window_stop - own_start,
-            dtype="float32",
-            always_2d=True,
-        )
+        if prefetched is None:
+            reader.seek(own_start)
+            window = reader.read(window_stop - own_start, dtype="float32", always_2d=True)
+        else:
+            window = prefetched
+            if len(window) != window_stop-own_start:
+                raise RuntimeError("Demucs prefetched window length mismatch")
         window_channels_first = np.ascontiguousarray(window.T)
         mix = torch_module.from_numpy(window_channels_first)
         if compute_gate is None:
@@ -444,14 +470,14 @@ def separate_audio(
         channels = separator.audio_channels
         _extract_audio(video_file, source_wav, sample_rate, channels)
         peaks = {"vocals": 0.0, "bgm": 0.0}
-        identity = {"schema": 1, "audio_sha256": _sha256(source_wav),
+        identity = {"schema": 2, "audio_sha256": _pcm_sha256(source_wav),
                     "model": "htdemucs_ft", "device": _device(), "rate": sample_rate,
                     "channels": channels, "chunk_seconds": chunk_seconds,
                     "overlap_seconds": OVERLAP_SECONDS, "shifts": shifts}
         vocal_parts, bgm_parts = [], []
         reuse_prefix = True
 
-        with sf.SoundFile(source_wav) as reader:
+        with sf.SoundFile(source_wav) as reader, ThreadPoolExecutor(max_workers=1) as prefetcher:
             plan = _chunk_plan(
                 len(reader),
                 chunk_seconds * sample_rate,
@@ -462,7 +488,11 @@ def separate_audio(
             progress_state["total"] = len(plan)
             tails: dict[str, np.ndarray | None] = {"vocals": None, "bgm": None}
 
+            pending_read = None
             for index, (own_start, own_stop, window_stop) in enumerate(plan):
+                # At most one next-window CPU read overlaps GPU inference.
+                current_audio = pending_read.result() if pending_read is not None else None
+                pending_read = None
                 progress_state["index"] = index
                 window = (own_start, own_stop, window_stop)
                 vocals_raw, bgm_raw, tail_path, marker = _chunk_paths(checkpoint, index)
@@ -479,6 +509,9 @@ def separate_audio(
                                 p.unlink()
                         _sync_dir(checkpoint)
                         reuse_prefix = False
+                    if index+1 < len(plan):
+                        next_start, _, next_stop = plan[index+1]
+                        pending_read = prefetcher.submit(_prefetch_window, source_wav, next_start, next_stop)
                     with (
                         sf.SoundFile(vocals_raw, "w", samplerate=sample_rate,
                                      channels=channels, subtype="FLOAT", format=LARGE_WAVE_FORMAT) as vocals_writer,
@@ -490,8 +523,10 @@ def separate_audio(
                             sample_rate=sample_rate, own_start=own_start, own_stop=own_stop,
                             window_stop=window_stop, writers={"vocals": vocals_writer, "bgm": bgm_writer},
                             tails=tails, peaks=peaks, compute_gate=compute_gate, ensemble_workers=ensemble_workers,
+                            prefetched=current_audio,
                         )
                     _commit_checkpoint(checkpoint, index, window, identity, tails, peaks)
+                current_audio = None
                 vocal_parts.append(vocals_raw)
                 bgm_parts.append(bgm_raw)
                 emit_progress(int((index + 1) / len(plan) * 100))

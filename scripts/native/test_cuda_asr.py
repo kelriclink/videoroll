@@ -14,6 +14,27 @@ def segment(start, end, text, score=-1.6, silence=0.7):
                            no_speech_prob=silence, compression_ratio=1.1, words=[])
 
 
+class PreflightTests(unittest.TestCase):
+    def test_silent_audio_never_acquires_gpu_or_loads_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "large-v3"
+            model.mkdir()
+            (model / "model.bin").touch()
+            (model / "config.json").touch()
+            with patch.dict("os.environ", {"VIDEOROLL_CUDA_ASR_MODEL_ROOT": tmp}), \
+                 patch.object(cuda_asr, "_load_audio", return_value=np.zeros(16000)), \
+                 patch.object(cuda_asr, "_speech_clips", return_value=([], 0.0)), \
+                 patch.object(cuda_asr, "gpu_admission", side_effect=AssertionError("GPU not needed")):
+                result = cuda_asr.transcribe({"kind":"asr","engine":"cuda-whisper",
+                                              "model_path":str(model),"audio":"unused.wav"})
+        self.assertEqual(result["gpu_admission"], "no_speech")
+        self.assertEqual(result["diagnostics"]["gpu_wait_ms"], 0)
+        self.assertEqual(result["diagnostics"]["model_load_ms"], 0)
+        self.assertEqual(result["diagnostics"]["inference_ms"], 0)
+        self.assertEqual(result["segments"], [])
+
+
 class BatchedAdapterTests(unittest.TestCase):
     def test_batched_call_keeps_timestamps_and_explicit_chunk_length(self):
         observed = {}

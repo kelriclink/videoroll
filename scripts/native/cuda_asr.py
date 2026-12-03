@@ -35,6 +35,8 @@ _ADAPTIVE_SUCCESS_STREAK = 0
 _ADAPTIVE_PROFILE = None
 _METRICS = {
     "last_latency_ms": 0,
+    "last_audio_load_ms": 0, "last_vad_ms": 0, "last_gpu_wait_ms": 0,
+    "last_model_load_ms": 0, "last_inference_ms": 0,
     "last_audio_seconds": 0.0,
     "last_batch_size": 0,
     "adaptive_batch_size": 4,
@@ -100,7 +102,6 @@ def overlap_profile(request, model_path, frames):
         and request.get("compute_type", "float16") == "float16"
         and int(request.get("device_index", 0)) == 0
         and int(request.get("num_beams", 1)) == 1
-        and not request.get("encoder_retry_enabled", False)
         and frames <= 120 * SAMPLE_RATE
     )
 
@@ -240,7 +241,7 @@ def _batch_journal(request, samples, model_path):
     digest = hashlib.sha256(samples.tobytes())
     digest.update(json.dumps(identity, sort_keys=True).encode())
     digest.update(repr((model.st_dev, model.st_ino, model.st_size, model.st_mtime_ns)).encode())
-    digest.update(b"cuda-batch-journal-v1")
+    digest.update(b"cuda-batch-journal-v2")
     return BatchJournal(audio.with_suffix(".wav.cuda-batches.json"), digest.hexdigest())
 
 
@@ -251,12 +252,15 @@ def _make_batched_pipeline(model):
         journal = None
         encoder_retry_beam = 0
         encoder_retry_stats = None
+        shared_retry = False
 
         def generate_segment_batched(self, features, tokenizer, options):
             encoder, outputs = super().generate_segment_batched(features, tokenizer, options)
             if self.encoder_retry_beam <= options.beam_size:
                 return encoder, outputs
             try:
+                if self.shared_retry and gpu_memory()[1] < 8192:
+                    return encoder, outputs
                 return encoder, _retry_encoded_batch(self, encoder, outputs, tokenizer, options)
             except Exception as exc:
                 # The first pass remains authoritative if optional GPU re-decode fails.
@@ -268,6 +272,8 @@ def _make_batched_pipeline(model):
                 return super().forward(features, tokenizer, chunks_metadata, options)
             key = self.journal.key(features, tokenizer, chunks_metadata, options,
                                    self.last_speech_timestamp)
+            # Different effective retry policies cannot replay each other's output.
+            key += f":beam{self.encoder_retry_beam}"
             cached = self.journal.get(key)
             if cached is not None:
                 self.last_speech_timestamp = cached["last_speech_timestamp"]
@@ -761,7 +767,9 @@ def transcribe(request):
     ):
         raise ValueError("invalid CTranslate2 model")
 
+    started = time.perf_counter()
     samples = _load_audio(request["audio"])
+    audio_load_ms = round((time.perf_counter() - started) * 1000)
     frames = len(samples)
     index = int(request.get("device_index", 0))
     precision = request.get("compute_type", "float16")
@@ -794,14 +802,67 @@ def transcribe(request):
         _ADAPTIVE_SUCCESS_STREAK = 0
         _ADAPTIVE_PROFILE = profile
 
+    vad_started = time.perf_counter()
+    clips, speech_seconds = _speech_clips(samples, request)
+    vad_ms = round((time.perf_counter() - vad_started) * 1000)
+    if not clips:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        _METRICS = {
+            **_METRICS,
+            "last_latency_ms": elapsed_ms,
+            "last_gpu_wait_ms": 0, "last_model_load_ms": 0, "last_inference_ms": 0,
+            "last_audio_load_ms": audio_load_ms, "last_vad_ms": vad_ms,
+            "last_audio_seconds": frames / SAMPLE_RATE,
+            "last_batch_size": 0,
+            "adaptive_batch_size": _ADAPTIVE_BATCH_SIZE,
+            "last_oom_retries": 0,
+            "last_batch_checkpoint_hits": 0,
+            "last_batch_checkpoint_writes": 0,
+            "last_encoder_retry": {"batches": 0, "candidates": 0, "replacements": 0, "elapsed_ms": 0},
+            "last_retry_regions": 0,
+            "last_retry_segments": 0,
+            "last_vad_segments": 0,
+            "last_segments": 0,
+            "last_language": language,
+            "last_language_probability": 1.0 if language else None,
+            "last_hallucination_silence_threshold": hallucination_threshold,
+        }
+        return {
+            "segments": [],
+            "text": "",
+            "language": language,
+            "language_probability": 1.0 if language else None,
+            "word_timestamps": True,
+            "gpu_admission": "no_speech",
+            "diagnostics": {
+                "raw_segments": 0,
+                "final_segments": 0,
+                "invalid_segments": 0,
+                "retry_regions": 0,
+                "retry_segments": 0,
+                "vad_segments": 0,
+                "vad_speech_seconds": 0.0,
+                "duration_seconds": frames / SAMPLE_RATE,
+                "batch_size": 0,
+                "oom_retries": 0,
+                "elapsed_ms": elapsed_ms,
+                "audio_load_ms": audio_load_ms, "vad_ms": vad_ms,
+                "gpu_wait_ms": 0, "model_load_ms": 0, "inference_ms": 0,
+                "hallucination_silence_threshold": hallucination_threshold,
+                "chunk_length_seconds": 30,
+            },
+        }
+
     # The legacy and phased YouDub runners obey this same global GPU fence.
     lock = Path(os.environ["VIDEOROLL_CUDA_ASR_GPU_LOCK"])
     shared = overlap_profile(request, model_path, frames)
-    started = time.perf_counter()
+    admission_started = time.perf_counter()
     warm = _KEY == key and _MODEL is not None and bool(_MODEL.model.model_is_loaded)
     with gpu_admission(
         lock, shared, warm, request.get("gpu_burst") is True
     ) as admission:
+        gpu_wait_ms = round((time.perf_counter() - admission_started) * 1000)
+        load_started = time.perf_counter()
         import ctranslate2
         from faster_whisper import BatchedInferencePipeline, WhisperModel
 
@@ -836,58 +897,19 @@ def transcribe(request):
                 raise RuntimeError("CUDA ASR insufficient free VRAM for model reload")
             _MODEL.model.load_model(keep_cache=True)
 
-        clips, speech_seconds = _speech_clips(samples, request)
-        if not clips:
-            elapsed_ms = int((time.perf_counter() - started) * 1000)
-            _METRICS = {
-                **_METRICS,
-                "last_latency_ms": elapsed_ms,
-                "last_audio_seconds": frames / SAMPLE_RATE,
-                "last_batch_size": 0,
-                "adaptive_batch_size": _ADAPTIVE_BATCH_SIZE,
-                "last_oom_retries": 0,
-                "last_batch_checkpoint_hits": 0,
-                "last_batch_checkpoint_writes": 0,
-                "last_encoder_retry": {"batches": 0, "candidates": 0, "replacements": 0, "elapsed_ms": 0},
-                "last_retry_regions": 0,
-                "last_retry_segments": 0,
-                "last_vad_segments": 0,
-                "last_segments": 0,
-                "last_language": language,
-                "last_language_probability": 1.0 if language else None,
-                "last_hallucination_silence_threshold": hallucination_threshold,
-            }
-            return {
-                "segments": [],
-                "text": "",
-                "language": language,
-                "language_probability": 1.0 if language else None,
-                "word_timestamps": True,
-                "gpu_admission": admission,
-                "diagnostics": {
-                    "raw_segments": 0,
-                    "final_segments": 0,
-                    "invalid_segments": 0,
-                    "retry_regions": 0,
-                    "retry_segments": 0,
-                    "vad_segments": 0,
-                    "vad_speech_seconds": 0.0,
-                    "duration_seconds": frames / SAMPLE_RATE,
-                    "batch_size": 0,
-                    "oom_retries": 0,
-                    "elapsed_ms": elapsed_ms,
-                    "hallucination_silence_threshold": hallucination_threshold,
-                    "chunk_length_seconds": 30,
-                },
-            }
-
+        model_load_ms = round((time.perf_counter() - load_started) * 1000)
+        inference_started = time.perf_counter()
         total_mib, free_mib = gpu_memory()
         limit = _batch_limit(free_mib)
+        # Bound beam-3 re-decode memory on the shared 6 GiB ASR envelope.
+        if shared and request.get("encoder_retry_enabled", False):
+            limit = min(limit, 4)
         if admission == "parallel_fallback":
             limit = min(limit, 4)
         batch_size = choose_batch_size(request, free_mib)
         batch_size = min(batch_size, limit)
         oom_retries = 0
+        _BATCHED_MODEL.shared_retry = shared
         journal = _batch_journal(request, samples, model_path)
         while True:
             try:
@@ -906,8 +928,8 @@ def transcribe(request):
                     multilingual=bool(request.get("multilingual", False)) and language is None,
                     repetition_penalty=repetition_penalty,
                     no_repeat_ngram_size=no_repeat_ngram_size,
-                    encoder_retry_beam=max(2, min(5, int(request.get("retry_beam_size", 3))))
-                    if request.get("encoder_retry_enabled", False) else 0,
+                    encoder_retry_beam=max(2, min(3 if shared else 5, int(request.get("retry_beam_size", 3))))
+                    if request.get("encoder_retry_enabled", False) and (not shared or free_mib >= 8192) else 0,
                 )
                 _record_batch_success(batch_size, request, limit)
                 break
@@ -932,8 +954,14 @@ def transcribe(request):
         retry_regions = 0
         retry_segment_count = 0
         try:
+            # Native retries are also optional and must respect shared headroom.
+            if shared and gpu_memory()[1] < 8192:
+                retry_request = {**request, "retry_low_confidence": False}
+            else:
+                retry_request = request
             segments, retry_regions, retry_segment_count = _retry_low_confidence(
-                samples, segments, info.language, batch_size, request
+                samples, segments, info.language, batch_size,
+                {**retry_request, "retry_beam_size": min(3, int(request.get("retry_beam_size", 3)))} if shared else retry_request
             )
         except Exception as exc:
             # The first-pass transcript remains authoritative if the optional
@@ -980,6 +1008,9 @@ def transcribe(request):
                 round(word_segments / len(result), 4) if result else 0.0
             ),
             "elapsed_ms": elapsed_ms,
+            "audio_load_ms": audio_load_ms, "vad_ms": vad_ms,
+            "gpu_wait_ms": gpu_wait_ms, "model_load_ms": model_load_ms,
+            "inference_ms": round((time.perf_counter() - inference_started) * 1000),
             "hallucination_silence_threshold": hallucination_threshold,
             "chunk_length_seconds": 30,
             "rtf": round(elapsed_ms / 1000.0 / max(frames / SAMPLE_RATE, 0.001), 4),
@@ -987,6 +1018,9 @@ def transcribe(request):
         _METRICS = {
             **_METRICS,
             "last_latency_ms": elapsed_ms,
+            "last_gpu_wait_ms": gpu_wait_ms, "last_model_load_ms": model_load_ms,
+            "last_inference_ms": diagnostics["inference_ms"],
+            "last_audio_load_ms": audio_load_ms, "last_vad_ms": vad_ms,
             "last_audio_seconds": round(frames / SAMPLE_RATE, 3),
             "last_batch_size": batch_size,
             "adaptive_batch_size": _ADAPTIVE_BATCH_SIZE,

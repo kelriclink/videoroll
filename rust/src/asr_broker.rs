@@ -557,7 +557,6 @@ impl Broker {
             let eligible = req["engine"] == "cuda-whisper"
                 && req["compute_type"].as_str().unwrap_or("float16") == "float16"
                 && req["num_beams"].as_i64().unwrap_or(1) == 1
-                && !req["encoder_retry_enabled"].as_bool().unwrap_or(false)
                 && req["model_path"]
                     .as_str()
                     .and_then(|p| Path::new(p).file_name())
@@ -575,8 +574,14 @@ impl Broker {
                 }
             }
             local["gpu_burst"] = json!(attempt.is_some());
+            let queue_wait_ms = guard.start.elapsed().as_millis() as u64;
             guard.start(req);
-            let result = crate::local_inference::invoke_direct(&local, deadline).await;
+            let result = crate::local_inference::invoke_direct(&local, deadline).await.map(|mut value| {
+                if let Some(diagnostics) = value.get_mut("diagnostics").and_then(Value::as_object_mut) {
+                    diagnostics.insert("broker_queue_wait_ms".into(), json!(queue_wait_ms));
+                }
+                value
+            });
             if let (Some(a), Ok(v)) = (&mut attempt, &result) {
                 a.mode = v["gpu_admission"].as_str().unwrap_or("unknown").to_owned();
             }
