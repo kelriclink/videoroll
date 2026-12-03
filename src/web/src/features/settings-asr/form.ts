@@ -6,6 +6,26 @@ export type ASRDefaults = {
   default_model: string;
   cuda_compute_type?: string;
   cuda_num_beams?: number;
+  cuda_batch_size?: number;
+  cuda_auto_batch?: boolean;
+  cuda_vad_enabled?: boolean;
+  cuda_vad_threshold?: number;
+  cuda_vad_min_silence_ms?: number;
+  cuda_vad_speech_pad_ms?: number;
+  cuda_vad_min_speech_ms?: number;
+  cuda_language_detection_threshold?: number;
+  cuda_language_detection_segments?: number;
+  cuda_hotwords?: string;
+  cuda_initial_prompt?: string;
+  cuda_retry_low_confidence?: boolean;
+  cuda_retry_beam_size?: number;
+  cuda_hallucination_silence_threshold?: number;
+  cuda_batch_checkpoint_enabled?: boolean;
+  cuda_multilingual?: boolean;
+  cuda_encoder_retry_enabled?: boolean;
+  cuda_idle_unload_seconds?: number;
+  cuda_repetition_penalty?: number;
+  cuda_no_repeat_ngram_size?: number;
   openvino_device: string;
   openvino_num_beams: number;
   openvino_max_new_tokens: number;
@@ -43,6 +63,26 @@ export type ASRFormState = {
   defaultModel: string;
   cudaComputeType: string;
   cudaNumBeams: string;
+  cudaBatchSize: string;
+  cudaAutoBatch: boolean;
+  cudaVadEnabled: boolean;
+  cudaVadThreshold: string;
+  cudaVadMinSilenceMs: string;
+  cudaVadSpeechPadMs: string;
+  cudaVadMinSpeechMs: string;
+  cudaLanguageDetectionThreshold: string;
+  cudaLanguageDetectionSegments: string;
+  cudaHotwords: string;
+  cudaInitialPrompt: string;
+  cudaRetryLowConfidence: boolean;
+  cudaRetryBeamSize: string;
+  cudaHallucinationSilenceThreshold: string;
+  cudaBatchCheckpointEnabled: boolean;
+  cudaMultilingual: boolean;
+  cudaEncoderRetryEnabled: boolean;
+  cudaIdleUnloadSeconds: string;
+  cudaRepetitionPenalty: string;
+  cudaNoRepeatNgramSize: string;
   openvinoDevice: string;
   openvinoNumBeams: string;
   openvinoMaxNewTokens: string;
@@ -69,17 +109,37 @@ export type ASRFormState = {
 };
 
 export const initialASRForm: ASRFormState = {
-  downloadModel: "tiny",
-  downloadEngine: "openvino",
+  downloadModel: "large-v3",
+  downloadEngine: "cuda-whisper",
   downloadName: "",
   downloadRevision: "",
   downloadForce: false,
   uploadName: "",
-  defaultEngine: "openvino",
+  defaultEngine: "cuda-whisper",
   defaultLanguage: "auto",
-  defaultModel: "",
+  defaultModel: "large-v3",
   cudaComputeType: "float16",
   cudaNumBeams: "1",
+  cudaBatchSize: "4",
+  cudaAutoBatch: true,
+  cudaVadEnabled: true,
+  cudaVadThreshold: "0.5",
+  cudaVadMinSilenceMs: "400",
+  cudaVadSpeechPadMs: "400",
+  cudaVadMinSpeechMs: "0",
+  cudaLanguageDetectionThreshold: "0.5",
+  cudaLanguageDetectionSegments: "3",
+  cudaHotwords: "",
+  cudaInitialPrompt: "",
+  cudaRetryLowConfidence: true,
+  cudaRetryBeamSize: "3",
+  cudaHallucinationSilenceThreshold: "2",
+  cudaBatchCheckpointEnabled: true,
+  cudaMultilingual: false,
+  cudaEncoderRetryEnabled: false,
+  cudaIdleUnloadSeconds: "0",
+  cudaRepetitionPenalty: "1",
+  cudaNoRepeatNgramSize: "0",
   openvinoDevice: "GPU",
   openvinoNumBeams: "1",
   openvinoMaxNewTokens: "448",
@@ -122,6 +182,26 @@ export function asrFormReducer(state: ASRFormState, action: ASRFormAction): ASRF
     defaultModel: typeof defaults.default_model === "string" ? defaults.default_model : state.defaultModel,
     cudaComputeType: defaults.cuda_compute_type || "float16",
     cudaNumBeams: String(defaults.cuda_num_beams ?? 1),
+    cudaBatchSize: String(defaults.cuda_batch_size ?? 4),
+    cudaAutoBatch: defaults.cuda_auto_batch ?? true,
+    cudaVadEnabled: defaults.cuda_vad_enabled ?? true,
+    cudaVadThreshold: String(defaults.cuda_vad_threshold ?? 0.5),
+    cudaVadMinSilenceMs: String(defaults.cuda_vad_min_silence_ms ?? 400),
+    cudaVadSpeechPadMs: String(defaults.cuda_vad_speech_pad_ms ?? 400),
+    cudaVadMinSpeechMs: String(defaults.cuda_vad_min_speech_ms ?? 0),
+    cudaLanguageDetectionThreshold: String(defaults.cuda_language_detection_threshold ?? 0.5),
+    cudaLanguageDetectionSegments: String(defaults.cuda_language_detection_segments ?? 3),
+    cudaHotwords: defaults.cuda_hotwords ?? "",
+    cudaInitialPrompt: defaults.cuda_initial_prompt ?? "",
+    cudaRetryLowConfidence: defaults.cuda_retry_low_confidence ?? true,
+    cudaRetryBeamSize: String(defaults.cuda_retry_beam_size ?? 3),
+    cudaHallucinationSilenceThreshold: String(defaults.cuda_hallucination_silence_threshold ?? 2),
+    cudaBatchCheckpointEnabled: defaults.cuda_batch_checkpoint_enabled ?? true,
+    cudaMultilingual: defaults.cuda_multilingual ?? false,
+    cudaEncoderRetryEnabled: defaults.cuda_encoder_retry_enabled ?? false,
+    cudaIdleUnloadSeconds: String(defaults.cuda_idle_unload_seconds ?? 0),
+    cudaRepetitionPenalty: String(defaults.cuda_repetition_penalty ?? 1),
+    cudaNoRepeatNgramSize: String(defaults.cuda_no_repeat_ngram_size ?? 0),
     openvinoDevice: defaults.openvino_device?.trim() || state.openvinoDevice,
     openvinoNumBeams:
       typeof defaults.openvino_num_beams === "number" && defaults.openvino_num_beams > 0
@@ -213,6 +293,26 @@ export function useASRForm() {
     setDefaultModel: setField("defaultModel"),
     setCudaComputeType: setField("cudaComputeType"),
     setCudaNumBeams: setField("cudaNumBeams"),
+    setCudaBatchSize: setField("cudaBatchSize"),
+    setCudaAutoBatch: setField("cudaAutoBatch"),
+    setCudaVadEnabled: setField("cudaVadEnabled"),
+    setCudaVadThreshold: setField("cudaVadThreshold"),
+    setCudaVadMinSilenceMs: setField("cudaVadMinSilenceMs"),
+    setCudaVadSpeechPadMs: setField("cudaVadSpeechPadMs"),
+    setCudaVadMinSpeechMs: setField("cudaVadMinSpeechMs"),
+    setCudaLanguageDetectionThreshold: setField("cudaLanguageDetectionThreshold"),
+    setCudaLanguageDetectionSegments: setField("cudaLanguageDetectionSegments"),
+    setCudaHotwords: setField("cudaHotwords"),
+    setCudaInitialPrompt: setField("cudaInitialPrompt"),
+    setCudaRetryLowConfidence: setField("cudaRetryLowConfidence"),
+    setCudaRetryBeamSize: setField("cudaRetryBeamSize"),
+    setCudaHallucinationSilenceThreshold: setField("cudaHallucinationSilenceThreshold"),
+    setCudaBatchCheckpointEnabled: setField("cudaBatchCheckpointEnabled"),
+    setCudaMultilingual: setField("cudaMultilingual"),
+    setCudaEncoderRetryEnabled: setField("cudaEncoderRetryEnabled"),
+    setCudaIdleUnloadSeconds: setField("cudaIdleUnloadSeconds"),
+    setCudaRepetitionPenalty: setField("cudaRepetitionPenalty"),
+    setCudaNoRepeatNgramSize: setField("cudaNoRepeatNgramSize"),
     setOpenvinoDevice: setField("openvinoDevice"),
     setOpenvinoNumBeams: setField("openvinoNumBeams"),
     setOpenvinoMaxNewTokens: setField("openvinoMaxNewTokens"),

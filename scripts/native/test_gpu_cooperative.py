@@ -107,4 +107,75 @@ class GateTests(unittest.TestCase):
             with gpu.dubbing_unit(self.root) as mode:self.assertEqual(mode,"disabled")
 
 
+class BatchPolicyTests(unittest.TestCase):
+    def setUp(self):
+        cuda_asr._ADAPTIVE_BATCH_SIZE = 4
+        cuda_asr._ADAPTIVE_SUCCESS_STREAK = 0
+
+    def test_batch_size_is_capped_by_free_vram(self):
+        request = {"batch_size": 8, "auto_batch": False}
+        self.assertEqual(cuda_asr.choose_batch_size(request, 16000), 8)
+        self.assertEqual(cuda_asr.choose_batch_size(request, 9000), 4)
+        self.assertEqual(cuda_asr.choose_batch_size(request, 7000), 2)
+        self.assertEqual(cuda_asr.choose_batch_size({"batch_size":1,"auto_batch":False},16000),1)
+
+    def test_auto_batch_grows_after_three_successes(self):
+        request = {"auto_batch": True}
+        for _ in range(3):
+            cuda_asr._record_batch_success(4, request, 8)
+        self.assertEqual(cuda_asr._ADAPTIVE_BATCH_SIZE, 8)
+        self.assertEqual(cuda_asr._ADAPTIVE_SUCCESS_STREAK, 0)
+
+    def test_auto_batch_does_not_grow_when_memory_cap_is_lower(self):
+        request = {"auto_batch": True}
+        for _ in range(4):
+            cuda_asr._record_batch_success(2, request, 2)
+        self.assertEqual(cuda_asr._ADAPTIVE_BATCH_SIZE, 4)
+
+    def test_oom_halves_adaptive_target(self):
+        request = {"auto_batch": True}
+        cuda_asr._ADAPTIVE_BATCH_SIZE = 8
+        cuda_asr._record_batch_oom(8, request)
+        self.assertEqual(cuda_asr._ADAPTIVE_BATCH_SIZE, 4)
+        cuda_asr._record_batch_oom(4, request)
+        self.assertEqual(cuda_asr._ADAPTIVE_BATCH_SIZE, 2)
+        cuda_asr._record_batch_oom(2, request)
+        self.assertEqual(cuda_asr._ADAPTIVE_BATCH_SIZE, 1)
+
+    def test_manual_batch_does_not_change_adaptive_target(self):
+        request = {"auto_batch": False}
+        cuda_asr._record_batch_success(4, request, 8)
+        cuda_asr._record_batch_oom(4, request)
+        self.assertEqual(cuda_asr._ADAPTIVE_BATCH_SIZE, 4)
+
+
+class QualityPolicyTests(unittest.TestCase):
+    def test_low_confidence_requires_correlated_signals_or_very_low_logprob(self):
+        self.assertTrue(cuda_asr.is_low_confidence({"avg_logprob": -1.6, "no_speech_prob": 0.1, "compression_ratio": 1.1}))
+        self.assertTrue(cuda_asr.is_low_confidence({"avg_logprob": -1.0, "no_speech_prob": 0.6, "compression_ratio": 1.1}))
+        self.assertFalse(cuda_asr.is_low_confidence({"avg_logprob": -0.8, "no_speech_prob": 0.1, "compression_ratio": 1.1}))
+
+    def test_retry_intervals_merge_overlaps_and_nearby_regions(self):
+        self.assertEqual(cuda_asr.merge_intervals([(1, 2), (2.2, 3), (8, 9)]), [(1.0, 3.0), (8.0, 9.0)])
+
+    def test_quality_score_prefers_better_logprob(self):
+        better = [{"avg_logprob": -0.3, "no_speech_prob": 0.05, "compression_ratio": 1.2}]
+        worse = [{"avg_logprob": -1.5, "no_speech_prob": 0.6, "compression_ratio": 3.0}]
+        self.assertGreater(cuda_asr._quality_score(better), cuda_asr._quality_score(worse))
+
+    def test_segment_serialization_keeps_word_timestamps(self):
+        word = type("Word", (), {"word": "hello", "start": 0.2, "end": 0.5, "probability": 0.98})()
+        segment = type("Segment", (), {
+            "start": 0.1, "end": 0.7, "text": " hello ", "avg_logprob": -0.2,
+            "no_speech_prob": 0.01, "compression_ratio": 1.1, "words": [word],
+        })()
+        row = cuda_asr._segment_dict(segment)
+        self.assertEqual(row["text"], "hello")
+        self.assertEqual(row["words"][0]["word"], "hello")
+        self.assertAlmostEqual(row["words"][0]["start"], 0.2)
+
+    def test_empty_runtime_status_is_safe(self):
+        self.assertFalse(cuda_asr.runtime_status()["loaded"])
+
+
 if __name__=="__main__":unittest.main()

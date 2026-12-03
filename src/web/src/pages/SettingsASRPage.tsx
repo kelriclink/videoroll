@@ -79,19 +79,6 @@ type WhisperModelInfo = {
   size_bytes?: number | null;
 };
 
-type IntelHardwareProbe = {
-  checked: boolean;
-  available: boolean;
-  render_device: string;
-  model_name?: string | null;
-  driver?: string | null;
-  pci_slot?: string | null;
-  pci_id?: string | null;
-  detail?: string;
-  openvino_devices?: string[];
-  openvino_gpu_available?: boolean;
-  openvino_error?: string;
-};
 
 type ModelProxyTestResponse = {
   ok: boolean;
@@ -116,11 +103,31 @@ function formatBytes(n?: number | null): string {
 
 function asrDefaultsSnapshot(defaults: ASRDefaults): string {
   return JSON.stringify({
-    defaultEngine: defaults.default_engine || "openvino",
+    defaultEngine: defaults.default_engine || "cuda-whisper",
     defaultLanguage: defaults.default_language || "auto",
     effectiveDefaultModel: defaults.default_model || "",
     cudaComputeType: defaults.cuda_compute_type || "float16",
     cudaNumBeams: String(defaults.cuda_num_beams ?? 1),
+    cudaBatchSize: String(defaults.cuda_batch_size ?? 4),
+    cudaAutoBatch: defaults.cuda_auto_batch ?? true,
+    cudaVadEnabled: defaults.cuda_vad_enabled ?? true,
+    cudaVadThreshold: String(defaults.cuda_vad_threshold ?? 0.5),
+    cudaVadMinSilenceMs: String(defaults.cuda_vad_min_silence_ms ?? 400),
+    cudaVadSpeechPadMs: String(defaults.cuda_vad_speech_pad_ms ?? 400),
+    cudaVadMinSpeechMs: String(defaults.cuda_vad_min_speech_ms ?? 0),
+    cudaLanguageDetectionThreshold: String(defaults.cuda_language_detection_threshold ?? 0.5),
+    cudaLanguageDetectionSegments: String(defaults.cuda_language_detection_segments ?? 3),
+    cudaHotwords: defaults.cuda_hotwords ?? "",
+    cudaInitialPrompt: defaults.cuda_initial_prompt ?? "",
+    cudaRetryLowConfidence: defaults.cuda_retry_low_confidence ?? true,
+    cudaRetryBeamSize: String(defaults.cuda_retry_beam_size ?? 3),
+    cudaHallucinationSilenceThreshold: String(defaults.cuda_hallucination_silence_threshold ?? 2),
+    cudaBatchCheckpointEnabled: defaults.cuda_batch_checkpoint_enabled ?? true,
+    cudaMultilingual: defaults.cuda_multilingual ?? false,
+    cudaEncoderRetryEnabled: defaults.cuda_encoder_retry_enabled ?? false,
+    cudaIdleUnloadSeconds: String(defaults.cuda_idle_unload_seconds ?? 0),
+    cudaRepetitionPenalty: String(defaults.cuda_repetition_penalty ?? 1),
+    cudaNoRepeatNgramSize: String(defaults.cuda_no_repeat_ngram_size ?? 0),
     openvinoDevice: defaults.openvino_device?.trim() || "GPU",
     openvinoNumBeams: String(Math.max(1, Number(defaults.openvino_num_beams || 1))),
     openvinoMaxNewTokens: String(Math.max(1, Number(defaults.openvino_max_new_tokens || 448))),
@@ -159,6 +166,26 @@ export default function SettingsASRPage() {
     defaultModel, setDefaultModel,
     cudaComputeType, setCudaComputeType,
     cudaNumBeams, setCudaNumBeams,
+    cudaBatchSize, setCudaBatchSize,
+    cudaAutoBatch, setCudaAutoBatch,
+    cudaVadEnabled, setCudaVadEnabled,
+    cudaVadThreshold, setCudaVadThreshold,
+    cudaVadMinSilenceMs, setCudaVadMinSilenceMs,
+    cudaVadSpeechPadMs, setCudaVadSpeechPadMs,
+    cudaVadMinSpeechMs, setCudaVadMinSpeechMs,
+    cudaLanguageDetectionThreshold, setCudaLanguageDetectionThreshold,
+    cudaLanguageDetectionSegments, setCudaLanguageDetectionSegments,
+    cudaHotwords, setCudaHotwords,
+    cudaInitialPrompt, setCudaInitialPrompt,
+    cudaRetryLowConfidence, setCudaRetryLowConfidence,
+    cudaRetryBeamSize, setCudaRetryBeamSize,
+    cudaHallucinationSilenceThreshold, setCudaHallucinationSilenceThreshold,
+    cudaBatchCheckpointEnabled, setCudaBatchCheckpointEnabled,
+    cudaMultilingual, setCudaMultilingual,
+    cudaEncoderRetryEnabled, setCudaEncoderRetryEnabled,
+    cudaIdleUnloadSeconds, setCudaIdleUnloadSeconds,
+    cudaRepetitionPenalty, setCudaRepetitionPenalty,
+    cudaNoRepeatNgramSize, setCudaNoRepeatNgramSize,
     openvinoDevice, setOpenvinoDevice,
     openvinoNumBeams, setOpenvinoNumBeams,
     openvinoMaxNewTokens, setOpenvinoMaxNewTokens,
@@ -187,10 +214,16 @@ export default function SettingsASRPage() {
   const [settings, setSettings] = useState<WhisperSettings | null>(null);
   const [asrDefaults, setAsrDefaults] = useState<ASRDefaults | null>(null);
   const [models, setModels] = useState<WhisperModelInfo[] | null>(null);
-  const [intelHardware, setIntelHardware] = useState<IntelHardwareProbe | null>(null);
   type ASRResident = { pid: number | null; model: string | null; kind: string; device: string; idle_seconds: number };
   type ASRPool = { engine: string; configured: boolean; queued: number; running: number; completed: number; failed: number; canceled: number; last_ms: number; mean_ms: number; last_model: string; last_device: string; residents: ASRResident[] | null };
-  type ASRRuntime = { cuda_idle_seconds?:number; cuda_adaptive?: {enabled:boolean;max_windows:number;budget_ms:number;cooldown_ms:number;drain_ms:number;wait_threshold_ms:number;requested:number;granted:number;fallback:number;other:number;group_attempts:number;cooldown_remaining_ms:number}; cuda_overlap?: {enabled:boolean;asr_mib:number;demucs_mib:number;voxcpm_mib:number;reserve_mib:number;allocator_enforced:boolean}; assignments?: {task_id:string;engine:string;reason:string;mode:string}[]; auto_balance?: boolean; state: string; pid?: number; uptime_seconds?: number; transport: string; max_inflight?: number; backends: ASRPool[] };
+  type ASRRuntime = {
+    cuda_idle_seconds?: number;
+    cuda_adaptive?: {enabled:boolean;max_windows:number;budget_ms:number;cooldown_ms:number;drain_ms:number;wait_threshold_ms:number;requested:number;granted:number;fallback:number;other:number;group_attempts:number;cooldown_remaining_ms:number};
+    cuda_overlap?: {enabled:boolean;asr_mib:number;demucs_mib:number;voxcpm_mib:number;reserve_mib:number;allocator_enforced:boolean};
+    cuda_runtime?: {available:boolean;resident:boolean;loaded?:boolean;busy?:boolean;model?:string;device?:string;compute_type?:string;active_batches?:number|null;queued_batches?:number|null;workers?:number;last_latency_ms?:number;last_audio_seconds?:number;last_batch_size?:number;adaptive_batch_size?:number;last_oom_retries?:number;last_batch_checkpoint_hits?:number;last_batch_checkpoint_writes?:number;last_encoder_retry?:{batches:number;candidates:number;replacements:number;elapsed_ms:number};last_retry_regions?:number;last_retry_segments?:number;last_vad_segments?:number;last_segments?:number;last_language?:string|null;last_language_probability?:number|null};
+    assignments?: {task_id:string;engine:string;reason:string;mode:string}[];
+    auto_balance?: boolean; state: string; pid?: number; uptime_seconds?: number; transport: string; max_inflight?: number; backends: ASRPool[];
+  };
   const [runtime, setRuntime] = useState<ASRRuntime | null>(null);
   useEffect(() => {
     let active = true;
@@ -226,16 +259,14 @@ export default function SettingsASRPage() {
   const refresh = useCallback(async () => {
     setError(null);
     try {
-      const [s, m, a, intel] = await Promise.all([
+      const [s, m, a] = await Promise.all([
         fetchJson<WhisperSettings>(`${ORCHESTRATOR_URL}/subtitle/settings`),
         fetchJson<WhisperModelInfo[]>(`${ORCHESTRATOR_URL}/subtitle/models`),
         fetchJson<ASRDefaults>(`${ORCHESTRATOR_URL}/subtitle/asr/settings`),
-        fetchJson<IntelHardwareProbe>(`${ORCHESTRATOR_URL}/subtitle/hardware/intel`).catch(() => null),
       ]);
       setSettings(s);
       setModels(m);
       setAsrDefaults(a);
-      setIntelHardware(intel);
       savedDefaultsSnapshotRef.current = asrDefaultsSnapshot(a);
       applyDefaults(a);
     } catch (e: unknown) {
@@ -247,7 +278,7 @@ export default function SettingsASRPage() {
     refresh();
   }, [refresh]);
 
-  const knownSizes = useMemo(() => ["tiny", "base", "small", "medium", "large-v3"], []);
+  const knownSizes = useMemo(() => ["large-v3", "large-v3-turbo"], []);
 
   const effectiveDefaultModel =
     defaultEngine === "external-whisper"
@@ -263,6 +294,26 @@ export default function SettingsASRPage() {
     effectiveDefaultModel,
     cudaComputeType,
     cudaNumBeams: String(Math.min(8, Math.max(1, Number.parseInt(cudaNumBeams, 10) || 1))),
+    cudaBatchSize: String([1, 2, 4, 8].includes(Number.parseInt(cudaBatchSize, 10)) ? Number.parseInt(cudaBatchSize, 10) : 4),
+    cudaAutoBatch,
+    cudaVadEnabled,
+    cudaVadThreshold: String(Math.min(0.95, Math.max(0.1, Number.parseFloat(cudaVadThreshold || "0.5") || 0.5))),
+    cudaVadMinSilenceMs: String(Math.min(5000, Math.max(50, Number.parseInt(cudaVadMinSilenceMs || "400", 10) || 400))),
+    cudaVadSpeechPadMs: String(Math.min(2000, Math.max(0, Number.parseInt(cudaVadSpeechPadMs || "400", 10) || 0))),
+    cudaVadMinSpeechMs: String(Math.min(1000, Math.max(0, Number.parseInt(cudaVadMinSpeechMs || "0", 10) || 0))),
+    cudaLanguageDetectionThreshold: String(Math.min(0.99, Math.max(0.1, Number.parseFloat(cudaLanguageDetectionThreshold || "0.5") || 0.5))),
+    cudaLanguageDetectionSegments: String(Math.min(10, Math.max(1, Number.parseInt(cudaLanguageDetectionSegments || "3", 10) || 3))),
+    cudaHotwords,
+    cudaInitialPrompt,
+    cudaRetryLowConfidence,
+    cudaRetryBeamSize: String(Math.min(5, Math.max(2, Number.parseInt(cudaRetryBeamSize || "3", 10) || 3))),
+    cudaHallucinationSilenceThreshold: String(Math.min(5, Math.max(0.5, Number.parseFloat(cudaHallucinationSilenceThreshold || "2") || 2))),
+    cudaBatchCheckpointEnabled,
+    cudaMultilingual,
+    cudaEncoderRetryEnabled,
+    cudaIdleUnloadSeconds: String(Number(cudaIdleUnloadSeconds) > 0 ? Math.min(300, Math.max(15, Math.floor(Number(cudaIdleUnloadSeconds)))) : 0),
+    cudaRepetitionPenalty: String(Math.min(1.5, Math.max(1, Number.parseFloat(cudaRepetitionPenalty || "1") || 1))),
+    cudaNoRepeatNgramSize: String(Math.min(10, Math.max(0, Number.parseInt(cudaNoRepeatNgramSize || "0", 10) || 0))),
     openvinoDevice,
     openvinoNumBeams: String(Math.max(1, Number.parseInt(openvinoNumBeams || "1", 10) || 1)),
     openvinoMaxNewTokens: String(Math.max(1, Number.parseInt(openvinoMaxNewTokens || "448", 10) || 448)),
@@ -316,6 +367,16 @@ export default function SettingsASRPage() {
         0.95,
         Math.max(0.1, Number.isFinite(parsedOpenvinoVadThreshold) ? parsedOpenvinoVadThreshold : 0.5),
       );
+      const parsedCudaVadThreshold = Number.parseFloat(cudaVadThreshold || "0.5");
+      const cudaBatchSizeValue = [1, 2, 4, 8].includes(Number.parseInt(cudaBatchSize, 10)) ? Number.parseInt(cudaBatchSize, 10) : 4;
+      const cudaVadThresholdValue = Math.min(0.95, Math.max(0.1, Number.isFinite(parsedCudaVadThreshold) ? parsedCudaVadThreshold : 0.5));
+      const cudaVadMinSilenceMsValue = Math.min(5000, Math.max(50, Number.parseInt(cudaVadMinSilenceMs || "400", 10) || 400));
+      const cudaVadSpeechPadMsValue = Math.min(2000, Math.max(0, Number.parseInt(cudaVadSpeechPadMs || "400", 10) || 0));
+      const cudaVadMinSpeechMsValue = Math.min(1000, Math.max(0, Number.parseInt(cudaVadMinSpeechMs || "0", 10) || 0));
+      const cudaLanguageDetectionThresholdValue = Math.min(0.99, Math.max(0.1, Number.parseFloat(cudaLanguageDetectionThreshold || "0.5") || 0.5));
+      const cudaLanguageDetectionSegmentsValue = Math.min(10, Math.max(1, Number.parseInt(cudaLanguageDetectionSegments || "3", 10) || 3));
+      const cudaRetryBeamSizeValue = Math.min(5, Math.max(2, Number.parseInt(cudaRetryBeamSize || "3", 10) || 3));
+      const cudaHallucinationSilenceThresholdValue = Math.min(5, Math.max(0.5, Number.parseFloat(cudaHallucinationSilenceThreshold || "2") || 2));
       const externalWhisperBatchSizeValue = Math.min(32, Math.max(1, Number.parseInt(externalWhisperBatchSize || "1", 10) || 1));
       const externalWhisperMaxConcurrencyValue = Math.min(8, Math.max(1, Number.parseInt(externalWhisperMaxConcurrency || "1", 10) || 1));
       const externalWhisperVadThresholdValue = Math.min(0.95, Math.max(0.1, Number.parseFloat(externalWhisperVadThreshold || "0.5") || 0.5));
@@ -332,6 +393,26 @@ export default function SettingsASRPage() {
           default_model: effectiveDefaultModel,
           cuda_compute_type: cudaComputeType,
           cuda_num_beams: Math.min(8, Math.max(1, Number.parseInt(cudaNumBeams, 10) || 1)),
+          cuda_batch_size: cudaBatchSizeValue,
+          cuda_auto_batch: cudaAutoBatch,
+          cuda_vad_enabled: cudaVadEnabled,
+          cuda_vad_threshold: cudaVadThresholdValue,
+          cuda_vad_min_silence_ms: cudaVadMinSilenceMsValue,
+          cuda_vad_speech_pad_ms: cudaVadSpeechPadMsValue,
+          cuda_vad_min_speech_ms: cudaVadMinSpeechMsValue,
+          cuda_language_detection_threshold: cudaLanguageDetectionThresholdValue,
+          cuda_language_detection_segments: cudaLanguageDetectionSegmentsValue,
+          cuda_hotwords: cudaHotwords.trim().slice(0, 500),
+          cuda_initial_prompt: cudaInitialPrompt.trim().slice(0, 1000),
+          cuda_retry_low_confidence: cudaRetryLowConfidence,
+          cuda_retry_beam_size: cudaRetryBeamSizeValue,
+          cuda_hallucination_silence_threshold: cudaHallucinationSilenceThresholdValue,
+          cuda_batch_checkpoint_enabled: cudaBatchCheckpointEnabled,
+          cuda_multilingual: cudaMultilingual,
+          cuda_encoder_retry_enabled: cudaEncoderRetryEnabled,
+          cuda_idle_unload_seconds: Number(cudaIdleUnloadSeconds) > 0 ? Math.min(300, Math.max(15, Math.floor(Number(cudaIdleUnloadSeconds)))) : 0,
+          cuda_repetition_penalty: Math.min(1.5, Math.max(1, Number.parseFloat(cudaRepetitionPenalty || "1") || 1)),
+          cuda_no_repeat_ngram_size: Math.min(10, Math.max(0, Number.parseInt(cudaNoRepeatNgramSize || "0", 10) || 0)),
           openvino_device: openvinoDevice,
           openvino_num_beams: openvinoNumBeamsValue,
           openvino_max_new_tokens: openvinoMaxNewTokensValue,
@@ -372,7 +453,7 @@ export default function SettingsASRPage() {
     <div className="space-y-4">
       <div className="px-1">
         <h2 className="text-xl font-semibold tracking-tight text-slate-950">语音识别（ASR）</h2>
-        <div className="mt-1 text-sm text-slate-600">管理默认 ASR 引擎、模型路径与 OpenVINO 参数；本地模型目录也可用于上传 OpenVINO Whisper 导出模型。</div>
+        <div className="mt-1 text-sm text-slate-600">管理 CUDA Whisper（CTranslate2）模型、批量推理、自适应 VAD、语言检测和低置信度重试。OpenVINO 不再作为本地 ASR 后端。</div>
         {error ? <div className="mt-3 text-sm text-rose-700">{error}</div> : null}
       </div>
 
@@ -390,10 +471,10 @@ export default function SettingsASRPage() {
           <>
             <div className="mt-2 text-xs text-slate-500">PID {runtime.pid} · 运行 {Math.floor((runtime.uptime_seconds ?? 0)/60)} 分钟 · 请求容量 {runtime.max_inflight ?? "-"}（含等待） · {runtime.auto_balance ? "支持自动分配" : "显式后端"}</div>
             <div className="mt-3 grid gap-3 lg:grid-cols-2">
-              {runtime.backends.map(pool => (
+              {runtime.backends.filter(pool => pool.engine === "cuda-whisper").map(pool => (
                 <div className="rounded border border-slate-200 p-3" key={pool.engine}>
                   <div className="flex justify-between gap-2 text-sm">
-                    <span className="font-medium">{pool.engine === "cuda-whisper" ? "CUDA Whisper" : "OpenVINO / VAD"}</span>
+                    <span className="font-medium">CUDA Whisper / CTranslate2</span>
                     <span className={pool.configured ? "text-emerald-700" : "text-slate-500"}>{!pool.configured ? "未配置" : pool.running ? "执行中" : pool.queued ? "等待资源" : "空闲"}</span>
                   </div>
                   <div className="mt-2 text-xs text-slate-600">最近模型：{pool.last_model || "未加载"} · 设备：{pool.last_device || "-"}</div>
@@ -419,6 +500,20 @@ export default function SettingsASRPage() {
               <div className="mt-1">每组最多 {runtime.cuda_adaptive.max_windows} 个窗口 · {runtime.cuda_adaptive.budget_ms/1000}s 软预算 · 安全边界等待 {runtime.cuda_adaptive.drain_ms/1000}s · 配音冷却 {runtime.cuda_adaptive.cooldown_ms/1000}s</div>
               <div className="mt-1">请求 {runtime.cuda_adaptive.requested} · 独占成功 {runtime.cuda_adaptive.granted} · 回退并行 {runtime.cuda_adaptive.fallback} · 其他 {runtime.cuda_adaptive.other} · 剩余冷却 {(runtime.cuda_adaptive.cooldown_remaining_ms/1000).toFixed(1)}s</div>
             </div> : null}
+            {runtime.cuda_runtime ? <div className="mt-3 rounded border p-3 text-xs text-slate-600">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">CTranslate2 实时推理状态</span>
+                <span className={runtime.cuda_runtime.busy ? "text-amber-700" : runtime.cuda_runtime.loaded ? "text-emerald-700" : "text-slate-500"}>
+                  {runtime.cuda_runtime.busy ? "推理忙碌" : runtime.cuda_runtime.loaded ? "模型常驻" : runtime.cuda_runtime.resident ? "GPU 权重已卸载" : "模型未加载"}
+                </span>
+              </div>
+              <div className="mt-1">模型 {runtime.cuda_runtime.model || "-"} · {runtime.cuda_runtime.device || "CUDA"} · {runtime.cuda_runtime.compute_type || "-"}</div>
+              <div className="mt-1">Active batches {runtime.cuda_runtime.active_batches ?? "-"} · Queued batches {runtime.cuda_runtime.queued_batches ?? "-"} · Workers {runtime.cuda_runtime.workers ?? "-"}</div>
+              <div className="mt-1">最近 Batch {runtime.cuda_runtime.last_batch_size ?? "-"} · 自适应目标 {runtime.cuda_runtime.adaptive_batch_size ?? "-"} · OOM 回退 {runtime.cuda_runtime.last_oom_retries ?? 0}</div>
+              <div className="mt-1">批次检查点 命中 {runtime.cuda_runtime.last_batch_checkpoint_hits ?? 0} · 写入 {runtime.cuda_runtime.last_batch_checkpoint_writes ?? 0} · Encoder 复用 {runtime.cuda_runtime.last_encoder_retry?.batches ?? 0} 批</div>
+              <div className="mt-1">最近窗口 {runtime.cuda_runtime.last_audio_seconds ?? 0}s / {(runtime.cuda_runtime.last_latency_ms ?? 0) / 1000}s · 字幕段 {runtime.cuda_runtime.last_segments ?? 0} · VAD 片段 {runtime.cuda_runtime.last_vad_segments ?? 0}</div>
+              <div className="mt-1">语言 {runtime.cuda_runtime.last_language || "-"} · 语言置信度 {runtime.cuda_runtime.last_language_probability == null ? "-" : runtime.cuda_runtime.last_language_probability.toFixed(3)} · 低置信度重试区间 {runtime.cuda_runtime.last_retry_regions ?? 0}</div>
+            </div> : null}
             {runtime.assignments?.length ? <div className="mt-3 rounded border p-3 text-xs">
               <div className="mb-2 font-medium">当前视频设备分配</div>
               {runtime.assignments.map(a => <div className="flex flex-wrap justify-between gap-2 py-1" key={a.task_id + a.engine}>
@@ -441,90 +536,31 @@ export default function SettingsASRPage() {
           <div className="mt-2 text-sm text-slate-500">加载中…</div>
         ) : (
           <div className="mt-3 grid gap-3 lg:grid-cols-2">
-            <div className="rounded border border-slate-200 p-3 lg:col-span-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs text-slate-500">Intel GPU 运行设备</div>
-                  <div className="mt-1 text-sm font-medium">
-                    {intelHardware?.available ? intelHardware.model_name || "Intel GPU detected" : "未检测到可用 Intel GPU"}
-                  </div>
-                </div>
-                <span
-                  className={[
-                    "rounded-full px-2 py-1 text-xs",
-                    intelHardware?.available && intelHardware?.openvino_gpu_available
-                      ? "bg-emerald-50 text-emerald-700"
-                      : intelHardware?.available
-                        ? "bg-amber-50 text-amber-700"
-                        : "bg-rose-50 text-rose-700",
-                  ].join(" ")}
-                >
-                  {intelHardware?.available && intelHardware?.openvino_gpu_available
-                    ? "GPU runtime ready"
-                    : intelHardware?.available
-                      ? "DRM only"
-                      : "Unavailable"}
-                </span>
-              </div>
-              <div className="mt-2 grid gap-1 text-xs text-slate-500 sm:grid-cols-2">
-                <div className="break-all">DRM：{intelHardware?.render_device || "-"}</div>
-                <div>Driver：{intelHardware?.driver || "-"}</div>
-                {intelHardware?.pci_slot ? <div>PCI：{intelHardware.pci_slot}</div> : null}
-                {intelHardware?.pci_id ? <div>PCI ID：{intelHardware.pci_id}</div> : null}
-                <div>OpenVINO devices：{intelHardware?.openvino_devices?.join(", ") || "-"}</div>
-                <div>
-                  OpenVINO GPU：
-                  <span className={intelHardware?.openvino_gpu_available ? "text-emerald-700" : "text-rose-700"}>
-                    {intelHardware?.openvino_gpu_available ? "可用" : "不可用"}
-                  </span>
-                </div>
-              </div>
-              {!intelHardware?.available && intelHardware?.detail ? (
-                <div className="mt-2 break-words text-xs text-rose-700">{intelHardware.detail}</div>
-              ) : null}
-              {intelHardware?.openvino_error ? (
-                <div className="mt-2 break-words text-xs text-rose-700">OpenVINO：{intelHardware.openvino_error}</div>
-              ) : null}
-            </div>
             <div className="rounded border p-3">
               <div className="text-xs text-slate-500">默认 ASR 引擎</div>
               <div className="mt-1 text-sm font-medium">{settings.asr_engine}</div>
-              <div className="mt-1 font-mono text-[11px] text-slate-400">SUBTITLE_ASR_ENGINE</div>
-            </div>
-            <div className="rounded border p-3">
-              <div className="text-xs text-slate-500">OpenVINO GenAI 运行时</div>
-              <div className={["mt-1 text-sm font-medium", settings.openvino_installed ? "text-emerald-700" : "text-rose-700"].join(" ")}>{settings.openvino_installed ? "已安装" : "未安装"}</div>
             </div>
             <div className="rounded border p-3">
               <div className="text-xs text-slate-500">CUDA Whisper 运行时</div>
               <div className={["mt-1 text-sm font-medium", settings.cuda_asr_installed ? "text-emerald-700" : "text-rose-700"].join(" ")}>{settings.cuda_asr_installed ? "已安装" : "未安装"}</div>
             </div>
             <div className="rounded border p-3 lg:col-span-2">
-              <div className="text-xs text-slate-500">ASR 模型目录 <span className="font-mono text-[10px] text-slate-400">SUBTITLE_WHISPER_MODEL_DIR</span></div>
-              <div className="mt-1 font-mono text-sm">{settings.whisper_model_dir}</div>
-            </div>
-            <div className="rounded border p-3 lg:col-span-2">
-              <div className="text-xs text-slate-500">OpenVINO 模型 <span className="font-mono text-[10px] text-slate-400">SUBTITLE_OPENVINO_MODEL</span></div>
-              <div className="mt-1 font-mono text-sm break-all">{settings.openvino_model || "(empty)"}</div>
+              <div className="text-xs text-slate-500">CTranslate2 模型目录</div>
+              <div className="mt-1 break-all font-mono text-sm">{settings.whisper_model_dir}</div>
             </div>
             <div className="rounded border p-3">
-              <div className="text-xs text-slate-500">OpenVINO 设备 <span className="font-mono text-[10px] text-slate-400">SUBTITLE_OPENVINO_DEVICE</span></div>
-              <div className="mt-1 font-mono text-sm">{settings.openvino_device}</div>
+              <div className="text-xs text-slate-500">当前模型</div>
+              <div className="mt-1 break-all font-mono text-sm">{defaultModel || settings.whisper_model || "large-v3"}</div>
             </div>
             <div className="rounded border p-3">
-              <div className="text-xs text-slate-500">Beam 数 <span className="font-mono text-[10px] text-slate-400">SUBTITLE_OPENVINO_NUM_BEAMS</span></div>
-              <div className="mt-1 font-mono text-sm">{settings.openvino_num_beams}</div>
-            </div>
-            <div className="rounded border p-3">
-              <div className="text-xs text-slate-500">最大生成 Tokens <span className="font-mono text-[10px] text-slate-400">SUBTITLE_OPENVINO_MAX_NEW_TOKENS</span></div>
-              <div className="mt-1 font-mono text-sm">{settings.openvino_max_new_tokens}</div>
+              <div className="text-xs text-slate-500">CUDA 设备 / 精度</div>
+              <div className="mt-1 font-mono text-sm">CUDA:0 · {cudaComputeType}</div>
             </div>
           </div>
         )}
         <div className="mt-3 text-xs text-slate-500">
-          本地 ASR 使用 Rust 原生 OpenVINO GenAI，需提供已导出的 OpenVINO Whisper 模型目录。
-        </div>
-      </div>
+          本地 ASR 只使用 CUDA Whisper / CTranslate2；OpenVINO 不再参与本地识别和自动后端选择。
+        </div>      </div>
 
       <div className="vr-section">
         <div className="text-sm font-semibold">默认 ASR 参数（存储在数据库）</div>
@@ -538,33 +574,41 @@ export default function SettingsASRPage() {
             <label className="block text-sm">
               CUDA 计算精度
               <select className="mt-1 block w-full rounded border px-2 py-2" value={cudaComputeType} onChange={(e) => setCudaComputeType(e.target.value)}>
-                <option value="float16">FP16</option>
-                <option value="int8_float16">INT8 权重 / FP16 计算</option>
+                <option value="float16">FP16（生产基线）</option>
+                <option value="int8_float16">INT8 权重 / FP16 计算（对照）</option>
               </select>
             </label>
             <label className="block text-sm">
-              Beam size
+              首轮 Beam size
               <input className="mt-1 block w-full rounded border px-2 py-2" type="number" min={1} max={8} value={cudaNumBeams} onChange={(e) => setCudaNumBeams(e.target.value)} />
             </label>
-            <div className="text-xs text-slate-500 lg:col-span-2">CUDA 设备 0。本地自动模式使用预配置的 Large-v3 双后端模型，按整项任务选择设备，不混用断点；不自动下载或回退到 CPU。VAD 阈值沿用下方本地识别设置。</div>
+            <label className="block text-sm">
+              初始 Batch Size
+              <select className="mt-1 block w-full rounded border px-2 py-2" value={cudaBatchSize} onChange={(e) => setCudaBatchSize(e.target.value)}>
+                <option value="1">1（最低显存）</option><option value="2">2</option><option value="4">4（默认）</option><option value="8">8</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-2 rounded border px-3 py-2 text-sm">
+              <input type="checkbox" checked={cudaAutoBatch} onChange={(e) => setCudaAutoBatch(e.target.checked)} />
+              自适应 Batch（2 / 4 / 8，OOM 自动降档）
+            </label>
+            <div className="text-xs text-slate-500 lg:col-span-2">CUDA 设备 0。自动模式连续成功后逐步扩容，显存不足时自动缩批；共享 Demucs / VoxCPM2 时根据实时空闲显存限制最大批次。关闭自动模式时使用指定批次。</div>
           </div>
         ) : null}
-
 
         <div className="mt-3 grid gap-3 lg:grid-cols-2">
           <label className="block">
             <div className="mb-1 text-xs text-slate-600">默认引擎</div>
             <select className="w-full rounded border px-3 py-2 text-sm" value={defaultEngine} onChange={(e) => {
               const next = e.target.value;
-              if (next === "auto-local") setDefaultModel("");
+              if (next === "auto-local" && !defaultModel.trim()) setDefaultModel("large-v3");
               else if (next === "cuda-whisper" && defaultEngine !== next) setDefaultModel("large-v3");
               else if (["cuda-whisper","auto-local"].includes(defaultEngine) && next !== defaultEngine) setDefaultModel("");
               setDefaultEngine(next);
             }}>
 
-              <option value="openvino">openvino（方案2 / Intel Arc）</option>
-                  <option value="cuda-whisper">CUDA Whisper（NVIDIA / V100）</option>
-                  <option value="auto-local">本地自动负载均衡（CUDA / OpenVINO）</option>
+              <option value="cuda-whisper">CUDA Whisper（NVIDIA / V100）</option>
+              <option value="auto-local">本地 CUDA 自动调度</option>
               <option value="external-whisper">在线 Whisper（自建 faster-whisper / OpenAI 兼容）</option>
               <option value="groq-whisper">groq-whisper（GroqCloud，自动切片）</option>
               <option value="cloudflare-workers-ai">cloudflare-workers-ai（原生时间轴）</option>
@@ -582,9 +626,8 @@ export default function SettingsASRPage() {
             <input
               className="w-full rounded border px-3 py-2 text-sm"
               value={defaultModel}
-              disabled={defaultEngine === "auto-local"}
               onChange={(e) => setDefaultModel(e.target.value)}
-              placeholder="例如 /models/whisper/whisper-large-v3-fp16-ov"
+              placeholder="large-v3 / large-v3-turbo / CTranslate2 模型目录"
             />
             <div className="mt-2 flex flex-wrap gap-2">
               {knownSizes.map((s) => (
@@ -617,9 +660,7 @@ export default function SettingsASRPage() {
                 </select>
               </div>
             ) : null}
-            <div className="mt-2 text-xs text-slate-500">
-              `openvino` 使用 OpenVINO 模型目录；`cuda-whisper` 使用 CTranslate2 模型目录（large-v3）；在线 Whisper 使用远程地址与模型名。
-            </div>
+            <div className="mt-2 text-xs text-slate-500">本地识别统一使用 CUDA Whisper + CTranslate2；生产默认 large-v3，large-v3-turbo 仅作为可选对照模型。</div>
           </label>
 
           {defaultEngine === "external-whisper" ? (
@@ -859,70 +900,87 @@ export default function SettingsASRPage() {
             </div>
           ) : null}
 
-          <div className="rounded border border-sky-100 bg-sky-50/50 p-3 lg:col-span-2">
-            <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-slate-800">
-              <input
-                type="checkbox"
-                checked={openvinoVadEnabled}
-                onChange={(e) => setOpenvinoVadEnabled(e.target.checked)}
-              />
-              OpenVINO / Groq 启用人声检测（推荐）
-            </label>
-            <div className="mt-1 text-xs text-slate-600">
-              OpenVINO 会只处理 Silero VAD 找到的人声片段；Groq 会在每个 45 秒切片上传前检测，无人声切片保存为空检查点并跳过上传，可减少请求和无声幻觉字幕。
+          {["cuda-whisper", "auto-local"].includes(defaultEngine) ? (
+            <div className="rounded border border-sky-100 bg-sky-50/50 p-3 lg:col-span-2">
+              <div className="text-sm font-medium text-slate-800">CUDA Whisper VAD、语言检测与质量控制</div>
+              <div className="mt-1 text-xs text-slate-600">以下参数独立于 OpenVINO。首轮批量识别保留词级时间戳；低置信度区域最多进行一次受控重识别，失败时保留首轮结果。</div>
+              <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                <label className="flex items-center gap-2 rounded border border-slate-200 px-3 py-2 text-sm">
+                  <input type="checkbox" checked={cudaVadEnabled} onChange={(e) => setCudaVadEnabled(e.target.checked)} />
+                  启用 Silero VAD
+                </label>
+                <label className="block text-sm">
+                  VAD 阈值
+                  <input type="number" min={0.1} max={0.95} step={0.05} disabled={!cudaVadEnabled} className="mt-1 w-full rounded border px-3 py-2 disabled:bg-slate-100" value={cudaVadThreshold} onChange={(e) => setCudaVadThreshold(e.target.value)} />
+                </label>
+                <label className="block text-sm">
+                  最短静音（ms）
+                  <input type="number" min={50} max={5000} step={10} disabled={!cudaVadEnabled} className="mt-1 w-full rounded border px-3 py-2 disabled:bg-slate-100" value={cudaVadMinSilenceMs} onChange={(e) => setCudaVadMinSilenceMs(e.target.value)} />
+                </label>
+                <label className="block text-sm">
+                  Speech Pad（ms）
+                  <input type="number" min={0} max={2000} step={10} disabled={!cudaVadEnabled} className="mt-1 w-full rounded border px-3 py-2 disabled:bg-slate-100" value={cudaVadSpeechPadMs} onChange={(e) => setCudaVadSpeechPadMs(e.target.value)} />
+                </label>
+                <label className="block text-sm">
+                  最短语音（ms）
+                  <input type="number" min={0} max={1000} step={10} disabled={!cudaVadEnabled} className="mt-1 w-full rounded border px-3 py-2 disabled:bg-slate-100" value={cudaVadMinSpeechMs} onChange={(e) => setCudaVadMinSpeechMs(e.target.value)} />
+                </label>
+                <label className="block text-sm">
+                  语言检测阈值
+                  <input type="number" min={0.1} max={0.99} step={0.05} className="mt-1 w-full rounded border px-3 py-2" value={cudaLanguageDetectionThreshold} onChange={(e) => setCudaLanguageDetectionThreshold(e.target.value)} />
+                </label>
+                <label className="block text-sm">
+                  语言检测片段数
+                  <input type="number" min={1} max={10} step={1} className="mt-1 w-full rounded border px-3 py-2" value={cudaLanguageDetectionSegments} onChange={(e) => setCudaLanguageDetectionSegments(e.target.value)} />
+                </label>
+                <label className="flex items-center gap-2 rounded border border-slate-200 px-3 py-2 text-sm">
+                  <input type="checkbox" checked={cudaRetryLowConfidence} onChange={(e) => setCudaRetryLowConfidence(e.target.checked)} />
+                  低置信度区域单次重试
+                </label>
+                <label className="block text-sm">
+                  重试 Beam size
+                  <input type="number" min={2} max={5} step={1} disabled={!cudaRetryLowConfidence} className="mt-1 w-full rounded border px-3 py-2 disabled:bg-slate-100" value={cudaRetryBeamSize} onChange={(e) => setCudaRetryBeamSize(e.target.value)} />
+                </label>
+                <label className="block text-sm">
+                  静音幻觉保护阈值（秒，仅二次识别）
+                  <input type="number" min={0.5} max={5} step={0.1} className="mt-1 w-full rounded border px-3 py-2" value={cudaHallucinationSilenceThreshold} onChange={(e) => setCudaHallucinationSilenceThreshold(e.target.value)} />
+                </label>
+                <label className="flex items-center gap-2 rounded border border-slate-200 px-3 py-2 text-sm">
+                  <input type="checkbox" checked={cudaBatchCheckpointEnabled} onChange={(e) => setCudaBatchCheckpointEnabled(e.target.checked)} />
+                  持久化 GPU 批次检查点
+                </label>
+                <label className="flex items-center gap-2 rounded border border-slate-200 px-3 py-2 text-sm">
+                  <input type="checkbox" checked={cudaMultilingual} onChange={(e) => setCudaMultilingual(e.target.checked)} />
+                  多语言逐片段检测（自动语言时）
+                </label>
+                <label className="flex items-center gap-2 rounded border border-slate-200 px-3 py-2 text-sm">
+                  <input type="checkbox" checked={cudaEncoderRetryEnabled} onChange={(e) => setCudaEncoderRetryEnabled(e.target.checked)} />
+                  Encoder 复用重试（实验，GPU 独占）
+                </label>
+                <label className="block text-sm">
+                  GPU 空闲卸载秒数（0 为关闭，15–300 秒）
+                  <input type="number" min={0} max={300} step={15} className="mt-1 w-full rounded border px-3 py-2" value={cudaIdleUnloadSeconds} onChange={(e) => setCudaIdleUnloadSeconds(e.target.value)} />
+                </label>
+                <label className="block text-sm">
+                  重复惩罚（1 为关闭）
+                  <input type="number" min={1} max={1.5} step={0.05} className="mt-1 w-full rounded border px-3 py-2" value={cudaRepetitionPenalty} onChange={(e) => setCudaRepetitionPenalty(e.target.value)} />
+                </label>
+                <label className="block text-sm">
+                  禁止重复 N-gram（0 为关闭）
+                  <input type="number" min={0} max={10} step={1} className="mt-1 w-full rounded border px-3 py-2" value={cudaNoRepeatNgramSize} onChange={(e) => setCudaNoRepeatNgramSize(e.target.value)} />
+                </label>
+                <label className="block lg:col-span-2">
+                  Hotwords（逗号分隔，最多 500 字符）
+                  <input className="mt-1 w-full rounded border px-3 py-2" maxLength={500} value={cudaHotwords} onChange={(e) => setCudaHotwords(e.target.value)} placeholder="人物名,游戏名,专业术语" />
+                </label>
+                <label className="block lg:col-span-2">
+                  Initial Prompt（最多 1000 字符）
+                  <textarea className="mt-1 w-full rounded border px-3 py-2" rows={3} maxLength={1000} value={cudaInitialPrompt} onChange={(e) => setCudaInitialPrompt(e.target.value)} placeholder="简要描述视频主题、人物和专有名词，避免粘贴整段摘要" />
+                </label>
+              </div>
+              <div className="mt-2 text-xs text-slate-500">Hotwords 用于术语提示；Initial Prompt 用于短上下文提示。语言置信度会随每个窗口写入诊断日志。</div>
             </div>
-            <label className="mt-3 block max-w-xs">
-              <div className="mb-1 text-xs text-slate-600">人声检测阈值（0.5 平衡；0.6 更严格）</div>
-              <input
-                type="number"
-                min={0.1}
-                max={0.95}
-                step={0.05}
-                disabled={!openvinoVadEnabled}
-                className="w-full rounded border px-3 py-2 text-sm disabled:bg-slate-100"
-                value={openvinoVadThreshold}
-                onChange={(e) => setOpenvinoVadThreshold(e.target.value)}
-              />
-            </label>
-            <div className="mt-1 text-xs text-slate-500">阈值越高越不容易把背景音误认成人声，但极轻、较远的人声更可能漏掉。</div>
-          </div>
-
-          <label className="block">
-            <div className="mb-1 text-xs text-slate-600">OpenVINO 设备</div>
-            <input
-              className="w-full rounded border px-3 py-2 text-sm"
-              value={openvinoDevice}
-              onChange={(e) => setOpenvinoDevice(e.target.value)}
-              placeholder="GPU / GPU.0 / CPU"
-            />
-          </label>
-
-          <label className="block">
-            <div className="mb-1 text-xs text-slate-600">OpenVINO Beam 数</div>
-            <input
-              type="number"
-              min={1}
-              max={16}
-              className="w-full rounded border px-3 py-2 text-sm"
-              value={openvinoNumBeams}
-              onChange={(e) => setOpenvinoNumBeams(e.target.value)}
-            />
-          </label>
-
-          <label className="block lg:col-span-2">
-            <div className="mb-1 text-xs text-slate-600">OpenVINO 最大生成 Tokens</div>
-            <input
-              type="number"
-              min={1}
-              max={4096}
-              className="w-full rounded border px-3 py-2 text-sm"
-              value={openvinoMaxNewTokens}
-              onChange={(e) => setOpenvinoMaxNewTokens(e.target.value)}
-            />
-            <div className="mt-1 text-xs text-slate-500">
-              这些参数仅在 `default_engine=openvino` 或任务里显式选择 `openvino` 时生效。
-            </div>
-          </label>
+          ) : null}
 
           <label className="block lg:col-span-2">
             <div className="mb-1 text-xs text-slate-600">模型下载代理</div>
@@ -1039,15 +1097,13 @@ export default function SettingsASRPage() {
 
       <div className="vr-section">
         <div className="text-sm font-semibold">下载模型（从 Hugging Face）</div>
-        <div className="mt-2 text-xs text-slate-500">
-          本地模型仅支持 OpenVINO。`tiny/base/small/medium/large-v3` 会映射到 OpenVINO 官方预转换 Whisper 仓库。
-        </div>
+        <div className="mt-2 text-xs text-slate-500">本地 CUDA Whisper 使用 CTranslate2 模型。large-v3 是生产基线；large-v3-turbo 是可选速度/准确率对照。模型下载到 ASR 模型根目录，不会自动替换当前生产模型。</div>
         <div className="mt-3 grid gap-3 lg:grid-cols-2">
           <label className="block">
             <div className="mb-1 text-xs text-slate-600">engine</div>
             <select className="w-full rounded border px-3 py-2 text-sm" value={downloadEngine} onChange={(e) => setDownloadEngine(e.target.value)}>
 
-              <option value="openvino">openvino（OpenVINO 官方源）</option>
+              <option value="cuda-whisper">cuda-whisper（CTranslate2 / NVIDIA CUDA）</option>
             </select>
           </label>
           <label className="block">
@@ -1070,7 +1126,7 @@ export default function SettingsASRPage() {
             <div className="mb-1 text-xs text-slate-600">name（本地目录名，可选）</div>
             <input
               className="w-full rounded border px-3 py-2 text-sm"
-              placeholder={downloadEngine === "openvino" ? "例如 whisper-small-fp16-ov" : "例如 tiny"}
+              placeholder={downloadEngine === "cuda-whisper" ? "large-v3 / large-v3-turbo" : "本地目录名"}
               value={downloadName}
               onChange={(e) => setDownloadName(e.target.value)}
             />
@@ -1166,7 +1222,7 @@ export default function SettingsASRPage() {
       <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
         <div className="font-semibold text-slate-700">如何在任务里使用本地模型？</div>
         <div className="mt-2">
-          在任务详情页生成字幕时，可将 `asr_engine` 设为 `openvino`；`asr_model` 支持模型目录路径（例如：`/models/whisper/whisper-large-v3-fp16-ov`）。
+          在任务详情页生成字幕时，使用 asr_engine=cuda-whisper；模型可选择 large-v3、large-v3-turbo 或本地 CTranslate2 模型目录。auto-local 也只会分配 CUDA Whisper，不再选择 OpenVINO。
         </div>
       </div>
       <SettingsSaveBar

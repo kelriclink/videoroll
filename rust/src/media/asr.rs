@@ -195,13 +195,17 @@ fn normalize_asr(
     keep_after_ms: u64,
     duration_ms: u64,
 ) -> AppResult<Vec<SubtitleCue>> {
-    if resp.segments.is_empty() && !resp.text.trim().is_empty() {
+    let AsrResponse { segments, text, .. } = resp;
+    if segments.is_empty() && !text.trim().is_empty() {
         return Err(AppError::Unavailable(
             "ASR returned text without segment timestamps".into(),
         ));
     }
+    let raw_count = segments.len();
     let mut items = Vec::new();
-    for segment in resp.segments {
+    let mut safe_fallback = Vec::new();
+    let mut confidence_rejected = 0usize;
+    for segment in segments {
         if !segment.start.is_finite()
             || !segment.end.is_finite()
             || segment.start < 0.0
@@ -209,8 +213,34 @@ fn normalize_asr(
         {
             continue;
         }
+        let start = offset_ms.saturating_add((segment.start * 1000.0).round() as u64);
+        let end = offset_ms
+            .saturating_add((segment.end * 1000.0).round() as u64)
+            .min(duration_ms);
+        if start >= end
+            || (start + end) / 2 < keep_after_ms
+            || segment.text.trim().is_empty()
+        {
+            continue;
+        }
+        if segment.text.chars().count() > 5000 {
+            return Err(AppError::Unavailable(
+                "ASR segment exceeds safe length".into(),
+            ));
+        }
+        let cue = SubtitleCue {
+            start_ms: start,
+            end_ms: end,
+            text: segment.text.trim().into(),
+            secondary_text: None,
+            confidence: segment
+                .confidence
+                .or_else(|| segment.no_speech_prob.map(|v| 1. - v))
+                .filter(|v| v.is_finite())
+                .map(round_confidence),
+        };
         // Whisper's hallucination indicators are advisory rather than a sole
-        // hard stop. Require more than one suspicious signal before dropping.
+        // hard stop. Require correlated signals before dropping a segment.
         let mostly_silence = segment
             .no_speech_prob
             .is_some_and(|v| v.is_finite() && v > 0.85);
@@ -220,32 +250,25 @@ fn normalize_asr(
         let repetitive = segment
             .compression_ratio
             .is_some_and(|v| v.is_finite() && v > 3.5);
+        safe_fallback.push(cue.clone());
         if (mostly_silence && low_confidence) || (low_confidence && repetitive) {
+            confidence_rejected += 1;
             continue;
         }
-        let start = offset_ms.saturating_add((segment.start * 1000.0).round() as u64);
-        let end = offset_ms
-            .saturating_add((segment.end * 1000.0).round() as u64)
-            .min(duration_ms);
-        if start >= end || (start + end) / 2 < keep_after_ms || segment.text.trim().is_empty() {
-            continue;
-        }
-        if segment.text.chars().count() > 5000 {
-            return Err(AppError::Unavailable(
-                "ASR segment exceeds safe length".into(),
-            ));
-        }
-        items.push(SubtitleCue {
-            start_ms: start,
-            end_ms: end,
-            text: segment.text.trim().into(),
-            secondary_text: None,
-            confidence: segment.confidence.or_else(||segment.no_speech_prob.map(|v|1.-v)).filter(|v|v.is_finite()).map(round_confidence),
-        });
+        items.push(cue);
+    }
+    // Never turn a valid, timestamped recognition into a no-timestamps error
+    // merely because every segment crossed the advisory confidence gate.
+    if items.is_empty() && !safe_fallback.is_empty() {
+        tracing::warn!(
+            raw_segments = raw_count,
+            confidence_rejected,
+            "ASR confidence filter rejected every segment; preserving valid raw timeline"
+        );
+        items = safe_fallback;
     }
     Ok(items)
-}
-// Original Cloudflare provider emits segments, words, or only text.
+}// Original Cloudflare provider emits segments, words, or only text.
 // Preserve the actual chunk offset and bounded fallback duration.
 fn cloudflare_response(data: Value, seconds: f64) -> AppResult<AsrResponse> {
     if !data.is_object() || data.get("success") == Some(&Value::Bool(false)) {
@@ -1360,63 +1383,36 @@ async fn groq_no_speech(config: &Config, path: &Path) -> bool {
         }
     }
 }
-// Keep the original local Whisper speech-confidence gate before semantic
-// regrouping. Word-level timestamps are passed by the model adapter; Rust
-// remains responsible for cue formation and cross-window stitching.
+// CUDA Whisper owns batched VAD and word alignment. Rust preserves its raw
+// segment timestamps and applies the shared multi-signal confidence policy.
 fn local_whisper_response(mut payload: Value, seconds: f64) -> AppResult<AsrResponse> {
-    if payload["word_timestamps"] != true {
-        return serde_json::from_value(payload)
-            .map_err(|_| AppError::Unavailable("local ASR response schema invalid".into()));
-    }
-    let rows = payload["segments"]
-        .as_array_mut()
-        .ok_or_else(|| AppError::Unavailable("local Whisper segments missing".into()))?;
-    rows.retain(|v| {
-        let text = v["text"].as_str().unwrap_or("").trim();
-        let letters = text.chars().filter(|c| c.is_alphabetic()).count();
-        let low = v["avg_logprob"].as_f64();
-        let silence = v["no_speech_prob"].as_f64();
-        let ratio = v["compression_ratio"].as_f64();
-        let duration = v["end"].as_f64().unwrap_or(0.) - v["start"].as_f64().unwrap_or(0.);
-        !text.is_empty()
-            && letters > 0
-            && !(silence.is_some_and(|p| p >= 0.6) && low.is_some_and(|p| p <= -1.0))
-            && !(ratio.is_some_and(|p| p >= 2.4) && letters <= 2)
-            && !(low.is_some_and(|p| p <= -1.2) && letters <= 2 && duration <= 2.)
-            && !(silence.is_some_and(|p| p >= 0.8) && letters <= 3)
-    });
-    let total_letters = rows
-        .iter()
-        .map(|v| {
-            v["text"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .filter(|c| c.is_alphabetic())
-                .count()
-        })
-        .sum::<usize>();
-    let credible = rows.iter().any(|v| {
-        v["text"]
-            .as_str()
-            .unwrap_or("")
-            .chars()
-            .filter(|c| c.is_alphabetic())
-            .count()
-            >= 2
-            && v["avg_logprob"].as_f64().is_none_or(|p| p > -0.7)
-            && v["no_speech_prob"].as_f64().is_none_or(|p| p < 0.5)
-    });
-    if !credible && total_letters < 8 {
-        rows.clear();
+    tracing::info!(
+        language = ?payload["language"],
+        language_probability = ?payload["language_probability"],
+        diagnostics = ?payload["diagnostics"],
+        "CUDA Whisper window completed"
+    );
+    // Correlated strong warning signals only. Preserve a good word alignment
+    // and never erase an entire otherwise valid recognition window.
+    if let Some(rows) = payload["segments"].as_array_mut() {
+        let suspicious = |v: &Value| {
+            let strong = v["no_speech_prob"].as_f64().is_some_and(|p| p >= 0.6)
+                && v["avg_logprob"].as_f64().is_some_and(|p| p <= -1.2);
+            let good_word = v["words"].as_array().is_some_and(|words| {
+                words.iter().any(|w| w["probability"].as_f64().is_some_and(|p| p >= 0.75))
+            });
+            strong && !good_word
+        };
+        if rows.iter().any(|v| !suspicious(v) && v["text"].as_str().is_some_and(|t| !t.trim().is_empty())) {
+            rows.retain(|v| !suspicious(v));
+        }
     }
     external_whisper_response(
         payload,
         &json!({"max_segment_seconds":12.,"max_segment_chars":120}),
         seconds,
     )
-}
-async fn run_asr(
+}async fn run_asr(
     db: &Database,
     job: &WorkItem,
     client: &Client,
@@ -1429,6 +1425,9 @@ async fn run_asr(
     if let Some(mut request) = config.local_asr.clone() {
         request["audio"] = json!(path);
         request["language"] = json!(lang);
+        if request["engine"] == "cuda-whisper" {
+            request["durable_batch_checkpoint"] = json!(request["batch_checkpoint_enabled"].as_bool().unwrap_or(true));
+        }
         selective_lease(db,job).await?;
         let response = crate::local_inference::invoke(&request, Duration::from_secs(600)).await?;
         if request["engine"]=="cuda-whisper" {
@@ -2418,65 +2417,87 @@ async fn repair_translation(
 /// executing a new subtitle stage, instead of reusing startup-only options.
 /// Non-HTTP engines continue through the external worker path.
 // Resolve a whole-job backend before fingerprinting any ASR window.
-async fn auto_local_asr(config:&Config,db:&Database,job:&WorkItem,settings:&Value)->AppResult<(Value,String)>{
-    let ov_model=std::env::var("SUBTITLE_AUTO_OPENVINO_MODEL").unwrap_or_else(|_|"whisper-large-v3-fp16-ov".into());
-    let cuda_model=std::env::var("SUBTITLE_AUTO_CUDA_MODEL").unwrap_or_else(|_|"large-v3".into());
-    let ov=crate::local_inference::asr_settings("openvino",&ov_model,settings).await.ok();
-    let cuda=crate::local_inference::asr_settings("cuda-whisper",&cuda_model,settings).await.ok();
-    if ov.is_none()&&cuda.is_none(){return Err(AppError::Unavailable("automatic local ASR has no installed model".into()));}
-    // Serialize only the short selection/assignment transaction, not inference.
-    // Assignment survives retries and is scoped to this job generation.
-    let mut tx=db.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:asr-auto-selection'))").execute(&mut *tx).await?;
-    let row:Option<Value>=sqlx::query_scalar("SELECT COALESCE(j.result,'{}'::jsonb) FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
-       WHERE j.id=$1 AND j.lease_token=$2 AND j.generation=$3 AND j.state='running' AND j.lease_until>clock_timestamp()
-         AND w.state='running' AND w.generation=j.generation FOR UPDATE OF j")
-        .bind(job.id).bind(job.lease_token).bind(job.generation).fetch_optional(&mut *tx).await?;
-    let row=row.ok_or_else(||AppError::Conflict("ASR selection lost task lease".into()))?;
-    let prior=&row["asr_assignment"];
-    let pinned=prior["engine"].as_str().filter(|_|prior["generation"].as_i64()==Some(job.generation as i64));
-    let selection=if let Some(engine)=pinned{
-        json!({"engine":engine,"reason":"resume_pinned"})
-    }else{
-        // The pre-broker production version used OpenVINO. Do not discard its
-        // existing windows simply because the default was changed to auto.
-        let workspace=config.storage_root.join(format!("v2/sub/{}/{}/work",job.task_id,job.id));
-        let legacy=std::fs::read_dir(&workspace).ok().is_some_and(|entries|entries.filter_map(Result::ok)
-            .any(|e|e.file_name().to_str().is_some_and(|n|n.starts_with("asr-")&&n.ends_with(".json"))));
-        if legacy && ov.is_some(){
-            json!({"engine":"openvino","reason":"legacy_checkpoint"})
-        }else{
-            let counts:(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE j.result#>>'{asr_assignment,engine}'='openvino'),
-                count(*) FILTER(WHERE j.result#>>'{asr_assignment,engine}'='cuda-whisper')
-                FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
-                WHERE j.stage='subtitle' AND j.state='running' AND j.lease_until>clock_timestamp() AND j.id<>$1
-                AND w.state='running' AND w.generation=j.generation").bind(job.id).fetch_one(&mut *tx).await?;
-            crate::asr_broker::select_backend(ov.is_some(),cuda.is_some(),counts.0 as u64,counts.1 as u64).await?
-        }
+async fn auto_local_asr(
+    _config: &Config,
+    db: &Database,
+    job: &WorkItem,
+    settings: &Value,
+) -> AppResult<(Value, String)> {
+    // Local ASR is CUDA-only. An old OpenVINO assignment or checkpoint must
+    // never silently select a retired backend for a new generation.
+    let cuda_model = settings["default_model"]
+        .as_str()
+        .filter(|model| !model.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var("SUBTITLE_AUTO_CUDA_MODEL").ok())
+        .unwrap_or_else(|| "large-v3".into());
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:asr-auto-selection'))")
+        .execute(&mut *tx)
+        .await?;
+    let row: Option<Value> = sqlx::query_scalar(
+        "SELECT COALESCE(j.result,'{}'::jsonb) FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
+         WHERE j.id=$1 AND j.lease_token=$2 AND j.generation=$3 AND j.state='running' AND j.lease_until>clock_timestamp()
+           AND w.state='running' AND w.generation=j.generation FOR UPDATE OF j",
+    )
+    .bind(job.id)
+    .bind(job.lease_token)
+    .bind(job.generation)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or_else(|| AppError::Conflict("ASR selection lost task lease".into()))?;
+    let prior = &row["asr_assignment"];
+    let pinned_model = prior["model"]
+        .as_str()
+        .filter(|_| {
+            prior["engine"] == "cuda-whisper"
+                && prior["generation"].as_i64() == Some(job.generation as i64)
+        })
+        .map(str::to_owned);
+    let selected_model = pinned_model.as_deref().unwrap_or(&cuda_model);
+    let mut chosen =
+        crate::local_inference::asr_settings("cuda-whisper", selected_model, settings).await?;
+    chosen["default_language"] = settings["default_language"].clone();
+    let model = chosen["model_path"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let reason = if pinned_model.is_some() {
+        "resume_pinned"
+    } else {
+        "cuda_only"
     };
-    let engine=selection["engine"].as_str().ok_or_else(||AppError::Unavailable("ASR backend selection missing".into()))?;
-    let mut chosen=if let Some(model)=prior["model"].as_str().filter(|_|pinned.is_some()){
-        crate::local_inference::asr_settings(engine,model,settings).await?
-    }else{
-        match engine{"openvino"=>ov,"cuda-whisper"=>cuda,_=>None}
-            .ok_or_else(||AppError::Unavailable("selected ASR backend unavailable".into()))?
-    };
-    chosen["default_language"]=settings["default_language"].clone();
-    // Retain the configured absolute model string for legacy OpenVINO
-    // checkpoint identity. Otherwise use the stable canonical directory.
-    let model=prior["model"].as_str().filter(|_|pinned.is_some()).map(str::to_owned)
-        .unwrap_or_else(||chosen["model_path"].as_str().unwrap_or("").to_owned());
-    let assignment=json!({"engine":chosen["engine"],"model":model,"device":chosen["device"],
-        "generation":job.generation,"reason":selection["reason"],"mode":"auto-local"});
-    let rows=sqlx::query("UPDATE vr2_jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object('asr_assignment',$1::jsonb),updated_at=now()
-        WHERE id=$2 AND lease_token=$3 AND generation=$4 AND state='running' AND lease_until>clock_timestamp()")
-        .bind(&assignment).bind(job.id).bind(job.lease_token).bind(job.generation).execute(&mut *tx).await?.rows_affected();
-    if rows!=1{return Err(AppError::Conflict("ASR assignment lease lost".into()));}
+    let assignment = json!({
+        "engine":"cuda-whisper",
+        "model":model,
+        "device":"cuda",
+        "generation":job.generation,
+        "reason":reason,
+        "mode":"auto-local"
+    });
+    let rows = sqlx::query(
+        "UPDATE vr2_jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object('asr_assignment',$1::jsonb),updated_at=now()
+         WHERE id=$2 AND lease_token=$3 AND generation=$4 AND state='running' AND lease_until>clock_timestamp()",
+    )
+    .bind(&assignment)
+    .bind(job.id)
+    .bind(job.lease_token)
+    .bind(job.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if rows != 1 {
+        return Err(AppError::Conflict("ASR assignment lease lost".into()));
+    }
     tx.commit().await?;
-    tracing::info!(task_id=%job.task_id,engine=%chosen["engine"],reason=%selection["reason"],"automatic ASR backend assigned");
-    Ok((chosen,model))
-}
-pub async fn runtime_asr_config(
+    tracing::info!(
+        task_id = %job.task_id,
+        engine = "cuda-whisper",
+        reason,
+        "automatic ASR backend assigned"
+    );
+    Ok((chosen, model))
+}pub async fn runtime_asr_config(
     config: &Config,
     db: &Database,
     job: &WorkItem,
@@ -2514,7 +2535,7 @@ pub async fn runtime_asr_config(
         .and_then(|v| v["asr_engine"].as_str())
         .filter(|s| *s != "auto");
     if explicit == Some("faster-whisper") {
-        return Err(AppError::Invalid("legacy Faster-Whisper engine retired; select OpenVINO or cuda-whisper".into()));
+        return Err(AppError::Invalid("legacy Faster-Whisper engine retired; select CUDA Whisper".into()));
     }
     let mut stored = stored.unwrap_or_else(|| json!({}));
     if let Some(engine) = explicit {
@@ -2545,17 +2566,17 @@ pub async fn runtime_asr_config(
         }
         return Ok(Some(runtime));
     }
-    if stored["default_engine"].as_str().is_none() && !crate::local_inference::configured() {
+    if stored["default_engine"].as_str().is_none() && !crate::local_inference::cuda_configured() {
         return Ok(None);
     }
     let read = crate::subtitle_asr_settings_v1::view(&stored);
-    let engine = read["default_engine"].as_str().unwrap_or("openvino");
+    let engine = read["default_engine"].as_str().unwrap_or("cuda-whisper");
     let mut out = config.clone();
     let model = read
         .get("default_model")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or("whisper-large-v3-turbo");
+        .unwrap_or("large-v3");
     match engine {
         "external-whisper" => {
             let base = read
@@ -2630,7 +2651,7 @@ pub async fn runtime_asr_config(
             out.asr_model=model;
             Ok(Some(out))
         }
-        "openvino" | "cuda-whisper" => {
+        "cuda-whisper" => {
             let mut local = crate::local_inference::asr_settings(engine, model, &read).await?;
             local["default_language"] = read["default_language"].clone();
             let assigned=sqlx::query("UPDATE vr2_jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object('asr_assignment',$1::jsonb) WHERE id=$2 AND generation=$3 AND lease_token=$4 AND state='running' AND lease_until>clock_timestamp()")
@@ -3466,7 +3487,7 @@ async fn process_inner(
         (WINDOW, OVERLAP)
     };
     let mut asr_identity_inputs = json!({
-        "checkpoint_version":9,"timing_refine_revision":1,"semantic_word_revision":2,"local_word_revision":2,"vad_runtime_configured":crate::local_inference::configured(),"video_sha256":source_digest,
+        "checkpoint_version":10,"timing_refine_revision":2,"semantic_word_revision":2,"local_word_revision":3,"cuda_asr_runtime_revision":5,"video_sha256":source_digest,
         "model":config.asr_model,"asr_endpoint":config.asr_endpoint,"local_asr":config.local_asr,
         "asr_request_options":config.asr_request_options,
         "language":profile.asr_language,"duration_ms":(duration*1000.0).round() as u64,
@@ -3523,7 +3544,7 @@ async fn process_inner(
                 .ok()
                 .and_then(|raw| serde_json::from_slice::<Checkpoint>(&raw).ok())
                 .filter(|row| {
-                    row.revision == 7
+                    row.revision == 8
                         && row.offset_ms == offset_ms
                         && row.fingerprint == asr_identity
                 });
@@ -3542,7 +3563,8 @@ async fn process_inner(
                 if !direct {convert_audio(config, audio.as_deref().unwrap_or(&video), &flac, start, seconds).await?;}
                 let input=if direct {audio.as_deref().ok_or_else(||AppError::Conflict("original WAV missing".into()))?}else{&flac};
                 let mut result = None;
-                let attempts = if groq_endpoint(config) { 1 } else { 3 };
+                let cuda_local = config.local_asr.as_ref().is_some_and(|v| v["engine"] == "cuda-whisper");
+                let attempts = if groq_endpoint(config) || cuda_local { 1 } else { 3 };
                 for attempt in 0..attempts {
                     if config.cloudflare_asr {
                         selective_lease(db, job).await?;
@@ -3626,7 +3648,7 @@ async fn process_inner(
                 atomic_write(
                     db, job, &checkpoint,
                     &serde_json::to_vec(&Checkpoint {
-                        revision: 7,
+                        revision: 8,
                         fingerprint: asr_identity.clone(),
                         offset_ms,
                         cues: result.clone(),
@@ -3636,6 +3658,11 @@ async fn process_inner(
                     .map_err(|_| AppError::Invalid("ASR checkpoint encode failed".into()))?,
                 )
                 .await?;
+                // Keep the CUDA micro-batch journal until the authoritative Rust
+                // window checkpoint is durable. On interruption it survives.
+                if cuda_local && !direct {
+                    let _ = fs::remove_file(flac.with_extension("wav.cuda-batches.json")).await;
+                }
                 (result, words, vad_spans)
             };
             if let Some(mut all) = global_words.take() {

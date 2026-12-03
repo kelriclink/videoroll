@@ -9,7 +9,6 @@ use sqlx::{Postgres, Transaction};
 const KEY: &str = "subtitle.asr";
 const ENGINES: &[&str] = &[
     "mock",
-    "openvino",
     "cuda-whisper",
     "auto-local",
     "external-whisper",
@@ -73,11 +72,11 @@ pub(crate) fn view(v: &Value) -> Value {
     let mut engine = string(
         v,
         "default_engine",
-        &env("SUBTITLE_ASR_ENGINE", "openvino"),
+        &env("SUBTITLE_ASR_ENGINE", "cuda-whisper"),
     );
     let retired_engine = engine == "faster-whisper";
     if !ENGINES.contains(&engine.as_str()) {
-        engine = "openvino".into();
+        engine = "cuda-whisper".into();
     }
     let model_default = match engine.as_str() {
         "openvino" => env("SUBTITLE_OPENVINO_MODEL", ""),
@@ -136,41 +135,68 @@ pub(crate) fn view(v: &Value) -> Value {
     {
         threshold = env_f("SUBTITLE_OPENVINO_VAD_THRESHOLD", 0.5);
     }
-    json!({
-       "default_engine":engine,
-       "default_language":string(v,"default_language","auto"),
-       "default_model":model,
-       "cuda_device_index":integer(v,"cuda_device_index",0,0,0),
-       "cuda_compute_type":string(v,"cuda_compute_type","float16"),
-       "cuda_num_beams":integer(v,"cuda_num_beams",1,1,8),
-       "openvino_device":string(v,"openvino_device",&env("SUBTITLE_OPENVINO_DEVICE","GPU")),
-       "openvino_num_beams":integer(v,"openvino_num_beams",env_n("SUBTITLE_OPENVINO_NUM_BEAMS",1),1,i64::MAX),
-       "openvino_max_new_tokens":integer(v,"openvino_max_new_tokens",env_n("SUBTITLE_OPENVINO_MAX_NEW_TOKENS",448),1,i64::MAX),
-       "openvino_vad_enabled":boolean(v,"openvino_vad_enabled",env_b("SUBTITLE_OPENVINO_VAD_ENABLED",true)),
-       "openvino_vad_threshold":threshold,
-       "model_download_proxy":short(string(v,"model_download_proxy",""),2048),
-       "external_whisper_base_url":short(ext_url,2048),
-       "external_whisper_model":short(string(ext,"model",&env("SUBTITLE_EXTERNAL_WHISPER_MODEL","whisper-1")),256),
-       "external_whisper_api_key_set":secret_set(ext,"api_key_enc","SUBTITLE_EXTERNAL_WHISPER_API_KEY"),
-       "external_whisper_batch_size":integer(ext,"batch_size",env_n("SUBTITLE_EXTERNAL_WHISPER_BATCH_SIZE",1),1,32),
-       "external_whisper_max_concurrency":integer(ext,"max_concurrency",env_n("SUBTITLE_EXTERNAL_WHISPER_MAX_CONCURRENCY",1),1,8),
-       "external_whisper_vad_enabled":boolean(ext,"vad_enabled",env_b("SUBTITLE_EXTERNAL_WHISPER_VAD_ENABLED",true)),
-       "external_whisper_vad_threshold":number(ext,"vad_threshold",env_f("SUBTITLE_EXTERNAL_WHISPER_VAD_THRESHOLD",0.5),0.1,0.95),
-       "external_whisper_min_silence_ms":integer(ext,"min_silence_ms",env_n("SUBTITLE_EXTERNAL_WHISPER_MIN_SILENCE_MS",2000),50,5000),
-       "external_whisper_speech_pad_ms":ext.get("speech_pad_ms").and_then(Value::as_i64)
-           .unwrap_or(env_n("SUBTITLE_EXTERNAL_WHISPER_SPEECH_PAD_MS",400)).clamp(0,2000),
-       "external_whisper_condition_on_previous_text":boolean(ext,"condition_on_previous_text",env_b("SUBTITLE_EXTERNAL_WHISPER_CONDITION_ON_PREVIOUS_TEXT",true)),
-       "external_whisper_max_segment_seconds":number(ext,"max_segment_seconds",env_f("SUBTITLE_EXTERNAL_WHISPER_MAX_SEGMENT_SECONDS",12.0),1.0,30.0),
-       "external_whisper_max_segment_chars":integer(ext,"max_segment_chars",env_n("SUBTITLE_EXTERNAL_WHISPER_MAX_SEGMENT_CHARS",120),10,500),
-       "groq_whisper_model":short(string(groq,"model",&env("SUBTITLE_GROQ_WHISPER_MODEL","whisper-large-v3-turbo")),256),
-       "groq_whisper_api_key_set":secret_set(groq,"api_key_enc","SUBTITLE_GROQ_WHISPER_API_KEY"),
-       "cloudflare_workers_ai_account_id":short(string(cloud,"account_id",&env("SUBTITLE_CLOUDFLARE_ACCOUNT_ID","")),128),
-       "cloudflare_workers_ai_model":short(string(cloud,"model",&env("SUBTITLE_CLOUDFLARE_MODEL","@cf/openai/whisper-large-v3-turbo")),256),
-       "cloudflare_workers_ai_api_key_set":secret_set(cloud,"api_key_enc","SUBTITLE_CLOUDFLARE_API_KEY")
-    })
+    let cuda_batch_size = integer(v, "cuda_batch_size", 4, 1, 8);
+    let cuda_batch_size = if matches!(cuda_batch_size, 1 | 2 | 4 | 8) { cuda_batch_size } else { 4 };
+    let mut result = Map::new();
+    macro_rules! put {
+        ($key:literal, $value:expr) => {
+            result.insert($key.into(), json!($value));
+        };
+    }
+    put!("default_engine", engine);
+    put!("default_language", string(v, "default_language", "auto"));
+    put!("default_model", model);
+    put!("cuda_device_index", integer(v, "cuda_device_index", 0, 0, 0));
+    put!("cuda_compute_type", string(v, "cuda_compute_type", "float16"));
+    put!("cuda_num_beams", integer(v, "cuda_num_beams", 1, 1, 8));
+    put!("cuda_batch_size", cuda_batch_size);
+    put!("cuda_auto_batch", boolean(v, "cuda_auto_batch", true));
+    put!("cuda_vad_enabled", boolean(v, "cuda_vad_enabled", true));
+    put!("cuda_vad_threshold", number(v, "cuda_vad_threshold", 0.5, 0.1, 0.95));
+    put!("cuda_vad_min_silence_ms", integer(v, "cuda_vad_min_silence_ms", 400, 50, 5000));
+    put!("cuda_vad_speech_pad_ms", integer(v, "cuda_vad_speech_pad_ms", 400, 0, 2000));
+    put!("cuda_vad_min_speech_ms", integer(v, "cuda_vad_min_speech_ms", 0, 0, 1000));
+    put!("cuda_language_detection_threshold", number(v, "cuda_language_detection_threshold", 0.5, 0.1, 0.99));
+    put!("cuda_language_detection_segments", integer(v, "cuda_language_detection_segments", 3, 1, 10));
+    put!("cuda_hallucination_silence_threshold", number(v, "cuda_hallucination_silence_threshold", 2.0, 0.5, 5.0));
+    put!("cuda_batch_checkpoint_enabled", boolean(v, "cuda_batch_checkpoint_enabled", true));
+    put!("cuda_multilingual", boolean(v, "cuda_multilingual", false));
+    put!("cuda_encoder_retry_enabled", boolean(v, "cuda_encoder_retry_enabled", false));
+    let idle_unload = integer(v, "cuda_idle_unload_seconds", 0, 0, 300);
+    put!("cuda_idle_unload_seconds", if idle_unload >= 15 { idle_unload } else { 0 });
+    put!("cuda_repetition_penalty", number(v, "cuda_repetition_penalty", 1.0, 1.0, 1.5));
+    put!("cuda_no_repeat_ngram_size", integer(v, "cuda_no_repeat_ngram_size", 0, 0, 10));
+    put!("cuda_hotwords", short(string(v, "cuda_hotwords", ""), 500));
+    put!("cuda_initial_prompt", short(string(v, "cuda_initial_prompt", ""), 1000));
+    put!("cuda_retry_low_confidence", boolean(v, "cuda_retry_low_confidence", true));
+    put!("cuda_retry_beam_size", integer(v, "cuda_retry_beam_size", 3, 2, 5));
+    put!("openvino_device", string(v, "openvino_device", &env("SUBTITLE_OPENVINO_DEVICE", "GPU")));
+    put!("openvino_num_beams", integer(v, "openvino_num_beams", env_n("SUBTITLE_OPENVINO_NUM_BEAMS", 1), 1, i64::MAX));
+    put!("openvino_max_new_tokens", integer(v, "openvino_max_new_tokens", env_n("SUBTITLE_OPENVINO_MAX_NEW_TOKENS", 448), 1, i64::MAX));
+    put!("openvino_vad_enabled", boolean(v, "openvino_vad_enabled", env_b("SUBTITLE_OPENVINO_VAD_ENABLED", true)));
+    put!("openvino_vad_threshold", threshold);
+    put!("model_download_proxy", short(string(v, "model_download_proxy", ""), 2048));
+    put!("external_whisper_base_url", short(ext_url, 2048));
+    put!("external_whisper_model", short(string(ext, "model", &env("SUBTITLE_EXTERNAL_WHISPER_MODEL", "whisper-1")), 256));
+    put!("external_whisper_api_key_set", secret_set(ext, "api_key_enc", "SUBTITLE_EXTERNAL_WHISPER_API_KEY"));
+    put!("external_whisper_batch_size", integer(ext, "batch_size", env_n("SUBTITLE_EXTERNAL_WHISPER_BATCH_SIZE", 1), 1, 32));
+    put!("external_whisper_max_concurrency", integer(ext, "max_concurrency", env_n("SUBTITLE_EXTERNAL_WHISPER_MAX_CONCURRENCY", 1), 1, 8));
+    put!("external_whisper_vad_enabled", boolean(ext, "vad_enabled", env_b("SUBTITLE_EXTERNAL_WHISPER_VAD_ENABLED", true)));
+    put!("external_whisper_vad_threshold", number(ext, "vad_threshold", env_f("SUBTITLE_EXTERNAL_WHISPER_VAD_THRESHOLD", 0.5), 0.1, 0.95));
+    put!("external_whisper_min_silence_ms", integer(ext, "min_silence_ms", env_n("SUBTITLE_EXTERNAL_WHISPER_MIN_SILENCE_MS", 2000), 50, 5000));
+    put!("external_whisper_speech_pad_ms", ext.get("speech_pad_ms").and_then(Value::as_i64).unwrap_or(env_n("SUBTITLE_EXTERNAL_WHISPER_SPEECH_PAD_MS", 400)).clamp(0, 2000));
+    put!("external_whisper_condition_on_previous_text", boolean(ext, "condition_on_previous_text", env_b("SUBTITLE_EXTERNAL_WHISPER_CONDITION_ON_PREVIOUS_TEXT", true)));
+    put!("external_whisper_max_segment_seconds", number(ext, "max_segment_seconds", env_f("SUBTITLE_EXTERNAL_WHISPER_MAX_SEGMENT_SECONDS", 12.0), 1.0, 30.0));
+    put!("external_whisper_max_segment_chars", integer(ext, "max_segment_chars", env_n("SUBTITLE_EXTERNAL_WHISPER_MAX_SEGMENT_CHARS", 120), 10, 500));
+    put!("groq_whisper_model", short(string(groq, "model", &env("SUBTITLE_GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")), 256));
+    put!("groq_whisper_api_key_set", secret_set(groq, "api_key_enc", "SUBTITLE_GROQ_WHISPER_API_KEY"));
+    put!("cloudflare_workers_ai_account_id", short(string(cloud, "account_id", &env("SUBTITLE_CLOUDFLARE_ACCOUNT_ID", "")), 128));
+    put!("cloudflare_workers_ai_model", short(string(cloud, "model", &env("SUBTITLE_CLOUDFLARE_MODEL", "@cf/openai/whisper-large-v3-turbo")), 256));
+    put!("cloudflare_workers_ai_api_key_set", secret_set(cloud, "api_key_enc", "SUBTITLE_CLOUDFLARE_API_KEY"));
+    Value::Object(result)
 }
-fn patch_nested(
-    obj: &mut Map<String, Value>,
+
+fn patch_nested(    obj: &mut Map<String, Value>,
     field: &str,
     kind: &str,
     input: &Value,
@@ -210,6 +236,20 @@ fn validate_number(field: &str, val: &Value) -> AppResult<()> {
         "openvino_num_beams" => (1., 16.),
         "openvino_max_new_tokens" => (1., 4096.),
         "openvino_vad_threshold" => (0.1, 0.95),
+        "cuda_device_index" => (0., 0.),
+        "cuda_num_beams" => (1., 8.),
+        "cuda_vad_threshold" => (0.1, 0.95),
+        "cuda_language_detection_threshold" => (0.1, 0.99),
+        "cuda_hallucination_silence_threshold" => (0.5, 5.0),
+        "cuda_repetition_penalty" => (1., 1.5),
+        "cuda_no_repeat_ngram_size" => (0., 10.),
+        "cuda_idle_unload_seconds" => (0., 300.),
+        "cuda_batch_size" => (1., 8.),
+        "cuda_vad_min_silence_ms" => (50., 5000.),
+        "cuda_vad_speech_pad_ms" => (0., 2000.),
+        "cuda_vad_min_speech_ms" => (0., 1000.),
+        "cuda_language_detection_segments" => (1., 10.),
+        "cuda_retry_beam_size" => (2., 5.),
         "external_whisper_batch_size" => (1., 32.),
         "external_whisper_max_concurrency" => (1., 8.),
         "external_whisper_vad_threshold" => (0.1, 0.95),
@@ -227,8 +267,11 @@ fn validate_number(field: &str, val: &Value) -> AppResult<()> {
         || field.ends_with("_ms")
         || field.ends_with("_chars")
         || field == "openvino_num_beams"
+        || field == "cuda_device_index"
+        || field == "cuda_num_beams"
         || field == "openvino_max_new_tokens"
         || field.ends_with("_concurrency")
+        || field.ends_with("_segments")
     {
         if val.as_i64().is_none() {
             return Err(bad("ASR integer required"));
@@ -263,12 +306,35 @@ pub(crate) fn patch(stored: &mut Map<String, Value>, body: &Value) -> AppResult<
                 if !matches!(value.as_str(),Some("float16"|"int8_float16")){return Err(bad("invalid CUDA precision"));}
                 stored.insert(key.clone(),value.clone());
             }
-            "cuda_device_index" | "cuda_num_beams" => {
+            "cuda_device_index" | "cuda_num_beams" | "cuda_batch_size"
+            | "cuda_vad_min_silence_ms" | "cuda_vad_speech_pad_ms"
+            | "cuda_vad_min_speech_ms" | "cuda_language_detection_segments"
+            | "cuda_retry_beam_size" | "cuda_no_repeat_ngram_size" | "cuda_idle_unload_seconds" => {
+                validate_number(key, value)?;
                 let n=value.as_i64().ok_or_else(||bad("CUDA integer required"))?;
-                if (key=="cuda_device_index" && n!=0)||(key=="cuda_num_beams" && !(1..=8).contains(&n)){
-                    return Err(bad("CUDA device or beam size outside supported range"));
+                if (key=="cuda_device_index" && n!=0)
+                    || (key=="cuda_num_beams" && !(1..=8).contains(&n))
+                    || (key=="cuda_batch_size" && !matches!(n,1|2|4|8))
+                    || (key=="cuda_idle_unload_seconds" && n!=0 && n<15)
+                {
+                    return Err(bad("CUDA integer outside supported range"));
                 }
                 stored.insert(key.clone(),value.clone());
+            }
+            "cuda_auto_batch" | "cuda_vad_enabled" | "cuda_retry_low_confidence" | "cuda_batch_checkpoint_enabled" | "cuda_multilingual" | "cuda_encoder_retry_enabled" => {
+                if !value.is_boolean() { return Err(bad("CUDA boolean required")); }
+                stored.insert(key.clone(),value.clone());
+            }
+            "cuda_vad_threshold" | "cuda_language_detection_threshold" | "cuda_hallucination_silence_threshold" | "cuda_repetition_penalty" => {
+                validate_number(key, value)?;
+                stored.insert(key.clone(),value.clone());
+            }
+            "cuda_hotwords" | "cuda_initial_prompt" => {
+                let s=value.as_str().ok_or_else(||bad("CUDA prompt must be text"))?.trim();
+                let max=if key=="cuda_hotwords" {500} else {1000};
+                if s.chars().count()>max { return Err(bad("CUDA prompt exceeds limit")); }
+                if s.is_empty() { stored.remove(key); }
+                else { stored.insert(key.clone(),json!(s)); }
             }
             "default_language" | "default_model" | "openvino_device" | "model_download_proxy" => {
                 let s = value
@@ -443,6 +509,7 @@ async fn asr_runtime(State(state):State<AppState>)->AppResult<Json<Value>>{
         AND j.lease_until>clock_timestamp() AND w.state='running' AND w.generation=j.generation AND j.result ? 'asr_assignment'")
         .fetch_one(&state.db.pool).await?;
     snapshot["assignments"]=assigned;
+    snapshot["cuda_runtime"] = crate::local_inference::cuda_runtime_status().await;
     Ok(Json(snapshot))
 }
 pub fn router() -> Router<AppState> {
@@ -456,15 +523,45 @@ mod tests {
     #[test]
     fn cuda_settings_and_validation(){
         let mut v=Map::new();
-        patch(&mut v,&json!({"default_engine":"cuda-whisper","cuda_compute_type":"int8_float16","cuda_num_beams":3})).unwrap();
+        patch(&mut v,&json!({"default_engine":"cuda-whisper","cuda_compute_type":"int8_float16","cuda_num_beams":3,
+            "cuda_batch_size":4,"cuda_auto_batch":true,"cuda_vad_enabled":true,"cuda_vad_threshold":0.55,
+            "cuda_vad_min_silence_ms":500,"cuda_vad_speech_pad_ms":300,"cuda_vad_min_speech_ms":120,
+            "cuda_language_detection_threshold":0.65,"cuda_language_detection_segments":3,"cuda_hallucination_silence_threshold":1.7,
+            "cuda_hotwords":"人物名,术语","cuda_initial_prompt":"本视频关于电子设备","cuda_retry_low_confidence":true,"cuda_retry_beam_size":3})).unwrap();
         let read=view(&json!(v));
         assert_eq!(read["default_engine"],"cuda-whisper");
         assert_eq!(read["default_model"],"large-v3");
         assert_eq!(read["cuda_compute_type"],"int8_float16");
         assert_eq!(read["cuda_num_beams"],3);
+        assert_eq!(read["cuda_batch_size"],4);
+        assert_eq!(read["cuda_auto_batch"],true);
+        assert_eq!(read["cuda_vad_threshold"],0.55);
+        assert_eq!(read["cuda_vad_min_silence_ms"],500);
+        assert_eq!(read["cuda_language_detection_threshold"],0.65);
+        assert_eq!(read["cuda_hallucination_silence_threshold"],1.7);
+        assert_eq!(read["cuda_hotwords"],"人物名,术语");
+        assert_eq!(read["cuda_retry_beam_size"],3);
+        patch(&mut v,&json!({"cuda_batch_size":1,"cuda_batch_checkpoint_enabled":false,"cuda_multilingual":true,"cuda_encoder_retry_enabled":true,"cuda_idle_unload_seconds":30,"cuda_repetition_penalty":1.1,"cuda_no_repeat_ngram_size":4})).unwrap();
+        let read=view(&json!(v));
+        assert_eq!(read["cuda_batch_size"],1);
+        assert_eq!(read["cuda_batch_checkpoint_enabled"],false);
+        assert_eq!(read["cuda_multilingual"],true);
+        assert_eq!(read["cuda_encoder_retry_enabled"],true);
+        assert_eq!(read["cuda_idle_unload_seconds"],30);
+        assert!(patch(&mut v,&json!({"cuda_idle_unload_seconds":5})).is_err());
+        assert_eq!(read["cuda_repetition_penalty"],1.1);
+        assert_eq!(read["cuda_no_repeat_ngram_size"],4);
+        assert!(patch(&mut v,&json!({"cuda_repetition_penalty":1.6})).is_err());
+        assert!(patch(&mut v,&json!({"cuda_no_repeat_ngram_size":11})).is_err());
         assert!(patch(&mut v,&json!({"cuda_device_index":1})).is_err());
         assert!(patch(&mut v,&json!({"cuda_compute_type":"bfloat16"})).is_err());
         assert!(patch(&mut v,&json!({"cuda_num_beams":9})).is_err());
+        assert!(patch(&mut v,&json!({"cuda_batch_size":3})).is_err());
+        assert!(patch(&mut v,&json!({"cuda_vad_threshold":1.0})).is_err());
+        assert!(patch(&mut v,&json!({"cuda_hallucination_silence_threshold":0.1})).is_err());
+        assert!(patch(&mut v,&json!({"cuda_language_detection_segments":11})).is_err());
+        assert!(patch(&mut v,&json!({"cuda_initial_prompt":"x".repeat(1001)})).is_err());
+        assert_eq!(view(&json!({"default_engine":"openvino"}))["default_engine"],"cuda-whisper");
     }
     #[test]
     fn views_and_updates() {

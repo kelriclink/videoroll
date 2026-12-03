@@ -557,6 +557,7 @@ impl Broker {
             let eligible = req["engine"] == "cuda-whisper"
                 && req["compute_type"].as_str().unwrap_or("float16") == "float16"
                 && req["num_beams"].as_i64().unwrap_or(1) == 1
+                && !req["encoder_retry_enabled"].as_bool().unwrap_or(false)
                 && req["model_path"]
                     .as_str()
                     .and_then(|p| Path::new(p).file_name())

@@ -48,6 +48,9 @@ libssl-dev，部署需对应 libcrypto.so.3。原密钥仅在配置绝对路径�
 Cargo 使用 cargo build --release --locked --bins；CARGO_TARGET_DIR 可设到
 空间充足的磁盘。stage-release.sh 接受新绝对目录、Cargo 二进制目录、
 Nginx 二进制与 mime.types，生成源码版本及 SHA256SUMS，不安装、不启动。
+组装时同步复制 scripts/native 下全部普通运行脚本（排除 Python 缓存），
+包括 cuda_asr.py 与 gpu_cooperative.py；不要只复制 YouDub 桥接脚本，
+否则新 Rust 版本可能调用到旧 CUDA 子进程实现。
 应从干净提交构建，确保源码版本与产物一致；YouDub 子模块完整性需核实。
 候选 release 放入 /opt/videoroll-rust/releases/<revision>，
 审核后由运维设置 /opt/videoroll-rust/current。config/videoroll.env

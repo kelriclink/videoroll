@@ -24,9 +24,17 @@ install -m 0755 "$nginx" "$out/bin/nginx"
 install -m 0644 "$mime" "$out/share/nginx/mime.types"
 cp -a "$repo/src/web/dist" "$out/web"
 cp -a "$repo/deploy/rust-native/." "$out/deploy/rust-native/"
-for script in youdub_bridge.py index_echo_serve.py index_echo_bridge.py index_echo_benchmark.py; do
-  install -m 0755 "$repo/scripts/native/$script" "$out/scripts/native/$script"
-done
+# Keep every native runtime/helper script in sync with the source revision.
+# In particular, CUDA ASR and its GPU admission helper must ship with the
+# Rust binary that invokes them; copying only the older YouDub bridges leaves
+# production releases with a stale CUDA subprocess.
+while IFS= read -r -d '' script; do
+  relative=${script#"$repo/scripts/native/"}
+  case "$relative" in
+    __pycache__/*|*/__pycache__/*|*.pyc|*.pyo) continue ;;
+  esac
+  install -D -m "$(stat -c '%a' "$script")" "$script" "$out/scripts/native/$relative"
+done < <(find "$repo/scripts/native" -type f -print0)
 cp -a "$repo/vendor/youdub_webui" "$out/vendor/"
 git -C "$repo" rev-parse HEAD > "$out/SOURCE_REVISION"
 (cd "$out"; find bin web deploy scripts vendor share -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)

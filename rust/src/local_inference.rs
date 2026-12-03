@@ -388,7 +388,26 @@ pub async fn asr_settings(engine: &str, model: &str, settings: &Value) -> AppRes
             "model_revision":[model_file.dev(),model_file.ino(),model_file.len(),model_file.mtime(),model_file.mtime_nsec()],
             "bridge_revision":hex::encode(Sha256::digest(bridge_bytes)),
             "compute_type":precision,"num_beams":settings["cuda_num_beams"].as_i64().unwrap_or(1).clamp(1,8),
-            "vad_enabled":true,"vad_threshold":settings["openvino_vad_threshold"].as_f64().unwrap_or(0.5).clamp(0.1,0.95)}));
+            "batch_size":settings["cuda_batch_size"].as_i64().unwrap_or(4),
+            "auto_batch":settings["cuda_auto_batch"].as_bool().unwrap_or(true),
+            "vad_enabled":settings["cuda_vad_enabled"].as_bool().unwrap_or(true),
+            "vad_threshold":settings["cuda_vad_threshold"].as_f64().unwrap_or(0.5).clamp(0.1,0.95),
+            "vad_min_silence_duration_ms":settings["cuda_vad_min_silence_ms"].as_i64().unwrap_or(400).clamp(50,5000),
+            "vad_speech_pad_ms":settings["cuda_vad_speech_pad_ms"].as_i64().unwrap_or(400).clamp(0,2000),
+            "vad_min_speech_duration_ms":settings["cuda_vad_min_speech_ms"].as_i64().unwrap_or(0).clamp(0,1000),
+            "language_detection_threshold":settings["cuda_language_detection_threshold"].as_f64().unwrap_or(0.5).clamp(0.1,0.99),
+            "language_detection_segments":settings["cuda_language_detection_segments"].as_i64().unwrap_or(3).clamp(1,10),
+            "hallucination_silence_threshold":settings["cuda_hallucination_silence_threshold"].as_f64().unwrap_or(2.0).clamp(0.5,5.0),
+            "batch_checkpoint_enabled":settings["cuda_batch_checkpoint_enabled"].as_bool().unwrap_or(true),
+            "multilingual":settings["cuda_multilingual"].as_bool().unwrap_or(false),
+            "encoder_retry_enabled":settings["cuda_encoder_retry_enabled"].as_bool().unwrap_or(false),
+            "idle_unload_seconds":settings["cuda_idle_unload_seconds"].as_u64().unwrap_or(0).min(300),
+            "repetition_penalty":settings["cuda_repetition_penalty"].as_f64().unwrap_or(1.0).clamp(1.0,1.5),
+            "no_repeat_ngram_size":settings["cuda_no_repeat_ngram_size"].as_i64().unwrap_or(0).clamp(0,10),
+            "hotwords":settings["cuda_hotwords"].as_str().unwrap_or(""),
+            "initial_prompt":settings["cuda_initial_prompt"].as_str().unwrap_or(""),
+            "retry_low_confidence":settings["cuda_retry_low_confidence"].as_bool().unwrap_or(true),
+            "retry_beam_size":settings["cuda_retry_beam_size"].as_i64().unwrap_or(3).clamp(2,5)}));
     }
     if !configured() {
         return Err(AppError::Unavailable(
@@ -464,9 +483,25 @@ async fn invoke_cuda(request:&Value,timeout:Duration)->AppResult<Value>{
         session.last_used=Instant::now();
         let generation=NEXT_ID.fetch_add(1,Ordering::Relaxed);
         session.idle_generation=generation;
+        let unload_seconds = request["idle_unload_seconds"].as_u64().unwrap_or(0);
         session.idle_task=Some(tokio::spawn(async move{
             let seconds=cuda_idle_seconds();
-            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            let deadline=tokio::time::Instant::now()+Duration::from_secs(seconds);
+            if (15..=300).contains(&unload_seconds) && unload_seconds < seconds {
+                tokio::time::sleep(Duration::from_secs(unload_seconds)).await;
+                // Do not interfere with another request or block on the GPU fence.
+                if let Ok(_gate)=CUDA_EXCHANGE_GATE.try_lock() {
+                    let mut pool=CUDA_SESSION.lock().await;
+                    if let Some(s)=pool.as_mut().filter(|s|s.idle_generation==generation) {
+                        let payload=br#"{"kind":"unload"}"#;
+                        if !matches!(tokio::time::timeout(Duration::from_secs(12),s.exchange(payload)).await,Ok(Ok(_))) {
+                            // An incomplete framed exchange cannot be safely reused.
+                            if let Some(mut s)=pool.take(){let _=s.child.kill().await;}
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep_until(deadline).await;
             let mut pool=CUDA_SESSION.lock().await;
             if pool.as_ref().is_some_and(|s|s.idle_generation==generation){
                 if let Some(mut s)=pool.take(){let _=s.child.kill().await;}
@@ -476,6 +511,31 @@ async fn invoke_cuda(request:&Value,timeout:Duration)->AppResult<Value>{
         Ok(result)
     }).await.map_err(|_|unavailable("CUDA ASR deadline exceeded (inference or GPU admission)"))?
 }
+pub(crate) async fn cuda_runtime_status() -> Value {
+    let Ok(_gate) = CUDA_EXCHANGE_GATE.try_lock() else {
+        return json!({"available":true,"resident":true,"busy":true});
+    };
+    let Ok(mut pool) = CUDA_SESSION.try_lock() else {
+        return json!({"available":true,"resident":true,"busy":true});
+    };
+    let Some(session) = pool.as_mut() else {
+        return json!({"available":true,"resident":false,"loaded":false});
+    };
+    match session.child.try_wait() {
+        Ok(None) => {}
+        _ => return json!({"available":false,"resident":false,"loaded":false}),
+    }
+    let mut request = session.key["model"].clone();
+    request["kind"] = json!("status");
+    let Ok(input) = serde_json::to_vec(&request) else {
+        return json!({"available":false,"resident":true,"error":"status_request_invalid"});
+    };
+    match session.exchange(&input).await {
+        Ok(status) => status,
+        Err(_) => json!({"available":false,"resident":true,"error":"status_unavailable"}),
+    }
+}
+
 pub async fn invoke(request: &Value, timeout: Duration) -> AppResult<Value> {
     if matches!(request["kind"].as_str(),Some("asr"|"vad")) {
         return crate::asr_broker::invoke(request,timeout).await;

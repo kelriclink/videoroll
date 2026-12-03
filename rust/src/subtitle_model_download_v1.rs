@@ -17,7 +17,7 @@ use uuid::Uuid;
 const MAX_REPO_BYTES: u64 = 512 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 100_000;
 fn def_engine() -> String {
-    "openvino".into()
+    "cuda-whisper".into()
 }
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -42,7 +42,7 @@ struct Manifest {
 fn model_repository(engine: &str, model: &str) -> AppResult<(String, String)> {
     let engine = engine.trim().to_lowercase();
     let model = model.trim();
-    if !matches!(engine.as_str(), "openvino" | "embedding") {
+    if !matches!(engine.as_str(), "openvino" | "cuda-whisper" | "embedding") {
         return Err(AppError::Invalid(format!(
             "unsupported model download engine: {engine}"
         )));
@@ -56,23 +56,21 @@ fn model_repository(engine: &str, model: &str) -> AppResult<(String, String)> {
         ("openvino", "small") => "OpenVINO/whisper-small-fp16-ov",
         ("openvino", "medium") => "OpenVINO/whisper-medium-fp16-ov",
         ("openvino", "large-v3") => "OpenVINO/whisper-large-v3-fp16-ov",
+        ("cuda-whisper", "large-v3") => "Systran/faster-whisper-large-v3",
+        ("cuda-whisper", "large-v3-turbo") => "h2oai/faster-whisper-large-v3-turbo",
         ("embedding", "bge-small-zh-v1.5") => "BAAI/bge-small-zh-v1.5",
         ("embedding", "bge-m3") => "BAAI/bge-m3",
         _ => model,
     }
     .to_owned();
-    let default_name = if repo != model {
-        repo.split_once('/')
+    let default_name = match (engine.as_str(), model) {
+        ("cuda-whisper", "large-v3") => "large-v3".to_owned(),
+        ("cuda-whisper", "large-v3-turbo") => "large-v3-turbo".to_owned(),
+        _ if repo != model => repo
+            .split_once('/')
             .map(|(_, name)| name.to_string())
-            .unwrap_or_default()
-    } else {
-        model.replace('/', "--")
-    };
-    // Python's custom model output uses replace('/',"--"), not a single '-'.
-    let default_name = if repo == model {
-        model.replace('/', "--")
-    } else {
-        default_name
+            .unwrap_or_default(),
+        _ => model.replace('/', "--"),
     };
     Ok((repo, default_name))
 }
@@ -358,6 +356,14 @@ mod tests {
     #[test]
     fn repository_names() {
         assert!(model_repository("faster-whisper", "tiny").is_err());
+        assert_eq!(
+            model_repository("cuda-whisper", "large-v3").unwrap(),
+            ("Systran/faster-whisper-large-v3".into(), "large-v3".into())
+        );
+        assert_eq!(
+            model_repository("cuda-whisper", "large-v3-turbo").unwrap(),
+            ("h2oai/faster-whisper-large-v3-turbo".into(), "large-v3-turbo".into())
+        );
         assert_eq!(
             model_repository("openvino", "base").unwrap(),
             (
