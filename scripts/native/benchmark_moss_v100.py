@@ -86,6 +86,9 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--demucs-child", type=Path)
     parser.add_argument("--startup-only", action="store_true")
+    parser.add_argument("--decode-window-ab", action="store_true",
+                        help="Compare identical CPU token packs with per-batch and window-resident codec")
+    parser.add_argument("--window-batches", type=int, choices=range(2, 9), default=4)
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     if not runtime.name.startswith("moss-v100-"):
@@ -179,6 +182,46 @@ def main():
             t = time.monotonic()
             moss.load_moss(runtime)
             event("cold_model_loaded", seconds=round(time.monotonic()-t, 3), **memory())
+            if args.decode_window_ab:
+                # Both arms decode identical generated tokens. Reuse the same
+                # model and references; alternate arm order to reduce warm-cache bias.
+                packs = []
+                for offset in range(args.window_batches):
+                    rows = rows_for(16)
+                    for index, row in enumerate(rows):
+                        row["index"] = offset * 16 + index + 1
+                    outcome, packed = moss._attempt_generate(rows)
+                    if outcome != "ok":
+                        raise RuntimeError(f"window A/B generation {outcome}: {packed}")
+                    packs.append(packed)
+                for repeat, order in enumerate(((False, True), (True, False)), 1):
+                    for keep in order:
+                        moss._move_codec("cpu")
+                        torch.cuda.empty_cache()
+                        torch.cuda.reset_peak_memory_stats()
+                        started = time.monotonic()
+                        clips = 0
+                        audio_seconds = 0.
+                        try:
+                            for packed in packs:
+                                waveforms = moss._decode_batch(packed, keep_codec=keep)
+                                for waveform in waveforms:
+                                    assert waveform is not None and len(waveform)
+                                    assert np.isfinite(waveform).all()
+                                    clips += 1
+                                    audio_seconds += len(waveform) / moss._PROCESSOR.model_config.sampling_rate
+                        finally:
+                            moss._move_codec("cpu")
+                        torch.cuda.synchronize()
+                        elapsed = time.monotonic() - started
+                        event("decode_window_ab", repeat=repeat,
+                              mode="window" if keep else "per_batch",
+                              batches=len(packs), clips=clips,
+                              audio_seconds=round(audio_seconds,3), seconds=round(elapsed,3),
+                              peak_reserved_mib=round(torch.cuda.max_memory_reserved()/2**20))
+                moss.release_moss()
+                event("decode_window_ab_pass", **memory())
+                return
             for n in ((16,) if args.startup_only else (8,16,32)):
                 generate(n, f"batch{n}")
             if args.startup_only:

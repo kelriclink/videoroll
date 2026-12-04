@@ -69,6 +69,47 @@ def validated_cache(source: Path, target: Path | None = None):
         return None
 
 
+def prefetch_checkpoint(source: Path, *, budget_mib: int = 256) -> int:
+    """Bounded, nonblocking kernel readahead advice, not a second model copy.
+
+    Skip under memory or I/O pressure. Only use a validated derived cache;
+    do not fill RAM with an entire 16-GiB checkpoint during separation.
+    """
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_WILLNEED"):
+        return 0
+    if os.getenv("MOSS_TTS_IO_PREFETCH", "1") == "0":
+        return 0
+    try:
+        mem = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+        if int(mem["MemAvailable"].split()[0]) < 12 * 1024**2:
+            return 0
+        pressure = Path("/proc/pressure/io").read_text().splitlines()[0]
+        avg10 = float(next(x.split("=")[1] for x in pressure.split() if x.startswith("avg10=")))
+        if avg10 >= 5.0:
+            return 0
+        target = validated_cache(source)
+        if target is None:
+            return 0
+        shards = sorted(target.glob("model-*.safetensors"))
+        if not shards:
+            return 0
+        each = max(0, min(256, budget_mib)) * 1024**2 // len(shards)
+        advised = 0
+        for shard in shards:
+            length = min(each, shard.stat().st_size)
+            if length <= 0:
+                continue
+            fd = os.open(shard, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                os.posix_fadvise(fd, 0, length, os.POSIX_FADV_WILLNEED)
+                advised += length
+            finally:
+                os.close(fd)
+        return advised
+    except (OSError, ValueError, KeyError, IndexError, StopIteration):
+        return 0
+
+
 def build(source: Path, target: Path):
     import gc
     import torch

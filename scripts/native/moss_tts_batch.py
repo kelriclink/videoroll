@@ -150,8 +150,17 @@ def _move_codec(device: str) -> None:
     global _CODEC_DEVICE
     if _CODEC is None or _CODEC_DEVICE == device:
         return
-    _CODEC.to(device)
+    started = time.monotonic()
+    previous = _CODEC_DEVICE
+    try:
+        _CODEC.to(device)
+    except BaseException:
+        # Module.to may leave a partially moved module on failure.
+        _CODEC.to("cpu")
+        _CODEC_DEVICE = "cpu"
+        raise
     _CODEC_DEVICE = device
+    print(f"VideoRoll MOSS timing phase=codec_transfer from={previous} to={device} seconds={time.monotonic()-started:.3f}", flush=True)
 
 
 def _ensure_processor():
@@ -234,6 +243,20 @@ def _stable_attention():
         qwen3.eager_attention_forward = previous
 
 
+def _io_snapshot():
+    """Measure actual storage reads separately from page-cache access."""
+    import resource
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    counters = {}
+    try:
+        for line in Path("/proc/self/io").read_text().splitlines():
+            key, value = line.split(":", 1)
+            counters[key] = int(value)
+    except (OSError, ValueError):
+        pass
+    return counters.get("read_bytes", 0), usage.ru_majflt, usage.ru_inblock
+
+
 def _ensure_model():
     global _MODEL
     if _MODEL is not None:
@@ -254,6 +277,7 @@ def _ensure_model():
     checkpoint = validated_cache(model_dir())
     print(f"VideoRoll MOSS checkpoint={'fp16-cache' if checkpoint else 'original'}", flush=True)
     started = time.monotonic()
+    io_before = _io_snapshot()
     load_options = dict(local_files_only=True, dtype=torch.float16,
                         attn_implementation="eager", device_map={"": "cuda"})
     if checkpoint:
@@ -306,6 +330,8 @@ def _ensure_model():
     )
     torch.cuda.synchronize()
     _MODEL = model
+    io_after = _io_snapshot()
+    print(f"VideoRoll MOSS timing phase=weight_io read_bytes={max(0,io_after[0]-io_before[0])} major_faults={max(0,io_after[1]-io_before[1])} input_blocks={max(0,io_after[2]-io_before[2])}", flush=True)
     print(
         "VideoRoll MOSS loaded "
         f"load_seconds={time.monotonic()-started:.3f} "
@@ -418,6 +444,7 @@ def _reference_codes(paths: list[Path]) -> dict[str, object]:
     missing = list(unique.items())
     if not missing:
         return result
+    started = time.monotonic()
 
     # Reference encoding happens once per unique WAV. Use GPU when there is
     # enough headroom; CPU is a safe fallback when a resident LLM owns VRAM.
@@ -435,12 +462,14 @@ def _reference_codes(paths: list[Path]) -> dict[str, object]:
         _move_codec("cpu")
         gc.collect()
         torch.cuda.empty_cache()
+        device = "cpu"
         encoded = processor.encode_audios_from_path(
             [str(path) for _, path in missing]
         )
     finally:
         _move_codec("cpu")
 
+    print(f"VideoRoll MOSS timing phase=reference_encode references={len(missing)} device={device} seconds={time.monotonic()-started:.3f}", flush=True)
     if len(encoded) != len(missing):
         raise RuntimeError(
             f"MOSS reference encoder returned {len(encoded)} codes "
@@ -562,13 +591,16 @@ def _attempt_generate(rows):
         del feature, ids, mask, output
 
 
-def _decode_batch(packed):
+def _decode_batch(packed, *, keep_codec=False):
     import numpy as np
     import torch
 
     processor = _ensure_processor()
+    started = time.monotonic()
     device = "cpu"
-    if torch.cuda.is_available():
+    if _CODEC_DEVICE == "cuda":
+        device = "cuda"
+    elif torch.cuda.is_available():
         free_bytes, _ = torch.cuda.mem_get_info()
         if free_bytes >= 3 * 1024**3:
             device = "cuda"
@@ -579,9 +611,12 @@ def _decode_batch(packed):
         _move_codec("cpu")
         gc.collect()
         torch.cuda.empty_cache()
+        device = "cpu"
         decoded = processor.decode(packed)
     finally:
-        _move_codec("cpu")
+        if not keep_codec:
+            _move_codec("cpu")
+    print(f"VideoRoll MOSS timing phase=decode clips={len(packed)} device={device} seconds={time.monotonic()-started:.3f}", flush=True)
 
     audio = []
     if len(decoded) != len(packed):
@@ -671,9 +706,9 @@ def _retry_single(row, progress):
     )
 
 
-def _process_chunk(rows, progress):
+def _process_chunk(rows, progress, first_result=None):
     import torch
-    outcome, value = _attempt_generate(rows)
+    outcome, value = first_result if first_result is not None else _attempt_generate(rows)
     if outcome != "ok":
         if len(rows) > 1:
             gc.collect()
@@ -699,8 +734,14 @@ def _process_chunk(rows, progress):
         )
         waveforms = [None] * len(rows)
 
+    _commit_waveforms(rows, waveforms, progress)
+
+
+def _commit_waveforms(rows, waveforms, progress):
     for row, waveform in zip(rows, waveforms):
         if waveform is None:
+            # A retry generates new tokens; do not leave codec weights on GPU.
+            _move_codec("cpu")
             _retry_single(row, progress)
             continue
         path = progress["path"](row["index"])
@@ -712,6 +753,60 @@ def _process_chunk(rows, progress):
                 round(progress["completed"] / progress["total"] * 100),
                 f"Prepared {progress['completed']}/{progress['total']} MOSS TTS clips",
             )
+
+
+def _decode_window_size() -> int:
+    # Bound CPU token buffering and GPU lock duration, and retain an opt-out.
+    try:
+        return max(1, min(8, int(os.getenv("MOSS_DECODE_WINDOW_BATCHES", "4"))))
+    except ValueError:
+        return 4
+
+
+@contextmanager
+def _batch_compute(runtime, phase):
+    import torch
+    from gpu_cooperative import torch_exclusive_dubbing_unit
+    queued = time.monotonic()
+    with torch_exclusive_dubbing_unit(runtime):
+        acquired = time.monotonic()
+        try:
+            yield
+        finally:
+            if torch.cuda.is_initialized():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+            print(f"VideoRoll MOSS timing phase={phase} wait_seconds={acquired-queued:.3f} seconds={time.monotonic()-acquired:.3f}", flush=True)
+    # Give a waiting ASR admission request a chance at a batch boundary.
+    time.sleep(0.025)
+
+
+def _process_window(runtime, chunks, progress):
+    """Generate CPU token packs first; decode a bounded window with one codec
+    residency. Preserve existing per-clip atomic checkpoints and OOM recovery."""
+    prepared = []
+    for rows in chunks:
+        with _batch_compute(runtime, "generation_unit"):
+            outcome, packed = _attempt_generate(rows)
+            if outcome == "ok":
+                prepared.append((rows, packed))
+            else:
+                # Reuse existing recursive split and independent retry path.
+                _process_chunk(rows, progress, (outcome, packed))
+    if not prepared:
+        return
+    with _batch_compute(runtime, "decode_window"):
+        try:
+            for rows, packed in prepared:
+                try:
+                    waveforms = _decode_batch(packed, keep_codec=True)
+                except (RuntimeError, ValueError, OSError) as exc:
+                    print(f"VideoRoll MOSS decode window recovery: {exc}", flush=True)
+                    _move_codec("cpu")
+                    waveforms = [None] * len(rows)
+                _commit_waveforms(rows, waveforms, progress)
+        finally:
+            _move_codec("cpu")
 
 
 def generate_moss(
@@ -788,13 +883,15 @@ def generate_moss(
     # Acquire the allocation lease before compute admission; Demucs may
     # retain GPU buffers while it is between individual shared compute units.
     acquire_memory_lease(runtime)
-    with _LOCK, torch_exclusive_dubbing_unit(runtime):
+    with _LOCK:
+        started = time.monotonic()
         try:
             pending_indices = {index for index, _ in pending}
-            rows = _build_rows(
-                adapter, items, vocals_dir, min_reference_ms, pending_indices
-            )
-            _ensure_model()
+            with _batch_compute(runtime, "prepare_references"):
+                rows = _build_rows(
+                    adapter, items, vocals_dir, min_reference_ms, pending_indices
+                )
+                _ensure_model()
             progress = {
                 "path": path,
                 "total": total,
@@ -806,14 +903,19 @@ def generate_moss(
                 f"max_batch={batch_size} pending={len(rows)}",
                 flush=True,
             )
-            for chunk in groups(rows, batch_size):
-                _process_chunk(chunk, progress)
+            chunks = list(groups(rows, batch_size))
+            window = _decode_window_size()
+            for offset in range(0, len(chunks), window):
+                _process_window(runtime, chunks[offset:offset+window], progress)
         except BaseException:
-            release_moss(keep_cpu_cache=True)
+            with torch_exclusive_dubbing_unit(runtime):
+                release_moss(keep_cpu_cache=True)
             raise
         finally:
             if os.getenv("VIDEOROLL_YOUDUB_RESIDENT", "0") != "1":
-                release_moss()
+                with torch_exclusive_dubbing_unit(runtime):
+                    release_moss()
+            print(f"VideoRoll MOSS timing phase=tts_total seconds={time.monotonic()-started:.3f}", flush=True)
     return output
 
 

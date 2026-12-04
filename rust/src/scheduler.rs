@@ -1695,6 +1695,10 @@ impl Scheduler {
             .unwrap_or(30)
             .clamp(5, 240)
             * 60000;
+        // Reserve one of the shared P1/P2 admission slots for genuinely
+        // short media; already-running encodes are never interrupted.
+        let render_short_ms = std::env::var("VIDEOROLL_V2_RENDER_SHORT_MINUTES")
+            .ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(5).clamp(0, 30) * 60000;
         let row = sqlx::query(
             r#"WITH next AS (
                 SELECT j.id,j.state AS prior_state,j.lease_until AS prior_lease_until FROM vr2_jobs j
@@ -1768,6 +1772,21 @@ impl Scheduler {
                       WHERE x.id<>j.id AND x.state='running' AND x.lease_until>clock_timestamp()
                       AND f.state='running' AND f.generation=x.generation
                       AND (x.stage='render' OR (x.stage='dubbing' AND x.result->'local_render_ready'='true'::jsonb)))<$8::bigint)
+                  -- A long job may occupy the physical lane, but must not
+                  -- also fill every waiting slot. Keep one admission slot
+                  -- for a later short job (including a ready local P2).
+                  AND ($13::bigint=0 OR $8::bigint<2
+                    OR NOT (j.stage='render' OR (j.stage='dubbing' AND COALESCE(j.result->'local_render_ready'='true'::jsonb,false)))
+                    OR (media.duration_ms>0 AND media.duration_ms<=$13::bigint)
+                    OR (SELECT count(*) FROM vr2_jobs x JOIN vr2_workflows f ON f.id=x.workflow_id
+                        LEFT JOIN LATERAL (SELECT a.duration_ms FROM assets a
+                          WHERE a.task_id=x.task_id AND a.kind='video_raw'::asset_kind
+                          ORDER BY a.created_at DESC,a.id DESC LIMIT 1) xm ON true
+                        WHERE x.id<>j.id AND x.state='running' AND x.lease_until>clock_timestamp()
+                          AND f.state='running' AND f.generation=x.generation
+                          AND (x.stage='render' OR (x.stage='dubbing' AND x.result->'local_render_ready'='true'::jsonb))
+                          AND COALESCE(NULLIF(xm.duration_ms,0),$13::bigint+1)>$13::bigint
+                      )<($8::bigint-1))
                   -- Bound disk backlog of ready audio artifacts without
                   -- forcing a renderer to occupy a native dubbing slot.
                   AND (j.stage<>'dubbing' OR j.result->'local_render_ready'='true'::jsonb OR
@@ -1827,6 +1846,7 @@ impl Scheduler {
         .bind(dubbing_limit)
         .bind(long_ms)
         .bind(cpu_extra)
+        .bind(render_short_ms)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(r) = row.as_ref() {

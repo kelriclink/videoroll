@@ -568,6 +568,9 @@ async fn run_monitored(
         let mut waiting = current.clone();
         waiting["current_stage"] = json!("waiting_tts");
         save_progress(db, job, &waiting).await?;
+        if provider == "moss-tts" && control["resident"].as_bool() == Some(true) {
+            wait_moss_cohort(db, job, runtime).await?;
+        }
         let lane = phase_slot(runtime, db, job, ".videoroll-voxcpm-slot.lock", false).await?;
         let minimum = if provider == "moss-tts" {
             24_000
@@ -592,6 +595,41 @@ async fn run_monitored(
     let _lane = phase_slot(runtime, db, job, ".videoroll-merge-slot.lock", false).await?;
     run_monitored_phase(config, db, job, runtime, id, registry, "--run-merge").await
 }
+/// Experimental bounded cohort admission: if another pinned MOSS task is
+/// already near the end of separation, allow it to finish before loading
+/// weights. Both TTS requests can then reuse the same resident model.
+/// No GPU/lane lock is held during this optional wait.
+async fn wait_moss_cohort(db: &Database, job: &WorkItem, runtime: &Path) -> AppResult<()> {
+    let seconds = std::env::var("VIDEOROLL_V2_MOSS_COHORT_WAIT_SECONDS")
+        .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(120);
+    if seconds == 0 { return Ok(()); }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    loop {
+        active_lease(db, job).await?;
+        if tokio::time::Instant::now() >= deadline { return Ok(()); }
+        let peers: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT j.workflow_id FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
+             WHERE j.id<>$1 AND j.stage='dubbing' AND j.state='running'
+               AND j.lease_until>now() AND w.state='running' AND j.generation=w.generation
+               AND j.result#>>'{dubbing_progress,stage}'='separate'
+               AND CASE WHEN jsonb_typeof(j.result#>'{dubbing_progress,stage_progress}')='number'
+                        THEN (j.result#>>'{dubbing_progress,stage_progress}')::double precision>=80
+                        ELSE false END LIMIT 8")
+            .bind(job.id).fetch_all(&db.pool).await?;
+        let mut near_ready = false;
+        for peer in peers {
+            let id = Uuid::new_v5(&Uuid::NAMESPACE_OID,
+                format!("VideoRoll-v2-YouDub:{peer}").as_bytes()).to_string();
+            if matches!(pinned_tts_provider(runtime, &id).await.as_deref(), Ok("moss-tts")) {
+                near_ready = true;
+                break;
+            }
+        }
+        if !near_ready { return Ok(()); }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 fn native_stage_complete(value: &Value, stage: &str) -> bool {
     value["stages"].as_array().is_some_and(|rows| {
         rows.iter().any(|s| {

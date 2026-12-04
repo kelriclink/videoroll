@@ -163,6 +163,46 @@ class MossBatchTests(unittest.TestCase):
             MOSS._save_audio = old_save
             MOSS._PROCESSOR = old_processor
 
+    def test_decode_window_separates_generation_and_resident_codec_phase(self):
+        from contextlib import contextmanager
+        events = []
+        saved = []
+        @contextmanager
+        def gate(runtime, phase):
+            events.append(("enter", phase))
+            yield
+            events.append(("exit", phase))
+        def generate(rows):
+            events.append(("generate", rows[0]["index"]))
+            return "ok", [(0, None)] * len(rows)
+        def decode(packed, *, keep_codec=False):
+            events.append(("decode", keep_codec))
+            return [np.ones(240, dtype=np.float32)] * len(packed)
+        chunks = [[{"index": 1}], [{"index": 2}]]
+        progress = {"path": lambda i: Path(f"{i}.wav"), "total": 2,
+                    "completed": 0, "callback": None}
+        processor = SimpleNamespace(model_config=SimpleNamespace(sampling_rate=24000))
+        with patch.object(MOSS, "_batch_compute", gate), \
+             patch.object(MOSS, "_attempt_generate", generate), \
+             patch.object(MOSS, "_decode_batch", decode), \
+             patch.object(MOSS, "_move_codec", side_effect=lambda device: events.append(("move", device))), \
+             patch.object(MOSS, "_save_audio", side_effect=lambda path, *a: saved.append(path.name)), \
+             patch.object(MOSS, "_PROCESSOR", processor):
+            MOSS._process_window(Path("."), chunks, progress)
+        self.assertEqual(saved, ["1.wav", "2.wav"])
+        self.assertEqual(progress["completed"], 2)
+        self.assertEqual(events, [
+            ("enter", "generation_unit"), ("generate", 1), ("exit", "generation_unit"),
+            ("enter", "generation_unit"), ("generate", 2), ("exit", "generation_unit"),
+            ("enter", "decode_window"), ("decode", True), ("decode", True),
+            ("move", "cpu"), ("exit", "decode_window"),
+        ])
+
+    def test_decode_window_bound(self):
+        for value, expected in [("0", 1), ("4", 4), ("99", 8), ("bad", 4)]:
+            with patch.dict(os.environ, {"MOSS_DECODE_WINDOW_BATCHES": value}):
+                self.assertEqual(MOSS._decode_window_size(), expected)
+
     def test_exclusive_gpu_gate_drains_shared_compute(self):
         gpu_path = Path(__file__).with_name("gpu_cooperative.py")
         gpu_spec = importlib.util.spec_from_file_location("gpu_cooperative_tested", gpu_path)

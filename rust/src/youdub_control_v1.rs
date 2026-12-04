@@ -202,8 +202,11 @@ async fn active_jobs(state: &AppState) -> AppResult<i64> {
     .fetch_one(&state.db.pool)
     .await?;
     let from_rust: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-v2'
-          AND stage='dubbing' AND status IN('pending','awaiting','running','processing')",
+        "SELECT count(*) FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
+          WHERE j.stage='dubbing' AND (j.state='awaiting'
+            OR (j.state IN ('running','processing') AND j.lease_until>now())
+            OR (w.state IN ('running','paused') AND w.generation=j.generation
+                AND j.state IN ('pending','running','processing')))",
     )
     .fetch_one(&state.db.pool)
     .await?;
@@ -239,7 +242,7 @@ async fn status(state: &AppState) -> AppResult<Value> {
             None
         };
         let healthy = enabled && health.is_some();
-        let running:i64=sqlx::query_scalar("SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-v2' AND stage='dubbing' AND status IN('running','processing','awaiting')").fetch_one(&state.db.pool).await?;
+        let running:i64=sqlx::query_scalar("SELECT count(*) FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id WHERE j.stage='dubbing' AND (j.state='awaiting' OR (j.state IN ('running','processing') AND j.lease_until>now()) OR (w.state IN ('running','paused') AND w.generation=j.generation AND j.state IN ('running','processing')))").fetch_one(&state.db.pool).await?;
         let revision = crate::media::dubbing::echo_revision().unwrap_or_default();
         let model = if revision == "71baf9657268d85049409c857c4a977196ec8bfd" {
             "9B"
@@ -799,8 +802,8 @@ async fn configure_native(
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
             .execute(&mut *tx)
             .await?;
-        let active:i64=sqlx::query_scalar("SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-v2' AND stage='dubbing' AND status IN('running','processing','awaiting')").fetch_one(&mut *tx).await?;
-        let claimed:i64=sqlx::query_scalar("SELECT count(*) FROM vr2_jobs WHERE stage='dubbing' AND (state IN ('running','awaiting') OR ($1 AND state='pending' AND attempts>0))")
+        let active:i64=sqlx::query_scalar("SELECT count(*) FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id WHERE j.stage='dubbing' AND (j.state='awaiting' OR (j.state IN ('running','processing') AND j.lease_until>now()) OR (w.state IN ('running','paused') AND w.generation=j.generation AND j.state IN ('running','processing')))").fetch_one(&mut *tx).await?;
+        let claimed:i64=sqlx::query_scalar("SELECT count(*) FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id WHERE j.stage='dubbing' AND (j.state='awaiting' OR (j.state='running' AND j.lease_until>now()) OR (w.state IN ('running','paused') AND w.generation=j.generation AND (j.state='running' OR ($1 AND j.state='pending' AND j.attempts>0))))")
             .bind(switching).fetch_one(&mut *tx).await?;
         if (!body.enabled || body.restart || switching) && (active > 0 || claimed > 0) {
             return Err(AppError::Conflict(

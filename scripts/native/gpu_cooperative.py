@@ -60,6 +60,39 @@ def compute_unit(runtime, priority=False, drain_seconds=DRAIN_SECONDS):
 
 
 @contextmanager
+def bounded_admission_unit(runtime, *, warm, priority, deadline):
+    """ASR's deadline includes lock contention, not just free-memory polling.
+
+    Return None when no safe gate is available; never hold intent on timeout.
+    Cold model loading drains all cooperative GPU kernels.
+    """
+    root = Path(runtime)
+    with (root / ".videoroll-gpu-intent-v1.lock").open("a") as intent, (
+            root / ".videoroll-gpu-compute-v1.lock").open("a") as compute:
+        modes = [(fcntl.LOCK_EX, "exclusive")] if not warm else (
+            [(fcntl.LOCK_EX, "burst"), (fcntl.LOCK_SH, "parallel_fallback")]
+            if priority else [(fcntl.LOCK_SH, "parallel")])
+        for lock_mode, name in modes:
+            until = min(deadline, time.monotonic() + DRAIN_SECONDS) if name == "burst" else deadline
+            if not try_lock(intent, lock_mode, until):
+                continue
+            acquired = False
+            try:
+                acquired = try_lock(compute, lock_mode, until)
+                if not acquired:
+                    continue
+                if lock_mode == fcntl.LOCK_SH:
+                    fcntl.flock(intent, fcntl.LOCK_UN)
+                yield name
+                return
+            finally:
+                if acquired:
+                    fcntl.flock(compute, fcntl.LOCK_UN)
+                fcntl.flock(intent, fcntl.LOCK_UN)
+        yield None
+
+
+@contextmanager
 def moss_demucs_memory(runtime):
     """Fence whole Demucs allocations against MOSS model residency.
 

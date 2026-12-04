@@ -327,6 +327,13 @@ def run(task_id: str, *, separation_only: bool = False, merge_only: bool = False
                 except (OSError, RuntimeError, ValueError):
                     pass
                 with moss_demucs_memory(RUNTIME):
+                    # Prefetch only CPU file pages. Demucs still owns the
+                    # allocation lease, so no MOSS GPU weights are loaded here.
+                    if task_tts_provider(task_id) == "moss-tts":
+                        from moss_tts_batch import model_dir
+                        from moss_fp16_cache import prefetch_checkpoint
+                        advised = prefetch_checkpoint(model_dir())
+                        print(f"VideoRoll MOSS prefetch bytes={advised}", file=sys.stderr, flush=True)
                     return run_locked(task_id, separation_only=True)
             return run_locked(task_id, separation_only=separation_only, merge_only=merge_only)
 

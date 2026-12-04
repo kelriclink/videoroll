@@ -94,11 +94,34 @@ class GateTests(unittest.TestCase):
         a[0].kill();a[0].join(3)
         self.entered(b,"parallel")
 
+    def test_bounded_admission_timeout_releases_intent(self):
+        from threading import Event, Thread
+        ready, release = Event(), Event()
+        def hold():
+            with gpu.exclusive_compute_unit(self.root):
+                ready.set()
+                release.wait(3)
+        thread = Thread(target=hold)
+        thread.start()
+        try:
+            self.assertTrue(ready.wait(1))
+            start = time.monotonic()
+            with gpu.bounded_admission_unit(self.root, warm=False, priority=False,
+                                            deadline=start + .08) as mode:
+                self.assertIsNone(mode)
+            self.assertLess(time.monotonic() - start, .5)
+        finally:
+            release.set()
+            thread.join(3)
+        with gpu.bounded_admission_unit(self.root, warm=True, priority=True,
+                                        deadline=time.monotonic()+1) as mode:
+            self.assertEqual(mode, "burst")
+
     def test_bridge_warm_only_and_legacy(self):
         lock=self.root/".videoroll-native-gpu.lock"
         with patch.dict(os.environ,{"VIDEOROLL_CUDA_ASR_ADAPTIVE":"1"}), patch.object(cuda_asr,"gpu_memory",return_value=(32768,20000)):
             with cuda_asr.gpu_admission(lock,True,False,priority=True) as mode:
-                self.assertEqual(mode,"parallel")
+                self.assertEqual(mode,"exclusive")
             with cuda_asr.gpu_admission(lock,True,True,priority=True) as mode:
                 self.assertEqual(mode,"burst")
             with cuda_asr.gpu_admission(lock,False,True,priority=True) as mode:

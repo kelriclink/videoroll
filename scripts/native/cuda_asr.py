@@ -134,27 +134,40 @@ def gpu_admission(lock, shared, warm, priority=False):
             return
         with (lock.parent / ".videoroll-cuda-asr-slot.lock").open("a") as lane:
             fcntl.flock(lane, fcntl.LOCK_EX)
-            total, free = gpu_memory()
-            if total < sum(OVERLAP_BUDGET.values()):
-                raise RuntimeError("CUDA overlap budget exceeds GPU capacity")
+            from contextlib import nullcontext
+            from gpu_cooperative import bounded_admission_unit
             minimum = 6144 if warm else 10000
+            # Do not keep a compute gate while waiting for VRAM. Check again
+            # under the gate, not against a sample taken before a MOSS batch.
+            # Cold allocation is exclusive: the old static overlap budget did
+            # not cover MOSS 8B + tokenizer + a second model load.
+            adaptive = os.getenv("VIDEOROLL_CUDA_ASR_ADAPTIVE") == "1"
             deadline = time.monotonic() + 120
-            while free < minimum:
-                if time.monotonic() >= deadline:
-                    raise GPUNotReady("CUDA overlap memory admission timed out")
-                time.sleep(0.5)
+            started = time.monotonic()
+            while True:
                 total, free = gpu_memory()
                 if total < sum(OVERLAP_BUDGET.values()):
-                    raise RuntimeError("CUDA overlap device capacity changed")
-            if os.getenv("VIDEOROLL_CUDA_ASR_ADAPTIVE") == "1":
-                from gpu_cooperative import compute_unit
-
-                # Loading weights can take tens of seconds. Never grant a cold
-                # model load the short latency-priority lease.
-                with compute_unit(lock.parent, priority=bool(priority and warm)) as mode:
-                    yield mode
-            else:
-                yield "parallel"
+                    raise RuntimeError("CUDA overlap budget exceeds GPU capacity")
+                if free >= minimum:
+                    gate = (
+                        bounded_admission_unit(lock.parent, warm=warm,
+                                               priority=bool(priority), deadline=deadline)
+                        if adaptive else nullcontext("parallel")
+                    )
+                    with gate as mode:
+                        total, free = gpu_memory()
+                        if total < sum(OVERLAP_BUDGET.values()):
+                            raise RuntimeError("CUDA overlap device capacity changed")
+                        if mode is not None and free >= minimum:
+                            yield mode
+                            return
+                if time.monotonic() >= deadline:
+                    raise GPUNotReady(
+                        f"CUDA overlap memory admission timed out: "
+                        f"free={free} MiB required={minimum} MiB warm={warm} "
+                        f"wait={time.monotonic()-started:.1f}s"
+                    )
+                time.sleep(0.25)
 
 
 def _finite(value):
