@@ -1578,6 +1578,45 @@ impl Scheduler {
         tx.commit().await?;
         Ok(count as u64)
     }
+    /// Clear expired local claims for a paused generation without reopening
+    /// its workflow or touching externally visible publication receipts.
+    pub async fn reclaim_paused_media_leases(&self) -> AppResult<u64> {
+        let mut tx = self.db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
+            .execute(&mut *tx).await?;
+        let count = sqlx::query_scalar::<_, i64>(
+            "WITH candidates AS (
+                SELECT j.id,j.workflow_id,j.operation_key,j.lease_until,j.attempt_count
+                FROM operation_inbox j JOIN pipeline_runs w ON w.id=j.workflow_id
+                JOIN tasks t ON t.id=j.task_id
+                WHERE j.runtime_engine='rust-v2' AND j.stage IN ('download','subtitle','render','dubbing')
+                  AND j.status='running' AND j.lease_until<=clock_timestamp()
+                  AND w.state='paused' AND w.generation=j.generation AND t.runtime_owner='rust'
+                  AND (w.current_stage=j.stage OR (j.stage='dubbing' AND
+                     (w.request_json->'parallel_youdub'='true'::jsonb OR w.request_json->'parallel_echo'='true'::jsonb)))
+                  AND NOT EXISTS(SELECT 1 FROM render_executions e WHERE e.job_id=j.id
+                       AND e.state IN ('running','uploading') AND e.lease_until>now())
+                ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE OF j SKIP LOCKED
+            ), reset AS (
+                UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_owner=NULL,
+                    lease_until=NULL,heartbeat_at=NULL,available_at=now(),updated_at=now()
+                FROM candidates c WHERE j.id=c.id
+                RETURNING j.id,j.workflow_id,j.operation_key,c.lease_until,c.attempt_count
+            ), mirrored AS (
+                UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,
+                    heartbeat_at=NULL,updated_at=now()
+                FROM reset r WHERE s.id=r.id AND s.operation_key=r.operation_key
+                    AND s.status='running' RETURNING s.id
+            ), audit AS (
+                INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)
+                SELECT gen_random_uuid(),workflow_id,id,'job.paused_lease_reclaimed',
+                    jsonb_build_object('previous_lease_until',lease_until,'attempts_preserved',attempt_count)
+                FROM reset RETURNING id
+            ) SELECT count(*) FROM reset"
+        ).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(count as u64)
+    }
     /// A crashed worker consumes its claimed attempt, just like a normal
     /// stage failure. Terminalize only the current reversible stage after
     /// the last lease expired; paused/canceled/older generations are untouched.
@@ -3874,6 +3913,13 @@ mod tests {
         assert_eq!(a.unwrap() + b.unwrap(), 1);
         assert_eq!(state(&db, expired.id).await, "failed");
         assert_eq!(state(&db, paused.id).await, "running");
+        assert_eq!(state(&db, live.id).await, "running");
+        assert_eq!(state(&db, publish.id).await, "running");
+        assert_eq!(scheduler.reclaim_paused_media_leases().await.unwrap(), 1);
+        assert_eq!(state(&db, paused.id).await, "pending");
+        let paused_proof:(String,i32,bool)=sqlx::query_as("SELECT w.state,j.attempts,j.lease_token IS NULL AND j.lease_until IS NULL FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id WHERE j.id=$1").bind(paused.id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(paused_proof,("paused".to_owned(),5,true));
+        assert_eq!(scheduler.reclaim_paused_media_leases().await.unwrap(), 0);
         assert_eq!(state(&db, live.id).await, "running");
         assert_eq!(state(&db, publish.id).await, "running");
         let event_count:i64=sqlx::query_scalar("SELECT count(*) FROM workflow_events WHERE job_id=$1 AND details->>'reason'='lease_attempt_budget_exhausted'").bind(expired.id).fetch_one(&db.pool).await.unwrap();

@@ -483,7 +483,7 @@ def serve_resident() -> None:
     gpu_memory.release_task_memory = _release_nonresident_task
     from gpu_cooperative import torch_dubbing_unit, torch_exclusive_dubbing_unit
     from moss_tts_batch import is_loaded as moss_is_loaded
-    from moss_tts_batch import acquire_memory_lease, idle_release_due, load_moss, release_moss
+    from moss_tts_batch import acquire_memory_lease, idle_release_due, load_moss, release_moss, trim_idle_cpu_cache
 
     resident_provider = {"value": None}
     last_used = time.monotonic()
@@ -633,6 +633,11 @@ def serve_resident() -> None:
 
         def service_actions(self):
             nonlocal idle_released
+            if resident_provider["value"] == "moss-tts" and not moss_is_loaded():
+                try:
+                    trim_idle_cpu_cache()
+                except Exception as exc:
+                    print(f"MOSS CPU cache trim failed: {type(exc).__name__}: {exc}", flush=True)
             # UnixStreamServer is single-threaded: this callback cannot run
             # concurrently with a task or model load. Leave VoxCPM2 unchanged.
             if (resident_provider["value"] == "moss-tts" and moss_is_loaded()

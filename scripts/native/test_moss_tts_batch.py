@@ -60,7 +60,8 @@ class MossBatchTests(unittest.TestCase):
                 self.assertFalse(MOSS.idle_release_due(root, 10, 10 + expected - 1))
                 self.assertTrue(MOSS.idle_release_due(root, 10, 10 + expected))
 
-    def test_idle_release_keeps_only_cpu_caches(self):
+    @patch.object(MOSS, "_host_memory_pressure", return_value=False)
+    def test_idle_release_keeps_only_cpu_caches(self, _pressure):
         MOSS.release_moss()
         try:
             processor = object()
@@ -162,6 +163,93 @@ class MossBatchTests(unittest.TestCase):
             MOSS._decode_batch = old_decode
             MOSS._save_audio = old_save
             MOSS._PROCESSOR = old_processor
+
+    def test_reference_buckets_bound_padding_and_preserve_hashes(self):
+        import soundfile as sf
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for i, duration in enumerate([9, 1, 2, 1, 8, 3]):
+                path = Path(directory) / f"{i}.wav"
+                sf.write(path, np.zeros(duration*8000, dtype=np.float32), 8000)
+                paths.append((str(i), path))
+            groups = list(MOSS._reference_groups(paths, max_batch=3))
+            self.assertEqual(sorted(d for g in groups for d,_ in g), list("012345"))
+            for group in groups:
+                durations = [sf.info(str(p)).duration for _,p in group]
+                self.assertLessEqual(len(group), 3)
+                self.assertLessEqual(max(durations)*len(group), 48)
+                self.assertLessEqual(max(durations), max(1.,min(durations))*2)
+
+    def test_reference_oom_splits_only_failed_group(self):
+        attempts=[]
+        processor = SimpleNamespace()
+        def encode(paths):
+            attempts.append((MOSS._CODEC_DEVICE,len(paths)))
+            if MOSS._CODEC_DEVICE=="cuda" and len(paths)>1:
+                raise torch.cuda.OutOfMemoryError("synthetic")
+            return [torch.ones((3,32),dtype=torch.long) for _ in paths]
+        processor.encode_audios_from_path=encode
+        def move(device):
+            MOSS._CODEC_DEVICE=device
+        old_device=MOSS._CODEC_DEVICE
+        try:
+            with patch.object(MOSS,"_move_codec",side_effect=move):
+                rows=MOSS._encode_reference_group(processor,[(str(i),Path(str(i))) for i in range(4)],"cuda")
+            self.assertEqual([d for d,_,_ in rows],list("0123"))
+            self.assertEqual([n for _,n in attempts],[4,2,1,1,2,1,1])
+            self.assertTrue(all(d=="cuda" for _,_,d in rows))
+        finally:
+            MOSS._CODEC_DEVICE=old_device
+
+    def test_reference_single_oom_defers_cpu_work(self):
+        calls=[]
+        def encode(paths):
+            calls.append(MOSS._CODEC_DEVICE)
+            if MOSS._CODEC_DEVICE=="cuda":
+                raise torch.cuda.OutOfMemoryError("synthetic singleton")
+            return [torch.ones((3,32),dtype=torch.long)]
+        old=MOSS._CODEC_DEVICE
+        def move(device):
+            MOSS._CODEC_DEVICE=device
+        try:
+            with patch.object(MOSS,"_move_codec",side_effect=move):
+                processor=SimpleNamespace(encode_audios_from_path=encode)
+                group=[("ref",Path("ref.wav"))]
+                result=MOSS._encode_reference_group(processor,group,"cuda",defer_cpu=True)
+                self.assertEqual(result,[("ref",None,"cpu_pending")])
+                self.assertEqual(calls,["cuda"])
+                MOSS._encode_reference_group(processor,group,"cpu")
+                self.assertEqual(calls,["cuda","cpu"])
+        finally:
+            MOSS._CODEC_DEVICE=old
+
+    def test_disk_reference_cache_restart_isolation_and_corruption(self):
+        from moss_reference_cache import ReferenceStore
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/"cache"
+            tokens=torch.arange(64).reshape(2,32).long()
+            a=ReferenceStore(root,"revision-a")
+            a.put_many([("audio",tokens)])
+            b=ReferenceStore(root,"revision-a")
+            self.assertTrue(torch.equal(b.get("audio"),tokens))
+            self.assertIsNone(ReferenceStore(root,"revision-b").get("audio"))
+            with sqlite3.connect(b.path) as db:
+                db.execute("UPDATE tokens SET blob=x'00'")
+            self.assertIsNone(b.get("audio"))
+            self.assertEqual(root.stat().st_mode & 0o777,0o700)
+
+    def test_pressure_releases_cpu_codec_cache(self):
+        MOSS.release_moss()
+        try:
+            MOSS._MODEL=object()
+            MOSS._PROCESSOR=object()
+            MOSS._cache_reference("pressure",torch.ones((2,32),dtype=torch.long))
+            with patch.object(MOSS,"_host_memory_pressure",return_value=True):
+                self.assertTrue(MOSS.release_moss(keep_cpu_cache=True))
+            self.assertIsNone(MOSS._PROCESSOR)
+            self.assertEqual(len(MOSS._REFERENCE_CACHE),0)
+        finally:
+            MOSS.release_moss()
 
     def test_decode_window_separates_generation_and_resident_codec_phase(self):
         from contextlib import contextmanager

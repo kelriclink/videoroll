@@ -26,7 +26,7 @@ _RUNTIME: Path | None = None
 _LOCK = threading.RLock()
 _REFERENCE_CACHE: OrderedDict[str, object] = OrderedDict()
 _REFERENCE_CACHE_BYTES = 0
-_REFERENCE_CACHE_LIMIT = 256 * 1024 * 1024
+_REFERENCE_CACHE_LIMIT = 64 * 1024 * 1024
 _MEMORY_LEASE = None
 _MEMORY_LEASE_ROOT = None
 
@@ -376,23 +376,53 @@ def is_loaded() -> bool:
     return _MODEL is not None
 
 
+def _host_memory_pressure():
+    try:
+        values = {k: int(v.split()[0]) for k, v in
+                  (line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+                  if v.strip() and v.split()[0].isdigit()}
+        available = values.get("MemAvailable", 0)
+        swap_total = values.get("SwapTotal", 0)
+        swap_free = values.get("SwapFree", 0)
+        return available < 6*1024**2 or (swap_total > 0 and swap_free < swap_total*0.15
+                                        and available < 12*1024**2)
+    except (OSError, ValueError):
+        return False
+
+
+def trim_idle_cpu_cache():
+    with _LOCK:
+        if _MODEL is None and _PROCESSOR is not None and _host_memory_pressure():
+            release_moss(keep_cpu_cache=False)
+            print("VideoRoll MOSS idle CPU codec cache trimmed", flush=True)
+            return True
+        return False
+
+
 def release_moss(*, keep_cpu_cache: bool = False) -> bool:
     global _MODEL, _PROCESSOR, _CODEC, _CODEC_DEVICE, _REFERENCE_CACHE_BYTES
     global _MEMORY_LEASE, _MEMORY_LEASE_ROOT
     with _LOCK:
         loaded = _MODEL is not None
         _MODEL = None
-        if keep_cpu_cache:
-            # Retain only CPU tokenizer/codec and bounded reference codes.
-            # The next request reloads weights but does not rebuild these caches.
+        if keep_cpu_cache and not _host_memory_pressure():
             _move_codec("cpu")
         else:
+            if keep_cpu_cache:
+                print("VideoRoll MOSS CPU codec cache released under host memory pressure", flush=True)
             _PROCESSOR = None
             _CODEC = None
             _CODEC_DEVICE = "cpu"
             _REFERENCE_CACHE.clear()
             _REFERENCE_CACHE_BYTES = 0
         gc.collect()
+        if _PROCESSOR is None:
+            # glibc can keep freed CPU checkpoint pages in allocator arenas.
+            try:
+                import ctypes
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except (OSError, AttributeError):
+                pass
         import torch
         if torch.cuda.is_initialized():
             torch.cuda.synchronize()
@@ -428,62 +458,138 @@ def _cache_reference(key: str, codes) -> None:
         _REFERENCE_CACHE_BYTES -= evicted.numel() * evicted.element_size()
 
 
-def _reference_codes(paths: list[Path]) -> dict[str, object]:
-    import torch
-    processor = _ensure_processor()
-    unique: dict[str, Path] = {}
-    result: dict[str, object] = {}
-    for path in paths:
-        digest = _sha256(path)
-        cached = _REFERENCE_CACHE.get(digest)
-        if cached is not None:
-            _REFERENCE_CACHE.move_to_end(digest)
-            result[digest] = cached
-        else:
-            unique.setdefault(digest, path)
-    missing = list(unique.items())
-    if not missing:
-        return result
-    started = time.monotonic()
+def _reference_groups(missing, max_batch=None):
+    """Bound padded samples as well as item count; preserve hash identities."""
+    import soundfile as sf
+    try:
+        limit = max(1, min(32, int(os.getenv("MOSS_REFERENCE_BATCH_SIZE", "8"))))
+    except ValueError:
+        limit = 8
+    if max_batch is not None:
+        limit = min(limit, max_batch)
+    rows = []
+    for digest, path in missing:
+        info = sf.info(str(path))
+        seconds = info.frames / max(1, info.samplerate)
+        rows.append((seconds, digest, path))
+    rows.sort(key=lambda row: (row[0], row[1]))
+    group = []
+    for seconds, digest, path in rows:
+        if group and (len(group) >= limit or seconds * (len(group)+1) > 48
+                      or seconds > max(1., group[0][0]) * 2):
+            yield [(d, p) for _, d, p in group]
+            group = []
+        group.append((seconds, digest, path))
+    if group:
+        yield [(d, p) for _, d, p in group]
 
-    # Reference encoding happens once per unique WAV. Use GPU when there is
-    # enough headroom; CPU is a safe fallback when a resident LLM owns VRAM.
-    device = "cpu"
-    if torch.cuda.is_available():
-        free_bytes, _ = torch.cuda.mem_get_info()
-        if free_bytes >= 6 * 1024**3:
-            device = "cuda"
+
+def _encode_reference_group(processor, group, device, *, defer_cpu=False):
+    import torch
+    failure = False
     try:
         _move_codec(device)
-        encoded = processor.encode_audios_from_path(
-            [str(path) for _, path in missing]
-        )
+        with torch.inference_mode():
+            encoded = processor.encode_audios_from_path([str(p) for _, p in group])
+        if len(encoded) != len(group):
+            raise RuntimeError("MOSS reference output count mismatch")
+        return [(digest, codes.detach().cpu().contiguous(), device) for (digest, _), codes in zip(group, encoded)]
     except torch.cuda.OutOfMemoryError:
-        _move_codec("cpu")
+        if device != "cuda":
+            raise
+        failure = True
+    # Leave exception scope before reclaiming tensors.
+    if failure:
         gc.collect()
         torch.cuda.empty_cache()
-        device = "cpu"
-        encoded = processor.encode_audios_from_path(
-            [str(path) for _, path in missing]
-        )
-    finally:
+        if len(group) > 1 and _CODEC_DEVICE == "cuda":
+            middle = len(group)//2
+            print(f"VideoRoll MOSS reference shrink from={len(group)} to={middle}+{len(group)-middle}", flush=True)
+            return (_encode_reference_group(processor, group[:middle], "cuda", defer_cpu=defer_cpu)
+                    + _encode_reference_group(processor, group[middle:], "cuda", defer_cpu=defer_cpu))
+        # The GPU gate must not be held during a potentially slow CPU
+        # fallback. The caller moves the codec out and releases the gate.
+        if defer_cpu:
+            print(f"VideoRoll MOSS reference fallback deferred clips={len(group)} reason=oom", flush=True)
+            return [(digest, None, "cpu_pending") for digest, _ in group]
         _move_codec("cpu")
+        torch.cuda.empty_cache()
+        print(f"VideoRoll MOSS reference fallback clips={len(group)} reason=oom", flush=True)
+        return _encode_reference_group(processor, group, "cpu")
 
-    print(f"VideoRoll MOSS timing phase=reference_encode references={len(missing)} device={device} seconds={time.monotonic()-started:.3f}", flush=True)
-    if len(encoded) != len(missing):
-        raise RuntimeError(
-            f"MOSS reference encoder returned {len(encoded)} codes "
-            f"for {len(missing)} unique references"
-        )
-    for (digest, _), codes in zip(missing, encoded):
-        _cache_reference(digest, codes)
-        result[digest] = _REFERENCE_CACHE.get(digest, codes.detach().cpu())
+
+def _reference_codes(paths: list[Path], *, runtime=None) -> dict[str, object]:
+    import torch
+    from contextlib import nullcontext
+    from moss_reference_cache import ReferenceStore, model_identity
+    processor = _ensure_processor()
+    unique = {}
+    result = {}
+    hashes = {}
+    for path in paths:
+        path = Path(path)
+        if path not in hashes:
+            hashes[path] = _sha256(path)
+        digest = hashes[path]
+        unique.setdefault(digest, path)
+    identity = model_identity(model_dir(), codec_dir())
+    store = ReferenceStore(Path(runtime) / ".moss-reference-cache", identity) if runtime is not None and os.getenv("MOSS_REFERENCE_DISK_CACHE", "1") != "0" else None
+    started = time.monotonic()
+    hits = 0
+    missing = []
+    for digest, path in unique.items():
+        key = identity + ":" + digest
+        cached = _REFERENCE_CACHE.get(key)
+        if cached is not None:
+            _REFERENCE_CACHE.move_to_end(key)
+        elif store is not None:
+            cached = store.get(digest)
+        if cached is not None:
+            hits += 1
+            result[digest] = cached
+            _cache_reference(key, cached)
+        else:
+            missing.append((digest, path))
+    groups = list(_reference_groups(missing))
+    # Two bounded batches per residency window, then yield GPU to ASR.
+    for offset in range(0, len(groups), 2):
+        gate = _batch_compute(runtime, "reference_window") if runtime is not None else nullcontext()
+        finished = []
+        deferred = []
+        with gate:
+            try:
+                for group in groups[offset:offset+2]:
+                    free = torch.cuda.mem_get_info()[0] if torch.cuda.is_available() else 0
+                    if _CODEC_DEVICE != "cuda" and free < 8 * 1024**3:
+                        deferred.extend(group)
+                        print(f"VideoRoll MOSS reference fallback deferred clips={len(group)} reason=low_headroom", flush=True)
+                        continue
+                    tick = time.monotonic()
+                    encoded = _encode_reference_group(processor, group, "cuda", defer_cpu=True)
+                    waiting = {digest for digest, _, device in encoded if device == "cpu_pending"}
+                    deferred.extend((digest, path) for digest, path in group if digest in waiting)
+                    finished.extend((digest, codes) for digest, codes, device in encoded if device == "cuda")
+                    print(f"VideoRoll MOSS timing phase=reference_batch references={len(group)} gpu={len(group)-len(waiting)} deferred={len(waiting)} seconds={time.monotonic()-tick:.3f}", flush=True)
+            finally:
+                _move_codec("cpu")
+        # CPU-only computation and persistence never hold the compute lock.
+        for group in _reference_groups(deferred, max_batch=4):
+            tick = time.monotonic()
+            encoded = _encode_reference_group(processor, group, "cpu")
+            finished.extend((digest, codes) for digest, codes, _ in encoded)
+            print(f"VideoRoll MOSS timing phase=reference_batch references={len(group)} gpu=0 cpu={len(group)} seconds={time.monotonic()-tick:.3f}", flush=True)
+        for digest, codes in finished:
+            result[digest] = codes
+            _cache_reference(identity + ":" + digest, codes)
+        if store is not None:
+            store.put_many(finished)
+    print(f"VideoRoll MOSS timing phase=reference_encode references={len(missing)} cache_hits={hits} windows={(len(groups)+1)//2} seconds={time.monotonic()-started:.3f}", flush=True)
     return result
 
 
 def _build_rows(adapter, items, vocals_dir: Path, min_reference_ms: int,
-                pending_indices: set[int] | None = None):
-    from pydub import AudioSegment
+                pending_indices: set[int] | None = None, *, runtime=None):
+    import soundfile as sf
 
     fallbacks, global_fallback = adapter._fallback_references(
         vocals_dir, items, min_reference_ms
@@ -499,7 +605,7 @@ def _build_rows(adapter, items, vocals_dir: Path, min_reference_ms: int,
         reference = vocals_dir / f"{index:04d}.wav"
         use_fallback = (
             not reference.is_file()
-            or len(AudioSegment.from_file(reference)) < min_reference_ms
+            or sf.info(str(reference)).duration * 1000 < min_reference_ms
         )
         if use_fallback:
             reference = fallbacks.get(adapter._speaker(item), global_fallback)
@@ -513,7 +619,7 @@ def _build_rows(adapter, items, vocals_dir: Path, min_reference_ms: int,
             "language": _language(item),
         })
 
-    codes_by_hash = _reference_codes(reference_paths)
+    codes_by_hash = _reference_codes(reference_paths, runtime=runtime)
     for row in rows:
         digest = _sha256(row["reference"])
         row["reference_sha256"] = digest
@@ -887,10 +993,11 @@ def generate_moss(
         started = time.monotonic()
         try:
             pending_indices = {index for index, _ in pending}
-            with _batch_compute(runtime, "prepare_references"):
-                rows = _build_rows(
-                    adapter, items, vocals_dir, min_reference_ms, pending_indices
-                )
+            with _batch_compute(runtime, "ensure_processor"):
+                _ensure_processor()
+            rows = _build_rows(adapter, items, vocals_dir, min_reference_ms,
+                               pending_indices, runtime=runtime)
+            with _batch_compute(runtime, "ensure_model"):
                 _ensure_model()
             progress = {
                 "path": path,

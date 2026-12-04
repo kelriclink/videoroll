@@ -117,6 +117,39 @@ class GateTests(unittest.TestCase):
                                         deadline=time.monotonic()+1) as mode:
             self.assertEqual(mode, "burst")
 
+    def test_asr_waiting_marker_precedes_next_moss_unit(self):
+        from threading import Event, Thread
+        import fcntl
+        pending=Event()
+        done=Event()
+        order=[]
+        def asr():
+            pending.set()
+            with gpu.bounded_admission_unit(self.root,warm=True,priority=True,
+                                            deadline=time.monotonic()+3) as mode:
+                self.assertIsNotNone(mode)
+                order.append("asr")
+        def moss():
+            with gpu.exclusive_compute_unit(self.root):
+                order.append("moss")
+            done.set()
+        with gpu.exclusive_compute_unit(self.root):
+            a=Thread(target=asr);a.start()
+            self.assertTrue(pending.wait(1))
+            deadline=time.monotonic()+1
+            while True:
+                with (self.root/".videoroll-asr-admission-wait-v1.lock").open("a") as marker:
+                    try:
+                        fcntl.flock(marker,fcntl.LOCK_SH|fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        break
+                self.assertLess(time.monotonic(),deadline)
+                time.sleep(.01)
+            b=Thread(target=moss);b.start()
+        a.join(4);b.join(4)
+        self.assertTrue(done.is_set())
+        self.assertEqual(order,["asr","moss"])
+
     def test_bridge_warm_only_and_legacy(self):
         lock=self.root/".videoroll-native-gpu.lock"
         with patch.dict(os.environ,{"VIDEOROLL_CUDA_ASR_ADAPTIVE":"1"}), patch.object(cuda_asr,"gpu_memory",return_value=(32768,20000)):

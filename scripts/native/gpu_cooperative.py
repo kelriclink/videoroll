@@ -61,35 +61,57 @@ def compute_unit(runtime, priority=False, drain_seconds=DRAIN_SECONDS):
 
 @contextmanager
 def bounded_admission_unit(runtime, *, warm, priority, deadline):
-    """ASR's deadline includes lock contention, not just free-memory polling.
+    """One pending ASR requester gets first refusal at a compute boundary.
 
-    Return None when no safe gate is available; never hold intent on timeout.
-    Cold model loading drains all cooperative GPU kernels.
+    The ASR lane serializes requesters. A kernel-owned marker exists only
+    during acquisition, never while waiting for free VRAM or running ASR.
+    Keep exclusive intent while transitioning from burst to shared compute.
     """
     root = Path(runtime)
-    with (root / ".videoroll-gpu-intent-v1.lock").open("a") as intent, (
+    with (root / ".videoroll-asr-admission-wait-v1.lock").open("a") as waiting, (
+            root / ".videoroll-gpu-intent-v1.lock").open("a") as intent, (
             root / ".videoroll-gpu-compute-v1.lock").open("a") as compute:
-        modes = [(fcntl.LOCK_EX, "exclusive")] if not warm else (
-            [(fcntl.LOCK_EX, "burst"), (fcntl.LOCK_SH, "parallel_fallback")]
-            if priority else [(fcntl.LOCK_SH, "parallel")])
-        for lock_mode, name in modes:
-            until = min(deadline, time.monotonic() + DRAIN_SECONDS) if name == "burst" else deadline
-            if not try_lock(intent, lock_mode, until):
-                continue
-            acquired = False
-            try:
-                acquired = try_lock(compute, lock_mode, until)
-                if not acquired:
-                    continue
-                if lock_mode == fcntl.LOCK_SH:
+        if not try_lock(waiting, fcntl.LOCK_EX, deadline):
+            yield None
+            return
+        acquired = False
+        intent_owned = False
+        try:
+            intent_owned = try_lock(intent, fcntl.LOCK_EX, deadline)
+            mode = None
+            if intent_owned:
+                if not warm:
+                    acquired = try_lock(compute, fcntl.LOCK_EX, deadline)
+                    mode = "exclusive" if acquired else None
+                elif priority:
+                    until = min(deadline, time.monotonic()+DRAIN_SECONDS)
+                    acquired = try_lock(compute, fcntl.LOCK_EX, until)
+                    mode = "burst" if acquired else None
+                    if not acquired:
+                        acquired = try_lock(compute, fcntl.LOCK_SH, deadline)
+                        mode = "parallel_fallback" if acquired else None
+                else:
+                    acquired = try_lock(compute, fcntl.LOCK_SH, deadline)
+                    mode = "parallel" if acquired else None
+                if mode in ("parallel", "parallel_fallback"):
                     fcntl.flock(intent, fcntl.LOCK_UN)
-                yield name
-                return
-            finally:
-                if acquired:
-                    fcntl.flock(compute, fcntl.LOCK_UN)
+                    intent_owned = False
+            fcntl.flock(waiting, fcntl.LOCK_UN)
+            yield mode
+        finally:
+            if acquired:
+                fcntl.flock(compute, fcntl.LOCK_UN)
+            if intent_owned:
                 fcntl.flock(intent, fcntl.LOCK_UN)
-        yield None
+            fcntl.flock(waiting, fcntl.LOCK_UN)
+
+
+def yield_to_waiting_asr(runtime, seconds=5.0):
+    # Only outside compute/intent. Bounded preference prevents an endless
+    # sequence of newly arriving ASR requests starving MOSS.
+    with (Path(runtime) / ".videoroll-asr-admission-wait-v1.lock").open("a") as marker:
+        if try_lock(marker, fcntl.LOCK_SH, time.monotonic()+seconds):
+            fcntl.flock(marker, fcntl.LOCK_UN)
 
 
 @contextmanager
@@ -111,6 +133,7 @@ def moss_demucs_memory(runtime):
 def exclusive_compute_unit(runtime):
     """Drain all cooperative CUDA work before memory-heavy MOSS inference."""
     root = Path(runtime)
+    yield_to_waiting_asr(root)
     with (root / ".videoroll-gpu-intent-v1.lock").open("a") as intent, (
         root / ".videoroll-gpu-compute-v1.lock"
     ).open("a") as compute:

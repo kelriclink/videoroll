@@ -283,6 +283,11 @@ async fn main() -> anyhow::Result<()> {
                         Ok(_) => {},
                         Err(error) => tracing::warn!(%error,"expired subtitle requeue unavailable"),
                     }
+                    match trace_scheduler.reclaim_paused_media_leases().await {
+                        Ok(n) if n > 0 => tracing::info!(reclaimed=n,"paused media leases reclaimed"),
+                        Ok(_) => {},
+                        Err(error) => tracing::warn!(%error,"paused media lease recovery unavailable"),
+                    }
                     if let Err(error) = trace_scheduler.reconcile_exhausted_jobs().await {
                         tracing::warn!(%error,"expired stage recovery unavailable");
                     }
