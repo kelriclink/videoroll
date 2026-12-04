@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""CPU-only contract tests for the MOSS TTS adapter helpers and recovery path."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import threading
+import time
+import unittest
+
+import numpy as np
+import torch
+
+MODULE = Path(__file__).with_name("moss_tts_batch.py")
+SPEC = importlib.util.spec_from_file_location("moss_tts_batch_tested", MODULE)
+MOSS = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MOSS)
+
+
+class MossBatchTests(unittest.TestCase):
+    def test_default_and_configured_batch_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(MOSS.options(root), (True, 3))
+            (root / "videoroll-control.json").write_text(json.dumps({
+                "moss_auto_batch": True,
+                "moss_batch_size": 16,
+            }))
+            self.assertEqual(MOSS.options(root), (True, 16))
+            (root / "videoroll-control.json").write_text(json.dumps({
+                "moss_auto_batch": False,
+                "moss_batch_size": 32,
+            }))
+            self.assertEqual(MOSS.options(root), (False, 1))
+
+    def test_batch_size_is_bounded_and_invalid_values_fall_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for value, expected in [(0, 1), (100, 32), ("16", 3), (True, 3)]:
+                (root / "videoroll-control.json").write_text(json.dumps({
+                    "moss_auto_batch": True,
+                    "moss_batch_size": value,
+                }))
+                self.assertEqual(MOSS.options(root), (True, expected))
+
+    def test_idle_release_timeout_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertFalse(MOSS.idle_release_due(root, 0, 59))
+            self.assertTrue(MOSS.idle_release_due(root, 0, 60))
+            for value, expected in [(15, 15), (600, 600), (0, 60), (601, 60), (True, 60), ("15", 60)]:
+                (root / "videoroll-control.json").write_text(json.dumps({"moss_idle_seconds": value}))
+                self.assertEqual(MOSS.idle_seconds(root), expected)
+                self.assertFalse(MOSS.idle_release_due(root, 10, 10 + expected - 1))
+                self.assertTrue(MOSS.idle_release_due(root, 10, 10 + expected))
+
+    def test_idle_release_keeps_only_cpu_caches(self):
+        MOSS.release_moss()
+        try:
+            processor = object()
+            MOSS._PROCESSOR = processor
+            MOSS._MODEL = object()
+            MOSS._cache_reference("idle-test", torch.ones((2, 32), dtype=torch.int32))
+            self.assertTrue(MOSS.release_moss(keep_cpu_cache=True))
+            self.assertFalse(MOSS.is_loaded())
+            self.assertIs(MOSS._PROCESSOR, processor)
+            self.assertEqual(MOSS._REFERENCE_CACHE["idle-test"].device.type, "cpu")
+            MOSS.release_moss()
+            self.assertIsNone(MOSS._PROCESSOR)
+            self.assertFalse(MOSS._REFERENCE_CACHE)
+        finally:
+            MOSS.release_moss()
+
+    def test_expected_audio_token_frames_from_milliseconds(self):
+        self.assertEqual(
+            MOSS.expected_frames({"start_time": 0, "end_time": 6180}),
+            77,
+        )
+        self.assertEqual(
+            MOSS.expected_frames({"start_time": 2000, "end_time": 0}),
+            32,
+        )
+        self.assertEqual(
+            MOSS.expected_frames({"dst": "中文测试"}),
+            32,
+        )
+
+    def test_duration_buckets_keep_original_indices(self):
+        rows = [
+            {"index": 3, "expected_frames": 60, "text_tokens": 20},
+            {"index": 2, "expected_frames": 40, "text_tokens": 10},
+            {"index": 1, "expected_frames": 80, "text_tokens": 30},
+            {"index": 4, "expected_frames": 40, "text_tokens": 8},
+        ]
+        buckets = MOSS.groups(rows, 2)
+        self.assertEqual([[row["index"] for row in b] for b in buckets],
+                         [[4, 2], [3, 1]])
+
+    def test_reference_cache_is_cpu_bounded_and_reusable(self):
+        MOSS._REFERENCE_CACHE.clear()
+        MOSS._REFERENCE_CACHE_BYTES = 0
+        codes = torch.ones((66, 32), dtype=torch.int32)
+        MOSS._cache_reference("ref-a", codes)
+        self.assertIn("ref-a", MOSS._REFERENCE_CACHE)
+        self.assertEqual(MOSS._REFERENCE_CACHE["ref-a"].device.type, "cpu")
+        self.assertEqual(
+            MOSS._REFERENCE_CACHE_BYTES,
+            codes.numel() * codes.element_size(),
+        )
+        MOSS._cache_reference("ref-a", codes * 2)
+        self.assertEqual(len(MOSS._REFERENCE_CACHE), 1)
+        self.assertEqual(int(MOSS._REFERENCE_CACHE["ref-a"][0, 0]), 2)
+
+    def test_oom_batch_recursively_splits_and_commits_each_clip(self):
+        saved = []
+        old_attempt = MOSS._attempt_generate
+        old_decode = MOSS._decode_batch
+        old_save = MOSS._save_audio
+        old_processor = MOSS._PROCESSOR
+        try:
+            MOSS._PROCESSOR = SimpleNamespace(
+                model_config=SimpleNamespace(sampling_rate=24000)
+            )
+
+            def attempt(rows):
+                if len(rows) > 1:
+                    return "oom", "synthetic OOM"
+                return "ok", [(0, torch.tensor([[1, 2]], dtype=torch.long))]
+
+            def decode(packed):
+                return [np.ones(240, dtype=np.float32) for _ in packed]
+
+            def save(path, waveform, sample_rate):
+                saved.append((path.name, sample_rate, len(waveform)))
+
+            MOSS._attempt_generate = attempt
+            MOSS._decode_batch = decode
+            MOSS._save_audio = save
+            rows = [
+                {"index": i, "expected_frames": 64, "text_tokens": 12}
+                for i in range(1, 5)
+            ]
+            progress = {
+                "path": lambda index: Path(f"{index:04d}.wav"),
+                "total": 4,
+                "completed": 0,
+                "callback": None,
+            }
+            MOSS._process_chunk(rows, progress)
+            self.assertEqual(progress["completed"], 4)
+            self.assertEqual(sorted(name for name, _, _ in saved),
+                             ["0001.wav", "0002.wav", "0003.wav", "0004.wav"])
+            self.assertTrue(all(sr == 24000 and n == 240 for _, sr, n in saved))
+        finally:
+            MOSS._attempt_generate = old_attempt
+            MOSS._decode_batch = old_decode
+            MOSS._save_audio = old_save
+            MOSS._PROCESSOR = old_processor
+
+    def test_exclusive_gpu_gate_drains_shared_compute(self):
+        gpu_path = Path(__file__).with_name("gpu_cooperative.py")
+        gpu_spec = importlib.util.spec_from_file_location("gpu_cooperative_tested", gpu_path)
+        gpu = importlib.util.module_from_spec(gpu_spec)
+        gpu_spec.loader.exec_module(gpu)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shared_entered = threading.Event()
+            release_shared = threading.Event()
+            exclusive_entered = threading.Event()
+
+            def shared_job():
+                with gpu.compute_unit(root):
+                    shared_entered.set()
+                    release_shared.wait(2)
+
+            def exclusive_job():
+                with gpu.exclusive_compute_unit(root):
+                    exclusive_entered.set()
+
+            shared = threading.Thread(target=shared_job)
+            exclusive = threading.Thread(target=exclusive_job)
+            shared.start()
+            self.assertTrue(shared_entered.wait(1))
+            exclusive.start()
+            time.sleep(0.1)
+            self.assertFalse(exclusive_entered.is_set())
+            release_shared.set()
+            self.assertTrue(exclusive_entered.wait(1))
+            shared.join(1)
+            exclusive.join(1)
+
+    def test_demucs_allocation_waits_for_idle_moss_release(self):
+        from gpu_cooperative import moss_demucs_memory
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entered = threading.Event()
+            MOSS.acquire_memory_lease(root)
+            MOSS._MODEL = object()
+            def demucs():
+                with moss_demucs_memory(root):
+                    entered.set()
+            thread = threading.Thread(target=demucs)
+            thread.start()
+            try:
+                self.assertFalse(entered.wait(0.15))
+                self.assertTrue(MOSS.release_moss(keep_cpu_cache=True))
+                self.assertTrue(entered.wait(2))
+            finally:
+                MOSS.release_moss()
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+
+    def test_helper_upgrade_preserves_unfinished_tasks(self):
+        import youdub_bridge as bridge
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            runtime = Path(directory) / "runtime"
+            for root in (source, runtime):
+                for rel in ("backend", "submodule/demucs/demucs", "submodule/demucs/conf"):
+                    path = root / rel
+                    path.mkdir(parents=True)
+                    (path / "file.py").write_text("x=1\n")
+                (root / "LICENSE").write_text("license")
+            (runtime / "data").mkdir()
+            with sqlite3.connect(runtime / "data/youdub.sqlite") as db:
+                db.execute("CREATE TABLE tasks(status TEXT)")
+                db.execute("INSERT INTO tasks VALUES ('running')")
+            marker = runtime / ".source_sha256"
+            marker.write_text("old\n")
+            with patch.object(bridge, "SOURCE", source), patch.object(bridge, "RUNTIME", runtime):
+                with patch.object(bridge, "upstream_version", return_value="new"):
+                    self.assertTrue(bridge.prepare()["helper_only"])
+                    self.assertEqual(marker.read_text(), "new\n")
+                (source / "backend/file.py").write_text("x=2\n")
+                with patch.object(bridge, "upstream_version", return_value="changed"):
+                    with self.assertRaisesRegex(RuntimeError, "active tasks"):
+                        bridge.prepare()
+                self.assertEqual(marker.read_text(), "new\n")
+                self.assertEqual((runtime / "backend/file.py").read_text(), "x=1\n")
+
+    def test_original_audio_only_job_does_not_load_moss(self):
+        self.assertTrue(callable(MOSS.release_moss))
+        self.assertFalse(MOSS.is_loaded())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

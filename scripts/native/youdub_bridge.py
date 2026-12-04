@@ -25,6 +25,9 @@ from urllib.parse import quote
 
 SOURCE = Path(__file__).resolve().parents[2] / "vendor" / "youdub_webui"
 RUNTIME = Path(os.getenv("VIDEOROLL_YOUDUB_RUNTIME", "/DATA/youdub-runtime")).resolve()
+# Keep Hugging Face remote-code modules inside the service-owned runtime.
+# The default $HOME cache may be root-owned after administrative diagnostics.
+os.environ.setdefault("HF_MODULES_CACHE", str(RUNTIME / ".hf-modules"))
 
 
 def upstream_version() -> str:
@@ -37,7 +40,7 @@ def upstream_version() -> str:
     for name in names:
         digest.update(name.encode())
         digest.update((SOURCE / name).read_bytes())
-    for name in ("gpu_cooperative.py","voxcpm_batch.py","demucs_ensemble.py"):
+    for name in ("gpu_cooperative.py","voxcpm_batch.py","moss_tts_batch.py","demucs_ensemble.py"):
         digest.update(name.encode())
         digest.update(Path(__file__).with_name(name).read_bytes())
     return digest.hexdigest()
@@ -78,6 +81,36 @@ def prepare() -> dict:
             return _prepare_locked()
 
 
+def _vendor_tree_matches_runtime() -> bool:
+    """Allow a helper-only version change without rewriting resumable tasks."""
+    def snapshot(root: Path):
+        if not root.is_dir() or root.is_symlink():
+            return None
+        files = {}
+        for folder, dirs, names in os.walk(root, followlinks=False):
+            base = Path(folder)
+            dirs[:] = [name for name in dirs if name != "__pycache__"]
+            if any((base / name).is_symlink() for name in dirs):
+                return None
+            for name in names:
+                if name.endswith((".pyc", ".pyo")):
+                    continue
+                path = base / name
+                if path.is_symlink() or not path.is_file():
+                    return None
+                files[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).digest()
+        return files
+
+    for rel in ("backend", "submodule/demucs/demucs", "submodule/demucs/conf"):
+        expected = snapshot(SOURCE / rel)
+        if expected is None or expected != snapshot(RUNTIME / rel):
+            return False
+    source_license, runtime_license = SOURCE / "LICENSE", RUNTIME / "LICENSE"
+    return (source_license.is_file() and runtime_license.is_file()
+            and not source_license.is_symlink() and not runtime_license.is_symlink()
+            and source_license.read_bytes() == runtime_license.read_bytes())
+
+
 def _prepare_locked() -> dict:
     """Stage upstream code, but never replace live tasks or their outputs."""
     version_file = RUNTIME / ".source_sha256"
@@ -102,7 +135,19 @@ def _prepare_locked() -> dict:
             load_upstream(initialize_db=True)
         return {"runtime": str(RUNTIME), "version": version, "changed": False}
     if unfinished:
-        raise RuntimeError(f"Refusing to update YouDub with {unfinished} active tasks")
+        # Called under the exclusive pipeline guard on a version mismatch.
+        # Helpers live in the release, not in the copied backend tree. If
+        # the vendored files are byte-identical, preserve the entire runtime
+        # and only update the marker; otherwise fail closed as before.
+        if not _vendor_tree_matches_runtime():
+            raise RuntimeError(f"Refusing to update YouDub with {unfinished} active tasks")
+        temp_version = version_file.with_name(f".source_sha256.{uuid.uuid4().hex}.tmp")
+        try:
+            temp_version.write_text(version + "\n")
+            os.replace(temp_version, version_file)
+        finally:
+            temp_version.unlink(missing_ok=True)
+        return {"runtime": str(RUNTIME), "version": version, "changed": True, "helper_only": True}
     RUNTIME.mkdir(parents=True, exist_ok=True)
     for rel in ("backend", "submodule/demucs/demucs", "submodule/demucs/conf"):
         incoming = RUNTIME / (".incoming-" + rel.replace("/", "-"))
@@ -135,16 +180,49 @@ def load_upstream(*, initialize_db: bool = False):
     """
     if not (RUNTIME / "backend/app/pipeline.py").is_file():
         raise RuntimeError("Run --prepare first")
+    Path(os.environ["HF_MODULES_CACHE"]).mkdir(parents=True, mode=0o700, exist_ok=True)
     sys.path.insert(0, str(RUNTIME))
     os.environ.setdefault("WORKFOLDER", str(RUNTIME / "workfolder"))
     os.environ.setdefault("MODEL_CACHE_DIR", str(RUNTIME / "models"))
     from backend.app import config, database, pipeline
     from voxcpm_batch import install
     install(RUNTIME)
+    from moss_tts_batch import install as install_moss
+    install_moss(RUNTIME)
     config.ensure_runtime_dirs()
     if initialize_db:
         database.init_db()
     return config, database, pipeline
+
+
+def task_tts_provider(task_id: str) -> str:
+    task_id = str(uuid.UUID(task_id))
+    pin = RUNTIME / ".videoroll-source-pins" / f"{task_id}.json"
+    if not pin.is_file():
+        # Historical tasks created before provider pinning are VoxCPM2 tasks.
+        return "voxcpm2"
+    try:
+        value = json.loads(pin.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Invalid YouDub source pin for {task_id}: {exc}") from exc
+    provider = value.get("tts_provider", "voxcpm2")
+    if provider not in ("voxcpm2", "moss-tts"):
+        raise RuntimeError(f"Unsupported pinned TTS provider: {provider}")
+    return provider
+
+
+@contextmanager
+def active_tts_provider(task_id: str):
+    provider = task_tts_provider(task_id)
+    previous = os.environ.get("VIDEOROLL_ACTIVE_TTS_PROVIDER")
+    os.environ["VIDEOROLL_ACTIVE_TTS_PROVIDER"] = provider
+    try:
+        yield provider
+    finally:
+        if previous is None:
+            os.environ.pop("VIDEOROLL_ACTIVE_TTS_PROVIDER", None)
+        else:
+            os.environ["VIDEOROLL_ACTIVE_TTS_PROVIDER"] = previous
 
 
 def create(video: Path, srt: Path, *, direction: str = "en-zh",
@@ -240,6 +318,16 @@ def run(task_id: str, *, separation_only: bool = False, merge_only: bool = False
         lane = "demucs" if separation_only else "merge" if merge_only else "voxcpm"
         with (RUNTIME / f".native-{lane}-execution.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if separation_only:
+                from gpu_cooperative import moss_demucs_memory
+                # A queued release request can be served only between resident
+                # jobs. The lifetime lease is authoritative even if IPC fails.
+                try:
+                    resident_request("release_idle", timeout=0.5)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                with moss_demucs_memory(RUNTIME):
+                    return run_locked(task_id, separation_only=True)
             return run_locked(task_id, separation_only=separation_only, merge_only=merge_only)
 
 
@@ -260,10 +348,11 @@ def run_locked(task_id: str, *, separation_only: bool = False, merge_only: bool 
         raise RuntimeError("Merge phase requires a completed TTS receipt")
     runner = pipeline.PipelineRunner(str(uuid.UUID(task_id)))
     boundary = "separate" if separation_only else "tts" if parallel_phases() and not merge_only else None
-    if boundary is None:
-        runner.run()
-    else:
-        runner.run(stop_after=boundary)
+    with active_tts_provider(task_id):
+        if boundary is None:
+            runner.run()
+        else:
+            runner.run(stop_after=boundary)
     result = status(task_id)
     if boundary:
         if result["status"] != "paused" or not any(
@@ -361,67 +450,199 @@ def resident_request(command: str, task_id: str | None = None, *, timeout: float
 
 
 def serve_resident() -> None:
-    """Reuse upstream VoxCPM2 _MODEL across consecutive, serialized jobs.
-
-    A single-process Unix socket eliminates extra GPU copies. YouDub itself
-    remains untouched; opt out of its end-of-stage model eviction only inside
-    this dedicated residency process.
-    """
+    """Keep the task-pinned YouDub TTS provider resident across serialized jobs."""
     import gc
     from backend.app.adapters import voxcpm
     from backend.app import gpu_memory
     import torch
 
+    os.environ["VIDEOROLL_YOUDUB_RESIDENT"] = "1"
     config, database, pipeline = load_upstream()
-    # Preserve ONLY VoxCPM across tasks. Other YouDub models continue to
-    # honor upstream's normal stage cleanup to minimize GPU pressure.
     original_stage_release = gpu_memory.release_stage_memory
+
     def _release_nonresident_stage(stage: str):
         if stage == "tts":
             return None
         return original_stage_release(stage)
+
     gpu_memory.release_stage_memory = _release_nonresident_stage
+
     def _release_nonresident_task():
         return gpu_memory._release_memory(
-            "resident task finally", (("backend.app.adapters.whisper_asr", "Whisper"),),
+            "resident task finally",
+            (("backend.app.adapters.whisper_asr", "Whisper"),),
         )
+
     gpu_memory.release_task_memory = _release_nonresident_task
-    from gpu_cooperative import torch_dubbing_unit
-    with torch_dubbing_unit(RUNTIME):
-        voxcpm._load_model()  # real GPU residency; startup fails on OOM
+    from gpu_cooperative import torch_dubbing_unit, torch_exclusive_dubbing_unit
+    from moss_tts_batch import is_loaded as moss_is_loaded
+    from moss_tts_batch import acquire_memory_lease, idle_release_due, load_moss, release_moss
+
+    resident_provider = {"value": None}
+    last_used = time.monotonic()
+    idle_released = False
+
+    def require_gpu_headroom(provider: str) -> None:
+        if not torch.cuda.is_available():
+            raise RuntimeError("YouDub resident requires a ready CUDA device")
+        free_bytes, _ = torch.cuda.mem_get_info()
+        minimum_mib = 24_000 if provider == "moss-tts" else 12_000
+        if free_bytes < minimum_mib * 1024**2:
+            free_mib = free_bytes / 1024**2
+            raise RuntimeError(
+                f"{provider} resident needs {minimum_mib} MiB free after releasing the previous model; "
+                f"only {free_mib:.0f} MiB is available"
+            )
+
+    def ensure_provider(provider: str) -> None:
+        if provider not in ("voxcpm2", "moss-tts"):
+            raise RuntimeError(f"Unsupported pinned TTS provider: {provider}")
+        if provider == "moss-tts":
+            if resident_provider["value"] == provider and moss_is_loaded():
+                return
+            # Releasing the old model and loading MOSS must be one exclusive
+            # GPU transition, otherwise ASR/Demucs could allocate in between.
+            acquire_memory_lease(RUNTIME)
+            with torch_exclusive_dubbing_unit(RUNTIME):
+                try:
+                    if getattr(voxcpm, "_MODEL", None) is not None:
+                        voxcpm.release_model()
+                    require_gpu_headroom(provider)
+                    load_moss(RUNTIME)
+                except BaseException:
+                    release_moss(keep_cpu_cache=True)
+                    raise
+        else:
+            if resident_provider["value"] == provider and getattr(voxcpm, "_MODEL", None) is not None:
+                return
+            if moss_is_loaded():
+                # Switching away from the 8B model also drains all cooperative
+                # CUDA work before releasing its allocations and loading VoxCPM2.
+                with torch_exclusive_dubbing_unit(RUNTIME):
+                    release_moss()
+                    if getattr(voxcpm, "_MODEL", None) is None:
+                        require_gpu_headroom(provider)
+                        voxcpm._load_model()
+            elif getattr(voxcpm, "_MODEL", None) is None:
+                with torch_dubbing_unit(RUNTIME):
+                    require_gpu_headroom(provider)
+                    voxcpm._load_model()
+        resident_provider["value"] = provider
+
+    def configured_provider() -> str:
+        try:
+            value = json.loads((RUNTIME / "videoroll-control.json").read_text())
+        except (OSError, ValueError):
+            value = {}
+        provider = value.get("tts_provider", "voxcpm2")
+        return provider if provider in ("voxcpm2", "moss-tts") else "voxcpm2"
+
+    initial_provider = os.getenv(
+        "VIDEOROLL_RESIDENT_TTS_PROVIDER", configured_provider()
+    )
+    ensure_provider(initial_provider)
+    last_used = time.monotonic()
+
+    def release_idle_moss() -> bool:
+        nonlocal idle_released
+        if resident_provider["value"] != "moss-tts" or not moss_is_loaded():
+            return False
+        with torch_exclusive_dubbing_unit(RUNTIME):
+            release_moss(keep_cpu_cache=True)
+        idle_released = True
+        print(json.dumps({"status": "resident_idle_released", "provider": "moss-tts",
+                          "free_mib": torch.cuda.mem_get_info()[0] // 1024**2}), flush=True)
+        return True
+
     if RESIDENT_SOCKET.exists():
         try:
             resident_request("ping", timeout=0.5)
         except (OSError, RuntimeError, ValueError):
             RESIDENT_SOCKET.unlink(missing_ok=True)
         else:
-            raise RuntimeError("Resident VoxCPM2 already serving")
+            raise RuntimeError("Resident YouDub already serving")
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
+            nonlocal last_used, idle_released
             try:
                 message = json.loads(self.rfile.readline(8192))
                 action = message.get("command")
                 if action == "ping":
-                    result = {"gpu_loaded": voxcpm._MODEL is not None, "pid": os.getpid()}
+                    provider = resident_provider["value"]
+                    loaded = (
+                        moss_is_loaded()
+                        if provider == "moss-tts"
+                        else getattr(voxcpm, "_MODEL", None) is not None
+                    )
+                    result = {
+                        "gpu_loaded": loaded,
+                        "provider": provider,
+                        "idle_released": idle_released and not loaded,
+                        "pid": os.getpid(),
+                    }
+                elif action == "release_idle":
+                    result = {"released": release_idle_moss()}
                 elif action == "run":
-                    result = run(str(uuid.UUID(message["task_id"])))
-                    # Clear temporary Torch allocations but retain the model.
-                    gc.collect()
-                    torch.cuda.empty_cache()
+                    task_id = str(uuid.UUID(message["task_id"]))
+                    try:
+                        provider = task_tts_provider(task_id)
+                        ensure_provider(provider)
+                        idle_released = False
+                        # Whole-pipeline mode performs separation before TTS.
+                        # Do not carry the 8B allocation into that phase.
+                        if provider == "moss-tts" and not parallel_phases():
+                            release_idle_moss()
+                        result = run(task_id)
+                        if provider == "moss-tts" and moss_is_loaded():
+                            idle_released = False
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                    finally:
+                        # Polling status is not usage; successful or failed work is.
+                        last_used = time.monotonic()
                 else:
                     raise ValueError("unsupported resident action")
-                self.wfile.write((json.dumps({"ok": True, "result": result}) + "\n").encode())
+                self.wfile.write(
+                    (json.dumps({"ok": True, "result": result}) + "\n").encode()
+                )
+            except (BrokenPipeError, ConnectionResetError):
+                # A bounded status/release client can leave while the serial
+                # server finishes work. Never turn that into a task failure.
+                return
             except BaseException as exc:
-                self.wfile.write((json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}) + "\n").encode())
+                try:
+                    self.wfile.write(
+                        (json.dumps({
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }) + "\n").encode()
+                    )
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
     class Server(socketserver.UnixStreamServer):
         allow_reuse_address = False
 
+        def service_actions(self):
+            nonlocal idle_released
+            # UnixStreamServer is single-threaded: this callback cannot run
+            # concurrently with a task or model load. Leave VoxCPM2 unchanged.
+            if (resident_provider["value"] == "moss-tts" and moss_is_loaded()
+                    and idle_release_due(RUNTIME, last_used, time.monotonic())):
+                try:
+                    release_idle_moss()
+                except Exception as exc:
+                    print(f"MOSS idle release failed: {type(exc).__name__}: {exc}", flush=True)
+
     try:
         with Server(str(RESIDENT_SOCKET), Handler) as server:
             os.chmod(RESIDENT_SOCKET, 0o600)
-            print(json.dumps({"status": "resident_ready", "pid": os.getpid()}), flush=True)
+            print(json.dumps({
+                "status": "resident_ready",
+                "provider": initial_provider,
+                "pid": os.getpid(),
+            }), flush=True)
             server.serve_forever(poll_interval=1)
     finally:
         RESIDENT_SOCKET.unlink(missing_ok=True)

@@ -1,6 +1,6 @@
 """Cooperative V100 compute boundaries; never stop a live GPU kernel.
 
-Lock order: legacy GPU fence -> backend lane -> intent -> compute.
+Lock order: legacy GPU fence -> backend lane -> MOSS/Demucs memory lease -> intent -> compute.
 A priority requester may drain the current shared units for at most two
 seconds. If a long unit cannot finish, it falls back to normal overlap.
 All leases are kernel-owned flock descriptors, not persistent flags.
@@ -60,6 +60,41 @@ def compute_unit(runtime, priority=False, drain_seconds=DRAIN_SECONDS):
 
 
 @contextmanager
+def moss_demucs_memory(runtime):
+    """Fence whole Demucs allocations against MOSS model residency.
+
+    Compute locks alone cannot protect allocations between kernel launches.
+    Take this lease before any compute gate and release only after GPU cleanup.
+    """
+    with (Path(runtime) / ".videoroll-moss-demucs-memory-v1.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lease, fcntl.LOCK_UN)
+
+
+@contextmanager
+def exclusive_compute_unit(runtime):
+    """Drain all cooperative CUDA work before memory-heavy MOSS inference."""
+    root = Path(runtime)
+    with (root / ".videoroll-gpu-intent-v1.lock").open("a") as intent, (
+        root / ".videoroll-gpu-compute-v1.lock"
+    ).open("a") as compute:
+        # Exclusive intent prevents new shared jobs entering while the
+        # exclusive compute lease waits for existing kernels to finish.
+        fcntl.flock(intent, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(compute, fcntl.LOCK_EX)
+            try:
+                yield "exclusive"
+            finally:
+                fcntl.flock(compute, fcntl.LOCK_UN)
+        finally:
+            fcntl.flock(intent, fcntl.LOCK_UN)
+
+
+@contextmanager
 def dubbing_unit(runtime=None):
     if not dubbing_enabled():
         yield "disabled"
@@ -80,6 +115,20 @@ def torch_dubbing_unit(runtime=None):
                 import torch
                 if torch.cuda.is_initialized():
                     torch.cuda.synchronize()
+
+
+@contextmanager
+def torch_exclusive_dubbing_unit(runtime=None):
+    """Serialize memory-heavy model loading/inference against cooperative GPU work."""
+    if runtime is None:
+        runtime = os.environ["VIDEOROLL_YOUDUB_RUNTIME"]
+    with exclusive_compute_unit(runtime) as mode:
+        try:
+            yield mode
+        finally:
+            import torch
+            if torch.cuda.is_initialized():
+                torch.cuda.synchronize()
 
 @contextmanager
 def torch_stream_dubbing_unit(runtime=None):

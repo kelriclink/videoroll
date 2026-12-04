@@ -1,0 +1,835 @@
+"""VideoRoll MOSS-TTS-v1.5 provider for the existing YouDub TTS stage.
+
+The upstream YouDub pipeline, subtitle timeline, Demucs, audio alignment and
+video handoff remain unchanged. This module only replaces generate_tts when a
+Rust-pinned task selects the MOSS provider.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+from contextlib import contextmanager
+import gc
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import types
+
+_MODEL = None
+_PROCESSOR = None
+_CODEC = None
+_CODEC_DEVICE = "cpu"
+_RUNTIME: Path | None = None
+_LOCK = threading.RLock()
+_REFERENCE_CACHE: OrderedDict[str, object] = OrderedDict()
+_REFERENCE_CACHE_BYTES = 0
+_REFERENCE_CACHE_LIMIT = 256 * 1024 * 1024
+_MEMORY_LEASE = None
+_MEMORY_LEASE_ROOT = None
+
+
+def model_dir() -> Path:
+    return Path(os.getenv(
+        "MOSS_TTS_MODEL_DIR",
+        "/DATA/videoroll-moss-ab-20261203/models/MOSS-TTS-v1.5",
+    )).expanduser()
+
+
+def codec_dir() -> Path:
+    return Path(os.getenv(
+        "MOSS_TTS_CODEC_DIR",
+        "/DATA/videoroll-moss-ab-20261203/models/MOSS-Audio-Tokenizer",
+    )).expanduser()
+
+
+def installed() -> bool:
+    model = model_dir()
+    codec = codec_dir()
+    model_files = (
+        "config.json",
+        "chat_template.jinja",
+        "model.safetensors.index.json",
+        "model-00001-of-00004.safetensors",
+        "model-00002-of-00004.safetensors",
+        "model-00003-of-00004.safetensors",
+        "model-00004-of-00004.safetensors",
+    )
+    codec_files = (
+        "config.json",
+        "model.safetensors.index.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    )
+    return (
+        model.is_absolute()
+        and codec.is_absolute()
+        and all((model / name).is_file() for name in model_files)
+        and all((codec / name).is_file() for name in codec_files)
+        and all((model / name).stat().st_size > 1_000_000_000
+                for name in model_files[3:])
+        and all((codec / name).stat().st_size > 1_000_000_000
+                for name in codec_files[2:])
+    )
+
+
+def options(runtime: Path) -> tuple[bool, int]:
+    try:
+        value = json.loads((Path(runtime) / "videoroll-control.json").read_text())
+    except (OSError, ValueError):
+        value = {}
+    auto = value.get("moss_auto_batch", True) is True
+    size = value.get("moss_batch_size", 3)
+    size = min(32, max(1, size)) if type(size) is int else 3
+    return auto, size if auto else 1
+
+
+def idle_seconds(runtime: Path) -> int:
+    """A heavy resident model yields VRAM after a bounded idle interval."""
+    try:
+        value = json.loads((Path(runtime) / "videoroll-control.json").read_text())
+        timeout = value.get("moss_idle_seconds", 60)
+    except (OSError, ValueError, AttributeError):
+        timeout = 60
+    return timeout if type(timeout) is int and 15 <= timeout <= 600 else 60
+
+
+def idle_release_due(runtime: Path, last_used: float, now: float) -> bool:
+    return now - last_used >= idle_seconds(runtime)
+
+
+def expected_frames(item: dict) -> int:
+    start = item.get("start_time", 0)
+    end = item.get("end_time", 0)
+    try:
+        duration_ms = max(0, int(end) - int(start))
+    except (TypeError, ValueError):
+        duration_ms = 0
+    # MOSS's audio-token rate is approximately 12.5 Hz. Keep a bounded
+    # fallback for legacy rows without a usable timeline.
+    if duration_ms <= 0:
+        text = str(item.get("dst") or item.get("target_text") or "")
+        return min(2048, max(32, len(text) * 2))
+    return min(2048, max(8, round(duration_ms * 0.0125)))
+
+
+def groups(rows: list[dict], size: int) -> list[list[dict]]:
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            row["expected_frames"],
+            row["text_tokens"],
+            row["index"],
+        ),
+    )
+    return [ordered[i:i + size] for i in range(0, len(ordered), size)]
+
+
+def _language(item: dict) -> str:
+    code = str(item.get("dst_lang") or "zh").lower().split("-")[0]
+    return {
+        "zh": "Chinese",
+        "en": "English",
+        "ja": "Japanese",
+        "ko": "Korean",
+    }.get(code, "Chinese")
+
+
+def _read_runtime_provider(runtime: Path) -> str:
+    try:
+        value = json.loads((Path(runtime) / "videoroll-control.json").read_text())
+    except (OSError, ValueError):
+        value = {}
+    provider = value.get("tts_provider", "voxcpm2")
+    return provider if provider in ("voxcpm2", "moss-tts") else "voxcpm2"
+
+
+def _move_codec(device: str) -> None:
+    global _CODEC_DEVICE
+    if _CODEC is None or _CODEC_DEVICE == device:
+        return
+    _CODEC.to(device)
+    _CODEC_DEVICE = device
+
+
+def _ensure_processor():
+    global _PROCESSOR, _CODEC, _CODEC_DEVICE
+    if _PROCESSOR is not None:
+        return _PROCESSOR
+    if not installed():
+        raise RuntimeError(
+            f"MOSS model files are incomplete: model={model_dir()} codec={codec_dir()}"
+        )
+    from transformers import AutoProcessor, processing_utils
+
+    if not hasattr(processing_utils, "MODALITY_TO_BASE_CLASS_MAPPING"):
+        processing_utils.MODALITY_TO_BASE_CLASS_MAPPING = {}
+        processing_utils.AUTO_TO_BASE_CLASS_MAPPING["AutoModel"] = "PreTrainedModel"
+
+    processor = AutoProcessor.from_pretrained(
+        str(model_dir()),
+        codec_path=str(codec_dir()),
+        trust_remote_code=True,
+    )
+    processor.tokenizer.chat_template = (
+        model_dir() / "chat_template.jinja"
+    ).read_text(encoding="utf-8")
+    codec = processor.audio_tokenizer
+    codec.eval().to("cpu")
+    _PROCESSOR = processor
+    _CODEC = codec
+    _CODEC_DEVICE = "cpu"
+    return _PROCESSOR
+
+
+def _rmsnorm_fp32(self, hidden_states):
+    import torch
+    values = hidden_states.float()
+    variance = values.square().mean(dim=-1, keepdim=True)
+    values = values * torch.rsqrt(variance + self.variance_epsilon)
+    return (values * self.weight.float()).to(self.weight.dtype)
+
+
+def _attention_fp32(module, query, key, value, attention_mask, scaling,
+                    dropout=0.0, **kwargs):
+    import torch
+    import torch.nn.functional as F
+    from transformers.models.qwen3 import modeling_qwen3 as qwen3
+
+    key_states = qwen3.repeat_kv(key, module.num_key_value_groups)
+    value_states = qwen3.repeat_kv(value, module.num_key_value_groups)
+    scores = torch.matmul(
+        query.float(), key_states.float().transpose(2, 3)
+    ) * scaling
+    if attention_mask is not None:
+        scores = scores + attention_mask[
+            :, :, :, :key_states.shape[-2]
+        ].float()
+    probabilities = F.softmax(scores, dim=-1, dtype=torch.float32)
+    probabilities = F.dropout(
+        probabilities, p=dropout, training=module.training
+    )
+    output = torch.matmul(probabilities.to(value_states.dtype), value_states)
+    return output.transpose(1, 2).contiguous(), None
+
+
+@contextmanager
+def _stable_attention():
+    from transformers.models.qwen3 import modeling_qwen3 as qwen3
+    previous = qwen3.eager_attention_forward
+    qwen3.eager_attention_forward = _attention_fp32
+    try:
+        yield
+    finally:
+        qwen3.eager_attention_forward = previous
+
+
+def _ensure_model():
+    global _MODEL
+    if _MODEL is not None:
+        return _MODEL
+    import torch
+    import torch.nn.functional as F
+    from transformers import AutoModel
+    from transformers.models.qwen3 import modeling_qwen3 as qwen3
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("MOSS TTS requires a ready CUDA device")
+    _ensure_processor()
+    torch.set_num_threads(8)
+    torch.set_grad_enabled(False)
+
+    model = AutoModel.from_pretrained(
+        str(model_dir()),
+        trust_remote_code=True,
+        local_files_only=True,
+        dtype=torch.float16,
+        attn_implementation="eager",
+        device_map={"": "cuda"},
+    ).eval()
+
+    # V100-safe FP32 normalization and sampling path. Patch only this model's
+    # RMSNorm instances; the attention function is scoped to generate calls.
+    for module in model.modules():
+        if isinstance(module, qwen3.Qwen3RMSNorm):
+            module.forward = types.MethodType(_rmsnorm_fp32, module)
+
+    mlp = model.language_model.layers[6].mlp
+    mlp.down_proj.to(dtype=torch.float32)
+
+    def mlp6_forward(self, hidden_states):
+        gate = self.act_fn(self.gate_proj(hidden_states)).float()
+        up = self.up_proj(hidden_states).float()
+        return self.down_proj(gate * up)
+
+    mlp.forward = types.MethodType(mlp6_forward, mlp)
+
+    for head in model.lm_heads:
+        head.to(dtype=torch.float32)
+
+        def head_forward(self, hidden_states):
+            return F.linear(hidden_states.float(), self.weight, self.bias)
+
+        head.forward = types.MethodType(head_forward, head)
+
+    for key, value in {
+        "pad_token_id": _PROCESSOR.tokenizer.pad_token_id,
+        "audio_assistant_gen_slot_token_id": 151656,
+        "audio_assistant_delay_slot_token_id": 151662,
+        "audio_end_token_id": 151653,
+    }.items():
+        if getattr(model.config, key, None) is None:
+            setattr(model.config, key, value)
+
+    model.generate.__func__.__globals__["tqdm"] = (
+        lambda iterable, **kwargs: iterable
+    )
+    torch.cuda.synchronize()
+    _MODEL = model
+    print(
+        "VideoRoll MOSS loaded "
+        f"allocated_gib={torch.cuda.memory_allocated() / 2**30:.2f} "
+        f"free_gib={torch.cuda.mem_get_info()[0] / 2**30:.2f}",
+        flush=True,
+    )
+    return _MODEL
+
+
+def acquire_memory_lease(runtime: Path) -> None:
+    global _MEMORY_LEASE, _MEMORY_LEASE_ROOT
+    from gpu_cooperative import moss_demucs_memory
+    root = Path(runtime).resolve()
+    with _LOCK:
+        if _MEMORY_LEASE is not None:
+            if _MEMORY_LEASE_ROOT != root:
+                raise RuntimeError("MOSS residency runtime changed while leased")
+            return
+        lease = moss_demucs_memory(root)
+        lease.__enter__()
+        _MEMORY_LEASE = lease
+        _MEMORY_LEASE_ROOT = root
+
+
+def load_moss(runtime: Path | None = None) -> None:
+    global _RUNTIME
+    with _LOCK:
+        if runtime is not None:
+            _RUNTIME = Path(runtime)
+        if _RUNTIME is None:
+            raise RuntimeError("MOSS residency requires a runtime path")
+        acquire_memory_lease(_RUNTIME)
+        try:
+            _ensure_model()
+        except BaseException:
+            release_moss(keep_cpu_cache=True)
+            raise
+
+
+def is_loaded() -> bool:
+    return _MODEL is not None
+
+
+def release_moss(*, keep_cpu_cache: bool = False) -> bool:
+    global _MODEL, _PROCESSOR, _CODEC, _CODEC_DEVICE, _REFERENCE_CACHE_BYTES
+    global _MEMORY_LEASE, _MEMORY_LEASE_ROOT
+    with _LOCK:
+        loaded = _MODEL is not None
+        _MODEL = None
+        if keep_cpu_cache:
+            # Retain only CPU tokenizer/codec and bounded reference codes.
+            # The next request reloads weights but does not rebuild these caches.
+            _move_codec("cpu")
+        else:
+            _PROCESSOR = None
+            _CODEC = None
+            _CODEC_DEVICE = "cpu"
+            _REFERENCE_CACHE.clear()
+            _REFERENCE_CACHE_BYTES = 0
+        gc.collect()
+        import torch
+        if torch.cuda.is_initialized():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        if _MEMORY_LEASE is not None:
+            _MEMORY_LEASE.__exit__(None, None, None)
+            _MEMORY_LEASE = None
+            _MEMORY_LEASE_ROOT = None
+        return loaded
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _cache_reference(key: str, codes) -> None:
+    global _REFERENCE_CACHE_BYTES
+    value = codes.detach().to("cpu").contiguous()
+    size = value.numel() * value.element_size()
+    if size > _REFERENCE_CACHE_LIMIT:
+        return
+    previous = _REFERENCE_CACHE.pop(key, None)
+    if previous is not None:
+        _REFERENCE_CACHE_BYTES -= previous.numel() * previous.element_size()
+    _REFERENCE_CACHE[key] = value
+    _REFERENCE_CACHE_BYTES += size
+    while _REFERENCE_CACHE_BYTES > _REFERENCE_CACHE_LIMIT and _REFERENCE_CACHE:
+        _, evicted = _REFERENCE_CACHE.popitem(last=False)
+        _REFERENCE_CACHE_BYTES -= evicted.numel() * evicted.element_size()
+
+
+def _reference_codes(paths: list[Path]) -> dict[str, object]:
+    import torch
+    processor = _ensure_processor()
+    unique: dict[str, Path] = {}
+    result: dict[str, object] = {}
+    for path in paths:
+        digest = _sha256(path)
+        cached = _REFERENCE_CACHE.get(digest)
+        if cached is not None:
+            _REFERENCE_CACHE.move_to_end(digest)
+            result[digest] = cached
+        else:
+            unique.setdefault(digest, path)
+    missing = list(unique.items())
+    if not missing:
+        return result
+
+    # Reference encoding happens once per unique WAV. Use GPU when there is
+    # enough headroom; CPU is a safe fallback when a resident LLM owns VRAM.
+    device = "cpu"
+    if torch.cuda.is_available():
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes >= 6 * 1024**3:
+            device = "cuda"
+    try:
+        _move_codec(device)
+        encoded = processor.encode_audios_from_path(
+            [str(path) for _, path in missing]
+        )
+    except torch.cuda.OutOfMemoryError:
+        _move_codec("cpu")
+        gc.collect()
+        torch.cuda.empty_cache()
+        encoded = processor.encode_audios_from_path(
+            [str(path) for _, path in missing]
+        )
+    finally:
+        _move_codec("cpu")
+
+    if len(encoded) != len(missing):
+        raise RuntimeError(
+            f"MOSS reference encoder returned {len(encoded)} codes "
+            f"for {len(missing)} unique references"
+        )
+    for (digest, _), codes in zip(missing, encoded):
+        _cache_reference(digest, codes)
+        result[digest] = _REFERENCE_CACHE.get(digest, codes.detach().cpu())
+    return result
+
+
+def _build_rows(adapter, items, vocals_dir: Path, min_reference_ms: int,
+                pending_indices: set[int] | None = None):
+    from pydub import AudioSegment
+
+    fallbacks, global_fallback = adapter._fallback_references(
+        vocals_dir, items, min_reference_ms
+    )
+    rows = []
+    reference_paths = []
+    for index, item in enumerate(items, start=1):
+        if adapter.is_original_audio(item):
+            continue
+        if pending_indices is not None and index not in pending_indices:
+            continue
+        text = adapter._tts_text(item)
+        reference = vocals_dir / f"{index:04d}.wav"
+        use_fallback = (
+            not reference.is_file()
+            or len(AudioSegment.from_file(reference)) < min_reference_ms
+        )
+        if use_fallback:
+            reference = fallbacks.get(adapter._speaker(item), global_fallback)
+        reference_paths.append(reference)
+        rows.append({
+            "index": index,
+            "item": item,
+            "text": text,
+            "reference": reference,
+            "expected_frames": expected_frames(item),
+            "language": _language(item),
+        })
+
+    codes_by_hash = _reference_codes(reference_paths)
+    for row in rows:
+        digest = _sha256(row["reference"])
+        row["reference_sha256"] = digest
+        row["reference_codes"] = codes_by_hash[digest]
+        row["text_tokens"] = len(
+            _PROCESSOR.tokenizer.encode(
+                row["text"], add_special_tokens=False
+            )
+        )
+    return rows
+
+
+def _batch_feature(rows):
+    messages = [
+        _PROCESSOR.build_user_message(
+            text=row["text"],
+            reference=[row["reference_codes"]],
+            language=row["language"],
+            tokens=row["expected_frames"],
+        )
+        for row in rows
+    ]
+    return _PROCESSOR([[message] for message in messages], mode="generation")
+
+
+def _attempt_generate(rows):
+    import torch
+    feature = ids = mask = output = None
+    try:
+        feature = _batch_feature(rows)
+        ids = feature["input_ids"].to("cuda")
+        mask = feature["attention_mask"].to("cuda")
+        max_tokens = min(
+            2048,
+            max(256, max(row["expected_frames"] for row in rows) * 2 + 128),
+        )
+        torch.cuda.synchronize()
+        started = time.monotonic()
+        torch.manual_seed(42 + rows[0]["index"])
+        with torch.inference_mode(), _stable_attention():
+            output = _MODEL.generate(
+                input_ids=ids,
+                attention_mask=mask,
+                max_new_tokens=max_tokens,
+                text_temperature=1.5,
+                text_top_p=1.0,
+                text_top_k=50,
+                audio_temperature=1.7,
+                audio_top_p=0.8,
+                audio_top_k=25,
+                audio_repetition_penalty=1.0,
+            )
+        torch.cuda.synchronize()
+        elapsed = time.monotonic() - started
+        if len(output) != len(rows):
+            raise RuntimeError(
+                f"MOSS output count {len(output)} != batch size {len(rows)}"
+            )
+        packed = [
+            (int(start_length.item()), token_ids.detach().to("cpu").contiguous())
+            for start_length, token_ids in output
+        ]
+        print(
+            f"VideoRoll MOSS batch={len(rows)} elapsed={elapsed:.3f}s "
+            f"tokens={[tuple(tokens.shape) for _, tokens in packed]}",
+            flush=True,
+        )
+        return "ok", packed
+    except torch.cuda.OutOfMemoryError as exc:
+        return "oom", str(exc).splitlines()[0]
+    except (RuntimeError, ValueError, TypeError) as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        return "error", message[:500]
+    finally:
+        del feature, ids, mask, output
+
+
+def _decode_batch(packed):
+    import numpy as np
+    import torch
+
+    processor = _ensure_processor()
+    device = "cpu"
+    if torch.cuda.is_available():
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes >= 3 * 1024**3:
+            device = "cuda"
+    try:
+        _move_codec(device)
+        decoded = processor.decode(packed)
+    except torch.cuda.OutOfMemoryError:
+        _move_codec("cpu")
+        gc.collect()
+        torch.cuda.empty_cache()
+        decoded = processor.decode(packed)
+    finally:
+        _move_codec("cpu")
+
+    audio = []
+    if len(decoded) != len(packed):
+        raise RuntimeError(
+            f"MOSS decoder returned {len(decoded)} outputs for {len(packed)} inputs"
+        )
+    for message in decoded:
+        if message is None or not message.audio_codes_list:
+            audio.append(None)
+            continue
+        waveform = message.audio_codes_list[0]
+        if not isinstance(waveform, torch.Tensor):
+            audio.append(None)
+            continue
+        waveform = waveform.detach().float().cpu().numpy().reshape(-1)
+        if (
+            waveform.size == 0
+            or not np.isfinite(waveform).all()
+            or float(np.sqrt(np.mean(waveform.astype(np.float64) ** 2))) <= 0.0001
+            or float(np.max(np.abs(waveform))) <= 1e-5
+        ):
+            audio.append(None)
+        else:
+            audio.append(waveform)
+    return audio
+
+
+def _save_audio(path: Path, waveform, sample_rate: int) -> None:
+    import numpy as np
+    import soundfile as sf
+
+    values = np.asarray(waveform, dtype=np.float32).reshape(-1)
+    if (
+        values.size == 0
+        or not np.isfinite(values).all()
+        or float(np.sqrt(np.mean(values.astype(np.float64) ** 2))) <= 0.0001
+    ):
+        raise RuntimeError(f"MOSS generated invalid or silent audio for {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as handle:
+        temporary = Path(handle.name)
+    try:
+        sf.write(temporary, values, sample_rate, format="WAV", subtype="PCM_16")
+        with temporary.open("rb+") as handle:
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _retry_single(row, progress):
+    import torch
+    sample_rate = int(_PROCESSOR.model_config.sampling_rate)
+    last_error = "unknown generation failure"
+    for attempt in range(3):
+        result, value = _attempt_generate([row])
+        if result == "ok":
+            try:
+                waveform = _decode_batch(value)[0]
+                if waveform is not None:
+                    path = progress["path"](row["index"])
+                    _save_audio(path, waveform, sample_rate)
+                    progress["completed"] += 1
+                    callback = progress["callback"]
+                    if callback:
+                        callback(
+                            round(progress["completed"] / progress["total"] * 100),
+                            f"Prepared {progress['completed']}/{progress['total']} MOSS TTS clips",
+                        )
+                    return
+                last_error = "decoded waveform was empty or silent"
+            except (RuntimeError, ValueError, OSError) as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+        else:
+            last_error = value
+        gc.collect()
+        torch.cuda.empty_cache()
+        print(
+            f"VideoRoll MOSS segment={row['index']} retry={attempt + 1}: {last_error}",
+            flush=True,
+        )
+    raise RuntimeError(
+        f"MOSS segment {row['index']} failed after 3 independent attempts: {last_error}"
+    )
+
+
+def _process_chunk(rows, progress):
+    import torch
+    outcome, value = _attempt_generate(rows)
+    if outcome != "ok":
+        if len(rows) > 1:
+            gc.collect()
+            torch.cuda.empty_cache()
+            midpoint = len(rows) // 2
+            print(
+                f"VideoRoll MOSS auto-shrink batch={len(rows)} "
+                f"to={midpoint}+{len(rows)-midpoint} reason={value}",
+                flush=True,
+            )
+            _process_chunk(rows[:midpoint], progress)
+            _process_chunk(rows[midpoint:], progress)
+            return
+        _retry_single(rows[0], progress)
+        return
+
+    try:
+        waveforms = _decode_batch(value)
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(
+            f"VideoRoll MOSS batch decode failed; isolating {len(rows)} clips: {exc}",
+            flush=True,
+        )
+        waveforms = [None] * len(rows)
+
+    for row, waveform in zip(rows, waveforms):
+        if waveform is None:
+            _retry_single(row, progress)
+            continue
+        path = progress["path"](row["index"])
+        _save_audio(path, waveform, int(_PROCESSOR.model_config.sampling_rate))
+        progress["completed"] += 1
+        callback = progress["callback"]
+        if callback:
+            callback(
+                round(progress["completed"] / progress["total"] * 100),
+                f"Prepared {progress['completed']}/{progress['total']} MOSS TTS clips",
+            )
+
+
+def generate_moss(
+    runtime: Path,
+    translation_file: Path,
+    vocals_dir: Path,
+    session: Path,
+    progress_callback=None,
+    *,
+    original_vocals_file: Path | None = None,
+):
+    from backend.app.adapters import voxcpm as adapter
+    from gpu_cooperative import torch_exclusive_dubbing_unit
+
+    import soundfile as sf
+
+    global _RUNTIME
+    _RUNTIME = Path(runtime)
+    output = session / "segments" / "tts"
+    output.mkdir(parents=True, exist_ok=True)
+    items = json.loads(translation_file.read_text(encoding="utf-8"))["translation"]
+    total = len(items)
+
+    def path(index):
+        return output / f"{index:04d}.wav"
+
+    def valid_existing(file, *, require_voice=False):
+        try:
+            info = sf.info(file)
+            if info.frames <= 0 or info.samplerate <= 0 or file.stat().st_size <= 44:
+                return False
+            if not require_voice:
+                return True
+            import numpy as np
+            with sf.SoundFile(file) as audio_file:
+                values = audio_file.read(dtype="float32", always_2d=True)
+            if values.size == 0 or not np.isfinite(values).all():
+                return False
+            rms = float(np.sqrt(np.mean(values.astype(np.float64) ** 2)))
+            peak = float(np.max(np.abs(values)))
+            return rms > 0.0001 and peak > 1e-5
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    if total == 0:
+        if progress_callback:
+            progress_callback(100, "No MOSS TTS clips to generate")
+        return output
+    if any(adapter.is_original_audio(item) for item in items) and original_vocals_file is None:
+        raise ValueError("original_vocals_file is required for original audio items")
+
+    completed = 0
+    for index, item in enumerate(items, start=1):
+        target = path(index)
+        if adapter.is_original_audio(item):
+            if not valid_existing(target):
+                adapter._write_original_target_audio(target, item, original_vocals_file)
+            completed += 1
+        elif valid_existing(target, require_voice=True):
+            completed += 1
+
+    pending = [
+        (index, item)
+        for index, item in enumerate(items, start=1)
+        if not adapter.is_original_audio(item) and not valid_existing(path(index), require_voice=True)
+    ]
+    if not pending:
+        if progress_callback:
+            progress_callback(100, f"Prepared {total}/{total} MOSS TTS clips")
+        return output
+
+    auto_batch, batch_size = options(runtime)
+    min_reference_ms = int(os.getenv("MOSS_MIN_REFERENCE_MS", "1200"))
+    # Acquire the allocation lease before compute admission; Demucs may
+    # retain GPU buffers while it is between individual shared compute units.
+    acquire_memory_lease(runtime)
+    with _LOCK, torch_exclusive_dubbing_unit(runtime):
+        try:
+            pending_indices = {index for index, _ in pending}
+            rows = _build_rows(
+                adapter, items, vocals_dir, min_reference_ms, pending_indices
+            )
+            _ensure_model()
+            progress = {
+                "path": path,
+                "total": total,
+                "completed": completed,
+                "callback": progress_callback,
+            }
+            print(
+                f"VideoRoll MOSS TTS batching auto={auto_batch} "
+                f"max_batch={batch_size} pending={len(rows)}",
+                flush=True,
+            )
+            for chunk in groups(rows, batch_size):
+                _process_chunk(chunk, progress)
+        except BaseException:
+            release_moss(keep_cpu_cache=True)
+            raise
+        finally:
+            if os.getenv("VIDEOROLL_YOUDUB_RESIDENT", "0") != "1":
+                release_moss()
+    return output
+
+
+def install(runtime: Path) -> None:
+    from backend.app.adapters import voxcpm as adapter
+
+    if getattr(adapter.generate_tts, "_videoroll_moss_dispatch", False):
+        return
+    original = adapter.generate_tts
+
+    def generate(
+        translation_file,
+        vocals_dir,
+        session,
+        progress_callback=None,
+        *,
+        original_vocals_file=None,
+    ):
+        provider = os.getenv("VIDEOROLL_ACTIVE_TTS_PROVIDER", "voxcpm2")
+        if provider != "moss-tts":
+            return original(
+                translation_file,
+                vocals_dir,
+                session,
+                progress_callback,
+                original_vocals_file=original_vocals_file,
+            )
+        return generate_moss(
+            runtime,
+            translation_file,
+            vocals_dir,
+            session,
+            progress_callback,
+            original_vocals_file=original_vocals_file,
+        )
+
+    generate._videoroll_moss_dispatch = True
+    adapter.generate_tts = generate
