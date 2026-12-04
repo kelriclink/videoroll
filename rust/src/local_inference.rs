@@ -24,7 +24,6 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static CUDA_EXCHANGE_GATE: Mutex<()> = Mutex::const_new(());
 static CUDA_SESSION: Mutex<Option<Session>> = Mutex::const_new(None);
 
-
 struct Session {
     key: Value,
     id: u64,
@@ -159,7 +158,10 @@ impl Session {
         cmd.env_clear();
         let cuda = key["model"]["engine"] == "cuda-whisper";
         if cuda {
-            let script=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_BRIDGE", "/opt/videoroll/current/scripts/native/cuda_asr.py")?;
+            let script = native_runtime_root(
+                "VIDEOROLL_V2_CUDA_ASR_BRIDGE",
+                "/opt/videoroll/current/scripts/native/cuda_asr.py",
+            )?;
             cmd.arg("-u").arg(script);
         }
         cmd.arg("--serve");
@@ -179,22 +181,54 @@ impl Session {
             }
         }
         if cuda {
-            let libroot=native_runtime_root("VIDEOROLL_V2_CUDA_LIBRARY_ROOT","/DATA/youdub-runtime/venv/lib/python3.12/site-packages/nvidia")?;
-            let libraries=std::env::join_paths([libroot.join("cublas/lib"),libroot.join("cudnn/lib"),libroot.join("cuda_runtime/lib"),libroot.join("nvjitlink/lib")])
-                .map_err(|_|AppError::Invalid("invalid CUDA library path".into()))?;
-            let root=native_runtime_root("SUBTITLE_WHISPER_MODEL_DIR","/models/whisper")?;
-            cmd.env("LD_LIBRARY_PATH",libraries)
-                .env("VIDEOROLL_CUDA_ASR_MODEL_ROOT",root)
-                .env("VIDEOROLL_CUDA_ASR_GPU_LOCK",lock)
-                .env("VIDEOROLL_CUDA_ASR_OVERLAP",if crate::asr_broker::cuda_overlap_enabled(){"1"}else{"0"})
-                .env("VIDEOROLL_CUDA_ASR_ADAPTIVE",if crate::asr_broker::cuda_adaptive_enabled(){"1"}else{"0"})
-                .env("OMP_NUM_THREADS","4").env("OPENBLAS_NUM_THREADS","1")
-                .env("PYTHONNOUSERSITE","1");
+            let libroot = native_runtime_root(
+                "VIDEOROLL_V2_CUDA_LIBRARY_ROOT",
+                "/DATA/youdub-runtime/venv/lib/python3.12/site-packages/nvidia",
+            )?;
+            let libraries = std::env::join_paths([
+                libroot.join("cublas/lib"),
+                libroot.join("cudnn/lib"),
+                libroot.join("cuda_runtime/lib"),
+                libroot.join("nvjitlink/lib"),
+            ])
+            .map_err(|_| AppError::Invalid("invalid CUDA library path".into()))?;
+            let root = native_runtime_root("SUBTITLE_WHISPER_MODEL_DIR", "/models/whisper")?;
+            cmd.env("LD_LIBRARY_PATH", libraries)
+                .env("VIDEOROLL_CUDA_ASR_MODEL_ROOT", root)
+                .env("VIDEOROLL_CUDA_ASR_GPU_LOCK", lock)
+                .env(
+                    "VIDEOROLL_CUDA_ASR_OVERLAP",
+                    if crate::asr_broker::cuda_overlap_enabled() {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                )
+                .env(
+                    "VIDEOROLL_CUDA_ASR_ADAPTIVE",
+                    if crate::asr_broker::cuda_adaptive_enabled() {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                )
+                .env("OMP_NUM_THREADS", "4")
+                .env("OPENBLAS_NUM_THREADS", "1")
+                .env("PYTHONNOUSERSITE", "1");
         } else {
-            let ov = native_runtime_root("VIDEOROLL_V2_OPENVINO_RUNTIME", "/opt/videoroll/runtime/openvino-2026.4.1")?;
-            let vad = native_runtime_root("VIDEOROLL_V2_SILERO_RUNTIME", "/opt/videoroll/runtime/silero-v6-ort-1.30.0")?;
-            let libraries = std::env::join_paths([ov.join("runtime/3rdparty/tbb/lib"), ov.join("runtime/lib/intel64")])
-                .map_err(|_| AppError::Invalid("invalid native inference library path".into()))?;
+            let ov = native_runtime_root(
+                "VIDEOROLL_V2_OPENVINO_RUNTIME",
+                "/opt/videoroll/runtime/openvino-2026.4.1",
+            )?;
+            let vad = native_runtime_root(
+                "VIDEOROLL_V2_SILERO_RUNTIME",
+                "/opt/videoroll/runtime/silero-v6-ort-1.30.0",
+            )?;
+            let libraries = std::env::join_paths([
+                ov.join("runtime/3rdparty/tbb/lib"),
+                ov.join("runtime/lib/intel64"),
+            ])
+            .map_err(|_| AppError::Invalid("invalid native inference library path".into()))?;
             cmd.env("OPENVINO_INSTALL_DIR", &ov)
                 .env("VIDEOROLL_OPENVINO_RUNTIME", &ov)
                 .env("VIDEOROLL_SILERO_RUNTIME", &vad)
@@ -206,7 +240,11 @@ impl Session {
             .env("VIDEOROLL_LOCAL_GPU_SLOTS", gpu_lock_slots().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if cuda {Stdio::inherit()} else {Stdio::null()})
+            .stderr(if cuda {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .kill_on_drop(true);
         #[cfg(target_os = "linux")]
         unsafe {
@@ -254,6 +292,11 @@ impl Session {
         let envelope: Value = serde_json::from_slice(&data)
             .map_err(|_| unavailable("local inference output schema invalid"))?;
         if envelope["ok"] != json!(true) {
+            if self.key["model"]["engine"] == "cuda-whisper"
+                && envelope["error"] == "cuda_gpu_not_ready"
+            {
+                return Err(unavailable("cuda_gpu_not_ready"));
+            }
             return Err(unavailable(
                 "local model inference failed (check runtime, model and device)",
             ));
@@ -291,15 +334,23 @@ fn env(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.into())
 }
 fn native_runtime_root(key: &str, default: &str) -> AppResult<PathBuf> {
-    let p = std::env::var_os(key).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(default));
-    if !p.is_absolute() { return Err(AppError::Invalid("native inference runtime must use absolute paths".into())); }
+    let p = std::env::var_os(key)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default));
+    if !p.is_absolute() {
+        return Err(AppError::Invalid(
+            "native inference runtime must use absolute paths".into(),
+        ));
+    }
     Ok(p)
 }
 fn native_supported(request: &Value) -> bool {
     match request["kind"].as_str() {
         Some("vad" | "devices") => true,
         Some("asr") => request["engine"] == "openvino",
-        Some("embedding") => request["device"].as_str().is_some_and(|s| s.to_ascii_lowercase().starts_with("openvino")),
+        Some("embedding") => request["device"]
+            .as_str()
+            .is_some_and(|s| s.to_ascii_lowercase().starts_with("openvino")),
         _ => false,
     }
 }
@@ -308,7 +359,9 @@ pub fn runtime_revision() -> Value {
         json!({"backend":"native-openvino-v1","executable":PathBuf::from(executable),
             "openvino":std::env::var("VIDEOROLL_V2_OPENVINO_RUNTIME").unwrap_or_else(|_| "/opt/videoroll/runtime/openvino-2026.4.1".into()),
             "silero":std::env::var("VIDEOROLL_V2_SILERO_RUNTIME").unwrap_or_else(|_| "/opt/videoroll/runtime/silero-v6-ort-1.30.0".into())})
-    } else { Value::Null }
+    } else {
+        Value::Null
+    }
 }
 pub fn configured() -> bool {
     std::env::var_os("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE").is_some()
@@ -357,34 +410,55 @@ pub async fn model_path(root: &Path, model: &str, embedding: bool) -> AppResult<
     Ok(path)
 }
 pub fn cuda_configured() -> bool {
-    Path::new(&env("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")).is_file()
-        && Path::new(&env("VIDEOROLL_V2_CUDA_ASR_BRIDGE","/opt/videoroll/current/scripts/native/cuda_asr.py")).is_file()
+    Path::new(&env(
+        "VIDEOROLL_V2_CUDA_ASR_PYTHON",
+        "/DATA/videoroll-cuda-asr/venv/bin/python",
+    ))
+    .is_file()
+        && Path::new(&env(
+            "VIDEOROLL_V2_CUDA_ASR_BRIDGE",
+            "/opt/videoroll/current/scripts/native/cuda_asr.py",
+        ))
+        .is_file()
 }
 pub async fn asr_settings(engine: &str, model: &str, settings: &Value) -> AppResult<Value> {
-    if engine=="cuda-whisper" {
-        let executable=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")?;
-        let bridge=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_BRIDGE","/opt/videoroll/current/scripts/native/cuda_asr.py")?;
+    if engine == "cuda-whisper" {
+        let executable = native_runtime_root(
+            "VIDEOROLL_V2_CUDA_ASR_PYTHON",
+            "/DATA/videoroll-cuda-asr/venv/bin/python",
+        )?;
+        let bridge = native_runtime_root(
+            "VIDEOROLL_V2_CUDA_ASR_BRIDGE",
+            "/opt/videoroll/current/scripts/native/cuda_asr.py",
+        )?;
         if !executable.is_file() || !bridge.is_file() {
             return Err(unavailable("CUDA Whisper runtime not installed"));
         }
-        let root=PathBuf::from(env("SUBTITLE_WHISPER_MODEL_DIR","/models/whisper"));
-        let path=model_path(&root,model,false).await?;
+        let root = PathBuf::from(env("SUBTITLE_WHISPER_MODEL_DIR", "/models/whisper"));
+        let path = model_path(&root, model, false).await?;
         if !path.join("model.bin").is_file() || !path.join("config.json").is_file() {
-            return Err(AppError::Invalid("CUDA Whisper requires a CTranslate2 model directory".into()));
+            return Err(AppError::Invalid(
+                "CUDA Whisper requires a CTranslate2 model directory".into(),
+            ));
         }
-        let device_index=settings["cuda_device_index"].as_i64().unwrap_or(0);
-        if device_index!=0 {
-            return Err(AppError::Invalid("CUDA Whisper v1 supports device index 0".into()));
+        let device_index = settings["cuda_device_index"].as_i64().unwrap_or(0);
+        if device_index != 0 {
+            return Err(AppError::Invalid(
+                "CUDA Whisper v1 supports device index 0".into(),
+            ));
         }
-        let precision=settings["cuda_compute_type"].as_str().unwrap_or("float16");
-        if !matches!(precision,"float16"|"int8_float16"){
-            return Err(AppError::Invalid("unsupported CUDA Whisper compute type".into()));
+        let precision = settings["cuda_compute_type"].as_str().unwrap_or("float16");
+        if !matches!(precision, "float16" | "int8_float16") {
+            return Err(AppError::Invalid(
+                "unsupported CUDA Whisper compute type".into(),
+            ));
         }
-        let model_file=tokio::fs::metadata(path.join("model.bin")).await?;
-        let bridge_bytes=tokio::fs::read(&bridge).await?;
-        use sha2::{Digest,Sha256};
+        let model_file = tokio::fs::metadata(path.join("model.bin")).await?;
+        let bridge_bytes = tokio::fs::read(&bridge).await?;
+        use sha2::{Digest, Sha256};
         use std::os::unix::fs::MetadataExt;
-        return Ok(json!({"kind":"asr","engine":engine,"model_path":path,"device":"cuda","device_index":device_index,
+        return Ok(
+            json!({"kind":"asr","engine":engine,"model_path":path,"device":"cuda","device_index":device_index,
             "model_revision":[model_file.dev(),model_file.ino(),model_file.len(),model_file.mtime(),model_file.mtime_nsec()],
             "bridge_revision":hex::encode(Sha256::digest(bridge_bytes)),
             "compute_type":precision,"num_beams":settings["cuda_num_beams"].as_i64().unwrap_or(1).clamp(1,8),
@@ -407,7 +481,8 @@ pub async fn asr_settings(engine: &str, model: &str, settings: &Value) -> AppRes
             "hotwords":settings["cuda_hotwords"].as_str().unwrap_or(""),
             "initial_prompt":settings["cuda_initial_prompt"].as_str().unwrap_or(""),
             "retry_low_confidence":settings["cuda_retry_low_confidence"].as_bool().unwrap_or(true),
-            "retry_beam_size":settings["cuda_retry_beam_size"].as_i64().unwrap_or(3).clamp(2,5)}));
+            "retry_beam_size":settings["cuda_retry_beam_size"].as_i64().unwrap_or(3).clamp(2,5)}),
+        );
     }
     if !configured() {
         return Err(AppError::Unavailable(
@@ -440,33 +515,63 @@ pub async fn asr_settings(engine: &str, model: &str, settings: &Value) -> AppRes
        "vad_threshold":settings["openvino_vad_threshold"].as_f64().unwrap_or(0.5).clamp(0.1,0.95)}),
     )
 }
-pub(crate) async fn resident_snapshot()->(Value,Value){
-    fn entry(s:&Session)->Value{
-        let model=&s.key["model"];
+pub(crate) async fn resident_snapshot() -> (Value, Value) {
+    fn entry(s: &Session) -> Value {
+        let model = &s.key["model"];
         json!({"pid":s.child.id(),"model":model["model_path"].as_str().and_then(|p|Path::new(p).file_name()).and_then(|p|p.to_str()),
             "kind":model["kind"],"device":model["device"],"idle_seconds":s.last_used.elapsed().as_secs()})
     }
-    let ov=match SESSIONS.try_lock(){
-        Ok(mut pool)=>json!(pool.iter_mut().filter_map(|s|if matches!(s.child.try_wait(),Ok(None)){Some(entry(s))}else{None}).collect::<Vec<_>>()),
-        Err(_)=>Value::Null,
+    let ov = match SESSIONS.try_lock() {
+        Ok(mut pool) => json!(
+            pool.iter_mut()
+                .filter_map(|s| if matches!(s.child.try_wait(), Ok(None)) {
+                    Some(entry(s))
+                } else {
+                    None
+                })
+                .collect::<Vec<_>>()
+        ),
+        Err(_) => Value::Null,
     };
-    let cuda=match CUDA_SESSION.try_lock(){
-        Ok(mut pool)=>json!(pool.as_mut().and_then(|s|if matches!(s.child.try_wait(),Ok(None)){Some(entry(s))}else{None}).into_iter().collect::<Vec<_>>()),
-        Err(_)=>Value::Null,
+    let cuda = match CUDA_SESSION.try_lock() {
+        Ok(mut pool) => json!(
+            pool.as_mut()
+                .and_then(|s| if matches!(s.child.try_wait(), Ok(None)) {
+                    Some(entry(s))
+                } else {
+                    None
+                })
+                .into_iter()
+                .collect::<Vec<_>>()
+        ),
+        Err(_) => Value::Null,
     };
-    (ov,cuda)
+    (ov, cuda)
 }
-pub(crate) fn cuda_idle_seconds()->u64{
-    std::env::var("VIDEOROLL_V2_CUDA_ASR_IDLE_SECONDS").ok()
-        .and_then(|v|v.parse::<u64>().ok()).unwrap_or(300).clamp(30,900)
+pub(crate) fn cuda_idle_seconds() -> u64 {
+    std::env::var("VIDEOROLL_V2_CUDA_ASR_IDLE_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300)
+        .clamp(30, 900)
 }
-async fn invoke_cuda(request:&Value,timeout:Duration)->AppResult<Value>{
-    let executable=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")?;
-    let runtime=native_runtime_root("VIDEOROLL_V2_YOUDUB_RUNTIME","/DATA/videoroll-rust-youdub")?;
-    let lock=runtime.join(".videoroll-native-gpu.lock");
-    let bridge=native_runtime_root("VIDEOROLL_V2_CUDA_ASR_BRIDGE","/opt/videoroll/current/scripts/native/cuda_asr.py")?;
-    let input=serde_json::to_vec(request).map_err(|_|AppError::Invalid("CUDA ASR request invalid".into()))?;
-    if input.len()>MAX_REQUEST{return Err(AppError::Invalid("CUDA ASR request too large".into()));}
+async fn invoke_cuda(request: &Value, timeout: Duration) -> AppResult<Value> {
+    let executable = native_runtime_root(
+        "VIDEOROLL_V2_CUDA_ASR_PYTHON",
+        "/DATA/videoroll-cuda-asr/venv/bin/python",
+    )?;
+    let runtime =
+        native_runtime_root("VIDEOROLL_V2_YOUDUB_RUNTIME", "/DATA/videoroll-rust-youdub")?;
+    let lock = runtime.join(".videoroll-native-gpu.lock");
+    let bridge = native_runtime_root(
+        "VIDEOROLL_V2_CUDA_ASR_BRIDGE",
+        "/opt/videoroll/current/scripts/native/cuda_asr.py",
+    )?;
+    let input = serde_json::to_vec(request)
+        .map_err(|_| AppError::Invalid("CUDA ASR request invalid".into()))?;
+    if input.len() > MAX_REQUEST {
+        return Err(AppError::Invalid("CUDA ASR request too large".into()));
+    }
     tokio::time::timeout(timeout.clamp(Duration::from_secs(1),Duration::from_secs(1800)),async{
         let _gate=CUDA_EXCHANGE_GATE.lock().await;
         let key=json!({"model":model_identity(request).await?,"executable":executable,"bridge":bridge,"gpu_lock":lock});
@@ -543,23 +648,29 @@ pub(crate) async fn cuda_runtime_status() -> Value {
 }
 
 pub async fn invoke(request: &Value, timeout: Duration) -> AppResult<Value> {
-    if matches!(request["kind"].as_str(),Some("asr"|"vad")) {
-        return crate::asr_broker::invoke(request,timeout).await;
+    if matches!(request["kind"].as_str(), Some("asr" | "vad")) {
+        return crate::asr_broker::invoke(request, timeout).await;
     }
-    invoke_direct(request,timeout).await
+    invoke_direct(request, timeout).await
 }
 // Only the child broker uses this entry for local ASR/VAD.
 pub(crate) async fn invoke_direct(request: &Value, timeout: Duration) -> AppResult<Value> {
-    if request["kind"]=="asr" && request["engine"]=="cuda-whisper" {
-        return invoke_cuda(request,timeout).await;
+    if request["kind"] == "asr" && request["engine"] == "cuda-whisper" {
+        return invoke_cuda(request, timeout).await;
     }
     if !native_supported(request) {
-        return Err(AppError::Invalid("unsupported local inference backend; use OpenVINO".into()));
+        return Err(AppError::Invalid(
+            "unsupported local inference backend; use OpenVINO".into(),
+        ));
     }
-    let executable = PathBuf::from(std::env::var_os("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE")
-        .ok_or_else(|| unavailable("native inference executable not configured"))?);
+    let executable = PathBuf::from(
+        std::env::var_os("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE")
+            .ok_or_else(|| unavailable("native inference executable not configured"))?,
+    );
     if !executable.is_absolute() {
-        return Err(AppError::Invalid("local inference executable must use absolute path".into()));
+        return Err(AppError::Invalid(
+            "local inference executable must use absolute path".into(),
+        ));
     }
     let input = serde_json::to_vec(request)
         .map_err(|_| AppError::Invalid("local inference request invalid".into()))?;
@@ -624,9 +735,15 @@ mod tests {
         assert!(native_supported(&json!({"kind":"asr","engine":"openvino"})));
         assert!(native_supported(&json!({"kind":"vad","device":"CPU"})));
         assert!(native_supported(&json!({"kind":"devices"})));
-        assert!(native_supported(&json!({"kind":"embedding","device":"openvino:GPU"})));
-        assert!(!native_supported(&json!({"kind":"asr","engine":"faster-whisper"})));
-        assert!(!native_supported(&json!({"kind":"embedding","device":"cuda"})));
+        assert!(native_supported(
+            &json!({"kind":"embedding","device":"openvino:GPU"})
+        ));
+        assert!(!native_supported(
+            &json!({"kind":"asr","engine":"faster-whisper"})
+        ));
+        assert!(!native_supported(
+            &json!({"kind":"embedding","device":"cuda"})
+        ));
     }
     #[test]
     fn local_model_idle_timeout_defaults_to_five_minutes_and_is_bounded() {

@@ -27,6 +27,18 @@ fn model_path(runtime: &Path) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| runtime.join("models/OpenBMB__VoxCPM2-modelscope"))
 }
+fn moss_model_path() -> PathBuf {
+    std::env::var_os("MOSS_TTS_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/DATA/videoroll-moss-ab-20261203/models/MOSS-TTS-v1.5"))
+}
+fn moss_codec_path() -> PathBuf {
+    std::env::var_os("MOSS_TTS_CODEC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from("/DATA/videoroll-moss-ab-20261203/models/MOSS-Audio-Tokenizer")
+        })
+}
 fn native_python(state: &AppState, runtime: &Path) -> PathBuf {
     state
         .config
@@ -46,32 +58,118 @@ fn installed(state: &AppState, runtime: &Path) -> bool {
             .is_ok_and(|m| m.len() > 1_000_000_000)
         && model.join("audiovae.pth").is_file()
 }
-pub(crate) async fn resident_loaded(runtime: &Path) -> bool {
+pub(crate) fn moss_installed(state: &AppState, runtime: &Path) -> bool {
+    let model = moss_model_path();
+    let codec = moss_codec_path();
+    let large_file = |path: PathBuf| path.metadata().is_ok_and(|meta| meta.len() > 1_000_000_000);
+    runtime.join("backend/app/pipeline.py").is_file()
+        && runtime.join("submodule/demucs/demucs/api.py").is_file()
+        && native_python(state, runtime).is_file()
+        && model.join("config.json").is_file()
+        && model.join("chat_template.jinja").is_file()
+        && model.join("model.safetensors.index.json").is_file()
+        && (1..=4)
+            .all(|index| large_file(model.join(format!("model-{index:05}-of-00004.safetensors"))))
+        && codec.join("config.json").is_file()
+        && codec.join("model.safetensors.index.json").is_file()
+        && (1..=2)
+            .all(|index| large_file(codec.join(format!("model-{index:05}-of-00002.safetensors"))))
+}
+#[derive(Debug, Clone)]
+struct ResidentSnapshot {
+    provider: Option<String>,
+    gpu_loaded: bool,
+    idle_released: bool,
+}
+impl ResidentSnapshot {
+    fn matches_provider(&self, provider: &str) -> bool {
+        self.gpu_loaded && self.provider.as_deref() == Some(provider)
+    }
+    fn ready_for_provider(&self, provider: &str) -> bool {
+        (self.gpu_loaded || self.idle_released) && self.provider.as_deref() == Some(provider)
+    }
+}
+
+async fn resident_status(runtime: &Path) -> Option<ResidentSnapshot> {
     #[cfg(unix)]
     {
         use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
             net::UnixStream,
         };
         let sock = runtime.join("voxcpm-resident.sock");
         let result = tokio::time::timeout(Duration::from_millis(400), async move {
-            let mut stream = UnixStream::connect(sock).await?;
-            stream.write_all(b"{\"command\":\"ping\"}\n").await?;
-            let mut buffer = vec![0u8; 8192];
-            let n = stream.read(&mut buffer).await?;
-            let value: Value = serde_json::from_slice(&buffer[..n])?;
-            Ok::<bool, Box<dyn std::error::Error + Send + Sync>>(
-                value.pointer("/result/gpu_loaded").and_then(Value::as_bool) == Some(true),
-            )
+            let stream = UnixStream::connect(sock).await.ok()?;
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"{\"command\":\"ping\"}\n").await.ok()?;
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.ok()?;
+            let value: Value = serde_json::from_str(&line).ok()?;
+            let result = value.get("result")?;
+            Some(ResidentSnapshot {
+                provider: result
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                gpu_loaded: result.get("gpu_loaded").and_then(Value::as_bool) == Some(true),
+                idle_released: result.get("idle_released").and_then(Value::as_bool) == Some(true),
+            })
         })
         .await;
-        result.ok().and_then(Result::ok).unwrap_or(false)
+        result.ok().flatten()
     }
     #[cfg(not(unix))]
     {
         let _ = runtime;
-        false
+        None
     }
+}
+
+pub(crate) async fn resident_loaded(runtime: &Path) -> bool {
+    resident_status(runtime)
+        .await
+        .is_some_and(|snapshot| snapshot.gpu_loaded)
+}
+
+pub(crate) async fn resident_ready_for_provider(runtime: &Path, provider: &str) -> bool {
+    resident_status(runtime)
+        .await
+        .is_some_and(|snapshot| snapshot.ready_for_provider(provider))
+}
+
+pub(crate) async fn resident_idle_released(runtime: &Path) -> bool {
+    resident_status(runtime)
+        .await
+        .is_some_and(|snapshot| snapshot.idle_released && !snapshot.gpu_loaded)
+}
+
+/// Request an idle heavy resident to yield VRAM without killing its process.
+/// The Python server serializes this command with inference and the lifetime
+/// memory fence remains authoritative if the request times out.
+pub(crate) async fn release_idle_moss(runtime: &Path) {
+    #[cfg(unix)]
+    {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixStream,
+        };
+        if resident_status(runtime)
+            .await
+            .is_some_and(|s| s.matches_provider("moss-tts"))
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                let stream = UnixStream::connect(runtime.join("voxcpm-resident.sock")).await?;
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"{\"command\":\"release_idle\"}\n").await?;
+                let mut reply = String::new();
+                BufReader::new(read).read_line(&mut reply).await
+            })
+            .await;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = runtime;
 }
 
 fn engine_status_payload(
@@ -97,7 +195,7 @@ fn engine_status_payload(
 
 async fn active_jobs(state: &AppState) -> AppResult<i64> {
     let from_python: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM dubbing_jobs WHERE request_json->>'model_path'='youdub:voxcpm2'
+        "SELECT count(*) FROM dubbing_jobs WHERE request_json->>'model_path' IN ('youdub:voxcpm2','youdub:moss-tts')
          AND status IN('queued','preparing','synthesizing','aligning','mixing',
                        'rendering','pause_requested','cancel_requested')",
     )
@@ -114,25 +212,44 @@ async fn active_jobs(state: &AppState) -> AppResult<i64> {
 const ECHO_UNIT: &str = "videoroll-index-echo.service";
 pub(crate) const ECHO_GATE: &str = "dubbing.index_echo.control";
 async fn echo_service_state() -> String {
-    let output=tokio::time::timeout(Duration::from_secs(3),Command::new("/usr/bin/systemctl")
-        .args(["show",ECHO_UNIT,"--property=ActiveState","--value"]).kill_on_drop(true).output()).await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new("/usr/bin/systemctl")
+            .args(["show", ECHO_UNIT, "--property=ActiveState", "--value"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
     match output {
-        Ok(Ok(out)) if out.status.success()=>String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-        _=>"unknown".into(),
+        Ok(Ok(out)) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+        _ => "unknown".into(),
     }
 }
 async fn status(state: &AppState) -> AppResult<Value> {
-    if crate::media::dubbing::echo_selected(){
-        let installed=crate::media::dubbing::echo_installed();
-        let gate=crate::settings::effective(&state.db,ECHO_GATE).await?;
-        let enabled=gate["state"]!="paused";
-        let service=echo_service_state().await;
-        let health=if installed && service=="active"{crate::media::dubbing::echo_health().await}else{None};
-        let healthy=enabled && health.is_some();
+    if crate::media::dubbing::echo_selected() {
+        let installed = crate::media::dubbing::echo_installed();
+        let gate = crate::settings::effective(&state.db, ECHO_GATE).await?;
+        let enabled = gate["state"] != "paused";
+        let service = echo_service_state().await;
+        let health = if installed && service == "active" {
+            crate::media::dubbing::echo_health().await
+        } else {
+            None
+        };
+        let healthy = enabled && health.is_some();
         let running:i64=sqlx::query_scalar("SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-v2' AND stage='dubbing' AND status IN('running','processing','awaiting')").fetch_one(&state.db.pool).await?;
-        let revision=crate::media::dubbing::echo_revision().unwrap_or_default();
-        let model=if revision=="71baf9657268d85049409c857c4a977196ec8bfd"{"9B"}else if revision=="b06ca93bc5643fbf98b6d4cd3e63e67cf403eeea"{"2B"}else{"未知"};
-        return Ok(json!({"engine":"index-echo:s2st","installed":installed,"enabled":enabled,
+        let revision = crate::media::dubbing::echo_revision().unwrap_or_default();
+        let model = if revision == "71baf9657268d85049409c857c4a977196ec8bfd" {
+            "9B"
+        } else if revision == "b06ca93bc5643fbf98b6d4cd3e63e67cf403eeea" {
+            "2B"
+        } else {
+            "未知"
+        };
+        return Ok(
+            json!({"engine":"index-echo:s2st","installed":installed,"enabled":enabled,
             "accepting_jobs":healthy,"active_jobs":running,"busy":running>0,
             "mode":"external_service","resident":health.is_some(),"gpu_loaded":if health.is_some(){Some(true)}else if service=="inactive"||service=="failed"{Some(false)}else{None},
             "service_state":service,"model":model,"model_revision":revision,"running_jobs":running,
@@ -144,7 +261,8 @@ async fn status(state: &AppState) -> AppResult<Value> {
             "last_request_seconds":health.as_ref().and_then(|h|h.get("last_request_seconds")),
             "successful_requests":health.as_ref().and_then(|h|h.get("successful_requests")),
             "failed_requests":health.as_ref().and_then(|h|h.get("failed_requests")),
-            "message":if !enabled{"配音服务已暂停，新配音任务等待启动"}else if healthy{"Index-Echo S2ST 推理服务在线"}else{"Index-Echo S2ST 正在加载或尚未就绪"}}))
+            "message":if !enabled{"配音服务已暂停，新配音任务等待启动"}else if healthy{"Index-Echo S2ST 推理服务在线"}else{"Index-Echo S2ST 正在加载或尚未就绪"}}),
+        );
     }
     let runtime = runtime_path(state);
     let config: Value = match tokio::fs::read(runtime.join("videoroll-control.json")).await {
@@ -153,19 +271,109 @@ async fn status(state: &AppState) -> AppResult<Value> {
     };
     let enabled = config.get("enabled").and_then(Value::as_bool) == Some(true);
     let resident = enabled && config.get("resident").and_then(Value::as_bool) == Some(true);
-    let ready = installed(state, &runtime);
+    let provider = config
+        .get("tts_provider")
+        .and_then(Value::as_str)
+        .unwrap_or("voxcpm2");
+    let ready = match provider {
+        "moss-tts" => moss_installed(state, &runtime),
+        "voxcpm2" => installed(state, &runtime),
+        _ => false,
+    };
     let active = active_jobs(state).await?;
+    let resident_state = if resident && active == 0 {
+        resident_status(&runtime).await
+    } else {
+        None
+    };
     let loaded = if resident && active == 0 {
-        Some(resident_loaded(&runtime).await)
+        Some(
+            resident_state
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.matches_provider(provider)),
+        )
     } else if active > 0 {
         None
     } else {
         Some(false)
     };
-    let mut result=engine_status_payload(ready, enabled, resident, active, loaded);
-    result["parallel_phases"]=json!(crate::media::dubbing::parallel_phases_enabled());
-    result["tts_auto_batch"]=json!(config["tts_auto_batch"].as_bool().unwrap_or(true));
-    result["tts_batch_size"]=json!(config["tts_batch_size"].as_u64().filter(|n|(1..=32).contains(n)).unwrap_or(32));
+    let mut result = engine_status_payload(ready, enabled, resident, active, loaded);
+    result["resident_provider"] = json!(
+        resident_state
+            .as_ref()
+            .and_then(|snapshot| snapshot.provider.clone())
+    );
+    let idle_released = resident_state
+        .as_ref()
+        .is_some_and(|s| s.idle_released && s.ready_for_provider(provider) && !s.gpu_loaded);
+    result["resident_idle_released"] = json!(idle_released);
+    result["moss_idle_seconds"] = json!(
+        config["moss_idle_seconds"]
+            .as_u64()
+            .filter(|n| (15..=600).contains(n))
+            .unwrap_or(60)
+    );
+    result["tts_provider"] = json!(provider);
+    result["engine"] = json!(if provider == "moss-tts" {
+        "youdub:moss-tts"
+    } else {
+        "youdub:voxcpm2"
+    });
+    result["model"] = json!(if provider == "moss-tts" {
+        "MOSS-TTS-v1.5 8B"
+    } else {
+        "VoxCPM2"
+    });
+    if provider == "moss-tts" {
+        result["message"] = json!(if loaded == Some(true) {
+            "MOSS 8B 已驻留在 GPU，连续任务复用模型"
+        } else if idle_released {
+            "MOSS 8B 空闲显存已释放；CPU 参考缓存保留，下次任务自动加载"
+        } else if resident {
+            "MOSS 8B 正在加载；请等待显存状态更新"
+        } else if ready && enabled {
+            "MOSS 8B 已就绪，按任务加载并在任务结束后释放显存"
+        } else if ready {
+            "MOSS 8B 已停止接受新配音任务"
+        } else {
+            "MOSS 8B 模型、Audio Tokenizer 或 YouDub 运行环境尚未安装"
+        });
+    }
+    if resident && active == 0 {
+        if let Some(snapshot) = resident_state.as_ref() {
+            if snapshot.gpu_loaded && !snapshot.matches_provider(provider) {
+                let loaded_model = match snapshot.provider.as_deref() {
+                    Some("moss-tts") => "MOSS 8B",
+                    Some("voxcpm2") => "VoxCPM2",
+                    _ => "未知模型",
+                };
+                let target_model = if provider == "moss-tts" {
+                    "MOSS 8B"
+                } else {
+                    "VoxCPM2"
+                };
+                result["message"] = json!(format!(
+                    "当前驻留进程加载的是 {loaded_model}，需要切换到 {target_model}"
+                ));
+            }
+        }
+    }
+    result["parallel_phases"] = json!(crate::media::dubbing::parallel_phases_enabled());
+    result["tts_auto_batch"] = json!(config["tts_auto_batch"].as_bool().unwrap_or(true));
+    result["tts_batch_size"] = json!(
+        config["tts_batch_size"]
+            .as_u64()
+            .filter(|n| (1..=32).contains(n))
+            .unwrap_or(32)
+    );
+    result["moss_auto_batch"] = json!(config["moss_auto_batch"].as_bool().unwrap_or(true));
+    result["moss_batch_size"] = json!(
+        config["moss_batch_size"]
+            .as_u64()
+            .filter(|n| (1..=32).contains(n))
+            .unwrap_or(16)
+    );
+    result["moss_installed"] = json!(moss_installed(state, &runtime));
     Ok(result)
 }
 async fn get_native(State(state): State<AppState>) -> AppResult<Json<Value>> {
@@ -231,11 +439,13 @@ fn checked_runtime(runtime: &Path) -> AppResult<()> {
     Ok(())
 }
 fn write_control(runtime: &Path, enabled: bool, resident: bool) -> AppResult<()> {
-    let mut config=control_config(runtime);
-    if !config.is_object(){config=json!({});}
-    config["enabled"]=json!(enabled);
-    config["resident"]=json!(resident);
-    persist_control(runtime,&config)
+    let mut config = control_config(runtime);
+    if !config.is_object() {
+        config = json!({});
+    }
+    config["enabled"] = json!(enabled);
+    config["resident"] = json!(resident);
+    persist_control(runtime, &config)
 }
 fn persist_control(runtime: &Path, config: &Value) -> AppResult<()> {
     let path = runtime.join("videoroll-control.json");
@@ -288,11 +498,13 @@ fn pid_matches(_pid: u32, _bridge: &Path) -> AppResult<bool> {
 async fn gpu_free_megabytes() -> AppResult<i64> {
     // NVIDIA driver/device initialization can briefly fail after a reboot.
     // Retry the probe, not the inference job, and never bypass the VRAM gate.
-    let mut result=probe_gpu_free_megabytes().await;
+    let mut result = probe_gpu_free_megabytes().await;
     for _ in 0..2 {
-        if result.is_ok(){break;}
+        if result.is_ok() {
+            break;
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        result=probe_gpu_free_megabytes().await;
+        result = probe_gpu_free_megabytes().await;
     }
     result
 }
@@ -393,18 +605,32 @@ async fn stop_resident(runtime: &Path, bridge: &Path) -> AppResult<()> {
     }
     Ok(())
 }
-pub(crate) async fn start_resident(state: &AppState, runtime: &Path) -> AppResult<bool> {
+pub(crate) async fn start_resident(
+    state: &AppState,
+    runtime: &Path,
+    provider_override: Option<&str>,
+) -> AppResult<bool> {
     // All callers (API control and worker preload/TTS) serialize process
     // creation. No duplicate model can race between PID check and spawn.
-    let launch_lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
+    let launch_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
         .open(runtime.join(".videoroll-resident-start.lock"))?;
     use std::os::fd::AsRawFd;
-    let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if unsafe{libc::flock(launch_lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0 {break;}
-        let error=io::Error::last_os_error();
-        if error.kind()!=io::ErrorKind::WouldBlock{return Err(error.into());}
-        if tokio::time::Instant::now()>=deadline{return Err(AppError::Conflict("resident startup lock busy".into()));}
+        if unsafe { libc::flock(launch_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return Err(error.into());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AppError::Conflict("resident startup lock busy".into()));
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let bridge = fs::canonicalize(bridge_path(state))
@@ -412,13 +638,51 @@ pub(crate) async fn start_resident(state: &AppState, runtime: &Path) -> AppResul
     if !bridge.is_file() {
         return Err(AppError::Conflict("YouDub bridge is not a file".into()));
     }
-    if check_resident_process(runtime, &bridge).await? {
-        return Ok(false);
+    let configured = control_config(runtime);
+    let provider = provider_override
+        .or_else(|| configured["tts_provider"].as_str())
+        .unwrap_or("voxcpm2");
+    if !matches!(provider, "voxcpm2" | "moss-tts") {
+        return Err(AppError::Invalid("unknown YouDub TTS provider".into()));
     }
+    if provider == "moss-tts" && !moss_installed(state, runtime) {
+        return Err(AppError::Conflict(
+            "MOSS-TTS-v1.5 or its Audio Tokenizer is not installed".into(),
+        ));
+    }
+    if check_resident_process(runtime, &bridge).await? {
+        let ready_seconds = if provider == "moss-tts" { 300 } else { 180 };
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(ready_seconds);
+        loop {
+            if let Some(snapshot) = resident_status(runtime).await {
+                if snapshot.ready_for_provider(provider) {
+                    // An idle-released resident is still ready to accept work.
+                    // Python reloads weights under the exclusive GPU gate.
+                    return Ok(false);
+                }
+                tracing::info!(provider = %provider, "replacing idle YouDub resident for pinned provider");
+                stop_resident(runtime, &bridge).await?;
+                break;
+            }
+            if tokio::time::Instant::now() >= ready_deadline {
+                return Err(AppError::Unavailable(format!(
+                    "YouDub resident process did not become responsive within {ready_seconds} seconds"
+                )));
+            }
+            // A resident PID is written before model loading starts. A missing
+            // socket during that window means warm-up, not a dead process.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let minimum_free = if provider == "moss-tts" {
+        24_000
+    } else {
+        12_000
+    };
     let free = gpu_free_megabytes().await?;
-    if free < 12_000 {
+    if free < minimum_free {
         return Err(AppError::Conflict(format!(
-            "GPU free VRAM is only {free} MiB; residence needs >=12000 MiB"
+            "GPU free VRAM is only {free} MiB; {provider} residency needs >={minimum_free} MiB"
         )));
     }
     remove_stale_files(runtime)?;
@@ -436,6 +700,9 @@ pub(crate) async fn start_resident(state: &AppState, runtime: &Path) -> AppResul
         .arg("--serve")
         .env("VOXCPM_OPTIMIZE", "false")
         .env("VOXCPM_MODEL_DIR", model_path(runtime))
+        .env("MOSS_TTS_MODEL_DIR", moss_model_path())
+        .env("MOSS_TTS_CODEC_DIR", moss_codec_path())
+        .env("VIDEOROLL_RESIDENT_TTS_PROVIDER", provider)
         .env("VIDEOROLL_YOUDUB_RUNTIME", runtime)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
@@ -479,42 +746,66 @@ async fn configure_native(
     State(state): State<AppState>,
     Json(body): Json<EngineControl>,
 ) -> AppResult<Json<Value>> {
-    if crate::media::dubbing::echo_selected(){
-        if body.resident.is_some() || ((body.restart || body.model.is_some()) && !body.enabled){
-            return Err(AppError::Invalid("invalid Index-Echo service control".into()))
+    if crate::media::dubbing::echo_selected() {
+        if body.resident.is_some() || ((body.restart || body.model.is_some()) && !body.enabled) {
+            return Err(AppError::Invalid(
+                "invalid Index-Echo service control".into(),
+            ));
         }
-        if body.enabled && !crate::media::dubbing::echo_installed(){
-            return Err(AppError::Conflict("Index-Echo runtime not installed".into()))
+        if body.enabled && !crate::media::dubbing::echo_installed() {
+            return Err(AppError::Conflict(
+                "Index-Echo runtime not installed".into(),
+            ));
         }
-        let runtime=std::env::var_os("VIDEOROLL_V2_INDEX_ECHO_RUNTIME").map(PathBuf::from)
-            .ok_or_else(||AppError::Unavailable("Index-Echo runtime missing".into()))?;
-        if !runtime.is_absolute() || runtime==Path::new("/"){return Err(AppError::Invalid("invalid Index-Echo runtime".into()))}
+        let runtime = std::env::var_os("VIDEOROLL_V2_INDEX_ECHO_RUNTIME")
+            .map(PathBuf::from)
+            .ok_or_else(|| AppError::Unavailable("Index-Echo runtime missing".into()))?;
+        if !runtime.is_absolute() || runtime == Path::new("/") {
+            return Err(AppError::Invalid("invalid Index-Echo runtime".into()));
+        }
         tokio::fs::create_dir_all(&runtime).await?;
-        let control=OpenOptions::new().create(true).read(true).write(true).truncate(false)
+        let control = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(runtime.join(".videoroll-index-echo-control.lock"))?;
         use std::os::fd::AsRawFd;
-        if unsafe{libc::flock(control.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{
-            return Err(AppError::Conflict("Index-Echo service control is busy".into()))
+        if unsafe { libc::flock(control.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(AppError::Conflict(
+                "Index-Echo service control is busy".into(),
+            ));
         }
-        let switching=if let Some(model)=body.model.as_deref(){
-            let revision=crate::media::dubbing::echo_model_revision(model)
-                .ok_or_else(||AppError::Invalid("invalid Index-Echo model".into()))?;
-            let path=PathBuf::from("/4t/ai-models").join(format!("Index-Echo-S2ST-{model}"));
-            if !path.join("modeling_dubbing.py").is_file() || !path.join("config.json").is_file()
-                || !path.join("stlm_llm").is_dir() || !path.join("stlm_ckpt").is_dir()
+        let switching = if let Some(model) = body.model.as_deref() {
+            let revision = crate::media::dubbing::echo_model_revision(model)
+                .ok_or_else(|| AppError::Invalid("invalid Index-Echo model".into()))?;
+            let path = PathBuf::from("/4t/ai-models").join(format!("Index-Echo-S2ST-{model}"));
+            if !path.join("modeling_dubbing.py").is_file()
+                || !path.join("config.json").is_file()
+                || !path.join("stlm_llm").is_dir()
+                || !path.join("stlm_ckpt").is_dir()
                 || !path.join("cosyvoice3").is_dir()
-                || (model=="9B" && !path.join("SHA256SUMS.txt").is_file()){
-                return Err(AppError::Conflict("selected Index-Echo export not installed".into()))
+                || (model == "9B" && !path.join("SHA256SUMS.txt").is_file())
+            {
+                return Err(AppError::Conflict(
+                    "selected Index-Echo export not installed".into(),
+                ));
             }
-            crate::media::dubbing::echo_revision()?!=revision
-        }else{false};
-        let mut tx=state.db.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))").execute(&mut *tx).await?;
+            crate::media::dubbing::echo_revision()? != revision
+        } else {
+            false
+        };
+        let mut tx = state.db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
+            .execute(&mut *tx)
+            .await?;
         let active:i64=sqlx::query_scalar("SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-v2' AND stage='dubbing' AND status IN('running','processing','awaiting')").fetch_one(&mut *tx).await?;
         let claimed:i64=sqlx::query_scalar("SELECT count(*) FROM vr2_jobs WHERE stage='dubbing' AND (state IN ('running','awaiting') OR ($1 AND state='pending' AND attempts>0))")
             .bind(switching).fetch_one(&mut *tx).await?;
-        if (!body.enabled||body.restart||switching) && (active>0||claimed>0){
-            return Err(AppError::Conflict("配音任务正在执行或存在待恢复任务，禁止停止、重启或切换模型".into()))
+        if (!body.enabled || body.restart || switching) && (active > 0 || claimed > 0) {
+            return Err(AppError::Conflict(
+                "配音任务正在执行或存在待恢复任务，禁止停止、重启或切换模型".into(),
+            ));
         }
         // Close admission before changing a process. An interrupted request
         // leaves queued jobs waiting, never consuming attempts against a stopped model.
@@ -524,35 +815,57 @@ async fn configure_native(
         // A restart must stop the old listener before publishing a new
         // starting generation: otherwise an old health response could
         // re-open admission while systemd is about to stop the process.
-        let verbs=if body.restart||switching{vec!["stop","start"]}else if body.enabled{vec!["start"]}else{vec!["stop"]};
-        for verb in verbs{
-            if verb=="start" && switching{
-                let selected=body.model.as_deref().expect("validated model");
-                let tmp=runtime.join(format!(".model-selection-{}",uuid::Uuid::new_v4()));
-                tokio::fs::write(&tmp,selected).await?;
+        let verbs = if body.restart || switching {
+            vec!["stop", "start"]
+        } else if body.enabled {
+            vec!["start"]
+        } else {
+            vec!["stop"]
+        };
+        for verb in verbs {
+            if verb == "start" && switching {
+                let selected = body.model.as_deref().expect("validated model");
+                let tmp = runtime.join(format!(".model-selection-{}", uuid::Uuid::new_v4()));
+                tokio::fs::write(&tmp, selected).await?;
                 tokio::fs::File::open(&tmp).await?.sync_all().await?;
-                tokio::fs::rename(&tmp,runtime.join("model-selection")).await?;
+                tokio::fs::rename(&tmp, runtime.join("model-selection")).await?;
                 tokio::fs::File::open(&runtime).await?.sync_all().await?;
             }
-            let mut command=Command::new("/usr/bin/systemctl");
+            let mut command = Command::new("/usr/bin/systemctl");
             command.arg("--no-ask-password");
-            if verb=="start"{command.arg("--no-block");}
-            let output=tokio::time::timeout(Duration::from_secs(100),command
-                .args([verb,ECHO_UNIT]).kill_on_drop(true).output()).await
-                .map_err(|_|AppError::Unavailable("Index-Echo systemd control timed out".into()))??;
-            if !output.status.success(){
-                return Err(AppError::Unavailable(format!("Index-Echo systemd control rejected: {}",String::from_utf8_lossy(&output.stderr).chars().take(300).collect::<String>())))
+            if verb == "start" {
+                command.arg("--no-block");
+            }
+            let output = tokio::time::timeout(
+                Duration::from_secs(100),
+                command.args([verb, ECHO_UNIT]).kill_on_drop(true).output(),
+            )
+            .await
+            .map_err(|_| AppError::Unavailable("Index-Echo systemd control timed out".into()))??;
+            if !output.status.success() {
+                return Err(AppError::Unavailable(format!(
+                    "Index-Echo systemd control rejected: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                        .chars()
+                        .take(300)
+                        .collect::<String>()
+                )));
             }
         }
-        if body.enabled{
+        if body.enabled {
             sqlx::query("UPDATE app_settings SET value_json=$2,updated_at=now() WHERE key=$1")
-                .bind(ECHO_GATE).bind(json!({"state":"starting","generation":uuid::Uuid::new_v4()})).execute(&state.db.pool).await?;
+                .bind(ECHO_GATE)
+                .bind(json!({"state":"starting","generation":uuid::Uuid::new_v4()}))
+                .execute(&state.db.pool)
+                .await?;
         }
         drop(control);
-        return Ok(Json(status(&state).await?))
+        return Ok(Json(status(&state).await?));
     }
-    if body.model.is_some(){
-        return Err(AppError::Invalid("model selection requires Index-Echo".into()))
+    if body.model.is_some() {
+        return Err(AppError::Invalid(
+            "model selection requires Index-Echo".into(),
+        ));
     }
     let runtime = runtime_path(&state);
     // Python uses flock on this exact same file. The file guard is held
@@ -573,10 +886,16 @@ async fn configure_native(
     let original = control_config(&runtime);
     let old_resident = original.get("resident").and_then(Value::as_bool) == Some(true);
     let requested_resident = body.resident.unwrap_or(old_resident) && body.enabled;
-    if body.enabled && !installed(&state, &runtime) {
-        return Err(AppError::Conflict(
-            "YouDub VoxCPM2 runtime/model is not ready".into(),
-        ));
+    let provider = original["tts_provider"].as_str().unwrap_or("voxcpm2");
+    let provider_ready = if provider == "moss-tts" {
+        moss_installed(&state, &runtime)
+    } else {
+        installed(&state, &runtime)
+    };
+    if body.enabled && !provider_ready {
+        return Err(AppError::Conflict(format!(
+            "YouDub {provider} runtime/model is not ready"
+        )));
     }
     if (!body.enabled || requested_resident != old_resident) && active_jobs(&state).await? > 0 {
         return Err(AppError::Conflict(
@@ -586,7 +905,7 @@ async fn configure_native(
     }
     let mut started = false;
     if requested_resident {
-        started = start_resident(&state, &runtime).await?;
+        started = start_resident(&state, &runtime, Some(provider)).await?;
     } else {
         let source = bridge_path(&state);
         let bridge = fs::canonicalize(&source).unwrap_or(source);
@@ -606,35 +925,198 @@ async fn configure_native(
     Ok(Json(status(&state).await?))
 }
 #[derive(Debug, Deserialize)]
+struct ProviderControl {
+    provider: String,
+}
+async fn configure_provider(
+    State(state): State<AppState>,
+    Json(body): Json<ProviderControl>,
+) -> AppResult<Json<Value>> {
+    if crate::media::dubbing::echo_selected() {
+        return Err(AppError::Invalid(
+            "YouDub TTS provider selection is unavailable while Index-Echo is selected".into(),
+        ));
+    }
+    if !matches!(body.provider.as_str(), "voxcpm2" | "moss-tts") {
+        return Err(AppError::Invalid(
+            "provider must be voxcpm2 or moss-tts".into(),
+        ));
+    }
+    let runtime = runtime_path(&state);
+    let root = runtime.clone();
+    let guard = tokio::task::spawn_blocking(move || {
+        checked_runtime(&root)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(root.join(".videoroll-control.lock"))?;
+        file.lock()?;
+        Ok::<_, AppError>(file)
+    })
+    .await
+    .map_err(|e| AppError::Unavailable(format!("YouDub provider lock failed: {e}")))??;
+    // Read the selected provider only after taking the same lock used by
+    // resident toggles and batch updates; otherwise a stale read can restart
+    // the wrong model or leave the resident process on the previous provider.
+    let original = control_config(&runtime);
+    let old_provider = original["tts_provider"]
+        .as_str()
+        .unwrap_or("voxcpm2")
+        .to_owned();
+    if old_provider == body.provider {
+        drop(guard);
+        return Ok(Json(status(&state).await?));
+    }
+    let ready = if body.provider == "moss-tts" {
+        moss_installed(&state, &runtime)
+    } else {
+        installed(&state, &runtime)
+    };
+    if !ready {
+        return Err(AppError::Conflict(format!(
+            "{} model/runtime is not installed",
+            body.provider
+        )));
+    }
+    if active_jobs(&state).await? > 0 {
+        return Err(AppError::Conflict(
+            "queued/running dubbing jobs must finish before switching TTS provider".into(),
+        ));
+    }
+    let was_resident =
+        original["enabled"].as_bool() == Some(true) && original["resident"].as_bool() == Some(true);
+    let bridge_source = bridge_path(&state);
+    let bridge = fs::canonicalize(&bridge_source).unwrap_or(bridge_source);
+    if was_resident {
+        stop_resident(&runtime, &bridge).await?;
+    }
+    let mut updated = original.clone();
+    if !updated.is_object() {
+        updated = json!({});
+    }
+    updated["tts_provider"] = json!(body.provider);
+    if let Err(error) = persist_control(&runtime, &updated) {
+        if was_resident {
+            let _ = start_resident(&state, &runtime, Some(&old_provider)).await;
+        }
+        return Err(error);
+    }
+    if was_resident {
+        if let Err(error) = start_resident(&state, &runtime, Some(&body.provider)).await {
+            let _ = persist_control(&runtime, &original);
+            let _ = start_resident(&state, &runtime, Some(&old_provider)).await;
+            return Err(error);
+        }
+    }
+    drop(guard);
+    Ok(Json(status(&state).await?))
+}
+
+#[derive(Debug, Deserialize)]
 struct BatchControl {
     tts_auto_batch: bool,
     tts_batch_size: usize,
 }
-async fn configure_batch(State(state): State<AppState>, Json(body): Json<BatchControl>) -> AppResult<Json<Value>> {
+async fn configure_batch(
+    State(state): State<AppState>,
+    Json(body): Json<BatchControl>,
+) -> AppResult<Json<Value>> {
     if !(1..=32).contains(&body.tts_batch_size) {
         return Err(AppError::Invalid("VoxCPM2 batch size must be 1–32".into()));
     }
-    if crate::media::dubbing::echo_selected(){
+    if crate::media::dubbing::echo_selected() {
         return Err(AppError::Invalid("batch settings require VoxCPM2".into()));
     }
-    let runtime=runtime_path(&state);
-    let root=runtime.clone();
+    let runtime = runtime_path(&state);
+    let root = runtime.clone();
     tokio::task::spawn_blocking(move || {
         checked_runtime(&root)?;
-        let lock=OpenOptions::new().create(true).read(true).write(true).open(root.join(".videoroll-control.lock"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(root.join(".videoroll-control.lock"))?;
         lock.lock()?;
-        let mut config=control_config(&root);
-        if !config.is_object(){config=json!({});}
-        config["tts_auto_batch"]=json!(body.tts_auto_batch);
-        config["tts_batch_size"]=json!(body.tts_batch_size);
-        persist_control(&root,&config)
-    }).await.map_err(|e| AppError::Unavailable(format!("YouDub batch settings lock failed: {e}")))??;
+        let mut config = control_config(&root);
+        if !config.is_object() {
+            config = json!({});
+        }
+        config["tts_auto_batch"] = json!(body.tts_auto_batch);
+        config["tts_batch_size"] = json!(body.tts_batch_size);
+        persist_control(&root, &config)
+    })
+    .await
+    .map_err(|e| AppError::Unavailable(format!("YouDub batch settings lock failed: {e}")))??;
+    Ok(Json(status(&state).await?))
+}
+#[derive(Debug, Deserialize)]
+struct MossBatchControl {
+    moss_auto_batch: bool,
+    moss_batch_size: usize,
+    #[serde(default)]
+    moss_idle_seconds: Option<u64>,
+}
+async fn configure_moss_batch(
+    State(state): State<AppState>,
+    Json(body): Json<MossBatchControl>,
+) -> AppResult<Json<Value>> {
+    if !(1..=32).contains(&body.moss_batch_size) {
+        return Err(AppError::Invalid("MOSS batch size must be 1–32".into()));
+    }
+    if body
+        .moss_idle_seconds
+        .is_some_and(|n| !(15..=600).contains(&n))
+    {
+        return Err(AppError::Invalid(
+            "MOSS idle timeout must be 15–600 seconds".into(),
+        ));
+    }
+    if crate::media::dubbing::echo_selected() {
+        return Err(AppError::Invalid(
+            "MOSS batch settings require the YouDub backend".into(),
+        ));
+    }
+    let runtime = runtime_path(&state);
+    let root = runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        checked_runtime(&root)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(root.join(".videoroll-control.lock"))?;
+        lock.lock()?;
+        let mut config = control_config(&root);
+        if !config.is_object() {
+            config = json!({});
+        }
+        config["moss_auto_batch"] = json!(body.moss_auto_batch);
+        config["moss_batch_size"] = json!(body.moss_batch_size);
+        if let Some(seconds) = body.moss_idle_seconds {
+            config["moss_idle_seconds"] = json!(seconds);
+        }
+        persist_control(&root, &config)
+    })
+    .await
+    .map_err(|e| AppError::Unavailable(format!("MOSS batch settings lock failed: {e}")))??;
     Ok(Json(status(&state).await?))
 }
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/settings/dubbing", get(get_settings))
-        .route("/settings/dubbing/batch", axum::routing::put(configure_batch))
+        .route(
+            "/settings/dubbing/batch",
+            axum::routing::put(configure_batch),
+        )
+        .route(
+            "/settings/dubbing/moss-batch",
+            axum::routing::put(configure_moss_batch),
+        )
+        .route(
+            "/settings/dubbing/provider",
+            axum::routing::put(configure_provider),
+        )
         .route(
             "/settings/dubbing/native",
             get(get_native).put(configure_native),
@@ -665,6 +1147,30 @@ mod tests {
             serde_json::from_value(json!({"enabled":false,"resident":true})).unwrap();
         assert!(!v.enabled);
         assert_eq!(v.resident, Some(true));
+    }
+    #[test]
+    fn resident_snapshot_matches_only_the_loaded_provider() {
+        let moss = ResidentSnapshot {
+            provider: Some("moss-tts".into()),
+            gpu_loaded: true,
+            idle_released: false,
+        };
+        assert!(moss.matches_provider("moss-tts"));
+        assert!(!moss.matches_provider("voxcpm2"));
+        let unknown = ResidentSnapshot {
+            provider: None,
+            gpu_loaded: true,
+            idle_released: false,
+        };
+        assert!(!unknown.matches_provider("moss-tts"));
+        let unloaded = ResidentSnapshot {
+            provider: Some("moss-tts".into()),
+            gpu_loaded: false,
+            idle_released: true,
+        };
+        assert!(!unloaded.matches_provider("moss-tts"));
+        assert!(unloaded.ready_for_provider("moss-tts"));
+        assert!(!unloaded.ready_for_provider("voxcpm2"));
     }
     #[test]
     fn original_control_rejects_missing_or_nonboolean_enabled() {

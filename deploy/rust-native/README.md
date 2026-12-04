@@ -35,9 +35,46 @@ Rust 通过 `VIDEOROLL_V2_YT_DLP` 直接调用，不依赖旧 Python 虚拟环�
 Python/Playwright 浏览器引擎，账号检查、登录、任务执行控制与持久
 投递由 Rust 管理；启用前独立配置 CLI、X11/noVNC/websockify 和 cookie
 目录，仍使用 scoped grant 的 auth_request。保留 YouDub 的 Python
-模型运行时、桥接、VoxCPM2/Demucs，准备完整上游子模块及模型依赖，
+模型运行时、桥接、VoxCPM2/MOSS-TTS/Demucs，准备完整上游子模块及模型依赖，
 不与活跃旧 runtime 共用。保留 ffplayout 服务，原 loopback 8787
 反代与媒体导入路径。无需强制将第三方模型/浏览器引擎改写为 Rust。
+
+## 可选 MOSS-TTS-v1.5 配音 Provider
+
+YouDub 的 ASR、Demucs、人声参考切分、音频对齐/混音和视频合成流程保持不变；
+TTS 可在 VoxCPM2 与 MOSS-TTS-v1.5（8B）之间切换。
+MOSS 权重默认位于 /DATA/videoroll-moss-ab-20261203/models/MOSS-TTS-v1.5，
+Audio Tokenizer 默认位于 /DATA/videoroll-moss-ab-20261203/models/MOSS-Audio-Tokenizer；
+可通过 MOSS_TTS_MODEL_DIR 与 MOSS_TTS_CODEC_DIR 覆盖。
+启动前必须核对配置、索引文件及全部权重分片；不完整时 Provider 不可选。
+
+设置页通过 PUT /api/v1/settings/dubbing/provider 切换，
+请求体为 {"provider":"voxcpm2"} 或 {"provider":"moss-tts"}。有排队或执行中的配音任务时拒绝切换。
+新任务把 Provider 和模型指纹写入 YouDub source pin；历史任务按原 pin 恢复，
+旧版未带 Provider 的 pin 继续使用 VoxCPM2，不会因全局设置变化而换模型。
+任务详情页沿用设置页当前 Provider，重试时读取原 pin。
+
+MOSS 默认 Batch 16（V100 实测）；可在设置页调整 1–32。
+按预计语音长度分桶，参考音频按 SHA256 缓存（上限 256 MiB），OOM 时递归二分缩批，
+单条失败独立重试，生成文件原子写入；恢复时跳过有效且非静音的片段。
+MOSS 默认 Batch 16，保留 VoxCPM2 默认 Batch 32。V100 隔离基准（2026-12-04，
+三条参考语音重复构造批次，解码每组四条）：Batch 8/16/32 综合吞吐分别为
+2.16/4.05/4.75 倍实时，峰值 PyTorch 保留显存为 24.58/24.58/27.14 GiB。
+Batch 16 为默认值，Batch 32 仅建议独占显卡时选用；保留已有显式配置。
+MOSS 可通过 MOSS_TTS_FP16_CACHE_DIR 指定离线派生 FP16 checkpoint；默认
+/ISSD/videoroll-model-cache/moss-tts-v1.5-fp16。moss_fp16_cache.py 负责构建，
+校验源文件身份、派生文件及转换后的数值，原模型不变。缓存无效时回退原权重；
+MOSS_TTS_FP16_CACHE=0 可禁用。服务运行时不创建或更新缓存。
+
+MOSS 8B 使用 FP16。冷加载前要求至少 24,000 MiB 可用显存；
+驻留模型执行时至少保留 5,000 MiB 可用显存。MOSS TTS 使用 GPU 独占协作锁，
+等待正在执行的 CUDA ASR/Demucs 计算结束后再推理。Demucs 与 MOSS 还持有
+整个显存分配生命周期的互斥锁；Demucs 可请求空闲 MOSS 释放权重。默认按需加载，
+显式开启驻留时默认空闲 60 秒释放 GPU 权重（可配置 15–600 秒），保留 CPU
+Processor/Tokenizer/参考编码缓存。已验证 ASR 与 MOSS 驻留共存及 Demucs
+等待、释放、执行和再次加载；Batch 32 不承诺与 ASR 同时驻留。
+Hugging Face 自定义模块缓存放在 runtime 的 .hf-modules，避免复用 root-owned
+用户缓存。上线后仍需通过真实任务验证 ASR、Demucs、MOSS 和 VAAPI 渲染的整体调度。
 
 ## 构建与组装
 
@@ -75,6 +112,19 @@ systemd preflight 检查已知旧业务 unit、路径权限、执行文件，
 不要以 --startup 替代首次切换验收。无法自动探测所有手工启动、
 容器或远程旧消费者。回滚前需停止 Rust 并核对外部副作用，依据验证过的
 数据库恢复/逆向切换方案操作，不能直接启动旧队列导致重复投稿。
+
+## NVIDIA CUDA 启动与异常恢复
+
+NVIDIA 主机使用 `nvidia-device-preinit.sh` 和
+`systemd/nvidia-device-preinit.service`。将脚本安装到
+`/usr/local/libexec/videoroll/nvidia-device-preinit.sh`（0755），unit 安装到
+`/etc/systemd/system/nvidia-device-preinit.service`（0644），执行 daemon-reload
+并 enable。初始化显式加载 UVM，循环创建并检查设备节点与 NVML 查询，
+不重置 GPU；启动顺序位于显示管理器及 Rust Worker 前。非 NVIDIA 主机不安装此可选 unit。
+CUDA ASR 在有语音的窗口内、GPU 锁前后进行就绪检测，设备暂不可用或显存
+暂不足时返回 `cuda_gpu_not_ready`。Rust 保留任务与已有断点、退还该次
+领取的尝试计数，延迟 60 秒重新调度，不累计全局同类错误暂停样本。
+其他模型错误仍按原重试和自动暂停策略处理。
 
 ## 验证
 

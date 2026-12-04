@@ -26,7 +26,7 @@ const LABELS: Record<string, string> = {
 const STAGE_LABELS: Record<string, string> = {
   download: "读取视频", separate: "Demucs 分离声音", asr: "检查字幕",
   asr_fix: "校正原文", translate: "加载中文翻译",
-  split_audio: "参考声音切分", tts: "VoxCPM2 语音合成",
+  split_audio: "参考声音切分", tts: "TTS 语音合成",
   merge_audio: "原生音频对齐 / 混音", merge_video: "MP4 视频合成",
 };
 
@@ -61,7 +61,7 @@ export function TaskDetailDubbing({
     subtitles[0]?.id ?? "";
   const latest = jobs[0];
   const active = jobs.some((job) => ACTIVE.has(job.status));
-  const ready = statusError === null && status?.native.engine === "youdub:voxcpm2" && status.native.accepting_jobs && status.worker.state === "active";
+  const ready = statusError === null && status !== null && ["youdub:voxcpm2", "youdub:moss-tts"].includes(status.native.engine ?? "") && status.native.accepting_jobs && status.worker.state === "active";
   const canSubmit = Boolean(ready && selectedSubtitle && rawVideos.length === 1 &&
     !active && !busy && task?.status !== "CANCELED");
 
@@ -78,7 +78,7 @@ export function TaskDetailDubbing({
     if (!statusRequest.current) {
       statusRequest.current = true;
       pending.push(fetchJson<EngineStatus>(orchestratorUrl("/settings/dubbing")).then(engine => {
-        if (engine.native.engine !== "youdub:voxcpm2") {
+        if (!["youdub:voxcpm2", "youdub:moss-tts"].includes(engine.native.engine ?? "")) {
           setStatus(null);
           setStatusError("当前后端不是 YouDub，已禁用新配音操作。");
         } else {
@@ -104,7 +104,7 @@ export function TaskDetailDubbing({
         subtitle_job_id: selectedSubtitle,
         subtitle_video_key: rawVideos[0].storage_key,
         operation_key: createYouDubOperationKey(),
-        model_path: "youdub:voxcpm2",
+        model_path: status?.native.engine ?? "youdub:voxcpm2",
         voice: "reference",
         preview_only: false,
       });
@@ -136,8 +136,9 @@ export function TaskDetailDubbing({
   }
 
   const drawJob = (job: DubbingJob) => {
-    const native = job.output.engine === "youdub" || job.request.model_path === "youdub:voxcpm2";
-    const label = native ? "YouDub · VoxCPM2" : "历史配音记录（只读）";
+    const native = job.output.engine === "youdub" || ["youdub:voxcpm2", "youdub:moss-tts"].includes(job.request.model_path ?? "");
+    const modelLabel = job.request.model_path === "youdub:moss-tts" ? "MOSS 8B" : "VoxCPM2";
+    const label = native ? `YouDub · ${modelLabel}` : "历史配音记录（只读）";
     const audio = (assets ?? []).find((asset) => asset.storage_key === job.output.audio_key);
     const video = (assets ?? []).find((asset) => asset.storage_key === job.output.video_key);
     return <div key={job.id} className="rounded border p-3 space-y-2">
@@ -179,12 +180,12 @@ export function TaskDetailDubbing({
   return <section className="space-y-4 rounded border border-slate-200 bg-white p-4 text-slate-900 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100">
     <div className="flex items-center justify-between gap-3">
       <div>
-        <h3 className="font-semibold text-lg">YouDub · VoxCPM2 中文配音</h3>
-        <p className="text-sm text-slate-600">使用 P1 中文译稿、Demucs 人声分离、VoxCPM2 音色克隆与全局对齐。</p>
+        <h3 className="font-semibold text-lg">YouDub · {status?.native.model ?? "VoxCPM2"} 中文配音</h3>
+        <p className="text-sm text-slate-600">使用 P1 中文译稿、Demucs 人声分离、当前选定 TTS 模型与全局对齐。</p>
       </div>
       <Link to="/settings/dubbing" className="text-sm text-sky-700 underline">引擎管理</Link>
     </div>
-    <p className="text-sm">模型：{!status ? "未知" : status.native.installed ? "VoxCPM2" : "尚未安装"} ·
+    <p className="text-sm">模型：{!status ? "未知" : status.native.installed ? (status.native.model ?? "VoxCPM2") : "尚未安装"} ·
       控制：{!status ? "未知" : status.native.enabled ? "已启用" : "未启用"} ·
       Worker：{!status ? "未知" : status.worker.state === "active" ? "运行中" : "未运行"}</p>
     <div className="grid gap-3 md:grid-cols-2">

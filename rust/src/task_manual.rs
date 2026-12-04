@@ -36,9 +36,9 @@ pub(crate) struct SubtitleAction {
     #[serde(default)]
     video_preset: Option<String>,
     #[serde(default)]
-    primary_font_scale_percent:Option<u32>,
+    primary_font_scale_percent: Option<u32>,
     #[serde(default)]
-    secondary_font_scale_percent:Option<u32>,
+    secondary_font_scale_percent: Option<u32>,
     #[serde(default)]
     asr_engine: Option<String>,
     #[serde(default)]
@@ -90,8 +90,13 @@ pub(crate) fn subtitle_config(request: SubtitleAction) -> AppResult<Value> {
             "translation batch size must be 1..50".into(),
         ));
     }
-    if request.translate_parallelism.is_some_and(|n| !(1..=8).contains(&n)) {
-        return Err(AppError::Invalid("translation parallelism must be 1..8".into()));
+    if request
+        .translate_parallelism
+        .is_some_and(|n| !(1..=8).contains(&n))
+    {
+        return Err(AppError::Invalid(
+            "translation parallelism must be 1..8".into(),
+        ));
     }
     // Local inference may be explicitly selected. Other engine-specific
     // selectors stay rejected until their request semantics are migrated.
@@ -121,8 +126,18 @@ pub(crate) fn subtitle_config(request: SubtitleAction) -> AppResult<Value> {
             "only srt and ass subtitle formats supported by V2".into(),
         ));
     }
-    for value in [request.primary_font_scale_percent,request.secondary_font_scale_percent].into_iter().flatten(){
-        if !(25..=300).contains(&value){return Err(AppError::Invalid("subtitle font scales must be 25..300".into()))}
+    for value in [
+        request.primary_font_scale_percent,
+        request.secondary_font_scale_percent,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !(25..=300).contains(&value) {
+            return Err(AppError::Invalid(
+                "subtitle font scales must be 25..300".into(),
+            ));
+        }
     }
     let mut subtitle = json!({});
     if request.prefer_youtube_subtitles.is_some() || request.youtube_subtitle_mode.is_some() {
@@ -148,7 +163,11 @@ pub(crate) fn subtitle_config(request: SubtitleAction) -> AppResult<Value> {
         "translate_batch_size",
         request.translate_batch_size
     );
-    put!(subtitle, "translate_parallelism", request.translate_parallelism);
+    put!(
+        subtitle,
+        "translate_parallelism",
+        request.translate_parallelism
+    );
     put!(
         subtitle,
         "translate_enable_summary",
@@ -176,8 +195,16 @@ pub(crate) fn subtitle_config(request: SubtitleAction) -> AppResult<Value> {
     put!(render, "use_intel_gpu", request.use_intel_gpu);
     put!(render, "video_crf", request.video_crf);
     put!(render, "video_preset", request.video_preset);
-    put!(render,"primary_font_scale_percent",request.primary_font_scale_percent);
-    put!(render,"secondary_font_scale_percent",request.secondary_font_scale_percent);
+    put!(
+        render,
+        "primary_font_scale_percent",
+        request.primary_font_scale_percent
+    );
+    put!(
+        render,
+        "secondary_font_scale_percent",
+        request.secondary_font_scale_percent
+    );
     if let Some(codec) = render["video_codec"].as_str()
         && !matches!(codec, "h264" | "av1")
     {
@@ -334,7 +361,7 @@ async fn manual_publish(
             "manual native Bilibili publishing is not enabled on this isolated V2 host".into(),
         ));
     }
-    let saved = crate::publish_meta::saved(&state.db,&state.storage,id).await?;
+    let saved = crate::publish_meta::saved(&state.db, &state.storage, id).await?;
     let meta = if let Some(provided) = payload.meta {
         let provided = crate::publish_meta::normalized(provided)?;
         if let Some(ref existing) = saved
@@ -616,21 +643,30 @@ async fn resume_recent(
     let mut failed = 0;
     for row in &rows {
         let id: Uuid = row.try_get("id")?;
-        let answer=match resume_recent_one(&state,row).await {
-            Ok((flow,stage))=>{
-                let job:Uuid=sqlx::query_scalar("SELECT id FROM vr2_jobs WHERE workflow_id=$1 AND stage=$2")
-                    .bind(flow.id).bind(stage.as_str()).fetch_one(&state.db.pool).await?;
-                resumed+=1;
+        let answer = match resume_recent_one(&state, row).await {
+            Ok((flow, stage)) => {
+                let job: Uuid =
+                    sqlx::query_scalar("SELECT id FROM vr2_jobs WHERE workflow_id=$1 AND stage=$2")
+                        .bind(flow.id)
+                        .bind(stage.as_str())
+                        .fetch_one(&state.db.pool)
+                        .await?;
+                resumed += 1;
                 json!({"task_id":id,"job_id":job,"status":"queued","detail":stage.as_str()})
             }
-            Err(err @ (AppError::Conflict(_) | AppError::Invalid(_) | AppError::NotFound(_) | AppError::Forbidden(_)))=>{
-                skipped+=1;
+            Err(
+                err @ (AppError::Conflict(_)
+                | AppError::Invalid(_)
+                | AppError::NotFound(_)
+                | AppError::Forbidden(_)),
+            ) => {
+                skipped += 1;
                 // These errors are fixed admission/precondition reasons.
                 tracing::debug!(task_id=%id,"V2 bulk recovery deferred");
                 json!({"task_id":id,"job_id":null,"status":"skipped","detail":err.to_string()})
             }
-            Err(_)=>{
-                failed+=1;
+            Err(_) => {
+                failed += 1;
                 tracing::warn!(task_id=%id,"V2 bulk recovery encountered an internal error");
                 json!({"task_id":id,"job_id":null,"status":"error","detail":"recovery admission failed"})
             }
@@ -644,92 +680,159 @@ async fn resume_recent(
     ))
 }
 /// Resume the original task, never create a second Task for the same source.
-async fn resume_recent_one(state:&AppState,row:&sqlx::postgres::PgRow)->AppResult<(WorkflowInfo,Stage)>{
-    let task:Uuid=row.try_get("id")?;
-    if row.try_get::<String,_>("license")?=="unknown" {
-        return Err(AppError::Conflict("source_license=unknown; add proof before auto publish".into()))
+async fn resume_recent_one(
+    state: &AppState,
+    row: &sqlx::postgres::PgRow,
+) -> AppResult<(WorkflowInfo, Stage)> {
+    let task: Uuid = row.try_get("id")?;
+    if row.try_get::<String, _>("license")? == "unknown" {
+        return Err(AppError::Conflict(
+            "source_license=unknown; add proof before auto publish".into(),
+        ));
     }
-    let native:Option<Uuid>=row.try_get("native_job")?;
-    let mut guard=crate::scheduler::BulkResumeGuard{
-        updated_at:row.try_get("updated_at")?,native_job:native,subtitle_job:None,raw_key:None,
+    let native: Option<Uuid> = row.try_get("native_job")?;
+    let mut guard = crate::scheduler::BulkResumeGuard {
+        updated_at: row.try_get("updated_at")?,
+        native_job: native,
+        subtitle_job: None,
+        raw_key: None,
     };
-    let (stage,changes)=if native.is_some(){
-        let name:Option<String>=row.try_get("stage")?;
-        let stage=name.as_deref().and_then(Stage::from_name)
-            .filter(|s|!matches!(s,Stage::Publish|Stage::Cleanup))
-            .ok_or_else(||AppError::Conflict("only failed, reversible V2 stages can be resumed".into()))?;
-        if row.try_get::<Option<String>,_>("state")?.as_deref()!=Some("failed"){
-            return Err(AppError::Conflict("latest native operation is not failed".into()))
+    let (stage, changes) = if native.is_some() {
+        let name: Option<String> = row.try_get("stage")?;
+        let stage = name
+            .as_deref()
+            .and_then(Stage::from_name)
+            .filter(|s| !matches!(s, Stage::Publish | Stage::Cleanup))
+            .ok_or_else(|| {
+                AppError::Conflict("only failed, reversible V2 stages can be resumed".into())
+            })?;
+        if row.try_get::<Option<String>, _>("state")?.as_deref() != Some("failed") {
+            return Err(AppError::Conflict(
+                "latest native operation is not failed".into(),
+            ));
         }
-        (stage,json!({}))
-    }else{
+        (stage, json!({}))
+    } else {
         // Historical tasks are already explicitly adopted, never adopt them
         // implicitly on a user list action. Prefer the latest original request.
         let old:Option<(Uuid,Value)>=sqlx::query_as("SELECT id,request_json FROM subtitle_jobs WHERE task_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1")
             .bind(task).fetch_optional(&state.db.pool).await?;
-        let raw=crate::media::ffmpeg::latest_asset_key(&state.db,task,"video_raw").await?;
-        guard.subtitle_job=old.clone();
-        guard.raw_key=raw.clone();
-        let mut changes=json!({"auto_publish":false,"auto_publish_platforms":[],"auto_dub_p2":false,"historical_adoption":true});
-        let stage=if let Some((old_id,mut request))=old{
-            if request.as_object().is_none_or(|o|o.is_empty()){
-                return Err(AppError::Conflict("subtitle job request is empty".into()))
+        let raw = crate::media::ffmpeg::latest_asset_key(&state.db, task, "video_raw").await?;
+        guard.subtitle_job = old.clone();
+        guard.raw_key = raw.clone();
+        let mut changes = json!({"auto_publish":false,"auto_publish_platforms":[],"auto_dub_p2":false,"historical_adoption":true});
+        let stage = if let Some((old_id, mut request)) = old {
+            if request.as_object().is_none_or(|o| o.is_empty()) {
+                return Err(AppError::Conflict("subtitle job request is empty".into()));
             }
-            let key=raw.as_deref().ok_or_else(||AppError::Conflict("saved subtitle input is no longer available; restore source media first".into()))?;
+            let key = raw.as_deref().ok_or_else(|| {
+                AppError::Conflict(
+                    "saved subtitle input is no longer available; restore source media first"
+                        .into(),
+                )
+            })?;
             // Do not silently substitute a different input into old checkpoints.
-            if request["input"]["key"].as_str()!=Some(key){
-                return Err(AppError::Conflict("saved subtitle input differs from current raw asset; verify before retrying".into()))
+            if request["input"]["key"].as_str() != Some(key) {
+                return Err(AppError::Conflict(
+                    "saved subtitle input differs from current raw asset; verify before retrying"
+                        .into(),
+                ));
             }
-            crate::subtitle_resume_v1::asset_digest(&state.db,&state.storage,task,"video_raw",key).await?;
-            request["task_id"]=json!(task);
-            request["resume"]=json!(true);
+            crate::subtitle_resume_v1::asset_digest(
+                &state.db,
+                &state.storage,
+                task,
+                "video_raw",
+                key,
+            )
+            .await?;
+            request["task_id"] = json!(task);
+            request["resume"] = json!(true);
             request.as_object_mut().unwrap().remove("after_render");
-            if request.get("selective_retranslate").is_some_and(|v|v.as_object().is_some_and(|o|!o.is_empty())){
-                return Err(AppError::Conflict("selective historical retranslation needs explicit resume".into()))
+            if request
+                .get("selective_retranslate")
+                .is_some_and(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+            {
+                return Err(AppError::Conflict(
+                    "selective historical retranslation needs explicit resume".into(),
+                ));
             }
-            let (_,_,mut config)=crate::subtitle_jobs_create_v1::config(&request)?;
-            let automatic=request["runtime_profile"].as_bool().unwrap_or(false);
+            let (_, _, mut config) = crate::subtitle_jobs_create_v1::config(&request)?;
+            let automatic = request["runtime_profile"].as_bool().unwrap_or(false);
             if automatic {
-                config["subtitle"]=json!({"resume":true});
-                config["render"]=json!({});
+                config["subtitle"] = json!({"resume":true});
+                config["render"] = json!({});
             }
-            config["standalone_subtitle_runtime_profile"]=json!(automatic);
-            config["auto_publish"]=json!(false);
-            config["auto_publish_platforms"]=json!([]);
-            config["auto_dub_p2"]=json!(false);
-            config["historical_adoption"]=json!(true);
-            let plan=crate::subtitle_resume_v1::prepare(&state.db,&state.storage,task,key,
-                request["artifacts"]["source_segments_key"].as_str(),request["artifacts"]["final_subtitle_segments_key"].as_str()).await?;
-            if let Some(plan)=plan{
-                if plan.original_job!=old_id{return Err(AppError::Conflict("subtitle checkpoint belongs to an older request".into()))}
-                config["subtitle_resume_plan"]=json!(plan);
-            }else if crate::media::ffmpeg::latest_asset_key(&state.db,task,"subtitle_srt").await?.is_some(){
-                return Err(AppError::Conflict("existing subtitle lacks a verified resume checkpoint".into()))
+            config["standalone_subtitle_runtime_profile"] = json!(automatic);
+            config["auto_publish"] = json!(false);
+            config["auto_publish_platforms"] = json!([]);
+            config["auto_dub_p2"] = json!(false);
+            config["historical_adoption"] = json!(true);
+            let plan = crate::subtitle_resume_v1::prepare(
+                &state.db,
+                &state.storage,
+                task,
+                key,
+                request["artifacts"]["source_segments_key"].as_str(),
+                request["artifacts"]["final_subtitle_segments_key"].as_str(),
+            )
+            .await?;
+            if let Some(plan) = plan {
+                if plan.original_job != old_id {
+                    return Err(AppError::Conflict(
+                        "subtitle checkpoint belongs to an older request".into(),
+                    ));
+                }
+                config["subtitle_resume_plan"] = json!(plan);
+            } else if crate::media::ffmpeg::latest_asset_key(&state.db, task, "subtitle_srt")
+                .await?
+                .is_some()
+            {
+                return Err(AppError::Conflict(
+                    "existing subtitle lacks a verified resume checkpoint".into(),
+                ));
             }
-            changes=config;
+            changes = config;
             Stage::Subtitle
-        }else if row.try_get::<String,_>("source_type")?=="youtube"{
-            let url:Option<String>=row.try_get("source_url")?;
+        } else if row.try_get::<String, _>("source_type")? == "youtube" {
+            let url: Option<String> = row.try_get("source_url")?;
             crate::ingest::youtube_video_id(url.as_deref().unwrap_or_default())?;
-            changes["standalone_subtitle_runtime_profile"]=json!(true);
-            if let Some(key)=raw.as_deref(){
+            changes["standalone_subtitle_runtime_profile"] = json!(true);
+            if let Some(key) = raw.as_deref() {
                 // Reuse verified existing source instead of downloading over it.
-                crate::subtitle_resume_v1::asset_digest(&state.db,&state.storage,task,"video_raw",key).await?;
-                if crate::media::ffmpeg::latest_asset_key(&state.db,task,"subtitle_srt").await?.is_some(){
-                    return Err(AppError::Conflict("subtitle history is missing; verify existing SRT before restarting".into()))
+                crate::subtitle_resume_v1::asset_digest(
+                    &state.db,
+                    &state.storage,
+                    task,
+                    "video_raw",
+                    key,
+                )
+                .await?;
+                if crate::media::ffmpeg::latest_asset_key(&state.db, task, "subtitle_srt")
+                    .await?
+                    .is_some()
+                {
+                    return Err(AppError::Conflict(
+                        "subtitle history is missing; verify existing SRT before restarting".into(),
+                    ));
                 }
                 Stage::Subtitle
-            }else{Stage::Download}
-        }else{
-            return Err(AppError::Conflict("no subtitle job found to resume".into()))
+            } else {
+                Stage::Download
+            }
+        } else {
+            return Err(AppError::Conflict("no subtitle job found to resume".into()));
         };
-        (stage,changes)
+        (stage, changes)
     };
-    let flow=state.scheduler.restart_recent(task,stage,changes,guard).await?;
-    Ok((flow,stage))
+    let flow = state
+        .scheduler
+        .restart_recent(task, stage, changes, guard)
+        .await?;
+    Ok((flow, stage))
 }
-// The current Python service has already retired sentence rewriting, preview
-// and the old CosyVoice paths. Only native YouDub VoxCPM2 is supported here.
+// The current Python service has retired legacy preview/speech editing paths.
+// Native YouDub supports VoxCPM2 and the optional MOSS TTS provider.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DubbingPayload {
@@ -755,13 +858,14 @@ async fn manual_dubbing(
     Json(request): Json<DubbingPayload>,
 ) -> AppResult<Json<ManualJobResponse>> {
     read_task(&state.db, id).await?;
-    if !matches!(request.model_path.as_str(),"youdub:voxcpm2"|"index-echo:s2st")
-        || request.voice != "reference"
+    if !matches!(
+        request.model_path.as_str(),
+        "youdub:voxcpm2" | "youdub:moss-tts" | "index-echo:s2st"
+    ) || request.voice != "reference"
         || request.preview_only
     {
         return Err(AppError::Invalid(
-            "only configured full-video native dubbing without legacy previews is supported"
-                .into(),
+            "only configured full-video native dubbing without legacy previews is supported".into(),
         ));
     }
     if request.operation_key.trim().is_empty() || request.operation_key.len() > 255 {
@@ -770,11 +874,38 @@ async fn manual_dubbing(
         ));
     }
     if !crate::media::dubbing::configured(&state.config) {
-        return Err(AppError::Unavailable("native dubbing backend is not configured".into()));
+        return Err(AppError::Unavailable(
+            "native dubbing backend is not configured".into(),
+        ));
     }
-    if request.model_path=="index-echo:s2st" && !crate::media::dubbing::echo_selected(){
-        return Err(AppError::Conflict("Index-Echo is not the selected backend".into()));
+    if request.model_path == "index-echo:s2st" && !crate::media::dubbing::echo_selected() {
+        return Err(AppError::Conflict(
+            "Index-Echo is not the selected backend".into(),
+        ));
     }
+    if request.model_path.starts_with("youdub:") && crate::media::dubbing::echo_selected() {
+        return Err(AppError::Conflict(
+            "YouDub is not the selected backend".into(),
+        ));
+    }
+    let runtime = state
+        .config
+        .youdub_runtime
+        .clone()
+        .or_else(|| std::env::var_os("VIDEOROLL_YOUDUB_RUNTIME").map(std::path::PathBuf::from))
+        .unwrap_or_else(|| std::path::PathBuf::from("/DATA/youdub-runtime"));
+    if request.model_path == "youdub:moss-tts"
+        && !crate::youdub_control_v1::moss_installed(&state, &runtime)
+    {
+        return Err(AppError::Conflict(
+            "MOSS-TTS-v1.5 or its Audio Tokenizer is not installed".into(),
+        ));
+    }
+    let tts_provider = if request.model_path == "youdub:moss-tts" {
+        "moss-tts"
+    } else {
+        "voxcpm2"
+    };
     let subtitle_belongs: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
          WHERE j.id=$1 AND j.task_id=$2 AND j.stage='subtitle'
@@ -803,8 +934,16 @@ async fn manual_dubbing(
         ));
     }
     {
-        let mut tx=state.db.pool.begin().await?;
-        crate::storage::verify_original_read(&state.storage,&mut tx,id,"video_raw",&request.subtitle_video_key,false).await?;
+        let mut tx = state.db.pool.begin().await?;
+        crate::storage::verify_original_read(
+            &state.storage,
+            &mut tx,
+            id,
+            "video_raw",
+            &request.subtitle_video_key,
+            false,
+        )
+        .await?;
         tx.commit().await?;
     }
     let latest_raw = crate::media::ffmpeg::latest_asset_key(&state.db, id, "video_raw").await?;
@@ -835,10 +974,11 @@ async fn manual_dubbing(
                 "manual_dub_operation_key":request.operation_key,
                 "manual_dub_request":{
                     "subtitle_job_id":request.subtitle_job_id,
-                    "source_video_key":request.subtitle_video_key
+                    "source_video_key":request.subtitle_video_key,
+                    "model_path":request.model_path
                 },
                 "auto_dub_p2":true,
-                "dubbing":{"enabled":true},
+                "dubbing":{"enabled":true,"provider":tts_provider},
                 "auto_publish":false,"auto_publish_platforms":[]
             }),
         )
@@ -863,7 +1003,7 @@ async fn retry_dubbing(
     }
 
     let prior = sqlx::query(
-        "SELECT j.state,w.id AS workflow_id,j.result#>>'{quality_review,status}' AS quality_status FROM vr2_jobs j
+        "SELECT j.state,w.id AS workflow_id,w.configuration,j.result#>>'{quality_review,status}' AS quality_status FROM vr2_jobs j
          JOIN vr2_workflows w ON w.id=j.workflow_id
          WHERE j.id=$1 AND j.task_id=$2 AND j.stage='dubbing'",
     )
@@ -873,19 +1013,39 @@ async fn retry_dubbing(
     .await?
     .ok_or_else(|| AppError::NotFound("V2 YouDub stage job not found".into()))?;
     let state_name: String = prior.try_get("state")?;
-    let quality_status:Option<String>=prior.try_get("quality_status")?;
-    if state_name != "failed" && !(state_name=="succeeded" && quality_status.as_deref()==Some("needs_review")) {
+    let workflow_id: Uuid = prior.try_get("workflow_id")?;
+    let workflow_config: Value = prior.try_get("configuration")?;
+    let workflow_provider = workflow_config
+        .pointer("/dubbing/provider")
+        .or_else(|| workflow_config.pointer("/dubbing/tts_provider"))
+        .and_then(Value::as_str);
+    let quality_status: Option<String> = prior.try_get("quality_status")?;
+    if state_name != "failed"
+        && !(state_name == "succeeded" && quality_status.as_deref() == Some("needs_review"))
+    {
         return Err(AppError::Conflict(
             "only a failed or quality-blocked native dubbing stage is retryable".into(),
         ));
     }
+    let runtime = state
+        .config
+        .youdub_runtime
+        .clone()
+        .or_else(|| std::env::var_os("VIDEOROLL_YOUDUB_RUNTIME").map(std::path::PathBuf::from))
+        .unwrap_or_else(|| std::path::PathBuf::from("/DATA/youdub-runtime"));
+    let provider = crate::media::dubbing::pinned_provider_for_workflow(
+        &runtime,
+        workflow_id,
+        workflow_provider,
+    )
+    .await?;
     let flow = state
         .scheduler
         .restart_dubbing(
             id,
             json!({
                 "manual_dub_operation_key":null,
-                "auto_dub_p2":true,"dubbing":{"enabled":true},
+                "auto_dub_p2":true,"dubbing":{"enabled":true,"provider":provider},
                 "auto_publish":false,"auto_publish_platforms":[]
             }),
         )

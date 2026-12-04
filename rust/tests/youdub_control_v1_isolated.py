@@ -6,6 +6,7 @@ import os
 import time
 import uuid
 import threading
+import socket
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -41,6 +42,20 @@ def configure(enabled, resident_marker=None, include=True):
     if include:obj["resident"]=resident_marker
     return api("PUT","/settings/dubbing/native",obj)
 
+def set_resident_provider(provider):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(3)
+        client.connect(str(sock))
+        client.sendall(json.dumps({"command":"test_set_provider","provider":provider}).encode()+b"\n")
+        body=bytearray()
+        while not body.endswith(b"\n"):
+            chunk=client.recv(4096)
+            if not chunk:raise AssertionError("mock resident disconnected")
+            body.extend(chunk)
+        result=json.loads(body.decode())
+        assert result.get("ok") is True,result
+        return result["result"]
+
 control=runtime/"videoroll-control.json"
 pid_file=runtime/"voxcpm-resident.pid"
 sock=runtime/"voxcpm-resident.sock"
@@ -73,6 +88,7 @@ try:
     code,on_demand=configure(True,False)
     assert code==200 and on_demand["enabled"] and on_demand["installed"] and not on_demand["resident"],(code,on_demand)
     assert on_demand["accepting_jobs"] and on_demand["gpu_loaded"] is False
+    assert on_demand["moss_batch_size"] == 16 and on_demand["moss_auto_batch"] is True
     assert json.loads(control.read_text())=={"enabled":True,"resident":False}
     # Original and Rust record readers both see the same atomic JSON file.
     assert api("GET","/settings/dubbing/native")[1]["mode"]=="on_demand"
@@ -128,6 +144,19 @@ try:
     assert code==200 and again["resident"] and int(pid_file.read_text())==pid,(code,again)
     print("PASS: 12000 MiB VRAM threshold; actual mock resident process starts, pings, and is reused")
 
+    # A stale resident may have the other TTS provider loaded. Status must not
+    # report that model as the configured provider, and the next start must
+    # replace the idle process rather than reusing the wrong weights.
+    old_pid = pid
+    set_resident_provider("moss-tts")
+    code,mismatch=api("GET","/settings/dubbing/native")
+    assert code==200 and mismatch["gpu_loaded"] is False and mismatch["resident_provider"]=="moss-tts",(code,mismatch)
+    code,recovered=configure(True,include=False)
+    assert code==200 and recovered["gpu_loaded"] is True and recovered["resident_provider"]=="voxcpm2",(code,recovered)
+    pid=int(pid_file.read_text())
+    assert pid != old_pid
+    print("PASS: provider-aware status and safe resident replacement when the loaded model differs")
+
     # PID file manipulation must never permit a different process to be killed.
     try:
         pid_file.write_text(str(os.getpid())+"\n")
@@ -147,6 +176,20 @@ try:
     assert not pid_file.exists() and not sock.exists()
     assert json.loads(control.read_text())=={"enabled":False,"resident":False}
     print("PASS: foreign PID protection, no busy shutdown, matching resident stopped and files cleared")
+
+    # MOSS batch settings are provider-scoped but use the same persisted
+    # control file and 1–32 range even while VoxCPM2 remains selected.
+    for size in (1, 3, 8, 16, 32):
+        code,batch=api("PUT","/settings/dubbing/moss-batch",{"moss_auto_batch":True,"moss_batch_size":size})
+        assert code==200 and batch["moss_batch_size"]==size and batch["moss_auto_batch"] is True,(size,code,batch)
+    code,invalid_batch=api("PUT","/settings/dubbing/moss-batch",{"moss_auto_batch":True,"moss_batch_size":0})
+    assert code != 200,(code,invalid_batch)
+    code,idle=api("PUT","/settings/dubbing/moss-batch",{"moss_auto_batch":True,"moss_batch_size":16,"moss_idle_seconds":120})
+    assert code==200 and idle["moss_idle_seconds"]==120,(code,idle)
+    for timeout in (14,601):
+        code,invalid=api("PUT","/settings/dubbing/moss-batch",{"moss_auto_batch":True,"moss_batch_size":16,"moss_idle_seconds":timeout})
+        assert code!=200,(code,invalid)
+    print("PASS: MOSS batch defaults to 16, accepts 1–32, and is configurable independently of active provider; idle interval bounded")
 
     code,disabled=configure(False,include=False)
     assert code==200 and not disabled["enabled"]

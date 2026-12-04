@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sqlite3
 from unittest.mock import patch
 from pathlib import Path
@@ -26,7 +27,7 @@ class MossBatchTests(unittest.TestCase):
     def test_default_and_configured_batch_options(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            self.assertEqual(MOSS.options(root), (True, 3))
+            self.assertEqual(MOSS.options(root), (True, 16))
             (root / "videoroll-control.json").write_text(json.dumps({
                 "moss_auto_batch": True,
                 "moss_batch_size": 16,
@@ -41,7 +42,7 @@ class MossBatchTests(unittest.TestCase):
     def test_batch_size_is_bounded_and_invalid_values_fall_back(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for value, expected in [(0, 1), (100, 32), ("16", 3), (True, 3)]:
+            for value, expected in [(0, 1), (100, 32), ("16", 16), (True, 16)]:
                 (root / "videoroll-control.json").write_text(json.dumps({
                     "moss_auto_batch": True,
                     "moss_batch_size": value,
@@ -242,6 +243,27 @@ class MossBatchTests(unittest.TestCase):
                         bridge.prepare()
                 self.assertEqual(marker.read_text(), "new\n")
                 self.assertEqual((runtime / "backend/file.py").read_text(), "x=1\n")
+
+    def test_fp16_cache_conversion_and_invalidation(self):
+        from moss_fp16_cache import build, validated_cache
+        from safetensors.torch import save_file, load_file
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target = root / 'source', root / 'cache'
+            source.mkdir()
+            shard = 'model-00001-of-00001.safetensors'
+            values = torch.tensor([0.0, 1.25, -2.5, 0.001], dtype=torch.bfloat16)
+            save_file({'weight': values}, str(source / shard), metadata={'format':'pt'})
+            (source / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {'weight': shard}}))
+            (source / 'config.json').write_text('{}')
+            with patch.dict(os.environ, {'MOSS_TTS_FP16_CACHE':'1'}):
+                build(source, target)
+                self.assertEqual(validated_cache(source, target), target)
+                self.assertTrue(torch.equal(load_file(str(target / shard))['weight'], values.half()))
+                with patch.dict(os.environ, {'MOSS_TTS_FP16_CACHE':'0'}):
+                    self.assertIsNone(validated_cache(source, target))
+                (source / 'config.json').write_text('{"changed":true}')
+                self.assertIsNone(validated_cache(source, target))
 
     def test_original_audio_only_job_does_not_load_moss(self):
         self.assertTrue(callable(MOSS.release_moss))

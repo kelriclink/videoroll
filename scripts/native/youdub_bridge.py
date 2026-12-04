@@ -40,7 +40,7 @@ def upstream_version() -> str:
     for name in names:
         digest.update(name.encode())
         digest.update((SOURCE / name).read_bytes())
-    for name in ("gpu_cooperative.py","voxcpm_batch.py","moss_tts_batch.py","demucs_ensemble.py"):
+    for name in ("gpu_cooperative.py","voxcpm_batch.py","moss_tts_batch.py","moss_fp16_cache.py","demucs_ensemble.py"):
         digest.update(name.encode())
         digest.update(Path(__file__).with_name(name).read_bytes())
     return digest.hexdigest()

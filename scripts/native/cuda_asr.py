@@ -83,12 +83,25 @@ def write_frame(stream, data):
 OVERLAP_BUDGET = {"asr": 6144, "demucs": 8192, "voxcpm": 12288, "reserve": 4096}
 
 
+class GPUNotReady(RuntimeError):
+    """Transient CUDA device or memory admission failure."""
+
+
 def gpu_memory():
-    rows = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
-        text=True,
-        timeout=5,
-    ).splitlines()
+    try:
+        rows = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        ).splitlines()
+    except subprocess.TimeoutExpired as exc:
+        raise GPUNotReady("NVIDIA query timed out") from exc
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode in (6, 9, 15):
+            raise GPUNotReady(f"NVIDIA query failed with status {exc.returncode}") from exc
+        raise
+    if not rows:
+        raise GPUNotReady("NVIDIA GPU not visible")
     if len(rows) != 1:
         raise RuntimeError("CUDA ASR requires a single physical GPU")
     total, free = map(int, rows[0].split(","))
@@ -128,7 +141,7 @@ def gpu_admission(lock, shared, warm, priority=False):
             deadline = time.monotonic() + 120
             while free < minimum:
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("CUDA overlap memory admission timed out")
+                    raise GPUNotReady("CUDA overlap memory admission timed out")
                 time.sleep(0.5)
                 total, free = gpu_memory()
                 if total < sum(OVERLAP_BUDGET.values()):
@@ -853,6 +866,9 @@ def transcribe(request):
             },
         }
 
+    # Check device readiness before waiting for the GPU fence; check again
+    # under admission via gpu_memory(), because readiness can change.
+    gpu_memory()
     # The legacy and phased YouDub runners obey this same global GPU fence.
     lock = Path(os.environ["VIDEOROLL_CUDA_ASR_GPU_LOCK"])
     shared = overlap_profile(request, model_path, frames)
@@ -863,20 +879,25 @@ def transcribe(request):
     ) as admission:
         gpu_wait_ms = round((time.perf_counter() - admission_started) * 1000)
         load_started = time.perf_counter()
+        # Exclusive admission may have waited for another process; recheck
+        # before calling the CUDA runtime, including on warm model reuse.
+        total, free = gpu_memory()
         import ctranslate2
         from faster_whisper import BatchedInferencePipeline, WhisperModel
 
-        if index >= ctranslate2.get_cuda_device_count():
-            raise RuntimeError("CUDA device unavailable")
+        device_count = ctranslate2.get_cuda_device_count()
+        if device_count == 0:
+            raise GPUNotReady("CUDA device unavailable")
+        if index >= device_count:
+            raise RuntimeError("CUDA device index unavailable")
         if precision not in ctranslate2.get_supported_compute_types("cuda", index):
             raise RuntimeError("CUDA precision unavailable")
 
         if _KEY != key:
-            total, free = gpu_memory()
             if index != 0:
                 raise RuntimeError("CUDA ASR v2 requires one visible physical GPU")
             if free < 10000:
-                raise RuntimeError("CUDA ASR insufficient free VRAM for model load")
+                raise GPUNotReady("CUDA ASR insufficient free VRAM for model load")
             _MODEL = None
             _BATCHED_MODEL = None
             _KEY = None
@@ -893,8 +914,8 @@ def transcribe(request):
             _BATCHED_MODEL = _make_batched_pipeline(_MODEL)
             _KEY = key
         elif not warm:
-            if gpu_memory()[1] < 10000:
-                raise RuntimeError("CUDA ASR insufficient free VRAM for model reload")
+            if free < 10000:
+                raise GPUNotReady("CUDA ASR insufficient free VRAM for model reload")
             _MODEL.model.load_model(keep_cache=True)
 
         model_load_ms = round((time.perf_counter() - load_started) * 1000)
@@ -1072,7 +1093,9 @@ def main():
                 file=sys.stderr,
                 flush=True,
             )
-            write_frame(output, {"ok": False, "error": "cuda_inference_failed"})
+            write_frame(output, {"ok": False, "error": (
+                "cuda_gpu_not_ready" if isinstance(exc, GPUNotReady) else "cuda_inference_failed"
+            )})
 
 
 if __name__ == "__main__":

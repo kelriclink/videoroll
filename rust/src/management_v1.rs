@@ -19,14 +19,14 @@ async fn dubbing_summary(State(state): State<AppState>) -> AppResult<Json<Value>
         "SELECT id,task_id,status,progress,output_json->'youdub'->>'stage' AS stage,
         error_message,created_at
         FROM dubbing_jobs
-        WHERE request_json->>'model_path'='youdub:voxcpm2'
+        WHERE request_json->>'model_path' IN ('youdub:voxcpm2','youdub:moss-tts')
         ORDER BY created_at DESC LIMIT 40",
     )
     .fetch_all(&state.db.pool)
     .await?;
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM dubbing_jobs
-        WHERE request_json->>'model_path'='youdub:voxcpm2'
+        WHERE request_json->>'model_path' IN ('youdub:voxcpm2','youdub:moss-tts')
         AND status IN ('queued','preparing','synthesizing','aligning','mixing',
                         'rendering','pause_requested','cancel_requested')",
     )
@@ -34,7 +34,7 @@ async fn dubbing_summary(State(state): State<AppState>) -> AppResult<Json<Value>
     .await?;
     let queued: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM dubbing_jobs
-        WHERE request_json->>'model_path'='youdub:voxcpm2' AND status='queued'",
+        WHERE request_json->>'model_path' IN ('youdub:voxcpm2','youdub:moss-tts') AND status='queued'",
     )
     .fetch_one(&state.db.pool)
     .await?;

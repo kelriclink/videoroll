@@ -26,13 +26,40 @@ async fn drive_stage<T>(
 // Classify only known replay-safe infrastructure faults. Do not refund
 // arbitrary conflicts, malformed model output or irreversible publication.
 fn infrastructure_reason(stage: Stage, err: &AppError) -> Option<&'static str> {
-    if !matches!(stage,Stage::Download|Stage::Subtitle|Stage::Render|Stage::Dubbing) {return None;}
+    if !matches!(
+        stage,
+        Stage::Download | Stage::Subtitle | Stage::Render | Stage::Dubbing
+    ) {
+        return None;
+    }
     match err {
-        AppError::Conflict(s) if stage==Stage::Dubbing && (s.starts_with("nvidia-smi GPU memory query") || s.starts_with("nvidia-smi unavailable:") || s.starts_with("GPU free VRAM is only "))=>Some("GPU not ready"),
-        AppError::Upstream(e) if matches!(stage,Stage::Download|Stage::Subtitle) && (e.is_connect() || e.is_timeout())=>Some("upstream connection unavailable"),
-        AppError::Unavailable(s) if stage==Stage::Subtitle && [" HTTP 429"," HTTP 502"," HTTP 503"," HTTP 504"].iter().any(|code|s.contains(code))=>Some("subtitle provider temporarily unavailable"),
-        AppError::Io(e) if e.raw_os_error()==Some(libc::ENOSPC)=>Some("disk space unavailable"),
-        _=>None
+        AppError::Unavailable(s) if stage == Stage::Subtitle && s == "cuda_gpu_not_ready" => {
+            Some("GPU not ready")
+        }
+        AppError::Conflict(s)
+            if stage == Stage::Dubbing
+                && (s.starts_with("nvidia-smi GPU memory query")
+                    || s.starts_with("nvidia-smi unavailable:")
+                    || s.starts_with("GPU free VRAM is only ")) =>
+        {
+            Some("GPU not ready")
+        }
+        AppError::Upstream(e)
+            if matches!(stage, Stage::Download | Stage::Subtitle)
+                && (e.is_connect() || e.is_timeout()) =>
+        {
+            Some("upstream connection unavailable")
+        }
+        AppError::Unavailable(s)
+            if stage == Stage::Subtitle
+                && [" HTTP 429", " HTTP 502", " HTTP 503", " HTTP 504"]
+                    .iter()
+                    .any(|code| s.contains(code)) =>
+        {
+            Some("subtitle provider temporarily unavailable")
+        }
+        AppError::Io(e) if e.raw_os_error() == Some(libc::ENOSPC) => Some("disk space unavailable"),
+        _ => None,
     }
 }
 
@@ -41,11 +68,56 @@ mod heartbeat_tests {
     use super::*;
 
     #[test]
-    fn infrastructure_classification_is_narrow(){
-        assert!(infrastructure_reason(Stage::Dubbing,&AppError::Conflict("nvidia-smi GPU memory query failed".into())).is_some());
-        assert!(infrastructure_reason(Stage::Subtitle,&AppError::Unavailable("translation provider HTTP 503".into())).is_some());
-        assert!(infrastructure_reason(Stage::Subtitle,&AppError::Unavailable("translation is not a JSON object".into())).is_none());
-        assert!(infrastructure_reason(Stage::Publish,&AppError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC))).is_none());
+    fn infrastructure_classification_is_narrow() {
+        assert!(
+            infrastructure_reason(
+                Stage::Dubbing,
+                &AppError::Conflict("nvidia-smi GPU memory query failed".into())
+            )
+            .is_some()
+        );
+        assert_eq!(
+            infrastructure_reason(
+                Stage::Subtitle,
+                &AppError::Unavailable("cuda_gpu_not_ready".into())
+            ),
+            Some("GPU not ready")
+        );
+        assert!(
+            infrastructure_reason(
+                Stage::Subtitle,
+                &AppError::Unavailable("cuda_inference_failed".into())
+            )
+            .is_none()
+        );
+        assert!(
+            infrastructure_reason(
+                Stage::Publish,
+                &AppError::Unavailable("cuda_gpu_not_ready".into())
+            )
+            .is_none()
+        );
+        assert!(
+            infrastructure_reason(
+                Stage::Subtitle,
+                &AppError::Unavailable("translation provider HTTP 503".into())
+            )
+            .is_some()
+        );
+        assert!(
+            infrastructure_reason(
+                Stage::Subtitle,
+                &AppError::Unavailable("translation is not a JSON object".into())
+            )
+            .is_none()
+        );
+        assert!(
+            infrastructure_reason(
+                Stage::Publish,
+                &AppError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]
@@ -67,7 +139,10 @@ mod heartbeat_tests {
             let _guard = lock.lock().await;
             std::future::pending::<AppResult<i32>>().await
         };
-        let result = tokio::time::timeout(Duration::from_secs(2), drive_stage(stage, heartbeat)).await.unwrap().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), drive_stage(stage, heartbeat))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(result, 42);
     }
 
@@ -75,7 +150,8 @@ mod heartbeat_tests {
     async fn lost_lease_cancels_stage() {
         let result = drive_stage(std::future::pending::<AppResult<()>>(), async {
             Err(AppError::Conflict("lease lost".into()))
-        }).await;
+        })
+        .await;
         assert!(matches!(result, Err(AppError::Conflict(_))));
     }
 }
@@ -372,30 +448,52 @@ impl Executor {
     }
     /// Execute the original synchronous manual-download operation with the same
     /// durable claim and heartbeat as the automatic worker. No new HTTP route.
-    pub(crate) async fn manual_download(&self, task: uuid::Uuid, workflow: uuid::Uuid) -> AppResult<()> {
+    pub(crate) async fn manual_download(
+        &self,
+        task: uuid::Uuid,
+        workflow: uuid::Uuid,
+    ) -> AppResult<()> {
         let f = self.scheduler.workflow(workflow).await?;
-        if f.task_id != task || f.configuration["manual_download_only"].as_bool() != Some(true) || f.current_stage != "download" {
+        if f.task_id != task
+            || f.configuration["manual_download_only"].as_bool() != Some(true)
+            || f.current_stage != "download"
+        {
             return Err(AppError::Conflict("not a manual download workflow".into()));
         }
-        self.worker_loop_inner(0, Some((task, workflow)), true).await;
+        self.worker_loop_inner(0, Some((task, workflow)), true)
+            .await;
         let f = self.scheduler.workflow(workflow).await?;
-        if f.state == "succeeded" { Ok(()) } else {
-            Err(AppError::Unavailable(f.last_error.unwrap_or_else(|| "YouTube download did not complete".into())))
+        if f.state == "succeeded" {
+            Ok(())
+        } else {
+            Err(AppError::Unavailable(f.last_error.unwrap_or_else(|| {
+                "YouTube download did not complete".into()
+            })))
         }
     }
     /// A single explicitly identified workflow, without global maintenance or publication.
     pub async fn trial_worker(&self, task: uuid::Uuid, workflow: uuid::Uuid) -> AppResult<()> {
         let f = self.scheduler.workflow(workflow).await?;
-        if f.task_id != task || f.configuration["auto_publish"].as_bool() != Some(false)
+        if f.task_id != task
+            || f.configuration["auto_publish"].as_bool() != Some(false)
             || f.configuration["auto_dub_p2"].as_bool() != Some(false)
             || f.configuration.get("after_render_publish").is_some()
-            || f.configuration.get("bilibili_direct_v1").is_some() {
-            return Err(AppError::Conflict("trial requires explicit media-only workflow configuration".into()));
+            || f.configuration.get("bilibili_direct_v1").is_some()
+        {
+            return Err(AppError::Conflict(
+                "trial requires explicit media-only workflow configuration".into(),
+            ));
         }
-        self.worker_loop_inner(0, Some((task, workflow)), true).await;
+        self.worker_loop_inner(0, Some((task, workflow)), true)
+            .await;
         let f = self.scheduler.workflow(workflow).await?;
-        if f.state == "succeeded" { Ok(()) } else {
-            Err(AppError::Conflict(format!("trial ended in {}: {:?}",f.state,f.last_error)))
+        if f.state == "succeeded" {
+            Ok(())
+        } else {
+            Err(AppError::Conflict(format!(
+                "trial ended in {}: {:?}",
+                f.state, f.last_error
+            )))
         }
     }
     /// Scoped production admission; unlike a trial, execute normal stages.
@@ -404,23 +502,53 @@ impl Executor {
         let f = self.scheduler.workflow(workflow).await?;
         let authorized:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND source_license::text<>'unknown' AND runtime_owner='rust' AND status::text NOT IN ('canceled','published','publishing') AND stopped_status IS NULL)")
             .bind(task).fetch_one(&self.db.pool).await?;
-        if f.task_id!=task || f.state!="running" || !authorized || f.configuration["legacy_auto_runtime_profile"]!=true || f.configuration["trial_media_only"]==true || f.configuration["auto_publish"]==false || f.configuration.get("after_render_publish").is_some() || f.configuration.get("bilibili_direct_v1").is_some() {
-            return Err(AppError::Conflict("not an authorized active automatic workflow".into()));
+        if f.task_id != task
+            || f.state != "running"
+            || !authorized
+            || f.configuration["legacy_auto_runtime_profile"] != true
+            || f.configuration["trial_media_only"] == true
+            || f.configuration["auto_publish"] == false
+            || f.configuration.get("after_render_publish").is_some()
+            || f.configuration.get("bilibili_direct_v1").is_some()
+        {
+            return Err(AppError::Conflict(
+                "not an authorized active automatic workflow".into(),
+            ));
         }
-        let profile=crate::settings::effective(&self.db,"subtitle.auto_profile").await?;
-        let (enabled,platforms)=crate::task_manual::auto_platform_selection(&profile,&f.configuration)?;
-        if !enabled || platforms.as_slice()!=["bilibili"] || !self.config.native_bilibili_allowed || !crate::publish_platforms::enabled(&self.db,"bilibili").await? {
-            return Err(AppError::Conflict("scoped auto worker requires the enabled original Bilibili target".into()));
+        let profile = crate::settings::effective(&self.db, "subtitle.auto_profile").await?;
+        let (enabled, platforms) =
+            crate::task_manual::auto_platform_selection(&profile, &f.configuration)?;
+        if !enabled
+            || platforms.as_slice() != ["bilibili"]
+            || !self.config.native_bilibili_allowed
+            || !crate::publish_platforms::enabled(&self.db, "bilibili").await?
+        {
+            return Err(AppError::Conflict(
+                "scoped auto worker requires the enabled original Bilibili target".into(),
+            ));
         }
-        self.worker_loop_inner(0, Some((task,workflow)), false).await;
-        let f=self.scheduler.workflow(workflow).await?;
-        if f.state=="succeeded" {Ok(())}else{Err(AppError::Conflict(format!("automatic workflow ended in {}: {:?}",f.state,f.last_error)))}
+        self.worker_loop_inner(0, Some((task, workflow)), false)
+            .await;
+        let f = self.scheduler.workflow(workflow).await?;
+        if f.state == "succeeded" {
+            Ok(())
+        } else {
+            Err(AppError::Conflict(format!(
+                "automatic workflow ended in {}: {:?}",
+                f.state, f.last_error
+            )))
+        }
     }
-    async fn worker_loop_inner(&self, worker_index: usize, scope: Option<(uuid::Uuid,uuid::Uuid)>, media_only:bool) {
+    async fn worker_loop_inner(
+        &self,
+        worker_index: usize,
+        scope: Option<(uuid::Uuid, uuid::Uuid)>,
+        media_only: bool,
+    ) {
         loop {
-            if let Some((task,workflow))=scope {
+            if let Some((task, workflow)) = scope {
                 match self.scheduler.workflow(workflow).await {
-                    Ok(f) if f.task_id==task && f.state=="running" => {},
+                    Ok(f) if f.task_id == task && f.state == "running" => {}
                     _ => return,
                 }
             } else {
@@ -435,37 +563,58 @@ impl Executor {
                 Ok(Some(job)) => {
                     info!(worker_index,job_id=%job.id,stage=%job.stage.as_str(),"stage started");
                     let mut future = Box::pin(async {
-                        if media_only && matches!(job.stage, Stage::Dubbing | Stage::Publish | Stage::Cleanup) {
-                            Ok(StageOutcome::Skipped { reason: "media-only trial: retain output, no external submission".into() })
-                        } else { self.execute(&job).await }
+                        if media_only
+                            && matches!(job.stage, Stage::Dubbing | Stage::Publish | Stage::Cleanup)
+                        {
+                            Ok(StageOutcome::Skipped {
+                                reason: "media-only trial: retain output, no external submission"
+                                    .into(),
+                            })
+                        } else {
+                            self.execute(&job).await
+                        }
                     });
                     // The heartbeat may wait on a row lock held by the stage.
                     // Poll both futures concurrently; awaiting inside the tick
                     // branch would suspend the transaction that must release it.
                     // Remote handoffs and publication must settle rather than
                     // be canceled after the remote side may have accepted work.
-                    let interruptible = matches!(job.stage,Stage::Download | Stage::Subtitle | Stage::Render | Stage::Dubbing)
-                        && !self.config.remote_renderer_enabled && self.config.worker_gateway.is_none();
+                    let interruptible = matches!(
+                        job.stage,
+                        Stage::Download | Stage::Subtitle | Stage::Render | Stage::Dubbing
+                    ) && !self.config.remote_renderer_enabled
+                        && self.config.worker_gateway.is_none();
                     let mut suspended = false;
                     let outcome = drive_stage(&mut future, async {
                         let mut tick = interval(Duration::from_secs(5));
                         let mut last_heartbeat = None;
                         loop {
                             tick.tick().await;
-                            if interruptible && Scheduler::queue_paused(&self.db).await.unwrap_or(false) {
+                            if interruptible
+                                && Scheduler::queue_paused(&self.db).await.unwrap_or(false)
+                            {
                                 suspended = true;
                                 return Err(AppError::Conflict("global queue paused".into()));
                             }
-                            let now=tokio::time::Instant::now();
-                            if last_heartbeat.is_some_and(|t| now-t<Duration::from_secs(30)) {continue;}
-                            last_heartbeat=Some(now);
+                            let now = tokio::time::Instant::now();
+                            if last_heartbeat.is_some_and(|t| now - t < Duration::from_secs(30)) {
+                                continue;
+                            }
+                            last_heartbeat = Some(now);
                             match self.scheduler.heartbeat(&job).await {
-                                Ok(true) => {},
-                                Ok(false) => return Err(AppError::Conflict("worker lease lost during stage".into())),
-                                Err(e) => warn!(error=%e,job_id=%job.id,"stage lease heartbeat failed"),
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    return Err(AppError::Conflict(
+                                        "worker lease lost during stage".into(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    warn!(error=%e,job_id=%job.id,"stage lease heartbeat failed")
+                                }
                             }
                         }
-                    }).await;
+                    })
+                    .await;
                     // Release process/HTTP guards before recording terminal state.
                     drop(future);
                     if job.stage == Stage::Subtitle {
@@ -477,10 +626,12 @@ impl Executor {
                             self.scheduler.suspend_claim(&job).await
                         }
                         Ok(result) => self.scheduler.complete(&job, result).await,
-                        Err(ref err) if interruptible && infrastructure_reason(job.stage,err).is_some() => {
-                            let reason=infrastructure_reason(job.stage,err).unwrap();
+                        Err(ref err)
+                            if interruptible && infrastructure_reason(job.stage, err).is_some() =>
+                        {
+                            let reason = infrastructure_reason(job.stage, err).unwrap();
                             warn!(job_id=%job.id,reason,"infrastructure not ready; deferring without consuming an attempt");
-                            self.scheduler.defer_claim(&job,Some(reason)).await
+                            self.scheduler.defer_claim(&job, Some(reason)).await
                         }
                         Err(err) => {
                             error!(job_id=%job.id,error=%err,"stage execution failed");

@@ -81,8 +81,8 @@ def options(runtime: Path) -> tuple[bool, int]:
     except (OSError, ValueError):
         value = {}
     auto = value.get("moss_auto_batch", True) is True
-    size = value.get("moss_batch_size", 3)
-    size = min(32, max(1, size)) if type(size) is int else 3
+    size = value.get("moss_batch_size", 16)
+    size = min(32, max(1, size)) if type(size) is int else 16
     return auto, size if auto else 1
 
 
@@ -241,8 +241,12 @@ def _ensure_model():
     torch.set_num_threads(8)
     torch.set_grad_enabled(False)
 
+    from moss_fp16_cache import validated_cache
+    checkpoint = validated_cache(model_dir())
+    print(f"VideoRoll MOSS checkpoint={'fp16-cache' if checkpoint else 'original'}", flush=True)
+    started = time.monotonic()
     model = AutoModel.from_pretrained(
-        str(model_dir()),
+        str(checkpoint or model_dir()),
         trust_remote_code=True,
         local_files_only=True,
         dtype=torch.float16,
@@ -290,6 +294,7 @@ def _ensure_model():
     _MODEL = model
     print(
         "VideoRoll MOSS loaded "
+        f"load_seconds={time.monotonic()-started:.3f} "
         f"allocated_gib={torch.cuda.memory_allocated() / 2**30:.2f} "
         f"free_gib={torch.cuda.mem_get_info()[0] / 2**30:.2f}",
         flush=True,

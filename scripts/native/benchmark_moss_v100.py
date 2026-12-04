@@ -85,6 +85,7 @@ def main():
     parser.add_argument("--fixtures", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--demucs-child", type=Path)
+    parser.add_argument("--startup-only", action="store_true")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     if not runtime.name.startswith("moss-v100-"):
@@ -178,8 +179,22 @@ def main():
             t = time.monotonic()
             moss.load_moss(runtime)
             event("cold_model_loaded", seconds=round(time.monotonic()-t, 3), **memory())
-            for n in (8,16,32):
+            for n in ((16,) if args.startup_only else (8,16,32)):
                 generate(n, f"batch{n}")
+            if args.startup_only:
+                before = memory()
+                assert moss.release_moss(keep_cpu_cache=True)
+                event("startup_test_release", before=before, after=memory())
+        if args.startup_only:
+            moss.acquire_memory_lease(runtime)
+            with torch_exclusive_dubbing_unit(runtime):
+                t = time.monotonic()
+                moss.load_moss(runtime)
+                event("warm_reload", seconds=round(time.monotonic()-t,3), **memory())
+                generate(1, "reload_validation")
+                moss.release_moss()
+            event("startup_test_pass", **memory())
+            return
 
         audio16 = runtime / "asr.wav"
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(refs[0]),

@@ -15,6 +15,37 @@ def segment(start, end, text, score=-1.6, silence=0.7):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_gpu_probe_transient_driver_errors(self):
+        import subprocess
+        for status in (6, 9, 15):
+            with self.subTest(status=status), patch.object(cuda_asr.subprocess, "check_output", side_effect=subprocess.CalledProcessError(status, "nvidia-smi")):
+                with self.assertRaises(cuda_asr.GPUNotReady):
+                    cuda_asr.gpu_memory()
+        with patch.object(cuda_asr.subprocess, "check_output", side_effect=subprocess.TimeoutExpired("nvidia-smi", 5)):
+            with self.assertRaises(cuda_asr.GPUNotReady):
+                cuda_asr.gpu_memory()
+        with patch.object(cuda_asr.subprocess, "check_output", return_value="32768, 12345\n"):
+            self.assertEqual(cuda_asr.gpu_memory(), (32768, 12345))
+        with patch.object(cuda_asr.subprocess, "check_output", side_effect=subprocess.CalledProcessError(2, "nvidia-smi")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                cuda_asr.gpu_memory()
+
+    def test_gpu_not_ready_never_enters_admission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "large-v3"
+            model.mkdir()
+            (model / "model.bin").touch()
+            (model / "config.json").touch()
+            with patch.dict("os.environ", {"VIDEOROLL_CUDA_ASR_MODEL_ROOT": tmp}), \
+                 patch.object(cuda_asr, "_load_audio", return_value=np.ones(16000)), \
+                 patch.object(cuda_asr, "_speech_clips", return_value=([{"start": 0.0, "end": 1.0}], 1.0)), \
+                 patch.object(cuda_asr, "gpu_memory", side_effect=cuda_asr.GPUNotReady("driver not ready")), \
+                 patch.object(cuda_asr, "gpu_admission", side_effect=AssertionError("GPU not ready")):
+                with self.assertRaises(cuda_asr.GPUNotReady):
+                    cuda_asr.transcribe({"kind":"asr","engine":"cuda-whisper",
+                                          "model_path":str(model),"audio":"unused.wav"})
+
     def test_silent_audio_never_acquires_gpu_or_loads_model(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

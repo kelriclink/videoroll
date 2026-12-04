@@ -21,15 +21,30 @@ def main(argv: list[str]) -> int:
         import socketserver
         sock = runtime / "voxcpm-resident.sock"
         sock.unlink(missing_ok=True)
+        resident_provider = {"value": os.getenv("VIDEOROLL_RESIDENT_TTS_PROVIDER", "voxcpm2")}
+
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
-                request=json.loads(self.rfile.readline())
-                if request.get("command") == "ping":
-                    self.wfile.write(b'{"result":{"gpu_loaded":true}}\n')
-                else:
-                    self.wfile.write(b'{"error":"unsupported command"}\n')
+                request = json.loads(self.rfile.readline())
+                action = request.get("command")
+                if action == "test_set_provider":
+                    provider = request.get("provider")
+                    if provider not in ("voxcpm2", "moss-tts"):
+                        raise ValueError("unsupported test provider")
+                    resident_provider["value"] = provider
+                elif action != "ping":
+                    self.wfile.write(b'{"ok":false,"error":"unsupported command"}\n')
+                    return
+                result = {
+                    "gpu_loaded": True,
+                    "provider": resident_provider["value"],
+                    "pid": os.getpid(),
+                }
+                self.wfile.write((json.dumps({"ok": True, "result": result}) + "\n").encode())
+
         class Server(socketserver.UnixStreamServer):
-            allow_reuse_address=True
+            allow_reuse_address = True
+
         with Server(str(sock), Handler) as server:
             server.serve_forever(poll_interval=0.1)
         return 0
