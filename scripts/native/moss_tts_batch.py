@@ -163,6 +163,14 @@ def _ensure_processor():
             f"MOSS model files are incomplete: model={model_dir()} codec={codec_dir()}"
         )
     from transformers import AutoProcessor, processing_utils
+    from transformers.dynamic_module_utils import get_cached_module_file
+
+    # Transformers 4.57 local dynamic imports copy only direct dependencies.
+    # Prime all trusted local source modules before resolving the processor or
+    # model class; a clean service-owned cache must work without prior runs.
+    for source in sorted(model_dir().glob('*.py')):
+        if source.name != '__init__.py':
+            get_cached_module_file(str(model_dir()), source.name, local_files_only=True)
 
     if not hasattr(processing_utils, "MODALITY_TO_BASE_CLASS_MAPPING"):
         processing_utils.MODALITY_TO_BASE_CLASS_MAPPING = {}
@@ -232,7 +240,8 @@ def _ensure_model():
         return _MODEL
     import torch
     import torch.nn.functional as F
-    from transformers import AutoModel
+    from transformers import AutoConfig, AutoModel
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
     from transformers.models.qwen3 import modeling_qwen3 as qwen3
 
     if not torch.cuda.is_available():
@@ -245,14 +254,19 @@ def _ensure_model():
     checkpoint = validated_cache(model_dir())
     print(f"VideoRoll MOSS checkpoint={'fp16-cache' if checkpoint else 'original'}", flush=True)
     started = time.monotonic()
-    model = AutoModel.from_pretrained(
-        str(checkpoint or model_dir()),
-        trust_remote_code=True,
-        local_files_only=True,
-        dtype=torch.float16,
-        attn_implementation="eager",
-        device_map={"": "cuda"},
-    ).eval()
+    load_options = dict(local_files_only=True, dtype=torch.float16,
+                        attn_implementation="eager", device_map={"": "cuda"})
+    if checkpoint:
+        # Use the canonical source's model/config class. The derived directory
+        # contains weight data only for purposes of model construction.
+        config = AutoConfig.from_pretrained(str(model_dir()), trust_remote_code=True,
+                                            local_files_only=True)
+        model_class = get_class_from_dynamic_module(config.auto_map['AutoModel'],
+                    str(model_dir()), local_files_only=True)
+        model = model_class.from_pretrained(str(checkpoint), config=config, **load_options).eval()
+    else:
+        model = AutoModel.from_pretrained(str(model_dir()), trust_remote_code=True,
+                                          **load_options).eval()
 
     # V100-safe FP32 normalization and sampling path. Patch only this model's
     # RMSNorm instances; the attention function is scoped to generate calls.
