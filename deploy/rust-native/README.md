@@ -23,6 +23,12 @@ Worker 等待内部服务健康检查后才领取；Web 等待 API readiness。
 原 Hatchet 诊断入口沿用原处理队列与运维页面，正式构建关闭独立 Rust V2 测试控制台。
 外部 TLS 反代与访问控制需独立配置；内部 API/noVNC 不直接暴露公网。
 
+独占 Rust 生产切换后，必须显式启用 `VIDEOROLL_V2_ALLOW_V1_PROVIDER_WRITES=true`
+和 `VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES=true`，否则模型服务、字幕等设置页面会在保存时返回 409。
+部署模板已包含这两项；`preflight.sh` 在确认旧应用角色停止后检查它们，缺失时拒绝启动。
+升级应保留现有环境文件，并验证已认证的设置写入路径，而非仅检查 GET/health；可提交缺少必填字段的无效请求确认进入参数校验且不修改数据。
+不得因此打开测试专用回环、清理或远程渲染控制权限；这些能力独立审核。
+
 ## 第三方边界
 
 下载器使用上游正式发布的 `yt-dlp_linux` 独立可执行文件，安装到
