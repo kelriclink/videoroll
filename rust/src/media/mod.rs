@@ -8,6 +8,7 @@ pub mod index_translate;
 pub(crate) mod render_optimization;
 pub mod translation_context;
 pub mod translation_quality;
+pub(crate) mod translation_style;
 pub mod youtube_subtitles;
 
 pub(crate) mod readability;

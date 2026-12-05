@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import { TranslationStyleOptions } from "../components/TranslationStyleOptions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useConfirm } from "../components/feedbackContext";
 import { ModelChoiceSelect } from "../components/ModelChoiceSelect";
@@ -648,9 +649,7 @@ export default function SettingsAutoPage() {
               <label className="block lg:col-span-2">
                 <div className="mb-1 text-xs text-slate-600">翻译风格</div>
                 <select className="w-full rounded border px-3 py-2 text-sm" value={translateStyle} onChange={(e) => setTranslateStyle(e.target.value)}>
-                  <option value="口语自然">口语自然</option>
-                  <option value="正式严谨">正式严谨</option>
-                  <option value="电商营销">电商营销</option>
+                  <TranslationStyleOptions />
                 </select>
               </label>
 

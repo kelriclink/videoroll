@@ -66,6 +66,7 @@ async fn test(
     Json(input): Json<TranslateRequest>,
 ) -> AppResult<Json<Value>> {
     let (source, target, style) = validate(&input)?;
+    let style = crate::media::translation_style::style_instruction(style);
     let settings = crate::settings::effective(&state.db, "subtitle.translate").await?;
     let profile = crate::settings::effective(&state.db, "subtitle.auto_profile").await?;
     let provider = profile

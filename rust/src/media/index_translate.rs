@@ -148,7 +148,7 @@ fn messages(
         仅输出 JSON 对象：{{\"translations\":[{{\"idx\":数字,\"text\":\"译文\"}}]}}。\
         不解释，不添加原文没有的事实，保留技术单位、数字、代码和专有名词。\
         风格：{}。下列视频上下文仅作参考，禁止翻译上下文或把背景加入字幕。",
-        opts.domain, target, style
+        opts.domain, target, super::translation_style::style_instruction(style)
     );
     if !opts.glossary.is_empty() {
         system.push_str("\n【术语表】");
@@ -446,6 +446,24 @@ mod tests {
         let text = context(&cues, 500, 6000);
         assert!(text.chars().count() <= 6200);
         assert!(text.contains("【当前段落】"));
+    }
+    #[test]
+    fn meme_style_reaches_model_with_exact_row_mapping() {
+        let cues = vec![SubtitleCue {
+            start_ms: 0,
+            end_ms: 1000,
+            text: "It worked. Somehow.".into(),
+            secondary_text: None,
+            confidence: None,
+        }];
+        let opts = Options::default();
+        let payload = messages(&cues, 0, 1, "zh", super::super::translation_style::MEME_STYLE, &opts, 2000);
+        let system = payload[0]["content"].as_str().unwrap();
+        assert!(system.contains("B站熟肉创译 v1"));
+        assert!(system.contains("硬性术语表"));
+        assert!(payload[1]["content"].as_str().unwrap().contains("\"idx\":1"));
+        let legacy = messages(&cues, 0, 1, "zh", "口语自然", &opts, 2000);
+        assert!(!legacy[0]["content"].as_str().unwrap().contains("B站熟肉创译 v1"));
     }
     #[test]
     fn caps_public_gateway_request() {

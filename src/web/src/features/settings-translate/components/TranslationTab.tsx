@@ -1,4 +1,5 @@
 import type { SettingsTranslateController } from "../useSettingsTranslateController";
+import { TranslationStyleOptions } from "../../../components/TranslationStyleOptions";
 import { Section, TechnicalDetails } from "../../../components/ui";
 
 export function TranslationTab({ controller }: { controller: SettingsTranslateController }) {
@@ -49,9 +50,7 @@ export function TranslationTab({ controller }: { controller: SettingsTranslateCo
             value={defaultStyle}
             onChange={(event) => setDefaultStyle(event.target.value)}
           >
-            <option value="口语自然">口语自然</option>
-            <option value="正式严谨">正式严谨</option>
-            <option value="电商营销">电商营销</option>
+            <TranslationStyleOptions />
           </select>
         </label>
       </div>

@@ -1,4 +1,5 @@
 import type { TaskDetailController } from "../useTaskDetailController";
+import { TranslationStyleOptions } from "../../../components/TranslationStyleOptions";
 import { Link } from "react-router-dom";
 import { ModelChoiceSelect } from "../../../components/ModelChoiceSelect";
 import { normalizeYouTubeSubtitleMode } from "../utils";
@@ -219,9 +220,7 @@ export function TaskDetailSubtitle({ controller }: { controller: TaskDetailContr
               <label className="block md:col-span-2">
                 <div className="mb-1 text-xs text-slate-600">style</div>
                 <select className="w-full rounded border px-3 py-2 text-sm" value={translateStyle} onChange={(e) => setTranslateStyle(e.target.value)}>
-                  <option value="口语自然">口语自然</option>
-                  <option value="正式严谨">正式严谨</option>
-                  <option value="电商营销">电商营销</option>
+                  <TranslationStyleOptions />
                 </select>
               </label>
 

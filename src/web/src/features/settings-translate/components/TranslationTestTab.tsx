@@ -1,4 +1,5 @@
 import type { SettingsTranslateController } from "../useSettingsTranslateController";
+import { TranslationStyleOptions } from "../../../components/TranslationStyleOptions";
 import { Button, Section } from "../../../components/ui";
 export function TranslationTestTab({ controller }: { controller: SettingsTranslateController }) {
   const {
@@ -24,9 +25,7 @@ export function TranslationTestTab({ controller }: { controller: SettingsTransla
           <label className="block">
             <div className="mb-1 text-xs text-slate-600">翻译风格</div>
             <select className="vr-input w-full" value={testStyle} onChange={(e) => setTestStyle(e.target.value)}>
-              <option value="口语自然">口语自然</option>
-              <option value="正式严谨">正式严谨</option>
-              <option value="电商营销">电商营销</option>
+              <TranslationStyleOptions />
             </select>
           </label>
           <label className="block lg:col-span-2">
