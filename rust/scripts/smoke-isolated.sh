@@ -1668,10 +1668,12 @@ import json,os
 ok=json.loads(os.environ["BILI_OK"])
 unknown=json.loads(os.environ["BILI_UNKNOWN"])
 double=json.loads(os.environ["BILI_DOUBLE"])
-assert double["state"]=="submitted" and len(double["submitted"])==2,double
-assert ok["state"]=="submitted" and len(ok["submitted"])==1,ok
+# This dubbing fixture explicitly disables translation: never label English as zh.
+assert double["state"]=="submitted" and {(v["cid"],v["lan"]) for v in double["submitted"].values()}=={(203,"en")},double
+assert ok["state"]=="submitted" and {(v["cid"],v["lan"]) for v in ok["submitted"].values()}=={(201,"zh"),(201,"en")},ok
 assert ok["source_checksum"] and len(ok["source_checksum"])==64,ok
-assert unknown["state"]=="unknown" and unknown["inflight_cid"]==202,unknown
+assert unknown["state"]=="unknown" and unknown["inflight_cid"]==202 and unknown["inflight_lan"]=="en",unknown
+assert len(unknown["inflight_checksum"])==64 and {v["lan"] for v in unknown["submitted"].values()}=={"zh"},unknown
 PYBILI
 # A tick must not create another native draft while the status is uncertain.
 env "${bili_sync_env[@]}" ./target/debug/videoroll-v2 subtitles-tick >/dev/null
@@ -1679,29 +1681,30 @@ count="$(curl --silent --fail-with-body http://127.0.0.1:18084/__test_state)"
 COUNT="$count" python3 - <<'PYCOUNT'
 import json,os
 counts=json.loads(os.environ["COUNT"])
-assert counts["presave_101"]==1 and counts["presave_102"]==1,counts
-assert counts["presave_103_203"]==1 and counts["presave_103_204"]==1,counts
+assert counts["presave_101"]==2 and counts["presave_102"]==2,counts
+assert counts["presave_103_203"]==1 and counts["presave_103_204"]==0,counts
 PYCOUNT
 # Even an expired SRT must survive GC while its uncertain subtitle submission
 # holds an independent reference, regardless of the video's published state.
 docker exec "$container_name" psql -v ON_ERROR_STOP=1 -U postgres -d videoroll_test -c   "UPDATE storage_objects SET retain_until=now()-interval '1 minute' WHERE storage_key='$index_srt'" >/dev/null
 ./target/debug/videoroll-v2 gc --limit 100 >/dev/null
 test -s "$VIDEOROLL_V2_STORAGE_ROOT/$index_srt"
-curl --silent --fail-with-body "${hdr[@]}"   -d '{"cid":202,"submitted":true,"evidence":"Mock creator studio confirms the draft was accepted"}'   "http://127.0.0.1:18080/api/v2/bilibili/subtitles/$index_publish_id/resolve"   | grep -q '"reconciled":true'
+curl --silent --fail-with-body "${hdr[@]}"   -d '{"cid":202,"lan":"en","submitted":true,"evidence":"Mock creator studio confirms the draft was accepted"}'   "http://127.0.0.1:18080/api/v2/bilibili/subtitles/$index_publish_id/resolve"   | grep -q '"reconciled":true'
 env "${bili_sync_env[@]}" ./target/debug/videoroll-v2 subtitles-tick >/dev/null
 resolved="$(curl --silent --fail-with-body "${hdr[@]}" "http://127.0.0.1:18080/api/v2/bilibili/subtitles/$index_publish_id")"
 RESOLVED="$resolved" python3 - <<'PYRESOLVE'
 import json,os
 row=json.loads(os.environ["RESOLVED"])
 assert row["state"]=="submitted",row
-assert list(row["submitted"].values())[0]["reconciled"],row
+assert {v["lan"] for v in row["submitted"].values()}=={"zh","en"},row
+assert next(v for v in row["submitted"].values() if v["lan"]=="en")["reconciled"],row
 PYRESOLVE
 count="$(curl --silent --fail-with-body http://127.0.0.1:18084/__test_state)"
 COUNT="$count" python3 - <<'PYCOUNT'
 import json,os
 counts=json.loads(os.environ["COUNT"])
-assert counts["presave_101"]==1 and counts["presave_102"]==1,counts
-assert counts["presave_103_203"]==1 and counts["presave_103_204"]==1,counts
+assert counts["presave_101"]==2 and counts["presave_102"]==2,counts
+assert counts["presave_103_203"]==1 and counts["presave_103_204"]==0,counts
 PYCOUNT
 held="$(docker exec "$container_name" psql -At -U postgres -d videoroll_test -c   "SELECT count(*) FROM storage_object_refs WHERE owner_type='bilibili_subtitle' AND owner_id IN ('$asr_publish_id','$index_publish_id','$double_publish_id')")"
 test "$held" = 0

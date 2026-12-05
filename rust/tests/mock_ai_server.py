@@ -20,6 +20,7 @@ class Handler(BaseHTTPRequestHandler):
         if b"whisper-mock" not in body or b"audio.flac" not in body:
             return self.reply(400, {"error":"multipart ASR form absent"})
         return self.reply(200, {
+            "language":"en",
             "text":"Hello from a Rust integration test.",
             "segments":[
                 {"id":0,"start":0.2,"end":0.6,"text":"Hello from a Rust integration test."},

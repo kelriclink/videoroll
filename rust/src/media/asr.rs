@@ -45,6 +45,8 @@ struct AsrResponse {
     segments: Vec<AsrSegment>,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    language: Option<String>,
     #[serde(skip)]
     timed_words: Option<Vec<ExternalWhisperWord>>,
 }
@@ -58,6 +60,8 @@ struct Checkpoint {
     words: Option<Vec<ExternalWhisperWord>>,
     #[serde(default)]
     vad_spans: Vec<(u64, u64)>,
+    #[serde(default)]
+    language: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct TranslationCheckpoint {
@@ -351,6 +355,7 @@ fn cloudflare_response(data: Value, seconds: f64) -> AppResult<AsrResponse> {
     Ok(AsrResponse {
         segments,
         text: String::new(),
+        language: result["language"].as_str().map(str::to_owned),
         timed_words: None,
     })
 }
@@ -1117,6 +1122,7 @@ fn external_whisper_response(
     Ok(AsrResponse {
         text,
         segments,
+        language: payload["language"].as_str().map(str::to_owned),
         timed_words: timeline,
     })
 }
@@ -1447,6 +1453,7 @@ fn local_whisper_response(mut payload: Value, seconds: f64) -> AppResult<AsrResp
             return Ok(AsrResponse {
                 segments: Vec::new(),
                 text: String::new(),
+                language: None,
                 timed_words: Some(Vec::new()),
             });
         }
@@ -2964,6 +2971,7 @@ async fn process_selective(
         metadata["export_ass"]=json!(profile.formats.iter().any(|v|v=="ass"));
         metadata["translated"] = json!(edited);
         metadata["translation"] = json!(true);
+        metadata["target_language"] = json!(profile.target_lang);
         metadata["selective_retranslate"] = json!(plan);
         metadata["selective_translation_profile"] = json!({
             "provider":profile.translate_provider,
@@ -3516,6 +3524,8 @@ async fn process_inner(
     let mut global_words = Some(Vec::<ExternalWhisperWord>::new());
     let mut global_vad = Vec::new();
     let used_source_captions = preferred.is_some();
+    let mut detected_languages = std::collections::BTreeSet::new();
+    let mut missing_language = false;
     if let Some((source, final_cues)) = &recovered {
         cues = final_cues.as_ref().unwrap_or(source).clone();
     } else if let Some(captions) = preferred {
@@ -3548,9 +3558,9 @@ async fn process_inner(
                         && row.offset_ms == offset_ms
                         && row.fingerprint == asr_identity
                 });
-            let (rows, words, vad_spans) = if let Some(cached) = cached {
+            let (rows, words, vad_spans, language) = if let Some(cached) = cached {
                 let _=original_log(db,registry,job,&format!("asr: resume window {}/{}",index+1,count)).await;
-                (cached.cues, cached.words, cached.vad_spans)
+                (cached.cues, cached.words, cached.vad_spans, cached.language)
             } else {
                 let flac = workspace.join(format!(
                     "audio-{index:05}.{}",
@@ -3609,6 +3619,7 @@ async fn process_inner(
                 let response =
                     result.ok_or_else(|| AppError::Unavailable("ASR returned no result".into()))?;
                 let words = response.timed_words.clone();
+                let language = response.language.clone();
                 let mut vad_spans = Vec::new();
                 let mut result = normalize_asr(response, offset_ms, 0, (duration * 1000.) as u64)?;
                 // CUDA Whisper already runs Silero VAD and supplies original
@@ -3654,6 +3665,7 @@ async fn process_inner(
                         cues: result.clone(),
                         words: words.clone(),
                         vad_spans: vad_spans.clone(),
+                        language: language.clone(),
                     })
                     .map_err(|_| AppError::Invalid("ASR checkpoint encode failed".into()))?,
                 )
@@ -3663,8 +3675,15 @@ async fn process_inner(
                 if cuda_local && !direct {
                     let _ = fs::remove_file(flac.with_extension("wav.cuda-batches.json")).await;
                 }
-                (result, words, vad_spans)
+                (result, words, vad_spans, language)
             };
+            if !rows.is_empty() {
+                if let Some(language) = language.filter(|v| !v.trim().is_empty() && v != "auto") {
+                    detected_languages.insert(language.to_ascii_lowercase());
+                } else {
+                    missing_language = true;
+                }
+            }
             if let Some(mut all) = global_words.take() {
                 if let Some(mut next) = words {
                     for w in &mut next {
@@ -4235,12 +4254,18 @@ async fn process_inner(
             .all(|(a, b)| a.start_ms == b.start_ms && a.end_ms == b.end_ms);
     let translated = profile.translate_enabled
         || (recovered_final && aligned && resume.as_ref().is_some_and(|p| p.original_translated));
+    let source_language = youtube_info.as_ref().map(|s| s.language.clone())
+        .or_else(|| (!missing_language && detected_languages.len() == 1)
+            .then(|| detected_languages.iter().next().cloned()).flatten())
+        .or_else(|| (profile.asr_language != "auto" && !profile.asr_language.is_empty() && detected_languages.len() <= 1)
+            .then(|| profile.asr_language.clone()));
     let metadata = serde_json::to_vec(&json!({
         "source":original,"translated":cues,
         "render_display":display,"render_bilingual":profile.bilingual,
         "export_ass":profile.formats.iter().any(|v|v=="ass"),
         "readability":readability_stats,"subtitle_quality":quality,
         "model":config.asr_model,"translation":translated,"youtube_subtitle":youtube_info,"subtitle_resume_plan":resume,"source_video_sha256":source_digest,
+        "source_language":source_language,"target_language":profile.target_lang,
         "rag_evidence_ids":research.evidence_ids,"rag_digest":research.digest,
         "translation_scenes":translation_scenes,"translation_quality_issues":translation_quality,"context_memory":rolling_memory,"running_summary":rolling_summary
     }))
@@ -4438,6 +4463,7 @@ mod tests {
             normalize_asr(
                 AsrResponse {
                     text: "hello".into(),
+                    language: None,
                     timed_words: None,
                     segments: vec![]
                 },
@@ -4450,6 +4476,7 @@ mod tests {
         let rows = normalize_asr(
             AsrResponse {
                 text: String::new(),
+                language: None,
                 timed_words: None,
                 segments: vec![
                     AsrSegment {
@@ -4484,6 +4511,7 @@ mod tests {
     fn confidence_filter_needs_correlated_warning_signals() {
         let response = AsrResponse {
             text: "".into(),
+            language: None,
             timed_words: None,
             segments: vec![
                 AsrSegment {

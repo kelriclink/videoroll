@@ -1,7 +1,7 @@
 """Local-only Bilibili native subtitle draft protocol simulator.
 
 AID 101 returns success for CID 201.
-AID 102 accepts the draft but reports HTTP 503 for CID 202; its response is
+AID 102 accepts zh but reports HTTP 503 for CID 202 en; its response is
 intentionally ambiguous, so the Rust worker must never retry preSave without
 manual evidence. Only disposable tests can access this server.
 """
@@ -94,16 +94,20 @@ class Handler(BaseHTTPRequestHandler):
                     or b"application/x-subrip" not in raw
                     or b"Hello from a Rust integration test" not in raw):
                 return self.reply(400,{"code":-403,"message":"wrong SRT multipart payload"})
+            lan = "en" if b'filename="videoroll.en.srt"' in raw else "zh" if b'filename="videoroll.zh.srt"' in raw else None
+            if lan is None or (lan=="en" and "译文：".encode() in raw):
+                return self.reply(400,{"code":-403,"message":"incorrect track filename or content"})
             COUNTS["upload"]+=1
-            return self.reply(200,{"code":0,"data":{"location":"https://mock.invalid/subtitle.srt"}})
+            return self.reply(200,{"code":0,"data":{"location":f"https://mock.invalid/subtitle.{lan}.srt"}})
         if u.path=="/x/v2/dm/subtitle/draft/preSave":
             params=parse_qs(raw.decode())
             if params.get("type")!=["1"] or params.get("csrf")!=["1234567890123456"]:
                 return self.reply(400,{"code":-403,"message":"wrong draft form"})
             try:
                 fields=json.loads(params["files"][0])
-                assert len(fields)==1 and fields[0]["lan"]=="zh" and fields[0]["subtitle_id"]==0
-                assert fields[0]["url"]=="https://mock.invalid/subtitle.srt"
+                assert len(fields)==1 and fields[0]["lan"] in ("zh","en") and fields[0]["subtitle_id"]==0
+                lan=fields[0]["lan"]
+                assert fields[0]["url"]==f"https://mock.invalid/subtitle.{lan}.srt"
             except (KeyError,ValueError,IndexError,AssertionError):
                 return self.reply(400,{"code":-403,"message":"wrong subtitle files"})
             aid=params.get("aid",[""])[0]
@@ -113,7 +117,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,{"code":0,"data":{"submitted":True}})
             if aid=="102" and cid=="202":
                 COUNTS["presave_102"]+=1
-                return self.reply(503,{"code":-503,"message":"simulated uncertain upstream"})
+                if lan=="en":
+                    return self.reply(503,{"code":-503,"message":"simulated uncertain upstream"})
+                return self.reply(200,{"code":0,"data":{"submitted":True}})
             if aid=="103" and cid in ("203","204"):
                 COUNTS[f"presave_103_{cid}"]+=1
                 return self.reply(200,{"code":0,"data":{"submitted":True}})

@@ -633,6 +633,7 @@ async fn reconcile_p2_subtitles(db: &Database, limit: i64) -> AppResult<u64> {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+                crate::bili_subtitles::retain_timeline(&mut tx, task, id, &source).await?;
                 reopened += 1;
             }
         }

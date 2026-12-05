@@ -241,6 +241,8 @@ type NativeSubtitleRecord = {
   attempts: number;
   next_attempt_at: string;
   inflight_cid: number | null;
+  inflight_lan?: string | null;
+  inflight_checksum?: string | null;
   last_error: string | null;
 };
 const NATIVE_SUBTITLE_STATUS: Record<NativeSubtitleState, string> = {
@@ -291,6 +293,7 @@ function NativeSubtitlePanel({ connected }: { connected: boolean }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           cid: row.inflight_cid,
+          lan: row.inflight_lan || "zh",
           submitted,
           evidence: evidence.trim(),
         }),
@@ -333,7 +336,7 @@ function NativeSubtitlePanel({ connected }: { connected: boolean }) {
             <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-slate-500">
               <span>稿件 aid：{row.aid}</span>
               <span>应有分 P：{row.expected_parts}</span>
-              <span>已提交分 P：{Object.keys(row.submitted || {}).length}</span>
+              <span>已提交字幕轨道：{Object.keys(row.submitted || {}).length}</span>
               <span>执行次数：{row.attempts}</span>
               {row.state === "retry" && <span>下次重试：{formatTime(row.next_attempt_at)}</span>}
             </div>
@@ -341,12 +344,12 @@ function NativeSubtitlePanel({ connected }: { connected: boolean }) {
             {row.state === "unknown" && row.inflight_cid != null && (
               <button type="button" className="mt-2 rounded border border-orange-300 px-2 py-1 text-orange-800"
                 onClick={() => { setChecking(row.publish_job_id); setEvidence(""); setSubmitted(false); }}>
-                人工核实 CID {row.inflight_cid} 字幕草稿
+                人工核实 CID {row.inflight_cid} / {row.inflight_lan || "zh"} 字幕草稿
               </button>
             )}
             {checking === row.publish_job_id && (
               <div className="mt-3 space-y-2 rounded border border-orange-200 p-3 dark:border-orange-900">
-                <p>请先登录 B站创作中心，检查 aid {row.aid} / cid {row.inflight_cid} 的中文字幕草稿。</p>
+                <p>请先登录 B站创作中心，检查 aid {row.aid} / cid {row.inflight_cid} 的 {row.inflight_lan || "zh"} 字幕草稿。</p>
                 <label className="flex items-center gap-2">
                   <input type="checkbox" checked={submitted} onChange={(e) => setSubmitted(e.target.checked)} />
                   已确认草稿存在（不勾选代表确认草稿不存在）
