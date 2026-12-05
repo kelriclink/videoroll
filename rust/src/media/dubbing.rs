@@ -365,6 +365,14 @@ fn native_progress(value: &Value) -> (String, u64) {
     };
     (status.into(), progress)
 }
+// Ignore wall-clock elapsed counters: unchanged status must not generate WAL.
+fn progress_sample(value: &Value) -> Value {
+    let stage = &value["current_stage"];
+    let row = value["stages"].as_array().and_then(|rows| rows.iter().find(|r| &r["name"] == stage));
+    json!([native_progress(value), stage, value["engine"], value["segments_completed"],
+        value["segments_total"], value["cpu_ready"],
+        row.map(|r| &r["progress"]), row.map(|r| &r["message"])])
+}
 async fn save_progress(db: &Database, job: &WorkItem, value: &Value) -> AppResult<()> {
     let (phase, progress) = native_progress(value);
     let engine = value["engine"].as_str().unwrap_or("youdub");
@@ -530,8 +538,11 @@ async fn run_monitored(
         waiting["current_stage"] = json!("waiting_demucs");
         save_progress(db, job, &waiting).await?;
         let lane = phase_slot(runtime, db, job, ".videoroll-demucs-slot.lock", false).await?;
-        // Reclaim idle MOSS weights before applying the normal Demucs budget.
-        // The native bridge also holds a whole-allocation lifetime fence.
+        // Publish a kernel-owned demand marker BEFORE waiting for VRAM.
+        // A busy resident server may not answer release_idle IPC; its next
+        // completed TTS boundary must nevertheless see this Demucs request.
+        let _demucs_demand = phase_slot(runtime, db, job, ".videoroll-demucs-admission-wait-v1.lock", false).await?;
+        // The native bridge separately holds the whole-allocation lifetime fence.
         crate::youdub_control_v1::release_idle_moss(runtime).await;
         wait_phase_memory(db, job, runtime, 12_000, false).await?;
         // VoxCPM2 is small enough to warm alongside Demucs. MOSS is loaded
@@ -789,15 +800,22 @@ async fn run_monitored_phase(
     if let Some(guard) = resident_guard.as_mut() {
         guard.armed = true;
     }
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_sample = None;
     let outcome = loop {
         tokio::select! {
             exited=child.wait()=>{let result=exited?;group.0=None;break Ok(result);}
             _=tick.tick()=>{
                 if let Err(e)=active_lease(db,job).await{break Err(e);}
-                match tokio::time::timeout(Duration::from_secs(3),self::command(config,runtime,&bridge_args("--status",id))).await{
-                    Ok(Ok(value))=>{if let Err(e)=save_progress(db,job,&value).await{break Err(e);}},
+                match tokio::time::timeout(Duration::from_secs(4),self::command(config,runtime,&bridge_args("--status",id))).await{
+                    Ok(Ok(value))=>{
+                        let sample = progress_sample(&value);
+                        if last_sample.as_ref() != Some(&sample) {
+                            if let Err(e)=save_progress(db,job,&value).await{break Err(e);}
+                            last_sample=Some(sample);
+                        }
+                    },
                     _=>{tracing::debug!(job_id=%job.id,"YouDub status sample temporarily unavailable");}
                 }
             }
@@ -2688,6 +2706,18 @@ mod tests {
             native_progress(&json!({"current_stage":"waiting_gpu","stages":[]})),
             ("preparing".into(), 1)
         );
+    }
+    #[test]
+    fn progress_samples_ignore_elapsed_time_but_keep_meaningful_changes() {
+        let mut status = json!({"current_stage":"tts","stages":[{"name":"tts","status":"running","progress":50,"elapsed_seconds":1,"message":"working"}]});
+        let first = progress_sample(&status);
+        status["stages"][0]["elapsed_seconds"] = json!(11);
+        assert_eq!(progress_sample(&status), first);
+        status["stages"][0]["progress"] = json!(51);
+        assert_ne!(progress_sample(&status), first);
+        status["stages"][0]["progress"] = json!(50);
+        status["cpu_ready"] = json!(true);
+        assert_ne!(progress_sample(&status), first);
     }
     #[test]
     fn only_explicit_absence_allows_native_create() {

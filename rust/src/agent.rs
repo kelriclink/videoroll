@@ -472,13 +472,13 @@ async fn call_model(
     provider: &crate::providers::TranslationProvider,
     history: &[Value],
 ) -> AppResult<Value> {
-    let body = json!({
+    let mut body = json!({
         "model":provider.model,
         "messages":history,
         "temperature":0.2,
         "max_tokens":provider.max_output_tokens.unwrap_or(1200).min(2500),
         "response_format":{"type":"json_object"},
-        "stream":false
+        "stream":provider.agent_stream
     });
     // UTF-8 byte length plus message framing is a conservative estimate,
     // not a provider tokenizer or a billing-accurate token count.
@@ -489,6 +489,7 @@ async fn call_model(
         return Err(AppError::Unavailable("research prompt exceeds estimated context budget".into()));
     }
     reserve_model_tokens(db,job,input,output).await?;
+    provider.apply_openai_options(&mut body);
     let mut request = client
         .post(provider.endpoint.clone())
         .timeout(Duration::from_secs(provider.timeout_seconds.min(180)))
@@ -496,17 +497,14 @@ async fn call_model(
     if let Some(secret) = provider.api_key.as_ref() {
         request = request.bearer_auth(secret);
     }
-    let value = crate::ai_usage::chat_json(
-        db,
-        request,
-        &provider.endpoint,
-        &provider.model,
-        "rag_agent",
-        Some(job.task_id),
-        4 * 1024 * 1024,
-        "RAG Agent",
-    )
-    .await?;
+    let value = if provider.agent_stream {
+        crate::media::translation_trace::SUBTITLE_JOB.scope(job.clone(),
+            crate::ai_usage::chat_json_traced(db,request,&provider.endpoint,&provider.model,
+                "rag_agent",Some(job.task_id),4*1024*1024,"RAG Agent")).await?
+    } else {
+        crate::ai_usage::chat_json(db,request,&provider.endpoint,&provider.model,
+            "rag_agent",Some(job.task_id),4*1024*1024,"RAG Agent").await?
+    };
     if let Some(usage)=value.get("usage"){
         let price=crate::ai_usage::reported_cost(db,&provider.endpoint,&provider.model,usage).await;
         observe_model_usage(db,job,input.saturating_add(output),usage,price).await?;

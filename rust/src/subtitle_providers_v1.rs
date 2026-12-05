@@ -102,7 +102,10 @@ fn public_models(raw: &Value) -> AppResult<Vec<Value>> {
             "id":id,"context_window":ctx,"max_output_tokens":output,
             "temperature":temp,
             "enable_thinking":bool_or(entry.get("enable_thinking"),false),
-            "reasoning_effort":effort,"reasoning_format":format
+            "reasoning_effort":effort,"reasoning_format":format,
+            "openai_reasoning_effort":text_or(entry.get("openai_reasoning_effort"),"default"),
+            "fast_mode":bool_or(entry.get("fast_mode"),false),
+            "agent_stream":bool_or(entry.get("agent_stream"),true)
         }));
     }
     Ok(models)

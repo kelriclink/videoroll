@@ -284,18 +284,31 @@ def status(task_id: str) -> dict:
     # permission repair or model initialization on a progress poll.
     db_path = RUNTIME / "data/youdub.sqlite"
     uri = "file:" + quote(str(db_path), safe="/") + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=0.5)
-    try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN")
-        row = conn.execute("SELECT id,status,current_stage,session_path,final_video_path,error_message FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if row is None:
-            raise LookupError(f"Unknown YouDub task {task_id}")
-        task = dict(row)
-        task["stages"] = [dict(r) for r in conn.execute(
-            "SELECT name,status,progress,error_message,last_message,started_at,completed_at FROM task_stages WHERE task_id=? ORDER BY CASE name WHEN 'download' THEN 1 WHEN 'separate' THEN 2 WHEN 'asr' THEN 3 WHEN 'asr_fix' THEN 4 WHEN 'translate' THEN 5 WHEN 'split_audio' THEN 6 WHEN 'tts' THEN 7 WHEN 'merge_audio' THEN 8 WHEN 'merge_video' THEN 9 ELSE 99 END", (task_id,))]
-    finally:
-        conn.close()
+    # Retry the entire read snapshot; never fabricate a successful receipt.
+    # Bound retry time and reopen the connection after SQLITE_BUSY/LOCKED.
+    for attempt in range(5):
+        conn = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            row = conn.execute("SELECT id,status,current_stage,session_path,final_video_path,error_message FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"Unknown YouDub task {task_id}")
+            task = dict(row)
+            task["stages"] = [dict(r) for r in conn.execute(
+                "SELECT name,status,progress,error_message,last_message,started_at,completed_at FROM task_stages WHERE task_id=? ORDER BY CASE name WHEN 'download' THEN 1 WHEN 'separate' THEN 2 WHEN 'asr' THEN 3 WHEN 'asr_fix' THEN 4 WHEN 'translate' THEN 5 WHEN 'split_audio' THEN 6 WHEN 'tts' THEN 7 WHEN 'merge_audio' THEN 8 WHEN 'merge_video' THEN 9 ELSE 99 END", (task_id,))]
+            break
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", None)
+            busy = (isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)) or "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()
+            if not busy or attempt == 4:
+                raise
+            print(f"YouDub status busy retry={attempt+1}", file=sys.stderr, flush=True)
+        finally:
+            if conn is not None:
+                conn.close()
+        time.sleep(0.1 * (attempt+1))
     result = {
         "id": task_id, "status": task["status"],
         "current_stage": task.get("current_stage"),
@@ -336,14 +349,14 @@ def run(task_id: str, *, separation_only: bool = False, merge_only: bool = False
         with (RUNTIME / f".native-{lane}-execution.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if separation_only:
-                from gpu_cooperative import moss_demucs_memory
+                from gpu_cooperative import demucs_memory
                 # A queued release request can be served only between resident
                 # jobs. The lifetime lease is authoritative even if IPC fails.
                 try:
                     resident_request("release_idle", timeout=0.5)
                 except (OSError, RuntimeError, ValueError):
                     pass
-                with moss_demucs_memory(RUNTIME):
+                with demucs_memory(RUNTIME):
                     # Prefetch only CPU file pages. Demucs still owns the
                     # allocation lease, so no MOSS GPU weights are loaded here.
                     if task_tts_provider(task_id) == "moss-tts":
@@ -620,6 +633,11 @@ def serve_resident() -> None:
                         result = run(task_id)
                         if provider == "moss-tts" and moss_is_loaded():
                             idle_released = False
+                            from gpu_cooperative import demucs_waiting
+                            # A live Demucs waiter wins at this completed TTS
+                            # boundary instead of waiting for the idle timeout.
+                            if demucs_waiting(RUNTIME):
+                                release_idle_moss()
                         gc.collect()
                         torch.cuda.empty_cache()
                     finally:
@@ -657,8 +675,9 @@ def serve_resident() -> None:
                     print(f"MOSS CPU cache trim failed: {type(exc).__name__}: {exc}", flush=True)
             # UnixStreamServer is single-threaded: this callback cannot run
             # concurrently with a task or model load. Leave VoxCPM2 unchanged.
+            from gpu_cooperative import demucs_waiting
             if (resident_provider["value"] == "moss-tts" and moss_is_loaded()
-                    and idle_release_due(RUNTIME, last_used, time.monotonic())):
+                    and (demucs_waiting(RUNTIME) or idle_release_due(RUNTIME, last_used, time.monotonic()))):
                 try:
                     release_idle_moss()
                 except Exception as exc:

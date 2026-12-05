@@ -307,7 +307,7 @@ async fn review_model_window(
     client:&reqwest::Client, title:&str, summary:&str, subtitle:&str, rules:&str,
     index:usize, total:usize,
 )->AppResult<Value>{
-    let payload = json!({
+    let mut payload = json!({
         "model":provider.model,
         "temperature":0,
         "response_format":{"type":"json_object"},
@@ -319,6 +319,7 @@ async fn review_model_window(
                  "subtitle_batch":subtitle,"batch_index":index,"batch_total":total}).to_string()}
         ]
     });
+    provider.apply_openai_options(&mut payload);
     let mut request = client.post(provider.endpoint.clone()).json(&payload);
     if let Some(token) = provider.api_key.as_ref() {
         request = request.bearer_auth(token);

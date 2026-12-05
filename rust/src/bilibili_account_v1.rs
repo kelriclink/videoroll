@@ -880,6 +880,7 @@ async fn recommend_type_impl(
         .timeout(Duration::from_secs(model.timeout_seconds.min(120)))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    model.apply_openai_options(&mut body);
     let mut request = client.post(model.endpoint.clone()).json(&body);
     if let Some(key) = model.api_key.as_deref() {
         request = request.bearer_auth(key);

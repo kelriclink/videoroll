@@ -13,6 +13,7 @@ pub(crate) struct Trace {
     job: WorkItem,
     id: Uuid,
     model: String,
+    agent_output: bool,
     pending: String,
     seen: usize,
     saved: usize,
@@ -42,6 +43,7 @@ impl Trace {
             job,
             id: Uuid::new_v4(),
             model: model.chars().take(255).collect(),
+            agent_output: operation == "rag_agent",
             pending: String::new(),
             seen: 0,
             saved: 0,
@@ -56,8 +58,8 @@ impl Trace {
             // to a previous lease are stale. Keep every sibling independently live.
             sqlx::query("UPDATE translation_agent_runs SET status='interrupted',finished_at=now(),updated_at=now(),error='worker interrupted' WHERE agent_type='subtitle_translation_thinking' AND status='running' AND checkpoint->>'native_job_id'=$1 AND checkpoint->>'native_lease' IS DISTINCT FROM $2")
                 .bind(trace.job.id.to_string()).bind(trace.job.lease_token.to_string()).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO translation_agent_runs(id,agent_type,status,task_id,term,domain,query,checkpoint,lease_owner) VALUES($1,'subtitle_translation_thinking','running',$2,'字幕翻译 Think','subtitle_translation',$3,$4,$5)")
-                .bind(trace.id).bind(trace.job.task_id).bind(&trace.model).bind(json!({"native_job_id":trace.job.id,"native_lease":trace.job.lease_token,"operation":operation})).bind(trace.job.lease_token.to_string()).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO translation_agent_runs(id,agent_type,status,task_id,term,domain,query,checkpoint,lease_owner) VALUES($1,'subtitle_translation_thinking','running',$2,$6,'subtitle_translation',$3,$4,$5)")
+                .bind(trace.id).bind(trace.job.task_id).bind(&trace.model).bind(json!({"native_job_id":trace.job.id,"native_lease":trace.job.lease_token,"operation":operation})).bind(trace.job.lease_token.to_string()).bind(if trace.agent_output {"Agent 实时输出"} else {"字幕翻译 Think"}).execute(&mut *tx).await?;
             trace.event(&mut tx,"agent_run.started","translation_thinking.started","running",json!({})).await?;
             tx.commit().await?;
             Ok::<(),AppError>(())
@@ -110,10 +112,12 @@ impl Trace {
         else {
             return;
         };
-        let Some(text) = delta["reasoning_content"]
-            .as_str()
-            .or_else(|| delta["reasoning"].as_str())
-        else {
+        let visible = if self.agent_output {
+            delta["content"].as_str()
+        } else {
+            delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str())
+        };
+        let Some(text) = visible else {
             return;
         };
         self.seen = self.seen.saturating_add(text.chars().count());
@@ -134,7 +138,12 @@ impl Trace {
             let mut tx=fenced(&self.db,&self.job).await?;
             let n=sqlx::query("UPDATE translation_agent_runs SET updated_at=now() WHERE id=$1 AND status='running' AND lease_owner=$2").bind(self.id).bind(self.job.lease_token.to_string()).execute(&mut *tx).await?.rows_affected();
             if n!=1{return Err(AppError::Conflict("translation trace is no longer active".into()));}
-            self.event(&mut tx,"agent_run.step_appended","translation_thinking.delta","running",json!({"thinking_delta":self.pending})).await?;
+            let (action, payload) = if self.agent_output {
+                ("agent_output.delta", json!({"output_delta":self.pending}))
+            } else {
+                ("translation_thinking.delta", json!({"thinking_delta":self.pending}))
+            };
+            self.event(&mut tx,"agent_run.step_appended",action,"running",payload).await?;
             tx.commit().await?;
             Ok::<(),AppError>(())
         }.await;

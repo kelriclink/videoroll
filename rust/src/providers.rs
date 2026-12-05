@@ -17,8 +17,29 @@ pub struct TranslationProvider {
     pub max_output_tokens: Option<u64>,
     pub context_window: Option<u64>,
     pub enable_thinking: bool,
+    pub fast_mode: bool,
+    pub openai_reasoning_effort: String,
+    pub agent_stream: bool,
     pub timeout_seconds: u64,
     pub max_retries: u32,
+}
+impl TranslationProvider {
+    /// Explicit opt-in: OpenAI-compatible local providers retain old payloads.
+    pub(crate) fn apply_openai_options(&self, body: &mut Value) {
+        if self.api_type != "openai" { return; }
+        if self.fast_mode { body["service_tier"] = json!("priority"); }
+        if self.openai_reasoning_effort != "default" {
+            body["reasoning_effort"] = json!(self.openai_reasoning_effort);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("temperature");
+                obj.remove("enable_thinking");
+                obj.remove("chat_template_kwargs");
+                if let Some(limit) = obj.remove("max_tokens") {
+                    obj.insert("max_completion_tokens".into(), limit);
+                }
+            }
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicProvider {
@@ -231,6 +252,9 @@ pub async fn resolve(
             .get("enable_thinking")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        fast_mode: model["fast_mode"].as_bool().unwrap_or(false),
+        openai_reasoning_effort: model["openai_reasoning_effort"].as_str().unwrap_or("default").into(),
+        agent_stream: model["agent_stream"].as_bool().unwrap_or(true),
         timeout_seconds: timeout,
         max_retries: retries,
     })
@@ -268,6 +292,22 @@ mod tests {
         assert_eq!(selected_model(&profile,"other","x").unwrap(),("other".into(),"x".into()));
         assert!(selected_model(&profile,"other","").is_err());
         assert!(selected_model(&json!({}),"legacy","").is_err());
+    }
+    #[test]
+    fn openai_options_are_explicit_and_provider_scoped() {
+        let mut provider=TranslationProvider{id:"p".into(),endpoint:endpoint("https://api.openai.com/v1").unwrap(),model:"gpt".into(),api_type:"openai".into(),api_key:None,temperature:0.2,max_output_tokens:Some(2000),context_window:None,enable_thinking:false,fast_mode:false,openai_reasoning_effort:"default".into(),agent_stream:true,timeout_seconds:30,max_retries:1};
+        let initial=json!({"temperature":0.2,"max_tokens":2000});
+        let mut body=initial.clone();
+        provider.apply_openai_options(&mut body);
+        assert_eq!(body,initial);
+        provider.fast_mode=true;
+        provider.openai_reasoning_effort="xhigh".into();
+        provider.apply_openai_options(&mut body);
+        assert_eq!(body,json!({"service_tier":"priority","reasoning_effort":"xhigh","max_completion_tokens":2000}));
+        provider.api_type="cerebras".into();
+        let mut body=initial.clone();
+        provider.apply_openai_options(&mut body);
+        assert_eq!(body,initial);
     }
     #[test]
     fn token_limits_are_exact_safe_integers() {

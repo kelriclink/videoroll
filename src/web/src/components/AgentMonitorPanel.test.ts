@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildAgentMonitorGroups,
   thinkingText,
+  agentOutputText,
   type AgentMonitorRun,
 } from "./AgentMonitorPanel.helpers";
 
@@ -43,6 +44,16 @@ describe("AgentMonitorPanel grouping", () => {
 });
 
 
+describe("agent visible output", () => {
+  it("accumulates only visible output, never reasoning", () => {
+    const trace=run({steps:[
+      {action:"agent_output.delta",output:{output_delta:"hello "}},
+      {action:"translation_thinking.delta",output:{thinking_delta:"ignored"}},
+      {action:"agent_output.delta",output:{output_delta:"<world>"}},
+    ]});
+    expect(agentOutputText(trace)).toBe("hello <world>");
+  });
+});
 describe("provider thinking trace", () => {
   it("renders only explicit reasoning deltas, in order, as bounded plain text", () => {
     const trace = run({ agent_type: "subtitle_translation_thinking", steps: [

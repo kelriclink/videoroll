@@ -306,7 +306,7 @@ class MossBatchTests(unittest.TestCase):
              patch.object(MOSS, "_attempt_generate", generate), \
              patch.object(MOSS, "_decode_batch", decode), \
              patch.object(MOSS, "_move_codec", side_effect=lambda device: events.append(("move", device))), \
-             patch.object(MOSS, "_save_audio", side_effect=lambda path, *a: saved.append(path.name)), \
+             patch.object(MOSS, "_save_audio", side_effect=lambda path, *a: (saved.append(path.name), events.append(("save", path.name)))), \
              patch.object(MOSS, "_PROCESSOR", processor):
             MOSS._process_window(Path("."), chunks, progress)
         self.assertEqual(saved, ["1.wav", "2.wav"])
@@ -316,6 +316,7 @@ class MossBatchTests(unittest.TestCase):
             ("enter", "generation_unit"), ("generate", 2), ("exit", "generation_unit"),
             ("enter", "decode_window"), ("decode", True), ("decode", True),
             ("move", "cpu"), ("exit", "decode_window"),
+            ("save", "1.wav"), ("save", "2.wav"),
         ])
 
     def test_asr_lane_signals_memory_wait_before_compute_admission(self):

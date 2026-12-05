@@ -117,6 +117,40 @@ class GateTests(unittest.TestCase):
                                         deadline=time.monotonic()+1) as mode:
             self.assertEqual(mode, "burst")
 
+    def test_demucs_admission_visible_before_python_worker_starts(self):
+        import fcntl
+        self.assertFalse(gpu.demucs_waiting(self.root))
+        with (self.root / ".videoroll-demucs-admission-wait-v1.lock").open("a") as marker:
+            fcntl.flock(marker, fcntl.LOCK_EX)
+            self.assertTrue(gpu.demucs_waiting(self.root))
+        self.assertFalse(gpu.demucs_waiting(self.root))
+
+    def test_demucs_waiter_is_visible_until_memory_handoff(self):
+        from threading import Event, Thread
+        entered, release = Event(), Event()
+        def separate():
+            with gpu.demucs_memory(self.root):
+                entered.set()
+                release.wait(3)
+        with gpu.moss_demucs_memory(self.root):
+            thread = Thread(target=separate)
+            thread.start()
+            try:
+                deadline = time.monotonic()+2
+                while not gpu.demucs_waiting(self.root):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+                self.assertFalse(entered.is_set())
+            except BaseException:
+                release.set()
+                raise
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertFalse(gpu.demucs_waiting(self.root))
+        finally:
+            release.set()
+            thread.join(3)
+
     def test_asr_waiting_marker_precedes_next_moss_unit(self):
         from threading import Event, Thread
         import fcntl

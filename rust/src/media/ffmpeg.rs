@@ -391,7 +391,7 @@ async fn run_ffmpeg(config: &Config, args: &[String], label: &str) -> AppResult<
     let encode=matches!(label,"VAAPI subtitle overlay"|"VAAPI legacy subtitle render"|"software render"|"soft subtitle mux");
     let (status,stderr_bytes)=if let Some(t)=telemetry.filter(|_|encode){
         let mut child=Command::new(&config.ffmpeg_binary)
-            .args(["-progress","pipe:1","-nostats","-stats_period","5"])
+            .args(["-progress","pipe:1","-nostats","-stats_period","10"])
             .args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .kill_on_drop(true).spawn()?;
         let stdout=child.stdout.take().ok_or_else(||AppError::Unavailable("FFmpeg progress pipe absent".into()))?;

@@ -7,7 +7,7 @@ Rust-pinned task selects the MOSS provider.
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import gc
 import hashlib
 import json
@@ -884,22 +884,39 @@ def _process_chunk(rows, progress, first_result=None):
     _commit_waveforms(rows, waveforms, progress)
 
 
-def _commit_waveforms(rows, waveforms, progress):
+def _commit_waveforms(rows, waveforms, progress, *, runtime=None):
+    save_seconds = callback_seconds = retry_seconds = 0.0
     for row, waveform in zip(rows, waveforms):
         if waveform is None:
-            # A retry generates new tokens; do not leave codec weights on GPU.
-            _move_codec("cpu")
-            _retry_single(row, progress)
+            # Only the retry computation needs GPU ownership. Legacy fallback
+            # callers already hold the gate; the normal window commits outside.
+            tick = time.monotonic()
+            gate = _batch_compute(runtime, "retry_single") if runtime is not None else nullcontext()
+            with gate:
+                _move_codec("cpu")
+                _retry_single(row, progress)
+            retry_seconds += time.monotonic()-tick
             continue
         path = progress["path"](row["index"])
+        tick = time.monotonic()
         _save_audio(path, waveform, int(_PROCESSOR.model_config.sampling_rate))
+        elapsed = time.monotonic()-tick
+        save_seconds += elapsed
+        if elapsed >= 2:
+            print(f"VideoRoll MOSS slow waveform save index={row['index']} seconds={elapsed:.3f}", flush=True)
         progress["completed"] += 1
         callback = progress["callback"]
         if callback:
+            tick = time.monotonic()
             callback(
                 round(progress["completed"] / progress["total"] * 100),
                 f"Prepared {progress['completed']}/{progress['total']} MOSS TTS clips",
             )
+            elapsed = time.monotonic()-tick
+            callback_seconds += elapsed
+            if elapsed >= 2:
+                print(f"VideoRoll MOSS slow progress callback index={row['index']} seconds={elapsed:.3f}", flush=True)
+    print(f"VideoRoll MOSS timing phase=waveform_commit clips={len(rows)} save_seconds={save_seconds:.3f} callback_seconds={callback_seconds:.3f} retry_seconds={retry_seconds:.3f} seconds={save_seconds+callback_seconds+retry_seconds:.3f}", flush=True)
 
 
 def _decode_window_size() -> int:
@@ -959,6 +976,7 @@ def _process_window(runtime, chunks, progress):
                 _process_chunk(rows, progress, (outcome, packed))
     if not prepared:
         return
+    decoded = []
     with _batch_compute(runtime, "decode_window"):
         try:
             for rows, packed in prepared:
@@ -968,9 +986,13 @@ def _process_window(runtime, chunks, progress):
                     print(f"VideoRoll MOSS decode window recovery: {exc}", flush=True)
                     _move_codec("cpu")
                     waveforms = [None] * len(rows)
-                _commit_waveforms(rows, waveforms, progress)
+                decoded.append((rows, waveforms))
         finally:
             _codec_boundary(runtime)
+    # The waveforms are CPU arrays. Disk fsync and database callbacks must
+    # never hold exclusive GPU compute admission for successful batches.
+    for rows, waveforms in decoded:
+        _commit_waveforms(rows, waveforms, progress, runtime=runtime)
 
 
 def generate_moss(

@@ -101,6 +101,7 @@ async fn test(
             if let Some(max) = resolved.max_output_tokens {
                 body["max_tokens"] = json!(max.min(8192));
             }
+            resolved.apply_openai_options(&mut body);
             (
                 resolved.endpoint,
                 resolved.model,

@@ -349,9 +349,11 @@ fn topic_fallback(reason:&str)->bool{
         && !["不相关","无关","不匹配"].iter().any(|s|reason.contains(s))
 }
 async fn ask(db:&Database,client:&Client,model:&crate::providers::TranslationProvider,task:Uuid,purpose:&str,system:&str,input:Value)->AppResult<Value>{
-    let mut req=client.post(model.endpoint.clone()).timeout(Duration::from_secs(model.timeout_seconds.min(30))).json(&json!({
+    let mut body=json!({
         "model":model.model,"temperature":0.0,"max_tokens":model.max_output_tokens.unwrap_or(800).min(800),"response_format":{"type":"json_object"},"messages":[{"role":"system","content":system},{"role":"user","content":input.to_string()}],"stream":false
-    }));
+    });
+    model.apply_openai_options(&mut body);
+    let mut req=client.post(model.endpoint.clone()).timeout(Duration::from_secs(model.timeout_seconds.min(30))).json(&body);
     if let Some(k)=model.api_key.as_deref(){req=req.bearer_auth(k)}
     let response=crate::ai_usage::chat_json(db,req,&model.endpoint,&model.model,purpose,Some(task),128*1024,"Bilibili activity AI").await?;
     serde_json::from_str(response.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or(""))

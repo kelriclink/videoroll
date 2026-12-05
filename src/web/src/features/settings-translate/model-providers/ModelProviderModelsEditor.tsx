@@ -202,6 +202,34 @@ export function ModelProviderModelsEditor({
                   />
                   启用模型推理
                 </label>
+                {draft.api_type === "openai" ? (
+                  <>
+                    <label className="flex items-center gap-2 text-sm">
+                      <input type="checkbox" checked={model.fast_mode ?? false}
+                        onChange={(event) => onUpdateModel({fast_mode:event.target.checked})} />
+                      OpenAI Fast 模式（可能额外计费）
+                    </label>
+                    <label className={labelClass}>
+                      <span>OpenAI 推理强度（须模型支持）</span>
+                      <select className={inputClass} value={model.openai_reasoning_effort ?? "default"}
+                        onChange={(event) => onUpdateModel({openai_reasoning_effort:event.target.value as ProviderModel["openai_reasoning_effort"]})}>
+                        <option value="default">上游默认</option>
+                        <option value="none">关闭</option>
+                        <option value="minimal">极低</option>
+                        <option value="low">低</option>
+                        <option value="medium">中</option>
+                        <option value="high">高</option>
+                        <option value="xhigh">极高</option>
+                        <option value="max">最大</option>
+                      </select>
+                    </label>
+                  </>
+                ) : null}
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={model.agent_stream ?? true}
+                    onChange={(event) => onUpdateModel({agent_stream:event.target.checked})} />
+                  Agent 实时流式输出
+                </label>
                 {draft.api_type === "cerebras" ? (
                   <>
                     <label className={labelClass}>

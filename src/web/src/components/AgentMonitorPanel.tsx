@@ -7,6 +7,7 @@ import { reconcileAgentRunStatuses } from "../pages/dashboardPage.helpers";
 import {
   buildAgentMonitorGroups,
   thinkingText,
+  agentOutputText,
   type AgentMonitorRun,
 } from "./AgentMonitorPanel.helpers";
 
@@ -130,6 +131,7 @@ function AgentCard({
   const meta = statusMeta(run, activeDescendants);
   const action = latestAction(run);
   const thinking = thinkingText(run);
+  const output = agentOutputText(run);
   const progress = sessionProgress(run, childrenByParent);
   const directChildren = childrenByParent.get(run.id) ?? [];
   const percent = progress ? Math.max(0, Math.min(100, progress.completed / progress.total * 100)) : 0;
@@ -191,6 +193,23 @@ function AgentCard({
             <div className="mt-2">
               <div className="mb-1 text-[10px] text-slate-500">模型返回的推理内容</div>
               <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-50 p-2 font-sans dark:bg-slate-900">{thinking}</pre>
+            </div>
+          ) : null}
+          {output ? (
+            <div className="mt-2">
+              <div className="mb-1 text-[10px] text-slate-500">Agent 流式输出</div>
+              <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-50 p-2 font-sans dark:bg-slate-900">{output}</pre>
+            </div>
+          ) : null}
+          {(run.steps ?? []).length > 0 ? (
+            <div className="mt-2 space-y-1">
+              <div className="text-[10px] text-slate-500">活动记录</div>
+              {(run.steps ?? []).filter(step => !["translation_thinking.delta","agent_output.delta"].includes(textValue(step.action))).slice(-12).map((step,index) => (
+                <div key={index} className="flex justify-between gap-2 rounded bg-slate-50 px-2 py-1 dark:bg-slate-900">
+                  <span className="break-all">{textValue(step.action) || textValue(step.tool_name)}</span>
+                  <span className="shrink-0 text-slate-500">{textValue(step.status)}</span>
+                </div>
+              ))}
             </div>
           ) : null}
           {run.error ? (

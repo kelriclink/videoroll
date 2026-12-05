@@ -111,10 +111,20 @@ pub(crate) fn models(raw: &Value) -> AppResult<Value> {
         {
             return Err(bad("model reasoning mode invalid"));
         }
+        let openai_effort = field(model, "openai_reasoning_effort", "default");
+        if !matches!(openai_effort, "default"|"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max") {
+            return Err(bad("OpenAI reasoning effort invalid"));
+        }
+        let fast = model.get("fast_mode").cloned().unwrap_or(json!(false));
+        let stream = model.get("agent_stream").cloned().unwrap_or(json!(true));
+        if !fast.is_boolean() || !stream.is_boolean() {
+            return Err(bad("model fast/stream options must be boolean"));
+        }
         normalized.push(json!({
             "id":id,"context_window":ctx,"max_output_tokens":out,
             "temperature":temperature,"enable_thinking":thinking,
-            "reasoning_effort":effort,"reasoning_format":format
+            "reasoning_effort":effort,"reasoning_format":format,
+            "openai_reasoning_effort":openai_effort,"fast_mode":fast,"agent_stream":stream
         }));
     }
     Ok(json!(normalized))
@@ -324,6 +334,16 @@ mod tests {
         assert!(protect_default(&profile,&[]).is_err());
         assert!(protect_default(&profile,&[json!({"id":"p","models":[{"id":"n"}]})]).is_err());
         assert!(protect_default(&json!({}),&[]).is_ok());
+    }
+    #[test]
+    fn fast_and_reasoning_options_roundtrip() {
+        let payload=json!({"name":"Example","base_url":"https://example.com","models":[{"id":"m","fast_mode":true,"openai_reasoning_effort":"xhigh","agent_stream":false}]});
+        let row=normalize(&payload,"p",None).unwrap();
+        let visible=safe(&row).unwrap();
+        assert_eq!(visible["models"][0]["fast_mode"],true);
+        assert_eq!(visible["models"][0]["openai_reasoning_effort"],"xhigh");
+        assert_eq!(visible["models"][0]["agent_stream"],false);
+        assert!(models(&json!([{"id":"m","openai_reasoning_effort":"invalid"}])).is_err());
     }
     #[test]
     fn budget_and_secret_semantics() {

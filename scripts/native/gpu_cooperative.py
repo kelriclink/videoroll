@@ -129,6 +129,29 @@ def moss_demucs_memory(runtime):
             fcntl.flock(lease, fcntl.LOCK_UN)
 
 
+def demucs_waiting(runtime):
+    """A kernel-owned marker remains visible even when resident IPC times out."""
+    for name in (".videoroll-demucs-admission-wait-v1.lock",
+                 ".videoroll-demucs-memory-wait-v1.lock"):
+        with (Path(runtime) / name).open("a") as marker:
+            try:
+                fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(marker, fcntl.LOCK_UN)
+    return False
+
+
+@contextmanager
+def demucs_memory(runtime):
+    """Advertise waiting only until Demucs owns the lifetime memory lease."""
+    with (Path(runtime) / ".videoroll-demucs-memory-wait-v1.lock").open("a") as marker:
+        fcntl.flock(marker, fcntl.LOCK_EX)
+        with moss_demucs_memory(runtime):
+            fcntl.flock(marker, fcntl.LOCK_UN)
+            yield
+
+
 @contextmanager
 def exclusive_compute_unit(runtime):
     """Drain all cooperative CUDA work before memory-heavy MOSS inference."""

@@ -48,6 +48,16 @@ export function buildAgentMonitorGroups(runs: AgentMonitorRun[]) {
 
 // Provider reasoning is data, not markup. Bound client-side accumulation
 // even if an older backend returns unusually large trace records.
+export function agentOutputText(run: AgentMonitorRun): string {
+  let value = "";
+  for (const step of run.steps ?? []) {
+    if (step.action !== "agent_output.delta" || typeof step.output !== "object" || step.output === null) continue;
+    const delta = (step.output as Record<string,unknown>).output_delta;
+    if (typeof delta === "string") value += delta.slice(0,32_000-value.length);
+    if (value.length >= 32_000) break;
+  }
+  return value;
+}
 export function thinkingText(run: AgentMonitorRun): string {
   if (run.agent_type !== "subtitle_translation_thinking") return "";
   let value = "";

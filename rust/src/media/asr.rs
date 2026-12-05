@@ -1769,6 +1769,7 @@ async fn translation_chat(
             body["enable_thinking"] = json!(true);
         }
     }
+    provider.apply_openai_options(&mut body);
     for attempt in 0..2 {
         let mut request = client
             .post(provider.endpoint.clone())
@@ -4698,6 +4699,9 @@ mod tests {
             max_output_tokens: Some(100),
             context_window: None,
             enable_thinking: true,
+            fast_mode: false,
+            openai_reasoning_effort: "default".into(),
+            agent_stream: true,
             timeout_seconds: 10,
             max_retries: 1,
         };
@@ -4882,6 +4886,9 @@ mod tests {
             max_output_tokens: None,
             context_window: None,
             enable_thinking: false,
+            fast_mode: false,
+            openai_reasoning_effort: "default".into(),
+            agent_stream: true,
             timeout_seconds: 5,
             max_retries: 1,
         };

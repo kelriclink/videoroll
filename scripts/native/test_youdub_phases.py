@@ -38,6 +38,27 @@ class PhaseTests(unittest.TestCase):
         self.assertIsNone(bridge.stage_elapsed({"started_at":start,"status":"paused"}))
         self.assertIsNone(bridge.stage_elapsed({"status":"skipped"}))
 
+    def test_status_retries_busy_snapshot_without_recreating_task(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as directory, patch.object(database, "DB_PATH", Path(directory)/"data/youdub.sqlite"), patch.object(bridge, "RUNTIME", Path(directory)):
+            (Path(directory)/"data").mkdir()
+            database.init_db()
+            task = database.create_task("https://www.youtube.com/watch?v=abcdefghijk")
+            real_connect = sqlite3.connect
+            attempts = []
+            def connect(*args, **kwargs):
+                attempts.append(1)
+                if len(attempts) <= 2:
+                    raise sqlite3.OperationalError("database is locked")
+                return real_connect(*args, **kwargs)
+            with patch.object(bridge.sqlite3, "connect", side_effect=connect):
+                self.assertEqual(bridge.status(task)["id"],task)
+            self.assertEqual(len(attempts),3)
+            with patch.object(bridge.sqlite3, "connect", side_effect=sqlite3.OperationalError("no such table")) as connect:
+                with self.assertRaises(sqlite3.OperationalError):
+                    bridge.status(task)
+                self.assertEqual(connect.call_count,1)
+
     def test_durable_phase_boundary_and_resume(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(database,"DB_PATH",Path(directory)/"data/youdub.sqlite"), patch.object(bridge,"RUNTIME",Path(directory)), patch.dict(os.environ,{"VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL":"1"}), patch.object(bridge,"load_upstream",return_value=(None,database,pipeline)), patch.object(pipeline,"validate_runtime_device"), patch.object(pipeline,"device_plan_summary",return_value="test"), patch.object(pipeline.PipelineRunner,"log"), patch.object(pipeline.PipelineRunner,"_restore_cached_stage"):
             (Path(directory)/"data").mkdir()

@@ -9,6 +9,9 @@ export type ProviderModel = {
   enable_thinking: boolean;
   reasoning_effort: "low" | "medium" | "high";
   reasoning_format: "parsed" | "raw" | "hidden";
+  fast_mode?: boolean;
+  openai_reasoning_effort?: "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  agent_stream?: boolean;
 };
 export type ModelProvider = {
   id: string;
