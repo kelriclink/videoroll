@@ -116,9 +116,10 @@ export default function SettingsStoragePage() {
         </div>
       </Section>
 
-      <div className="rounded border border-rose-200 bg-rose-50 p-4">
-        <div className="text-sm font-semibold text-rose-900">立即清理已结束任务资源</div>
-        <div className="mt-1 text-sm text-rose-800">
+      <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 dark:border-rose-900/60 dark:bg-rose-950/30">
+        <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-rose-600 dark:text-rose-300">危险操作 · 不可撤销</div>
+        <div className="text-sm font-semibold text-rose-900 dark:text-rose-200">立即清理已结束任务资源</div>
+        <div className="mt-1 text-sm text-rose-800 dark:text-rose-300">
           一键删除所有已发布、失败或永久取消任务的共享存储文件，包括原视频、成品、字幕、日志和元数据；保留任务、发布和去重记录。已停止且可恢复的任务不会被清理。
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-2">

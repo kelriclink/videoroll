@@ -115,7 +115,7 @@ export default function SettingsDubbingPage() {
   const controlsUnavailable = busy || !native || statusError !== null;
   return <section className="space-y-5">
     <h1 className="text-xl font-semibold">中文配音 · YouDub / VoxCPM2 / MOSS 8B</h1>
-    <div className="rounded border bg-white p-4 space-y-4">
+    <div className="vr-section space-y-4">
       <h2 className="font-semibold">配音模型选择</h2>
       {statusError ? <p role="alert" className="text-sm text-amber-700">状态暂不可用，保留上次数据；{statusError}</p> : !native ? <p role="status" className="text-sm text-slate-500">正在获取 YouDub 状态…</p> : null}
       <label className="block space-y-1 text-sm">
@@ -130,7 +130,7 @@ export default function SettingsDubbingPage() {
           <option value="moss-tts" disabled={native?.moss_installed !== true}>MOSS-TTS-v1.5 · 8B（新增）</option>
         </select>
       </label>
-      <div className="grid gap-3 text-sm md:grid-cols-3">
+      <div className="grid gap-3 rounded-xl border border-slate-200 bg-slate-50/80 p-4 text-sm dark:border-slate-800 dark:bg-slate-950/50 md:grid-cols-2 2xl:grid-cols-3">
         <span>模型：{!native ? "未知" : modelReady ? (native.model ?? (moss ? "MOSS 8B" : "VoxCPM2")) + " 已安装" : "尚未就绪"}</span>
         <span>控制：{!native ? "未知" : native.enabled ? "已启用" : "已停用"}</span>
         <span>任务：{native?.active_jobs ?? "未知"} 项</span>
@@ -156,8 +156,9 @@ export default function SettingsDubbingPage() {
             : "默认按需加载。排队或执行期间禁止切换驻留；驻留需要足够的可用显存。"}
         </p>
       </div>
-      <div className="rounded border border-slate-200 p-3 space-y-3">
-        <h2 className="font-semibold">{moss ? "MOSS 8B 批量语音生成" : "VoxCPM2 批量语音生成"}</h2>
+      <details className="rounded-xl border border-slate-200 p-4 dark:border-slate-800" open>
+        <summary className="cursor-pointer text-sm font-semibold">{moss ? "MOSS 8B 批量语音生成" : "VoxCPM2 批量语音生成"} · 高级性能设置</summary>
+        <div className="mt-4 space-y-3">
         {moss && <label className="block text-sm">驻留空闲释放（15–600 秒）
           <input type="number" min={15} max={600} step={1} value={batch.idleSeconds ?? 60} disabled={controlsUnavailable}
             className="ml-2 vr-input w-24" onChange={e=>setBatchDraft({...batch,idleSeconds:Math.max(15,Math.min(600,Math.trunc(Number(e.target.value)||60)))})}/>
@@ -178,8 +179,9 @@ export default function SettingsDubbingPage() {
             ? "MOSS 默认 Batch 16；Batch 32 仅建议独占 V100 时使用（实测峰值 27.14 GiB）。参考音频按 SHA256 编码缓存，按语音长度分桶，OOM 自动二分缩批、单条独立重试和保存。"
             : "按预计语音长度分桶；不同参考音频独立处理。显存不足时自动缩批，异常片段单独重试。修改仅影响下一次 TTS 阶段。"}
         </p>
-        <button type="button" disabled={controlsUnavailable||!batchDraft} onClick={()=>void saveBatch()} className="rounded bg-sky-800 px-4 py-2 text-sm text-white disabled:opacity-50">保存批量设置</button>
-      </div>
+        <button type="button" disabled={controlsUnavailable||!batchDraft} onClick={()=>void saveBatch()} className="rounded-lg bg-sky-800 px-4 py-2 text-sm text-white disabled:opacity-50">保存批量设置</button>
+        </div>
+      </details>
       {error && <p role="alert" className="break-all text-sm text-red-700">{error}</p>}
       {message && <p className="text-sm text-emerald-700">{message}</p>}
     </div>

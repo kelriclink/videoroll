@@ -158,6 +158,8 @@ function AgentCard({
           </div>
         </div>
 
+        {!expanded && (output||thinking) ? <div className="mt-2 line-clamp-3 whitespace-pre-wrap break-words rounded-md bg-slate-50 p-2 text-[11px] leading-relaxed text-slate-600 dark:bg-slate-900 dark:text-slate-300">{(output||thinking).slice(-360)}</div>:null}
+        <div className="mt-1 pl-4 text-[10px] text-slate-400">更新 {new Date(run.updated_at).toLocaleTimeString()}</div>
         {progress ? (
           <div className="mt-2 pl-4">
             <div className="flex justify-between text-[10px] text-slate-500">
@@ -341,24 +343,10 @@ export default function AgentMonitorPanel({
             </div>
           </div>
 
-          {groups.recent.length ? (
-            <details className="border-t border-slate-200 pt-2 dark:border-slate-800">
-              <summary className="cursor-pointer text-[10px] font-medium text-slate-500">
-                最近完成 · {groups.recent.length}
-              </summary>
-              <div className="mt-2 space-y-2">
-                {groups.recent.map((run) => (
-                  <AgentCard
-                    key={run.id}
-                    run={run}
-                    childrenByParent={groups.childrenByParent}
-                    expanded={expandedId === run.id}
-                    onToggle={() => setExpandedId((current) => current === run.id ? null : run.id)}
-                  />
-                ))}
-              </div>
-            </details>
-          ) : null}
+          {([{label:"最近完成",items:groups.completed},{label:"最近异常 / 中断",items:groups.failed}]).map(group=>group.items.length?<details key={group.label} className="border-t border-slate-200 pt-2 dark:border-slate-800">
+            <summary className="cursor-pointer text-[11px] font-medium text-slate-500">{group.label} · {group.items.length}</summary>
+            <div className="mt-2 space-y-2">{group.items.map(run=><AgentCard key={run.id} run={run} childrenByParent={groups.childrenByParent} expanded={expandedId===run.id} onToggle={()=>setExpandedId(current=>current===run.id?null:run.id)}/>)}</div>
+          </details>:null)}
         </>
       ) : null}
     </div>

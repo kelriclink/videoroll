@@ -32,6 +32,31 @@ export type RenderExecution = {
 
 const json = (body: unknown) => ({ headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
+export type ResourceSnapshot = {
+  sampled_at: string;
+  cpu: { percent?: number | null; cores: number; load_average?: number[] | null };
+  memory: { total_bytes: number; used_bytes: number; available_bytes: number; percent?: number | null };
+  intel_gpu?: { available: boolean; model_name?: string | null; usage_percent?: number | null; render_device?: string; driver?: string; engines?: {name:string;percent:number}[]; detail?: string } | null;
+  nvidia_gpu?: { devices: { index:number; name:string; total_mib:number|null; used_mib:number|null; free_mib:number|null; percent:number|null; temperature_c:number|null; power_w:number|null }[]; processes: {pid:number;used_mib:number;role:string}[] } | null;
+  disks?: ({path:string;total_bytes:number|null;used_bytes:number|null;available_bytes:number|null;percent:number|null}|null)[];
+};
+export type OverviewJob = {
+  id:string;task_id:string;title:string;stage:string;original_stage:string;state:string;created_at:string;updated_at:string;started_at?:string|null;error?:string|null;
+  external:boolean;subtitle_progress?:number|null;publish_progress?:number|null;download_progress?:{progress?:number|null;speed?:number|null;eta_seconds?:number|null}|null;
+  render_progress?: {progress?:number;fps?:number;speed?:number;eta_seconds?:number|null;operation?:string}|null;
+  dubbing_progress?: {progress?:number;stage?:string;message?:string}|null;
+  asr_assignment?: {engine?:string;model?:string}|null;
+};
+export type LocalRenderNode = { online:boolean|null; accepting:boolean|null; capacity:number; admitted:number; encoding:number; waiting:number; failures_1h:number; worker_slots:number };
+export type SystemOverview = {
+  sampled_at:string;counts:{active:number;attention:number;native_attention:number;stopped:number;published:number;completed:number;total:number;today_completed:number};
+  stages:{stage:string;running:number;pending:number;awaiting:number}[];
+  jobs:OverviewJob[];attention_tasks:import("../lib/types").Task[];
+  local_render:LocalRenderNode;capacities:Record<string,number>;gpu_deferred:number;gpu_deferred_at?:string|null;paused:boolean;
+};
+export const systemOverview = () => fetchJson<SystemOverview>(orchestratorUrl("/system/overview"), {signal:AbortSignal.timeout(10000)});
+export const systemResources = () => fetchJson<ResourceSnapshot>(orchestratorUrl("/system/resources"), {signal:AbortSignal.timeout(10000)});
+
 export const renderManagementApi = {
   connection: () => fetchJson<RenderConnection>(orchestratorUrl("/render-management/connection")),
   updateConnection: (server_url: string) => fetchJson<RenderConnection>(orchestratorUrl("/render-management/connection"), { method: "PUT", ...json({ server_url }) }),

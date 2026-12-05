@@ -31,6 +31,16 @@ describe("AgentMonitorPanel grouping", () => {
     expect(buildAgentMonitorGroups(rows).running).toHaveLength(6);
   });
 
+  it("preserves orphan activity and separates errors from completed work", () => {
+    const groups=buildAgentMonitorGroups([
+      run({id:"orphan",parent_agent_run_id:"outside-page",status:"running"}),
+      run({id:"failed",status:"failed"}),
+      run({id:"done",status:"succeeded"}),
+    ]);
+    expect(groups.running.map(r=>r.id)).toEqual(["orphan"]);
+    expect(groups.failed.map(r=>r.id)).toEqual(["failed"]);
+    expect(groups.completed.map(r=>r.id)).toEqual(["done"]);
+  });
   it("keeps a root visible while a descendant is still running", () => {
     const root = run({ status: "succeeded" });
     const child = run({

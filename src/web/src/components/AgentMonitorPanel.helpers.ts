@@ -36,13 +36,17 @@ export function buildAgentMonitorGroups(runs: AgentMonitorRun[]) {
     children.sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
   }
 
+  const knownIds=new Set(runs.map(run=>run.id));
   const roots = runs
-    .filter((run) => !run.parent_agent_run_id)
+    .filter((run) => !run.parent_agent_run_id || !knownIds.has(run.parent_agent_run_id))
     .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
   const running = roots.filter((run) => runningInTree(run, childrenByParent));
   const runningIds = new Set(running.map((run) => run.id));
-  const recent = roots.filter((run) => !runningIds.has(run.id)).slice(0, 6);
-  return { childrenByParent, running, recent };
+  const finished=roots.filter(run=>!runningIds.has(run.id));
+  const recent = finished.slice(0, 6);
+  const failed=finished.filter(run=>["failed","error","interrupted","canceled"].includes(String(run.status).toLowerCase())).slice(0,6);
+  const completed=finished.filter(run=>!["failed","error","interrupted","canceled"].includes(String(run.status).toLowerCase())).slice(0,6);
+  return { childrenByParent, running, recent, failed, completed };
 }
 
 

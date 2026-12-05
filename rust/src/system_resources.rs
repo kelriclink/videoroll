@@ -251,13 +251,70 @@ async fn gpu_sample(device: &str) -> Value {
     }
     out
 }
-async fn sample_uncached(device: Option<&str>) -> AppResult<Value> {
-    let (cpu, gpu) = tokio::join!(cpu_sample(), async {
+// Bounded, read-only host probes. Missing telemetry is null, never a fabricated zero.
+async fn host_command(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).kill_on_drop(true).env("LC_ALL", "C");
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await.ok()?.ok()?;
+    if !out.status.success() || out.stdout.len()>128*1024 { return None; }
+    String::from_utf8(out.stdout).ok()
+}
+fn nvidia_rows(raw: &str) -> Vec<Value> {
+    raw.lines().filter_map(|line| {
+        let v: Vec<_> = line.split(',').map(str::trim).collect();
+        if v.len()!=8 {return None}
+        let number=|i:usize| v[i].parse::<f64>().ok().filter(|n|n.is_finite() && *n>=0.);
+        Some(json!({"index":v[0].parse::<u32>().ok()?,"name":v[1],"total_mib":number(2),"used_mib":number(3),
+            "free_mib":number(4),"percent":number(5),"temperature_c":number(6),"power_w":number(7)}))
+    }).collect()
+}
+// Driver interrogation shares the GPU with inference. Cache this slower
+// probe separately to avoid multiplying nvidia-smi calls per browser.
+static NVIDIA_CACHE: Mutex<Option<(Instant,Value)>> = Mutex::const_new(None);
+async fn nvidia_sample() -> Value {
+    let mut cache=NVIDIA_CACHE.lock().await;
+    if let Some((time,value))=cache.as_ref(){
+        if time.elapsed()<Duration::from_secs(10){return value.clone()}
+    }
+    let (gpu,procs)=tokio::join!(
+        host_command("nvidia-smi",&["--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw","--format=csv,noheader,nounits"]),
+        host_command("nvidia-smi",&["--query-compute-apps=pid,used_memory","--format=csv,noheader,nounits"]));
+    let Some(gpu)=gpu else{
+        *cache=Some((Instant::now(),Value::Null));
+        return Value::Null
+    };
+    let mut processes=Vec::new();
+    if let Some(raw)=procs {
+        for line in raw.lines().take(64) {
+            let Some((pid,mib))=line.split_once(',') else{continue};
+            let Ok(pid)=pid.trim().parse::<u32>() else{continue};
+            let Ok(mib)=mib.trim().parse::<u64>() else{continue};
+            let command=fs::read(format!("/proc/{pid}/cmdline")).await.unwrap_or_default();
+            let command=String::from_utf8_lossy(&command).to_ascii_lowercase();
+            let role=if command.contains("cuda_asr") {"CUDA ASR"} else if command.contains("separate") || command.contains("demucs") {"Demucs"} else if command.contains("resident") || command.contains("moss") || command.contains("voxcpm") {"TTS / 常驻进程"} else {"GPU 计算进程"};
+            processes.push(json!({"pid":pid,"used_mib":mib,"role":role}));
+        }
+    }
+    let value=json!({"sampled_at":chrono::Utc::now(),"devices":nvidia_rows(&gpu),"processes":processes});
+    *cache=Some((Instant::now(),value.clone()));
+    value
+}
+async fn disk_sample(path: &Path) -> Value {
+    let Some(path)=path.to_str() else{return Value::Null};
+    let Some(raw)=host_command("df",&["-Pk","--",path]).await else{return Value::Null};
+    let Some(line)=raw.lines().last() else{return Value::Null};
+    let v:Vec<_>=line.split_whitespace().collect();
+    if v.len()<6{return Value::Null}
+    let bytes=|i:usize|v[i].parse::<u64>().ok().and_then(|n|n.checked_mul(1024));
+    json!({"path":path,"total_bytes":bytes(1),"used_bytes":bytes(2),"available_bytes":bytes(3),"percent":v[4].trim_end_matches('%').parse::<u32>().ok()})
+}
+async fn sample_uncached(device: Option<&str>, storage: &Path) -> AppResult<Value> {
+    let (cpu, gpu, nvidia, root_disk, media_disk) = tokio::join!(cpu_sample(), async {
         match device {
             Some(d) => gpu_sample(d).await,
             None => Value::Null,
         }
-    });
+    }, nvidia_sample(), disk_sample(Path::new("/")), disk_sample(storage));
     let stats = fs::read_to_string("/proc/meminfo")
         .await
         .ok()
@@ -288,6 +345,8 @@ async fn sample_uncached(device: Option<&str>) -> AppResult<Value> {
         "memory":mem,
         "cgroup_memory":cgroup_memory().await,
         "intel_gpu":gpu,
+        "nvidia_gpu":nvidia,
+        "disks":[root_disk,media_disk],
     }))
 }
 // Shared by HTTP and WebSocket. One bounded sample per process every 3s
@@ -307,7 +366,7 @@ pub async fn sample(state: &AppState) -> AppResult<Value> {
             return Ok(value.clone());
         }
     }
-    let value = sample_uncached(device.as_deref()).await?;
+    let value = sample_uncached(device.as_deref(), &state.config.storage_root).await?;
     *cache = Some((Instant::now(), device, value.clone()));
     Ok(value)
 }
@@ -315,8 +374,107 @@ async fn system_resources(State(state): State<AppState>) -> AppResult<Json<Value
     Ok(Json(sample(&state).await?))
 }
 
+// This projection is intentionally separate from the legacy task-list repair path.
+const OVERVIEW_SQL: &str = r#"
+WITH latest AS (
+ SELECT DISTINCT ON(task_id) task_id,id,generation,state,current_stage,updated_at
+ FROM vr2_workflows ORDER BY task_id,generation DESC,created_at DESC,id DESC
+), classified AS (
+ SELECT t.id,t.status::text status,t.created_at,t.updated_at,w.updated_at AS workflow_updated_at,w.state AS workflow_state,
+ CASE WHEN t.status::text='canceled' OR w.state IN ('canceled','paused') THEN 'stopped'
+ WHEN w.state='unknown' OR w.state='failed' OR t.status::text='failed' THEN 'attention'
+ WHEN w.state='running' THEN 'active'
+ WHEN t.status::text='published' THEN 'published'
+ WHEN w.state='succeeded' THEN 'completed'
+ WHEN w.state IS NULL AND t.status::text NOT IN ('ready_for_review','rendered') THEN 'active'
+ ELSE 'other' END AS bucket
+ FROM tasks t LEFT JOIN latest w ON w.task_id=t.id
+), live AS (
+ SELECT j.id,j.task_id,
+ CASE WHEN j.stage='dubbing' AND j.result->'local_render_ready'='true'::jsonb THEN 'render' ELSE j.stage END stage,
+ j.stage original_stage,CASE WHEN j.state='running' AND NOT COALESCE(j.lease_until>now(),false) THEN 'pending' ELSE j.state END state,
+ j.started_at,j.created_at,j.updated_at,j.last_error,j.result,j.external_ticket,
+ CASE WHEN j.stage='subtitle' THEN s.progress END subtitle_progress,
+ CASE WHEN j.stage='download' THEN jsonb_build_object('progress',t.download_stage_percent,'speed',t.download_stage_speed,'eta_seconds',t.download_stage_eta_seconds) END download_progress,
+ CASE WHEN j.stage='publish' THEN upload.progress END publish_progress,
+ COALESCE(NULLIF(a.value_json->>'translated_title',''),NULLIF(a.value_json->>'source_title',''),NULLIF(t.publish_meta_json->>'title',''),t.source_url,'任务 '||left(t.id::text,8)) title
+ FROM vr2_jobs j JOIN latest w ON w.id=j.workflow_id AND w.generation=j.generation
+ JOIN tasks t ON t.id=j.task_id LEFT JOIN app_settings a ON a.key='task.title.'||t.id::text
+ LEFT JOIN subtitle_jobs s ON s.id=j.id AND s.task_id=j.task_id AND j.stage='subtitle'
+ LEFT JOIN LATERAL (SELECT p.upload_progress progress FROM publish_jobs p
+  WHERE j.stage='publish' AND p.task_id=t.id AND p.state::text='submitting' AND p.upload_active
+  ORDER BY p.updated_at DESC LIMIT 1) upload ON true
+ WHERE w.state='running' AND t.runtime_owner='rust' AND t.status::text<>'canceled' AND j.state IN ('pending','running','awaiting')
+), stages AS (
+ SELECT stage,count(*) FILTER(WHERE state='running') running,count(*) FILTER(WHERE state='pending') pending,
+ count(*) FILTER(WHERE state='awaiting') awaiting FROM live GROUP BY stage
+), counts AS (
+ SELECT count(*) FILTER(WHERE bucket='active') active,count(*) FILTER(WHERE bucket='attention') attention,
+ count(*) FILTER(WHERE bucket='stopped') stopped,count(*) FILTER(WHERE status='published') published,
+ count(*) FILTER(WHERE bucket='attention' AND workflow_state IS NOT NULL) native_attention,
+ count(*) FILTER(WHERE workflow_state='succeeded') completed,count(*) total,
+ count(*) FILTER(WHERE workflow_state='succeeded' AND workflow_updated_at>=date_trunc('day',now())) today_completed FROM classified
+)
+SELECT jsonb_build_object('sampled_at',now(),'counts',(SELECT to_jsonb(counts) FROM counts),
+ 'stages',COALESCE((SELECT jsonb_agg(to_jsonb(stages)) FROM stages),'[]'::jsonb),
+ 'attention_tasks',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM (
+ SELECT t.id,t.source_type::text source_type,t.source_url,t.source_license::text source_license,upper(t.status::text) status,t.priority,t.retry_count,t.error_code,t.error_message,t.created_at,t.updated_at,
+ COALESCE(NULLIF(a.value_json->>'translated_title',''),NULLIF(a.value_json->>'source_title',''),t.publish_meta_json->>'title') display_title
+ FROM classified c JOIN tasks t ON t.id=c.id LEFT JOIN app_settings a ON a.key='task.title.'||t.id::text
+ WHERE c.bucket='attention' ORDER BY c.updated_at DESC LIMIT 6) x),'[]'::jsonb),
+ 'jobs',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM (SELECT id,task_id,title,stage,original_stage,state,started_at,created_at,updated_at,left(last_error,300) error,
+ external_ticket IS NOT NULL AS external,subtitle_progress,download_progress,publish_progress,
+ result->'render_progress' render_progress,result->'dubbing_progress' dubbing_progress,result->'asr_assignment' asr_assignment
+ FROM live ORDER BY (state='running') DESC,updated_at DESC LIMIT 40) x),'[]'::jsonb),
+ 'local_render',jsonb_build_object(
+ 'admitted',(SELECT count(*) FROM live WHERE stage='render' AND state='running' AND external_ticket IS NULL),
+ 'encoding',(SELECT count(*) FROM live WHERE stage='render' AND state='running' AND external_ticket IS NULL AND result#>>'{render_progress,operation}' IS DISTINCT FROM 'waiting_hardware_render' AND result->'render_progress' IS NOT NULL),
+ 'waiting',(SELECT count(*) FROM live WHERE stage='render' AND external_ticket IS NULL AND (state='pending' OR state='running' AND result#>>'{render_progress,operation}'='waiting_hardware_render')),
+ 'failures_1h',(SELECT count(*) FROM vr2_jobs WHERE (stage='render' OR stage='dubbing' AND result->'local_render_ready'='true'::jsonb) AND state='failed' AND updated_at>now()-interval '1 hour')),
+ 'gpu_deferred',(SELECT count(*) FROM live WHERE last_error='GPU not ready'),
+ 'gpu_deferred_at',(SELECT max(updated_at) FROM live WHERE last_error='GPU not ready'),
+ 'paused',COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings WHERE key='workflow.global_pause'),false),
+ 'download_limit',COALESCE((SELECT value_json FROM app_settings WHERE key='workflow.youtube_download_concurrency'),'null'::jsonb))
+"#;
+fn stage_capacity(key: &str,default:i64)->i64 {
+    std::env::var(key).ok().and_then(|v|v.parse().ok()).unwrap_or(default).clamp(1,32)
+}
+// One read-only snapshot per three seconds regardless of UI client count.
+static OVERVIEW_CACHE: Mutex<Option<(Instant,Value)>>=Mutex::const_new(None);
+fn unit_online(raw: &str)->Option<bool>{
+    let fields:HashMap<_,_>=raw.lines().filter_map(|line|line.split_once('=')).collect();
+    if fields.get("LoadState")!=Some(&"loaded"){return None}
+    match fields.get("ActiveState").copied(){
+        Some("active")=>Some(true),
+        Some("inactive"|"failed"|"activating"|"deactivating")=>Some(false),
+        _=>None
+    }
+}
+async fn overview(State(state): State<AppState>) -> AppResult<Json<Value>> {
+    let mut cache=OVERVIEW_CACHE.lock().await;
+    if let Some((time,value))=cache.as_ref(){
+        if time.elapsed()<Duration::from_secs(3){return Ok(Json(value.clone()))}
+    }
+    let mut result:Value=tokio::time::timeout(Duration::from_secs(4),sqlx::query_scalar(OVERVIEW_SQL).fetch_one(&state.db.pool))
+        .await.map_err(|_|crate::AppError::Unavailable("overview database query timed out".into()))??;
+    let render=stage_capacity("VIDEOROLL_V2_RENDER_SLOTS",1);
+    result["capacities"]=json!({"download":crate::subtitle_queue_v1::read_concurrency(&result["download_limit"]),
+        "subtitle":stage_capacity("VIDEOROLL_V2_SUBTITLE_SLOTS",3),"dubbing":stage_capacity("VIDEOROLL_V2_DUBBING_SLOTS",1).min(2)+crate::media::dubbing::cpu_extra_slots(),
+        "render":render,"publish":stage_capacity("VIDEOROLL_V2_PUBLISH_SLOTS",1)});
+    result.as_object_mut().unwrap().remove("download_limit");
+    let (a,b)=tokio::join!(host_command("systemctl",&["show","videoroll-rust-worker.service","-p","LoadState","-p","ActiveState"]),
+        host_command("systemctl",&["show","videoroll-rust@worker.service","-p","LoadState","-p","ActiveState"]));
+    let states=[a.as_deref().and_then(unit_online),b.as_deref().and_then(unit_online)];
+    let online=if states.contains(&Some(true)){Some(true)}else if states.contains(&Some(false)){Some(false)}else{None};
+    result["local_render"]["online"]=json!(online);
+    result["local_render"]["capacity"]=json!(render);
+    result["local_render"]["accepting"]=json!(online.map(|on|on && result["paused"]!=true));
+    result["local_render"]["worker_slots"]=json!(state.config.worker_count);
+    *cache=Some((Instant::now(),result.clone()));
+    Ok(Json(result))
+}
 pub fn router() -> Router<AppState> {
-    Router::new().route("/system/resources", get(system_resources))
+    Router::new().route("/system/resources", get(system_resources)).route("/system/overview",get(overview))
 }
 #[cfg(test)]
 mod tests {
@@ -337,7 +495,7 @@ mod tests {
         if std::env::var("VIDEOROLL_TEST_HOST_RESOURCES").is_err() {
             return;
         }
-        let value = sample_uncached(Some("/dev/dri/renderD128")).await.unwrap();
+        let value = sample_uncached(Some("/dev/dri/renderD128"),Path::new("/")).await.unwrap();
         assert!(
             value["cpu"]["percent"]
                 .as_f64()
@@ -350,6 +508,16 @@ mod tests {
             "PASS real host CPU and Intel PMU: {}",
             json!({"cpu":value["cpu"],"intel_gpu":value["intel_gpu"]})
         );
+    }
+    #[test]
+    fn nvidia_and_worker_probes_do_not_invent_status() {
+        let rows=nvidia_rows("0, Tesla V100, 32768, 8192, 24576, 57, 65, 111.2\n1, GPU, 8192, 0, 8192, N/A, N/A, N/A\ninvalid");
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0]["used_mib"],8192.0);
+        assert!(rows[1]["percent"].is_null());
+        assert_eq!(unit_online("LoadState=loaded\nActiveState=active\n"),Some(true));
+        assert_eq!(unit_online("LoadState=loaded\nActiveState=failed\n"),Some(false));
+        assert_eq!(unit_online("LoadState=not-found\nActiveState=inactive\n"),None);
     }
     #[test]
     fn linux_meminfo_preserves_units_and_bounds() {

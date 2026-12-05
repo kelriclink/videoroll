@@ -55,6 +55,29 @@ body {
     @apply rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-slate-500 focus:ring-2 focus:ring-slate-200;
   }
 
+  /* One shared settings treatment keeps original form controls and actions. */
+  .vr-settings-content .vr-section {
+    @apply rounded-xl border-slate-200 shadow-sm;
+  }
+  .vr-settings-content input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  .vr-settings-content select,
+  .vr-settings-content textarea {
+    @apply max-w-full rounded-lg border-slate-300 transition focus:ring-2 focus:ring-sky-500/20;
+  }
+  .vr-settings-content input[type="checkbox"],
+  .vr-settings-content input[type="radio"] {
+    accent-color: rgb(2 132 199);
+  }
+  .vr-settings-content details {
+    @apply rounded-lg;
+  }
+  .vr-settings-content details > summary {
+    @apply cursor-pointer;
+  }
+  .dark .vr-settings-content .vr-section {
+    @apply border-slate-800;
+  }
+
   .vr-chip {
     @apply inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700;
   }
