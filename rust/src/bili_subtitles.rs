@@ -311,6 +311,16 @@ fn archive_cids(value: &Value, expected: i16) -> AppResult<Vec<i64>> {
     }
     Ok(ids)
 }
+// Owner-visible archives can be ready before the public view is indexed or approved.
+fn owner_archive_cids(value: &Value, aid: i64, bvid: &str, expected: i16) -> AppResult<Vec<i64>> {
+    let archive = &value["data"]["archive"];
+    if archive["aid"].as_i64() != Some(aid)
+        || archive["bvid"].as_str().is_some_and(|v| v != bvid)
+    {
+        return Err(AppError::Conflict("subtitle owner archive identity mismatch".into()));
+    }
+    archive_cids(&json!({"data":{"pages":value["data"]["videos"]}}), expected)
+}
 fn completed_token(cid: i64, lan: &str, sha: &str) -> String {
     format!("{cid}:{lan}:{sha}")
 }
@@ -595,7 +605,7 @@ async fn run_claimed(
         "UPDATE vr2_bilibili_subtitle_syncs SET source_checksum=$1 WHERE publish_job_id=$2 AND lease_token=$3 AND state='running' AND lease_until>now()"
     ).bind(&sha).bind(record.publish_job_id).bind(token).execute(&db.pool).await?;
     let client = cookie_client(&cookie)?;
-    let page_data = bili_json(
+    let public = bili_json(
         client
             .get(endpoint(&base, "x/web-interface/view")?)
             .query(&[("aid", record.aid)])
@@ -603,21 +613,37 @@ async fn run_claimed(
             .await?,
         "archive_view",
     )
-    .await?;
-    if page_data
-        .pointer("/data/aid")
-        .and_then(Value::as_i64)
-        .is_some_and(|aid| aid != record.aid)
-        || page_data
-            .pointer("/data/bvid")
-            .and_then(Value::as_str)
-            .is_some_and(|bvid| bvid != record.bvid)
-    {
-        return Err(AppError::Conflict(
-            "subtitle archive identity mismatch".into(),
-        ));
-    }
-    let cids = archive_cids(&page_data, record.expected_parts)?;
+    .await;
+    let cids = match public {
+        Ok(page_data) => {
+            if page_data.pointer("/data/aid").and_then(Value::as_i64)
+                .is_some_and(|aid| aid != record.aid)
+                || page_data.pointer("/data/bvid").and_then(Value::as_str)
+                    .is_some_and(|bvid| bvid != record.bvid)
+            {
+                return Err(AppError::Conflict("subtitle archive identity mismatch".into()));
+            }
+            archive_cids(&page_data, record.expected_parts)?
+        }
+        Err(AppError::Unavailable(message))
+            if message.ends_with("(code -404)") || message.ends_with("HTTP 404 Not Found") =>
+        {
+            // The public API hides unreviewed/private archives. Use the authenticated
+            // creator-center read endpoint; never infer CIDs from upload order alone.
+            let owner_base = if base.scheme() == "http" {
+                base.clone()
+            } else {
+                Url::parse("https://member.bilibili.com/").expect("static creator origin")
+            };
+            let owner = bili_json(
+                client.get(endpoint(&owner_base, "x/vupre/web/archive/view")?)
+                    .query(&[("aid", record.aid)]).send().await?,
+                "owner_archive_view",
+            ).await?;
+            owner_archive_cids(&owner, record.aid, &record.bvid, record.expected_parts)?
+        }
+        Err(error) => return Err(error),
+    };
     let expected_still_current:bool=sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE publish_job_id=$1 AND state='published' AND $2::smallint=1)"
     ).bind(record.publish_job_id).bind(record.expected_parts).fetch_one(&db.pool).await?;
@@ -786,6 +812,14 @@ mod tests {
         assert_eq!(archive_cids(&data, 2).unwrap(), vec![12, 13]);
         assert!(archive_cids(&data, 1).is_err());
         assert!(archive_cids(&json!({"data":{"pages":[{"cid":12},{"cid":12}]}}), 2).is_err());
+    }
+    #[test]
+    fn owner_cids_require_archive_identity_and_exact_parts() {
+        let owner = json!({"data":{"archive":{"aid":123,"bvid":"BVtest"},"videos":[{"cid":12},{"cid":13}]}});
+        assert_eq!(owner_archive_cids(&owner, 123, "BVtest", 2).unwrap(), vec![12,13]);
+        assert!(owner_archive_cids(&owner, 124, "BVtest", 2).is_err());
+        assert!(owner_archive_cids(&owner, 123, "BVwrong", 2).is_err());
+        assert!(owner_archive_cids(&owner, 123, "BVtest", 1).is_err());
     }
     #[test]
     fn api_endpoint_is_not_arbitrary_ssrf() {

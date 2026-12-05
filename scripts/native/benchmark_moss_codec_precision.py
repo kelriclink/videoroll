@@ -66,11 +66,15 @@ def main():
                 return out,round(time.monotonic()-start,4),round(torch.cuda.max_memory_allocated()/2**20)
             try:
                 baseline,_,_=measure(False,lambda:processor.encode_audios_from_path(paths))
+                # The upstream streaming decoder hardcodes chunk_duration=8 and
+                # rejects batch_size>1. Compare identical individual sequences.
+                def decode_all():
+                    return [processor.decode_audio_codes([codes])[0] for codes in baseline]
                 for repeat,order in enumerate(((False,True),(True,False)),1):
                     for mixed in order:
                         codes,enc,enc_peak=measure(mixed,lambda:processor.encode_audios_from_path(paths))
-                        wav,dec,dec_peak=measure(mixed,lambda:processor.decode_audio_codes(baseline))
-                        base_wav,_,_=measure(False,lambda:processor.decode_audio_codes(baseline))
+                        wav,dec,dec_peak=measure(mixed,decode_all)
+                        base_wav,_,_=measure(False,decode_all)
                         assert len(codes)==len(wav)==len(baseline)
                         assert all(x.shape==y.shape for x,y in zip(codes,baseline))
                         agreement=sum(int((x==y).sum()) for x,y in zip(codes,baseline))/sum(x.numel() for x in baseline)

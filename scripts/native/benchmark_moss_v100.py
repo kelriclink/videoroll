@@ -86,6 +86,9 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--demucs-child", type=Path)
     parser.add_argument("--startup-only", action="store_true")
+    parser.add_argument("--co-resident", action="store_true", help="Keep the codec on GPU during generation and decode; test adaptive eviction before ASR")
+    parser.add_argument("--sweep-only", action="store_true", help="Stop after batch throughput sweep, without Demucs or ASR")
+    parser.add_argument("--skip-demucs", action="store_true", help="Stop after ASR overlap validation")
     parser.add_argument("--decode-window-ab", action="store_true",
                         help="Compare identical CPU token packs with per-batch and window-resident codec")
     parser.add_argument("--window-batches", type=int, choices=range(2, 9), default=4)
@@ -139,6 +142,8 @@ def main():
                 raise RuntimeError(f"MOSS {label} generation: {state}: {value}")
             effective.append(len(group))
             packed.extend(value)
+        if args.co_resident:
+            moss._move_codec("cuda")
         attempt(data)
         elapsed = time.monotonic()-t
         gen_peak = torch.cuda.max_memory_reserved()
@@ -153,7 +158,7 @@ def main():
         t = time.monotonic()
         audio_seconds = 0
         for i in range(0, len(packed), 4):
-            waveforms = moss._decode_batch(packed[i:i+4])
+            waveforms = moss._decode_batch(packed[i:i+4], keep_codec=args.co_resident)
             assert len(waveforms) == len(packed[i:i+4])
             for wav in waveforms:
                 assert wav is not None and len(wav) and np.isfinite(wav).all()
@@ -174,7 +179,11 @@ def main():
             start = time.monotonic()
             moss._ensure_processor()
             event("processor_ready", seconds=round(time.monotonic()-start, 3))
+            # The outer gate is already held; the first reference encode avoids a
+            # nested lock. The separate persistent-cache tests cover restarts.
             codes = moss._reference_codes(refs)
+            if args.co_resident:
+                moss._move_codec("cuda")
             base = [{"text": r["dst"], "reference_codes": codes[moss._sha256(p)],
                      "language": "Chinese", "expected_frames": moss.expected_frames(r),
                      "text_tokens": len(moss._PROCESSOR.tokenizer.encode(r["dst"], add_special_tokens=False))}
@@ -222,8 +231,21 @@ def main():
                 moss.release_moss()
                 event("decode_window_ab_pass", **memory())
                 return
-            for n in ((16,) if args.startup_only else (8,16,32)):
+            for n in ((16,) if args.startup_only else (16,24,32)):
                 generate(n, f"batch{n}")
+            if args.sweep_only:
+                moss.release_moss()
+                event("sweep_pass", **memory())
+                return
+            if args.co_resident:
+                event("co_resident_before_asr", **memory())
+                # The ASR cold model needs 10,000 MiB. Simulate a pending
+                # admission here, matching the production boundary policy.
+                from unittest.mock import patch
+                os.environ["MOSS_CODEC_RESIDENCY"] = "adaptive"
+                with patch.object(moss, "_asr_waiting", return_value=True):
+                    moss._codec_boundary(runtime)
+                event("co_resident_asr_admission", codec_device=moss._CODEC_DEVICE, **memory())
             if args.startup_only:
                 before = memory()
                 assert moss.release_moss(keep_cpu_cache=True)
@@ -267,6 +289,16 @@ def main():
         event("asr_with_moss_resident", segment_count=len(segments), **memory())
         with torch_exclusive_dubbing_unit(runtime):
             generate(8, "batch8_with_asr_resident")
+
+        if args.skip_demucs:
+            frame_send(asr, {"kind":"unload"})
+            event("asr_unload", result=frame_read(asr))
+            asr.stdin.close()
+            asr.wait(timeout=15)
+            asr = None
+            moss.release_moss()
+            event("asr_overlap_pass", **memory())
+            return
 
         # Demucs must wait for the allocation lease, not merely for CUDA kernels.
         demucs = subprocess.Popen([sys.executable, "-u", __file__, "--fixtures", str(args.fixtures),

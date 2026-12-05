@@ -238,6 +238,37 @@ class MossBatchTests(unittest.TestCase):
             self.assertIsNone(b.get("audio"))
             self.assertEqual(root.stat().st_mode & 0o777,0o700)
 
+    def test_reference_codes_content_dedup_and_disk_restart(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            a, b = root/"a.wav", root/"b.wav"
+            a.write_bytes(b"identical audio fixture")
+            b.write_bytes(a.read_bytes())
+            tokens = torch.arange(64).reshape(2,32).long()
+            encoded = []
+            def encode(processor, group, device, **kwargs):
+                encoded.extend(group)
+                return [(digest, tokens, device) for digest, _ in group]
+            with patch.object(MOSS, "_ensure_processor", return_value=object()), \
+                 patch.object(MOSS, "_reference_groups", side_effect=lambda missing, **kw: [missing] if missing else []), \
+                 patch.object(MOSS, "_batch_compute", side_effect=lambda *a: nullcontext()), \
+                 patch.object(MOSS, "_encode_reference_group", side_effect=encode), \
+                 patch.object(MOSS, "_move_codec"), \
+                 patch.object(torch.cuda, "is_available", return_value=True), \
+                 patch.object(torch.cuda, "mem_get_info", return_value=(16*2**30,32*2**30)), \
+                 patch("moss_reference_cache.model_identity", return_value="fixture-identity"), \
+                 patch.object(MOSS, "_REFERENCE_CACHE", MOSS._REFERENCE_CACHE.__class__()), \
+                 patch.object(MOSS, "_REFERENCE_CACHE_BYTES", 0):
+                first = MOSS._reference_codes([a,b,a], runtime=root)
+                self.assertEqual(len(first),1)
+                self.assertEqual(len(encoded),1)
+                MOSS._REFERENCE_CACHE.clear()
+                MOSS._REFERENCE_CACHE_BYTES = 0
+                second = MOSS._reference_codes([b], runtime=root)
+                self.assertEqual(len(encoded),1)
+                self.assertTrue(torch.equal(second[MOSS._sha256(b)],tokens))
+
     def test_pressure_releases_cpu_codec_cache(self):
         MOSS.release_moss()
         try:
@@ -270,7 +301,8 @@ class MossBatchTests(unittest.TestCase):
         progress = {"path": lambda i: Path(f"{i}.wav"), "total": 2,
                     "completed": 0, "callback": None}
         processor = SimpleNamespace(model_config=SimpleNamespace(sampling_rate=24000))
-        with patch.object(MOSS, "_batch_compute", gate), \
+        with patch.dict(os.environ, {"MOSS_CODEC_RESIDENCY": "window"}), \
+             patch.object(MOSS, "_batch_compute", gate), \
              patch.object(MOSS, "_attempt_generate", generate), \
              patch.object(MOSS, "_decode_batch", decode), \
              patch.object(MOSS, "_move_codec", side_effect=lambda device: events.append(("move", device))), \
@@ -285,6 +317,37 @@ class MossBatchTests(unittest.TestCase):
             ("enter", "decode_window"), ("decode", True), ("decode", True),
             ("move", "cpu"), ("exit", "decode_window"),
         ])
+
+    def test_asr_lane_signals_memory_wait_before_compute_admission(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertFalse(MOSS._asr_waiting(root))
+            with (root / ".videoroll-cuda-asr-slot.lock").open("a") as lane:
+                fcntl.flock(lane, fcntl.LOCK_EX)
+                self.assertTrue(MOSS._asr_waiting(root))
+            self.assertFalse(MOSS._asr_waiting(root))
+
+    def test_adaptive_codec_boundary_keeps_or_evicts_by_headroom(self):
+        for mode, free_mib, waiting, evict in [
+            ("window", 16000, False, True),
+            ("adaptive", 8192, False, False),
+            ("adaptive", 8192, True, True),
+            ("adaptive", 12000, True, False),
+            ("adaptive", 2000, False, True),
+        ]:
+            with self.subTest(mode=mode, free=free_mib, waiting=waiting), \
+                 patch.dict(os.environ, {"MOSS_CODEC_RESIDENCY": mode}), \
+                 patch.object(MOSS, "_CODEC_DEVICE", "cuda"), \
+                 patch.object(MOSS, "_asr_waiting", return_value=waiting), \
+                 patch.object(torch.cuda, "synchronize"), \
+                 patch.object(torch.cuda, "empty_cache"), \
+                 patch.object(torch.cuda, "mem_get_info", return_value=(free_mib*2**20, 32*2**30)), \
+                 patch.object(MOSS, "_move_codec") as move:
+                MOSS._codec_boundary(Path("."))
+                self.assertEqual(move.call_count, int(evict))
+                if evict:
+                    move.assert_called_once_with("cpu")
 
     def test_decode_window_bound(self):
         for value, expected in [("0", 1), ("4", 4), ("99", 8), ("bad", 4)]:

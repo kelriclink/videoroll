@@ -61,6 +61,17 @@ MOSS 默认 Batch 16，保留 VoxCPM2 默认 Batch 32。V100 隔离基准（2026
 三条参考语音重复构造批次，解码每组四条）：Batch 8/16/32 综合吞吐分别为
 2.16/4.05/4.75 倍实时，峰值 PyTorch 保留显存为 24.58/24.58/27.14 GiB。
 Batch 16 为默认值，Batch 32 仅建议独占显卡时选用；保留已有显式配置。
+2026-12-05 V100 共同驻留实测：主模型与 FP32 Audio Tokenizer 实际分配
+24.09 GiB；Batch 16/24/32 综合吞吐 5.96/5.59/6.06 倍实时，
+24/32 因 OOM 自动拆为 12+12/16+16。默认启用动态 Tokenizer 驻留
+（MOSS_CODEC_RESIDENCY=adaptive），保留 MOSS_CODEC_RESIDENCY=window
+作为保守回退。普通边界保留 4096 MiB，ASR 占用准入 lane 时保留
+10500 MiB；不足则卸载 Tokenizer，主模型不动。生成 OOM 先卸载
+Tokenizer 再尝试原批次，仍失败才缩批。TTS 完成后仍卸载 Tokenizer，
+主模型遵循原空闲释放配置。FP16 Autocast 的参考 Token 一致率仅
+92.67%，显存收益约 15 MiB，故保持 FP32。阶段日志记录计算等待、
+执行耗时、PyTorch 分配/保留峰值及空闲显存；YouDub 状态包含各阶段
+elapsed_seconds。上述基准是三条参考音频重复构造，不代表长视频实测。
 MOSS 可通过 MOSS_TTS_FP16_CACHE_DIR 指定离线派生 FP16 checkpoint；默认
 /ISSD/videoroll-model-cache/moss-tts-v1.5-fp16。moss_fp16_cache.py 负责构建，
 校验源文件身份、派生文件及转换后的数值，原模型不变。缓存无效时回退原权重；

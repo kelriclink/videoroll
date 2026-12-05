@@ -29,6 +29,15 @@ def lock_worker(task, phase, entered, release, results):
 
 
 class PhaseTests(unittest.TestCase):
+    def test_stage_elapsed(self):
+        from datetime import datetime, timezone
+        start = "2026-12-05T10:00:00+00:00"
+        end = "2026-12-05T10:01:15+00:00"
+        self.assertEqual(bridge.stage_elapsed({"started_at":start,"completed_at":end,"status":"succeeded"}),75)
+        self.assertEqual(bridge.stage_elapsed({"started_at":start,"status":"running"},datetime.fromisoformat(end)),75)
+        self.assertIsNone(bridge.stage_elapsed({"started_at":start,"status":"paused"}))
+        self.assertIsNone(bridge.stage_elapsed({"status":"skipped"}))
+
     def test_durable_phase_boundary_and_resume(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(database,"DB_PATH",Path(directory)/"data/youdub.sqlite"), patch.object(bridge,"RUNTIME",Path(directory)), patch.dict(os.environ,{"VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL":"1"}), patch.object(bridge,"load_upstream",return_value=(None,database,pipeline)), patch.object(pipeline,"validate_runtime_device"), patch.object(pipeline,"device_plan_summary",return_value="test"), patch.object(pipeline.PipelineRunner,"log"), patch.object(pipeline.PipelineRunner,"_restore_cached_stage"):
             (Path(directory)/"data").mkdir()

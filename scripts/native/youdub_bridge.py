@@ -8,6 +8,7 @@ Does not implement any replacement TTS or alignment algorithm.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -262,6 +263,21 @@ def create(video: Path, srt: Path, *, direction: str = "en-zh",
     return {"id": task_id, "status": "queued", "segments": len(cues)}
 
 
+def stage_elapsed(entry, now=None):
+    """Observed wall time for the current attempt; skipped stages are unknown."""
+    try:
+        start = datetime.fromisoformat(entry["started_at"])
+        if entry.get("completed_at"):
+            end = datetime.fromisoformat(entry["completed_at"])
+        elif entry.get("status") == "running":
+            end = now or datetime.now(timezone.utc)
+        else:
+            return None
+        return round(max(0.0, (end-start).total_seconds()), 3)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def status(task_id: str) -> dict:
     task_id = str(uuid.UUID(task_id))
     # Read only the durable DTO. No torch, librosa, adapters, schema DDL,
@@ -288,6 +304,7 @@ def status(task_id: str) -> dict:
                     "message": entry.get("last_message"),
                     "started_at": entry.get("started_at"),
                     "completed_at": entry.get("completed_at"),
+                    "elapsed_seconds": stage_elapsed(entry),
                     "error": entry.get("error_message")}
                    for entry in task["stages"]],
         "output_video": task.get("final_video_path"),

@@ -33,6 +33,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403,{"code":-101,"message":"missing test cookie"})
         if u.path=="/x/vupre/web/archive/view":
             aid=parse_qs(u.query).get("aid",[""])[0]
+            if aid == "101":
+                return self.reply(200,{"code":0,"data":{"archive":{"aid":101},"videos":[{"cid":201}]}})
             if aid in ("34001","34002"):
                 COUNTS["p2_owner_view"]+=1
                 return self.reply(200,{"code":0,"data":{
@@ -52,8 +54,10 @@ class Handler(BaseHTTPRequestHandler):
         if u.path=="/x/web-interface/view":
             COUNTS["view"]+=1
             aid=parse_qs(u.query).get("aid",[""])[0]
-            if aid in ("101","102","103"):
-                cids={"101":[201],"102":[202],"103":[203,204]}[aid]
+            if aid == "101":
+                return self.reply(200,{"code":-404})
+            if aid in ("102","103"):
+                cids={"102":[202],"103":[203,204]}[aid]
                 return self.reply(200,{"code":0,"data":{"pages":[
                     {"cid":cid} for cid in cids
                 ]}})

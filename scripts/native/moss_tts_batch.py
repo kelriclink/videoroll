@@ -163,6 +163,47 @@ def _move_codec(device: str) -> None:
     print(f"VideoRoll MOSS timing phase=codec_transfer from={previous} to={device} seconds={time.monotonic()-started:.3f}", flush=True)
 
 
+def _adaptive_codec_enabled() -> bool:
+    # Validated on V100; preserve window mode as an emergency opt-out.
+    return os.getenv("MOSS_CODEC_RESIDENCY", "adaptive") == "adaptive"
+
+
+def _asr_waiting(runtime) -> bool:
+    import fcntl
+    if runtime is None:
+        return False
+    # ASR owns its lane even when free VRAM is below admission minimum.
+    # Checking only the compute-admission marker misses that waiting state.
+    for name in (".videoroll-cuda-asr-slot.lock",
+                 ".videoroll-asr-admission-wait-v1.lock"):
+        with (Path(runtime) / name).open("a") as marker:
+            try:
+                fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(marker, fcntl.LOCK_UN)
+    return False
+
+
+def _codec_boundary(runtime, *, force=False):
+    """Called while holding the GPU compute gate, before yielding to ASR."""
+    if force or not _adaptive_codec_enabled():
+        _move_codec("cpu")
+        return
+    if _CODEC_DEVICE != "cuda":
+        return
+    import torch
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    free = torch.cuda.mem_get_info()[0]
+    # Cold ASR admission requires 10,000 MiB; keep a small margin.
+    reserve = (10500 if _asr_waiting(runtime) else 4096) * 2**20
+    if free < reserve:
+        print(f"VideoRoll MOSS codec_evicted free_mib={free//2**20} reserve_mib={reserve//2**20}", flush=True)
+        _move_codec("cpu")
+        torch.cuda.empty_cache()
+
+
 def _ensure_processor():
     global _PROCESSOR, _CODEC, _CODEC_DEVICE
     if _PROCESSOR is not None:
@@ -571,7 +612,7 @@ def _reference_codes(paths: list[Path], *, runtime=None) -> dict[str, object]:
                     finished.extend((digest, codes) for digest, codes, device in encoded if device == "cuda")
                     print(f"VideoRoll MOSS timing phase=reference_batch references={len(group)} gpu={len(group)-len(waiting)} deferred={len(waiting)} seconds={time.monotonic()-tick:.3f}", flush=True)
             finally:
-                _move_codec("cpu")
+                _codec_boundary(runtime, force=bool(deferred))
         # CPU-only computation and persistence never hold the compute lock.
         for group in _reference_groups(deferred, max_batch=4):
             tick = time.monotonic()
@@ -876,13 +917,22 @@ def _batch_compute(runtime, phase):
     queued = time.monotonic()
     with torch_exclusive_dubbing_unit(runtime):
         acquired = time.monotonic()
+        peak = {}
+        if torch.cuda.is_initialized():
+            torch.cuda.reset_peak_memory_stats()
         try:
             yield
         finally:
             if torch.cuda.is_initialized():
                 torch.cuda.synchronize()
+                peak = {"peak_allocated_mib": torch.cuda.max_memory_allocated()//2**20,
+                        "peak_reserved_mib": torch.cuda.max_memory_reserved()//2**20}
                 torch.cuda.empty_cache()
-            print(f"VideoRoll MOSS timing phase={phase} wait_seconds={acquired-queued:.3f} seconds={time.monotonic()-acquired:.3f}", flush=True)
+                if phase == "generation_unit":
+                    _codec_boundary(runtime)
+                peak["free_mib"] = torch.cuda.mem_get_info()[0]//2**20
+            suffix = "".join(f" {k}={v}" for k,v in peak.items())
+            print(f"VideoRoll MOSS timing phase={phase} wait_seconds={acquired-queued:.3f} seconds={time.monotonic()-acquired:.3f}{suffix}", flush=True)
     # Give a waiting ASR admission request a chance at a batch boundary.
     time.sleep(0.025)
 
@@ -894,6 +944,14 @@ def _process_window(runtime, chunks, progress):
     for rows in chunks:
         with _batch_compute(runtime, "generation_unit"):
             outcome, packed = _attempt_generate(rows)
+            if outcome == "oom" and _CODEC_DEVICE == "cuda":
+                # Preserve full batch on first recovery: release optional codec,
+                # then use the existing recursive split only if still necessary.
+                import torch
+                _move_codec("cpu")
+                gc.collect()
+                torch.cuda.empty_cache()
+                outcome, packed = _attempt_generate(rows)
             if outcome == "ok":
                 prepared.append((rows, packed))
             else:
@@ -912,7 +970,7 @@ def _process_window(runtime, chunks, progress):
                     waveforms = [None] * len(rows)
                 _commit_waveforms(rows, waveforms, progress)
         finally:
-            _move_codec("cpu")
+            _codec_boundary(runtime)
 
 
 def generate_moss(
@@ -928,6 +986,7 @@ def generate_moss(
     from gpu_cooperative import torch_exclusive_dubbing_unit
 
     import soundfile as sf
+    import torch
 
     global _RUNTIME
     _RUNTIME = Path(runtime)
@@ -998,7 +1057,20 @@ def generate_moss(
             rows = _build_rows(adapter, items, vocals_dir, min_reference_ms,
                                pending_indices, runtime=runtime)
             with _batch_compute(runtime, "ensure_model"):
-                _ensure_model()
+                retry_load = False
+                try:
+                    _ensure_model()
+                except torch.cuda.OutOfMemoryError:
+                    if _CODEC_DEVICE != "cuda":
+                        raise
+                    retry_load = True
+                if retry_load:
+                    # Release exception traceback before reclaiming allocations.
+                    _move_codec("cpu")
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    _ensure_model()
+                _codec_boundary(runtime)
             progress = {
                 "path": path,
                 "total": total,
@@ -1019,6 +1091,9 @@ def generate_moss(
                 release_moss(keep_cpu_cache=True)
             raise
         finally:
+            if _CODEC_DEVICE == "cuda":
+                with torch_exclusive_dubbing_unit(runtime):
+                    _move_codec("cpu")
             if os.getenv("VIDEOROLL_YOUDUB_RESIDENT", "0") != "1":
                 with torch_exclusive_dubbing_unit(runtime):
                     release_moss()
