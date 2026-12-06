@@ -149,6 +149,7 @@ fn native_extension(method: &Method, path: &str) -> bool {
         | (&M::POST, ["bilibili", "publish" | "accounts"])
         | (&M::POST, ["youtube", "scan"])
         | (&M::GET, ["subtitle", "embedding", "models"])
+        | (&M::GET, ["subtitle", "agents", "videos"])
         | (&M::POST, ["subtitle", "jobs"] | ["subtitle", "knowledge", "import"]) => true,
         (&M::GET, ["bilibili", "publish", "jobs", id])
         | (&M::GET, ["subtitle", "jobs", id])
@@ -271,6 +272,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agent_video_directory_is_read_only() {
+        assert!(native_extension(&Method::GET, "/subtitle/agents/videos"));
+        for method in [Method::POST, Method::PUT, Method::DELETE] {
+            assert!(!native_extension(&method, "/subtitle/agents/videos"));
+            assert!(!legacy_allowed(&method, "/subtitle/agents/videos"));
+        }
+    }
+
     #[tokio::test]
     async fn actual_orchestrator_protects_all_gateway_methods_and_dispatches_native_routes() {
         let (_temp, state) = crate::legacy_service_v1::test_state();
@@ -322,6 +332,12 @@ mod tests {
                 "/api/v1/subtitle/hardware/intel",
                 "",
                 StatusCode::OK,
+            ),
+            (
+                Method::GET,
+                "/api/v1/subtitle/agents/videos?limit=invalid",
+                "",
+                StatusCode::BAD_REQUEST,
             ),
             (
                 Method::GET,
