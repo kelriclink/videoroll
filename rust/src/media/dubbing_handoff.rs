@@ -9,6 +9,7 @@ use tokio::{fs, process::Command};
 use uuid::Uuid;
 
 pub(crate) const MODE: &str = "dub_burn_in";
+pub(crate) const LOCAL_P1_MUX_DIR: &str = ".videoroll-local-p1-mux-v1";
 
 async fn inside(root: &Path, result: &Value, field: &str) -> AppResult<PathBuf> {
     let raw = result[field]
@@ -107,7 +108,7 @@ pub(crate) async fn render_local(
     result:&Value,profile:&super::ffmpeg::RenderProfile,scale:u32,
 )->AppResult<(PathBuf,Value)>{
     use sha2::{Digest,Sha256};
-    use super::ffmpeg::{probe_video,transcode,mux_soft_sub,mux_dubbing_audio};
+    use super::ffmpeg::{probe_video,mux_soft_sub,mux_dubbing_audio};
     let root=fs::canonicalize(runtime).await?;
     let mixed=inside(&root,result,"mixed_audio").await?;
     let voice=inside(&root,result,"voice_audio").await?;
@@ -125,9 +126,9 @@ pub(crate) async fn render_local(
         loop{let n=f.read(&mut buf).await?;if n==0{break}h.update(&buf[..n]);}
         Ok(hex::encode(h.finalize()))
     }
-    let identity=json!({"schema":1,"source":hash(source).await?,"mixed":hash(&mixed).await?,
+    let identity=json!({"schema":2,"p1_video":hash(source).await?,"mixed":hash(&mixed).await?,
         "voice":hash(&voice).await?,"aligned":hex::encode(Sha256::digest(raw.as_bytes())),"profile":profile,"font_scale":scale});
-    let folder=root.join(if profile.burn_in {".videoroll-local-render-layout-v2"} else {".videoroll-local-render"}).join(job.id.to_string());
+    let folder=root.join(LOCAL_P1_MUX_DIR).join(job.id.to_string());
     fs::create_dir_all(&folder).await?;
     let soft=!profile.burn_in && profile.soft_sub;
     let output=folder.join(if soft{"video.mkv"}else{"video.mp4"});
@@ -147,13 +148,9 @@ pub(crate) async fn render_local(
     let remux=work.path().join("original-with-dub.mp4");
     mux_dubbing_audio(config,source,&mixed,&remux).await?;
     let candidate=work.path().join(if soft{"final.mkv"}else{"final.mp4"});
-    let mut metrics=if profile.burn_in{
-        let probe=probe_video(&config.ffprobe_binary,source).await?;
-        let (w,h)=super::ffmpeg::ass_dimensions(&probe);
-        let ass=work.path().join("aligned.ass");
-        fs::write(&ass,crate::subtitles::video_ass(&cues,w,h,false,scale,100)?).await?;
-        transcode(config,&remux,&candidate,Some(&ass),profile).await?
-    }else if soft{
+    // P1 already contains its final video pixels (including any hard subtitles).
+    // P2 must never encode them again. Soft subtitles may still be muxed.
+    let mut metrics=if soft{
         mux_soft_sub(config,&remux,&srt,&candidate).await?
     }else{
         fs::rename(&remux,&candidate).await?;
@@ -164,6 +161,7 @@ pub(crate) async fn render_local(
         return Err(AppError::Invalid("local P2 lacks video or audio".into()));
     }
     metrics["source_video_copied_before_render"]=json!(true);
+    metrics["p1_video_reused"]=json!(true);
     metrics["audio_mode"]=json!("copy");
     metrics["render_location"]=json!("local");
     let sha=hash(&candidate).await?;
@@ -195,14 +193,13 @@ async fn local_youdub_render_real_media(){
         job.id=Uuid::new_v4();
         let profile=super::ffmpeg::RenderProfile{burn_in:burn,soft_sub:soft,video_codec:"av1".into(),use_intel_gpu:true,..Default::default()};
         let (output,metrics)=render_local(&config,&root,&job,&source,&result,&profile,100).await.unwrap();
-        assert_eq!(metrics["encoder"],if burn{"av1_vaapi"}else{"copy"});
+        assert_eq!(metrics["encoder"],"copy");
+        assert_eq!(metrics["p1_video_reused"],true);
         let probe=Command::new(&config.ffprobe_binary).args(["-v","error","-show_entries","stream=codec_type,codec_name,sample_rate,channels:format=duration","-of","json"]).arg(&output).output().await.unwrap();
         assert!(probe.status.success());
         let p:Value=serde_json::from_slice(&probe.stdout).unwrap();
         assert!(p["streams"].as_array().unwrap().iter().any(|s|s["codec_type"]=="audio" && s["sample_rate"]=="48000" && s["channels"]==2));
-        if !burn{
-            assert_eq!(stream_hash(&config,&output).await,source_hash,"video packet stream changed");
-        }
+        assert_eq!(stream_hash(&config,&output).await,source_hash,"P1 video packet stream changed");
         if soft{assert!(super::ffmpeg::is_soft_sub_media(&super::ffmpeg::probe_video(&config.ffprobe_binary,&output).await.unwrap()));}
         let (again,prior)=render_local(&config,&root,&job,&source,&result,&profile,100).await.unwrap();
         assert_eq!(again,output);assert_eq!(prior,metrics);

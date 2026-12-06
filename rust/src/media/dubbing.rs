@@ -15,6 +15,29 @@ use std::{
 use tokio::{fs, process::Command};
 use uuid::Uuid;
 
+/// Select the completed P1 receipt from this workflow, never a raw input
+/// or another generation's result when this workflow has its own render job.
+async fn p1_video_for_mux(db: &Database, registry: &AssetRegistry, job: &WorkItem) -> AppResult<PathBuf> {
+    let current: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT state,result->>'storage_key',result->>'sha256' FROM vr2_jobs WHERE workflow_id=$1 AND generation=$2 AND stage='render'"
+    ).bind(job.workflow_id).bind(job.generation).fetch_optional(&db.pool).await?;
+    let (key, expected) = match current {
+        Some((state, Some(key), sha)) if state == "succeeded" => (key, sha),
+        Some(_) => return Err(AppError::Conflict("P2 requires a completed P1 render receipt".into())),
+        // Explicit dubbing-only restarts do not create a new P1 render job.
+        None => (latest_asset_key(db, job.task_id, "video_final").await?
+            .ok_or_else(|| AppError::Conflict("P2 requires an existing P1 video_final asset".into()))?, None),
+    };
+    let asset_sha: Option<String> = sqlx::query_scalar(
+        "SELECT sha256 FROM assets WHERE task_id=$1 AND kind::text='video_final' AND storage_key=$2 ORDER BY created_at DESC LIMIT 1"
+    ).bind(job.task_id).bind(&key).fetch_optional(&db.pool).await?.flatten();
+    let actual = registry.sha256(&key).await?.0;
+    if asset_sha.as_deref() != Some(actual.as_str()) || expected.as_ref().is_some_and(|v| v != &actual) {
+        return Err(AppError::Conflict("P1 video asset differs from its completed receipt".into()));
+    }
+    registry.resolve_existing(&key).await
+}
+
 pub async fn auto_enabled(db: &Database, job: &WorkItem) -> AppResult<bool> {
     let setting = crate::settings::effective(db, "subtitle.auto_profile").await?;
     let settings: Option<Value> =
@@ -1589,10 +1612,10 @@ pub async fn process(
                     .map_err(|_| AppError::Conflict("invalid pinned P2 render profile".into()))
             })
             .transpose()?
-    } else if !config.remote_renderer_enabled {
-        Some(super::ffmpeg::profile(db, job).await?)
     } else {
-        None
+        // Even when P1 is rendered remotely, its completed asset is local
+        // shared storage. P2 only needs a local stream-copy continuation.
+        Some(super::ffmpeg::profile(db, job).await?)
     };
     let font_scale = if let Some(p) = previous.as_ref() {
         p["local_font_scale"].as_u64().unwrap_or(100) as u32
@@ -2086,11 +2109,12 @@ pub async fn process(
                     "local render handoff requires durable source pin".into(),
                 ));
             }
-            let seconds = super::ffmpeg::estimated_render_seconds(&video_info, profile);
-            return Ok(json!({"local_render_ready_seconds":seconds.ceil() as u64}));
+            // The next claim is a bounded IO-only mux, not a GPU encode.
+            return Ok(json!({"local_render_ready_seconds":1}));
         }
         save_progress(db,job,&json!({"current_stage":"render_video","stages":[{"name":"audio","status":"succeeded"},{"name":"render_video","status":"running","progress":98}]})).await?;
-        let media = super::ffmpeg::probe_video(&config.ffprobe_binary, &video).await?;
+        let p1 = p1_video_for_mux(db, registry, job).await?;
+        let media = super::ffmpeg::probe_video(&config.ffprobe_binary, &p1).await?;
         let duration = media["format"]["duration"]
             .as_str()
             .and_then(|v| v.parse::<f64>().ok())
@@ -2103,7 +2127,7 @@ pub async fn process(
                 config,
                 runtime,
                 job,
-                &video,
+                &p1,
                 &final_result,
                 profile,
                 font_scale,
@@ -2209,11 +2233,7 @@ pub async fn process(
     if local_profile.is_some() {
         // The immutable installed asset is now authoritative; don't retain
         // a second full video in the YouDub runtime indefinitely.
-        let folder = if local_profile.as_ref().is_some_and(|p| p.burn_in) {
-            ".videoroll-local-render-layout-v2"
-        } else {
-            ".videoroll-local-render"
-        };
+        let folder = super::dubbing_handoff::LOCAL_P1_MUX_DIR;
         if let Err(e) = fs::remove_dir_all(runtime.join(folder).join(job.id.to_string())).await {
             if e.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(job_id=%job.id,error=%e,"local P2 render cache cleanup failed");
@@ -2310,6 +2330,7 @@ mod tests {
         fs::write(registry.resolve_existing(&segments_key).await.unwrap(),serde_json::to_vec(&json!({"translated":rows,"source_video_sha256":registry.sha256(&video_key).await.unwrap().0})).unwrap()).await.unwrap();
         for (kind, key) in [
             ("video_raw", &video_key),
+            ("video_final", &video_key),
             ("subtitle_srt", &srt_key),
             ("segments_json", &segments_key),
         ] {
@@ -2339,7 +2360,8 @@ mod tests {
             .unwrap();
         let result = process(&config, &db, &registry, &item).await.unwrap();
         assert_eq!(result["engine"], "youdub");
-        assert_eq!(result["render_metrics"]["encoder"], "av1_vaapi");
+        assert_eq!(result["render_metrics"]["encoder"], "copy");
+        assert_eq!(result["render_metrics"]["p1_video_reused"], true);
         assert_eq!(result["render_metrics"]["audio_mode"], "copy");
         let key = result["video_key"].as_str().unwrap();
         let output = registry.resolve_existing(key).await.unwrap();
@@ -2363,6 +2385,9 @@ mod tests {
         .await
         .unwrap();
         assert!(!uploaded.contains("English must not be read"));
+        let source_probe = probe_video(&config.ffprobe_binary, &video).await.unwrap();
+        let probe_video_codec = source_probe["streams"].as_array().unwrap().iter()
+            .find(|s| s["codec_type"] == "video").unwrap()["codec_name"].clone();
         let probe = Command::new(&config.ffprobe_binary)
             .args([
                 "-v",
@@ -2383,7 +2408,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|s| s["codec_name"] == "av1")
+                .any(|s| s["codec_type"] == "video" && s["codec_name"] == probe_video_codec)
         );
         assert!(
             p["streams"]
@@ -2401,7 +2426,7 @@ mod tests {
         let first = registry.sha256(key).await.unwrap();
         let replay = process(&config, &db, &registry, &item).await.unwrap();
         assert_eq!(registry.sha256(key).await.unwrap(), first);
-        assert_eq!(replay["render_metrics"]["encoder"], "av1_vaapi");
+        assert_eq!(replay["render_metrics"]["encoder"], "copy");
         for soft in [false, true] {
             let mut other = item.clone();
             other.id = Uuid::new_v4();

@@ -272,7 +272,7 @@ def mix_dubbing_audio(dubbing_file: Path, bgm_file: Path, session: Path, progres
     marker = receipt.with_suffix(".pending.json")
     executable = Path(shutil.which(ffmpeg_binary()) or ffmpeg_binary()).resolve()
     st = executable.stat()
-    identity = {"revision": 1, "voice": _mix_digest(dubbing_file),
+    identity = {"revision": 2, "voice": _mix_digest(dubbing_file),
                 "bgm": _mix_digest(bgm_file), "ffmpeg": str(executable),
                 "ffmpeg_size": st.st_size, "ffmpeg_mtime_ns": st.st_mtime_ns}
     duration = max(sf.info(dubbing_file).duration, sf.info(bgm_file).duration)
@@ -295,7 +295,7 @@ def mix_dubbing_audio(dubbing_file: Path, bgm_file: Path, session: Path, progres
         "-i", str(dubbing_file.resolve()), "-i", str(bgm_file.resolve()),
         "-filter_complex",
         "[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.0[a0];"
-        "[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.30[a1];"
+        "[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.0[a1];"
         "[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:level=false:latency=true[aout]",
         "-map", "[aout]", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(pending),
     ]

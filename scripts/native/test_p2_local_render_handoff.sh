@@ -1,16 +1,10 @@
 #!/usr/bin/env bash
-# Isolated integration test: simulate completed audio, use real VAAPI + PG.
+# Isolated integration test: simulated completed audio, real FFmpeg stream copy + PG.
 # Usage: test_p2_local_render_handoff.sh /path/to/rust-test-binary
 set -euo pipefail
 testbin="$(realpath "$1")"
-device="${INTEL_GPU_RENDER_DEVICE:-/dev/dri/renderD128}"
-storage="${VIDEOROLL_TEST_PRODUCTION_STORAGE:-/DATA/videoroll/data/storage/objects}"
 test -x "$testbin"
-test -c "$device"
-lock="$storage/.hardware-admission-v1/drm-$(stat -c %r "$device")-render.lock"
-test -f "$lock"
-exec 9<>"$lock"
-flock -n -x 9 || { echo "Production renderer active; isolated test skipped"; exit 75; }
+# No production device or hardware admission lock is needed for P2 mux.
 work=$(mktemp -d)
 name="vr-test-p2-render-$$"
 created=0
@@ -63,7 +57,7 @@ env -i PATH="$PATH" HOME="$work" \
  VIDEOROLL_TEST_YOUDUB_LOCAL_RUNTIME="$work/runtime" VIDEOROLL_TEST_YOUDUB_LOCAL_VIDEO="$work/source.mp4" \
  VIDEOROLL_V2_YOUDUB_PYTHON=/usr/bin/python3 VIDEOROLL_V2_YOUDUB_BRIDGE="$work/bridge.py" \
  VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL=1 VIDEOROLL_V2_DUBBING_BACKEND=youdub \
- INTEL_GPU_RENDER_DEVICE="$device" VIDEOROLL_V2_FFMPEG=/usr/bin/ffmpeg VIDEOROLL_V2_FFPROBE=/usr/bin/ffprobe \
+ VIDEOROLL_V2_FFMPEG=/usr/bin/ffmpeg VIDEOROLL_V2_FFPROBE=/usr/bin/ffprobe \
  "$testbin" youdub_local_render_real_postgres_video --nocapture --test-threads=1
 python3 - "$work/runtime/test-calls.log" <<'PY'
 import sys

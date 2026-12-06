@@ -1804,8 +1804,13 @@ impl Scheduler {
                           AND op.status='processing' AND op.lease_until>now())
                     ) < $3
                   )
-                  -- Ready local P2 continuations share the same renderer
-                  -- admission count as P1; no native dubbing slot is held.
+                  -- P2 may synthesize alongside P1, but a ready mux must
+                  -- wait for the same generation's P1 receipt without burning retries.
+                  AND (j.stage<>'dubbing' OR NOT COALESCE(j.result->'local_render_ready'='true'::jsonb,false)
+                    OR NOT EXISTS(SELECT 1 FROM vr2_jobs p1 WHERE p1.workflow_id=j.workflow_id
+                        AND p1.generation=j.generation AND p1.stage='render' AND p1.state<>'succeeded'))
+                  -- Ready local P2 mux continuations retain bounded IO admission;
+                  -- no native dubbing slot or video encoder is held.
                   AND (NOT (j.stage='render' OR (j.stage='dubbing' AND COALESCE(j.result->'local_render_ready'='true'::jsonb,false))) OR
                     (SELECT count(*) FROM vr2_jobs x JOIN vr2_workflows f ON f.id=x.workflow_id
                       WHERE x.id<>j.id AND x.state='running' AND x.lease_until>clock_timestamp()
@@ -3425,6 +3430,19 @@ mod tests {
         .execute(&db.pool)
         .await
         .unwrap();
+        // Simulate a parallel workflow's still-pending P1. Audio has
+        // completed, but its mux must wait without consuming attempts.
+        let mut tx = db.pool.begin().await.unwrap();
+        Scheduler::insert_job(&mut tx, p2.1, p2.0, 1, Stage::Render)
+            .await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(scheduler.claim_scoped(Some(p2)).await.unwrap().is_none());
+        let waiting_attempts: i32 = sqlx::query_scalar("SELECT attempts FROM vr2_jobs WHERE id=$1")
+            .bind(d.id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(waiting_attempts, d.attempts - 1);
+        sqlx::query("UPDATE vr2_jobs SET state='succeeded',result=$2 WHERE workflow_id=$1 AND stage='render'")
+            .bind(p2.1).bind(json!({"storage_key":"fixture/p1.mp4","sha256":"fixture"}))
+            .execute(&db.pool).await.unwrap();
         let encode = scheduler.claim_scoped(Some(p2)).await.unwrap().unwrap();
         assert_eq!(encode.id, d.id);
         assert_ne!(encode.lease_token, d.lease_token);

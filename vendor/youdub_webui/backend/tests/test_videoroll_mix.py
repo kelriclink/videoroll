@@ -23,7 +23,19 @@ class MixTests(unittest.TestCase):
             events=[]
             out=adapter.mix_dubbing_audio(voice,bgm,root,lambda p,m:events.append(p))
             original=out.read_bytes()
+            # Decode the actual AAC and measure the two independent tones.
+            # Old 0.30 BGM gain produced ~0.03 instead of ~0.10 amplitude.
+            decoded=adapter.subprocess.check_output([
+                adapter.ffmpeg_binary(), "-v", "error", "-i", str(out),
+                "-f", "f32le", "-ac", "2", "-ar", str(rate), "-"
+            ])
+            samples=np.frombuffer(decoded,dtype=np.float32).reshape(-1,2)
+            window=samples[rate//2:rate+rate//2,0]
+            bgm_amplitude=2*abs(np.fft.rfft(window)[220])/len(window)
+            self.assertGreater(bgm_amplitude,0.085)
+            self.assertLess(bgm_amplitude,0.115)
             marker=out.with_suffix(".mix.json")
+            self.assertEqual(json.loads(marker.read_text())["identity"]["revision"],2)
             self.assertTrue(marker.exists())
             self.assertEqual(events[-1],100)
             with patch.object(adapter.subprocess,"Popen",side_effect=AssertionError("cache must not encode")):
