@@ -62,6 +62,15 @@ assert req("GET","/settings/storage",auth=False)[0]==401
 assert req("GET","/operations/ai-usage",auth=False)[0]==401
 assert req("GET","/operations/ai-usage/pricing",auth=False)[0]==401
 assert must(*req("GET","/settings/storage"),200)=={"asset_ttl_days":42}
+assert req("GET","/settings/storage?include_capabilities=true",auth=False)[0]==401
+storage=must(*req("GET","/settings/storage?include_capabilities=true"),200)
+assert storage["asset_ttl_days"]==42
+cap=storage["capabilities"]
+assert cap["native_published_retention_enabled"] is True
+assert isinstance(cap["terminal_cleanup_enabled"],bool)
+assert isinstance(cap["legacy_scheduled_cleanup_configured"],bool)
+assert not cap["legacy_scheduled_cleanup_configured"] or cap["terminal_cleanup_enabled"]
+assert cap["failed_retention_hours"]>=1 and cap["manual_cleanup_batch_limit"]==32
 assert must(*req("GET","/operations/ai-usage/pricing"),200)["models"]["legacy-model"]["input_per_million_usd"]==1.5
 assert must(*req("PUT","/settings/storage",{"asset_ttl_days":14}),200)=={"asset_ttl_days":14}
 assert must(*req("PUT","/settings/storage",{"asset_ttl_days":None}),200)=={"asset_ttl_days":14}
@@ -69,6 +78,7 @@ assert must(*req("PUT","/settings/storage",{"asset_ttl_days":99999}),200)=={"ass
 assert must(*req("PUT","/settings/storage",{"asset_ttl_days":-12}),200)=={"asset_ttl_days":0}
 assert req("PUT","/settings/storage",{"asset_ttl_days":"oops"})[0]==400
 assert req("GET","/settings/storage")[1]=={"asset_ttl_days":0}
+assert must(*req("GET","/settings/storage?include_capabilities=true"),200)["capabilities"]["native_published_retention_enabled"] is False
 assert pg("SELECT value_json->>'asset_ttl_days' FROM app_settings WHERE key='storage.retention'",True)=="0"
 
 prices={"models":{

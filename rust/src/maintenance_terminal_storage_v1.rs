@@ -12,10 +12,10 @@ use uuid::Uuid;
 
 const LOCK: &str = "orchestrator.storage_resource_cleanup";
 const PREFIXES: [&str; 7] = ["raw", "final", "sub", "work", "log", "meta", "dub"];
-const MAX_TASKS: i64 = 32;
+pub(crate) const MAX_TASKS: i64 = 32;
 const MAX_FILES: usize = 1000;
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     matches!(
         std::env::var("VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP")
             .ok()

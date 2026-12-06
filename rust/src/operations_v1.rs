@@ -44,8 +44,34 @@ pub async fn published_retention(db: &Database) -> AppResult<Option<std::time::D
 async fn storage_read(db: &Database) -> AppResult<Value> {
     Ok(json!({"asset_ttl_days":ttl_from_value(&settings::effective(db, STORAGE_KEY).await?)}))
 }
-async fn storage_get(State(state): State<AppState>) -> AppResult<Json<Value>> {
-    Ok(Json(storage_read(&state.db).await?))
+#[derive(Debug, Deserialize)]
+struct StorageQuery {
+    #[serde(default)]
+    include_capabilities: bool,
+}
+
+fn storage_capabilities(days: i64, manual: bool, scheduled: bool, failed_hours: u64) -> Value {
+    json!({
+        "native_published_retention_enabled": days > 0,
+        "terminal_cleanup_enabled": manual,
+        "legacy_scheduled_cleanup_configured": manual && scheduled,
+        "failed_retention_hours": failed_hours,
+        "manual_cleanup_batch_limit": crate::maintenance_terminal_storage_v1::MAX_TASKS
+    })
+}
+
+async fn storage_get(State(state): State<AppState>, Query(query): Query<StorageQuery>) -> AppResult<Json<Value>> {
+    let mut value = storage_read(&state.db).await?;
+    // Preserve the original V1 DTO unless the newer settings page opts in.
+    if query.include_capabilities {
+        value["capabilities"] = storage_capabilities(
+            ttl_from_value(&value),
+            crate::maintenance_terminal_storage_v1::enabled(),
+            crate::maintenance_terminal_storage_v1::scheduled_enabled(),
+            state.config.cleanup_grace.as_secs() / 3600,
+        );
+    }
+    Ok(Json(value))
 }
 async fn storage_put(
     State(state): State<AppState>,
@@ -317,6 +343,20 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_capabilities_distinguish_retention_and_destructive_permissions() {
+        let v=storage_capabilities(1,false,true,48);
+        assert_eq!(v["native_published_retention_enabled"],true);
+        assert_eq!(v["terminal_cleanup_enabled"],false);
+        assert_eq!(v["legacy_scheduled_cleanup_configured"],false);
+        let v=storage_capabilities(0,true,false,72);
+        assert_eq!(v["native_published_retention_enabled"],false);
+        assert_eq!(v["terminal_cleanup_enabled"],true);
+        assert_eq!(v["legacy_scheduled_cleanup_configured"],false);
+        assert_eq!(v["failed_retention_hours"],72);
+        assert_eq!(v["manual_cleanup_batch_limit"],32);
+        assert_eq!(storage_capabilities(1,true,true,48)["legacy_scheduled_cleanup_configured"],true);
+    }
     #[test]
     fn storage_default_zero_disables_published_media_deletion() {
         assert_eq!(ttl_from_value(&json!({})), 0);
