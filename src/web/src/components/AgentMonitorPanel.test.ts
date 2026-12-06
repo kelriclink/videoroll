@@ -3,6 +3,7 @@ import {
   buildAgentMonitorGroups,
   thinkingText,
   agentOutputText,
+  buildAgentTimeline, filterAgentRuns, mergeAgentRuns,
   type AgentMonitorRun,
 } from "./AgentMonitorPanel.helpers";
 
@@ -53,6 +54,41 @@ describe("AgentMonitorPanel grouping", () => {
   });
 });
 
+
+describe("Agent workspace", () => {
+  it("deduplicates overlapping recent and active windows, preferring the freshest record",()=>{
+    const old=run({status:"running"});
+    const fresh=run({status:"succeeded",updated_at:"2026-10-30T00:00:10Z"});
+    expect(mergeAgentRuns([fresh],[old])).toEqual([fresh]);
+    const rows=mergeAgentRuns([fresh],[run({id:"active"})]);
+    expect(filterAgentRuns(rows,"","all").map(row=>row.id)).toEqual(["active","root"]);
+    expect(filterAgentRuns(rows,"active","running").map(row=>row.id)).toEqual(["active"]);
+    expect(filterAgentRuns(rows,"","issues")).toEqual([]);
+  });
+  it("does not count an orphaned historical child with a terminal subtitle job as live",()=>{
+    const stale=run({id:"stale",parent_agent_run_id:"outside",subtitle_job_status:"succeeded"});
+    expect(mergeAgentRuns([],[stale])[0]).toMatchObject({status:"interrupted",display_status_reason:"subtitle_job:succeeded"});
+    expect(mergeAgentRuns([],[run({id:"live",subtitle_job_status:"running"})])[0].status).toBe("running");
+  });
+  it("preserves activity order, coalescing adjacent stream chunks only",()=>{
+    const timeline=buildAgentTimeline(run({steps:[
+      {action:"agent_output.delta",output:{output_delta:"A"}},
+      {action:"agent_output.delta",output:{output_delta:"B"}},
+      {action:"search_knowledge",status:"succeeded",output:{hits:1}},
+      {action:"translation_thinking.delta",output:{thinking_delta:"R"}},
+      {action:"agent_output.delta",output:{output_delta:"C"}},
+    ]}));
+    expect(timeline.map(item=>item.kind)).toEqual(["output","event","reasoning","output"]);
+    expect(timeline[0]).toMatchObject({content:"AB",chunks:2});
+    expect(timeline[3]).toMatchObject({content:"C",chunks:1});
+    expect(buildAgentTimeline(run({steps:[{action:"agent_output.delta",output:{thinking_delta:"not output"}}]}))).toEqual([]);
+  });
+  it("bounds accumulated streamed text while preserving later event records",()=>{
+    const timeline=buildAgentTimeline(run({steps:[{action:"agent_output.delta",output:{output_delta:"x".repeat(50000)}},{action:"finish"}]}));
+    expect(timeline[0]).toMatchObject({content:"x".repeat(32000)});
+    expect(timeline[1]).toMatchObject({kind:"event"});
+  });
+});
 
 describe("agent visible output", () => {
   it("accumulates only visible output, never reasoning", () => {

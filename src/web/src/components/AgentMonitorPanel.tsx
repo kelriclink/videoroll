@@ -1,354 +1,148 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { fetchJson } from "../lib/http";
-import { RealtimeEvent, useRealtimeSubscription } from "../lib/realtime";
-import { ORCHESTRATOR_URL } from "../lib/urls";
+import { useRealtimeSubscription } from "../lib/realtime";
+import { orchestratorUrl } from "../lib/urls";
 import { reconcileAgentRunStatuses } from "../pages/dashboardPage.helpers";
-import {
-  buildAgentMonitorGroups,
-  thinkingText,
-  agentOutputText,
-  type AgentMonitorRun,
-} from "./AgentMonitorPanel.helpers";
+import { buildAgentMonitorGroups, buildAgentTimeline, filterAgentRuns, mergeAgentRuns, type AgentMonitorRun } from "./AgentMonitorPanel.helpers";
 
-function textValue(value: unknown): string {
-  return typeof value === "string" ? value : "";
+const labels: Record<string, string> = {
+  subtitle_translation_session: "字幕翻译会话", subtitle_translation_batch: "字幕翻译批次",
+  subtitle_translation_thinking: "模型流式记录", rag_master: "知识检索 Agent", rag_term_research: "术语研究 Agent",
+};
+const statusLabels: Record<string,string> = {running:"运行中", succeeded:"已完成", failed:"失败", interrupted:"中断", canceled:"取消", skipped:"跳过", pending:"等待"};
+const statusStyle = (status:string) => status==="running"?"text-sky-600 dark:text-sky-300":status==="succeeded"?"text-emerald-600 dark:text-emerald-300":["failed","error"].includes(status)?"text-rose-600 dark:text-rose-300":"text-slate-500";
+const time = (value?: string | null) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : "—";
+const text = (v:unknown) => typeof v==="string"?v:"";
+const title = (run:AgentMonitorRun) => run.term?.trim() || labels[run.agent_type] || run.agent_type || "Agent";
+function modelName(run:AgentMonitorRun) {
+  return (run.steps??[]).map(step=>text(step.model)).find(Boolean) || (run.agent_type==="subtitle_translation_thinking"?run.query:"") || "";
 }
-
-function numberValue(value: unknown): number | null {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
+function jsonText(value:unknown) {
+  if(value===undefined || value===null)return "";
+  return (typeof value==="string"?value:JSON.stringify(value,null,2)).slice(0,32000);
 }
-
-function agentTypeLabel(type: string): string {
-  if (type === "subtitle_translation_session") return "翻译 Session";
-  if (type === "subtitle_translation_batch") return "翻译 Batch";
-  if (type === "subtitle_translation_thinking") return "翻译思考";
-  if (type === "rag_master") return "RAG Master";
-  if (type === "rag_term_research") return "RAG 子 Agent";
-  return type || "Agent";
-}
-
-function runTitle(run: AgentMonitorRun): string {
-  return run.term?.trim() || run.query?.trim() || "Agent " + run.id.slice(0, 8);
-}
-
-function latestAction(run: AgentMonitorRun): string {
-  const steps = run.steps ?? [];
-  const step = steps[steps.length - 1];
-  if (!step) return "";
-  return textValue(step.action) || textValue(step.tool_name);
-}
-
-function runningDescendants(
-  run: AgentMonitorRun,
-  childrenByParent: Map<string, AgentMonitorRun[]>,
-): number {
-  let total = 0;
-  const visited = new Set<string>();
-  const visit = (parent: AgentMonitorRun) => {
-    if (visited.has(parent.id)) return;
-    visited.add(parent.id);
-    for (const child of childrenByParent.get(parent.id) ?? []) {
-      if (String(child.status || "").toLowerCase() === "running") total += 1;
-      visit(child);
-    }
-  };
-  visit(run);
-  return total;
-}
-
-function statusMeta(run: AgentMonitorRun, activeDescendants: number) {
-  const status = String(run.status || "").toLowerCase();
-  if (status === "running" || activeDescendants > 0) {
-    return {
-      label: status === "running" ? "运行中" : "等待分支",
-      dot: "bg-sky-500",
-      text: "text-sky-700 dark:text-sky-300",
-      active: true,
-    };
-  }
-  if (status === "succeeded") {
-    return {
-      label: "已完成",
-      dot: "bg-emerald-500",
-      text: "text-emerald-700 dark:text-emerald-300",
-      active: false,
-    };
-  }
-  if (status === "failed") {
-    return {
-      label: "失败",
-      dot: "bg-rose-500",
-      text: "text-rose-700 dark:text-rose-300",
-      active: false,
-    };
-  }
-  if (status === "interrupted" || status === "skipped") {
-    return {
-      label: "已中断",
-      dot: "bg-amber-500",
-      text: "text-amber-700 dark:text-amber-300",
-      active: false,
-    };
-  }
-  return {
-    label: run.status || "未知",
-    dot: "bg-slate-400",
-    text: "text-slate-500",
-    active: false,
-  };
-}
-
-function sessionProgress(
-  run: AgentMonitorRun,
-  childrenByParent: Map<string, AgentMonitorRun[]>,
-) {
-  if (run.agent_type !== "subtitle_translation_session") return null;
-  const children = childrenByParent.get(run.id) ?? [];
-  const batches = children.filter((child) => child.agent_type === "subtitle_translation_batch");
-  const total = numberValue(run.result?.total_segments) ?? 0;
-  const completed = Math.max(
-    numberValue(run.result?.completed_segments) ?? 0,
-    ...batches.map((batch) => numberValue(batch.result?.completed_segments) ?? 0),
-  );
-  if (!total) return null;
-  return { total, completed: Math.min(total, completed) };
-}
-
-function AgentCard({
-  run,
-  childrenByParent,
-  expanded,
-  onToggle,
-}: {
-  run: AgentMonitorRun;
-  childrenByParent: Map<string, AgentMonitorRun[]>;
-  expanded: boolean;
-  onToggle: () => void;
-}) {
-  const activeDescendants = runningDescendants(run, childrenByParent);
-  const meta = statusMeta(run, activeDescendants);
-  const action = latestAction(run);
-  const thinking = thinkingText(run);
-  const output = agentOutputText(run);
-  const progress = sessionProgress(run, childrenByParent);
-  const directChildren = childrenByParent.get(run.id) ?? [];
-  const percent = progress ? Math.max(0, Math.min(100, progress.completed / progress.total * 100)) : 0;
-
-  return (
-    <div className="rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950">
-      <button type="button" onClick={onToggle} className="block w-full p-3 text-left">
-        <div className="flex items-start gap-2">
-          <span
-            className={[
-              "mt-1.5 h-2 w-2 shrink-0 rounded-full",
-              meta.dot,
-              meta.active ? "animate-pulse" : "",
-            ].join(" ")}
-          />
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-xs font-medium text-slate-950 dark:text-white">
-              {runTitle(run)}
-            </div>
-            <div className="mt-1 flex items-center justify-between gap-2 text-[11px]">
-              <span className="truncate text-slate-500">{agentTypeLabel(run.agent_type)}</span>
-              <span className={["shrink-0", meta.text].join(" ")}>{meta.label}</span>
-            </div>
-          </div>
+function Activity({run}:{run:AgentMonitorRun}) {
+  const timeline=buildAgentTimeline(run);
+  return <div className="space-y-4">
+    {timeline.length===0?<div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500 dark:border-slate-700">尚无可展示的活动事件。模型未返回流式内容时，此处不会生成虚构的思考记录。</div>:null}
+    {timeline.map((item,index)=>item.kind==="event"?<div key={item.key} className="relative border-l border-slate-200 pl-5 dark:border-slate-800">
+      <span className="absolute -left-[5px] top-3 h-2 w-2 rounded-full bg-slate-400"/>
+      <details className="rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/50">
+        <summary className="cursor-pointer text-sm"><span className="font-mono text-xs text-slate-400">{String(index+1).padStart(2,"0")} </span><span className="font-medium break-all">{text(item.step.action)||text(item.step.tool_name)||text(item.step.kind)||"事件"}</span><span className={"ml-3 text-xs "+statusStyle(text(item.step.status))}>{statusLabels[text(item.step.status)]||text(item.step.status)}</span></summary>
+        <div className="mt-3 space-y-2 text-xs text-slate-500">
+          {text(item.step.model)?<div>模型：{text(item.step.model)}</div>:null}
+          {text(item.step.created_at)||text(item.step.timestamp)?<div>{time(text(item.step.created_at)||text(item.step.timestamp))}</div>:null}
+          {(["input","output","error","metadata"] as const).map(key=>jsonText(item.step[key])?<div key={key}><div className="mb-1 font-medium">{({input:"输入",output:"返回",error:"错误",metadata:"元数据"})[key]}</div><pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-slate-100 p-3 font-mono text-xs text-slate-700 dark:bg-slate-950 dark:text-slate-300">{jsonText(item.step[key])}</pre></div>:null)}
         </div>
-
-        {!expanded && (output||thinking) ? <div className="mt-2 line-clamp-3 whitespace-pre-wrap break-words rounded-md bg-slate-50 p-2 text-[11px] leading-relaxed text-slate-600 dark:bg-slate-900 dark:text-slate-300">{(output||thinking).slice(-360)}</div>:null}
-        <div className="mt-1 pl-4 text-[10px] text-slate-400">更新 {new Date(run.updated_at).toLocaleTimeString()}</div>
-        {progress ? (
-          <div className="mt-2 pl-4">
-            <div className="flex justify-between text-[10px] text-slate-500">
-              <span>{progress.completed}/{progress.total} 段</span>
-              <span>{Math.round(percent)}%</span>
-            </div>
-            <div className="mt-1 h-1 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-              <div className="h-full rounded-full bg-violet-500" style={{ width: String(percent) + "%" }} />
-            </div>
-          </div>
-        ) : null}
-      </button>
-
-      {expanded ? (
-        <div className="border-t border-slate-100 px-3 py-2.5 text-[11px] dark:border-slate-800">
-          <div className="space-y-1 text-slate-500">
-            {action ? (
-              <div className="truncate">
-                <span className="text-slate-400">最近动作：</span>{action}
-              </div>
-            ) : null}
-            <div>
-              <span className="text-slate-400">子 Agent：</span>
-              {directChildren.length}
-              {activeDescendants ? " · " + activeDescendants + " 运行中" : ""}
-            </div>
-            <div>
-              <span className="text-slate-400">更新：</span>
-              {new Date(run.updated_at).toLocaleTimeString()}
-            </div>
-          </div>
-          {thinking ? (
-            <div className="mt-2">
-              <div className="mb-1 text-[10px] text-slate-500">模型返回的推理内容</div>
-              <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-50 p-2 font-sans dark:bg-slate-900">{thinking}</pre>
-            </div>
-          ) : null}
-          {output ? (
-            <div className="mt-2">
-              <div className="mb-1 text-[10px] text-slate-500">Agent 流式输出</div>
-              <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-50 p-2 font-sans dark:bg-slate-900">{output}</pre>
-            </div>
-          ) : null}
-          {(run.steps ?? []).length > 0 ? (
-            <div className="mt-2 space-y-1">
-              <div className="text-[10px] text-slate-500">活动记录</div>
-              {(run.steps ?? []).filter(step => !["translation_thinking.delta","agent_output.delta"].includes(textValue(step.action))).slice(-12).map((step,index) => (
-                <div key={index} className="flex justify-between gap-2 rounded bg-slate-50 px-2 py-1 dark:bg-slate-900">
-                  <span className="break-all">{textValue(step.action) || textValue(step.tool_name)}</span>
-                  <span className="shrink-0 text-slate-500">{textValue(step.status)}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-          {run.error ? (
-            <div className="mt-2 line-clamp-3 text-rose-700 dark:text-rose-300">{run.error}</div>
-          ) : null}
-          {run.task_id ? (
-            <Link
-              to={"/tasks/" + run.task_id}
-              className="mt-2 inline-flex text-sky-700 hover:underline dark:text-sky-300"
-            >
-              打开关联任务
-            </Link>
-          ) : null}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-export default function AgentMonitorPanel({
-  onRunningCountChange,
-  compact = false,
-}: {
-  onRunningCountChange?: (count: number) => void;
-  compact?: boolean;
-}) {
-  const [runs, setRuns] = useState<AgentMonitorRun[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const refreshTimerRef = useRef<number | undefined>();
-
-  const load = useCallback(async () => {
-    try {
-      const data = await fetchJson<AgentMonitorRun[]>(
-        ORCHESTRATOR_URL + "/subtitle/agents/runs?limit=100&include_descendants=true",
-      );
-      setRuns(reconcileAgentRunStatuses(data));
-      setError(null);
-    } catch (reason: unknown) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-    }
-  }, []);
-
-  const scheduleRefresh = useCallback(() => {
-    if (refreshTimerRef.current) return;
-    refreshTimerRef.current = window.setTimeout(() => {
-      refreshTimerRef.current = undefined;
-      void load();
-    }, 800);
-  }, [load]);
-
-  useEffect(() => {
-    void load();
-    const timer = window.setInterval(() => void load(), 15_000);
-    return () => window.clearInterval(timer);
-  }, [load]);
-
-  useEffect(() => () => {
-    if (refreshTimerRef.current) window.clearTimeout(refreshTimerRef.current);
-  }, []);
-
-  const handleRealtime = useCallback((event: RealtimeEvent) => {
-    if (
-      event.name === "agent_run.started"
-      || event.name === "agent_run.resumed"
-      || event.name === "agent_run.finished"
-      || event.name === "agent_run.step_appended"
-    ) {
-      scheduleRefresh();
-    }
-  }, [scheduleRefresh]);
-
-  useRealtimeSubscription(["agents"], handleRealtime, () => void load());
-
-  const groups = useMemo(
-    () => buildAgentMonitorGroups(runs ?? []),
-    [runs],
-  );
-
-  useEffect(() => {
-    onRunningCountChange?.(groups.running.length);
-  }, [groups.running.length, onRunningCountChange]);
-
-  return (
-    <div className={compact ? "space-y-3" : "rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/40"}>
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <div className="text-xs font-semibold text-slate-950 dark:text-white">Agent</div>
-          <div className="mt-0.5 text-[10px] text-slate-500">实时运行监控</div>
-        </div>
-        <button
-          type="button"
-          onClick={() => void load()}
-          className="rounded px-1.5 py-1 text-[10px] text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-        >
-          刷新
-        </button>
+      </details>
+    </div>:<div key={item.key} className="relative border-l border-slate-200 pl-5 dark:border-slate-800">
+      <span className={"absolute -left-[5px] top-3 h-2 w-2 rounded-full "+(item.kind==="output"?"bg-sky-500":"bg-violet-500")}/>
+      <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/60">
+        <div className="mb-3 flex items-center gap-2 text-xs font-medium text-slate-500"><span>{item.kind==="output"?"模型输出":"上游返回的推理内容"}</span><span className="ml-auto text-slate-400">{item.chunks} 个片段</span></div>
+        <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-7 text-slate-800 dark:text-slate-200">{item.content}</pre>
       </div>
+    </div>)}
+    {run.error?<div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm whitespace-pre-wrap break-words text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-200">{run.error}</div>:null}
+    {run.result&&Object.keys(run.result).length>0?<details className="rounded-xl border border-slate-200 p-4 dark:border-slate-800"><summary className="cursor-pointer text-sm font-medium">最终结果</summary><pre className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-100 p-3 text-xs dark:bg-slate-900">{jsonText(run.result)}</pre></details>:null}
+  </div>;
+}
 
-      {error ? (
-        <div className="rounded-md bg-rose-50 p-2 text-[11px] text-rose-700 dark:bg-rose-950/30 dark:text-rose-300">
-          Agent 数据暂时不可用
+export default function AgentMonitorPanel() {
+  const [runs,setRuns]=useState<AgentMonitorRun[]|null>(null);
+  const [error,setError]=useState("");
+  const [query,setQuery]=useState("");
+  const [filter,setFilter]=useState("all");
+  const [searchParams,setSearchParams]=useSearchParams();
+  const selectedId=searchParams.get("run")||"";
+  const [detail,setDetail]=useState<AgentMonitorRun|null>(null);
+  const [detailError,setDetailError]=useState("");
+  const [follow,setFollow]=useState(true);
+  const [updated,setUpdated]=useState("");
+  const busy=useRef(false);
+  // Old installations can have a large legacy active window. Keep the live
+  // recent list responsive without downloading that entire window per event.
+  const activeCache=useRef<{at:number;rows:AgentMonitorRun[]}>({at:0,rows:[]});
+  const queued=useRef<number|undefined>();
+  const alive=useRef(false);
+  const scrollRef=useRef<HTMLDivElement|null>(null);
+  const load=useCallback(async()=>{
+    if(busy.current)return;
+    busy.current=true;
+    try{
+      const refreshActive=Date.now()-activeCache.current.at>=60000;
+      const [recent,active]=await Promise.all([
+        fetchJson<AgentMonitorRun[]>(orchestratorUrl("/subtitle/agents/runs?limit=100"),{signal:AbortSignal.timeout(12000)}),
+        refreshActive?fetchJson<AgentMonitorRun[]>(orchestratorUrl("/subtitle/agents/runs?limit=100&status=running"),{signal:AbortSignal.timeout(12000)}).then(rows=>{activeCache.current={at:Date.now(),rows};return rows;}):Promise.resolve(activeCache.current.rows),
+      ]);
+      const recentIds=new Set(recent.map(row=>row.id));
+      const merged=reconcileAgentRunStatuses(mergeAgentRuns(recent,active)).filter(row=>recentIds.has(row.id)||row.status==="running");
+      if(alive.current){setRuns(merged);setUpdated(new Date().toISOString());setError("");}
+    }catch(e){if(alive.current)setError(e instanceof Error?e.message:String(e));}
+    finally{busy.current=false;}
+  },[]);
+  const refreshSoon=useCallback(()=>{
+    if(queued.current!==undefined)return;
+    queued.current=window.setTimeout(()=>{queued.current=undefined;void load();},800);
+  },[load]);
+  useEffect(()=>{alive.current=true;void load();const timer=window.setInterval(()=>void load(),15000);return()=>{alive.current=false;window.clearInterval(timer);if(queued.current!==undefined){window.clearTimeout(queued.current);queued.current=undefined;}};},[load]);
+  const connection=useRealtimeSubscription(["agents"],event=>{if(event.name.startsWith("agent_run."))refreshSoon();},refreshSoon);
+  const rows=useMemo(()=>filterAgentRuns(runs??[],query,filter),[runs,query,filter]);
+  const groups=useMemo(()=>buildAgentMonitorGroups(runs??[]),[runs]);
+  const selected=selectedId?(runs??[]).find(run=>run.id===selectedId):rows[0];
+  // Pin the initial selection so concurrent new sessions cannot replace the
+  // transcript the operator is reading.
+  useEffect(()=>{if(!selectedId&&rows[0])setSearchParams({run:rows[0].id},{replace:true});},[selectedId,rows,setSearchParams]);
+  const missing=Boolean(selectedId&&!selected&&runs!==null);
+  useEffect(()=>{
+    if(!missing){setDetail(null);setDetailError("");return;}
+    if(!/^[0-9a-f-]{36}$/i.test(selectedId)){setDetailError("无效的会话 ID");return;}
+    let disposed=false;let pending=false;
+    const read=async()=>{if(pending)return;pending=true;try{const row=await fetchJson<AgentMonitorRun>(orchestratorUrl("/subtitle/agents/runs/"+encodeURIComponent(selectedId)),{signal:AbortSignal.timeout(12000)});if(!disposed){setDetail(reconcileAgentRunStatuses(mergeAgentRuns([row],[]))[0]);setDetailError("");}}catch(e){if(!disposed)setDetailError(e instanceof Error?e.message:String(e));}finally{pending=false;}};
+    setDetail(null);setDetailError("");void read();
+    const timer=window.setInterval(()=>void read(),5000);
+    return()=>{disposed=true;window.clearInterval(timer);};
+  },[missing,selectedId]);
+  const current=selected??(detail?.id===selectedId?detail:null);
+  const select=(id:string)=>{setSearchParams({run:id});setFollow(true);};
+  useEffect(()=>{if(follow&&current?.status==="running"&&scrollRef.current)scrollRef.current.scrollTop=scrollRef.current.scrollHeight;},[current?.updated_at,current?.id,current?.status,follow]);
+  const childRuns=current?groups.childrenByParent.get(current.id)??[]:[];
+  const counts={all:runs?.length??0,running:runs?.filter(r=>r.status==="running").length??0,succeeded:runs?.filter(r=>r.status==="succeeded").length??0,issues:runs?.filter(r=>["failed","error","interrupted","canceled","skipped"].includes(r.status)).length??0};
+  return <div className="min-w-0 space-y-4">
+    <header className="flex flex-wrap items-center justify-between gap-3">
+      <div><div className="text-xs font-medium tracking-widest text-slate-500">VIDEOROLL / AGENT WORKSPACE</div><h1 className="mt-1 text-2xl font-semibold tracking-tight">Agent 工作区</h1><p className="mt-1 text-sm text-slate-500">会话、模型输出、工具调用及执行时间线</p></div>
+      <div className="flex items-center gap-3 text-xs text-slate-500"><span className="flex items-center gap-2"><span className={"h-2 w-2 rounded-full "+(connection==="connected"?"bg-emerald-500":"bg-amber-500")}/>{connection==="connected"?"实时连接":"轮询同步"}</span><button type="button" onClick={()=>void load()} className="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-slate-700">刷新</button></div>
+    </header>
+    {error?<div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">会话读取失败：{error}。{runs?"保留上次数据。":"暂无快照。"}</div>:null}
+    <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(260px,320px)_minmax(0,1fr)]">
+      <section aria-label="Agent 会话" className="min-w-0 rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/40">
+        <div className="space-y-3 border-b border-slate-200 p-3 dark:border-slate-800">
+          <div className="flex items-center justify-between"><h2 className="font-semibold">运行会话</h2><span className="text-xs text-slate-500">{runs?counts.all:"—"} 条已载入</span></div>
+          <input aria-label="搜索会话" value={query} onChange={e=>setQuery(e.target.value)} placeholder="搜索模型、任务、会话…" className="w-full rounded-lg border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700"/>
+          <div className="grid grid-cols-2 gap-1">{([["all","全部"],["running","运行中"],["succeeded","已完成"],["issues","异常"]] as const).map(([key,label])=><button key={key} type="button" aria-pressed={filter===key} onClick={()=>setFilter(key)} className={"rounded-md px-2 py-1.5 text-left text-xs "+(filter===key?"bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200":"text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800")}>{label} · {runs?counts[key]:"—"}</button>)}</div>
+          <p className="text-[11px] text-slate-500">最近 100 条 · 定期补充运行中会话（最多 100 条）</p>
         </div>
-      ) : null}
-
-      {!runs ? <div className="py-4 text-center text-xs text-slate-500">加载中…</div> : null}
-
-      {runs ? (
-        <>
-          <div>
-            <div className="mb-1.5 flex items-center justify-between text-[10px] font-medium text-slate-500">
-              <span>正在工作</span>
-              <span>{groups.running.length}</span>
-            </div>
-            <div className="space-y-2">
-              {groups.running.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-slate-200 px-3 py-4 text-center text-[11px] text-slate-500 dark:border-slate-800">
-                  当前没有运行中的 Agent
-                </div>
-              ) : groups.running.map((run) => (
-                <AgentCard
-                  key={run.id}
-                  run={run}
-                  childrenByParent={groups.childrenByParent}
-                  expanded={expandedId === run.id}
-                  onToggle={() => setExpandedId((current) => current === run.id ? null : run.id)}
-                />
-              ))}
-            </div>
-          </div>
-
-          {([{label:"最近完成",items:groups.completed},{label:"最近异常 / 中断",items:groups.failed}]).map(group=>group.items.length?<details key={group.label} className="border-t border-slate-200 pt-2 dark:border-slate-800">
-            <summary className="cursor-pointer text-[11px] font-medium text-slate-500">{group.label} · {group.items.length}</summary>
-            <div className="mt-2 space-y-2">{group.items.map(run=><AgentCard key={run.id} run={run} childrenByParent={groups.childrenByParent} expanded={expandedId===run.id} onToggle={()=>setExpandedId(current=>current===run.id?null:run.id)}/>)}</div>
-          </details>:null)}
-        </>
-      ) : null}
+        <div className="max-h-[68vh] overflow-y-auto p-2">
+          {!runs?<p className="p-5 text-sm text-slate-500">加载会话中…</p>:rows.length===0?<p className="p-5 text-sm text-slate-500">没有匹配的会话。</p>:null}
+          {rows.map(run=><button key={run.id} type="button" aria-current={current?.id===run.id?"true":undefined} onClick={()=>select(run.id)} className={"mb-1 block w-full rounded-lg border p-3 text-left "+(current?.id===run.id?"border-sky-400 bg-sky-50 dark:border-sky-800 dark:bg-sky-950/50":"border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/60")}>
+            <div className="flex gap-2 items-start"><span className={"mt-1.5 h-2 w-2 shrink-0 rounded-full "+(run.status==="running"?"animate-pulse bg-sky-500":run.status==="succeeded"?"bg-emerald-500":run.status==="failed"?"bg-rose-500":"bg-slate-400")}/><span className="min-w-0 flex-1 truncate text-sm font-medium">{title(run)}</span><span className={"shrink-0 text-[11px] "+statusStyle(run.status)}>{statusLabels[run.status]||run.status}</span></div>
+            <div className="mt-1 pl-4 truncate text-xs text-slate-500">{modelName(run)||labels[run.agent_type]||run.agent_type} · {run.id.slice(0,8)}</div>
+            <div className="mt-1 pl-4 flex justify-between text-[11px] text-slate-500"><span>{run.task_id?"任务 "+run.task_id.slice(0,8):"独立记录"}</span><span>{time(run.updated_at)}</span></div>
+          </button>)}
+        </div>
+        <div className="border-t border-slate-200 p-3 text-[11px] text-slate-500 dark:border-slate-800">最近同步：{time(updated)}</div>
+      </section>
+      <section aria-label="会话详情" className="min-w-0 rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/50">
+        {current?<><div className="border-b border-slate-200 p-4 dark:border-slate-800">
+          <div className="flex flex-wrap items-start justify-between gap-3"><div className="min-w-0"><h2 className="break-words text-lg font-semibold">{title(current)}</h2><div className="mt-1 text-xs text-slate-500">{labels[current.agent_type]||current.agent_type} · {modelName(current)||"模型未记录"}</div></div><span className={"text-sm font-medium "+statusStyle(current.status)}>{statusLabels[current.status]||current.status}</span></div>
+          <div className="mt-3 grid gap-2 text-xs text-slate-500 sm:grid-cols-2"><span>开始：{time(current.started_at)}</span><span>结束：{time(current.finished_at)}</span><span className="break-all">会话：{current.id}</span><span>事件：{current.steps?.length??0}</span></div>
+          {current.display_status_reason?<div className="mt-2 text-xs text-amber-600 dark:text-amber-300">历史状态已校正：{current.display_status_reason}</div>:null}
+          <div className="mt-3 flex flex-wrap gap-2 text-xs">{current.task_id?<Link to={"/tasks/"+current.task_id} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sky-700 dark:border-slate-700 dark:text-sky-300">关联任务 →</Link>:null}{current.parent_agent_run_id?<button type="button" onClick={()=>select(current.parent_agent_run_id!)} className="rounded-lg border border-slate-300 px-3 py-1.5 dark:border-slate-700">父级会话</button>:null}<label className="ml-auto flex items-center gap-2"><input type="checkbox" checked={follow} onChange={e=>setFollow(e.target.checked)}/>跟随实时输出</label></div>
+          {childRuns.length?<div className="mt-3 flex flex-wrap gap-1">{childRuns.map(child=><button key={child.id} onClick={()=>select(child.id)} className="rounded bg-slate-200 px-2 py-1 text-xs dark:bg-slate-800">{title(child)} · {child.id.slice(0,6)}</button>)}</div>:null}
+        </div>
+        <div ref={scrollRef} className="min-h-[340px] max-h-[70vh] overflow-y-auto p-4 lg:p-5"><Activity key={current.id} run={current}/>{current.status==="running"?<div className="mt-4 flex items-center gap-2 text-xs text-sky-600 dark:text-sky-300"><span className="h-2 w-2 animate-pulse rounded-full bg-sky-500"/>运行中 · 等待下一条活动</div>:null}</div></>:<div className="grid min-h-[400px] place-items-center p-8 text-center text-sm text-slate-500">{detailError|| (missing?"正在读取指定会话…":"选择一个 Agent 会话查看活动与输出")}</div>}
+      </section>
     </div>
-  );
+    <div className="text-xs text-slate-500">此工作区为只读监控，展示服务端已保存的活动与上游实际返回内容；记录可能受后端长度限制，不代表完整模型内部思维。</div>
+  </div>;
 }

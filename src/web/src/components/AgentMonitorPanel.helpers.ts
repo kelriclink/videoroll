@@ -50,6 +50,60 @@ export function buildAgentMonitorGroups(runs: AgentMonitorRun[]) {
 }
 
 
+// Merge the recent and active windows without duplicating concurrent records.
+export function mergeAgentRuns(recent:AgentMonitorRun[],active:AgentMonitorRun[]):AgentMonitorRun[] {
+  const map=new Map<string,AgentMonitorRun>();
+  for(const run of [...recent,...active]){
+    const existing=map.get(run.id);
+    if(!existing||Date.parse(run.updated_at)>=Date.parse(existing.updated_at))map.set(run.id,run);
+  }
+  // An orphaned historical child may not have its parent in either bounded
+  // window. A terminal associated subtitle job is still authoritative.
+  return [...map.values()].map(run=>{
+    const jobStatus=String(run.subtitle_job_status??"").toLowerCase();
+    if(run.status==="running"&&(run.finished_at||(run.subtitle_job_id&&["succeeded","failed","canceled","cancelled","paused","interrupted"].includes(jobStatus)))){
+      return {...run,status:"interrupted",display_status_reason:run.finished_at?"finished_at":"subtitle_job:"+jobStatus};
+    }
+    return run;
+  });
+}
+
+export function filterAgentRuns(runs:AgentMonitorRun[],query:string,filter:string):AgentMonitorRun[] {
+  const needle=query.trim().toLowerCase();
+  return runs.filter(run=>{
+    const status=String(run.status).toLowerCase();
+    if(filter==="issues"&&!["failed","error","interrupted","canceled","skipped"].includes(status))return false;
+    if(filter!=="all"&&filter!=="issues"&&status!==filter)return false;
+    const models=(run.steps??[]).map(step=>typeof step.model==="string"?step.model:"");
+    return !needle||[run.id,run.task_id,run.term,run.query,run.agent_type,...models].some(value=>String(value??"").toLowerCase().includes(needle));
+  }).sort((a,b)=>Number(b.status==="running")-Number(a.status==="running")||Date.parse(b.updated_at)-Date.parse(a.updated_at)||a.id.localeCompare(b.id));
+}
+
+type TimelineItem =
+  | {kind:"event";key:string;step:Record<string,unknown>}
+  | {kind:"output"|"reasoning";key:string;content:string;chunks:number};
+
+// Preserve tool/model event order, coalesce only adjacent deltas of the same
+// kind. Never synthesize reasoning or infer it from regular response content.
+export function buildAgentTimeline(run:AgentMonitorRun):TimelineItem[] {
+  const rows:TimelineItem[]=[];
+  let remaining=32000;
+  for(const [index,step] of (run.steps??[]).entries()){
+    const action=step.action;
+    const kind=action==="agent_output.delta"?"output":action==="translation_thinking.delta"?"reasoning":null;
+    if(!kind){rows.push({kind:"event",key:"event-"+index,step});continue;}
+    const output=step.output;
+    if(typeof output!=="object"||output===null)continue;
+    const value=(output as Record<string,unknown>)[kind==="output"?"output_delta":"thinking_delta"];
+    if(typeof value!=="string"||!value||remaining<=0)continue;
+    const content=value.slice(0,remaining);remaining-=content.length;
+    const previous=rows[rows.length-1];
+    if(previous?.kind===kind){previous.content+=content;previous.chunks++;}
+    else rows.push({kind,key:"stream-"+index,content,chunks:1});
+  }
+  return rows;
+}
+
 // Provider reasoning is data, not markup. Bound client-side accumulation
 // even if an older backend returns unusually large trace records.
 export function agentOutputText(run: AgentMonitorRun): string {
