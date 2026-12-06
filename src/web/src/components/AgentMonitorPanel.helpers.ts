@@ -1,5 +1,27 @@
 import type { DashboardAgentRunState } from "../pages/dashboardPage.helpers";
 
+export type AgentVideoGroup = {
+  task_id: string | null;
+  title: string;
+  source_url: string | null;
+  total: number | null;
+  running: number | null;
+  succeeded: number | null;
+  issues: number | null;
+  updated_at: string;
+};
+export type AgentVideoPage = {total:number;videos:AgentVideoGroup[]};
+
+export function videoGroupKey(taskId?:string|null):string {
+  return taskId || "unassigned";
+}
+export function videoRunsPath(groupKey:string,offset:number,limit:number):string {
+  const params=new URLSearchParams({limit:String(limit),offset:String(offset),summary:"true"});
+  if(groupKey==="unassigned")params.set("unassigned","true");
+  else params.set("task_id",groupKey);
+  return "/subtitle/agents/runs?"+params;
+}
+
 export type AgentMonitorRun = DashboardAgentRunState & {
   task_id?: string | null;
   term?: string;
@@ -72,7 +94,7 @@ export function filterAgentRuns(runs:AgentMonitorRun[],query:string,filter:strin
   const needle=query.trim().toLowerCase();
   return runs.filter(run=>{
     const status=String(run.status).toLowerCase();
-    if(filter==="issues"&&!["failed","error","interrupted","canceled","skipped"].includes(status))return false;
+    if(filter==="issues"&&!["failed","error","interrupted","canceled","skipped","partial"].includes(status))return false;
     if(filter!=="all"&&filter!=="issues"&&status!==filter)return false;
     const models=(run.steps??[]).map(step=>typeof step.model==="string"?step.model:"");
     return !needle||[run.id,run.task_id,run.term,run.query,run.agent_type,...models].some(value=>String(value??"").toLowerCase().includes(needle));

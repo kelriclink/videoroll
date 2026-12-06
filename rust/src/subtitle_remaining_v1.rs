@@ -20,6 +20,61 @@ struct AgentQuery {
     status: Option<String>,
     limit: Option<i64>,
     include_descendants: Option<bool>,
+    task_id: Option<Uuid>,
+    unassigned: Option<bool>,
+    offset: Option<i64>,
+    summary: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentVideoQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    search: Option<String>,
+}
+
+const AGENT_VIDEO_GROUP_SQL: &str = r#"
+WITH grouped AS (
+ SELECT r.task_id,count(*) AS total,max(r.updated_at) AS updated_at,
+ count(*) FILTER(WHERE r.status='running' AND r.finished_at IS NULL
+   AND (r.subtitle_job_id IS NULL OR j.status IS NULL OR j.status::text='running')) AS running,
+ count(*) FILTER(WHERE r.status='succeeded') AS succeeded,
+ count(*) FILTER(WHERE r.status IN ('failed','interrupted','error','canceled','cancelled','skipped','partial')
+   OR (r.status='running' AND (r.finished_at IS NOT NULL OR (r.subtitle_job_id IS NOT NULL AND j.status IS NOT NULL AND j.status::text<>'running')))) AS issues
+ FROM translation_agent_runs r LEFT JOIN subtitle_jobs j ON j.id=r.subtitle_job_id
+ GROUP BY r.task_id
+), named AS (
+ SELECT g.*,t.source_url,
+ COALESCE(NULLIF(trim(a.value_json->>'translated_title'),''),
+ NULLIF(trim(a.value_json->>'source_title'),''),
+ NULLIF(trim(t.publish_meta_json->>'title'),''),
+ NULLIF(trim(t.publish_meta_json#>>'{meta,title}'),''),
+ t.source_url, CASE WHEN g.task_id IS NULL THEN '独立调用' ELSE '任务 '||left(g.task_id::text,8) END) AS title
+ FROM grouped g LEFT JOIN tasks t ON t.id=g.task_id
+ LEFT JOIN app_settings a ON a.key='task.title.'||g.task_id::text
+), filtered AS (
+ SELECT * FROM named WHERE $1::text IS NULL OR strpos(lower(title),lower($1))>0
+ OR strpos(lower(COALESCE(source_url,'')),lower($1))>0
+ OR strpos(COALESCE(task_id::text,''),lower($1))>0
+)
+SELECT jsonb_build_object('total',(SELECT count(*) FROM filtered),
+ 'videos',COALESCE((SELECT jsonb_agg(to_jsonb(v) ORDER BY v.updated_at DESC,v.task_id NULLS LAST)
+ FROM (SELECT * FROM filtered ORDER BY updated_at DESC,task_id NULLS LAST LIMIT $2 OFFSET $3) v),'[]'::jsonb))
+"#;
+
+async fn agent_videos(
+    State(state): State<AppState>,
+    Query(query): Query<AgentVideoQuery>,
+) -> AppResult<Json<Value>> {
+    let search=query.search.as_deref().map(str::trim).filter(|s|!s.is_empty());
+    if search.is_some_and(|s|s.len()>512 || s.chars().any(char::is_control)) {
+        return Err(AppError::Invalid("invalid video search".into()));
+    }
+    let result:Value=sqlx::query_scalar(AGENT_VIDEO_GROUP_SQL)
+        .bind(search).bind(query.limit.unwrap_or(30).clamp(1,50))
+        .bind(query.offset.unwrap_or(0).clamp(0,100000))
+        .fetch_one(&state.db.pool).await?;
+    Ok(Json(result))
 }
 
 fn agent_row(row: &PgRow) -> AppResult<Value> {
@@ -112,6 +167,12 @@ async fn agent_runs(
         return Err(AppError::Invalid("invalid agent status filter".into()));
     }
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
+    let offset=query.offset.unwrap_or(0).clamp(0,1_000_000);
+    let unassigned=query.unassigned.unwrap_or(false);
+    let summary=query.summary.unwrap_or(false);
+    if (unassigned && query.task_id.is_some()) || (query.include_descendants.unwrap_or(false) && (unassigned || query.task_id.is_some() || offset>0 || summary)) {
+        return Err(AppError::Invalid("incompatible agent list filters".into()));
+    }
     let rows = if query.include_descendants.unwrap_or(false) {
         sqlx::query(
             r#"WITH RECURSIVE roots AS (
@@ -143,19 +204,26 @@ async fn agent_runs(
                  r.task_id,r.subtitle_job_id,
                  (SELECT j.status::text FROM subtitle_jobs j
                    WHERE j.id=r.subtitle_job_id) AS subtitle_job_status,
-                 r.query,r.steps,r.result,r.error,r.knowledge_item_id,
+                 r.query,CASE WHEN $6 THEN '[]'::jsonb ELSE r.steps END AS steps,
+                 CASE WHEN $6 THEN '{}'::jsonb ELSE r.result END AS result,r.error,r.knowledge_item_id,
                  r.parent_agent_run_id,r.started_at,r.finished_at,r.created_at,r.updated_at
                FROM translation_agent_runs r
                WHERE ($1::text IS NULL OR r.status=$1)
-               ORDER BY r.updated_at DESC,r.started_at DESC LIMIT $2"#,
+                 AND ($3::uuid IS NULL OR r.task_id=$3)
+                 AND (NOT $4::boolean OR r.task_id IS NULL)
+               ORDER BY r.updated_at DESC,r.started_at DESC,r.id DESC LIMIT $2 OFFSET $5"#,
         )
         .bind(status)
         .bind(limit)
+        .bind(query.task_id)
+        .bind(unassigned)
+        .bind(offset)
+        .bind(summary)
         .fetch_all(&state.db.pool)
         .await?
     };
     let mut values = rows.iter().map(agent_row).collect::<AppResult<Vec<_>>>()?;
-    hydrate_empty_steps(&state, &mut values).await?;
+    if !summary { hydrate_empty_steps(&state, &mut values).await?; }
     Ok(Json(values))
 }
 
@@ -382,6 +450,7 @@ async fn intel_hardware() -> AppResult<Json<Value>> {
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/subtitle/agents/videos", get(agent_videos))
         .route("/subtitle/agents/runs", get(agent_runs))
         .route("/subtitle/agents/runs/{run_id}", get(agent_run))
         .route("/subtitle/embedding/test", post(embedding_test))

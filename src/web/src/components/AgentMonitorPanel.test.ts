@@ -3,7 +3,7 @@ import {
   buildAgentMonitorGroups,
   thinkingText,
   agentOutputText,
-  buildAgentTimeline, filterAgentRuns, mergeAgentRuns,
+  buildAgentTimeline, filterAgentRuns, mergeAgentRuns, videoGroupKey, videoRunsPath,
   type AgentMonitorRun,
 } from "./AgentMonitorPanel.helpers";
 
@@ -56,6 +56,15 @@ describe("AgentMonitorPanel grouping", () => {
 
 
 describe("Agent workspace", () => {
+  it("scopes paginated dialog requests to the selected video, including unassigned history",()=>{
+    const a=new URL(videoRunsPath(videoGroupKey("video-A"),50,50),"http://localhost");
+    expect(a.searchParams.get("task_id")).toBe("video-A");
+    expect(a.searchParams.get("offset")).toBe("50");
+    expect(a.searchParams.get("summary")).toBe("true");
+    const b=new URL(videoRunsPath(videoGroupKey(null),0,50),"http://localhost");
+    expect(b.searchParams.get("unassigned")).toBe("true");
+    expect(b.searchParams.has("task_id")).toBe(false);
+  });
   it("deduplicates overlapping recent and active windows, preferring the freshest record",()=>{
     const old=run({status:"running"});
     const fresh=run({status:"succeeded",updated_at:"2026-10-30T00:00:10Z"});
