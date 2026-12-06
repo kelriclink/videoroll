@@ -2,7 +2,7 @@
 
 VideoRoll 是面向已获授权视频的自动化处理、字幕翻译、中文配音、多平台投稿及播控系统。通过统一 Web 界面管理从视频接入到发布、资源回收的完整工作流，也支持逐阶段人工控制。
 
-**当前文档基线：2026-12-02，main `ccfd926`。** 当前主线采用 Rust 原生业务控制、PostgreSQL 持久化队列和原有 React 界面；Python VideoRoll、Celery、Hatchet 不再是该运行架构的必需调度组件。第三方 Python 推理与浏览器引擎仍按需要保留。
+当前主线采用 Rust 原生业务控制、PostgreSQL 持久化队列和原有 React 界面；Python VideoRoll、Celery、Hatchet 不再是该运行架构的必需调度组件。第三方 Python 推理与浏览器引擎仍按需要保留。
 
 > 仅处理自有版权、已获得授权或明确允许再分发的内容。遵守来源及目标平台的使用规则，不绕过访问或版权限制。
 
@@ -62,7 +62,7 @@ P1 与 P2 可独立推进，P2 配音使用已有中文译稿，不要求先完�
 | 第三方运行时 | YouDub、VoxCPM2、Demucs、SAU/Playwright、ffplayout |
 | 运维 | Linux systemd 原生部署、反向代理 HTTPS、远程渲染协议 |
 
-PostgreSQL 是业务状态与恢复依据；沿用旧版业务表，并通过 Rust 工作流账本管理执行。Web 网关维持既有 /api 与 Worker 接口兼容路径，内部 API 不直接暴露公网。旧 Python/Compose 源码与文档保留用于历史对照，并不表示需要同时运行两套业务消费者。
+PostgreSQL 是业务状态与恢复依据；沿用旧版业务表，并通过 Rust 工作流账本管理执行。Web 网关维持既有 /api 与 Worker 接口兼容路径，内部 API 不直接暴露公网。旧 Python 后端及 Compose 可从历史提交 `89ef85b` 查看。新装、升级与备份恢复见[数据库操作说明](migrations/README.md)。
 
 ## 开发与部署
 

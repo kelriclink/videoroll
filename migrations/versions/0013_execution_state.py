@@ -8,7 +8,7 @@ from __future__ import annotations
 from alembic import op
 import sqlalchemy as sa
 
-from videoroll.db.schema_compat import add_column_if_missing, create_index_if_missing
+from vr_schema.schema_compat import add_column_if_missing, create_index_if_missing
 
 
 revision = "0013_execution_state"

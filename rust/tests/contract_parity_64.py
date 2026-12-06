@@ -323,7 +323,7 @@ bodies = {
  "/operations/ai-usage/pricing":{"models":{}},
  "/render-management/connection":{"server_url":"https://render-compat.example.test"},
  "/subtitle/auto/profile":{},
- "/subtitle/asr/settings":{"default_language":"zh","default_engine":"faster-whisper"},
+ "/subtitle/asr/settings":{"default_language":"zh","default_engine":"cuda-whisper"},
  "/subtitle/translate/settings":{"default_target_lang":"zh","index_max_tokens":4096},
  # Generic contract scan validates input rejection without relying on a model
  # whose settings may change throughout this fixture. Positive OpenAI and Index

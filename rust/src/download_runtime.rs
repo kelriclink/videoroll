@@ -753,7 +753,12 @@ async fn run_attempt(
                     // Child exited: drain its remaining stderr, never store raw
                     // URLs, cookies, proxy credentials or remote text in logs.
                     let _=timeout(Duration::from_secs(2),async{
-                        while !stderr_closed{match stderr.read(&mut errbuf).await{Ok(0)|Err(_)=>break,Ok(n)=>diagnostics.push(&errbuf[..n])}}
+                        if !stderr_closed {
+                            while let Ok(n) = stderr.read(&mut errbuf).await {
+                                if n == 0 { break; }
+                                diagnostics.push(&errbuf[..n]);
+                            }
+                        }
                     }).await;
                     let kind=diagnostics.classify();
                     tracing::warn!(job_id=%job.id,exit_code=status.code().unwrap_or(-1),category=kind.label(),"yt-dlp attempt failed");

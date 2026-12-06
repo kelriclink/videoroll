@@ -63,6 +63,8 @@ def imported_string_constants(project, module):
 
 def route_catalog(project):
     base = project / "src/videoroll/apps"
+    if not base.is_dir():
+        return json.loads((project / "rust/docs/LEGACY_ROUTE_CATALOG.json").read_text())["routes"]
     routes = []
     for source in sorted(base.rglob("*.py")):
         if "__pycache__" in source.parts or "tests" in source.parts:

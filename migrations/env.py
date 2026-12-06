@@ -7,13 +7,13 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import engine_from_config, pool
 from sqlalchemy.engine import Connection
 
-from videoroll.db import models as _models
-from videoroll.db.auto_migrate import _ensure_postgres_enum_values, apply_legacy_migrations
-from videoroll.db.base import Base
-from videoroll.db.legacy_schema import create_legacy_tables
-from videoroll.db.schema_compat import validate_application_schema
-from videoroll.db.schema_lock import schema_lock
-from videoroll.db.session import get_configured_database_url
+from vr_schema import models as _models
+from vr_schema.auto_migrate import _ensure_postgres_enum_values, apply_legacy_migrations
+from vr_schema.base import Base
+from vr_schema.legacy_schema import create_legacy_tables
+from vr_schema.schema_compat import validate_application_schema
+from vr_schema.schema_lock import schema_lock
+from vr_schema.session import get_configured_database_url
 
 
 config = context.config

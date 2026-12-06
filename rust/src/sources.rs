@@ -424,7 +424,7 @@ pub async fn scan_claimed(
         if source_type=="channel" {ids.sort_by(|a,b|b.published_at.cmp(&a.published_at));}
         if ids.is_empty(){
             match fetch_rss(&source_type,&canonical_id,settings.proxy.as_deref()).await{
-                Ok(entries)=>{ids=entries;successful=true;},
+                Ok(entries)=>{ids=entries;},
                 Err(error)=>{if !successful{return Err(AppError::Unavailable(format!("all YouTube feed fetch attempts failed: {error}")));}tracing::warn!(%source_id,%error,"YouTube RSS fallback failed");}
             }
         }

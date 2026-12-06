@@ -17,18 +17,15 @@ fn builtin_root() -> PathBuf {
     if let Some(path) = std::env::var_os("VIDEOROLL_AGENT_BUILTIN_SKILLS_DIR") {
         return PathBuf::from(path);
     }
-    let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    for path in [
-        base.join("../src/videoroll/apps/subtitle_service/skills"),
-        base.join("src/videoroll/apps/subtitle_service/skills"),
-        base.join("videoroll/apps/subtitle_service/skills"),
-    ] {
-        if path.is_dir() {
-            return path;
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(release) = exe.parent().and_then(Path::parent) {
+            let packaged = release.join("share/agent-skills");
+            if packaged.is_dir() {
+                return packaged;
+            }
         }
     }
-    // Installed app packaging can explicitly override this via the variable.
-    base.join("src/videoroll/apps/subtitle_service/skills")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/agent-skills")
 }
 fn user_root() -> PathBuf {
     std::env::var_os("VIDEOROLL_AGENT_SKILLS_DIR")
@@ -238,7 +235,7 @@ mod tests {
     #[test]
     fn respects_toggle_and_only_loads_real_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../src/videoroll/apps/subtitle_service/skills");
+            .join("resources/agent-skills");
         let skills = gather(&root, Path::new("/nonexistent/skills"), true, true);
         assert!(
             skills

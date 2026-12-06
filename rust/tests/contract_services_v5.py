@@ -73,7 +73,11 @@ class Fixtures:
             check('POST','/subtitle/translate/test',{'text':'Printed circuit boards','target_lang':'zh','style':'口语自然'},verify=lambda x:x=={'translated_text':'测试翻译'})
             model_root=Path(os.environ['SUBTITLE_WHISPER_MODEL_DIR']);assert model_root==self.root/'target/v2-smoke-whisper-models'
             name='contract-v5-download-'+uuid.uuid4().hex[:8]
-            check('POST','/subtitle/models/download',{'engine':'faster-whisper','model':'tiny','name':name,'revision':'main'},verify=lambda x:x['name']==name and x['path']==str(model_root/name))
+            # The local faster-whisper service was retired before this migration.
+            # Preserve its explicit rejection and exercise the supported CUDA downloader.
+            retired=call('POST','/subtitle/models/download',{'engine':'faster-whisper','model':'tiny','name':name,'revision':'main'})
+            assert retired[0]==400 and 'unsupported model download engine' in retired[2].get('detail',''),retired
+            check('POST','/subtitle/models/download',{'engine':'cuda-whisper','model':'Systran/faster-whisper-tiny','name':name,'revision':'main'},verify=lambda x:x['name']==name and x['path']==str(model_root/name))
             assert (model_root/name/'config.json').read_bytes()==b'{"model":"tiny","revision":"main"}'
             assert (model_root/name/'weights/model.bin').read_bytes()==bytes(range(256))*4
             name='contract-v5-zip-'+uuid.uuid4().hex[:8];blob=io.BytesIO()

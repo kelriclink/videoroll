@@ -357,7 +357,7 @@ impl Executor {
                     let state=crate::api::AppState{config:self.config.clone(),db:self.db.clone(),scheduler:self.scheduler.clone(),storage:self.registry.clone()};
                     return crate::social_publish::explicit_after_render(&state,item,payload).await;
                 }
-                let choice = crate::publish_legacy::read_selection(&self.db, item).await?;
+                let choice = crate::publish_selection::read_selection(&self.db, item).await?;
                 if !choice.enabled || choice.platforms.is_empty() {
                     return Ok(StageOutcome::Skipped {
                         reason: "automatic publishing has no enabled platform targets".into(),
@@ -377,17 +377,6 @@ impl Executor {
                         crate::bilibili::publish(&self.config, &self.db, &self.registry, item)
                             .await?;
                     Ok(StageOutcome::Completed { result })
-                } else if self.config.legacy_publish_allowed {
-                    let result =
-                        crate::publish_legacy::publish(&self.config, &self.db, item).await?;
-                    if let Some(reason) = result.get("skipped").and_then(serde_json::Value::as_str)
-                    {
-                        Ok(StageOutcome::Skipped {
-                            reason: reason.to_string(),
-                        })
-                    } else {
-                        Ok(StageOutcome::Completed { result })
-                    }
                 } else {
                     self.remote(item).await
                 }

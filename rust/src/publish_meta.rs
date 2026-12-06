@@ -2,7 +2,7 @@
 //! Source drafts can translate titles with the selected original provider.
 //! Saved drafts remain immutable unless explicitly edited.
 //! An operator-saved metadata snapshot is used by native Bilibili publication.
-use crate::{AppError, AppResult, Database, api::AppState, legacy_contracts::read_task};
+use crate::{AppError, AppResult, Database, api::AppState};
 use axum::{
     Json, Router,
     extract::{Path, State},

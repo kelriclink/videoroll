@@ -22,24 +22,27 @@ for bin in videoroll-v2 videoroll-egress videoroll-sau; do
 done
 install -m 0755 "$nginx" "$out/bin/nginx"
 install -m 0644 "$mime" "$out/share/nginx/mime.types"
+cp -a "$repo/rust/resources/agent-skills" "$out/share/agent-skills"
 cp -a "$repo/src/web/dist" "$out/web"
 cp -a "$repo/deploy/rust-native/." "$out/deploy/rust-native/"
-# Keep every native runtime/helper script in sync with the source revision.
-# In particular, CUDA ASR and its GPU admission helper must ship with the
-# Rust binary that invokes them; copying only the older YouDub bridges leaves
-# production releases with a stale CUDA subprocess.
-while IFS= read -r -d '' script; do
-  relative=${script#"$repo/scripts/native/"}
-  case "$relative" in
-    __pycache__/*|*/__pycache__/*|*.pyc|*.pyo) continue ;;
-  esac
-  install -D -m "$(stat -c '%a' "$script")" "$script" "$out/scripts/native/$relative"
-done < <(find "$repo/scripts/native" -type f -print0)
+# Keep each bridge and its sibling imports together in the release.
+runtime_files=(
+  cuda_asr.py cuda_asr_requirements.txt gpu_cooperative.py
+  youdub_bridge.py voxcpm_batch.py demucs_ensemble.py
+  moss_tts_batch.py moss_fp16_cache.py moss_reference_cache.py
+  index_echo_bridge.py index_echo_serve.py
+)
+for script in "${runtime_files[@]}"; do
+  install -p -m "$(stat -c '%a' "$repo/scripts/native/$script")" \
+    "$repo/scripts/native/$script" "$out/scripts/native/$script"
+done
 # Runtime code must not include developer-owned Python caches.
 mkdir -p "$out/vendor/youdub_webui"
 (cd "$repo/vendor/youdub_webui" && tar --exclude=__pycache__ --exclude='*.pyc' --exclude='*.pyo' -cf - .) | (cd "$out/vendor/youdub_webui" && tar -xf -)
 # Ensure the service account can traverse/read all staged sources.
 chmod -R a+rX "$out/vendor/youdub_webui"
+install -m 0644 "$repo/alembic.ini" "$out/alembic.ini"
+(cd "$repo" && tar --exclude=__pycache__ --exclude='*.pyc' -cf - migrations) | (cd "$out" && tar -xf -)
 git -C "$repo" rev-parse HEAD > "$out/SOURCE_REVISION"
-(cd "$out"; find bin web deploy scripts vendor share -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+(cd "$out"; find alembic.ini migrations bin web deploy scripts vendor share -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 echo "staged release: $out (not installed or started)"

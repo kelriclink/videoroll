@@ -13,8 +13,8 @@ from alembic import context, op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-from videoroll.db.legacy_schema import create_legacy_tables
-from videoroll.db.schema_compat import add_column_if_missing, create_index_if_missing, create_table_if_missing
+from vr_schema.legacy_schema import create_legacy_tables
+from vr_schema.schema_compat import add_column_if_missing, create_index_if_missing, create_table_if_missing
 
 
 revision: str = "0001_security_architecture"

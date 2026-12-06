@@ -64,7 +64,10 @@ assert status==200 and isinstance(skills,list),(status,skills)
 # Same source tree / ordering / summary as the original Python SkillRegistry.
 from videoroll.apps.subtitle_service.agent_skills import SkillRegistry
 original=SkillRegistry.load(include_builtin=True,include_user=True).summaries()
-assert skills==original,(skills,original)
+# Both installations own their absolute resource paths.
+assert [{k:v for k,v in row.items() if k != "path"} for row in skills] == [
+    {k:v for k,v in row.items() if k != "path"} for row in original
+], (skills,original)
 assert any(x["name"]=="translation-term-research-core" and x["source"]=="builtin" for x in skills)
 print("PASS: Agent Skills list equals original Python JSON/Markdown registry summaries and resource counts")
 
