@@ -730,16 +730,56 @@ def serve_resident() -> None:
         RESIDENT_SOCKET.unlink(missing_ok=True)
 
 
+def cleanup_completed(task_id: str, job_id: str) -> dict:
+    """Remove only the exact completed task's native cache, not its ledger."""
+    task_id, job_id = str(uuid.UUID(task_id)), str(uuid.UUID(job_id))
+    with task_guard(task_id):
+        with sqlite3.connect("file:" + quote(str(RUNTIME / "data/youdub.sqlite"), safe="/") + "?mode=ro",
+                             uri=True, timeout=2) as conn:
+            row = conn.execute("SELECT status,session_path FROM tasks WHERE id=?", (task_id,)).fetchone()
+        session = RUNTIME / "workfolder" / "local" / ("source__" + task_id)
+        if row is None or row[0] != "succeeded" or row[1] != str(session):
+            return {"eligible": False, "deleted_bytes": 0, "deleted_dirs": 0}
+        paths = [session, RUNTIME / "workfolder" / "_uploads" / task_id]
+        paths += [RUNTIME / name / job_id for name in (
+            ".videoroll-local-render", ".videoroll-local-render-layout-v2",
+            ".videoroll-local-p1-mux-v1")]
+        # Validate all ancestors before touching any directory; never traverse
+        # symlinks or remove a directory belonging to another native task.
+        for path in paths:
+            for component in [path, *path.parents]:
+                if component == RUNTIME:
+                    break
+                if component.is_symlink() or (component.exists() and not component.is_dir()):
+                    raise RuntimeError("Unsafe YouDub cache path")
+        deleted_bytes = deleted_dirs = 0
+        for path in paths:
+            if not path.exists():
+                continue
+            size = 0
+            for root, dirs, files in os.walk(path, followlinks=False):
+                for name in files:
+                    entry = Path(root) / name
+                    st = entry.lstat()
+                    if not entry.is_symlink() and st.st_nlink == 1:
+                        size += st.st_blocks * 512
+            shutil.rmtree(path)
+            deleted_bytes += size
+            deleted_dirs += 1
+        return {"eligible": True, "deleted_bytes": deleted_bytes, "deleted_dirs": deleted_dirs}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    for value in ("prepare", "create", "run", "run-separate", "run-merge", "status", "resume", "interrupt", "recover", "serve"):
+    for value in ("prepare", "create", "run", "run-separate", "run-merge", "status", "resume", "interrupt", "recover", "serve", "cleanup-completed"):
         mode.add_argument("--" + value, action="store_true")
     parser.add_argument("--audio-only", action="store_true")
     parser.add_argument("--video", type=Path)
     parser.add_argument("--srt", type=Path)
     parser.add_argument("--direction", default="en-zh")
     parser.add_argument("--task-id")
+    parser.add_argument("--job-id")
     a = parser.parse_args()
     if a.serve:
         load_upstream()  # configure module paths before importing VoxCPM
@@ -762,6 +802,8 @@ def main() -> None:
                 raise
             print("VIDEOROLL_YOUDUB_TASK_NOT_FOUND", file=sys.stderr)
             raise SystemExit(44) from None
+    elif a.cleanup_completed:
+        result = cleanup_completed(a.task_id, a.job_id)
     elif a.resume:
         result = resume(a.task_id)
     elif a.interrupt:

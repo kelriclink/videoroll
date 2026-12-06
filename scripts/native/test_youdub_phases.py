@@ -29,6 +29,51 @@ def lock_worker(task, phase, entered, release, results):
 
 
 class PhaseTests(unittest.TestCase):
+    def test_terminal_cache_removal_is_exact_and_idempotent(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as directory, patch.object(bridge, "RUNTIME", Path(directory)):
+            root=Path(directory)
+            (root/"data").mkdir()
+            task,other,job=map(str,(uuid.uuid4(),uuid.uuid4(),uuid.uuid4()))
+            session=root/"workfolder/local"/("source__"+task)
+            upload=root/"workfolder/_uploads"/task
+            render=root/".videoroll-local-render-layout-v2"/job
+            keep=root/"workfolder/local"/("source__"+other)
+            for path in (session,upload,render,keep):
+                path.mkdir(parents=True)
+                (path/"audio.wav").write_bytes(b"x"*4096)
+            with sqlite3.connect(root/"data/youdub.sqlite") as db:
+                db.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY,status TEXT,session_path TEXT)")
+                db.executemany("INSERT INTO tasks VALUES(?,?,?)",[(task,"succeeded",str(session)),(other,"paused",str(keep))])
+            self.assertFalse(bridge.cleanup_completed(other,job)["eligible"])
+            self.assertTrue(render.exists())
+            removed=bridge.cleanup_completed(task,job)
+            self.assertEqual(removed["deleted_dirs"],3)
+            self.assertGreater(removed["deleted_bytes"],0)
+            self.assertTrue(keep.exists())
+            self.assertEqual(bridge.cleanup_completed(task,job)["deleted_dirs"],0)
+            with sqlite3.connect(root/"data/youdub.sqlite") as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0],2)
+
+    def test_terminal_cache_rejects_symlink_parent(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as directory, patch.object(bridge,"RUNTIME",Path(directory)):
+            root=Path(directory)
+            (root/"data").mkdir()
+            task,job=str(uuid.uuid4()),str(uuid.uuid4())
+            external=root/"protected"
+            external.mkdir()
+            (external/"keep").write_text("protected")
+            local=root/"workfolder/local"
+            local.mkdir(parents=True)
+            session=local/("source__"+task)
+            session.symlink_to(external,target_is_directory=True)
+            with sqlite3.connect(root/"data/youdub.sqlite") as db:
+                db.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY,status TEXT,session_path TEXT)")
+                db.execute("INSERT INTO tasks VALUES(?,?,?)",(task,"succeeded",str(session)))
+            with self.assertRaises(RuntimeError):
+                bridge.cleanup_completed(task,job)
+            self.assertEqual((external/"keep").read_text(),"protected")
     def test_stage_elapsed(self):
         from datetime import datetime, timezone
         start = "2026-12-05T10:00:00+00:00"

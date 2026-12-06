@@ -77,7 +77,7 @@ pub(crate) async fn deletion_policy(
     Ok((full, batches.iter().any(|(_,_,_,scheduled)|*scheduled)))
 }
 
-fn native_key_task(key: &str) -> Option<Uuid> {
+pub(crate) fn native_key_task(key: &str) -> Option<Uuid> {
     let mut parts=key.split('/');
     if parts.next()? != "v2" { return None; }
     if !matches!(parts.next()?, "raw"|"sub"|"render"|"dubbing"|"artifacts"|"youtube-meta"|"subtitles") { return None; }

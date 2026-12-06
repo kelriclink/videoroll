@@ -114,7 +114,9 @@ code,result=call("POST","/maintenance/storage/cleanup-terminal")
 assert code==200,(code,result)
 expected={"matched_tasks":4,"matched_assets":4,"matched_subtitles":1,
     "deleted_assets":4,"deleted_subtitles":1,"deleted_objects":5,"pending_objects":1}
-assert result==expected,(result,expected)
+assert {key:result[key] for key in expected}==expected,(result,expected)
+assert result['deleted_bytes']>=0 and result['native_deleted_objects']==0
+assert call('GET','/maintenance/storage/cleanup-terminal')[1]['active'] is False
 assert all(not (root/key).exists() for key in positive)
 assert all((root/key).read_bytes()==payload for key,payload in retained.items())
 assert external.read_text()=="never delete outside STORAGE_ROOT"

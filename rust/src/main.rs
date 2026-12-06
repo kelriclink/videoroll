@@ -497,14 +497,20 @@ async fn main() -> anyhow::Result<()> {
             });
             if videoroll_v2::maintenance_terminal_storage_v1::scheduled_enabled() {
                 let legacy_store=maintenance_store.clone();
+                let cache_config=config.clone();
                 workers.spawn(async move {
-                    let mut tick=tokio::time::interval(std::time::Duration::from_secs(60));
+                    let mut tick=tokio::time::interval(std::time::Duration::from_secs(15));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         tick.tick().await;
                         if let Err(error)=videoroll_v2::maintenance_terminal_storage_v1::scheduled_tick(
                             &legacy_store,failed_retention,false).await {
                             tracing::warn!(%error,"legacy retention page deferred");
+                        }
+                        match videoroll_v2::maintenance_terminal_storage_v1::cleanup_youdub(&cache_config,&legacy_store,8,false,None).await {
+                            Ok(result) if result["tasks"].as_i64().unwrap_or(0)>0=>tracing::info!(%result,"YouDub cache retention page complete"),
+                            Ok(_)=>{},
+                            Err(error)=>tracing::warn!(%error,"YouDub cache retention page deferred"),
                         }
                     }
                 });
@@ -714,7 +720,8 @@ async fn main() -> anyhow::Result<()> {
             let registry=AssetRegistry::new(db,config.storage_root.clone());
             let removed=videoroll_v2::maintenance_terminal_storage_v1::scheduled_tick(
                 &registry,config.cleanup_grace,true).await?;
-            tracing::info!(removed,"legacy retention page finished");
+            let youdub=videoroll_v2::maintenance_terminal_storage_v1::cleanup_youdub(&config,&registry,32,false,None).await?;
+            tracing::info!(removed,%youdub,"legacy retention page finished");
         }
         Command::StorageIntegrityAudit{after,limit,max_hash_mib,directory}=>{
             let registry=AssetRegistry::new(db,config.storage_root.clone());

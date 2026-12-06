@@ -312,7 +312,7 @@ fn missing_task(error: &AppError) -> bool {
     // treat SQLite busy, transport, permission or malformed JSON as absent.
     matches!(error,AppError::NotFound(message) if message=="YouDub task absent")
 }
-async fn command(config: &Config, runtime: &Path, args: &[&str]) -> AppResult<Value> {
+pub(crate) async fn command(config: &Config, runtime: &Path, args: &[&str]) -> AppResult<Value> {
     let python = config
         .youdub_python
         .as_ref()

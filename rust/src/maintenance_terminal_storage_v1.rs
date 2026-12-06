@@ -336,21 +336,99 @@ struct Summary {
     deleted_subtitles: i64,
     deleted_objects: i64,
     pending_objects: i64,
+    deleted_bytes: u64,
+    native_deleted_objects: i64,
 }
 impl Summary {
     fn into_json(self) -> Value {
         json!({"matched_tasks":self.matched_tasks,"matched_assets":self.matched_assets,
             "matched_subtitles":self.matched_subtitles,"deleted_assets":self.deleted_assets,
             "deleted_subtitles":self.deleted_subtitles,"deleted_objects":self.deleted_objects,
-            "pending_objects":self.pending_objects})
+            "pending_objects":self.pending_objects,"deleted_bytes":self.deleted_bytes,
+            "native_deleted_objects":self.native_deleted_objects})
     }
 }
-async fn cleanup(state: &AppState) -> AppResult<Value> {
+async fn allocated_bytes(path: &Path) -> AppResult<u64> {
+    use std::os::unix::fs::MetadataExt;
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(m) if m.is_file() => Ok(if m.nlink()==1 {m.blocks().saturating_mul(512)} else {0}),
+        Ok(_) => Err(AppError::Conflict("cleanup path is not a regular file".into())),
+        Err(e) if e.kind()==io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// The caller holds the parent and storage table fences. Release only
+// references owned by this terminal task; publisher/playlist/shared holds
+// are never overridden by the manual operation.
+async fn manual_native_delete(tx: &mut Transaction<'_, Postgres>, registry: &AssetRegistry, task: Uuid, key: &str) -> AppResult<Option<(u64,i64,i64)>> {
+    if crate::storage::native_key_task(key)!=Some(task) {return Ok(None)}
+    let allowed:bool=sqlx::query_scalar(r#"SELECT EXISTS(
+        SELECT 1 FROM storage_objects o WHERE o.storage_key=$1 AND o.state='live'
+          AND (o.manual_hold_until IS NULL OR o.manual_hold_until<=now())
+          AND NOT EXISTS(SELECT 1 FROM storage_object_refs r WHERE r.storage_key=$1
+            AND NOT ((r.owner_type='task' AND r.owner_id=$2) OR
+                     (r.owner_type='workflow' AND EXISTS(SELECT 1 FROM vr2_workflows w
+                        WHERE w.id=r.owner_id AND w.task_id=$2 AND w.state IN ('succeeded','failed','canceled')))))
+          AND NOT EXISTS(SELECT 1 FROM assets a WHERE a.storage_key=$1 AND a.task_id<>$2)
+          AND NOT EXISTS(SELECT 1 FROM subtitles s WHERE s.storage_key=$1 AND s.task_id<>$2)
+    )"#).bind(key).bind(task).fetch_one(&mut **tx).await?;
+    if !allowed {return Ok(None)}
+    let path=registry.resolve_existing(key).await?;
+    let bytes=allocated_bytes(&path).await?;
+    sqlx::query("SAVEPOINT manual_native_object").execute(&mut **tx).await?;
+    let result:AppResult<(u64,i64,i64)>=async {
+        if !crate::render_events::retire_asset_refs(tx,task,key,true).await? {
+            return Err(AppError::Conflict("render receipt still owns media".into()))
+        }
+        let subtitles=sqlx::query("DELETE FROM subtitles WHERE task_id=$1 AND storage_key=$2").bind(task).bind(key).execute(&mut **tx).await?.rows_affected() as i64;
+        let assets=sqlx::query("DELETE FROM assets WHERE task_id=$1 AND storage_key=$2").bind(task).bind(key).execute(&mut **tx).await?.rows_affected() as i64;
+        sqlx::query("DELETE FROM storage_object_refs WHERE storage_key=$1").bind(key).execute(&mut **tx).await?;
+        sqlx::query("UPDATE storage_objects SET state='deleted',lease_until=NULL,updated_at=now() WHERE storage_key=$1").bind(key).execute(&mut **tx).await?;
+        let released=match tokio::fs::remove_file(&path).await {
+            Ok(())=>bytes,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>0,
+            Err(e)=>return Err(e.into()),
+        };
+        Ok((released,assets,subtitles))
+    }.await;
+    if result.is_err() {sqlx::query("ROLLBACK TO SAVEPOINT manual_native_object").execute(&mut **tx).await?;}
+    sqlx::query("RELEASE SAVEPOINT manual_native_object").execute(&mut **tx).await?;
+    result.map(Some)
+}
+
+async fn update_manual_progress(db:&crate::Database, owner:&str, patch:Value) {
+    if let Err(error)=sqlx::query("UPDATE app_settings SET value_json=jsonb_set(value_json,'{manual_progress}',COALESCE(value_json->'manual_progress','{}'::jsonb)||$3::jsonb),updated_at=now() WHERE key=$1 AND value_json->>'lock_owner'=$2")
+        .bind(LOCK).bind(owner).bind(patch).execute(&db.pool).await {
+        tracing::warn!(%error,"manual cleanup progress update deferred");
+    }
+}
+async fn cleanup_progress(State(state):State<AppState>)->AppResult<Json<Value>> {
+    let value:Option<Value>=sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key=$1")
+        .bind(LOCK).fetch_optional(&state.db.pool).await?;
+    let value=value.unwrap_or_default();
+    let mut progress=value.get("manual_progress").filter(|v|v.is_object()).cloned().unwrap_or_else(||json!({"phase":"idle"}));
+    let active=progress.get("owner").is_some_and(|o|value.get("lock_owner")==Some(o))
+        && timestamp(&value,"lock_until").is_some_and(|t|t>Utc::now());
+    if let Some(map)=progress.as_object_mut(){map.remove("owner");}
+    progress["active"]=json!(active);
+    Ok(Json(progress))
+}
+
+async fn cleanup(state: &AppState,owner:&str) -> AppResult<Value> {
     let root = state.config.storage_root.clone();
     // Never create the storage root as a side effect of a cleanup request.
     let root = fs::canonicalize(&root)?;
     let registry = AssetRegistry::new(state.db.clone(), root.clone());
     let mut summary = Summary::default();
+    // Include registered native objects even when the historical asset
+    // row was already retired. Exact task namespace is rechecked at unlink.
+    let mut native_by_task:std::collections::HashMap<Uuid,Vec<String>>=std::collections::HashMap::new();
+    for key in sqlx::query_scalar::<_,String>("SELECT storage_key FROM storage_objects WHERE state='live' AND starts_with(storage_key,'v2/')").fetch_all(&state.db.pool).await? {
+        if let Some(task)=crate::storage::native_key_task(&key) {
+            if AssetRegistry::checked_key(&key).is_ok(){native_by_task.entry(task).or_default().push(key);}
+        }
+    }
     // Keyset pages avoid starvation: repeatedly reprocessing the first 32
     // already-cleaned terminal tasks must not hide a later orphan-heavy task.
     let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
@@ -362,7 +440,7 @@ async fn cleanup(state: &AppState) -> AppResult<Value> {
         let after_time = cursor.map(|(time, _)| time);
         let after_id = cursor.map(|(_, id)| id);
         let rows=sqlx::query(
-        "SELECT t.id,t.updated_at FROM tasks t
+        "SELECT t.id,t.updated_at,(EXISTS(SELECT 1 FROM assets a WHERE a.task_id=t.id) OR EXISTS(SELECT 1 FROM subtitles s WHERE s.task_id=t.id)) AS has_rows FROM tasks t
          WHERE t.status::text IN ('published','failed','canceled')
          AND (t.status::text<>'canceled' OR t.stopped_status IS NULL)
          AND ($1::timestamptz IS NULL OR (t.updated_at,t.id)>($1::timestamptz,$2::uuid))
@@ -383,8 +461,14 @@ async fn cleanup(state: &AppState) -> AppResult<Value> {
             let updated: DateTime<Utc> = candidate.try_get("updated_at")?;
             cursor = Some((updated, task));
             scanned += 1;
+            if scanned%32==0 {
+                update_manual_progress(&state.db,owner,json!({"scanned_tasks":scanned,"matched_tasks":summary.matched_tasks,"deleted_objects":summary.deleted_objects,"deleted_bytes":summary.deleted_bytes})).await;
+            }
             if scanned > 20_000 || summary.matched_tasks >= MAX_TASKS {
                 break 'scan_pages;
+            }
+            if !candidate.try_get::<bool,_>("has_rows")? && !native_by_task.contains_key(&task) && !PREFIXES.iter().any(|p|root.join(p).join(task.to_string()).exists()) {
+                continue;
             }
             let mut tx = state.db.pool.begin().await?;
             let row = sqlx::query(
@@ -437,6 +521,7 @@ async fn cleanup(state: &AppState) -> AppResult<Value> {
             if keys.is_empty() && (!assets.is_empty() || !subtitles.is_empty()) {
                 continue;
             }
+            if let Some(registered)=native_by_task.get(&task) {keys.extend(registered.iter().cloned());}
             if keys.is_empty() && assets.is_empty() && subtitles.is_empty() {
                 continue;
             }
@@ -445,13 +530,35 @@ async fn cleanup(state: &AppState) -> AppResult<Value> {
                 continue;
             }
             // Fence cross-task reference writes before the per-key decision.
-            sqlx::query("LOCK TABLE assets, subtitles, storage_objects, storage_object_refs IN SHARE ROW EXCLUSIVE MODE NOWAIT")
-                .execute(&mut *tx).await?;
-            // A mixed-layout task is not indivisible: leave registry-owned
-            // and shared keys for their own collectors, without blocking
-            // eligible original-layout files or deleting their business rows.
+            if let Err(error)=sqlx::query("LOCK TABLE assets, subtitles, storage_objects, storage_object_refs, render_executions IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+                .execute(&mut *tx).await {
+                tracing::warn!(%task,%error,"manual cleanup deferred by concurrent storage writer");
+                continue;
+            }
+            let native_batch_safe = if status.eq_ignore_ascii_case("published") {
+                crate::bilibili_batch_reconcile_v1::current_batches(&mut tx,task).await?
+                    .iter().all(|(_,s,finished,_)| *s==crate::bilibili_batch_reconcile_v1::State::Succeeded
+                       && finished.is_some_and(|t|t+Duration::hours(24)<=Utc::now()))
+            } else { true };
             let mut ordered=Vec::new();
+            let mut native_count=0;
+            let mut native_assets=0;
+            let mut native_subtitles=0;
+            let mut native_bytes=0u64;
             for key in keys {
+                if key.starts_with("v2/") {
+                    if native_batch_safe {
+                        match manual_native_delete(&mut tx,&registry,task,&key).await {
+                            Ok(Some((bytes,assets,subtitles)))=>{
+                                native_count+=1; native_assets+=assets; native_subtitles+=subtitles;
+                                native_bytes=native_bytes.saturating_add(bytes);
+                            },
+                            Ok(None)=>{},
+                            Err(error)=>tracing::warn!(%task,%key,%error,"native manual cleanup deferred"),
+                        }
+                    }
+                    continue;
+                }
                 // Nonstandard keys are permitted only from the exact original
                 // asset/subtitle rows, as in Python. Known foreign task paths
                 // and every registry-managed object remain protected.
@@ -460,14 +567,16 @@ async fn cleanup(state: &AppState) -> AppResult<Value> {
                 if key.starts_with("v2/") || (known_prefix && !resource_key(&key,task)) || (!resource_key(&key,task) && !explicit) || externally_referenced(&mut tx,&key,task).await? || registry.resolve_existing(&key).await.is_err(){continue;}
                 ordered.push(key);
             }
-            if ordered.is_empty(){continue;}
-            let mut task_deleted = 0;
+            if ordered.is_empty() && native_count==0 {continue;}
+            let mut task_deleted = native_count;
+            let mut task_bytes = native_bytes;
             let mut task_pending = 0;
             ordered.sort();
             for key in &ordered {
                 let path = registry.resolve_existing(key).await?;
+                let bytes=allocated_bytes(&path).await.unwrap_or(0);
                 match tokio::fs::remove_file(&path).await {
-                    Ok(()) => task_deleted += 1,
+                    Ok(()) => {task_deleted += 1; task_bytes=task_bytes.saturating_add(bytes);},
                     Err(err) if err.kind() == io::ErrorKind::NotFound => task_deleted += 1,
                     Err(err) => {
                         tracing::warn!(%task,storage_key=%key,error=%err,"terminal file delete deferred");
@@ -490,21 +599,114 @@ async fn cleanup(state: &AppState) -> AppResult<Value> {
             summary.matched_tasks += 1;
             summary.matched_assets += assets.len() as i64;
             summary.matched_subtitles += subtitles.len() as i64;
-            summary.deleted_assets += deleted_assets;
-            summary.deleted_subtitles += deleted_subs;
+            summary.deleted_assets += deleted_assets+native_assets;
+            summary.deleted_subtitles += deleted_subs+native_subtitles;
             summary.deleted_objects += task_deleted;
+            summary.native_deleted_objects += native_count;
+            summary.deleted_bytes=summary.deleted_bytes.saturating_add(task_bytes);
             summary.pending_objects += task_pending;
+            update_manual_progress(&state.db,owner,json!({"scanned_tasks":scanned,"matched_tasks":summary.matched_tasks,"deleted_objects":summary.deleted_objects,"deleted_bytes":summary.deleted_bytes})).await;
         }
     }
     Ok(summary.into_json())
 }
+/// Reclaim only completed YouDub caches whose native job identity, Rust
+/// result receipt, terminal workflow and current task policy all agree.
+/// The SQLite ledger, source pins, model cache and shared objects remain.
+pub async fn cleanup_youdub(config:&crate::Config, registry:&AssetRegistry, limit:i64, manual:bool,progress_owner:Option<&str>) -> AppResult<Value> {
+    let Some(runtime)=config.youdub_runtime.as_ref() else {return Ok(json!({"tasks":0,"dirs":0,"bytes":0}))};
+    if !runtime.is_dir() || config.youdub_bridge.is_none() || config.youdub_python.is_none() {
+        return Ok(json!({"tasks":0,"dirs":0,"bytes":0}))
+    }
+    if !manual && !scheduled_enabled() {return Ok(json!({"tasks":0,"dirs":0,"bytes":0}))}
+    let rows:Vec<(Uuid,Uuid,Uuid,Uuid)>=sqlx::query_as(r#"
+        SELECT d.task_id,d.workflow_id,d.job_id,d.model_job_id
+        FROM vr2_dubbing_runs d JOIN vr2_jobs j ON j.id=d.job_id
+        JOIN vr2_workflows w ON w.id=d.workflow_id JOIN tasks t ON t.id=d.task_id
+        WHERE j.task_id=d.task_id AND j.workflow_id=w.id AND w.task_id=t.id
+          AND t.runtime_owner='rust' AND j.state='succeeded'
+          AND j.result->>'engine'='youdub'
+          AND j.result->>'native_id'=d.model_job_id::text
+          AND j.result->>'video_key'=d.output_video_key
+          AND w.state IN ('succeeded','failed','canceled')
+          AND t.status::text IN ('published','failed','canceled')
+          AND (t.status::text<>'canceled' OR t.stopped_status IS NULL)
+          AND NOT EXISTS(SELECT 1 FROM vr2_workflows x WHERE x.task_id=t.id AND x.state IN ('running','paused','unknown'))
+          AND NOT EXISTS(SELECT 1 FROM vr2_jobs x WHERE x.task_id=t.id AND x.state IN ('pending','running','awaiting','unknown'))
+          AND NOT EXISTS(SELECT 1 FROM workflow_events e WHERE e.workflow_id=w.id
+              AND e.kind='storage.youdub_cache_cleaned' AND e.details->>'native_id'=d.model_job_id::text)
+        ORDER BY t.updated_at,d.job_id LIMIT 512
+    "#).fetch_all(&registry.db.pool).await?;
+    let (mut tasks,mut dirs,mut bytes)=(0i64,0u64,0u64);
+    for (task,flow,job,native) in rows {
+        if tasks>=limit.clamp(1,MAX_TASKS) {break}
+        if native!=Uuid::new_v5(&Uuid::NAMESPACE_OID,format!("VideoRoll-v2-YouDub:{flow}").as_bytes()) {continue}
+        let mut tx=registry.db.pool.begin().await?;
+        let parent:Option<(String,Option<String>,DateTime<Utc>)>=sqlx::query_as(
+            "SELECT upper(status::text),stopped_status::text,updated_at FROM tasks WHERE id=$1 AND runtime_owner='rust' FOR UPDATE SKIP LOCKED"
+        ).bind(task).fetch_optional(&mut *tx).await?;
+        let Some((status,stopped,updated))=parent else {continue};
+        if !crate::storage::terminal_resources_releasable(&status,stopped.as_deref()) || unsafe_to_delete(&mut tx,task).await? {continue}
+        let confirmed:bool=sqlx::query_scalar(r#"SELECT EXISTS(
+            SELECT 1 FROM vr2_dubbing_runs d JOIN vr2_jobs j ON j.id=d.job_id
+            JOIN vr2_workflows w ON w.id=d.workflow_id
+            WHERE d.task_id=$1 AND d.workflow_id=$2 AND d.job_id=$3 AND d.model_job_id=$4
+              AND j.task_id=$1 AND j.workflow_id=$2 AND j.state='succeeded'
+              AND j.result->>'engine'='youdub' AND j.result->>'native_id'=$4::uuid::text
+              AND j.result->>'video_key'=d.output_video_key AND w.task_id=$1
+              AND w.state IN ('succeeded','failed','canceled')
+              AND NOT EXISTS(SELECT 1 FROM workflow_events e WHERE e.workflow_id=$2
+                AND e.kind='storage.youdub_cache_cleaned' AND e.details->>'native_id'=$4::uuid::text))
+        "#).bind(task).bind(flow).bind(job).bind(native).fetch_one(&mut *tx).await?;
+        if !confirmed {continue}
+        let hold:bool=sqlx::query_scalar(r#"SELECT EXISTS(
+            SELECT 1 FROM storage_objects o WHERE o.manual_hold_until>now() AND
+              (EXISTS(SELECT 1 FROM assets a WHERE a.task_id=$1 AND a.storage_key=o.storage_key)
+              OR EXISTS(SELECT 1 FROM storage_object_refs r WHERE r.storage_key=o.storage_key AND
+                 ((r.owner_type='task' AND r.owner_id=$1) OR (r.owner_type='workflow' AND r.owner_id=$2)))))
+        "#).bind(task).bind(flow).fetch_one(&mut *tx).await?;
+        if hold {continue}
+        if manual {
+            if status=="PUBLISHED" && crate::bilibili_batch_reconcile_v1::current_batches(&mut tx,task).await?
+                .iter().any(|(_,s,finished,_)| *s!=crate::bilibili_batch_reconcile_v1::State::Succeeded
+                    || finished.is_none_or(|t|t+Duration::hours(24)>Utc::now())) {continue}
+        } else if !crate::storage::deletion_policy(&mut tx,task,&status,stopped.as_deref(),updated,config.cleanup_grace).await?.0 {continue}
+        let native_s=native.to_string();
+        let job_s=job.to_string();
+        let args=["--cleanup-completed","--task-id",&native_s,"--job-id",&job_s];
+        let result=match tokio::time::timeout(std::time::Duration::from_secs(90),
+            crate::media::dubbing::command(config,runtime,&args)).await {
+            Ok(Ok(v)) if v["eligible"]==true=>v,
+            Ok(Ok(_))=>continue,
+            Ok(Err(error))=>{tracing::warn!(%task,%native,%error,"YouDub cache cleanup deferred");continue},
+            Err(_)=>{tracing::warn!(%task,%native,"YouDub cache cleanup timed out");continue},
+        };
+        let removed=result["deleted_dirs"].as_u64().unwrap_or(0);
+        let released=result["deleted_bytes"].as_u64().unwrap_or(0);
+        sqlx::query("INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES($1,$2,$3,'storage.youdub_cache_cleaned',$4)")
+            .bind(Uuid::new_v4()).bind(flow).bind(job)
+            .bind(json!({"native_id":native,"deleted_dirs":removed,"deleted_bytes":released}))
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        tasks+=1;dirs=dirs.saturating_add(removed);bytes=bytes.saturating_add(released);
+        tracing::info!(%task,%native,removed,released,"YouDub terminal cache cleaned");
+        if let Some(owner)=progress_owner {
+            update_manual_progress(&registry.db,owner,json!({"youdub_cleaned_tasks":tasks,"youdub_deleted_dirs":dirs,"youdub_bytes":bytes})).await;
+        }
+    }
+    Ok(json!({"tasks":tasks,"dirs":dirs,"bytes":bytes}))
+}
+
 // Scheduled legacy cleanup is intentionally a second opt-in: an operator
 // who enabled manual cleanup or pending-delete retries did not necessarily
 // consent to periodic deletion of all eligible historical task media.
 pub fn scheduled_enabled() -> bool {
     enabled() && matches!(std::env::var("VIDEOROLL_V2_ALLOW_V1_SCHEDULED_CLEANUP").ok().as_deref(), Some("true"|"1"))
 }
-const SCAN_LIMIT: i64 = 128;
+fn scan_limit() -> i64 {
+    std::env::var("STORAGE_CLEANUP_SCAN_LIMIT").ok()
+        .and_then(|v|v.parse::<i64>().ok()).unwrap_or(128).clamp(128,1024)
+}
 fn scan_interval() -> i64 {
     std::env::var("STORAGE_CLEANUP_INTERVAL_SECONDS").ok()
         .and_then(|v|v.parse::<i64>().ok()).unwrap_or(3600).clamp(60,86400)
@@ -619,21 +821,27 @@ async fn scheduled_page(registry:&AssetRegistry, owner:&str, failed:std::time::D
     let failed_before=now-Duration::seconds(failed.as_secs().clamp(3600,3650*86400) as i64);
     let published_before=crate::operations_v1::published_retention(&registry.db).await?
         .map(|ttl|now-Duration::seconds(ttl.as_secs() as i64));
-    let rows:Vec<(DateTime<Utc>,Uuid)>=sqlx::query_as(
-        "SELECT updated_at,id FROM tasks WHERE
+    let page_limit=scan_limit();
+    let rows:Vec<(DateTime<Utc>,Uuid,bool)>=sqlx::query_as(
+        "SELECT updated_at,id,(EXISTS(SELECT 1 FROM assets a WHERE a.task_id=tasks.id AND NOT starts_with(a.storage_key,'v2/')) OR EXISTS(SELECT 1 FROM subtitles s WHERE s.task_id=tasks.id AND NOT starts_with(s.storage_key,'v2/'))) FROM tasks WHERE
           ((status::text='failed' AND updated_at<=$1)
           OR ((status::text='published' OR (status::text='canceled' AND stopped_status IS NULL))
               AND $2::timestamptz IS NOT NULL AND updated_at<=$2))
           AND ($3::timestamptz IS NULL OR (updated_at,id)>($3,$4::uuid))
           ORDER BY updated_at,id LIMIT $5")
         .bind(failed_before).bind(published_before).bind(cursor.map(|c|c.0)).bind(cursor.map(|c|c.1))
-        .bind(SCAN_LIMIT).fetch_all(&registry.db.pool).await?;
+        .bind(page_limit).fetch_all(&registry.db.pool).await?;
     let mut next=None;
     let mut removed=0;
     let mut processed=0;
     let mut matched=0;
-    for &(updated,task) in &rows {
+    for &(updated,task,has_rows) in &rows {
         if matched>=MAX_TASKS {break}
+        if !has_rows && !PREFIXES.iter().any(|p|registry.root.join(p).join(task.to_string()).exists()) {
+            processed+=1;
+            next=Some((updated,task));
+            continue;
+        }
         match scheduled_task(registry,owner,task,failed).await {
             Ok(n)=>{removed+=n;if n>0{matched+=1}},
             Err(AppError::Conflict(detail))=>return Err(AppError::Conflict(detail)),
@@ -645,7 +853,7 @@ async fn scheduled_page(registry:&AssetRegistry, owner:&str, failed:std::time::D
     // Resume after this page across restarts. Once the end is reached, wrap
     // back to the start on a subsequent sweep, so skipped locks and new
     // tasks that sort before the cursor eventually get another chance.
-    if processed==rows.len() && (rows.len() as i64)<SCAN_LIMIT {next=None}
+    if processed==rows.len() && (rows.len() as i64)<page_limit {next=None}
     let mut tx=registry.db.pool.begin().await?;
     renew_scan(&mut tx,owner).await?;
     sqlx::query("UPDATE app_settings SET value_json=(value_json-'rust_scan_after_at'-'rust_scan_after_id') || $2::jsonb,updated_at=now() WHERE key=$1")
@@ -689,14 +897,25 @@ async fn cleanup_terminal(State(state): State<AppState>) -> AppResult<Json<Value
         ));
     }
     let owner = acquire(&state.db).await?;
-    let result = cleanup(&state).await;
+    update_manual_progress(&state.db,&owner,json!({"owner":owner,"phase":"shared","scanned_tasks":0,"matched_tasks":0,"deleted_objects":0,"deleted_bytes":0,"youdub_cleaned_tasks":0,"youdub_deleted_dirs":0,"youdub_bytes":0})).await;
+    let result = async {
+        let mut result=cleanup(&state,&owner).await?;
+        update_manual_progress(&state.db,&owner,json!({"phase":"youdub","matched_tasks":result["matched_tasks"],"deleted_objects":result["deleted_objects"],"deleted_bytes":result["deleted_bytes"]})).await;
+        let native=cleanup_youdub(&state.config,&state.storage,MAX_TASKS,true,Some(&owner)).await?;
+        result["youdub_cleaned_tasks"]=native["tasks"].clone();
+        result["youdub_deleted_dirs"]=native["dirs"].clone();
+        result["deleted_bytes"]=json!(result["deleted_bytes"].as_u64().unwrap_or(0)
+            .saturating_add(native["bytes"].as_u64().unwrap_or(0)));
+        Ok::<_,AppError>(result)
+    }.await;
+    update_manual_progress(&state.db,&owner,json!({"phase":if result.is_ok(){"done"}else{"failed"}})).await;
     release(&state.db, &owner).await?;
     result.map(Json)
 }
 pub fn router() -> Router<AppState> {
     Router::new().route(
         "/maintenance/storage/cleanup-terminal",
-        post(cleanup_terminal),
+        post(cleanup_terminal).get(cleanup_progress),
     )
 }
 #[cfg(test)]
@@ -722,6 +941,88 @@ mod tests {
             assert!(pending_identity(&setting,&json!({"storage_key":key,"bucket":"filesystem","requested_at":requested})).is_none());
         }
     }
+    #[tokio::test]
+    async fn native_terminal_cleanup_real_postgres() {
+        let Ok(url)=std::env::var("VIDEOROLL_TEST_TERMINAL_STORAGE_DB_URL") else {return};
+        let parsed=reqwest::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+        assert_eq!(parsed.path(),"/videoroll_test");
+        let db=crate::Database::connect(&url).await.unwrap();
+        sqlx::raw_sql(include_str!("../tests/bootstrap_legacy_for_integration.sql")).execute(&db.pool).await.unwrap();
+        db.migrate().await.unwrap();
+        let temp=tempfile::tempdir().unwrap();
+        let mut config=crate::Config::from_env().unwrap();
+        config.storage_root=temp.path().join("objects");
+        let runtime=temp.path().join("youdub");
+        config.youdub_runtime=Some(runtime.clone());
+        config.youdub_python=Some("/usr/bin/python3".into());
+        config.youdub_bridge=Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/native/youdub_bridge.py"));
+        fs::create_dir_all(&config.storage_root).unwrap();
+        fs::create_dir_all(runtime.join("data")).unwrap();
+        let registry=AssetRegistry::new(db.clone(),config.storage_root.clone());
+        let (task,flow,cache_task,cache_flow,job)=(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        for (t,w) in [(task,flow),(cache_task,cache_flow)] {
+            sqlx::query("INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,priority,retry_count,updated_at) VALUES($1,'local','own','published','rust',0,0,now()-interval '72 hours')").bind(t).execute(&db.pool).await.unwrap();
+            sqlx::query("INSERT INTO pipeline_runs(id,task_id,generation,engine,workflow_name,state,current_stage,request_json) VALUES($1,$2,1,'rust-v2','videoroll.rust.pipeline','succeeded','cleanup','{}')").bind(w).bind(t).execute(&db.pool).await.unwrap();
+        }
+        let raw=format!("v2/raw/{task}/video.mp4");
+        let held=format!("v2/raw/{task}/held.mp4");
+        let shared=format!("v2/raw/{task}/shared.mp4");
+        let orphan=format!("v2/raw/{task}/orphan.mp4");
+        for key in [&raw,&held,&shared,&orphan] {
+            let p=registry.resolve_existing(key).await.unwrap();
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p,b"test object").unwrap();
+            registry.register(key,"workflow",flow,"fixture",Utc::now()+Duration::days(30)).await.unwrap();
+            if key!=&orphan {
+                sqlx::query("INSERT INTO assets(id,task_id,kind,storage_key) VALUES($1,$2,'video_raw',$3)").bind(Uuid::new_v4()).bind(task).bind(key).execute(&db.pool).await.unwrap();
+            }
+        }
+        registry.hold(&held,std::time::Duration::from_secs(3600)).await.unwrap();
+        sqlx::query("INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role) VALUES($1,'task',$2,'fixture')").bind(&shared).bind(cache_task).execute(&db.pool).await.unwrap();
+        let scheduler=crate::scheduler::Scheduler::new(db.clone(),std::time::Duration::from_secs(300));
+        let state=AppState{config:std::sync::Arc::new(config.clone()),db:db.clone(),storage:registry.clone(),scheduler};
+        let owner=acquire(&db).await.unwrap();
+        let summary=cleanup(&state,&owner).await.unwrap();
+        release(&db,&owner).await.unwrap();
+        assert_eq!(summary["native_deleted_objects"],2);
+        assert_eq!(summary["deleted_assets"],1);
+        assert!(summary["deleted_bytes"].as_u64().unwrap()>0);
+        for key in [&raw,&orphan] {
+            assert!(!registry.resolve_existing(key).await.unwrap().exists());
+            let status:String=sqlx::query_scalar("SELECT state FROM storage_objects WHERE storage_key=$1").bind(key).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(status,"deleted");
+        }
+        for key in [&held,&shared] {assert!(registry.resolve_existing(key).await.unwrap().exists());}
+        let native=Uuid::new_v5(&Uuid::NAMESPACE_OID,format!("VideoRoll-v2-YouDub:{cache_flow}").as_bytes());
+        let output=format!("v2/dubbing/{cache_task}/{job}.mp4");
+        sqlx::query("INSERT INTO operation_inbox(id,operation_key,runtime_engine,task_id,workflow_id,stage,generation,status,request_json,result_json,dubbing_source_video_key,dubbing_source_srt_key,dubbing_output_video_key,dubbing_model_job_id,dubbing_model_status,dubbing_run_created_at) VALUES($1,$2,'rust-v2',$3,$4,'dubbing',1,'succeeded','{}',$5,$6,$7,$8,$9,'succeeded',now())")
+            .bind(job).bind(format!("fixture:{job}")).bind(cache_task).bind(cache_flow)
+            .bind(json!({"native_id":native,"engine":"youdub","video_key":output}))
+            .bind(format!("v2/raw/{cache_task}/source.mp4")).bind(format!("v2/sub/{cache_task}/translated.srt")).bind(output).bind(native).execute(&db.pool).await.unwrap();
+        let session=runtime.join("workfolder/local").join(format!("source__{native}"));
+        let upload=runtime.join("workfolder/_uploads").join(native.to_string());
+        let render=runtime.join(".videoroll-local-render-layout-v2").join(job.to_string());
+        for p in [&session,&upload,&render] {fs::create_dir_all(p).unwrap();fs::write(p.join("audio.wav"),b"fixture audio").unwrap();}
+        let created=std::process::Command::new("/usr/bin/python3").arg("-c").arg("import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE tasks(id TEXT PRIMARY KEY,status TEXT,session_path TEXT)'); c.execute('INSERT INTO tasks VALUES(?,?,?)',(sys.argv[2],'succeeded',sys.argv[3])); c.commit()")
+            .arg(runtime.join("data/youdub.sqlite")).arg(native.to_string()).arg(&session).status().unwrap();
+        assert!(created.success());
+        sqlx::query("INSERT INTO app_settings(key,value_json) VALUES('storage.retention','{\"asset_ttl_days\":1}'::jsonb) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json").execute(&db.pool).await.unwrap();
+        // An active generation must retain all native work directories.
+        let active=Uuid::new_v4();
+        sqlx::query("INSERT INTO pipeline_runs(id,task_id,generation,engine,workflow_name,state,current_stage,request_json) VALUES($1,$2,2,'rust-v2','videoroll.rust.pipeline','paused','dubbing','{}')").bind(active).bind(cache_task).execute(&db.pool).await.unwrap();
+        assert_eq!(cleanup_youdub(&config,&registry,32,true,None).await.unwrap()["tasks"],0);
+        assert!(session.exists());
+        sqlx::query("UPDATE pipeline_runs SET state='canceled' WHERE id=$1").bind(active).execute(&db.pool).await.unwrap();
+        let cleaned=cleanup_youdub(&config,&registry,32,false,None).await.unwrap();
+        assert_eq!(cleaned["tasks"],1, "{cleaned}");
+        assert_eq!(cleaned["dirs"],3);
+        assert!(!session.exists() && !upload.exists() && !render.exists());
+        assert_eq!(cleanup_youdub(&config,&registry,32,true,None).await.unwrap()["tasks"],0);
+        assert!(runtime.join("data/youdub.sqlite").exists());
+        println!("PASS native registered object, orphan registry object, shared/manual-hold safety, YouDub exact receipt and cache idempotence");
+    }
+
     #[test]
     fn prefix_scope_is_exact() {
         let task = Uuid::new_v4();

@@ -23,6 +23,10 @@ type StorageResourceCleanupResult = {
   deleted_subtitles: number;
   deleted_objects: number;
   pending_objects: number;
+  deleted_bytes?: number;
+  native_deleted_objects?: number;
+  youdub_cleaned_tasks?: number;
+  youdub_deleted_dirs?: number;
 };
 
 export default function SettingsStoragePage() {
@@ -33,6 +37,20 @@ export default function SettingsStoragePage() {
   const [busy, setBusy] = useState(false);
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [cleanupResult, setCleanupResult] = useState<StorageResourceCleanupResult | null>(null);
+  const [cleanupProgress, setCleanupProgress] = useState<{active?: boolean; phase?: string; scanned_tasks?: number; matched_tasks?: number; deleted_objects?: number; deleted_bytes?: number; youdub_cleaned_tasks?: number; youdub_bytes?: number} | null>(null);
+  useEffect(() => {
+    if (!cleanupBusy) return;
+    let mounted = true;
+    async function poll() {
+      try {
+        const progress = await fetchJson<NonNullable<typeof cleanupProgress>>(`${ORCHESTRATOR_URL}/maintenance/storage/cleanup-terminal`);
+        if (mounted && progress.active) setCleanupProgress(progress);
+      } catch { /* The POST response remains authoritative. */ }
+    }
+    void poll();
+    const timer = window.setInterval(() => void poll(), 2000);
+    return () => { mounted = false; window.clearInterval(timer); };
+  }, [cleanupBusy]);
 
   const [assetTtlDays, setAssetTtlDays] = useState(0);
 
@@ -138,7 +156,7 @@ export default function SettingsStoragePage() {
         <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-rose-600 dark:text-rose-300">危险操作 · 不可撤销</div>
         <div className="text-sm font-semibold text-rose-900 dark:text-rose-200">立即清理已结束任务资源</div>
         <div className="mt-1 text-sm text-rose-800 dark:text-rose-300">
-          分批删除符合安全条件的已发布、失败或永久取消任务的共享存储文件，包括原视频、成品、字幕、日志和元数据；保留任务、发布和去重记录。每次最多处理 {batchLimit ?? "后端限定数量的"} 个有资源任务，保留可恢复、正在使用或存在共享引用的资源。
+          分批删除符合安全条件的已发布、失败或永久取消任务的共享存储文件，包括原视频、成品、字幕、日志和元数据；保留任务、发布和去重记录。每次最多处理 {batchLimit ?? "后端限定数量的"} 个共享存储任务及同等数量的已完成配音缓存；保留可恢复、正在使用、发布保护期内或存在共享引用的资源。
         </div>
         {!manualEnabled ? <div role="status" className="mt-3 text-xs text-amber-700 dark:text-amber-300">{capabilities ? "后端尚未授权手动清理，请联系部署管理员启用该权限。" : "尚未取得后端清理权限，暂不可执行。"}</div> : null}
         <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -148,11 +166,12 @@ export default function SettingsStoragePage() {
             onClick={async () => {
               const ok = await confirm({
                 title: "清理一批已结束任务资源",
-                message: `本次最多处理 ${batchLimit ?? "后端限定数量的"} 个符合安全条件的终态任务，永久删除其可清理文件，不受保留期限制。任务记录仍会保留。此操作不可撤销。`,
+                message: `本次最多处理 ${batchLimit ?? "后端限定数量的"} 个共享存储任务及同等数量的已完成配音缓存，永久删除符合安全条件的文件。任务记录仍会保留。此操作不可撤销。`,
                 confirmLabel: "确认清理",
                 tone: "danger",
               });
               if (!ok) return;
+              setCleanupProgress(null);
               setCleanupBusy(true);
               setError(null);
               try {
@@ -171,9 +190,15 @@ export default function SettingsStoragePage() {
           >
             {cleanupBusy ? "清理中..." : "清理一批已结束任务资源"}
           </Button>
-          {cleanupResult ? (
+          {cleanupBusy && cleanupProgress ? (
+            <span className="text-xs text-rose-800" role="status">
+              {cleanupProgress.phase === "youdub" ? "正在回收配音缓存" : "正在扫描共享存储"} · 已扫描 {cleanupProgress.scanned_tasks ?? 0} 个任务，匹配 {cleanupProgress.matched_tasks ?? 0} 个共享任务，删除 {cleanupProgress.deleted_objects ?? 0} 个对象，配音缓存 {cleanupProgress.youdub_cleaned_tasks ?? 0} 个，估计释放 {(((cleanupProgress.deleted_bytes ?? 0) + (cleanupProgress.youdub_bytes ?? 0)) / 1073741824).toFixed(2)} GiB。
+            </span>
+          ) : null}
+          {!cleanupBusy && cleanupResult ? (
             <span className="text-xs text-rose-800">
               已匹配 {cleanupResult.matched_tasks} 个任务，删除 {cleanupResult.deleted_objects} 个对象、{cleanupResult.deleted_assets} 条资产记录。
+              {typeof cleanupResult.deleted_bytes === "number" ? ` 估计释放 ${(cleanupResult.deleted_bytes / 1073741824).toFixed(2)} GiB；原生对象 ${cleanupResult.native_deleted_objects ?? 0} 个，配音缓存 ${cleanupResult.youdub_cleaned_tasks ?? 0} 个任务。` : ""}
               {cleanupResult.pending_objects ? ` 仍有 ${cleanupResult.pending_objects} 个对象等待重试。` : ""}
             </span>
           ) : null}
