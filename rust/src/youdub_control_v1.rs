@@ -476,27 +476,71 @@ fn resident_pid(runtime: &Path) -> AppResult<Option<u32>> {
         }
     }
 }
+// An immutable release switch must not invalidate an existing resident.
 #[cfg(target_os = "linux")]
-fn pid_matches(pid: u32, bridge: &Path) -> AppResult<bool> {
-    let bytes = match fs::read(format!("/proc/{pid}/cmdline")) {
+fn managed_bridge_release(path: &Path) -> Option<&Path> {
+    use std::os::unix::fs::MetadataExt;
+    let release = path.parent()?.parent()?.parent()?;
+    if path != release.join("scripts/native/youdub_bridge.py") { return None; }
+    let name = release.file_name()?.to_str()?.strip_prefix("rust-")?;
+    if name.len() != 7 || !name.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+    let revision = fs::read_to_string(release.join("SOURCE_REVISION")).ok()?;
+    if revision.trim().len() != 40 || !revision.trim().starts_with(name)
+        || !revision.trim().bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+    let tree = release.parent()?;
+    if tree.file_name()?.to_str()? != "releases" { return None; }
+    for entry in [tree.to_path_buf(), release.to_path_buf(), release.join("scripts"),
+        release.join("scripts/native"), path.to_path_buf(), release.join("SOURCE_REVISION")] {
+        let meta = fs::symlink_metadata(entry).ok()?;
+        if meta.file_type().is_symlink() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    Some(tree)
+}
+#[cfg(target_os = "linux")]
+fn same_bridge_installation(actual: &Path, expected: &Path) -> bool {
+    actual == expected || managed_bridge_release(actual)
+        .zip(managed_bridge_release(expected)).is_some_and(|(a,b)| a==b)
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn pid_matches(pid: u32, runtime: &Path, bridge: &Path) -> AppResult<bool> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    if pid < 2 { return Ok(false); }
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let meta = match fs::metadata(&proc) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.uid() != unsafe { libc::geteuid() } { return Ok(false); }
+    let bytes = match fs::read(proc.join("cmdline")) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    let expect = bridge.to_string_lossy();
-    let fields = bytes
-        .split(|b| *b == 0)
-        .filter(|v| !v.is_empty())
-        .map(String::from_utf8_lossy)
-        .collect::<Vec<_>>();
-    Ok(fields.iter().any(|v| v.as_ref() == expect.as_ref())
-        && fields.iter().any(|v| v.as_ref() == "--serve"))
+    let args: Vec<_> = bytes.split(|b| *b == 0).filter(|v| !v.is_empty()).collect();
+    if !args.contains(&b"--serve".as_slice()) { return Ok(false); }
+    let expected = fs::canonicalize(bridge)?;
+    let Some(actual) = args.get(1).and_then(|v| {
+        let path = Path::new(std::ffi::OsStr::from_bytes(v));
+        if !path.is_absolute() { return None; }
+        fs::canonicalize(path).ok()
+    }) else { return Ok(false); };
+    if !same_bridge_installation(&actual, &expected) { return Ok(false); }
+    let root = fs::canonicalize(runtime)?;
+    let environment = match fs::read(proc.join("environ")) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(environment.split(|c| *c == 0)
+        .filter_map(|v| v.strip_prefix(b"VIDEOROLL_YOUDUB_RUNTIME="))
+        .any(|v| fs::canonicalize(std::ffi::OsStr::from_bytes(v)).is_ok_and(|p| p == root)))
 }
 #[cfg(not(target_os = "linux"))]
-fn pid_matches(_pid: u32, _bridge: &Path) -> AppResult<bool> {
-    Err(AppError::Conflict(
-        "resident process management requires Linux".into(),
-    ))
+pub(crate) fn pid_matches(_pid: u32, _runtime: &Path, _bridge: &Path) -> AppResult<bool> {
+    Err(AppError::Conflict("resident process management requires Linux".into()))
 }
 async fn gpu_free_megabytes() -> AppResult<i64> {
     // NVIDIA driver/device initialization can briefly fail after a reboot.
@@ -542,7 +586,7 @@ async fn check_resident_process(runtime: &Path, bridge: &Path) -> AppResult<bool
         }
         return Ok(false);
     };
-    if pid_matches(pid, bridge)? {
+    if pid_matches(pid, runtime, bridge)? {
         return Ok(true);
     }
     if Path::new(&format!("/proc/{pid}")).exists() {
@@ -574,31 +618,30 @@ async fn stop_resident(runtime: &Path, bridge: &Path) -> AppResult<()> {
     if owned {
         let pid = resident_pid(runtime)?
             .ok_or_else(|| AppError::Conflict("resident PID vanished".into()))?;
-        let status = Command::new("/bin/kill")
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .status()
-            .await?;
-        if !status.success() && pid_matches(pid, bridge)? {
-            return Err(AppError::Conflict(
-                "could not signal YouDub resident".into(),
-            ));
+        // A numeric PID can be reused; signal only the pinned kernel identity.
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if raw < 0 { return Err(io::Error::last_os_error().into()); }
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+        if !pid_matches(pid, runtime, bridge)? {
+            return Err(AppError::Conflict("resident identity changed before stop".into()));
         }
-        for _ in 0..50 {
-            if !pid_matches(pid, bridge)? {
-                break;
+        let exited = || {
+            let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            unsafe { libc::poll(&mut p, 1, 0) > 0 }
+        };
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            if exited() { break; }
+            let rc = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(),
+                signal, std::ptr::null::<libc::siginfo_t>(), 0) };
+            if rc != 0 && !exited() { return Err(io::Error::last_os_error().into()); }
+            for _ in 0..50 {
+                if exited() { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if pid_matches(pid, bridge)? {
-            let status = Command::new("/bin/kill")
-                .arg("-KILL")
-                .arg(pid.to_string())
-                .status()
-                .await?;
-            if !status.success() || pid_matches(pid, bridge)? {
-                return Err(AppError::Conflict("YouDub resident did not stop".into()));
-            }
+        if !exited() {
+            return Err(AppError::Conflict("YouDub resident did not stop".into()));
         }
     }
     if !resident_loaded(runtime).await {
@@ -1128,6 +1171,38 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_bridge_rejects_unmanaged_sibling_and_foreign_installation() {
+        let a=Path::new("/opt/videoroll/releases/rust-1234567/scripts/native/youdub_bridge.py");
+        assert!(same_bridge_installation(a,a));
+        assert!(!same_bridge_installation(a,Path::new("/tmp/rust-1234567/scripts/native/youdub_bridge.py")));
+        assert!(!same_bridge_installation(a,Path::new("/opt/videoroll/releases/rust-1234568/scripts/native/other.py")));
+        assert!(!pid_matches(0,Path::new("/tmp"),a).unwrap());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_sibling_releases_accept_only_trusted_paths() {
+        // Release staging is root-owned; don't simulate trust under a
+        // non-root test account.
+        if unsafe { libc::geteuid() } != 0 { return; }
+        let temp=tempfile::tempdir().unwrap();
+        let tree=temp.path().join("releases");
+        let make=|name:&str| {
+            let dir=tree.join(format!("rust-{name}"));
+            let path=dir.join("scripts/native/youdub_bridge.py");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path,b"# fixture").unwrap();
+            fs::write(dir.join("SOURCE_REVISION"),format!("{name}{}\n","0".repeat(33))).unwrap();
+            path
+        };
+        let old=make("1234567");
+        let new=make("1234568");
+        assert!(same_bridge_installation(&old,&new));
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&old,fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(!same_bridge_installation(&old,&new));
+    }
     #[test]
     fn busy_is_not_a_successful_gpu_ping() {
         let v = engine_status_payload(true, true, true, 2, None);

@@ -315,6 +315,10 @@ async fn command(config: &Config, runtime: &Path, args: &[&str]) -> AppResult<Va
         {
             return Err(AppError::NotFound("YouDub task absent".into()));
         }
+        if result.status.code() == Some(45)
+            && error.lines().last() == Some("VIDEOROLL_YOUDUB_SQLITE_BUSY") {
+            return Err(AppError::Unavailable("youdub_sqlite_busy".into()));
+        }
         return Err(AppError::Unavailable(format!(
             "YouDub bridge exited with {}: {}",
             result.status,
@@ -401,6 +405,26 @@ async fn save_progress(db: &Database, job: &WorkItem, value: &Value) -> AppResul
     }
     Ok(())
 }
+// Progress is observational; phase boundaries and lease checks are not.
+// Slow telemetry must not cancel a valid inference or block its heartbeat.
+async fn save_poll_progress(
+    db: &Database, job: &WorkItem, value: &Value, last: &mut Option<Value>,
+) -> AppResult<()> {
+    let sample=progress_sample(value);
+    if last.as_ref()==Some(&sample) { return Ok(()); }
+    match tokio::time::timeout(Duration::from_secs(3),save_progress(db,job,value)).await {
+        Ok(Ok(())) => { *last=Some(sample); Ok(()) }
+        Ok(Err(AppError::Database(error))) => {
+            tracing::debug!(job_id=%job.id,%error,"YouDub telemetry write deferred");
+            Ok(())
+        }
+        Err(_) => {
+            tracing::debug!(job_id=%job.id,"YouDub telemetry write timed out; will resample");
+            Ok(())
+        }
+        Ok(Err(error)) => Err(error),
+    }
+}
 struct OwnedGroup(Option<u32>);
 impl Drop for OwnedGroup {
     fn drop(&mut self) {
@@ -435,29 +459,8 @@ impl ResidentGuard {
             return Err(std::io::Error::last_os_error().into());
         }
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
-        let cmd = std::fs::read(format!("/proc/{pid}/cmdline"))?;
-        let expected = std::fs::canonicalize(bridge)?;
-        use std::os::unix::ffi::OsStrExt;
-        let args = cmd.split(|c| *c == 0).collect::<Vec<_>>();
-        if !args.contains(&expected.as_os_str().as_bytes())
-            || !args.contains(&b"--serve".as_slice())
-        {
-            return Err(AppError::Conflict(
-                "resident process does not match bridge".into(),
-            ));
-        }
-        let environment = std::fs::read(format!("/proc/{pid}/environ"))?;
-        let root = std::fs::canonicalize(runtime)?;
-        let valid = environment
-            .split(|c| *c == 0)
-            .filter_map(|v| v.strip_prefix(b"VIDEOROLL_YOUDUB_RUNTIME="))
-            .any(|v| {
-                std::fs::canonicalize(std::ffi::OsStr::from_bytes(v)).is_ok_and(|p| p == root)
-            });
-        if !valid {
-            return Err(AppError::Conflict(
-                "resident runtime identity mismatch".into(),
-            ));
+        if !crate::youdub_control_v1::pid_matches(pid as u32, runtime, bridge)? {
+            return Err(AppError::Conflict("resident bridge/runtime identity mismatch".into()));
         }
         let mut poll = libc::pollfd {
             fd: fd.as_raw_fd(),
@@ -750,6 +753,7 @@ async fn run_monitored_phase(
         crate::youdub_control_v1::start_resident(&state, runtime, Some(&provider)).await?;
         let warmup_seconds = if provider == "moss-tts" { 300 } else { 180 };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(warmup_seconds);
+        let mut loading_sample=None;
         loop {
             active_lease(db, job).await?;
             if crate::youdub_control_v1::resident_ready_for_provider(runtime, &provider).await {
@@ -760,7 +764,7 @@ async fn run_monitored_phase(
                     "YouDub resident startup timeout".into(),
                 ));
             }
-            save_progress(db, job, &json!({"current_stage":"loading_model"})).await?;
+            save_poll_progress(db, job, &json!({"current_stage":"loading_model"}), &mut loading_sample).await?;
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         Some(ResidentGuard::capture(runtime, bridge)?)
@@ -810,11 +814,7 @@ async fn run_monitored_phase(
                 if let Err(e)=active_lease(db,job).await{break Err(e);}
                 match tokio::time::timeout(Duration::from_secs(4),self::command(config,runtime,&bridge_args("--status",id))).await{
                     Ok(Ok(value))=>{
-                        let sample = progress_sample(&value);
-                        if last_sample.as_ref() != Some(&sample) {
-                            if let Err(e)=save_progress(db,job,&value).await{break Err(e);}
-                            last_sample=Some(sample);
-                        }
+                        if let Err(e)=save_poll_progress(db,job,&value,&mut last_sample).await{break Err(e);}
                     },
                     _=>{tracing::debug!(job_id=%job.id,"YouDub status sample temporarily unavailable");}
                 }
@@ -1289,8 +1289,9 @@ async fn run_echo(
     let mut group = OwnedGroup(child.id());
     let limit = Duration::from_secs((duration * 30.).clamp(1800., 86400.) as u64);
     let deadline = tokio::time::Instant::now() + limit;
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_sample=None;
     let outcome = loop {
         tokio::select! {
             exited=child.wait()=>{let result=exited?;group.0=None;break Ok(result)}
@@ -1298,7 +1299,7 @@ async fn run_echo(
                 if tokio::time::Instant::now()>deadline{break Err(AppError::Unavailable("Index-Echo dubbing deadline exceeded".into()))}
                 if let Err(e)=active_lease(db,job).await{break Err(e)}
                 let progress=echo_log_progress(&log)?;
-                if let Err(e)=save_progress(db,job,&progress).await{break Err(e)}
+                if let Err(e)=save_poll_progress(db,job,&progress,&mut last_sample).await{break Err(e)}
             }
         }
     };
@@ -1990,7 +1991,9 @@ pub async fn process(
             "failed" | "running" => {
                 active_lease(db, job).await?;
                 let recovered = tokio::time::timeout(
-                    Duration::from_secs(30),
+                    // Lightweight recovery is bounded, with room for the
+                    // bridge's SQLite transaction retry budget.
+                    Duration::from_secs(60),
                     command(config, runtime, &bridge_args("--recover", &id)),
                 )
                 .await

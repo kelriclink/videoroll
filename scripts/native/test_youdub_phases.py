@@ -59,6 +59,41 @@ class PhaseTests(unittest.TestCase):
                     bridge.status(task)
                 self.assertEqual(connect.call_count,1)
 
+    def test_write_retries_busy_and_preserves_completed_stages_on_recovery(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as directory, patch.object(database, "DB_PATH", Path(directory)/"data/youdub.sqlite"), patch.object(bridge, "RUNTIME", Path(directory)), patch.dict(os.environ, {"VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL":"1"}), patch.object(bridge, "load_database", return_value=(None,database)), patch.object(bridge, "load_upstream", side_effect=AssertionError("recovery must not import inference")):
+            (Path(directory)/"data").mkdir()
+            database.init_db()
+            create = database.create_task
+            calls = []
+            def busy_create(*args, **kwargs):
+                calls.append(1)
+                if len(calls) < 3:
+                    raise sqlite3.OperationalError("database is locked")
+                return create(*args, **kwargs)
+            task = bridge.retry_sqlite_transaction(busy_create, "https://www.youtube.com/watch?v=abcdefghijk")
+            self.assertEqual(len(calls), 3)
+            database.update_task(task,status="running",current_stage="tts")
+            database.update_stage(task,"separate",status="succeeded",progress=100)
+            database.update_stage(task,"tts",status="running",progress=42)
+            reset = database.reset_failed_for_resume
+            resets = []
+            def busy_reset(task_id):
+                resets.append(task_id)
+                if len(resets) == 1:
+                    raise sqlite3.OperationalError("database table is locked")
+                return reset(task_id)
+            with patch.object(database,"reset_failed_for_resume",side_effect=busy_reset):
+                recovered = bridge.recover(task)
+            self.assertEqual(recovered["status"],"queued")
+            self.assertEqual(len(resets),2)
+            self.assertEqual({s["name"]:s["status"] for s in recovered["stages"]}["separate"],"succeeded")
+            self.assertEqual({s["name"]:s["status"] for s in recovered["stages"]}["tts"],"pending")
+            with patch.object(database,"create_task",side_effect=sqlite3.OperationalError("no such table")) as broken:
+                with self.assertRaises(sqlite3.OperationalError):
+                    bridge.retry_sqlite_transaction(broken,"test")
+                self.assertEqual(broken.call_count,1)
+
     def test_durable_phase_boundary_and_resume(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(database,"DB_PATH",Path(directory)/"data/youdub.sqlite"), patch.object(bridge,"RUNTIME",Path(directory)), patch.dict(os.environ,{"VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL":"1"}), patch.object(bridge,"load_upstream",return_value=(None,database,pipeline)), patch.object(pipeline,"validate_runtime_device"), patch.object(pipeline,"device_plan_summary",return_value="test"), patch.object(pipeline.PipelineRunner,"log"), patch.object(pipeline.PipelineRunner,"_restore_cached_stage"):
             (Path(directory)/"data").mkdir()

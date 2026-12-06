@@ -133,7 +133,7 @@ def _prepare_locked() -> dict:
                 ).fetchone()[0]
     if version_file.is_file() and version_file.read_text().strip() == version:
         if fresh:
-            load_upstream(initialize_db=True)
+            load_database(initialize_db=True)
         return {"runtime": str(RUNTIME), "version": version, "changed": False}
     if unfinished:
         # Called under the exclusive pipeline guard on a version mismatch.
@@ -166,33 +166,61 @@ def _prepare_locked() -> dict:
         if previous.exists():
             shutil.rmtree(previous)
     shutil.copyfile(SOURCE / "LICENSE", RUNTIME / "LICENSE")
-    if fresh:
-        load_upstream(initialize_db=True)
+    # Schema initialization is a preparation responsibility, not part of
+    # each concurrent task creation. This also applies upstream migrations.
+    load_database(initialize_db=True)
     version_file.write_text(version + "\n")
     return {"runtime": str(RUNTIME), "version": version, "changed": True}
 
 
-def load_upstream(*, initialize_db: bool = False):
-    """Load the runtime without DDL for status and resume operations.
+def sqlite_busy(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    return (isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)) or (
+        "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()
+    )
 
-    Schema initialization writes SQLite even when tables already exist. Doing
-    this on every 5s status poll contends with YouDub pipeline's real writes.
-    Only creating a new task may initialize the existing schema.
+
+def retry_sqlite_transaction(operation, *args, **kwargs):
+    """Reopen and retry a complete database operation, not a partial write.
+
+    The upstream connection has a 5-second busy timeout; three attempts
+    remain bounded. Non-lock failures are never retried.
     """
+    for attempt in range(3):
+        try:
+            return operation(*args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if not sqlite_busy(exc) or attempt == 2:
+                raise
+            print(f"YouDub SQLite transaction busy retry={attempt+1}", file=sys.stderr, flush=True)
+            time.sleep(0.2 * (2 ** attempt))
+
+
+def load_database(*, initialize_db: bool = False):
+    """Control operations must not import the inference pipeline or TTS."""
+
     if not (RUNTIME / "backend/app/pipeline.py").is_file():
         raise RuntimeError("Run --prepare first")
     Path(os.environ["HF_MODULES_CACHE"]).mkdir(parents=True, mode=0o700, exist_ok=True)
     sys.path.insert(0, str(RUNTIME))
     os.environ.setdefault("WORKFOLDER", str(RUNTIME / "workfolder"))
     os.environ.setdefault("MODEL_CACHE_DIR", str(RUNTIME / "models"))
-    from backend.app import config, database, pipeline
+    from backend.app import config, database
+    config.ensure_runtime_dirs()
+    if initialize_db:
+        retry_sqlite_transaction(database.init_db)
+    return config, database
+
+
+def load_upstream(*, initialize_db: bool = False):
+    config, database = load_database(initialize_db=initialize_db)
+    from backend.app import pipeline
     from voxcpm_batch import install
     install(RUNTIME)
     from moss_tts_batch import install as install_moss
     install_moss(RUNTIME)
-    config.ensure_runtime_dirs()
-    if initialize_db:
-        database.init_db()
     return config, database, pipeline
 
 
@@ -232,7 +260,7 @@ def create(video: Path, srt: Path, *, direction: str = "en-zh",
         raise ValueError("Unsupported YouDub language direction")
     if not video.is_file() or video.stat().st_size < 1024 or not srt.is_file():
         raise ValueError("Missing or empty video/SRT")
-    config, database, _ = load_upstream(initialize_db=True)
+    config, database = load_database(initialize_db=not (RUNTIME / "data/youdub.sqlite").is_file())
     from backend.app.adapters.local_video import uploaded_video_dir
     from backend.app.adapters.local_subtitles import uploaded_subtitle_dir, parse_srt
     from backend.app.youtube import LOCAL_UPLOAD_DIRECTIONS
@@ -240,7 +268,7 @@ def create(video: Path, srt: Path, *, direction: str = "en-zh",
         raise ValueError("Unsupported upstream local direction")
     cues = parse_srt(srt.read_text(encoding="utf-8-sig"))
     task_id = str(uuid.UUID(task_id)) if task_id else str(uuid.uuid4())
-    if database.get_task(task_id):
+    if retry_sqlite_transaction(database.get_task, task_id):
         raise RuntimeError("YouDub task already exists; use --run/--status")
     target_video = uploaded_video_dir(config.WORKFOLDER, task_id) / "source.mp4"
     target_srt = uploaded_subtitle_dir(config.WORKFOLDER, task_id) / "translated.srt"
@@ -258,8 +286,8 @@ def create(video: Path, srt: Path, *, direction: str = "en-zh",
     else:
         marker.unlink(missing_ok=True)
     url = f"local://upload/{task_id}?direction={direction}&filename={quote(video.name)}"
-    database.create_task(url, task_id=task_id, output_mode="both", execution_mode="auto")
-    database.update_task(task_id, title=video.stem)
+    retry_sqlite_transaction(database.create_task, url, task_id=task_id, output_mode="both", execution_mode="auto")
+    retry_sqlite_transaction(database.update_task, task_id, title=video.stem)
     return {"id": task_id, "status": "queued", "segments": len(cues)}
 
 
@@ -300,9 +328,7 @@ def status(task_id: str) -> dict:
                 "SELECT name,status,progress,error_message,last_message,started_at,completed_at FROM task_stages WHERE task_id=? ORDER BY CASE name WHEN 'download' THEN 1 WHEN 'separate' THEN 2 WHEN 'asr' THEN 3 WHEN 'asr_fix' THEN 4 WHEN 'translate' THEN 5 WHEN 'split_audio' THEN 6 WHEN 'tts' THEN 7 WHEN 'merge_audio' THEN 8 WHEN 'merge_video' THEN 9 ELSE 99 END", (task_id,))]
             break
         except sqlite3.OperationalError as exc:
-            code = getattr(exc, "sqlite_errorcode", None)
-            busy = (isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)) or "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()
-            if not busy or attempt == 4:
+            if not sqlite_busy(exc) or attempt == 4:
                 raise
             print(f"YouDub status busy retry={attempt+1}", file=sys.stderr, flush=True)
         finally:
@@ -407,18 +433,18 @@ def run_locked(task_id: str, *, separation_only: bool = False, merge_only: bool 
 
 
 def resume(task_id: str) -> dict:
-    _, database, _ = load_upstream()
+    _, database = load_database()
     prior = status(task_id)
     if prior['status'] != 'failed':
         raise RuntimeError('Only failed YouDub tasks can resume')
     # This is YouDub's own native stage-resume routine: completed stages and
     # valid generated WAVs remain untouched.
-    database.reset_failed_for_resume(str(uuid.UUID(task_id)))
+    retry_sqlite_transaction(database.reset_failed_for_resume, str(uuid.UUID(task_id)))
     return status(task_id)
 
 
 def interrupt(task_id: str) -> dict:
-    _, database, _ = load_upstream()
+    _, database = load_database()
     prior = status(task_id)
     if prior['status'] not in ('running', 'queued'):
         raise RuntimeError('Only unfinished native jobs can be marked interrupted')
@@ -426,11 +452,17 @@ def interrupt(task_id: str) -> dict:
     # only reconciles its native stage DB for upstream resume support.
     task_id = str(uuid.UUID(task_id))
     current = prior.get('current_stage')
-    if current:
-        database.update_stage(task_id, current, status='failed',
-                              error_message='Interrupted by VideoRoll controller')
-    database.update_task(task_id, status='failed',
-                         error_message='Interrupted by VideoRoll controller')
+    def mark_interrupted():
+        # Keep both changes in one transaction and retain completed stages.
+        from contextlib import closing
+        with closing(database.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if current:
+                conn.execute("UPDATE task_stages SET status='failed', error_message=? WHERE task_id=? AND name=? AND status IN ('pending','running')",
+                             ('Interrupted by VideoRoll controller', task_id, current))
+            conn.execute("UPDATE tasks SET status='failed', error_message=? WHERE id=? AND status IN ('running','queued')",
+                         ('Interrupted by VideoRoll controller', task_id))
+    retry_sqlite_transaction(mark_interrupted)
     return status(task_id)
 
 
@@ -454,11 +486,13 @@ def recover(task_id: str) -> dict:
                     if pid < 2 or Path(f"/proc/{pid}").exists():
                         raise RuntimeError("Resident process still exists; recovery deferred")
         prior = status(task_id)
-        if prior["status"] == "running":
-            interrupt(task_id)
-            return resume(task_id)
-        if prior["status"] == "failed":
-            return resume(task_id)
+        if prior["status"] in ("running", "failed"):
+            # The upstream reset handles both failed and running stages in
+            # one transaction. Avoid importing the pipeline twice or writing
+            # a transient failed state before reopening a resumable task.
+            _, database = load_database()
+            retry_sqlite_transaction(database.reset_failed_for_resume, str(uuid.UUID(task_id)))
+            return status(task_id)
         return prior
 
 
@@ -747,4 +781,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except sqlite3.OperationalError as exc:
+        if os.getenv("VIDEOROLL_YOUDUB_STATUS_PROTOCOL") == "2" and sqlite_busy(exc):
+            print("VIDEOROLL_YOUDUB_SQLITE_BUSY", file=sys.stderr, flush=True)
+            raise SystemExit(45) from None
+        raise

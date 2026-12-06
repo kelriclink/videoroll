@@ -44,6 +44,9 @@ fn infrastructure_reason(stage: Stage, err: &AppError) -> Option<&'static str> {
         {
             Some("GPU not ready")
         }
+        AppError::Unavailable(s) if stage == Stage::Dubbing && s == "youdub_sqlite_busy" => {
+            Some("YouDub SQLite busy")
+        }
         AppError::Upstream(e)
             if matches!(stage, Stage::Download | Stage::Subtitle)
                 && (e.is_connect() || e.is_timeout()) =>
@@ -69,6 +72,8 @@ mod heartbeat_tests {
 
     #[test]
     fn infrastructure_classification_is_narrow() {
+        assert_eq!(infrastructure_reason(Stage::Dubbing,&AppError::Unavailable("youdub_sqlite_busy".into())),Some("YouDub SQLite busy"));
+        assert_eq!(infrastructure_reason(Stage::Publish,&AppError::Unavailable("youdub_sqlite_busy".into())),None);
         assert!(
             infrastructure_reason(
                 Stage::Dubbing,
