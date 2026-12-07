@@ -31,6 +31,51 @@ RUNTIME = Path(os.getenv("VIDEOROLL_YOUDUB_RUNTIME", "/DATA/youdub-runtime")).re
 os.environ.setdefault("HF_MODULES_CACHE", str(RUNTIME / ".hf-modules"))
 
 
+class GPUNotReady(RuntimeError):
+    """Transient CUDA device failure; not a model or task failure."""
+
+
+def cuda_device_error(message: object) -> bool:
+    text = str(message)
+    # Legacy upstream persists str(exc) without an error type. Recognize only
+    # its explicit device failure, never a missing CUDA build or model OOM.
+    if " is configured, but CUDA is not available in the current PyTorch runtime." in text:
+        setting = text.split(" is configured", 1)[0]
+        return (setting.startswith(("DEVICE=cuda", "DEMUCS_DEVICE=cuda", "WHISPER_DEVICE=cuda"))
+                and "torch.version.cuda=None" not in text)
+    return text.startswith((
+        "YouDub resident requires a ready CUDA device",
+        "MOSS TTS requires a ready CUDA device",
+        "CUDA initialization: CUDA unknown error",
+        "CUDA driver initialization failed",
+        "CUDA error: initialization error",
+        "CUDA error: unknown error",
+        "CUDA error: system not yet initialized",
+        "No CUDA GPUs are available",
+    ))
+
+
+def require_cuda_compute(torch, device="cuda") -> None:
+    # A CPU-only build is a deployment error, not a transient driver fault.
+    if not torch.version.cuda:
+        raise RuntimeError("YouDub requires a CUDA-enabled PyTorch build")
+    # Use the inference process's own CUDA context, not merely NVML.
+    try:
+        if not torch.cuda.is_available():
+            raise GPUNotReady("CUDA device unavailable")
+        value = torch.ones(1, device=device)
+        if (value + 1).item() != 2:
+            raise GPUNotReady("CUDA compute probe returned an invalid value")
+        torch.cuda.synchronize(device)
+    except RuntimeError as exc:
+        if isinstance(exc, GPUNotReady):
+            raise
+        if cuda_device_error(exc):
+            raise GPUNotReady(str(exc)) from exc
+        # OOM, incompatible kernels and programming errors are not hidden.
+        raise
+
+
 def upstream_version() -> str:
     names = ("backend/app/pipeline.py", "backend/app/adapters/voxcpm.py",
              "backend/app/adapters/demucs.py", "backend/app/adapters/audio.py",
@@ -409,6 +454,15 @@ def run_locked(task_id: str, *, separation_only: bool = False, merge_only: bool 
         for s in current["stages"]
     ):
         raise RuntimeError("Merge phase requires a completed TTS receipt")
+    from backend.app.devices import MANAGED_COMPONENTS, resolve_device
+    cuda_devices = {resolve_device(component).selected for component in MANAGED_COMPONENTS}
+    # CPU-only merge doesn't need to create a second CUDA context while
+    # another task is generating speech.
+    if not merge_only:
+        for device in sorted(cuda_devices):
+            if device == "cuda" or device.startswith("cuda:"):
+                import torch
+                require_cuda_compute(torch, device)
     runner = pipeline.PipelineRunner(str(uuid.UUID(task_id)))
     boundary = "separate" if separation_only else "tts" if parallel_phases() and not merge_only else None
     with active_tts_provider(task_id):
@@ -417,6 +471,8 @@ def run_locked(task_id: str, *, separation_only: bool = False, merge_only: bool 
         else:
             runner.run(stop_after=boundary)
     result = status(task_id)
+    if result["status"] == "failed" and cuda_device_error(result.get("error")):
+        raise GPUNotReady(str(result["error"]))
     if boundary:
         if result["status"] != "paused" or not any(
             s["name"] == boundary and s["status"] in ("succeeded", "skipped")
@@ -516,7 +572,10 @@ def resident_request(command: str, task_id: str | None = None, *, timeout: float
                 raise RuntimeError("Resident VoxCPM2 response exceeded limit")
         result = json.loads(body.decode())
         if not result.get("ok"):
-            raise RuntimeError(str(result.get("error") or "Resident inference failed"))
+            message = str(result.get("error") or "Resident inference failed")
+            if result.get("error_code") == "cuda_gpu_not_ready":
+                raise GPUNotReady(message)
+            raise RuntimeError(message)
         return result.get("result") or {}
 
 
@@ -554,8 +613,7 @@ def serve_resident() -> None:
     idle_released = False
 
     def require_gpu_headroom(provider: str) -> None:
-        if not torch.cuda.is_available():
-            raise RuntimeError("YouDub resident requires a ready CUDA device")
+        require_cuda_compute(torch)
         free_bytes, _ = torch.cuda.mem_get_info()
         minimum_mib = 24_000 if provider == "moss-tts" else 12_000
         if free_bytes < minimum_mib * 1024**2:
@@ -692,6 +750,7 @@ def serve_resident() -> None:
                         (json.dumps({
                             "ok": False,
                             "error": f"{type(exc).__name__}: {exc}",
+                            "error_code": "cuda_gpu_not_ready" if isinstance(exc, GPUNotReady) else None,
                         }) + "\n").encode()
                     )
                 except (BrokenPipeError, ConnectionResetError):
@@ -825,6 +884,13 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
+    except GPUNotReady as exc:
+        if os.getenv("VIDEOROLL_YOUDUB_STATUS_PROTOCOL") == "2":
+            print(json.dumps({"error_code": "cuda_gpu_not_ready", "detail": str(exc)[:1000],
+                              "pid": os.getpid()}),
+                  file=sys.stderr, flush=True)
+            raise SystemExit(46) from None
+        raise
     except sqlite3.OperationalError as exc:
         if os.getenv("VIDEOROLL_YOUDUB_STATUS_PROTOCOL") == "2" and sqlite_busy(exc):
             print("VIDEOROLL_YOUDUB_SQLITE_BUSY", file=sys.stderr, flush=True)

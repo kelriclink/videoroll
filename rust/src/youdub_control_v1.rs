@@ -602,8 +602,36 @@ async fn check_resident_process(runtime: &Path, bridge: &Path) -> AppResult<bool
     }
     Ok(false)
 }
+/// Only classify a dead startup using a receipt for that exact launch and
+/// a structured marker written after its log offset. Old logs cannot make
+/// an unrelated crash look like a transient CUDA fault.
+pub(crate) async fn resident_startup_error(runtime: &Path, bridge: &Path) -> AppResult<Option<AppError>> {
+    if check_resident_process(runtime, bridge).await? { return Ok(None); }
+    let pid = resident_pid(runtime)?;
+    let typed = (|| -> Option<bool> {
+        use std::io::{Read, Seek, SeekFrom};
+        let receipt: Value = serde_json::from_slice(&fs::read(runtime.join("voxcpm-resident.launch.json")).ok()?).ok()?;
+        let pid = pid?;
+        if receipt["pid"].as_u64()? != u64::from(pid) { return None; }
+        let offset = receipt["log_start"].as_u64()?;
+        let mut log = fs::File::open(runtime.join("voxcpm-resident.log")).ok()?;
+        let end = log.metadata().ok()?.len();
+        if end < offset { return None; }
+        log.seek(SeekFrom::Start(offset.max(end.saturating_sub(8192)))).ok()?;
+        let mut bytes = Vec::new();
+        log.take(8192).read_to_end(&mut bytes).ok()?;
+        let tail = String::from_utf8_lossy(&bytes);
+        tracing::warn!(pid, detail=%tail, "YouDub resident startup failed");
+        Some(crate::media::dubbing::typed_cuda_error(&tail, Some(pid)))
+    })().unwrap_or(false);
+    Ok(Some(AppError::Unavailable(if typed {
+        "cuda_gpu_not_ready".into()
+    } else {
+        "YouDub resident exited during startup; see voxcpm-resident.log".into()
+    })))
+}
 fn remove_stale_files(runtime: &Path) -> AppResult<()> {
-    for name in ["voxcpm-resident.pid", "voxcpm-resident.sock"] {
+    for name in ["voxcpm-resident.pid", "voxcpm-resident.sock", "voxcpm-resident.launch.json"] {
         let p = runtime.join(name);
         match fs::remove_file(p) {
             Ok(()) => (),
@@ -712,6 +740,9 @@ pub(crate) async fn start_resident(
                 stop_resident(runtime, &bridge).await?;
                 break;
             }
+            if let Some(error) = resident_startup_error(runtime, &bridge).await? {
+                return Err(error);
+            }
             if tokio::time::Instant::now() >= ready_deadline {
                 return Err(AppError::Unavailable(format!(
                     "YouDub resident process did not become responsive within {ready_seconds} seconds"
@@ -742,6 +773,7 @@ pub(crate) async fn start_resident(
         .create(true)
         .append(true)
         .open(runtime.join("voxcpm-resident.log"))?;
+    let log_start = log.metadata()?.len();
     let mut command = StdCommand::new(python);
     command
         .arg(&bridge)
@@ -751,6 +783,7 @@ pub(crate) async fn start_resident(
         .env("MOSS_TTS_MODEL_DIR", moss_model_path())
         .env("MOSS_TTS_CODEC_DIR", moss_codec_path())
         .env("VIDEOROLL_RESIDENT_TTS_PROVIDER", provider)
+        .env("VIDEOROLL_YOUDUB_STATUS_PROTOCOL", "2")
         .env("VIDEOROLL_YOUDUB_RUNTIME", runtime)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
@@ -773,6 +806,12 @@ pub(crate) async fn start_resident(
         .map_err(|e| AppError::Conflict(format!("failed to start YouDub resident: {e}")))?;
     // Persist ownership before yielding; a canceled HTTP future must not
     // silently orphan an active GPU-resident child without a PID file.
+    if let Err(err) = fs::write(runtime.join("voxcpm-resident.launch.json"),
+        json!({"pid":child.id(),"log_start":log_start}).to_string()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err.into());
+    }
     if let Err(err) = fs::write(
         runtime.join("voxcpm-resident.pid"),
         format!("{}\n", child.id()),
@@ -783,10 +822,10 @@ pub(crate) async fn start_resident(
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
     if let Some(exit) = child.try_wait()? {
+        let error = resident_startup_error(runtime, &bridge).await?.unwrap_or_else(||
+            AppError::Conflict(format!("YouDub resident exited during startup: {exit}")));
         remove_stale_files(runtime)?;
-        return Err(AppError::Conflict(format!(
-            "YouDub resident exited during startup: {exit}"
-        )));
+        return Err(error);
     }
     Ok(true)
 }

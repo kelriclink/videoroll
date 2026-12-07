@@ -1,13 +1,13 @@
 [Unit]
-Description=Initialize NVIDIA device nodes before display manager
-After=systemd-modules-load.service
-Before=display-manager.service videoroll-rust-worker.service videoroll-rust@worker.service
+Description=Repair NVIDIA device nodes and verify CUDA compute
+After=systemd-modules-load.service systemd-udev-trigger.service
+Before=videoroll-rust-worker.service videoroll-rust@worker.service
 
 [Service]
 Type=oneshot
 ExecStart=/bin/sh /usr/local/libexec/videoroll/nvidia-device-preinit.sh
-TimeoutStartSec=240
-RemainAfterExit=yes
+TimeoutStartSec=160
+RemainAfterExit=no
 
 [Install]
 WantedBy=multi-user.target

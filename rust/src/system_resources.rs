@@ -308,6 +308,25 @@ async fn disk_sample(path: &Path) -> Value {
     let bytes=|i:usize|v[i].parse::<u64>().ok().and_then(|n|n.checked_mul(1024));
     json!({"path":path,"total_bytes":bytes(1),"used_bytes":bytes(2),"available_bytes":bytes(3),"percent":v[4].trim_end_matches('%').parse::<u32>().ok()})
 }
+async fn cuda_readiness() -> Value {
+    // Root-owned atomic status produced by the optional GPU repair service.
+    let Ok(raw) = fs::read_to_string("/run/videoroll-gpu-readiness.json").await else {
+        return json!({"ready":null,"reason":"probe_not_available"});
+    };
+    if raw.len() > 4096 { return json!({"ready":null,"reason":"invalid_probe"}); }
+    let Ok(mut value) = serde_json::from_str::<Value>(&raw) else {
+        return json!({"ready":null,"reason":"invalid_probe"});
+    };
+    let Some(sampled) = value["sampled_at_unix"].as_i64() else {
+        return json!({"ready":null,"reason":"invalid_probe"});
+    };
+    let age = chrono::Utc::now().timestamp().saturating_sub(sampled);
+    if !(0..=300).contains(&age) {
+        value["ready"] = Value::Null;
+        value["reason"] = json!("probe_stale");
+    }
+    value
+}
 async fn sample_uncached(device: Option<&str>, storage: &Path) -> AppResult<Value> {
     let (cpu, gpu, nvidia, root_disk, media_disk) = tokio::join!(cpu_sample(), async {
         match device {
@@ -346,6 +365,7 @@ async fn sample_uncached(device: Option<&str>, storage: &Path) -> AppResult<Valu
         "cgroup_memory":cgroup_memory().await,
         "intel_gpu":gpu,
         "nvidia_gpu":nvidia,
+        "cuda_readiness":cuda_readiness().await,
         "disks":[root_disk,media_disk],
     }))
 }

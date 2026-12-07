@@ -312,6 +312,13 @@ fn missing_task(error: &AppError) -> bool {
     // treat SQLite busy, transport, permission or malformed JSON as absent.
     matches!(error,AppError::NotFound(message) if message=="YouDub task absent")
 }
+pub(crate) fn typed_cuda_error(tail: &str, pid: Option<u32>) -> bool {
+    tail.lines().rev().take(8).any(|line| {
+        serde_json::from_str::<Value>(line).ok().is_some_and(|v|
+            v["error_code"] == "cuda_gpu_not_ready" &&
+            pid.is_none_or(|p| v["pid"].as_u64() == Some(u64::from(p))))
+    })
+}
 pub(crate) async fn command(config: &Config, runtime: &Path, args: &[&str]) -> AppResult<Value> {
     let python = config
         .youdub_python
@@ -337,6 +344,10 @@ pub(crate) async fn command(config: &Config, runtime: &Path, args: &[&str]) -> A
             && error.trim() == "VIDEOROLL_YOUDUB_TASK_NOT_FOUND"
         {
             return Err(AppError::NotFound("YouDub task absent".into()));
+        }
+        if result.status.code() == Some(46) && typed_cuda_error(&error, None) {
+            tracing::warn!(detail=%error.chars().take(1000).collect::<String>(), "YouDub CUDA temporarily unavailable");
+            return Err(AppError::Unavailable("cuda_gpu_not_ready".into()));
         }
         if result.status.code() == Some(45)
             && error.lines().last() == Some("VIDEOROLL_YOUDUB_SQLITE_BUSY") {
@@ -783,6 +794,9 @@ async fn run_monitored_phase(
             if crate::youdub_control_v1::resident_ready_for_provider(runtime, &provider).await {
                 break;
             }
+            if let Some(error) = crate::youdub_control_v1::resident_startup_error(runtime, bridge).await? {
+                return Err(error);
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(AppError::Unavailable(
                     "YouDub resident startup timeout".into(),
@@ -867,8 +881,31 @@ async fn run_monitored_phase(
         }
     };
     if !exit.success() {
+        // The child writes stdout/stderr to an owned anonymous file. Read
+        // only a bounded tail after it exits, never an unbounded inference log.
+        use std::io::{Read, Seek, SeekFrom};
+        let mut log = log;
+        let mut bytes = Vec::new();
+        let end = log.metadata()?.len();
+        log.seek(SeekFrom::Start(end.saturating_sub(8192)))?;
+        log.take(8192).read_to_end(&mut bytes)?;
+        let tail = String::from_utf8_lossy(&bytes);
+        let typed_gpu = exit.code() == Some(46) && typed_cuda_error(&tail, None);
+        if typed_gpu {
+            tracing::warn!(job_id=%job.id,native_id=%id,detail=%tail,"YouDub CUDA temporarily unavailable");
+            return Err(AppError::Unavailable("cuda_gpu_not_ready".into()));
+        }
+        if exit.code() == Some(45) && tail.lines().last() == Some("VIDEOROLL_YOUDUB_SQLITE_BUSY") {
+            return Err(AppError::Unavailable("youdub_sqlite_busy".into()));
+        }
+        tracing::error!(job_id=%job.id,native_id=%id,detail=%tail,"YouDub runner failed");
+        // A full traceback includes task-specific paths and would defeat
+        // the existing repeated-error fingerprint. Keep it in the journal;
+        // use the final exception line as the business error.
+        let detail: String = tail.lines().rev().find(|s| !s.trim().is_empty())
+            .unwrap_or("no child diagnostics").chars().take(500).collect();
         return Err(AppError::Unavailable(format!(
-            "YouDub runner exited with {exit}"
+            "YouDub runner exited with {exit}: {detail}"
         )));
     }
     if let Some(guard) = resident_guard.as_mut() {
@@ -2255,6 +2292,15 @@ pub async fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_cuda_error_requires_structured_marker_and_matching_pid() {
+        let marker = "noise\n{\"error_code\":\"cuda_gpu_not_ready\",\"pid\":42,\"detail\":\"device unavailable\"}\n";
+        assert!(typed_cuda_error(marker, None));
+        assert!(typed_cuda_error(marker, Some(42)));
+        assert!(!typed_cuda_error(marker, Some(43)));
+        assert!(!typed_cuda_error("RuntimeError: cuda_gpu_not_ready", None));
+        assert!(!typed_cuda_error("{\"error_code\":\"cuda_oom\"}", None));
+    }
     #[test]
     fn echo_model_selection_is_persistent_and_fails_closed() {
         let temp = tempfile::tempdir().unwrap();

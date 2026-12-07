@@ -33,7 +33,7 @@ fn infrastructure_reason(stage: Stage, err: &AppError) -> Option<&'static str> {
         return None;
     }
     match err {
-        AppError::Unavailable(s) if stage == Stage::Subtitle && s == "cuda_gpu_not_ready" => {
+        AppError::Unavailable(s) if matches!(stage, Stage::Subtitle | Stage::Dubbing) && s == "cuda_gpu_not_ready" => {
             Some("GPU not ready")
         }
         AppError::Conflict(s)
@@ -98,6 +98,7 @@ mod heartbeat_tests {
             Some("GPU not ready")
         );
         for message in [
+            "cuda_gpu_not_ready",
             "GPU phase admission probe failed",
             "GPU phase admission probe timed out",
             "YouDub resident startup timeout",

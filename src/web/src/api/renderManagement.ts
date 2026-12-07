@@ -38,6 +38,7 @@ export type ResourceSnapshot = {
   memory: { total_bytes: number; used_bytes: number; available_bytes: number; percent?: number | null };
   intel_gpu?: { available: boolean; model_name?: string | null; usage_percent?: number | null; render_device?: string; driver?: string; engines?: {name:string;percent:number}[]; detail?: string } | null;
   nvidia_gpu?: { devices: { index:number; name:string; total_mib:number|null; used_mib:number|null; free_mib:number|null; percent:number|null; temperature_c:number|null; power_w:number|null }[]; processes: {pid:number;used_mib:number;role:string}[] } | null;
+  cuda_readiness?: {ready:boolean|null;reason:string;sampled_at_unix?:number} | null;
   disks?: ({path:string;total_bytes:number|null;used_bytes:number|null;available_bytes:number|null;percent:number|null}|null)[];
 };
 export type OverviewJob = {

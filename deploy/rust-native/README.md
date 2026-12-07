@@ -138,12 +138,22 @@ NVIDIA 主机使用 `nvidia-device-preinit.sh` 和
 `systemd/nvidia-device-preinit.service`。将脚本安装到
 `/usr/local/libexec/videoroll/nvidia-device-preinit.sh`（0755），unit 安装到
 `/etc/systemd/system/nvidia-device-preinit.service`（0644），执行 daemon-reload
-并 enable。初始化显式加载 UVM，循环创建并检查设备节点与 NVML 查询，
-不重置 GPU；启动顺序位于显示管理器及 Rust Worker 前。非 NVIDIA 主机不安装此可选 unit。
-CUDA ASR 在有语音的窗口内、GPU 锁前后进行就绪检测，设备暂不可用或显存
-暂不足时返回 `cuda_gpu_not_ready`。Rust 保留任务与已有断点、退还该次
+并 enable。同时安装 `systemd/nvidia-device-preinit.timer` 到
+`/etc/systemd/system/`，enable --now 该 timer，启动失败后也会每 60 秒重试。
+初始化只补建缺失的计算设备节点（UVM major 从 /proc/devices 获取），不重置、
+卸载驱动或覆盖已有节点；启动顺序位于 Rust Worker 前，不阻塞显示管理器。
+以 videoroll 服务用户运行实际 PyTorch 张量计算，默认使用
+`/DATA/youdub-runtime/venv/bin/python`；其他部署通过 systemd drop-in 的
+`VIDEOROLL_GPU_PROBE_PYTHON`、`VIDEOROLL_GPU_PROBE_USER` 覆盖。
+GPU 有活动计算进程时不额外创建 CUDA context；保留最近实际探测时间，
+超过 5 分钟显示未知。探测结果原子写入 /run/videoroll-gpu-readiness.json。
+非 NVIDIA 主机不安装此可选 service/timer。
+CUDA ASR 在有语音的窗口内、GPU 锁前后进行就绪检测。YouDub 在推理进程内
+执行张量计算，结构化 CUDA 暂不可用错误经专用退出码 46 返回 Rust；常驻
+启动错误绑定本次 PID 及日志偏移。Rust 保留任务与已有断点、退还该次
 领取的尝试计数，延迟 60 秒重新调度，不累计全局同类错误暂停样本。
-其他模型错误仍按原重试和自动暂停策略处理。
+其他模型错误仍按原重试和自动暂停策略处理，子进程退出时保留有限日志尾部。
+已经手动暂停或已触发旧版全局熔断的队列仍须操作员明确恢复。
 
 ## 验证
 

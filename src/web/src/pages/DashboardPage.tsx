@@ -220,6 +220,11 @@ export default function DashboardPage() {
       </Section>
       <Section>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2"><div><div className="text-sm font-semibold">本机资源与模型运行</div><div className="mt-1 text-xs text-slate-500">{resources?"采样 "+formatDate(resources.sampled_at):"采样未就绪"} · GPU 数据来源为驱动</div></div><Link to="/render" className="text-xs text-sky-600 dark:text-sky-300">渲染节点 →</Link></div>
+        {resources?.cuda_readiness && <div className="mb-3 rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
+          <span className="font-medium">CUDA 计算就绪：{resources.cuda_readiness.ready===true?"正常":resources.cuda_readiness.ready===false?"异常，等待自动恢复":"未知"}</span>
+          <span className="ml-2 text-slate-500">{({cuda_compute_ok:"实际张量计算通过",cuda_compute_failed:"张量计算失败",device_nodes_missing:"NVIDIA 设备节点缺失",nvml_unavailable:"驱动查询失败",probe_runtime_missing:"探测运行环境缺失",probe_not_available:"未安装或未运行探测服务",probe_stale:"探测已过期（可能正在计算）",invalid_probe:"探测记录无效"} as Record<string,string>)[resources.cuda_readiness.reason]??resources.cuda_readiness.reason}</span>
+          {resources.cuda_readiness.sampled_at_unix&&<span className="ml-2 text-slate-500">最近探测：{formatDate(new Date(resources.cuda_readiness.sampled_at_unix*1000).toISOString())}</span>}
+        </div>}
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           <Meter label="CPU" percent={resources?.cpu.percent} detail={resources?resources.cpu.cores+" 逻辑核心":"不可用"}/>
           <Meter label="系统内存" percent={resources?.memory.percent} detail={resources?formatBytes(resources.memory.used_bytes)+" / "+formatBytes(resources.memory.total_bytes):"不可用"}/>
