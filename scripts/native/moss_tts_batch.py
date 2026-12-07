@@ -686,7 +686,16 @@ def _batch_feature(rows):
     return _PROCESSOR([[message] for message in messages], mode="generation")
 
 
-def _attempt_generate(rows):
+def _generation_seed(rows, attempt: int = 0) -> int:
+    """Return a stable but distinct seed for each isolated retry attempt."""
+    row_seed = sum(
+        (position + 1) * int(row["index"])
+        for position, row in enumerate(rows)
+    )
+    return (42 + row_seed * 1009 + max(0, int(attempt)) * 1_000_003) % (2**31 - 1)
+
+
+def _attempt_generate(rows, *, attempt: int = 0):
     import torch
     feature = ids = mask = output = None
     try:
@@ -699,20 +708,25 @@ def _attempt_generate(rows):
         )
         torch.cuda.synchronize()
         started = time.monotonic()
-        torch.manual_seed(42 + rows[0]["index"])
-        with torch.inference_mode(), _stable_attention():
-            output = _MODEL.generate(
-                input_ids=ids,
-                attention_mask=mask,
-                max_new_tokens=max_tokens,
-                text_temperature=1.5,
-                text_top_p=1.0,
-                text_top_k=50,
-                audio_temperature=1.7,
-                audio_top_p=0.8,
-                audio_top_k=25,
-                audio_repetition_penalty=1.0,
-            )
+        seed = _generation_seed(rows, attempt)
+        # Isolate sampling state: retries differ, but do not perturb other
+        # CUDA/CPU inference users sharing this long-lived worker process.
+        devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(seed)
+            with torch.inference_mode(), _stable_attention():
+                output = _MODEL.generate(
+                    input_ids=ids,
+                    attention_mask=mask,
+                    max_new_tokens=max_tokens,
+                    text_temperature=1.5,
+                    text_top_p=1.0,
+                    text_top_k=50,
+                    audio_temperature=1.7,
+                    audio_top_p=0.8,
+                    audio_top_k=25,
+                    audio_repetition_penalty=1.0,
+                )
         torch.cuda.synchronize()
         elapsed = time.monotonic() - started
         if len(output) != len(rows):
@@ -724,8 +738,8 @@ def _attempt_generate(rows):
             for start_length, token_ids in output
         ]
         print(
-            f"VideoRoll MOSS batch={len(rows)} elapsed={elapsed:.3f}s "
-            f"tokens={[tuple(tokens.shape) for _, tokens in packed]}",
+            f"VideoRoll MOSS batch={len(rows)} attempt={attempt + 1} seed={seed} "
+            f"elapsed={elapsed:.3f}s tokens={[tuple(tokens.shape) for _, tokens in packed]}",
             flush=True,
         )
         return "ok", packed
@@ -822,7 +836,7 @@ def _retry_single(row, progress):
     sample_rate = int(_PROCESSOR.model_config.sampling_rate)
     last_error = "unknown generation failure"
     for attempt in range(3):
-        result, value = _attempt_generate([row])
+        result, value = _attempt_generate([row], attempt=attempt)
         if result == "ok":
             try:
                 waveform = _decode_batch(value)[0]

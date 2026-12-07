@@ -104,6 +104,7 @@ def recognize_speech(vocals_file: Path, session: Path, language: str) -> Path:
         str(vocals_file),
         language=language,
         word_timestamps=True,
+        condition_on_previous_text=False,
         verbose=False,
     )
 

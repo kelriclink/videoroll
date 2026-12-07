@@ -118,6 +118,46 @@ class MossBatchTests(unittest.TestCase):
         self.assertEqual(len(MOSS._REFERENCE_CACHE), 1)
         self.assertEqual(int(MOSS._REFERENCE_CACHE["ref-a"][0, 0]), 2)
 
+    def test_retry_single_uses_three_distinct_seed_attempts(self):
+        attempts = []
+        saved = []
+        old_processor = MOSS._PROCESSOR
+        try:
+            MOSS._PROCESSOR = SimpleNamespace(
+                model_config=SimpleNamespace(sampling_rate=24000)
+            )
+
+            def attempt(rows, *, attempt=0):
+                attempts.append(attempt)
+                if attempt < 2:
+                    return "error", "synthetic retryable generation error"
+                return "ok", [(0, torch.tensor([[1, 2]], dtype=torch.long))]
+
+            def decode(packed):
+                return [np.ones(240, dtype=np.float32)]
+
+            def save(path, waveform, sample_rate):
+                saved.append((path.name, sample_rate, len(waveform)))
+
+            row = {"index": 7, "expected_frames": 64, "text_tokens": 12}
+            progress = {
+                "path": lambda index: Path(f"{index:04d}.wav"),
+                "total": 1,
+                "completed": 0,
+                "callback": None,
+            }
+            with patch.object(MOSS, "_attempt_generate", side_effect=attempt), \
+                 patch.object(MOSS, "_decode_batch", side_effect=decode), \
+                 patch.object(MOSS, "_save_audio", side_effect=save), \
+                 patch.object(torch.cuda, "empty_cache"):
+                MOSS._retry_single(row, progress)
+            self.assertEqual(attempts, [0, 1, 2])
+            self.assertEqual(len({MOSS._generation_seed([row], n) for n in attempts}), 3)
+            self.assertEqual(progress["completed"], 1)
+            self.assertEqual(saved, [("0007.wav", 24000, 240)])
+        finally:
+            MOSS._PROCESSOR = old_processor
+
     def test_oom_batch_recursively_splits_and_commits_each_clip(self):
         saved = []
         old_attempt = MOSS._attempt_generate

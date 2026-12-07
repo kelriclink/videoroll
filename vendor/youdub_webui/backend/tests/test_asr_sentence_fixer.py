@@ -74,12 +74,120 @@ def test_fix_asr_sentences_raises_when_empty(tmp_path):
         asr_sentence_fixer.fix_asr_sentences(asr_file, session)
 
 
-def test_fix_asr_sentences_reuses_cache(tmp_path):
+def test_fix_asr_sentences_resegments_word_timed_sentences(tmp_path):
+    utterance = {
+        "text": "Hello world. How are you?",
+        "start_time": 100,
+        "end_time": 1800,
+        "words": [
+            {"text": " Hello", "start_time": 100, "end_time": 300},
+            {"text": " world.", "start_time": 300, "end_time": 600},
+            {"text": " How", "start_time": 900, "end_time": 1100},
+            {"text": " are", "start_time": 1100, "end_time": 1300},
+            {"text": " you?", "start_time": 1300, "end_time": 1600},
+        ],
+    }
+    asr_file, session = _write_asr(
+        tmp_path, [utterance], duration=2000, text=utterance["text"]
+    )
+
+    fixed = asr_sentence_fixer.fix_asr_sentences(
+        asr_file, session, start_pad=0, end_pad=0, language="en"
+    )
+    out = json.loads(fixed.read_text(encoding="utf-8"))["result"]["utterances"]
+
+    assert [item["text"] for item in out] == ["Hello world.", "How are you?"]
+    assert [item["start_time"] for item in out] == [100, 900]
+    assert [item["end_time"] for item in out] == [600, 1600]
+    assert all(item["words"] for item in out)
+
+
+def test_fix_asr_sentences_splits_long_cjk_only_at_word_boundaries(tmp_path):
+    text = "中" * 230
+    words = [
+        {"text": "中", "start_time": index * 100, "end_time": (index + 1) * 100}
+        for index in range(230)
+    ]
+    utterance = {
+        "text": text, "start_time": 0, "end_time": 23000, "words": words,
+    }
+    asr_file, session = _write_asr(
+        tmp_path, [utterance], duration=23000, text=text
+    )
+
+    fixed = asr_sentence_fixer.fix_asr_sentences(
+        asr_file, session, start_pad=0, end_pad=0, language="zh"
+    )
+    out = json.loads(fixed.read_text(encoding="utf-8"))["result"]["utterances"]
+
+    assert [len(item["text"]) for item in out] == [220, 10]
+    assert [item["start_time"] for item in out] == [0, 22000]
+    assert [item["end_time"] for item in out] == [22000, 23000]
+
+
+def test_fix_asr_sentences_does_not_split_common_abbreviations(tmp_path):
+    utterance = {
+        "text": "Dr. Smith arrived. Go now.",
+        "start_time": 100,
+        "end_time": 1800,
+        "words": [
+            {"text": " Dr.", "start_time": 100, "end_time": 250},
+            {"text": " Smith", "start_time": 250, "end_time": 500},
+            {"text": " arrived.", "start_time": 500, "end_time": 900},
+            {"text": " Go", "start_time": 1200, "end_time": 1400},
+            {"text": " now.", "start_time": 1400, "end_time": 1600},
+        ],
+    }
+    asr_file, session = _write_asr(
+        tmp_path, [utterance], duration=2000, text=utterance["text"]
+    )
+
+    fixed = asr_sentence_fixer.fix_asr_sentences(
+        asr_file, session, start_pad=0, end_pad=0, language="en"
+    )
+    out = json.loads(fixed.read_text(encoding="utf-8"))["result"]["utterances"]
+
+    assert [item["text"] for item in out] == ["Dr. Smith arrived.", "Go now."]
+
+
+def test_fix_asr_sentences_falls_back_when_word_text_does_not_match(tmp_path):
+    utterance = {
+        "text": "Whisper segment", "start_time": 100, "end_time": 500,
+        "words": [{"text": " other", "start_time": 100, "end_time": 500}],
+    }
+    asr_file, session = _write_asr(
+        tmp_path, [utterance], duration=1000, text="Whisper segment"
+    )
+
+    fixed = asr_sentence_fixer.fix_asr_sentences(
+        asr_file, session, start_pad=0, end_pad=0
+    )
+    out = json.loads(fixed.read_text(encoding="utf-8"))["result"]["utterances"]
+    assert [item["text"] for item in out] == ["Whisper segment"]
+
+
+def test_fix_asr_sentences_reuses_versioned_cache(tmp_path):
     utts = [_utt("hi", 0, 500)]
     asr_file, session = _write_asr(tmp_path, utts)
 
     first = asr_sentence_fixer.fix_asr_sentences(asr_file, session)
-    first.write_text('{"already": true}', encoding="utf-8")
+    first.write_text(
+        json.dumps({"asr_resegment_version": 2, "already": True}),
+        encoding="utf-8",
+    )
     second = asr_sentence_fixer.fix_asr_sentences(asr_file, session)
 
-    assert json.loads(second.read_text(encoding="utf-8")) == {"already": True}
+    assert json.loads(second.read_text(encoding="utf-8")) == {
+        "asr_resegment_version": 2, "already": True
+    }
+
+
+def test_fix_asr_sentences_invalidates_pre_resegment_cache(tmp_path):
+    utts = [_utt("hi", 0, 500)]
+    asr_file, session = _write_asr(tmp_path, utts)
+
+    first = asr_sentence_fixer.fix_asr_sentences(asr_file, session)
+    first.write_text('{"old_cache": true}', encoding="utf-8")
+    second = asr_sentence_fixer.fix_asr_sentences(asr_file, session)
+
+    assert json.loads(second.read_text(encoding="utf-8"))["asr_resegment_version"] == 2

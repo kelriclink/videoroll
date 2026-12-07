@@ -60,19 +60,65 @@ def _resample(y: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
     return librosa.resample(y, orig_sr=source_rate, target_sr=target_rate)
 
 
+MIN_INTER_SENTENCE_GAP_MS = 50
+MAX_CUMULATIVE_DRIFT_MS = 500
+
+
 def _base_speed_factor(translation: list[dict], tts_files: list[Path]) -> float:
     cur_total = 0.0
     des_total = 0.0
-    for segment, tts_file in zip(translation, tts_files):
+    for index, (segment, tts_file) in enumerate(zip(translation, tts_files)):
         if is_original_audio(segment):
             continue
-        dur, _ = _audio_duration(tts_file)
-        cur_total += dur
-        des_total += max(0.0, (segment["end_time"] - segment["start_time"]) / 1000.0)
+        duration, _ = _audio_duration(tts_file)
+        start_ms = max(0.0, float(segment["start_time"]))
+        end_ms = max(start_ms, float(segment["end_time"]))
+        if index + 1 < len(translation):
+            next_start_ms = float(translation[index + 1]["start_time"])
+            if next_start_ms > start_ms:
+                end_ms = min(end_ms, next_start_ms)
+        cur_total += duration
+        des_total += max(0.0, (end_ms - start_ms) / 1000.0)
     if cur_total <= 0:
         return 1.0
     factor = des_total / cur_total * BASE_FACTOR_SAFETY
     return max(min(factor, BASE_FACTOR_MAX), BASE_FACTOR_MIN)
+
+
+def _alignment_target_end_ms(
+    translation: list[dict],
+    index: int,
+    duration: float,
+    base: float,
+    real_start_ms: float | None = None,
+) -> float:
+    """Use inter-sentence gaps first and cap accumulated start drift at 500 ms."""
+    segment = translation[index]
+    start_ms = max(0.0, float(segment["start_time"]))
+    end_ms = max(start_ms, float(segment["end_time"]))
+    if is_original_audio(segment):
+        return end_ms
+    if index + 1 >= len(translation):
+        # A delayed final cue gets the same amount of tail room as its current
+        # start offset; an on-time final cue does not lengthen the video.
+        drift_ms = max(0.0, float(real_start_ms or start_ms) - start_ms)
+        return end_ms + min(MAX_CUMULATIVE_DRIFT_MS, drift_ms)
+
+    next_start_ms = float(translation[index + 1]["start_time"])
+    if next_start_ms <= start_ms:
+        raise ValueError(
+            f"Non-monotonic subtitle timeline at segment {index + 1}: "
+            f"next start {next_start_ms} ms is not after {start_ms} ms"
+        )
+
+    # Keep the global/base speed target where possible. Existing sentence gaps
+    # are consumed before allowing the next cue to move; the absolute end cap
+    # prevents repeated overruns from accumulating across a long video.
+    natural_end_ms = start_ms + max(0.0, duration * base) * 1000.0
+    max_end_ms = next_start_ms + MAX_CUMULATIVE_DRIFT_MS
+    if next_start_ms > end_ms:
+        max_end_ms -= MIN_INTER_SENTENCE_GAP_MS
+    return min(max(end_ms, natural_end_ms), max_end_ms)
 
 
 def _stretch_segment(audio_file: Path, ratio: float, target_sec: float, cache_dir: Path) -> tuple[np.ndarray, int]:
@@ -132,13 +178,21 @@ def _alignment_workers() -> int:
         return 4
 
 
-def _request(segment, duration, base, real_start_ms, sample_rate):
+def _request(
+    segment, duration, base, real_start_ms, sample_rate, target_end_ms=None
+):
+    end_ms = float(
+        segment["end_time"] if target_end_ms is None else target_end_ms
+    )
+    desired_sec = max(0.0, (end_ms - float(real_start_ms)) / 1000.0)
     if is_original_audio(segment):
-        return ("original", max(0, int(round(
-            (segment["end_time"] - segment["start_time"]) * sample_rate / 1000
-        ))), None)
-    speed = base * _local_factor(duration, base, (segment["end_time"] - real_start_ms) / 1000)
-    return ("tts", speed, duration * speed)
+        return (
+            "original",
+            max(0, int(round(duration * sample_rate))),
+            None,
+        )
+    speed = base * _local_factor(duration, base, desired_sec)
+    return ("tts", speed, desired_sec)
 
 
 def _cached_segment(path, source_hash, request, sample_rate, cache_dir, signature):
@@ -164,6 +218,10 @@ def _cached_segment(path, source_hash, request, sample_rate, cache_dir, signatur
         else:
             y, rate = _stretch_segment(path, request[1], request[2], tmp)
             y = _resample(y, rate, sample_rate)
+            # Stretch backends can return slightly longer output (or skip the
+            # no-op ratio branch); enforce the requested frame budget here.
+            target_frames = max(0, int(round(request[2] * sample_rate)))
+            y = y[:target_frames]
         y = np.asarray(y, dtype=np.float32)
         if y.ndim != 1 or not np.isfinite(y).all():
             raise ValueError(f"Invalid aligned samples: {path.name}")
@@ -199,7 +257,7 @@ def merge_tts_audio(translation_file: Path, tts_dir: Path, session: Path, progre
     _, sample_rate = _audio_duration(tts_files[0])
     base = _base_speed_factor(translation, tts_files)
     durations = [_audio_duration(p)[0] for p in tts_files]
-    signature = ["alignment-v2", _version("audiostretchy"), _version("librosa"), _version("soundfile")]
+    signature = ["alignment-v3-gap-budget", _version("audiostretchy"), _version("librosa"), _version("soundfile")]
     workers = _alignment_workers()
     # Use RF64 for potentially large files, retaining WAV for normal clips.
     estimated = max(float(s["end_time"]) for s in translation)/1000 + sum(durations)*1.32
@@ -210,6 +268,8 @@ def merge_tts_audio(translation_file: Path, tts_dir: Path, session: Path, progre
     pending_timings.unlink(missing_ok=True)
     count = len(translation)
     cursor = hits = predictions = misses = 0
+    max_start_drift_ms = window_extension_ms = 0.0
+    drifted_segments = 0
     silence = np.zeros(65536, dtype=np.float32)
     def notify(done):
         if progress_callback:
@@ -227,20 +287,50 @@ def merge_tts_audio(translation_file: Path, tts_dir: Path, session: Path, progre
                 hashes = list(pool.map(_digest, tts_files[start:end]))
                 futures = []
                 for j in range(start, end):
-                    request = _request(translation[j], durations[j], base, float(translation[j]["start_time"]), sample_rate)
+                    target_end_ms = _alignment_target_end_ms(
+                        translation, j, durations[j], base
+                    )
+                    request = _request(
+                        translation[j], durations[j], base,
+                        float(translation[j]["start_time"]), sample_rate,
+                        target_end_ms,
+                    )
                     future = pool.submit(_cached_segment, tts_files[j], hashes[j-start], request, sample_rate, cache_dir, signature)
                     futures.append((request, future))
                 for j, (predicted, future) in enumerate(futures, start):
                     segment = translation[j]
-                    last_end_ms = cursor / sample_rate * 1000.0
-                    real_start_ms = max(float(segment["start_time"]), last_end_ms)
-                    gap = int((real_start_ms-last_end_ms)/1000.0*sample_rate)
+                    scheduled_start_ms = max(0.0, float(segment["start_time"]))
+                    scheduled_start_frame = max(
+                        0, int(round(scheduled_start_ms * sample_rate / 1000.0))
+                    )
+                    real_start_frame = max(scheduled_start_frame, cursor)
+                    real_start_ms = real_start_frame * 1000.0 / sample_rate
+                    drift_ms = max(
+                        0.0,
+                        (real_start_frame - scheduled_start_frame)
+                        * 1000.0 / sample_rate,
+                    )
+                    max_start_drift_ms = max(max_start_drift_ms, drift_ms)
+                    if drift_ms > MIN_INTER_SENTENCE_GAP_MS:
+                        drifted_segments += 1
+
+                    gap = max(0, scheduled_start_frame - cursor)
                     while gap > 0:
                         n = min(gap, len(silence))
                         writer.write(silence[:n])
                         cursor += n
                         gap -= n
-                    actual = _request(segment, durations[j], base, real_start_ms, sample_rate)
+
+                    target_end_ms = _alignment_target_end_ms(
+                        translation, j, durations[j], base, real_start_ms
+                    )
+                    window_extension_ms += max(
+                        0.0, target_end_ms - float(segment["end_time"])
+                    )
+                    actual = _request(
+                        segment, durations[j], base, real_start_ms,
+                        sample_rate, target_end_ms,
+                    )
                     if actual == predicted:
                         y, hit = future.result()
                         predictions += 1
@@ -258,11 +348,11 @@ def merge_tts_audio(translation_file: Path, tts_dir: Path, session: Path, progre
                     hits += int(hit)
                     writer.write(y)
                     cursor += len(y)
-                    real_end_ms = real_start_ms + len(y)/sample_rate*1000.0
-                    if not is_original_audio(segment):
-                        real_end_ms = max(real_end_ms, float(segment["end_time"]))
-                    segment["actual_start_time"] = int(real_start_ms)
-                    segment["actual_end_time"] = int(real_end_ms)
+                    real_end_ms = real_start_ms + len(y) / sample_rate * 1000.0
+                    segment["actual_start_time"] = int(round(real_start_ms))
+                    # Report the actual voice interval, not the subtitle window
+                    # or trailing silence reserved before the next sentence.
+                    segment["actual_end_time"] = int(round(real_end_ms))
                     notify(j+1)
         _sync(pending_audio)
         pending_timings.write_text(json.dumps({"translation":translation}, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -273,7 +363,13 @@ def merge_tts_audio(translation_file: Path, tts_dir: Path, session: Path, progre
         _sync_dir(timings_file.parent)
         if progress_callback:
             progress_callback(100, f"Aligned {count}/{count} clips (cache hits {hits})")
-        print(f"VideoRoll alignment clips={count} frames={cursor} cache_hits={hits} parallel_matches={predictions} recomputed={misses} workers={workers}", flush=True)
+        print(
+            f"VideoRoll alignment clips={count} frames={cursor} cache_hits={hits} "
+            f"parallel_matches={predictions} recomputed={misses} workers={workers} "
+            f"window_extension_ms={window_extension_ms:.1f} max_start_drift_ms={max_start_drift_ms:.1f} "
+            f"drifted_segments={drifted_segments}",
+            flush=True,
+        )
         return dubbing_file, timings_file
     finally:
         pending_audio.unlink(missing_ok=True)

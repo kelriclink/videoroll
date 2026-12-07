@@ -76,6 +76,7 @@ def test_recognize_speech_passes_japanese_language_to_whisper(monkeypatch, tmp_p
             "path": str(vocals),
             "language": "ja",
             "word_timestamps": True,
+            "condition_on_previous_text": False,
             "verbose": False,
         }
     ]

@@ -15,28 +15,32 @@ from backend.app.audio_mode import is_original_audio
 
 
 def reference(segments, paths, cache):
-    """Previous sequential algorithm, used only for small test fixtures."""
+    """Small sequential reference for the bounded-gap alignment policy."""
     import copy
     rows=copy.deepcopy(segments)
     sample_rate=audio._audio_duration(paths[0])[1]
+    durations=[audio._audio_duration(path)[0] for path in paths]
     base=audio._base_speed_factor(rows,paths)
     final=np.zeros(0,dtype=np.float32)
-    for s,p in zip(rows,paths):
-        last=len(final)/sample_rate*1000
-        start=max(float(s["start_time"]),last)
-        final=np.concatenate([final,audio._silence((start-last)/1000,sample_rate)])
+    for index,(s,p) in enumerate(zip(rows,paths)):
+        cursor=len(final)
+        scheduled=max(0,int(round(float(s["start_time"])*sample_rate/1000)))
+        start_frame=max(cursor,scheduled)
+        start=start_frame*1000/sample_rate
+        if scheduled>cursor:
+            final=np.concatenate([final,audio._silence((scheduled-cursor)/sample_rate,sample_rate)])
+        target_end=audio._alignment_target_end_ms(rows,index,durations[index],base,start)
+        desired=max(0.0,(target_end-start)/1000)
         if is_original_audio(s):
             y,r=audio._load_audio(p)
-            y=audio._resample(y,r,sample_rate)[:max(0,int(round((s["end_time"]-s["start_time"])*sample_rate/1000)))]
-            end=start+len(y)/sample_rate*1000
+            y=audio._resample(y,r,sample_rate)[:max(0,int(round(durations[index]*sample_rate)))]
         else:
-            duration,_=audio._audio_duration(p)
-            ratio=base*audio._local_factor(duration,base,(s["end_time"]-start)/1000)
-            y,r=audio._stretch_segment(p,ratio,duration*ratio,cache)
-            y=audio._resample(y,r,sample_rate)
-            end=max(start+len(y)/sample_rate*1000,float(s["end_time"]))
+            ratio=base*audio._local_factor(durations[index],base,desired)
+            y,r=audio._stretch_segment(p,ratio,desired,cache)
+            y=audio._resample(y,r,sample_rate)[:max(0,int(round(desired*sample_rate)))]
+        end=start+len(y)/sample_rate*1000
         final=np.concatenate([final,y])
-        s["actual_start_time"]=int(start);s["actual_end_time"]=int(end)
+        s["actual_start_time"]=int(round(start));s["actual_end_time"]=int(round(end))
     return final,rows,sample_rate
 
 
@@ -49,7 +53,7 @@ class AlignmentTests(unittest.TestCase):
                 sr=8000
                 x=np.sin(np.arange(4000+(i%3)*500)*.03).astype(np.float32)*.25
                 p=tts/f"{i+1:04d}.wav";sf.write(p,x,sr);paths.append(p)
-                start=i*420 if i<6 else 5000+(i-6)*1000
+                start=i*700 if i<6 else 6000+(i-6)*1000
                 segments.append({"start_time":start,"end_time":start+500,"dst":"test","audio_mode":"original" if i==2 else "tts"})
             translation=root/"translation.json";translation.write_text(json.dumps({"translation":segments}))
             lock=threading.Lock();calls=[];live=0;peak=0
@@ -88,6 +92,51 @@ class AlignmentTests(unittest.TestCase):
                 sf.write(paths[1],np.zeros(sf.info(paths[1]).frames,dtype=np.float32),8000)
                 audio.merge_tts_audio(translation,tts,session)
                 self.assertTrue(calls);self.assertEqual(set(calls),{"0002.wav"})
+
+    def test_gap_borrowing_is_bounded_and_next_sentence_does_not_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);session=root/"session";tts=session/"segments/tts";tts.mkdir(parents=True)
+            samples=np.ones(16000,dtype=np.float32)*0.1
+            sf.write(tts/"0001.wav",samples,8000)
+            sf.write(tts/"0002.wav",samples,8000)
+            translation=root/"translation.json"
+            translation.write_text(json.dumps({"translation":[
+                {"start_time":0,"end_time":1000,"dst":"first","audio_mode":"tts"},
+                {"start_time":1400,"end_time":2400,"dst":"second","audio_mode":"tts"},
+            ]}))
+            with patch.object(audio,"_stretch_segment",lambda path,ratio,target,cache:(sf.read(path,dtype="float32")[0],8000)):
+                output,timing=audio.merge_tts_audio(translation,tts,session)
+            rows=json.loads(timing.read_text())["translation"]
+            self.assertEqual(rows[0]["actual_start_time"],0)
+            self.assertEqual(rows[0]["actual_end_time"],1600)
+            self.assertEqual(rows[1]["actual_start_time"],1600)
+            self.assertLessEqual(rows[1]["actual_start_time"]-1400, audio.MAX_CUMULATIVE_DRIFT_MS)
+            self.assertEqual(sf.info(output).frames,2600*8)
+
+    def test_cumulative_start_drift_is_bounded_across_long_clips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);session=root/"session";tts=session/"segments/tts";tts.mkdir(parents=True)
+            samples=np.ones(16000,dtype=np.float32)*0.1
+            rows=[
+                {"start_time":0,"end_time":1000,"dst":"first","audio_mode":"tts"},
+                {"start_time":1000,"end_time":2000,"dst":"second","audio_mode":"tts"},
+                {"start_time":2000,"end_time":3000,"dst":"third","audio_mode":"tts"},
+            ]
+            for index in range(1,4):
+                sf.write(tts/f"{index:04d}.wav",samples,8000)
+            translation=root/"translation.json"
+            translation.write_text(json.dumps({"translation":rows}))
+            with patch.object(audio,"_stretch_segment",lambda path,ratio,target,cache:(sf.read(path,dtype="float32")[0],8000)):
+                output,timing=audio.merge_tts_audio(translation,tts,session)
+            aligned=json.loads(timing.read_text())["translation"]
+            starts=[item["actual_start_time"] for item in aligned]
+            self.assertEqual(starts,[0,1500,2500])
+            self.assertLessEqual(
+                max(item["actual_start_time"]-item["start_time"] for item in aligned),
+                audio.MAX_CUMULATIVE_DRIFT_MS,
+            )
+            self.assertEqual(aligned[-1]["actual_end_time"],3500)
+            self.assertEqual(sf.info(output).frames,3500*8)
 
     def test_interruption_preserves_completed_stretches(self):
         with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{"VIDEOROLL_ALIGNMENT_WORKERS":"2"}):
