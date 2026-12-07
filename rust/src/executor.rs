@@ -40,7 +40,16 @@ fn infrastructure_reason(stage: Stage, err: &AppError) -> Option<&'static str> {
             if stage == Stage::Dubbing
                 && (s.starts_with("nvidia-smi GPU memory query")
                     || s.starts_with("nvidia-smi unavailable:")
-                    || s.starts_with("GPU free VRAM is only ")) =>
+                    || s.starts_with("GPU free VRAM is only ")
+                    || s == "resident startup lock busy"
+                    || s.starts_with("YouDub resident process did not become responsive within")) =>
+        {
+            Some("GPU not ready")
+        }
+        AppError::Unavailable(s)
+            if stage == Stage::Dubbing
+                && (s.starts_with("GPU phase admission probe")
+                    || s == "YouDub resident startup timeout") =>
         {
             Some("GPU not ready")
         }
@@ -88,6 +97,27 @@ mod heartbeat_tests {
             ),
             Some("GPU not ready")
         );
+        for message in [
+            "GPU phase admission probe failed",
+            "GPU phase admission probe timed out",
+            "YouDub resident startup timeout",
+        ] {
+            assert_eq!(
+                infrastructure_reason(Stage::Dubbing, &AppError::Unavailable(message.into())),
+                Some("GPU not ready"),
+                "{message} must be deferred without consuming a business retry",
+            );
+        }
+        for message in [
+            "resident startup lock busy",
+            "YouDub resident process did not become responsive within 1800 seconds",
+        ] {
+            assert_eq!(
+                infrastructure_reason(Stage::Dubbing, &AppError::Conflict(message.into())),
+                Some("GPU not ready"),
+                "{message} must be deferred without consuming a business retry",
+            );
+        }
         assert!(
             infrastructure_reason(
                 Stage::Subtitle,
