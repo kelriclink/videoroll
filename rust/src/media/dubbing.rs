@@ -774,7 +774,8 @@ async fn run_monitored_phase(
             storage: registry.clone(),
         };
         crate::youdub_control_v1::start_resident(&state, runtime, Some(&provider)).await?;
-        let warmup_seconds = if provider == "moss-tts" { 300 } else { 180 };
+        // Do not turn legitimate GPU memory admission waits into failed jobs.
+        let warmup_seconds = if provider == "moss-tts" { 1_800 } else { 180 };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(warmup_seconds);
         let mut loading_sample=None;
         loop {

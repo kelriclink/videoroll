@@ -392,7 +392,7 @@ def acquire_memory_lease(runtime: Path) -> None:
             if _MEMORY_LEASE_ROOT != root:
                 raise RuntimeError("MOSS residency runtime changed while leased")
             return
-        lease = moss_demucs_memory(root)
+        lease = moss_demucs_memory(root, priority=True)
         lease.__enter__()
         _MEMORY_LEASE = lease
         _MEMORY_LEASE_ROOT = root

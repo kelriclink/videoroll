@@ -697,7 +697,9 @@ pub(crate) async fn start_resident(
         ));
     }
     if check_resident_process(runtime, &bridge).await? {
-        let ready_seconds = if provider == "moss-tts" { 300 } else { 180 };
+        // MOSS may need to wait for an in-flight Demucs allocation to drain
+        // before its 8B weights and audio tokenizer can be admitted.
+        let ready_seconds = if provider == "moss-tts" { 1_800 } else { 180 };
         let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(ready_seconds);
         loop {
             if let Some(snapshot) = resident_status(runtime).await {

@@ -151,6 +151,65 @@ class GateTests(unittest.TestCase):
             release.set()
             thread.join(3)
 
+    def test_moss_waiter_blocks_new_demucs_until_memory_handoff(self):
+        from threading import Event, Thread
+        import fcntl
+        current_entered, release_current = Event(), Event()
+        moss_entered, release_moss = Event(), Event()
+        next_entered, release_next = Event(), Event()
+
+        def current_demucs():
+            with gpu.demucs_memory(self.root):
+                current_entered.set()
+                release_current.wait(5)
+
+        def moss_waiter():
+            with gpu.moss_demucs_memory(self.root, priority=True):
+                moss_entered.set()
+                release_moss.wait(5)
+
+        def next_demucs():
+            with gpu.demucs_memory(self.root):
+                next_entered.set()
+                release_next.wait(5)
+
+        first = Thread(target=current_demucs)
+        first.start()
+        self.assertTrue(current_entered.wait(1))
+        priority = Thread(target=moss_waiter)
+        priority.start()
+        marker_path = self.root / ".videoroll-moss-demucs-memory-wait-v1.lock"
+        deadline = time.monotonic() + 2
+        while True:
+            with marker_path.open("a") as marker:
+                try:
+                    fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    break
+                else:
+                    fcntl.flock(marker, fcntl.LOCK_UN)
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        later = Thread(target=next_demucs)
+        later.start()
+        try:
+            self.assertFalse(next_entered.wait(.15))
+            release_current.set()
+            self.assertTrue(moss_entered.wait(2))
+            self.assertFalse(next_entered.wait(.15))
+            release_moss.set()
+            self.assertTrue(next_entered.wait(2))
+        finally:
+            release_current.set()
+            release_moss.set()
+            release_next.set()
+            first.join(3)
+            priority.join(3)
+            later.join(3)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(priority.is_alive())
+        self.assertFalse(later.is_alive())
+
     def test_asr_waiting_marker_precedes_next_moss_unit(self):
         from threading import Event, Thread
         import fcntl

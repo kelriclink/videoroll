@@ -115,14 +115,22 @@ def yield_to_waiting_asr(runtime, seconds=5.0):
 
 
 @contextmanager
-def moss_demucs_memory(runtime):
+def moss_demucs_memory(runtime, *, priority=False):
     """Fence whole Demucs allocations against MOSS model residency.
 
-    Compute locks alone cannot protect allocations between kernel launches.
-    Take this lease before any compute gate and release only after GPU cleanup.
+    MOSS takes an exclusive admission marker while waiting for the current
+    Demucs lease to drain. New Demucs jobs take a shared marker before waiting
+    for the memory lease, so they cannot repeatedly jump ahead of MOSS.
+    The marker is released as soon as the memory lease is acquired.
     """
-    with (Path(runtime) / ".videoroll-moss-demucs-memory-v1.lock").open("a") as lease:
-        fcntl.flock(lease, fcntl.LOCK_EX)
+    root = Path(runtime)
+    with (root / ".videoroll-moss-demucs-memory-wait-v1.lock").open("a") as waiting, (
+        root / ".videoroll-moss-demucs-memory-v1.lock").open("a") as lease:
+        fcntl.flock(waiting, fcntl.LOCK_EX if priority else fcntl.LOCK_SH)
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+        finally:
+            fcntl.flock(waiting, fcntl.LOCK_UN)
         try:
             yield
         finally:
