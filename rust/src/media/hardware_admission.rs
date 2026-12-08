@@ -42,7 +42,15 @@ fn open_lock(path:&Path)->AppResult<File>{
 fn render_score(now_ms:i64,seconds:f64)->i64{
     now_ms.saturating_add((seconds.clamp(0.,1200.)*1000.) as i64)
 }
-async fn queued_render(dir:&Path,lane:&Path,estimate:f64)->AppResult<File>{
+// The durable node admission cap is separate from each device's physical lanes.
+pub(crate) fn render_capacity()->i64 {
+    std::env::var("VIDEOROLL_V2_RENDER_SLOTS").ok()
+        .and_then(|s|s.parse::<i64>().ok()).unwrap_or(1).clamp(1,3)
+}
+fn render_lane_path(base:&Path,index:usize)->std::path::PathBuf {
+    if index==0 {base.to_path_buf()} else {base.with_extension(format!("slot-{index}.lock"))}
+}
+async fn queued_render(dir:&Path,lane:&Path,estimate:f64,capacity:usize)->AppResult<File>{
     tokio::fs::create_dir_all(dir).await?;
     let selector=dir.join("selector.lock");
     let ticket={
@@ -70,20 +78,43 @@ async fn queued_render(dir:&Path,lane:&Path,estimate:f64)->AppResult<File>{
                 if first.as_ref().is_none_or(|p|path<*p){first=Some(path);}
             }
             if first.as_ref()==Some(&ticket.path){
-                let gpu=open_lock(lane)?;
-                if try_lock(&gpu)?{drop(ticket);return Ok(gpu);}
+                // Count all existing lanes, including old high-index leases
+                // after a live concurrency reduction. Do not preempt them.
+                let mut busy=0usize;
+                let mut free=None;
+                for index in 0..3 {
+                    let gpu=open_lock(&render_lane_path(lane,index))?;
+                    if try_lock(&gpu)? {
+                        if index<capacity && free.is_none(){free=Some(gpu);}
+                    }else{busy+=1;}
+                }
+                if busy<capacity {
+                    if let Some(gpu)=free{drop(ticket);return Ok(gpu);}
+                }
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 pub(crate) async fn acquire_render(root:&Path,device:&str,estimate:f64)->AppResult<File>{
+    acquire_render_capacity(root,device,estimate,render_capacity() as usize).await
+}
+pub(crate) async fn acquire_render_capacity(root:&Path,device:&str,estimate:f64,capacity:usize)->AppResult<File>{
     let meta=std::fs::metadata(device)?;
     if !meta.file_type().is_char_device(){return Err(AppError::Invalid("hardware admission requires a DRM character device".into()));}
+    let base=format!("drm-{}-{}",meta.rdev(),Lane::Render.name());
+    acquire_named_render(root,&base,estimate,capacity).await
+}
+pub(crate) async fn acquire_nvenc_render(root:&Path,uuid:&str,estimate:f64,capacity:usize)->AppResult<File>{
+    if !uuid.starts_with("GPU-") || uuid.len()>64 || !uuid[4..].bytes().all(|b| b.is_ascii_hexdigit()||b==b'-'){
+        return Err(AppError::Invalid("invalid NVIDIA hardware identity".into()));
+    }
+    acquire_named_render(root,&format!("nvidia-{uuid}-render"),estimate,capacity).await
+}
+async fn acquire_named_render(root:&Path,base:&str,estimate:f64,capacity:usize)->AppResult<File>{
     let dir=root.join(".hardware-admission-v1");
     tokio::fs::create_dir_all(&dir).await?;
-    let base=format!("drm-{}-{}",meta.rdev(),Lane::Render.name());
-    queued_render(&dir.join(format!("{base}-queue")), &dir.join(format!("{base}.lock")),estimate).await
+    queued_render(&dir.join(format!("{base}-queue")), &dir.join(format!("{base}.lock")),estimate,capacity.clamp(1,3)).await
 }
 /// An explicit index-to-DRM mapping makes the scheduler independent of
 /// OpenVINO enumeration order when another GPU is installed.
@@ -116,7 +147,7 @@ mod tests{
         let dir=root.path().join("queue");
         let lane=root.path().join("render.lock");
         let occupied=lock_file(&lane).await.unwrap();
-        let spawn=|cost:f64|{let d=dir.clone();let l=lane.clone();tokio::spawn(async move{queued_render(&d,&l,cost).await.unwrap()})};
+        let spawn=|cost:f64|{let d=dir.clone();let l=lane.clone();tokio::spawn(async move{queued_render(&d,&l,cost,1).await.unwrap()})};
         let long=spawn(1000.);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let short=spawn(10.);
@@ -128,6 +159,21 @@ mod tests{
         assert!(!long.is_finished());drop(a);
         let _=tokio::time::timeout(Duration::from_secs(3),long).await.unwrap().unwrap();
         assert_eq!(std::fs::read_dir(dir).unwrap().filter_map(Result::ok).filter(|e|e.path().extension().and_then(|x|x.to_str())==Some("ticket")).count(),0);
+    }
+    #[tokio::test]
+    async fn three_render_lanes_cap_and_reuse(){
+        let root=tempfile::tempdir().unwrap();
+        let dir=root.path().join("queue");
+        let lane=root.path().join("render.lock");
+        let a=queued_render(&dir,&lane,10.,3).await.unwrap();
+        let b=queued_render(&dir,&lane,10.,3).await.unwrap();
+        let c=queued_render(&dir,&lane,10.,3).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100),queued_render(&dir,&lane,10.,3)).await.is_err());
+        drop(b);
+        let d=tokio::time::timeout(Duration::from_secs(2),queued_render(&dir,&lane,10.,3)).await.unwrap().unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100),queued_render(&dir,&lane,10.,3)).await.is_err());
+        drop((a,c,d));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|e|e.path().extension().and_then(|x|x.to_str())==Some("ticket")).count(),0);
     }
     #[tokio::test]
     async fn render_serial_asr_reserved_and_drop_releases(){

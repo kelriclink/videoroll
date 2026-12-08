@@ -24,7 +24,7 @@ use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-fn can_write() -> AppResult<()> {
+pub(crate) fn can_write() -> AppResult<()> {
     if native_management() {
         return Ok(());
     }
@@ -668,6 +668,9 @@ async fn execution_requeue(
 }
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/render-management/local-device-profiles",
+            axum::routing::get(crate::media::render_devices::read_policy)
+                .put(crate::media::render_devices::update_policy))
         .route("/render-management/enrollments", post(enrollment_create))
         .route(
             "/render-management/enrollments/{enrollment_id}",

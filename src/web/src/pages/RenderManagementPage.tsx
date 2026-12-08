@@ -14,6 +14,7 @@ import { Button, EmptyState, InlineNotice, Metric, PageHeader, Section, Technica
 import { RenderEnrollmentPanel } from "../features/render-management/RenderEnrollmentPanel";
 import { RenderExecutions } from "../features/render-management/RenderExecutions";
 import { RenderWorkerCard } from "../features/render-management/RenderWorkerCard";
+import { LocalRenderNodeCard } from "../features/render-management/LocalRenderNodeCard";
 import { ACTIVE_RENDER_STATES, type WorkerDraft } from "../features/render-management/presentation";
 
 export default function RenderManagementPage() {
@@ -274,7 +275,7 @@ export default function RenderManagementPage() {
       <Section>
         <div className="grid grid-cols-2 gap-5 lg:grid-cols-4">
           <Metric label="在线节点" value={node?.online==null?`${online} / ${workers.length}（本机未知）`:`${online} / ${workers.length+1}`} tone={online ? "success" : "warning"} />
-          <Metric label="正在执行" value={activeCount} tone={activeCount ? "info" : "neutral"} />
+          <Metric label="已领取任务" value={activeCount} detail="含等待硬件的任务" tone={activeCount ? "info" : "neutral"} />
           <Metric label="可用并发" value={`${available} / ${capacity}`} detail="仅统计可接收新任务的节点" />
           <Metric label="近 1 小时异常" value={recentFailures} tone={recentFailures ? "danger" : "success"} />
         </div>
@@ -288,18 +289,8 @@ export default function RenderManagementPage() {
           </div>
         </div>
 
-        <div className="mb-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-700 dark:bg-slate-950/40">
-          <div className="flex flex-wrap items-center justify-between gap-2"><div><div className="text-sm font-semibold">本机渲染节点 · Rust Worker</div><div className="mt-1 text-xs text-slate-500">{node?.online===true?"服务在线":node?.online===false?"服务离线":"状态未确认"} · {node?.accepting===true?"接收新任务":node?.accepting===false?"不接收新任务":"准入未知"}</div></div><Link to="/queue/render" className="text-xs text-sky-600 dark:text-sky-300">管理本机队列 →</Link></div>
-          {localError?<InlineNotice tone="warning">本机采样不完整，显示最近成功的快照。</InlineNotice>:null}
-          <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4"><Metric label="渲染准入" value={node?`${node.admitted} / ${node.capacity}`:"—"}/><Metric label="编码遥测" value={node?.encoding??"—"} detail="有编码遥测的活动作业"/><Metric label="等待编码" value={node?.waiting??"—"} detail="共享渲染队列及本机硬件等待"/><Metric label="近一小时失败" value={node?.failures_1h??"—"}/></div>
-          <div className="mt-4 grid gap-2 sm:grid-cols-2">
-            {resources?.intel_gpu?<div className="rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800"><div className="font-medium">{resources.intel_gpu.model_name??"Intel GPU"} · 媒体编码</div><div className="mt-1 text-slate-500">{resources.intel_gpu.render_device} · {resources.intel_gpu.usage_percent?.toFixed(1)??"—"}%</div>{resources.intel_gpu.engines?.map(e=><div key={e.name} className="mt-1 flex justify-between"><span>{e.name}</span><span>{e.percent.toFixed(1)}%</span></div>)}</div>:null}
-            {(resources?.nvidia_gpu?.devices??[]).map(g=><div key={g.index} className="rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800"><div className="font-medium">{g.name} · CUDA 推理</div><div className="mt-1 text-slate-500">显存 {g.used_mib??"—"} / {g.total_mib??"—"} MiB · GPU {g.percent??"—"}%</div></div>)}
-          </div>
-          {(local?.jobs??[]).filter(j=>j.stage==="render"&&!j.external&&j.state!=="awaiting").slice(0,8).map(j=><Link to={"/tasks/"+j.task_id} key={j.id} className="mt-2 flex items-center justify-between gap-3 rounded-lg border border-slate-200 p-2 text-xs dark:border-slate-800"><span className="min-w-0 truncate">{j.title}</span><span className="shrink-0 text-slate-500">{j.state==="pending"?"排队":j.render_progress?.operation==="waiting_hardware_render"?"等待编码器":"已准入"} · {j.render_progress?.progress?.toFixed(1)??"—"}%</span></Link>)}
-          <div className="mt-3 text-xs text-slate-500">本机状态来自实际服务与持久任务租约，不注册虚拟远程 Worker；本机控制沿用处理队列。</div>
-        </div>
-        {workers.length === 0 ? <EmptyState>没有额外的远程渲染节点。</EmptyState> : (
+        <LocalRenderNodeCard overview={local} resources={resources} stale={localError} />
+        {workers.length === 0 ? <EmptyState>暂无远程渲染节点。当前由本机处理；可通过下方配对功能添加节点。</EmptyState> : (
           <div className="grid gap-4 xl:grid-cols-2">
             {workers.map((worker) => (
               <RenderWorkerCard

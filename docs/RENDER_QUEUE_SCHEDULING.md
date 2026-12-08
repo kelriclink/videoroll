@@ -49,10 +49,14 @@ The device queue ranks tickets by enqueue timestamp + min(estimated
 compute seconds, 1200). The selector lock serializes selection and
 ticket creation. Each pending ticket has an owner flock; cancellation
 removes its ticket and dead processes leave reclaimable tickets. The
-existing exclusive physical render lock remains the final fence.
-Only jobs admitted by the database scheduler can participate in the
-device queue. This is bounded cost-with-aging, not strict global
-shortest-job-first, and not dual-encoder enablement.
+same VIDEOROLL_V2_RENDER_SLOTS setting (1–3, default 1 if unset) bounds
+both durable admission and exclusive per-device lane locks. Slot zero
+retains the original lock path. The scheduler no longer reserves an
+idle slot for hypothetical short jobs; priority and bounded aging order
+the next available claim, without preempting running encodes.
+Three configured lanes permit three concurrent encoder processes, but
+actual hardware stability and aggregate throughput require production
+hardware qualification. Drain old workers before changing the lane cap.
 
 ## Monitoring and rollback
 

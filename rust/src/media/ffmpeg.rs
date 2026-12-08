@@ -1,5 +1,5 @@
 //! Spawn FFmpeg in a separate OS process. No native FFmpeg pointers cross Rust lifetimes.
-use crate::media::render_optimization as render_opt;
+use crate::media::{render_optimization as render_opt, render_devices as devices};
 use crate::{AppError, AppResult, Config, Database, domain::WorkItem, storage::AssetRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,6 +14,20 @@ use tokio::{fs, process::Command, io::{AsyncBufReadExt, BufReader, AsyncReadExt}
 // Per-task scope isolates telemetry for simultaneous native renders.
 tokio::task_local! {
     static RENDER_TELEMETRY: RenderTelemetryOwned;
+    static RENDER_ASSIGNMENT: RenderAssignment;
+}
+#[derive(Clone, Debug)]
+struct RenderAssignment {
+    id: String,
+    backend: &'static str,
+    codec: String,
+    encoder: String,
+    nvidia_uuid: Option<String>,
+}
+async fn assignment_progress(label:&str){
+    if let Ok(t)=RENDER_TELEMETRY.try_with(|t|RenderTelemetryOwned{db:t.db.clone(),job_id:t.job_id,lease_token:t.lease_token,duration:t.duration}){
+        write_render_progress(&t,0,0.0,0.0,0.0,label).await;
+    }
 }
 struct RenderTelemetryOwned {
     db: Database,
@@ -24,7 +38,13 @@ struct RenderTelemetryOwned {
 async fn write_render_progress(telemetry: &RenderTelemetryOwned, frame: i64, fps: f64, speed: f64, seconds: f64, label: &str) {
     let percent=if telemetry.duration>0.0 {(seconds/telemetry.duration*100.0).clamp(0.0,99.0)}else{0.0};
     let eta=if speed>0.0 && telemetry.duration>0.0 {Some(((telemetry.duration-seconds).max(0.0)/speed).round() as u64)}else{None};
-    let report=json!({"frame":frame,"fps":fps,"speed":speed,"encoded_seconds":seconds,"duration_seconds":telemetry.duration,"progress":percent,"eta_seconds":eta,"operation":label,"observed_at":chrono::Utc::now()});
+    let mut report=json!({"frame":frame,"fps":fps,"speed":speed,"encoded_seconds":seconds,"duration_seconds":telemetry.duration,"progress":percent,"eta_seconds":eta,"operation":label,"observed_at":chrono::Utc::now()});
+    if let Ok(a)=RENDER_ASSIGNMENT.try_with(Clone::clone) {
+        report["device_id"]=json!(a.id);
+        report["backend"]=json!(a.backend);
+        report["codec"]=json!(a.codec);
+        report["encoder"]=json!(a.encoder);
+    }
     let result=tokio::time::timeout(std::time::Duration::from_secs(2),sqlx::query(
         "UPDATE operation_inbox SET result_json=COALESCE(result_json,'{}'::jsonb)||jsonb_build_object('render_progress',$3::jsonb) WHERE id=$1 AND lease_token=$2 AND status='running' AND lease_until>now()"
     ).bind(telemetry.job_id).bind(telemetry.lease_token).bind(report).execute(&telemetry.db.pool)).await;
@@ -45,6 +65,8 @@ pub struct RenderProfile {
     pub use_intel_gpu: bool,
     pub video_crf: Option<u8>,
     pub video_preset: Option<String>,
+    pub rate_control: Option<String>,
+    pub bitrate_kbps: Option<u32>,
     pub ass_style: String,
 }
 impl Default for RenderProfile {
@@ -56,6 +78,8 @@ impl Default for RenderProfile {
             use_intel_gpu: false,
             video_crf: None,
             video_preset: None,
+            rate_control: None,
+            bitrate_kbps: None,
             ass_style: "clean_white".into(),
         }
     }
@@ -264,6 +288,8 @@ pub fn encode_args(
         [
             "-map",
             "0:v:0",
+            "-fps_mode",
+            "passthrough",
             "-map",
             "0:a?",
             "-c:a",
@@ -388,9 +414,15 @@ async fn ffmpeg_filter_available(config: &Config, name: &str) -> bool {
 }
 async fn run_ffmpeg(config: &Config, args: &[String], label: &str) -> AppResult<()> {
     let telemetry=RENDER_TELEMETRY.try_with(|t|RenderTelemetryOwned{db:t.db.clone(),job_id:t.job_id,lease_token:t.lease_token,duration:t.duration}).ok();
-    let encode=matches!(label,"VAAPI subtitle overlay"|"VAAPI legacy subtitle render"|"software render"|"soft subtitle mux");
+    let encode=matches!(label,"VAAPI subtitle overlay"|"VAAPI legacy subtitle render"|"NVENC subtitle overlay"|"NVENC legacy subtitle render"|"software render"|"soft subtitle mux");
+    let mut command=Command::new(&config.ffmpeg_binary);
+    if label.starts_with("NVENC") {
+        if let Ok(Some(uuid))=RENDER_ASSIGNMENT.try_with(|a|a.nvidia_uuid.clone()){
+            command.env("CUDA_VISIBLE_DEVICES",uuid);
+        }
+    }
     let (status,stderr_bytes)=if let Some(t)=telemetry.filter(|_|encode){
-        let mut child=Command::new(&config.ffmpeg_binary)
+        let mut child=command
             .args(["-progress","pipe:1","-nostats","-stats_period","10"])
             .args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .kill_on_drop(true).spawn()?;
@@ -421,7 +453,7 @@ async fn run_ffmpeg(config: &Config, args: &[String], label: &str) -> AppResult<
         let (_,stderr_bytes,status)=tokio::try_join!(progress,errors,child.wait())?;
         (status,stderr_bytes)
     }else{
-        let output=Command::new(&config.ffmpeg_binary).args(args).stdin(Stdio::null()).kill_on_drop(true).output().await?;
+        let output=command.args(args).stdin(Stdio::null()).kill_on_drop(true).output().await?;
         (output.status,output.stderr)
     };
     if status.success() { return Ok(()); }
@@ -499,7 +531,8 @@ fn intel_av1_preset_quality(preset: Option<&str>) -> Option<u8> {
 // Null quality selects automatic bitrate. Explicit quality retains CQP.
 // Container bitrate is not a substitute for the selected video stream rate.
 fn adaptive_av1_bitrate(profile: &RenderProfile, probe: &Value) -> Option<u64> {
-    if profile.video_codec != "av1" || profile.video_crf.is_some() {
+    if profile.video_codec != "av1" || profile.video_crf.is_some()
+        || profile.rate_control.as_deref().is_some_and(|v|v!="auto") {
         return None;
     }
     let info = render_info(probe).ok()?;
@@ -521,17 +554,21 @@ fn vaapi_encoder_args(profile: &RenderProfile, codec: &str, target: Option<u64>)
         _ => ("av1_vaapi", "-global_quality", 63),
     };
     let mut args = vec!["-c:v".into(), encoder.into()];
-    if let Some(rate) = target.filter(|_| codec=="av1" && profile.video_crf.is_none()) {
-        args.extend(["-rc_mode".into(),"VBR".into(),"-b:v".into(),rate.to_string(),
-            "-maxrate".into(),rate.saturating_mul(2).to_string(),"-bufsize".into(),rate.saturating_mul(4).to_string()]);
+    let explicit=profile.rate_control.as_deref();
+    let rate=profile.bitrate_kbps.filter(|v|(100..=120000).contains(v)).map(|v|u64::from(v)*1000);
+    let selected=match explicit {
+        Some("cbr")=>rate.map(|v|("CBR",v)),
+        Some("vbr")=>rate.map(|v|("VBR",v)),
+        Some("cqp")=>None,
+        _=>target.filter(|_|codec=="av1" && profile.video_crf.is_none()).map(|v|("VBR",v)),
+    };
+    if let Some((mode,rate)) = selected {
+        args.extend(["-rc_mode".into(),mode.into(),"-b:v".into(),rate.to_string(),
+            "-maxrate".into(),rate.saturating_mul(if mode=="CBR"{1}else{2}).to_string(),"-bufsize".into(),rate.saturating_mul(if mode=="CBR"{2}else{4}).to_string()]);
     } else {
         args.extend(["-rc_mode".into(),"CQP".into(),flag.into(),quality.min(max_quality).to_string()]);
     }
-    let preset_quality = match codec {
-        "h264" => intel_h264_preset_quality(profile.video_preset.as_deref()),
-        "av1" => intel_av1_preset_quality(profile.video_preset.as_deref()),
-        _ => None,
-    };
+    let preset_quality = intel_av1_preset_quality(profile.video_preset.as_deref());
     if let Some(preset) = preset_quality {
         args.extend(["-quality".into(), preset.to_string()]);
     }
@@ -541,6 +578,7 @@ fn vaapi_encoder_args(profile: &RenderProfile, codec: &str, target: Option<u64>)
 struct EventCache {
     timeline: PathBuf,
     frame_count: usize,
+    unique_textures: usize,
     cache_bytes: u64,
     build_seconds: f64,
     savings_ratio: f64,
@@ -633,9 +671,26 @@ async fn build_event_cache(
             frames.len()
         )));
     }
-    let mut cache_bytes = 0_u64;
-    for path in &frames {
-        cache_bytes = cache_bytes.saturating_add(fs::metadata(path).await?.len());
+    // Reuse identical rasterized visual states; merge adjacent identical
+    // states without changing the timestamps of later texture transitions.
+    use sha2::{Digest,Sha256};
+    let mut cache_bytes=0_u64;
+    let mut textures=std::collections::HashMap::<[u8;32],PathBuf>::new();
+    let mut timeline_states=Vec::<(u64,PathBuf)>::new();
+    for (index,path) in frames.iter().enumerate(){
+        let data=fs::read(path).await?;
+        let digest:[u8;32]=Sha256::digest(&data).into();
+        let texture=if let Some(existing)=textures.get(&digest){
+            fs::remove_file(path).await?;
+            existing.clone()
+        }else{
+            cache_bytes=cache_bytes.saturating_add(data.len() as u64);
+            textures.insert(digest,path.clone());
+            path.clone()
+        };
+        if timeline_states.last().is_none_or(|(_,old)|old!=&texture){
+            timeline_states.push((plan.boundaries_us[index],texture));
+        }
     }
     // PNG cache is disk-backed, not a resident RGBA frame buffer.
     // Bound disk use per render and preserve the fallback on oversized inputs.
@@ -647,7 +702,7 @@ async fn build_event_cache(
         return Ok(None);
     }
     let mut timeline_lines = vec!["ffconcat version 1.0".to_owned()];
-    for (index, path) in frames.iter().enumerate() {
+    for (index, (boundary,path)) in timeline_states.iter().enumerate() {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -659,10 +714,10 @@ async fn build_event_cache(
         }
         timeline_lines.push(format!("file {name}"));
         timeline_lines.push("option framerate 1000".into());
-        if let Some(next) = plan.boundaries_us.get(index + 1) {
+        if let Some((next,_)) = timeline_states.get(index + 1) {
             timeline_lines.push(format!(
                 "duration {:.6}",
-                next.saturating_sub(plan.boundaries_us[index]) as f64 / 1_000_000.0
+                next.saturating_sub(*boundary) as f64 / 1_000_000.0
             ));
         }
     }
@@ -670,10 +725,11 @@ async fn build_event_cache(
     fs::write(&timeline, timeline_lines.join("\n") + "\n").await?;
     Ok(Some(EventCache {
         timeline,
-        frame_count: frames.len(),
+        frame_count: timeline_states.len(),
+        unique_textures: textures.len(),
         cache_bytes,
         build_seconds: started.elapsed().as_secs_f64(),
-        savings_ratio: plan.savings_ratio,
+        savings_ratio: timeline_states.len() as f64 / plan.output_frame_count.max(1) as f64,
     }))
 }
 async fn run_vaapi_overlay(
@@ -743,6 +799,8 @@ async fn run_vaapi_overlay(
     ]);
     args.extend(vaapi_encoder_args(profile, codec,target_bitrate));
     args.extend([
+        "-fps_mode".into(),
+        "passthrough".into(),
         "-map".into(),
         "0:a?".into(),
         "-c:a".into(),
@@ -795,6 +853,8 @@ async fn run_vaapi_legacy(
     args.extend(["-vf".into(), filter]);
     args.extend(vaapi_encoder_args(profile, codec,target_bitrate));
     args.extend([
+        "-fps_mode".into(),
+        "passthrough".into(),
         "-map".into(),
         "0:v:0".into(),
         "-map".into(),
@@ -840,9 +900,11 @@ async fn render_intel_gpu(
     let filter_probe_seconds=tick.elapsed().as_secs_f64();
     let mut metrics = json!({"encoder":format!("{codec}_vaapi"),"decode_mode":if hw_decode{"vaapi"}else{"software-upload"},"source_bit_depth":info.bit_depth,"output_bit_depth":if preserve_10bit{10}else{8},"source_pixel_format":info.pixel_format,"source_frame_rate":info.frame_rate,"source_duration_seconds":info.duration_seconds,"video_width":info.width,"video_height":info.height,"overlay_vaapi_available":overlay_available});
     metrics["audio_mode"]=json!("copy");
-    metrics["video_rate_control"]=json!(if target_bitrate.is_some(){"VBR"}else{"CQP"});
-    metrics["target_video_bitrate"]=json!(target_bitrate);
-    metrics["video_quantizer"]=json!(if target_bitrate.is_some(){None}else{Some(profile.video_crf.unwrap_or(if codec=="av1"{24}else{23}).min(if codec=="av1"{63}else{51}))});
+    let explicit_bitrate=profile.bitrate_kbps.filter(|_|matches!(profile.rate_control.as_deref(),Some("vbr"|"cbr"))).map(|v|u64::from(v)*1000);
+    let effective_bitrate=explicit_bitrate.or(target_bitrate);
+    metrics["video_rate_control"]=json!(if explicit_bitrate.is_some() && profile.rate_control.as_deref()==Some("cbr"){"CBR"}else if effective_bitrate.is_some(){"VBR"}else{"CQP"});
+    metrics["target_video_bitrate"]=json!(effective_bitrate);
+    metrics["video_quantizer"]=json!(if effective_bitrate.is_some(){None}else{Some(profile.video_crf.unwrap_or(if codec=="av1"{24}else{23}).min(if codec=="av1"{63}else{51}))});
     metrics["vaapi_preflight_seconds"]=json!(preflight_seconds);
     metrics["overlay_filter_probe_seconds"]=json!(filter_probe_seconds);
     if let Some(subtitle) = subtitle.filter(|_| overlay_available) {
@@ -859,12 +921,10 @@ async fn render_intel_gpu(
         } else {
             (subtitle.to_path_buf(), info.height, false)
         };
-        let static_overlay = band_used && render_opt::ass_is_static(&ass_text);
-        let overlay_rate = if static_overlay {
-            render_opt::reduced_overlay_rate(&info.frame_rate, 15.0)
-        } else {
-            info.frame_rate.clone()
-        };
+        let static_overlay = render_opt::ass_is_static(&ass_text);
+        // Exact event times for static ASS; the compatibility fallback uses
+        // the original video cadence, not a 15fps approximation.
+        let overlay_rate = info.frame_rate.clone();
         let overlay_y = info.height.saturating_sub(overlay_height);
         let mut event_cache = None;
         if static_overlay {
@@ -919,6 +979,7 @@ async fn render_intel_gpu(
                     metrics["subtitle_overlay_mode"] = json!("event-vfr");
                     metrics["subtitle_overlay_fps"] = json!(overlay_rate);
                     metrics["subtitle_event_cache_states"] = json!(cache.frame_count);
+                    metrics["subtitle_event_cache_unique_textures"] = json!(cache.unique_textures);
                     metrics["subtitle_event_cache_bytes"] = json!(cache.cache_bytes);
                     metrics["subtitle_event_cache_build_seconds"] = json!(cache.build_seconds);
                     metrics["subtitle_event_cache_savings_ratio"] = json!(cache.savings_ratio);
@@ -1008,6 +1069,82 @@ async fn render_intel_gpu(
     });
     Ok(metrics)
 }
+fn nvenc_encoder_args(profile:&RenderProfile,codec:&str)->Vec<String>{
+    let encoder=if codec=="hevc"{"hevc_nvenc"}else{"h264_nvenc"};
+    let preset=profile.video_preset.as_deref().filter(|v|matches!(*v,"p1"|"p2"|"p3"|"p4"|"p5"|"p6"|"p7")).unwrap_or("p5");
+    let quality=profile.video_crf.unwrap_or(23).min(51);
+    let mut args=vec!["-c:v".into(),encoder.into(),"-gpu".into(),"0".into(),"-preset".into(),preset.into()];
+    let bitrate=profile.bitrate_kbps.filter(|b|(100..=120000).contains(b)).map(|b|u64::from(b)*1000);
+    match (profile.rate_control.as_deref(),bitrate) {
+        (Some("cbr"),Some(rate)) => args.extend(["-rc".into(),"cbr".into(),"-b:v".into(),rate.to_string(),"-maxrate".into(),rate.to_string(),"-bufsize".into(),rate.saturating_mul(2).to_string()]),
+        (Some("vbr"),Some(rate)) => args.extend(["-rc".into(),"vbr".into(),"-b:v".into(),rate.to_string(),"-maxrate".into(),rate.saturating_mul(2).to_string(),"-bufsize".into(),rate.saturating_mul(4).to_string()]),
+        _ => args.extend(["-rc".into(),"constqp".into(),"-qp".into(),quality.to_string()]),
+    }
+    args
+}
+async fn run_nvenc_overlay(config:&Config,source:&Path,output:&Path,profile:&RenderProfile,codec:&str,cache:&EventCache,overlay_y:u32,hw_decode:bool)->AppResult<()>{
+    let mut args=vec!["-hide_banner".into(),"-nostdin".into(),"-y".into(),"-v".into(),"warning".into(),"-init_hw_device".into(),"cuda=nv:0".into(),"-filter_hw_device".into(),"nv".into()];
+    if hw_decode{
+        args.extend(["-hwaccel".into(),"cuda".into(),"-hwaccel_device".into(),"nv".into(),"-hwaccel_output_format".into(),"cuda".into()]);
+    }
+    args.extend(["-i".into(),source.to_string_lossy().into_owned(),"-f".into(),"concat".into(),"-safe".into(),"0".into(),"-i".into(),cache.timeline.to_string_lossy().into_owned()]);
+    let main=if hw_decode{"scale_cuda=format=yuv420p"}else{"format=yuv420p,hwupload"};
+    let graph=format!("[0:v]{main}[main];[1:v]format=yuva420p,hwupload[sub];[main][sub]overlay_cuda=x=0:y={overlay_y}:shortest=0:repeatlast=1:eof_action=repeat[out]");
+    args.extend(["-filter_complex".into(),graph,"-map".into(),"[out]".into()]);
+    args.extend(nvenc_encoder_args(profile,codec));
+    args.extend(["-fps_mode".into(),"passthrough".into(),"-map".into(),"0:a?".into(),"-c:a".into(),"copy".into(),"-movflags".into(),"+faststart".into(),output.to_string_lossy().into_owned()]);
+    run_ffmpeg(config,&args,"NVENC subtitle overlay").await
+}
+async fn render_nvenc_gpu(config:&Config,source:&Path,output:&Path,subtitle:Option<&Path>,profile:&RenderProfile,probe:&Value)->AppResult<Value>{
+    let info=render_info(probe)?;
+    let codec=devices::normalized_codec(&profile.video_codec).filter(|c|*c!="av1")
+        .ok_or_else(||AppError::Invalid("NVENC device does not support requested codec".into()))?;
+    let preserve_10bit=info.bit_depth>8 && codec=="hevc";
+    let mut metrics=json!({"encoder":format!("{codec}_nvenc"),"decode_mode":"software","audio_mode":"copy","source_frame_rate":info.frame_rate,"source_bit_depth":info.bit_depth,"output_bit_depth":if preserve_10bit{10}else{8},"video_width":info.width,"video_height":info.height});
+    if let Some(path)=subtitle.filter(|_|!preserve_10bit){
+        let ass=fs::read_to_string(path).await?;
+        if render_opt::ass_is_static(&ass) && ffmpeg_filter_available(config,"overlay_cuda").await{
+            let work=Builder::new().prefix("videoroll-nvenc-").tempdir_in(output.parent().unwrap_or_else(||Path::new(".")))?;
+            let (overlay_ass,overlay_height)=if let Some((text,height))=render_opt::prepare_overlay_band(&ass,info.width,info.height){
+                let path=work.path().join("subtitle-band.ass");
+                fs::write(&path,text).await?;
+                (path,height)
+            }else{(path.to_path_buf(),info.height)};
+            match build_event_cache(config,&overlay_ass,&ass,info.width,overlay_height,&info.frame_rate,info.duration_seconds,work.path()).await{
+                Ok(Some(cache))=>{
+                    let y=info.height.saturating_sub(overlay_height);
+                    for hw_decode in [true,false]{
+                        match run_nvenc_overlay(config,source,output,profile,codec,&cache,y,hw_decode).await{
+                            Ok(())=>{
+                                metrics["decode_mode"]=json!(if hw_decode{"cuda"}else{"software-upload"});
+                                metrics["subtitle_overlay_mode"]=json!("event-vfr-cuda");
+                                metrics["subtitle_event_cache_states"]=json!(cache.frame_count);
+                                metrics["subtitle_event_cache_unique_textures"]=json!(cache.unique_textures);
+                                metrics["subtitle_event_cache_bytes"]=json!(cache.cache_bytes);
+                                metrics["subtitle_event_cache_build_seconds"]=json!(cache.build_seconds);
+                                return Ok(metrics);
+                            }
+                            Err(e)=>{metrics["cuda_overlay_fallback"]=json!(e.to_string());let _=fs::remove_file(output).await;}
+                        }
+                    }
+                }
+                Ok(None)=>{}
+                Err(e)=>{metrics["event_cache_build_fallback"]=json!(e.to_string());}
+            }
+        }
+    }
+    // Animated/complex ASS or unsupported CUDA pixel formats: exact
+    // source-frame libass composition with hardware encoding.
+    let mut args=vec!["-hide_banner".into(),"-nostdin".into(),"-y".into(),"-v".into(),"warning".into(),"-i".into(),source.to_string_lossy().into_owned()];
+    if let Some(path)=subtitle{args.extend(["-vf".into(),ffmpeg_subtitle_filter(path)?]);}
+    args.extend(["-map".into(),"0:v:0".into(),"-pix_fmt".into(),if preserve_10bit{"p010le".into()}else{"yuv420p".into()}]);
+    args.extend(nvenc_encoder_args(profile,codec));
+    args.extend(["-fps_mode".into(),"passthrough".into(),"-map".into(),"0:a?".into(),"-c:a".into(),"copy".into(),"-movflags".into(),"+faststart".into(),output.to_string_lossy().into_owned()]);
+    run_ffmpeg(config,&args,"NVENC legacy subtitle render").await?;
+    metrics["subtitle_overlay_mode"]=json!(if subtitle.is_some(){"cpu-libass-nvenc"}else{"none"});
+    Ok(metrics)
+}
+
 fn render_gpu_auto_enabled() -> bool {
     let value = std::env::var("VIDEOROLL_V2_RENDER_GPU_AUTO")
         .ok()
@@ -1117,6 +1254,133 @@ pub async fn transcode(
         metrics["gpu_fallback_reason"] = json!(reason);
     }
     Ok(metrics)
+}
+#[derive(Clone)]
+enum LocalBackend {Intel(String),Nvidia(String)}
+#[derive(Clone)]
+struct LocalCandidate {
+    backend:LocalBackend,
+    assignment:RenderAssignment,
+    profile:RenderProfile,
+    slots:usize,
+}
+fn intel_id(device:&str)->Option<String>{
+    let name=Path::new(device).file_name()?.to_str()?;
+    let sys=Path::new("/sys/class/drm").join(name).join("device");
+    if std::fs::read_to_string(sys.join("vendor")).ok()?.trim()!="0x8086"{return None;}
+    let pci=std::fs::canonicalize(sys).ok()?.file_name()?.to_str()?.to_owned();
+    Some(format!("vaapi:{pci}"))
+}
+fn device_profile(base:&RenderProfile,p:&devices::DeviceProfile,codec:&str)->RenderProfile{
+    let mut out=base.clone();
+    out.video_codec=codec.into();
+    if p.quality.is_some(){out.video_crf=p.quality;}
+    if p.preset.is_some(){out.video_preset=p.preset.clone();}
+    out.rate_control=Some(p.rate_control.clone());
+    out.bitrate_kbps=p.bitrate_kbps;
+    out
+}
+async fn acquire_candidate(config:&Config,c:&LocalCandidate,estimate:f64,min_free:u64)->AppResult<(std::fs::File,Option<std::fs::File>)>{
+    match &c.backend{
+        LocalBackend::Intel(device)=>Ok((super::hardware_admission::acquire_render_capacity(&config.storage_root,device,estimate,c.slots).await?,None)),
+        LocalBackend::Nvidia(uuid)=>{
+            let lease=super::hardware_admission::acquire_nvenc_render(&config.storage_root,uuid,estimate,c.slots).await?;
+            let gate=devices::try_ai_gate().ok_or_else(||AppError::Unavailable("CUDA inference owns the GPU gate".into()))?;
+            let live=devices::probe_nvidia(Some(uuid)).await.ok_or_else(||AppError::Unavailable("NVIDIA health probe failed".into()))?;
+            if live.free_mib<min_free{return Err(AppError::Unavailable("NVIDIA reserved AI memory headroom is insufficient".into()));}
+            Ok((lease,Some(gate)))
+        }
+    }
+}
+async fn transcode_with_policy(config:&Config,source:&Path,output:&Path,subtitles:Option<&Path>,profile:&RenderProfile,policy:&devices::LocalDeviceProfiles,pinned_codec:bool)->AppResult<Value>{
+    let started=Instant::now();
+    let probe=probe_video(&config.ffprobe_binary,source).await?;
+    let override_allowed=policy.allow_device_codec && !pinned_codec;
+    let mut candidates=Vec::new();
+    if policy.intel.enabled{
+        if let Some(device)=std::env::var("INTEL_GPU_RENDER_DEVICE").ok().filter(|v|v.starts_with("/dev/dri/renderD") && Path::new(v).exists()){
+            if let Some(id)=intel_id(&device).filter(|v|!devices::cooling_down(v)){
+                if let Some(codec)=devices::choose_codec(&profile.video_codec,&policy.intel,override_allowed,false){
+                    candidates.push(LocalCandidate{backend:LocalBackend::Intel(device),assignment:RenderAssignment{id,backend:"vaapi",codec:codec.into(),encoder:format!("{codec}_vaapi"),nvidia_uuid:None},profile:device_profile(profile,&policy.intel,codec),slots:policy.intel.slots});
+                }
+            }
+        }
+    }
+    if policy.nvidia.enabled{
+        if let Some(codec)=devices::choose_codec(&profile.video_codec,&policy.nvidia,override_allowed,true){
+            if let Some(gpu)=devices::probe_nvidia(policy.nvidia_uuid.as_deref()).await.filter(|v|v.free_mib>=policy.nvidia_min_free_mib){
+                let id=format!("nvidia:{}",gpu.uuid);
+                if !devices::cooling_down(&id){
+                    candidates.push(LocalCandidate{backend:LocalBackend::Nvidia(gpu.uuid.clone()),assignment:RenderAssignment{id,backend:"nvidia",codec:codec.into(),encoder:format!("{codec}_nvenc"),nvidia_uuid:Some(gpu.uuid)},profile:device_profile(profile,&policy.nvidia,codec),slots:policy.nvidia.slots});
+                }
+            }
+        }
+    }
+    let mut errors=Vec::new();
+    let mut wait_seconds=0.0;
+    while !candidates.is_empty(){
+        assignment_progress("waiting_hardware_render").await;
+        let wait=Instant::now();
+        // Cancel-safe tickets: the losing device queue releases its ticket
+        // before the selected hardware lease starts a render.
+        let (index,lease)=if candidates.len()==2{
+            let a=acquire_candidate(config,&candidates[0],estimated_render_seconds(&probe,&candidates[0].profile),policy.nvidia_min_free_mib);
+            let b=acquire_candidate(config,&candidates[1],estimated_render_seconds(&probe,&candidates[1].profile),policy.nvidia_min_free_mib);
+            tokio::select!{biased; v=a=>(0,v),v=b=>(1,v)}
+        }else{(0,acquire_candidate(config,&candidates[0],estimated_render_seconds(&probe,&candidates[0].profile),policy.nvidia_min_free_mib).await)};
+        wait_seconds+=wait.elapsed().as_secs_f64();
+        let c=candidates.remove(index);
+        let (_device_lease,_ai_gate)=match lease{Ok(v)=>v,Err(e)=>{errors.push(format!("{}: {e}",c.assignment.id));continue;}};
+        let id=c.assignment.id.clone();
+        let codec=c.assignment.codec.clone();
+        let backend=c.assignment.backend;
+        let result=RENDER_ASSIGNMENT.scope(c.assignment.clone(),async{
+            assignment_progress("preparing_subtitle_events").await;
+            match &c.backend{
+                LocalBackend::Intel(device)=>{
+                    let target=adaptive_av1_bitrate(&c.profile,&probe);
+                    let mut result=render_intel_gpu(config,source,output,subtitles,&c.profile,device,&probe,target).await;
+                    if target.is_some()&&result.is_err(){
+                        let _=fs::remove_file(output).await;
+                        result=render_intel_gpu(config,source,output,subtitles,&c.profile,device,&probe,None).await;
+                        if let Ok(metrics)=&mut result{metrics["rate_control_fallback"]=json!("automatic VBR failed; original CQP");}
+                    }
+                    result
+                }
+                LocalBackend::Nvidia(_)=>render_nvenc_gpu(config,source,output,subtitles,&c.profile,&probe).await,
+            }
+        }).await;
+        match result{
+            Ok(mut metrics)=>{
+                metrics["device_id"]=json!(id);
+                metrics["backend"]=json!(backend);
+                metrics["output_codec"]=json!(codec);
+                metrics["requested_codec"]=json!(profile.video_codec);
+                metrics["hardware_admission_wait_seconds"]=json!(wait_seconds);
+                metrics["transcode_wall_seconds"]=json!(started.elapsed().as_secs_f64());
+                metrics["transcode_seconds"]=json!((started.elapsed().as_secs_f64()-wait_seconds).max(0.0));
+                metrics["estimated_render_seconds"]=json!(estimated_render_seconds(&probe,&c.profile));
+                metrics["hardware_queue_policy"]=json!("compatible-device-cost-aging");
+                if !errors.is_empty(){metrics["device_fallbacks"]=json!(errors);}
+                return Ok(metrics);
+            }
+            Err(e)=>{
+                devices::failed(&id);
+                errors.push(format!("{id}: {e}"));
+                let _=fs::remove_file(output).await;
+            }
+        }
+    }
+    if !policy.software_fallback{
+        return Err(AppError::Unavailable(format!("no compatible healthy render device: {}",errors.join("; "))));
+    }
+    let mut cpu=profile.clone();cpu.use_intel_gpu=false;
+    let args=encode_args(source,output,subtitles,&cpu,None)?;
+    let codec=devices::normalized_codec(&cpu.video_codec).unwrap_or("h264");
+    let encoder=match codec{"av1"=>"libsvtav1","hevc"=>"libx265",_=>"libx264"};
+    let assignment=RenderAssignment{id:"software".into(),backend:"software",codec:codec.into(),encoder:encoder.into(),nvidia_uuid:None};
+    RENDER_ASSIGNMENT.scope(assignment,async{assignment_progress("preparing_software_render").await;run_ffmpeg(config,&args,"software render").await}).await?;
+    Ok(json!({"encoder":encoder,"device_id":"software","backend":"software","requested_codec":profile.video_codec,"output_codec":codec,"subtitle_overlay_mode":if subtitles.is_some(){"cpu-libass"}else{"none"},"device_fallbacks":errors,"hardware_admission_wait_seconds":wait_seconds,"transcode_wall_seconds":started.elapsed().as_secs_f64(),"transcode_seconds":(started.elapsed().as_secs_f64()-wait_seconds).max(0.0)}))
 }
 pub(crate) async fn ensure_task_asset(
     db: &Database,
@@ -1485,8 +1749,14 @@ pub async fn render(
                 .parent()
                 .ok_or_else(|| AppError::Invalid("render output parent missing".into()))?,
         )?;
+    let policy=if burn{devices::policy(db).await?}else{None};
+    let pinned_codec=if policy.is_some(){
+        sqlx::query_scalar::<_,bool>("SELECT COALESCE(jsonb_typeof(configuration#>'{render,video_codec}')='string',false) FROM vr2_workflows WHERE id=$1")
+            .bind(job.workflow_id).fetch_one(&db.pool).await?
+    }else{false};
     let mut render_metrics = with_render_progress(db,job,duration,async {
         if soft{mux_soft_sub(config,&input,subtitle.as_deref().ok_or_else(||AppError::Conflict("soft subtitle input missing".into()))?,temp.path()).await}
+        else if let Some(policy)=&policy{transcode_with_policy(config,&input,temp.path(),subtitle.as_deref(),&cfg,policy,pinned_codec).await}
         else{transcode(config, &input, temp.path(), subtitle.as_deref(), &cfg).await}
     }).await?;
     let tick=Instant::now();
@@ -1508,6 +1778,34 @@ pub async fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn local_dual_gpu_policy_smoke() {
+        let Ok(root)=std::env::var("VIDEOROLL_DUAL_GPU_TEST_ROOT") else{return;};
+        let root=PathBuf::from(root);
+        let config=Config::from_env().unwrap();
+        let profile=RenderProfile{video_codec:"h264".into(),..RenderProfile::default()};
+        for (intel,backend) in [(true,"vaapi"),(false,"nvidia")] {
+            let mut policy=devices::LocalDeviceProfiles::default();
+            policy.intel.enabled=intel;
+            policy.nvidia.enabled=!intel;
+            policy.software_fallback=false;
+            for (name,expected) in [("static","event"),("dynamic","live")] {
+                let output=root.join(format!("{backend}-{name}.mp4"));
+                let metrics=transcode_with_policy(&config,&root.join("source.mp4"),&output,Some(&root.join(format!("{name}.ass"))),&profile,&policy,true).await.unwrap();
+                assert_eq!(metrics["backend"],backend);
+                assert_eq!(metrics["output_codec"],"h264");
+                let mode=metrics["subtitle_overlay_mode"].as_str().unwrap_or("");
+                if expected=="event"{assert!(mode.contains("event"),"metrics={metrics}");}
+                else{assert!(!mode.contains("event"),"metrics={metrics}");}
+                let check=Command::new(&config.ffprobe_binary).args(["-v","error","-count_frames","-select_streams","v:0","-show_entries","stream=nb_read_frames,avg_frame_rate","-of","json"]).arg(&output).output().await.unwrap();
+                assert!(check.status.success());
+                let value:Value=serde_json::from_slice(&check.stdout).unwrap();
+                assert_eq!(value["streams"][0]["nb_read_frames"],"180");
+                assert_eq!(value["streams"][0]["avg_frame_rate"],"60/1");
+                println!("GPU_SMOKE {backend} {name} {metrics}");
+            }
+        }
+    }
     #[test]
     fn configured_intel_render_node_is_used_automatically_unless_disabled() {
         assert!(render_gpu_requested(false, true, true));
@@ -1673,6 +1971,8 @@ mod tests {
             use_intel_gpu: false,
             video_crf: Some(23),
             video_preset: Some("fast".into()),
+            rate_control: None,
+            bitrate_kbps: None,
             ass_style: "clean_white".into(),
         };
         let metrics = transcode(&config, &source, &output, Some(&subtitle), &profile)
@@ -1738,6 +2038,8 @@ mod tests {
             use_intel_gpu: false,
             video_crf: Some(24),
             video_preset: Some("4".into()),
+            rate_control: None,
+            bitrate_kbps: None,
             ass_style: "clean_white".into(),
         };
         let metrics = transcode(

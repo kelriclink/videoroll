@@ -450,6 +450,8 @@ SELECT jsonb_build_object('sampled_at',now(),'counts',(SELECT to_jsonb(counts) F
  'admitted',(SELECT count(*) FROM live WHERE stage='render' AND state='running' AND external_ticket IS NULL),
  'encoding',(SELECT count(*) FROM live WHERE stage='render' AND state='running' AND external_ticket IS NULL AND result#>>'{render_progress,operation}' IS DISTINCT FROM 'waiting_hardware_render' AND result->'render_progress' IS NOT NULL),
  'waiting',(SELECT count(*) FROM live WHERE stage='render' AND external_ticket IS NULL AND (state='pending' OR state='running' AND result#>>'{render_progress,operation}'='waiting_hardware_render')),
+ 'queued',(SELECT count(*) FROM live WHERE stage='render' AND external_ticket IS NULL AND state='pending'),
+ 'hardware_waiting',(SELECT count(*) FROM live WHERE stage='render' AND external_ticket IS NULL AND state='running' AND result#>>'{render_progress,operation}'='waiting_hardware_render'),
  'failures_1h',(SELECT count(*) FROM vr2_jobs WHERE (stage='render' OR stage='dubbing' AND result->'local_render_ready'='true'::jsonb) AND state='failed' AND updated_at>now()-interval '1 hour')),
  'gpu_deferred',(SELECT count(*) FROM live WHERE last_error='GPU not ready'),
  'gpu_deferred_at',(SELECT max(updated_at) FROM live WHERE last_error='GPU not ready'),
@@ -477,7 +479,7 @@ async fn overview(State(state): State<AppState>) -> AppResult<Json<Value>> {
     }
     let mut result:Value=tokio::time::timeout(Duration::from_secs(4),sqlx::query_scalar(OVERVIEW_SQL).fetch_one(&state.db.pool))
         .await.map_err(|_|crate::AppError::Unavailable("overview database query timed out".into()))??;
-    let render=stage_capacity("VIDEOROLL_V2_RENDER_SLOTS",1);
+    let render=crate::media::hardware_admission::render_capacity();
     result["capacities"]=json!({"download":crate::subtitle_queue_v1::read_concurrency(&result["download_limit"]),
         "subtitle":stage_capacity("VIDEOROLL_V2_SUBTITLE_SLOTS",3),"dubbing":stage_capacity("VIDEOROLL_V2_DUBBING_SLOTS",1).min(2)+crate::media::dubbing::cpu_extra_slots(),
         "render":render,"publish":stage_capacity("VIDEOROLL_V2_PUBLISH_SLOTS",1)});

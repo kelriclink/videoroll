@@ -1,6 +1,10 @@
 import { fetchJson } from "../lib/http";
 import { orchestratorUrl } from "../lib/urls";
 
+export type LocalDeviceProfile = { enabled:boolean; slots:number; codec:string; quality:number|null; preset:string|null; rate_control:string; bitrate_kbps:number|null };
+export type LocalDevicePolicy = { intel:LocalDeviceProfile; nvidia:LocalDeviceProfile; allow_device_codec:boolean; software_fallback:boolean; nvidia_uuid:string|null; nvidia_min_free_mib:number };
+export type LocalDevicePolicyView = { version:number; configured:boolean; profiles:LocalDevicePolicy; node_capacity:number };
+
 export type RenderDevice = {
   id: string; name: string; backend: string; path?: string; index?: number | null;
   encoders?: string[]; max_concurrency?: number; active_jobs: number; available_slots?: number;
@@ -44,11 +48,11 @@ export type ResourceSnapshot = {
 export type OverviewJob = {
   id:string;task_id:string;title:string;stage:string;original_stage:string;state:string;created_at:string;updated_at:string;started_at?:string|null;error?:string|null;
   external:boolean;subtitle_progress?:number|null;publish_progress?:number|null;download_progress?:{progress?:number|null;speed?:number|null;eta_seconds?:number|null}|null;
-  render_progress?: {progress?:number;fps?:number;speed?:number;eta_seconds?:number|null;operation?:string}|null;
+  render_progress?: {progress?:number;fps?:number;speed?:number;eta_seconds?:number|null;operation?:string;observed_at?:string;device_id?:string;backend?:string;codec?:string;encoder?:string;frame?:number;encoded_seconds?:number;duration_seconds?:number}|null;
   dubbing_progress?: {progress?:number;stage?:string;message?:string}|null;
   asr_assignment?: {engine?:string;model?:string}|null;
 };
-export type LocalRenderNode = { online:boolean|null; accepting:boolean|null; capacity:number; admitted:number; encoding:number; waiting:number; failures_1h:number; worker_slots:number };
+export type LocalRenderNode = { online:boolean|null; accepting:boolean|null; capacity:number; admitted:number; encoding:number; waiting:number; queued?:number; hardware_waiting?:number; failures_1h:number; worker_slots:number };
 export type SystemOverview = {
   sampled_at:string;counts:{active:number;attention:number;native_attention:number;stopped:number;published:number;completed:number;total:number;today_completed:number};
   stages:{stage:string;running:number;pending:number;awaiting:number}[];
@@ -59,6 +63,8 @@ export const systemOverview = () => fetchJson<SystemOverview>(orchestratorUrl("/
 export const systemResources = () => fetchJson<ResourceSnapshot>(orchestratorUrl("/system/resources"), {signal:AbortSignal.timeout(10000)});
 
 export const renderManagementApi = {
+  localDeviceProfiles: () => fetchJson<LocalDevicePolicyView>(orchestratorUrl("/render-management/local-device-profiles")),
+  saveLocalDeviceProfiles: (expected_version:number, profiles:LocalDevicePolicy) => fetchJson<LocalDevicePolicyView>(orchestratorUrl("/render-management/local-device-profiles"), {method:"PUT", ...json({expected_version, profiles})}),
   connection: () => fetchJson<RenderConnection>(orchestratorUrl("/render-management/connection")),
   updateConnection: (server_url: string) => fetchJson<RenderConnection>(orchestratorUrl("/render-management/connection"), { method: "PUT", ...json({ server_url }) }),
   enrollments: () => fetchJson<RenderEnrollment[]>(orchestratorUrl("/render-management/enrollments")),
