@@ -49,8 +49,15 @@ The device queue ranks tickets by enqueue timestamp + min(estimated
 compute seconds, 1200). The selector lock serializes selection and
 ticket creation. Each pending ticket has an owner flock; cancellation
 removes its ticket and dead processes leave reclaimable tickets. The
-same VIDEOROLL_V2_RENDER_SLOTS setting (1–3, default 1 if unset) bounds
-both durable admission and exclusive per-device lane locks. Slot zero
+VIDEOROLL_V2_RENDER_SLOTS setting (1–6, default 1 if unset) bounds
+shared durable node admission; independent device profiles cap each GPU at 1–3.
+NVIDIA HEVC may explicitly select 8-bit or Main10; omitted bit depth follows source.
+NVENC auto mode derives VBR from the selected video-stream bitrate × 1.5,
+with a pixel-rate floor (HEVC 0.024, H.264 0.032 bits/pixel/frame),
+rounded to kbps and bounded to 0.25–120 Mbps. Missing metadata or a failed
+automatic VBR attempt falls back to CQP (configured QP, default 23).
+These are conservative heuristics, not measured perceptual quality guarantees.
+Slot zero
 retains the original lock path. The scheduler no longer reserves an
 idle slot for hypothetical short jobs; priority and bounded aging order
 the next available claim, without preempting running encodes.

@@ -45,7 +45,7 @@ fn render_score(now_ms:i64,seconds:f64)->i64{
 // The durable node admission cap is separate from each device's physical lanes.
 pub(crate) fn render_capacity()->i64 {
     std::env::var("VIDEOROLL_V2_RENDER_SLOTS").ok()
-        .and_then(|s|s.parse::<i64>().ok()).unwrap_or(1).clamp(1,3)
+        .and_then(|s|s.parse::<i64>().ok()).unwrap_or(1).clamp(1,6)
 }
 fn render_lane_path(base:&Path,index:usize)->std::path::PathBuf {
     if index==0 {base.to_path_buf()} else {base.with_extension(format!("slot-{index}.lock"))}

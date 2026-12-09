@@ -7,6 +7,7 @@ import { translateApi, type ModelProvider } from "../api/translate";
 import { Button, SettingsSaveBar } from "../components/ui";
 import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 import { autoProfilePatch } from "./autoProfilePatch";
+import { LocalDeviceProfiles } from "../features/render-management/LocalDeviceProfiles";
 import { fetchJson } from "../lib/http";
 import { ORCHESTRATOR_URL } from "../lib/urls";
 import {
@@ -28,10 +29,6 @@ type AutoProfile = {
   burn_in: boolean;
   soft_sub: boolean;
   ass_style: string;
-  video_codec: string;
-  use_intel_gpu: boolean;
-  video_preset?: string | null;
-  video_crf?: number | null;
   primary_font_scale_percent?: number | null;
   secondary_font_scale_percent?: number | null;
 
@@ -61,17 +58,6 @@ type AutoProfile = {
   publish_enable_reprint: boolean;
 };
 
-type IntelHardwareProbe = {
-  checked: boolean;
-  available: boolean;
-  render_device: string;
-  model_name?: string | null;
-  driver?: string | null;
-  pci_slot?: string | null;
-  pci_id?: string | null;
-  detail: string;
-};
-
 function autoProfileSnapshotFromServer(profile: AutoProfile, enabledPlatforms: PublishPlatform[] | null): string {
   const formats = Array.isArray(profile.formats) ? profile.formats : [];
   const platforms = Array.isArray(profile.auto_publish_platforms) ? profile.auto_publish_platforms : [];
@@ -80,10 +66,6 @@ function autoProfileSnapshotFromServer(profile: AutoProfile, enabledPlatforms: P
     burnIn: Boolean(profile.burn_in),
     softSub: Boolean(profile.soft_sub),
     assStyle: profile.ass_style || "clean_white",
-    videoCodec: (profile.video_codec || "av1").toLowerCase(),
-    useIntelGpu: Boolean(profile.use_intel_gpu),
-    videoPresetText: typeof profile.video_preset === "string" ? profile.video_preset : "",
-    videoCrfText: typeof profile.video_crf === "number" ? String(profile.video_crf) : "",
     primaryFontScalePercentText:
       typeof profile.primary_font_scale_percent === "number" ? String(profile.primary_font_scale_percent) : "100",
     secondaryFontScalePercentText:
@@ -126,12 +108,6 @@ export default function SettingsAutoPage() {
   const [burnIn, setBurnIn] = useState(true);
   const [softSub, setSoftSub] = useState(false);
   const [assStyle, setAssStyle] = useState("clean_white");
-  const [videoCodec, setVideoCodec] = useState("av1");
-  const [useIntelGpu, setUseIntelGpu] = useState(false);
-  const [intelProbeBusy, setIntelProbeBusy] = useState(false);
-  const [intelProbe, setIntelProbe] = useState<IntelHardwareProbe | null>(null);
-  const [videoPresetText, setVideoPresetText] = useState<string>("");
-  const [videoCrfText, setVideoCrfText] = useState<string>("");
   const [primaryFontScalePercentText, setPrimaryFontScalePercentText] = useState<string>("100");
   const [secondaryFontScalePercentText, setSecondaryFontScalePercentText] = useState<string>("100");
 
@@ -186,10 +162,6 @@ export default function SettingsAutoPage() {
       setBurnIn(Boolean(profile.burn_in));
       setSoftSub(Boolean(profile.soft_sub));
       setAssStyle(profile.ass_style || "clean_white");
-      setVideoCodec((profile.video_codec || "av1").toLowerCase());
-      setUseIntelGpu(Boolean(profile.use_intel_gpu));
-      setVideoPresetText(typeof profile.video_preset === "string" ? profile.video_preset : "");
-      setVideoCrfText(typeof profile.video_crf === "number" ? String(profile.video_crf) : "");
       setPrimaryFontScalePercentText(typeof profile.primary_font_scale_percent === "number" ? String(profile.primary_font_scale_percent) : "100");
       setSecondaryFontScalePercentText(typeof profile.secondary_font_scale_percent === "number" ? String(profile.secondary_font_scale_percent) : "100");
 
@@ -226,10 +198,6 @@ export default function SettingsAutoPage() {
     refresh();
   }, []);
 
-  useEffect(() => {
-    if (!useIntelGpu) setIntelProbe(null);
-  }, [useIntelGpu]);
-
   const formatsOut = useMemo(
     () => [formats.srt ? "srt" : null, formats.ass ? "ass" : null].filter(Boolean) as string[],
     [formats],
@@ -240,10 +208,6 @@ export default function SettingsAutoPage() {
     burnIn,
     softSub,
     assStyle,
-    videoCodec,
-    useIntelGpu,
-    videoPresetText,
-    videoCrfText,
     primaryFontScalePercentText,
     secondaryFontScalePercentText,
     asrEngine,
@@ -279,13 +243,6 @@ export default function SettingsAutoPage() {
       const availableAutoPublishPlatforms = enabledPlatformsLoaded
         ? autoPublishPlatforms.filter((platform) => enabledPlatforms.includes(platform))
         : autoPublishPlatforms;
-      const crfRaw = videoCrfText.trim();
-      let video_crf: number | null = null;
-      if (crfRaw) {
-        const n = Number(crfRaw);
-        if (!Number.isFinite(n) || !Number.isInteger(n)) throw new Error("视频质量参数必须是整数");
-        video_crf = n;
-      }
       const primary_font_scale_percent = Number(primaryFontScalePercentText.trim() || "100");
       if (!Number.isFinite(primary_font_scale_percent) || !Number.isInteger(primary_font_scale_percent)) {
         throw new Error("主字幕字号必须是整数百分比");
@@ -300,16 +257,11 @@ export default function SettingsAutoPage() {
       if (secondary_font_scale_percent < 25 || secondary_font_scale_percent > 300) {
         throw new Error("辅字幕字号百分比必须在 25~300 之间");
       }
-      const presetRaw = videoPresetText.trim();
       const payload = {
           formats: formatsOut,
           burn_in: burnIn,
           soft_sub: softSub,
           ass_style: assStyle,
-          video_codec: videoCodec,
-          use_intel_gpu: useIntelGpu,
-          video_preset: presetRaw ? presetRaw : null,
-          video_crf,
           primary_font_scale_percent,
           secondary_font_scale_percent,
           asr_engine: asrEngine,
@@ -354,7 +306,7 @@ export default function SettingsAutoPage() {
   async function restoreDefaults() {
     const ok = await confirm({
       title: "恢复默认配置",
-      message: "恢复默认只修改当前表单，仍需点击保存才会写入后端。",
+      message: "恢复默认只修改自动处理表单，仍需点击保存才会写入后端；独立 GPU 配置不受影响。",
       confirmLabel: "恢复默认",
       tone: "warning",
     });
@@ -363,10 +315,6 @@ export default function SettingsAutoPage() {
     setBurnIn(true);
     setSoftSub(false);
     setAssStyle("clean_white");
-    setVideoCodec("av1");
-    setUseIntelGpu(false);
-    setVideoPresetText("");
-    setVideoCrfText("");
     setPrimaryFontScalePercentText("100");
     setSecondaryFontScalePercentText("100");
     setAsrEngine("auto");
@@ -391,23 +339,6 @@ export default function SettingsAutoPage() {
     setPublishEnableReprint(true);
   }
 
-  async function detectIntelHardware() {
-    setIntelProbeBusy(true);
-    try {
-      const probe = await fetchJson<IntelHardwareProbe>(`${ORCHESTRATOR_URL}/subtitle/hardware/intel`);
-      setIntelProbe(probe);
-    } catch (e: unknown) {
-      setIntelProbe({
-        checked: true,
-        available: false,
-        render_device: "/dev/dri/renderD128",
-        detail: e instanceof Error ? e.message : String(e),
-      });
-    } finally {
-      setIntelProbeBusy(false);
-    }
-  }
-
   return (
     <div className="space-y-4">
       <div className="px-1">
@@ -416,6 +347,7 @@ export default function SettingsAutoPage() {
         {error ? <div className="mt-3 text-sm text-rose-700">{error}</div> : null}
       </div>
 
+      <LocalDeviceProfiles />
       <div className="vr-section">
         <div className="flex items-center justify-between gap-2">
           <div className="text-sm font-semibold">字幕与视频</div>
@@ -455,112 +387,7 @@ export default function SettingsAutoPage() {
                 软字幕（mkv）
               </label>
             </div>
-            <div className="mt-3">
-              <label className="block">
-                <div className="mb-1 text-xs text-slate-600">视频编码</div>
-                <select className="w-full rounded border px-3 py-2 text-sm" value={videoCodec} onChange={(e) => setVideoCodec(e.target.value)}>
-                  <option value="av1">av1（体积更小，编码更慢）</option>
-                  <option value="h264">h264（兼容更好，编码更快）</option>
-                </select>
-              </label>
-              <div className="mt-2 text-xs text-slate-500">提示：只有在启用 “硬字幕（burn-in）” 时才会用到该编码设置。</div>
-            </div>
-            <div className="mt-3 flex items-center gap-3 text-sm">
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={useIntelGpu}
-                  onChange={(e) => setUseIntelGpu(e.target.checked)}
-                />
-                启用 Intel iGPU 硬件编码
-              </label>
-            </div>
-            {useIntelGpu ? (
-              <div className="mt-3 rounded border border-slate-200 bg-slate-50 p-3">
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => detectIntelHardware()}
-                    disabled={intelProbeBusy}
-                    className="rounded border border-slate-300 bg-white px-3 py-2 text-sm hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    {intelProbeBusy ? "检测中..." : "检测硬件"}
-                  </button>
-                  {intelProbe?.available && intelProbe.model_name ? (
-                    <div className="text-sm text-emerald-700">已检测到：{intelProbe.model_name}</div>
-                  ) : null}
-                  {intelProbe && !intelProbe.available ? (
-                    <div className="text-sm text-amber-700">未检测到可用 Intel 硬件</div>
-                  ) : null}
-                </div>
-                {intelProbe ? (
-                  <div className="mt-2 text-xs text-slate-600">
-                    <div>{intelProbe.detail || (intelProbe.available ? "已检测到 Intel 硬件" : "当前未检测到可用 Intel 硬件")}</div>
-                    <div className="mt-1">
-                      设备：{intelProbe.render_device || "-"}
-                      {intelProbe.driver ? ` · 驱动：${intelProbe.driver}` : ""}
-                      {intelProbe.pci_slot ? ` · PCI：${intelProbe.pci_slot}` : ""}
-                      {intelProbe.pci_id ? ` · ID：${intelProbe.pci_id}` : ""}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="mt-2 text-xs text-slate-500">
-                    点击“检测硬件”后，会显示当前容器可见的 Intel 显卡型号。
-                  </div>
-                )}
-              </div>
-            ) : null}
-            <div className="mt-2 text-xs text-slate-500">
-              提示：这里只加速硬字幕的最终视频编码。字幕烧录本身仍是 CPU 过滤；软字幕只是封装，不走 GPU。当前 Intel 路径支持 h264/av1。
-            </div>
-            <div className="mt-3">
-              <label className="block">
-                <div className="mb-1 text-xs text-slate-600">
-                  {useIntelGpu ? "视频质量（Intel QP / global_quality）" : "视频质量（CRF，可留空使用默认值）"}
-                </div>
-                <input
-                  className="w-full rounded border px-3 py-2 text-sm"
-                  value={videoCrfText}
-                  onChange={(e) => setVideoCrfText(e.target.value)}
-                  placeholder={
-                    useIntelGpu
-                      ? videoCodec === "h264"
-                        ? "默认 23（Intel h264 CQP）"
-                        : "默认 24（Intel av1 global_quality）"
-                      : videoCodec === "h264"
-                        ? "默认 18（h264 CRF）"
-                        : "默认 24（av1 CRF）"
-                  }
-                />
-              </label>
-              <div className="mt-2 text-xs text-slate-500">
-                {useIntelGpu
-                  ? "提示：Intel GPU 下该值是 CQP / global_quality，不是 CRF；越小质量越高、文件通常越大。"
-                  : "提示：软件编码下使用 CRF；越小质量越高、体积越大、编码通常越慢。常用范围：h264 18~28；av1 24~35。"}
-              </div>
-            </div>
-            <div className="mt-3">
-              <label className="block">
-                <div className="mb-1 text-xs text-slate-600">编码预设（可选）</div>
-                <input
-                  className="w-full rounded border px-3 py-2 text-sm"
-                  value={videoPresetText}
-                  onChange={(e) => setVideoPresetText(e.target.value)}
-                  placeholder={
-                    useIntelGpu
-                      ? videoCodec === "h264"
-                        ? "留空=驱动默认（Intel h264）"
-                        : "留空=驱动默认（Intel av1）；可填 0..13"
-                      : videoCodec === "h264"
-                        ? "默认 veryfast（h264）"
-                        : "默认 4（av1, 0..13 越小越慢）"
-                  }
-                />
-              </label>
-              <div className="mt-2 text-xs text-slate-500">
-                提示：CPU h264 可用 ultrafast..veryslow；CPU av1（SVT）为 0..13。Intel GPU 开启时，h264 文本 preset 和 av1 的 0..13 都会映射到 VAAPI quality。
-              </div>
-            </div>
+            <p className="mt-3 text-xs text-slate-500">硬字幕使用下方共享的 GPU 调度配置，保留原始视频帧率；软字幕仅封装，不重新编码。</p>
             <div className="mt-3 grid gap-3 lg:grid-cols-2">
               <label className="block">
                 <div className="mb-1 text-xs text-slate-600">主字幕字号（%）</div>

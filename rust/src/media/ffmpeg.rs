@@ -535,6 +535,21 @@ fn adaptive_av1_bitrate(profile: &RenderProfile, probe: &Value) -> Option<u64> {
         || profile.rate_control.as_deref().is_some_and(|v|v!="auto") {
         return None;
     }
+    adaptive_source_bitrate(probe,0.016)
+}
+// NVIDIA auto mode uses the device QP only as a fallback; fixed modes
+// retain their explicit settings. HEVC/H.264 use a higher pixel-rate floor
+// than AV1, since they are less efficient at equivalent quality.
+fn adaptive_nvenc_bitrate(profile:&RenderProfile,probe:&Value)->Option<u64>{
+    if profile.rate_control.as_deref()!=Some("auto"){return None;}
+    let floor=match devices::normalized_codec(&profile.video_codec)? {
+        "hevc"=>0.024,
+        "h264"=>0.032,
+        _=>return None,
+    };
+    adaptive_source_bitrate(probe,floor)
+}
+fn adaptive_source_bitrate(probe:&Value,bits_per_pixel_frame:f64)->Option<u64>{
     let info = render_info(probe).ok()?;
     let value = &probe["streams"].as_array()?.iter().find(|s| s["codec_type"] == "video")?["bit_rate"];
     let source = value.as_u64().or_else(|| value.as_str()?.parse().ok())?;
@@ -542,7 +557,7 @@ fn adaptive_av1_bitrate(profile: &RenderProfile, probe: &Value) -> Option<u64> {
     let fps = render_opt::parse_rational(&info.frame_rate)?;
     if !fps.is_finite() || fps <= 0.0 || fps > 240.0 { return None; }
     // 50% generational/subtitle headroom, with a pixel-rate floor.
-    let floor = (info.width as f64 * info.height as f64 * fps * 0.016).ceil() as u64;
+    let floor = (info.width as f64 * info.height as f64 * fps * bits_per_pixel_frame).ceil() as u64;
     let target = source.saturating_mul(3).div_ceil(2).max(floor).clamp(250_000,120_000_000);
     Some(target.div_ceil(1000)*1000)
 }
@@ -1069,20 +1084,24 @@ async fn render_intel_gpu(
     });
     Ok(metrics)
 }
-fn nvenc_encoder_args(profile:&RenderProfile,codec:&str)->Vec<String>{
+fn nvenc_encoder_args(profile:&RenderProfile,codec:&str,target:Option<u64>)->Vec<String>{
     let encoder=if codec=="hevc"{"hevc_nvenc"}else{"h264_nvenc"};
     let preset=profile.video_preset.as_deref().filter(|v|matches!(*v,"p1"|"p2"|"p3"|"p4"|"p5"|"p6"|"p7")).unwrap_or("p5");
     let quality=profile.video_crf.unwrap_or(23).min(51);
     let mut args=vec!["-c:v".into(),encoder.into(),"-gpu".into(),"0".into(),"-preset".into(),preset.into()];
     let bitrate=profile.bitrate_kbps.filter(|b|(100..=120000).contains(b)).map(|b|u64::from(b)*1000);
     match (profile.rate_control.as_deref(),bitrate) {
+        (Some("auto"),_) if target.is_some() => {
+            let rate=target.unwrap();
+            args.extend(["-rc".into(),"vbr".into(),"-b:v".into(),rate.to_string(),"-maxrate".into(),rate.saturating_mul(2).to_string(),"-bufsize".into(),rate.saturating_mul(4).to_string()]);
+        }
         (Some("cbr"),Some(rate)) => args.extend(["-rc".into(),"cbr".into(),"-b:v".into(),rate.to_string(),"-maxrate".into(),rate.to_string(),"-bufsize".into(),rate.saturating_mul(2).to_string()]),
         (Some("vbr"),Some(rate)) => args.extend(["-rc".into(),"vbr".into(),"-b:v".into(),rate.to_string(),"-maxrate".into(),rate.saturating_mul(2).to_string(),"-bufsize".into(),rate.saturating_mul(4).to_string()]),
         _ => args.extend(["-rc".into(),"constqp".into(),"-qp".into(),quality.to_string()]),
     }
     args
 }
-async fn run_nvenc_overlay(config:&Config,source:&Path,output:&Path,profile:&RenderProfile,codec:&str,cache:&EventCache,overlay_y:u32,hw_decode:bool)->AppResult<()>{
+async fn run_nvenc_overlay(config:&Config,source:&Path,output:&Path,profile:&RenderProfile,codec:&str,cache:&EventCache,overlay_y:u32,hw_decode:bool,target:Option<u64>)->AppResult<()>{
     let mut args=vec!["-hide_banner".into(),"-nostdin".into(),"-y".into(),"-v".into(),"warning".into(),"-init_hw_device".into(),"cuda=nv:0".into(),"-filter_hw_device".into(),"nv".into()];
     if hw_decode{
         args.extend(["-hwaccel".into(),"cuda".into(),"-hwaccel_device".into(),"nv".into(),"-hwaccel_output_format".into(),"cuda".into()]);
@@ -1091,16 +1110,22 @@ async fn run_nvenc_overlay(config:&Config,source:&Path,output:&Path,profile:&Ren
     let main=if hw_decode{"scale_cuda=format=yuv420p"}else{"format=yuv420p,hwupload"};
     let graph=format!("[0:v]{main}[main];[1:v]format=yuva420p,hwupload[sub];[main][sub]overlay_cuda=x=0:y={overlay_y}:shortest=0:repeatlast=1:eof_action=repeat[out]");
     args.extend(["-filter_complex".into(),graph,"-map".into(),"[out]".into()]);
-    args.extend(nvenc_encoder_args(profile,codec));
+    args.extend(nvenc_encoder_args(profile,codec,target));
+    if codec=="hevc" {args.extend(["-profile:v".into(),"main".into(),"-bf".into(),"0".into()]);}
     args.extend(["-fps_mode".into(),"passthrough".into(),"-map".into(),"0:a?".into(),"-c:a".into(),"copy".into(),"-movflags".into(),"+faststart".into(),output.to_string_lossy().into_owned()]);
     run_ffmpeg(config,&args,"NVENC subtitle overlay").await
 }
-async fn render_nvenc_gpu(config:&Config,source:&Path,output:&Path,subtitle:Option<&Path>,profile:&RenderProfile,probe:&Value)->AppResult<Value>{
+async fn render_nvenc_gpu(config:&Config,source:&Path,output:&Path,subtitle:Option<&Path>,profile:&RenderProfile,probe:&Value,bit_depth:Option<u8>,target:Option<u64>)->AppResult<Value>{
     let info=render_info(probe)?;
     let codec=devices::normalized_codec(&profile.video_codec).filter(|c|*c!="av1")
         .ok_or_else(||AppError::Invalid("NVENC device does not support requested codec".into()))?;
-    let preserve_10bit=info.bit_depth>8 && codec=="hevc";
+    let preserve_10bit=codec=="hevc" && bit_depth.map_or(info.bit_depth>8, |depth| depth==10);
     let mut metrics=json!({"encoder":format!("{codec}_nvenc"),"decode_mode":"software","audio_mode":"copy","source_frame_rate":info.frame_rate,"source_bit_depth":info.bit_depth,"output_bit_depth":if preserve_10bit{10}else{8},"video_width":info.width,"video_height":info.height});
+    let explicit_bitrate=profile.bitrate_kbps.filter(|b|(100..=120000).contains(b) && matches!(profile.rate_control.as_deref(),Some("vbr"|"cbr"))).map(|v|u64::from(v)*1000);
+    let effective_bitrate=explicit_bitrate.or(target);
+    metrics["video_rate_control"]=json!(if explicit_bitrate.is_some() && profile.rate_control.as_deref()==Some("cbr"){"CBR"}else if effective_bitrate.is_some(){"VBR"}else{"CQP"});
+    metrics["target_video_bitrate"]=json!(effective_bitrate);
+    metrics["video_quantizer"]=json!(if effective_bitrate.is_some(){None}else{Some(profile.video_crf.unwrap_or(23).min(51))});
     if let Some(path)=subtitle.filter(|_|!preserve_10bit){
         let ass=fs::read_to_string(path).await?;
         if render_opt::ass_is_static(&ass) && ffmpeg_filter_available(config,"overlay_cuda").await{
@@ -1114,7 +1139,7 @@ async fn render_nvenc_gpu(config:&Config,source:&Path,output:&Path,subtitle:Opti
                 Ok(Some(cache))=>{
                     let y=info.height.saturating_sub(overlay_height);
                     for hw_decode in [true,false]{
-                        match run_nvenc_overlay(config,source,output,profile,codec,&cache,y,hw_decode).await{
+                        match run_nvenc_overlay(config,source,output,profile,codec,&cache,y,hw_decode,target).await{
                             Ok(())=>{
                                 metrics["decode_mode"]=json!(if hw_decode{"cuda"}else{"software-upload"});
                                 metrics["subtitle_overlay_mode"]=json!("event-vfr-cuda");
@@ -1138,7 +1163,10 @@ async fn render_nvenc_gpu(config:&Config,source:&Path,output:&Path,subtitle:Opti
     let mut args=vec!["-hide_banner".into(),"-nostdin".into(),"-y".into(),"-v".into(),"warning".into(),"-i".into(),source.to_string_lossy().into_owned()];
     if let Some(path)=subtitle{args.extend(["-vf".into(),ffmpeg_subtitle_filter(path)?]);}
     args.extend(["-map".into(),"0:v:0".into(),"-pix_fmt".into(),if preserve_10bit{"p010le".into()}else{"yuv420p".into()}]);
-    args.extend(nvenc_encoder_args(profile,codec));
+    args.extend(nvenc_encoder_args(profile,codec,target));
+    if codec=="hevc" {
+        args.extend(["-profile:v".into(),if preserve_10bit{"main10".into()}else{"main".into()},"-bf".into(),"0".into()]);
+    }
     args.extend(["-fps_mode".into(),"passthrough".into(),"-map".into(),"0:a?".into(),"-c:a".into(),"copy".into(),"-movflags".into(),"+faststart".into(),output.to_string_lossy().into_owned()]);
     run_ffmpeg(config,&args,"NVENC legacy subtitle render").await?;
     metrics["subtitle_overlay_mode"]=json!(if subtitle.is_some(){"cpu-libass-nvenc"}else{"none"});
@@ -1347,7 +1375,16 @@ async fn transcode_with_policy(config:&Config,source:&Path,output:&Path,subtitle
                     }
                     result
                 }
-                LocalBackend::Nvidia(_)=>render_nvenc_gpu(config,source,output,subtitles,&c.profile,&probe).await,
+                LocalBackend::Nvidia(_)=>{
+                    let target=adaptive_nvenc_bitrate(&c.profile,&probe);
+                    let mut result=render_nvenc_gpu(config,source,output,subtitles,&c.profile,&probe,policy.nvidia.bit_depth,target).await;
+                    if target.is_some()&&result.is_err(){
+                        let _=fs::remove_file(output).await;
+                        result=render_nvenc_gpu(config,source,output,subtitles,&c.profile,&probe,policy.nvidia.bit_depth,None).await;
+                        if let Ok(metrics)=&mut result{metrics["rate_control_fallback"]=json!("automatic VBR failed; original CQP");}
+                    }
+                    result
+                }
             }
         }).await;
         match result{
@@ -1863,6 +1900,25 @@ mod tests {
         let args=encode_args(Path::new("/tmp/a.mp4"),Path::new("/tmp/b.mp4"),None,&p,None).unwrap();
         assert!(args.windows(2).any(|v|v[0]=="-c:a" && v[1]=="copy"));
         assert!(args.windows(2).any(|v|v[0]=="-crf" && v[1]=="24"));
+    }
+    #[test]
+    fn automatic_nvenc_rate_and_cqp_fallback(){
+        let mut p=RenderProfile{video_codec:"hevc".into(),video_crf:Some(23),rate_control:Some("auto".into()),..RenderProfile::default()};
+        let probe=json!({"format":{"duration":"10"},"streams":[{"codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"30/1","bit_rate":"2000000"}]});
+        let target=adaptive_nvenc_bitrate(&p,&probe).unwrap();
+        assert_eq!(target,3_000_000);
+        let args=nvenc_encoder_args(&p,"hevc",Some(target));
+        assert!(args.windows(2).any(|v|v[0]=="-rc"&&v[1]=="vbr"));
+        assert!(args.windows(2).any(|v|v[0]=="-b:v"&&v[1]=="3000000"));
+        let fallback=nvenc_encoder_args(&p,"hevc",None);
+        assert!(fallback.windows(2).any(|v|v[0]=="-rc"&&v[1]=="constqp"));
+        assert!(fallback.windows(2).any(|v|v[0]=="-qp"&&v[1]=="23"));
+        assert!(adaptive_nvenc_bitrate(&p,&json!({})).is_none());
+        p.rate_control=Some("cqp".into());
+        assert!(adaptive_nvenc_bitrate(&p,&probe).is_none());
+        assert!(nvenc_encoder_args(&p,"hevc",Some(target)).windows(2).any(|v|v[0]=="-rc"&&v[1]=="constqp"));
+        p.rate_control=Some("cbr".into());p.bitrate_kbps=Some(5000);
+        assert!(nvenc_encoder_args(&p,"hevc",None).windows(2).any(|v|v[0]=="-b:v"&&v[1]=="5000000"));
     }
     #[tokio::test]
     async fn original_video_av1_rate_benchmark() {

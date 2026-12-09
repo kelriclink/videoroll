@@ -1,7 +1,7 @@
 import { fetchJson } from "../lib/http";
 import { orchestratorUrl } from "../lib/urls";
 
-export type LocalDeviceProfile = { enabled:boolean; slots:number; codec:string; quality:number|null; preset:string|null; rate_control:string; bitrate_kbps:number|null };
+export type LocalDeviceProfile = { enabled:boolean; slots:number; codec:string; quality:number|null; preset:string|null; rate_control:string; bitrate_kbps:number|null; bit_depth?:number|null };
 export type LocalDevicePolicy = { intel:LocalDeviceProfile; nvidia:LocalDeviceProfile; allow_device_codec:boolean; software_fallback:boolean; nvidia_uuid:string|null; nvidia_min_free_mib:number };
 export type LocalDevicePolicyView = { version:number; configured:boolean; profiles:LocalDevicePolicy; node_capacity:number };
 

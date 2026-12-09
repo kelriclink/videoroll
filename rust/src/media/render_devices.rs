@@ -18,6 +18,8 @@ pub(crate) struct DeviceProfile {
     pub preset: Option<String>,
     pub rate_control: String,
     pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub bit_depth: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,8 +35,8 @@ pub(crate) struct LocalDeviceProfiles {
 impl Default for LocalDeviceProfiles {
     fn default() -> Self {
         Self {
-            intel: DeviceProfile {enabled:true, slots:2, codec:"av1".into(), quality:None, preset:None, rate_control:"auto".into(), bitrate_kbps:None},
-            nvidia: DeviceProfile {enabled:true, slots:1, codec:"h264".into(), quality:Some(23), preset:Some("p5".into()), rate_control:"cqp".into(), bitrate_kbps:None},
+            intel: DeviceProfile {enabled:true, slots:2, codec:"av1".into(), quality:None, preset:None, rate_control:"auto".into(), bitrate_kbps:None, bit_depth:None},
+            nvidia: DeviceProfile {enabled:true, slots:1, codec:"h264".into(), quality:Some(23), preset:Some("p5".into()), rate_control:"cqp".into(), bitrate_kbps:None, bit_depth:None},
             allow_device_codec:false, software_fallback:true, nvidia_uuid:None, nvidia_min_free_mib:8192,
         }
     }
@@ -54,7 +56,8 @@ impl LocalDeviceProfiles {
                     || v.parse::<u8>().is_ok_and(|n| n <= 13)
                 }
             });
-            if !codec_ok || !(1..=3).contains(&p.slots)
+            let depth_ok = p.bit_depth.is_none_or(|depth| name == "nvidia" && (depth == 8 || (depth == 10 && (p.codec == "task" || normalized_codec(&p.codec) == Some("hevc")))));
+            if !codec_ok || !depth_ok || !(1..=3).contains(&p.slots)
                 || p.quality.is_some_and(|q| q > 63 || (name == "nvidia" && q > 51))
                 || !preset_ok || !matches!(p.rate_control.as_str(),"auto"|"cqp"|"vbr"|"cbr")
                 || p.bitrate_kbps.is_some_and(|b| !(100..=120000).contains(&b))
@@ -170,6 +173,22 @@ mod tests{
         assert_eq!(choose_codec("av1",&p.nvidia,true,true),Some("h264"));
         assert_eq!(choose_codec("h264",&p.intel,false,false),Some("h264"));
         assert_eq!(choose_codec("h264",&p.intel,true,false),Some("av1"));
+    }
+    #[test]
+    fn hevc_main10_three_slots_and_legacy_policy(){
+        let mut p=LocalDeviceProfiles::default();
+        p.nvidia.slots=3;
+        p.nvidia.codec="hevc".into();
+        p.nvidia.bit_depth=Some(10);
+        assert!(p.validate().is_ok());
+        let mut stored=serde_json::to_value(&p).unwrap();
+        stored["nvidia"].as_object_mut().unwrap().remove("bit_depth");
+        assert_eq!(serde_json::from_value::<LocalDeviceProfiles>(stored).unwrap().nvidia.bit_depth,None);
+        p.nvidia.codec="h264".into();
+        assert!(p.validate().is_err());
+        p.nvidia.codec="hevc".into();
+        p.nvidia.bit_depth=Some(12);
+        assert!(p.validate().is_err());
     }
     #[test]
     fn rejects_invalid_device_params(){
