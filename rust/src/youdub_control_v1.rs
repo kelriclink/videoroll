@@ -962,6 +962,7 @@ async fn configure_native(
         checked_runtime(&root)?;
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(root.join(".videoroll-control.lock"))?;
@@ -1035,6 +1036,7 @@ async fn configure_provider(
         checked_runtime(&root)?;
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(root.join(".videoroll-control.lock"))?;
@@ -1121,6 +1123,7 @@ async fn configure_batch(
         checked_runtime(&root)?;
         let lock = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(root.join(".videoroll-control.lock"))?;
@@ -1170,6 +1173,7 @@ async fn configure_moss_batch(
         checked_runtime(&root)?;
         let lock = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(root.join(".videoroll-control.lock"))?;

@@ -17,7 +17,7 @@ pub mod bilibili_discovery_v1;
 pub mod bilibili_publish_v1;
 pub mod bilibili_settings_v1;
 pub mod browser_gateway_v1;
-pub mod compat;
+
 pub mod config;
 pub mod database;
 pub mod desktop_grants_v1;
@@ -51,7 +51,7 @@ pub mod playout;
 pub mod providers;
 pub mod publish;
 pub mod publish_batch_events;
-pub mod publish_legacy;
+pub mod publish_selection;
 mod publish_legacy_reconcile;
 pub mod publish_meta;
 pub mod publish_platforms;

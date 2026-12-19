@@ -13,7 +13,7 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-from videoroll.db.schema_compat import add_column_if_missing
+from vr_schema.schema_compat import add_column_if_missing
 
 
 revision: str = "0003_task_stop_controls"

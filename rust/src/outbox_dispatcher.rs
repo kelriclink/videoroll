@@ -26,9 +26,9 @@ pub fn native_only() -> bool {
 }
 
 pub fn validate_config(cfg: &Config) -> AppResult<()> {
-    if native_only() && (cfg.legacy_publish_allowed || cfg.compat_writes_allowed) {
+    if cfg.legacy_publish_allowed || cfg.compat_writes_allowed || cfg.compat_orchestrator_url.is_some() || cfg.legacy_orchestrator_url.is_some() {
         return Err(AppError::Conflict(
-            "native-only outbox excludes legacy publication and compatibility writes".into(),
+            "legacy API forwarding and legacy publishing have been retired; remove their configuration".into(),
         ));
     }
     Ok(())

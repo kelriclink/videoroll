@@ -20,6 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      - name: Install native link dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libssl-dev
       - name: Check formatting
         run: cargo fmt --check
       - name: Check all targets
@@ -62,20 +64,24 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements.lock
+          cache-dependency-path: migrations/requirements.txt
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Install isolated comparison dependencies
         run: |
-          python -m pip install -c requirements.lock -e ".[dev,dubbing]"
+          git fetch --depth=1 origin 89ef85b9b8bfa0e222eee1e61d3964c2446c2a81
+          mkdir -p "$RUNNER_TEMP/videoroll-reference"
+          git archive 89ef85b9b8bfa0e222eee1e61d3964c2446c2a81 | tar -x -C "$RUNNER_TEMP/videoroll-reference"
+          python -m pip install -c "$RUNNER_TEMP/videoroll-reference/requirements.lock" -e "$RUNNER_TEMP/videoroll-reference[dev,dubbing]"
+          echo "VIDEOROLL_REFERENCE_SRC=$RUNNER_TEMP/videoroll-reference/src" >> "$GITHUB_ENV"
           npm install --prefix "$RUNNER_TEMP/vr-smoke-node" --no-save --package-lock=false --no-audit --no-fund ws@8.18.3
           echo "VIDEOROLL_V2_TEST_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
           echo "NODE_PATH=$RUNNER_TEMP/vr-smoke-node/node_modules" >> "$GITHUB_ENV"
       - name: Install FFmpeg and verify runtime requirements
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg libssl-dev
           docker version && ffmpeg -version && ffprobe -version
       - name: Fetch locked Rust dependencies for offline smoke commands
         run: cargo fetch --manifest-path rust/Cargo.toml --locked

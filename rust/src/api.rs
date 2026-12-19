@@ -395,6 +395,6 @@ pub fn router(state: AppState) -> Router {
         )
         .nest("/api/v1", legacy)
         .nest("/api/v2", protected)
-        .fallback(crate::compat::fallback)
+        .fallback(|| async { crate::AppError::NotFound("unsupported route".into()) })
         .with_state(state)
 }

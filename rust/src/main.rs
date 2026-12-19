@@ -12,7 +12,7 @@ use videoroll_v2::{
 #[command(
     name = "videoroll-v2",
     version,
-    about = "VideoRoll v2 Rust control plane (isolated migration)"
+    about = "VideoRoll Rust control plane"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -20,7 +20,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Upgrade only v2 tables. Never modifies existing v1 table definitions.
+    /// Apply pending SQLx migrations to the initialized VideoRoll database.
     Migrate,
     /// Bind an independent API, without starting any media/publishing jobs.
     Api,
@@ -28,7 +28,7 @@ enum Command {
     Service {
         service: videoroll_v2::legacy_service_v1::LegacyService,
     },
-    /// Start durable workflow workers. Requires a separate testing database.
+    /// Start durable workflow workers. Uses PostgreSQL leases and the configured storage root.
     Worker,
     /// Internal child-owned local ASR broker (no database or HTTP).
     AsrBroker { #[arg(long)] root: std::path::PathBuf },

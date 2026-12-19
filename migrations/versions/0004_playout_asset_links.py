@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from alembic import op
 import sqlalchemy as sa
 
-from videoroll.db.schema_compat import create_index_if_missing, create_table_if_missing
+from vr_schema.schema_compat import create_index_if_missing, create_table_if_missing
 
 
 revision: str = "0004_playout_asset_links"

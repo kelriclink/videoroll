@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from videoroll.utils.db_only import strip_legacy_encrypted_values
+from db_only_recovery import strip_legacy_encrypted_values
 
 
 def test_strip_legacy_secret_fields_preserves_database_plaintext() -> None:

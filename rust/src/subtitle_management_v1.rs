@@ -732,7 +732,7 @@ mod tests {
         let original:Value=sqlx::query_scalar("SELECT configuration FROM vr2_workflows WHERE id=$1").bind(flow).fetch_one(&db.pool).await.unwrap();
         // The Python HTTP fixture saved these fields via PUT, after the
         // workflow had already been created. Verify the actual consumers.
-        let choice=crate::publish_legacy::read_selection(&db,&item).await.unwrap();
+        let choice=crate::publish_selection::read_selection(&db,&item).await.unwrap();
         assert!(choice.enabled && choice.platforms==["bilibili","kuaishou"]);
         assert!(!dubbing::auto_enabled(&db,&item).await.unwrap());
         let p=ffmpeg::profile(&db,&item).await.unwrap();
@@ -740,13 +740,13 @@ mod tests {
         assert_eq!(p.video_preset.as_deref(),Some("5"));
         assert_eq!(p.video_crf,Some(58));
         saved(&db,json!({"auto_publish":false,"auto_publish_platforms":[],"auto_dub_p2":true,"asr_engine":"auto","asr_model":"fixture-one","video_codec":"h264","burn_in":false})).await;
-        let choice=crate::publish_legacy::read_selection(&db,&item).await.unwrap();
+        let choice=crate::publish_selection::read_selection(&db,&item).await.unwrap();
         assert!(!choice.enabled && choice.platforms.is_empty());
         assert!(dubbing::auto_enabled(&db,&item).await.unwrap());
         assert_eq!(asr::runtime_asr_config(&config,&db,&item).await.unwrap().unwrap().asr_model,"fixture-one");
         let p=ffmpeg::profile(&db,&item).await.unwrap();assert_eq!(p.video_codec,"h264");assert!(!p.burn_in);
         saved(&db,json!({"auto_publish":true,"auto_publish_platforms":["douyin","kuaishou"],"auto_dub_p2":true,"asr_engine":"auto","asr_model":"fixture-two","video_codec":"av1","burn_in":true})).await;
-        let choice=crate::publish_legacy::read_selection(&db,&item).await.unwrap();
+        let choice=crate::publish_selection::read_selection(&db,&item).await.unwrap();
         assert!(choice.enabled && choice.platforms==["douyin","kuaishou"]);
         assert!(dubbing::auto_enabled(&db,&item).await.unwrap());
         assert_eq!(asr::runtime_asr_config(&config,&db,&item).await.unwrap().unwrap().asr_model,"fixture-two");
@@ -759,7 +759,7 @@ mod tests {
         sqlx::query("UPDATE vr2_workflows SET configuration=$2 WHERE id=$1").bind(flow).bind(json!({"legacy_auto_runtime_profile":true,
             "auto_publish":false,"auto_publish_platforms":[],"auto_dub_p2":false,
             "subtitle":{"asr_engine":"auto","asr_model":"explicit-model"},"render":{"video_codec":"h264"}})).execute(&db.pool).await.unwrap();
-        assert!(!crate::publish_legacy::read_selection(&db,&item).await.unwrap().enabled);
+        assert!(!crate::publish_selection::read_selection(&db,&item).await.unwrap().enabled);
         assert!(!dubbing::auto_enabled(&db,&item).await.unwrap());
         assert_eq!(asr::runtime_asr_config(&config,&db,&item).await.unwrap().unwrap().asr_model,"explicit-model");
         assert_eq!(ffmpeg::profile(&db,&item).await.unwrap().video_codec,"h264");

@@ -9,12 +9,30 @@ import hashlib
 import importlib.util
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def isolated_runtime(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIDEOROLL_YOUDUB_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.setenv("HF_MODULES_CACHE", str(tmp_path / "modules"))
+    monkeypatch.setenv("WORKFOLDER", str(tmp_path / "runtime/workfolder"))
+    monkeypatch.setenv("MODEL_CACHE_DIR", str(tmp_path / "models"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    saved = {k: v for k, v in sys.modules.items() if k == "backend" or k.startswith("backend.")}
+    for name in saved:
+        del sys.modules[name]
+    yield
+    for name in list(sys.modules):
+        if name == "backend" or name.startswith("backend."):
+            del sys.modules[name]
+    sys.modules.update(saved)
 
 
 def _bridge():
@@ -75,6 +93,10 @@ def test_native_upstream_task_create_and_read(tmp_path, monkeypatch):
 
     # A runtime source upgrade must not silently destroy an unfinished task.
     (bridge.RUNTIME / ".source_sha256").write_text("old-release")
+    assert bridge.prepare()["helper_only"]
+    assert bridge.status(report["id"])["status"] == "queued"
+    (bridge.RUNTIME / ".source_sha256").write_text("old-release")
+    (bridge.RUNTIME / "backend/app/pipeline.py").write_text("# different vendor")
     with pytest.raises(RuntimeError, match="active tasks"):
         bridge.prepare()
     assert bridge.status(report["id"])["status"] == "queued"

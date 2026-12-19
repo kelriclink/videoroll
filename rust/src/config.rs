@@ -24,7 +24,6 @@ pub struct Config {
     pub youdub_bridge: Option<PathBuf>,
     pub youdub_runtime: Option<PathBuf>,
     pub legacy_orchestrator_url: Option<String>,
-    pub legacy_internal_token: Option<String>,
     pub legacy_publish_allowed: bool,
     pub native_bilibili_allowed: bool,
     pub social_publisher_url: Option<String>,
@@ -40,7 +39,6 @@ pub struct Config {
     pub embedding_model: Option<String>,
     pub embedding_api_key: Option<String>,
     pub compat_orchestrator_url: Option<String>,
-    pub compat_internal_token: Option<String>,
     pub compat_writes_allowed: bool,
     pub playout_root: Option<std::path::PathBuf>,
     pub worker_count: usize,
@@ -115,9 +113,6 @@ impl Config {
             legacy_orchestrator_url: std::env::var("VIDEOROLL_V2_LEGACY_ORCHESTRATOR_URL")
                 .ok()
                 .filter(|s| !s.is_empty()),
-            legacy_internal_token: std::env::var("VIDEOROLL_V2_LEGACY_INTERNAL_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty()),
             legacy_publish_allowed: std::env::var("VIDEOROLL_V2_ENABLE_LEGACY_PUBLISH")
                 .ok()
                 .as_deref()
@@ -164,9 +159,6 @@ impl Config {
                 .ok()
                 .filter(|v| !v.is_empty()),
             compat_orchestrator_url: std::env::var("VIDEOROLL_V2_COMPAT_URL")
-                .ok()
-                .filter(|v| !v.is_empty()),
-            compat_internal_token: std::env::var("VIDEOROLL_V2_COMPAT_INTERNAL_TOKEN")
                 .ok()
                 .filter(|v| !v.is_empty()),
             compat_writes_allowed: std::env::var("VIDEOROLL_V2_COMPAT_WRITE").ok().as_deref()
