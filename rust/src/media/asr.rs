@@ -49,6 +49,8 @@ struct AsrResponse {
     language: Option<String>,
     #[serde(skip)]
     timed_words: Option<Vec<ExternalWhisperWord>>,
+    #[serde(default)]
+    timing_vad: Option<Value>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct Checkpoint {
@@ -120,6 +122,27 @@ fn fingerprint(value: &Value) -> AppResult<String> {
     let raw = serde_json::to_vec(value)
         .map_err(|_| AppError::Invalid("unable to serialize checkpoint identity".into()))?;
     Ok(hex::encode(Sha256::digest(&raw)))
+}
+// OpenVINO does not consume these legacy CTranslate2 execution knobs.
+// Keep all recognition-affecting fields, especially model/device/VAD/beam.
+fn asr_semantic_identity(mut value: Value) -> Value {
+    if value["local_asr"]["engine"] == "openvino" {
+        if let Some(local) = value["local_asr"].as_object_mut() {
+            for field in ["compute_type", "cpu_threads", "num_workers", "gpu_burst"] {
+                local.remove(field);
+            }
+        }
+    }
+    value
+}
+#[test]
+fn openvino_checkpoint_ignores_unused_execution_knobs() {
+    let a = json!({"local_asr":{"engine":"openvino","model_path":"/model","num_workers":1,"num_beams":1}});
+    let mut b = a.clone();
+    b["local_asr"]["num_workers"] = json!(2);
+    assert_eq!(asr_semantic_identity(a.clone()), asr_semantic_identity(b.clone()));
+    b["local_asr"]["num_beams"] = json!(5);
+    assert_ne!(asr_semantic_identity(a), asr_semantic_identity(b));
 }
 fn endpoint(value: &str) -> AppResult<Url> {
     let url = Url::parse(value).map_err(|_| AppError::Invalid("invalid model endpoint".into()))?;
@@ -357,6 +380,7 @@ fn cloudflare_response(data: Value, seconds: f64) -> AppResult<AsrResponse> {
         text: String::new(),
         language: result["language"].as_str().map(str::to_owned),
         timed_words: None,
+        timing_vad: None,
     })
 }
 // Dedicated PostgreSQL sessions own admission locks. A pooled transaction
@@ -1124,6 +1148,7 @@ fn external_whisper_response(
         segments,
         language: payload["language"].as_str().map(str::to_owned),
         timed_words: timeline,
+        timing_vad: None,
     })
 }
 
@@ -1431,11 +1456,20 @@ fn local_whisper_response(mut payload: Value, seconds: f64) -> AppResult<AsrResp
     if let Some(mut request) = config.local_asr.clone() {
         request["audio"] = json!(path);
         request["language"] = json!(lang);
+        request["job_id"] = json!(job.id);
         if request["engine"] == "cuda-whisper" {
             request["durable_batch_checkpoint"] = json!(request["batch_checkpoint_enabled"].as_bool().unwrap_or(true));
         }
         selective_lease(db,job).await?;
+        if request["engine"] == "openvino" {
+            let options = config.asr_request_options.as_ref().unwrap_or(&Value::Null);
+            request["timing_vad_threshold"] = json!(options["groq_vad_threshold"].as_f64()
+                .or(options["vad_threshold"].as_f64()).or(request["vad_threshold"].as_f64()).unwrap_or(0.5));
+        }
         let response = crate::local_inference::invoke(&request, Duration::from_secs(600)).await?;
+        if request["engine"] == "openvino" {
+            tracing::info!(job_id=%job.id, diagnostics=?response["diagnostics"], "OpenVINO ASR window completed");
+        }
         if request["engine"]=="cuda-whisper" {
             return local_whisper_response(response,seconds);
         }
@@ -1455,6 +1489,7 @@ fn local_whisper_response(mut payload: Value, seconds: f64) -> AppResult<AsrResp
                 text: String::new(),
                 language: None,
                 timed_words: Some(Vec::new()),
+                timing_vad: None,
             });
         }
         selective_lease(db, job).await?;
@@ -2659,7 +2694,7 @@ async fn auto_local_asr(
             out.asr_model=model;
             Ok(Some(out))
         }
-        "cuda-whisper" => {
+        "openvino" | "cuda-whisper" => {
             let mut local = crate::local_inference::asr_settings(engine, model, &read).await?;
             local["default_language"] = read["default_language"].clone();
             let assigned=sqlx::query("UPDATE vr2_jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object('asr_assignment',$1::jsonb) WHERE id=$2 AND generation=$3 AND lease_token=$4 AND state='running' AND lease_until>clock_timestamp()")
@@ -3504,7 +3539,8 @@ async fn process_inner(
     });
     let native_revision = crate::local_inference::runtime_revision();
     if !native_revision.is_null() { asr_identity_inputs["native_inference_revision"] = native_revision; }
-    let asr_identity = fingerprint(&asr_identity_inputs)?;
+    let legacy_asr_identity = fingerprint(&asr_identity_inputs)?;
+    let asr_identity = fingerprint(&asr_semantic_identity(asr_identity_inputs))?;
     let builder = Client::builder().timeout(Duration::from_secs(300));
     let client = if config.cloudflare_asr {
         builder.redirect(reqwest::redirect::Policy::none())
@@ -3542,6 +3578,11 @@ async fn process_inner(
             ));
         }
     } else {
+        // Keep a device demand marker across all ASR windows, including
+        // audio preparation and checkpoint writes, not across translation.
+        let _gpu_demand=if let Some(local)=config.local_asr.as_ref(){
+            crate::media::hardware_admission::announce_asr(&config.storage_root,local).await?
+        }else{None};
         for index in 0..count {
             let start = index as f64 * stride;
             if start >= duration {
@@ -3557,9 +3598,15 @@ async fn process_inner(
                 .filter(|row| {
                     row.revision == 8
                         && row.offset_ms == offset_ms
-                        && row.fingerprint == asr_identity
+                        && (row.fingerprint == asr_identity || row.fingerprint == legacy_asr_identity)
                 });
-            let (rows, words, vad_spans, language) = if let Some(cached) = cached {
+            let (rows, words, vad_spans, language) = if let Some(mut cached) = cached {
+                // Upgrade matching legacy metadata in place without running ASR.
+                if cached.fingerprint != asr_identity {
+                    cached.fingerprint = asr_identity.clone();
+                    atomic_write(db, job, &checkpoint, &serde_json::to_vec(&cached)
+                        .map_err(|_| AppError::Invalid("ASR checkpoint migration encode failed".into()))?).await?;
+                }
                 let _=original_log(db,registry,job,&format!("asr: resume window {}/{}",index+1,count)).await;
                 (cached.cues, cached.words, cached.vad_spans, cached.language)
             } else {
@@ -3607,6 +3654,9 @@ async fn process_inner(
                         {
                             return Err(err);
                         }
+                        Err(err) if matches!(&err, AppError::Unavailable(msg) if msg == crate::asr_broker::ADMISSION_EXPIRED) => {
+                            return Err(err);
+                        }
                         Err(err) if attempt + 1 < attempts => {
                             tracing::warn!(chunk=index,attempt,error=%err,"ASR chunk retry");
                             let _=original_log(db,registry,job,&format!("asr: window {} retry {}",index+1,attempt+1)).await;
@@ -3621,6 +3671,7 @@ async fn process_inner(
                     result.ok_or_else(|| AppError::Unavailable("ASR returned no result".into()))?;
                 let words = response.timed_words.clone();
                 let language = response.language.clone();
+                let timing_vad = response.timing_vad.clone();
                 let mut vad_spans = Vec::new();
                 let mut result = normalize_asr(response, offset_ms, 0, (duration * 1000.) as u64)?;
                 // CUDA Whisper already runs Silero VAD and supplies original
@@ -3640,9 +3691,11 @@ async fn process_inner(
                         })
                         .unwrap_or(0.5);
                     let request = json!({"kind":"vad","device":"CPU","purpose":"timing","audio":input,"threshold":threshold});
-                    if let Ok(value) =
-                        crate::local_inference::invoke(&request, Duration::from_secs(60)).await
-                    {
+                    let value = match timing_vad {
+                        Some(value) if value["available"] == true => Ok(value),
+                        _ => crate::local_inference::invoke(&request, Duration::from_secs(60)).await,
+                    };
+                    if let Ok(value) = value {
                         if let Some(spans) =
                             timing::parse_spans(&value, offset_ms, (seconds * 1000.).round() as u64)
                         {
@@ -3902,7 +3955,14 @@ async fn process_inner(
                     if !chunk.is_empty() { chunks.push(chunk); }
                     let mut summary = String::new();
                     let mut memory = Value::Null;
-                    for text in chunks {
+                    let mut pending = std::collections::VecDeque::from(chunks);
+                    // Split only the failing summary chunk, retaining earlier context.
+                    let mut budget = pending.len().saturating_mul(8).max(8);
+                    while let Some(text) = pending.pop_front() {
+                        if budget == 0 {
+                            return Err(AppError::Unavailable("video summary subdivision budget exhausted".into()));
+                        }
+                        budget -= 1;
                         selective_lease(db, job).await?;
                         let payload = json!({"model":summary_provider.model,"temperature":0,
                             "response_format":{"type":"json_object"},
@@ -3912,10 +3972,28 @@ async fn process_inner(
                                 {"role":"user","content":json!({"prior_summary":summary,"transcript":text}).to_string()}]});
                         check_translation_prompt_budget(summary_provider,&payload)?;
                         let response = translation_chat(db,&client,summary_provider,job.task_id,"subtitle_video_summary",&payload,"video overview").await?;
-                        let content=response.pointer("/choices/0/message/content").and_then(Value::as_str).ok_or_else(||AppError::Unavailable("video summary missing".into()))?;
-                        let result=translation_json(content)?;
+                        let parsed = response.pointer("/choices/0/message/content").and_then(Value::as_str)
+                            .ok_or_else(||AppError::Unavailable("video summary missing".into()))
+                            .and_then(translation_json).and_then(|value| {
+                            if value["summary"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                                Err(AppError::Unavailable("empty video summary".into()))
+                            } else { Ok(value) }
+                        });
+                        let result = match parsed {
+                            Ok(value) => value,
+                            Err(error) if auto_shrink && text.chars().count() > 256 => {
+                                let half = text.chars().count() / 2;
+                                let split = text.char_indices().nth(half).map(|(i,_)|i).unwrap_or(text.len());
+                                let split = text[..split].rfind('\n').filter(|i| *i > split/2).map(|i|i+1).unwrap_or(split);
+                                let (left,right) = text.split_at(split);
+                                tracing::warn!(job_id=%job.id,reason=translation_shrink_reason(&error),"video summary response invalid; subdividing current chunk");
+                                pending.push_front(right.to_owned());
+                                pending.push_front(left.to_owned());
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
                         summary=result["summary"].as_str().unwrap_or("").chars().take(2000).collect();
-                        if summary.trim().is_empty(){return Err(AppError::Unavailable("empty video summary".into()));}
                         memory=crate::media::translation_context::merge_context(&memory,&result["context_update"],&original,1);
                     }
                     crate::media::translation_quality::protect_glossary(&mut memory,&profile.translate_glossary);
@@ -4466,6 +4544,7 @@ mod tests {
                     text: "hello".into(),
                     language: None,
                     timed_words: None,
+                    timing_vad: None,
                     segments: vec![]
                 },
                 0,
@@ -4479,6 +4558,7 @@ mod tests {
                 text: String::new(),
                 language: None,
                 timed_words: None,
+                timing_vad: None,
                 segments: vec![
                     AsrSegment {
                         start: 0.0,
@@ -4514,6 +4594,7 @@ mod tests {
             text: "".into(),
             language: None,
             timed_words: None,
+            timing_vad: None,
             segments: vec![
                 AsrSegment {
                     start: 0.0,

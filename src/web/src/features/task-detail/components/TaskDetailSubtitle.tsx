@@ -362,7 +362,7 @@ export function TaskDetailSubtitle({ controller }: { controller: TaskDetailContr
                       <td className="py-2 pr-3">{jobStatusLabel(j.status)}</td>
                       <td className="py-2 pr-3">{j.progress}%</td>
                       <td className="py-2 pr-3 text-xs">
-                        {j.error_message ? (
+                        {j.error_message && j.status !== "running" ? (
                           <TechnicalDetails summary={presentTaskError(j.error_message)?.title ?? "执行异常"}>
                             <div className="max-w-[360px] whitespace-pre-wrap break-words font-mono">{j.error_message}</div>
                           </TechnicalDetails>

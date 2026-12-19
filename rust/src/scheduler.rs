@@ -1681,11 +1681,19 @@ impl Scheduler {
         };
         let ready = starting["state"] == "starting" && crate::media::dubbing::echo_healthy().await;
         let mut tx = self.db.pool.begin().await?;
-        // Serialise admission across V2 workers: the queue settings must
-        // actually govern downloads rather than only change a UI number.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
-            .execute(&mut *tx)
-            .await?;
+        // Serialize admission, but do not make every idle worker wait behind
+        // the winner. Contending pollers skip this cycle and retry after the
+        // configured worker_poll interval; the transaction holding the fence
+        // still enforces the global queue limits.
+        let admission_lock: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !admission_lock {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         let paused:bool=sqlx::query_scalar("SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings WHERE key='workflow.global_pause'),false)")
             .fetch_one(&mut *tx).await?;
         if paused {

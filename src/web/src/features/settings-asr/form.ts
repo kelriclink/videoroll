@@ -140,7 +140,7 @@ export const initialASRForm: ASRFormState = {
   cudaIdleUnloadSeconds: "0",
   cudaRepetitionPenalty: "1",
   cudaNoRepeatNgramSize: "0",
-  openvinoDevice: "GPU",
+  openvinoDevice: "GPU.0",
   openvinoNumBeams: "1",
   openvinoMaxNewTokens: "448",
   openvinoVadEnabled: true,

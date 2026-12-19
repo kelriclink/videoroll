@@ -9,6 +9,7 @@ use sqlx::{Postgres, Transaction};
 const KEY: &str = "subtitle.asr";
 const ENGINES: &[&str] = &[
     "mock",
+    "openvino",
     "cuda-whisper",
     "auto-local",
     "external-whisper",
@@ -79,7 +80,7 @@ pub(crate) fn view(v: &Value) -> Value {
         engine = "cuda-whisper".into();
     }
     let model_default = match engine.as_str() {
-        "openvino" => env("SUBTITLE_OPENVINO_MODEL", ""),
+        "openvino" => env("SUBTITLE_OPENVINO_MODEL", "whisper-large-v3-int8-ov"),
         "cuda-whisper" => env("SUBTITLE_CUDA_WHISPER_MODEL", "large-v3"),
         "auto-local" => "large-v3".into(),
         "external-whisper" => env("SUBTITLE_EXTERNAL_WHISPER_MODEL", "whisper-1"),
@@ -561,7 +562,14 @@ mod tests {
         assert!(patch(&mut v,&json!({"cuda_hallucination_silence_threshold":0.1})).is_err());
         assert!(patch(&mut v,&json!({"cuda_language_detection_segments":11})).is_err());
         assert!(patch(&mut v,&json!({"cuda_initial_prompt":"x".repeat(1001)})).is_err());
-        assert_eq!(view(&json!({"default_engine":"openvino"}))["default_engine"],"cuda-whisper");
+        let mut ov = Map::new();
+        patch(&mut ov, &json!({"default_engine":"openvino","default_model":"whisper-large-v3-int8-ov","openvino_device":"GPU.0","openvino_num_beams":1,"openvino_vad_enabled":true})).unwrap();
+        let read = view(&json!(ov));
+        assert_eq!(read["default_engine"], "openvino");
+        assert_eq!(read["default_model"], "whisper-large-v3-int8-ov");
+        assert_eq!(read["openvino_device"], "GPU.0");
+        assert_eq!(read["openvino_num_beams"], 1);
+        assert_eq!(read["openvino_vad_enabled"], true);
     }
     #[test]
     fn views_and_updates() {

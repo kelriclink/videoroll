@@ -21,6 +21,9 @@ const DOWNLOAD_KEY: &str = "workflow.youtube_download_concurrency";
 fn bad(s: &str) -> AppError {
     AppError::Invalid(s.into())
 }
+fn visible_stage_error(live: bool, previous_error: Option<String>) -> Option<String> {
+    if live { None } else { previous_error }
+}
 fn write_enabled() -> bool {
     matches!(
         std::env::var("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES")
@@ -247,6 +250,8 @@ async fn queue_get(
         let mut stage = "workflow".to_string();
         let mut progress = 0i32;
         let mut error = task_error;
+        let mut historical_error: Option<String> = None;
+        let mut waiting_reason: Option<String> = None;
         let mut created = task_created;
         let mut updated = task_updated;
         let mut since = task_created;
@@ -275,7 +280,18 @@ async fn queue_get(
             created = when;
             since = when;
             updated = row.try_get("v_updated")?;
-            error = row.try_get("v_error")?;
+            // Keep last_error for audit/recovery, but hide it while a fresh lease is active.
+            historical_error = row.try_get("v_error")?;
+            error = visible_stage_error(live, historical_error.clone());
+            if !live && v_state == "pending" {
+                let available: DateTime<Utc> = row.try_get("v_available")?;
+                if available <= now {
+                    waiting_reason = Some("等待调度槽位".into());
+                    error = None;
+                } else {
+                    waiting_reason = Some("等待延迟重试或资源恢复".into());
+                }
+            }
             // Keep stranded tasks visible while the recovery worker settles
             // them, rather than incorrectly advertising them as claimable.
             if !live {
@@ -385,7 +401,7 @@ async fn queue_get(
            "priority":priority,"subtitle_job_id":subtitle_id,
            "render_job_id":render_id,"progress":progress.clamp(0,100),
            "stage_elapsed_seconds":secs_since(since,now),
-           "error_message":error,"created_at":created,"updated_at":updated
+           "error_message":error,"historical_error":historical_error,"waiting_reason":waiting_reason,"created_at":created,"updated_at":updated
         }));
     }
     // Python chooses candidates by Task.priority then sorts selected rows for
@@ -401,6 +417,18 @@ async fn queue_get(
             .cmp(&key(b))
             .then_with(|| a["created_at"].as_str().cmp(&b["created_at"].as_str()))
     });
+    // Broker reports live per-request admission waits; they are not historical errors.
+    if items.iter().any(|v|v["state"]=="running"&&v["stage"]=="subtitle") {
+        let runtime=crate::asr_broker::status(&state.config.storage_root).await;
+        let waits=runtime["backends"].as_array().into_iter().flatten()
+            .flat_map(|b|b["admission_waits"].as_array().into_iter().flatten());
+        for wait in waits {
+            if let Some(item)=items.iter_mut().find(|v|v["native_job_id"]==wait["job_id"]&&v["state"]=="running"&&v["stage"]=="subtitle") {
+                item["gpu_admission_wait_ms"]=wait["wait_ms"].clone();
+                item["waiting_reason"]=json!("等待 ASR 推理资源");
+            }
+        }
+    }
     let running = items.iter().filter(|v| v["state"] == "running").count();
     let queued = items.len() - running;
     // One task may be translating/rendering while Index-Echo is running.
@@ -552,6 +580,12 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_job_hides_previous_attempt_error() {
+        assert_eq!(visible_stage_error(true, Some("GPU not ready".into())), None);
+        assert_eq!(visible_stage_error(false, Some("GPU not ready".into())), Some("GPU not ready".into()));
+        assert_eq!(visible_stage_error(true, None), None);
+    }
     #[test]
     fn python_queue_clamp_defaults() {
         assert_eq!(task_limit(None), 200);

@@ -23,6 +23,8 @@ use tokio::{
 const MAX_REQUEST: usize = 256 * 1024;
 const MAX_RESPONSE: usize = 12 * 1024 * 1024;
 static OWNER: Mutex<Option<(Child, ChildStdin)>> = Mutex::const_new(None);
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(1800);
+pub(crate) const ADMISSION_EXPIRED: &str = "ASR GPU admission wait expired";
 fn unavailable(s: &str) -> AppError {
     AppError::Unavailable(s.into())
 }
@@ -142,6 +144,7 @@ async fn ensure(root: &Path) -> AppResult<UnixStream> {
                 | "VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL"
                 | "VIDEOROLL_V2_DUBBING_BACKEND"
                 | "VIDEOROLL_V2_OPENVINO_RUNTIME"
+                | "VIDEOROLL_V2_OPENVINO_CONCURRENCY"
                 | "VIDEOROLL_V2_SILERO_RUNTIME"
         ) || name.starts_with("VIDEOROLL_V2_LOCAL_INFERENCE_")
             || name.starts_with("VIDEOROLL_V2_CUDA_")
@@ -172,7 +175,9 @@ pub async fn warm_start() -> AppResult<()> {
 }
 pub async fn invoke(request: &Value, timeout: Duration) -> AppResult<Value> {
     let timeout = timeout.clamp(Duration::from_secs(1), Duration::from_secs(1800));
-    tokio::time::timeout(timeout, async {
+    // Admission and execution each have their own bounded deadline.
+    // Transport must outlive both; cancellation still closes the socket.
+    tokio::time::timeout(ADMISSION_TIMEOUT + timeout + Duration::from_secs(15), async {
         let mut stream = ensure(&root()?).await?;
         write_frame(
             &mut stream,
@@ -196,7 +201,7 @@ pub async fn invoke(request: &Value, timeout: Duration) -> AppResult<Value> {
         }
     })
     .await
-    .map_err(|_| unavailable("ASR broker deadline exceeded"))?
+    .map_err(|_| unavailable("ASR broker transport deadline exceeded"))?
 }
 /// Selection is advisory; the Worker durably fences and records the
 /// chosen backend before any audio is submitted.
@@ -415,6 +420,10 @@ struct Stats {
     canceled: u64,
     last_ms: u64,
     total_ms: u64,
+    admission_expired: u64,
+    last_queue_ms: u64,
+    total_queue_ms: u64,
+    waiting: std::collections::HashMap<uuid::Uuid,(uuid::Uuid,Instant)>,
     model: String,
     device: String,
 }
@@ -425,15 +434,19 @@ struct Pool {
 impl Pool {
     fn new() -> Self {
         Self {
-            gate: Semaphore::new(1),
+            gate: Semaphore::new(2),
             stats: StdMutex::new(Stats::default()),
         }
     }
     fn snapshot(&self, name: &str, configured: bool, residents: Value) -> Value {
         let s = self.stats.lock().unwrap();
+        let max_concurrency = crate::local_inference::openvino_model_max_concurrency(&s.model);
         json!({"engine":name,"configured":configured,"queued":s.queued,"running":s.running,
+            "max_concurrency":max_concurrency,"available_slots":self.gate.available_permits(),
             "completed":s.completed,"failed":s.failed,"canceled":s.canceled,"last_ms":s.last_ms,
             "mean_ms":if s.completed>0{s.total_ms/s.completed}else{0},
+            "admission_expired":s.admission_expired,"last_queue_wait_ms":s.last_queue_ms,"total_queue_wait_ms":s.total_queue_ms,
+            "admission_waits":s.waiting.values().map(|(job,start)|json!({"job_id":job,"wait_ms":start.elapsed().as_millis() as u64})).collect::<Vec<_>>(),
             "last_model":s.model,"last_device":s.device,"residents":residents})
     }
 }
@@ -442,22 +455,27 @@ struct RequestGuard<'a> {
     active: bool,
     finished: bool,
     start: Instant,
+    request_id: uuid::Uuid,
 }
 impl<'a> RequestGuard<'a> {
-    fn new(pool: &'a Pool) -> Self {
-        pool.stats.lock().unwrap().queued += 1;
-        Self {
-            pool,
-            active: false,
-            finished: false,
-            start: Instant::now(),
+    fn new(pool: &'a Pool, request: &Value) -> Self {
+        let start=Instant::now();
+        let request_id=uuid::Uuid::new_v4();
+        let mut stats=pool.stats.lock().unwrap();
+        stats.queued += 1;
+        if let Some(job)=request["job_id"].as_str().and_then(|s|uuid::Uuid::parse_str(s).ok()) {
+            stats.waiting.insert(request_id,(job,start));
         }
+        Self {pool,active:false,finished:false,start,request_id}
     }
     fn start(&mut self, request: &Value) {
         let mut s = self.pool.stats.lock().unwrap();
         s.queued -= 1;
+        s.waiting.remove(&self.request_id);
         s.running += 1;
         self.active = true;
+        s.last_queue_ms = self.start.elapsed().as_millis() as u64;
+        s.total_queue_ms += s.last_queue_ms;
         self.start = Instant::now();
         if request["kind"] == "asr" {
             s.model = request["model_path"]
@@ -489,6 +507,7 @@ impl Drop for RequestGuard<'_> {
         } else {
             s.queued -= 1;
         }
+        s.waiting.remove(&self.request_id);
         if !self.finished {
             s.canceled += 1;
         }
@@ -529,20 +548,17 @@ impl Broker {
                 .unwrap_or(600000)
                 .clamp(1000, 1800000),
         );
-        let mut guard = RequestGuard::new(pool);
-        let result = tokio::time::timeout(deadline, async {
-            let _permit = pool
-                .gate
-                .acquire()
-                .await
-                .map_err(|_| unavailable("ASR pool closed"))?;
-            let _device = if req["kind"] == "asr" && req["engine"] == "openvino" {
+        let mut guard = RequestGuard::new(pool,req);
+        let admission = tokio::time::timeout(ADMISSION_TIMEOUT, async {
+            let permits = crate::local_inference::openvino_gpu_permits(req);
+            // Acquire the physical lane before occupying the execution semaphore.
+            let device_guard = if req["kind"] == "asr" && req["engine"] == "openvino" {
                 if let Some(device) = crate::media::hardware_admission::asr_device(req)? {
                     Some(
-                        crate::media::hardware_admission::acquire(
+                        crate::media::hardware_admission::acquire_asr(
                             &self.root,
                             &device,
-                            crate::media::hardware_admission::Lane::Asr,
+                            req["model_path"].as_str().unwrap_or(""),
                         )
                         .await?,
                     )
@@ -552,6 +568,21 @@ impl Broker {
             } else {
                 None
             };
+            let permit = if permits > 0 {
+                Some(pool.gate.acquire_many(permits).await.map_err(|_| unavailable("ASR pool closed"))?)
+            } else { None };
+            Ok::<_, AppError>((device_guard, permit))
+        }).await;
+        let (_device, _permit) = match admission {
+            Ok(Ok(guards)) => guards,
+            Ok(Err(error)) => { guard.finish(false); return Err(error); }
+            Err(_) => {
+                pool.stats.lock().unwrap().admission_expired += 1;
+                guard.finished = true;
+                return Err(unavailable(ADMISSION_EXPIRED));
+            }
+        };
+        let result = async {
             let mut local = req.clone();
             // This flag is internal; a caller cannot grant itself priority.
             let eligible = req["engine"] == "cuda-whisper"
@@ -586,9 +617,7 @@ impl Broker {
                 a.mode = v["gpu_admission"].as_str().unwrap_or("unknown").to_owned();
             }
             result
-        })
-        .await
-        .unwrap_or_else(|_| Err(unavailable("ASR inference or admission deadline exceeded")));
+        }.await;
         guard.finish(result.is_ok());
         result
     }

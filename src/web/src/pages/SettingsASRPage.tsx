@@ -186,11 +186,11 @@ export default function SettingsASRPage() {
     cudaIdleUnloadSeconds, setCudaIdleUnloadSeconds,
     cudaRepetitionPenalty, setCudaRepetitionPenalty,
     cudaNoRepeatNgramSize, setCudaNoRepeatNgramSize,
-    openvinoDevice,
-    openvinoNumBeams,
-    openvinoMaxNewTokens,
-    openvinoVadEnabled,
-    openvinoVadThreshold,
+    openvinoDevice, setOpenvinoDevice,
+    openvinoNumBeams, setOpenvinoNumBeams,
+    openvinoMaxNewTokens, setOpenvinoMaxNewTokens,
+    openvinoVadEnabled, setOpenvinoVadEnabled,
+    openvinoVadThreshold, setOpenvinoVadThreshold,
     modelDownloadProxy, setModelDownloadProxy,
     externalWhisperBaseUrl, setExternalWhisperBaseUrl,
     externalWhisperModel, setExternalWhisperModel,
@@ -215,7 +215,7 @@ export default function SettingsASRPage() {
   const [asrDefaults, setAsrDefaults] = useState<ASRDefaults | null>(null);
   const [models, setModels] = useState<WhisperModelInfo[] | null>(null);
   type ASRResident = { pid: number | null; model: string | null; kind: string; device: string; idle_seconds: number };
-  type ASRPool = { engine: string; configured: boolean; queued: number; running: number; completed: number; failed: number; canceled: number; last_ms: number; mean_ms: number; last_model: string; last_device: string; residents: ASRResident[] | null };
+  type ASRPool = { engine: string; configured: boolean; queued: number; running: number; max_concurrency?: number; available_slots?: number; completed: number; failed: number; canceled: number; last_ms: number; mean_ms: number; last_queue_wait_ms?: number; total_queue_wait_ms?: number; admission_expired?: number; last_model: string; last_device: string; residents: ASRResident[] | null };
   type ASRRuntime = {
     cuda_idle_seconds?: number;
     cuda_adaptive?: {enabled:boolean;max_windows:number;budget_ms:number;cooldown_ms:number;drain_ms:number;wait_threshold_ms:number;requested:number;granted:number;fallback:number;other:number;group_attempts:number;cooldown_remaining_ms:number};
@@ -279,6 +279,8 @@ export default function SettingsASRPage() {
   }, [refresh]);
 
   const knownSizes = useMemo(() => ["large-v3", "large-v3-turbo"], []);
+  const openvinoSizes = useMemo(() => ["tiny", "base", "small", "medium", "large-v3"], []);
+  const openvinoPool = runtime?.backends.find((pool) => pool.engine === "openvino");
 
   const effectiveDefaultModel =
     defaultEngine === "external-whisper"
@@ -453,7 +455,7 @@ export default function SettingsASRPage() {
     <div className="space-y-4">
       <div className="px-1">
         <h2 className="text-xl font-semibold tracking-tight text-slate-950">语音识别（ASR）</h2>
-        <div className="mt-1 text-sm text-slate-600">管理 CUDA Whisper（CTranslate2）模型、批量推理、自适应 VAD、语言检测和低置信度重试。OpenVINO 不再作为本地 ASR 后端。</div>
+        <div className="mt-1 text-sm text-slate-600">管理 OpenVINO、CUDA Whisper（CTranslate2）及在线 ASR 引擎，各引擎保留独立推理参数。</div>
         {error ? <div className="mt-3 text-sm text-rose-700">{error}</div> : null}
       </div>
 
@@ -471,15 +473,15 @@ export default function SettingsASRPage() {
           <>
             <div className="mt-2 text-xs text-slate-500">PID {runtime.pid} · 运行 {Math.floor((runtime.uptime_seconds ?? 0)/60)} 分钟 · 请求容量 {runtime.max_inflight ?? "-"}（含等待） · {runtime.auto_balance ? "支持自动分配" : "显式后端"}</div>
             <div className="mt-3 grid gap-3 lg:grid-cols-2">
-              {runtime.backends.filter(pool => pool.engine === "cuda-whisper").map(pool => (
+              {runtime.backends.map(pool => (
                 <div className="rounded border border-slate-200 p-3" key={pool.engine}>
                   <div className="flex justify-between gap-2 text-sm">
-                    <span className="font-medium">CUDA Whisper / CTranslate2</span>
+                    <span className="font-medium">{pool.engine === "openvino" ? "OpenVINO / VAD" : "CUDA Whisper / CTranslate2"}</span>
                     <span className={pool.configured ? "text-emerald-700" : "text-slate-500"}>{!pool.configured ? "未配置" : pool.running ? "执行中" : pool.queued ? "等待资源" : "空闲"}</span>
                   </div>
                   <div className="mt-2 text-xs text-slate-600">最近模型：{pool.last_model || "未加载"} · 设备：{pool.last_device || "-"}</div>
                   <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
-                    {[["等待", pool.queued], ["执行", pool.running], ["成功", pool.completed], ["失败", pool.failed], ["取消", pool.canceled], ["平均耗时", pool.completed ? `${(pool.mean_ms/1000).toFixed(2)}s` : "-"]].map(([label,value]) => (
+                    {[["等待", pool.queued], ["执行", pool.running], ["成功", pool.completed], ["失败", pool.failed], ["取消", pool.canceled], ["平均执行", pool.completed ? `${(pool.mean_ms/1000).toFixed(2)}s` : "-"], ["最近准入等待", pool.last_queue_wait_ms == null ? "-" : `${(pool.last_queue_wait_ms/1000).toFixed(2)}s`], ["累计准入等待", pool.total_queue_wait_ms == null ? "-" : `${(pool.total_queue_wait_ms/1000).toFixed(1)}s`], ["准入延期", pool.admission_expired ?? 0]].map(([label,value]) => (
                       <div key={label} className="rounded bg-slate-50 p-2"><div className="text-slate-500">{label}</div><div className="mt-1 text-sm font-medium">{value}</div></div>
                     ))}
                   </div>
@@ -560,7 +562,7 @@ export default function SettingsASRPage() {
           </div>
         )}
         <div className="mt-3 text-xs text-slate-500">
-          本地 ASR 只使用 CUDA Whisper / CTranslate2；OpenVINO 不再参与本地识别和自动后端选择。
+          OpenVINO 与 CUDA Whisper 可分别选择；现有本地 CUDA 自动调度策略保持不变。
         </div>      </div>
 
       <div className="vr-section">
@@ -602,12 +604,14 @@ export default function SettingsASRPage() {
             <div className="mb-1 text-xs text-slate-600">默认引擎</div>
             <select className="w-full rounded border px-3 py-2 text-sm" value={defaultEngine} onChange={(e) => {
               const next = e.target.value;
-              if (next === "auto-local" && !defaultModel.trim()) setDefaultModel("large-v3");
+              if (next === "openvino" && defaultEngine !== next) { setDefaultModel("whisper-large-v3-int8-ov"); setOpenvinoDevice("GPU.0"); }
+              else if (next === "auto-local" && (!defaultModel.trim() || defaultEngine === "openvino")) setDefaultModel("large-v3");
               else if (next === "cuda-whisper" && defaultEngine !== next) setDefaultModel("large-v3");
-              else if (["cuda-whisper","auto-local"].includes(defaultEngine) && next !== defaultEngine) setDefaultModel("");
+              else if (["openvino","cuda-whisper","auto-local"].includes(defaultEngine) && next !== defaultEngine) setDefaultModel("");
               setDefaultEngine(next);
             }}>
 
+              <option value="openvino">OpenVINO（Intel Arc / CPU）</option>
               <option value="cuda-whisper">CUDA Whisper（NVIDIA / V100）</option>
               <option value="auto-local">本地 CUDA 自动调度</option>
               <option value="external-whisper">在线 Whisper（自建 faster-whisper / OpenAI 兼容）</option>
@@ -628,10 +632,10 @@ export default function SettingsASRPage() {
               className="w-full rounded border px-3 py-2 text-sm"
               value={defaultModel}
               onChange={(e) => setDefaultModel(e.target.value)}
-              placeholder="large-v3 / large-v3-turbo / CTranslate2 模型目录"
+              placeholder={defaultEngine === "openvino" ? "whisper-large-v3-int8-ov / whisper-large-v3-fp16-ov / 本地 OpenVINO 模型目录" : "large-v3 / large-v3-turbo / CTranslate2 模型目录"}
             />
             <div className="mt-2 flex flex-wrap gap-2">
-              {knownSizes.map((s) => (
+              {(defaultEngine === "openvino" ? ["whisper-large-v3-int8-ov", "whisper-large-v3-fp16-ov"] : knownSizes).map((s) => (
                 <button
                   key={s}
                   type="button"
@@ -661,8 +665,24 @@ export default function SettingsASRPage() {
                 </select>
               </div>
             ) : null}
-            <div className="mt-2 text-xs text-slate-500">本地识别统一使用 CUDA Whisper + CTranslate2；生产默认 large-v3，large-v3-turbo 仅作为可选对照模型。</div>
+            <div className="mt-2 text-xs text-slate-500">OpenVINO 使用导出的 Whisper IR 模型目录；CUDA Whisper 使用 CTranslate2 模型目录。</div>
           </label>
+
+          {defaultEngine === "openvino" ? (
+            <div className="rounded border border-sky-100 bg-sky-50/50 p-3 lg:col-span-2">
+              <div className="text-sm font-medium">OpenVINO GenAI · {openvinoPool?.configured ? "运行时已就绪" : runtime ? "运行时不可用" : "状态检测中"}</div>
+              <div className="mt-1 text-xs text-slate-600">A380 推理池 · 并发 {openvinoPool?.running ?? 0}/{openvinoPool?.max_concurrency ?? 1} · 可用槽位 {openvinoPool?.available_slots ?? 0} · 最近设备 {openvinoPool?.last_device || openvinoDevice} · 成功 {openvinoPool?.completed ?? 0} · 失败 {openvinoPool?.failed ?? 0}</div>
+              <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                <label className="block text-sm">OpenVINO 模型精度<select className="mt-1 w-full rounded border px-3 py-2" value={defaultModel} onChange={e => setDefaultModel(e.target.value)}><option value="whisper-large-v3-int8-ov">Large-v3 INT8 · 推荐 · 双路推理</option><option value="whisper-large-v3-fp16-ov">Large-v3 FP16 · 单路推理</option></select></label>
+                <label className="block text-sm">OpenVINO 设备<select className="mt-1 w-full rounded border px-3 py-2" value={openvinoDevice} onChange={e => setOpenvinoDevice(e.target.value)}><option value="GPU.0">GPU.0 · Intel Arc A380</option><option value="CPU">CPU</option></select></label>
+                <label className="block text-sm">Beam 数<input type="number" min={1} max={16} className="mt-1 w-full rounded border px-3 py-2" value={openvinoNumBeams} onChange={e => setOpenvinoNumBeams(e.target.value)} /></label>
+                <label className="block text-sm">最大生成 Tokens<input type="number" min={1} max={2048} className="mt-1 w-full rounded border px-3 py-2" value={openvinoMaxNewTokens} onChange={e => setOpenvinoMaxNewTokens(e.target.value)} /></label>
+                <label className="block text-sm">VAD 阈值<input type="number" min={0.1} max={0.95} step={0.05} disabled={!openvinoVadEnabled} className="mt-1 w-full rounded border px-3 py-2" value={openvinoVadThreshold} onChange={e => setOpenvinoVadThreshold(e.target.value)} /></label>
+                <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={openvinoVadEnabled} onChange={e => setOpenvinoVadEnabled(e.target.checked)} />启用 Silero VAD</label>
+              </div>
+              <div className="mt-2 text-xs text-slate-500">A380 默认使用 INT8；无渲染任务时可开放两路，渲染占用显卡时自动收紧为一路。FP16 保留为单路高精度选项，不改变 CUDA 参数。</div>
+            </div>
+          ) : null}
 
           {defaultEngine === "external-whisper" ? (
             <div className="rounded border border-amber-100 bg-amber-50/60 p-3 lg:col-span-2">
@@ -1098,12 +1118,13 @@ export default function SettingsASRPage() {
 
       <div className="vr-section">
         <div className="text-sm font-semibold">下载模型（从 Hugging Face）</div>
-        <div className="mt-2 text-xs text-slate-500">本地 CUDA Whisper 使用 CTranslate2 模型。large-v3 是生产基线；large-v3-turbo 是可选速度/准确率对照。模型下载到 ASR 模型根目录，不会自动替换当前生产模型。</div>
+        <div className="mt-2 text-xs text-slate-500">CUDA Whisper 使用 CTranslate2 模型；OpenVINO 使用 OpenVINO IR 模型。模型下载到 ASR 模型根目录，不会自动替换当前生产模型。</div>
         <div className="mt-3 grid gap-3 lg:grid-cols-2">
           <label className="block">
             <div className="mb-1 text-xs text-slate-600">engine</div>
-            <select className="w-full rounded border px-3 py-2 text-sm" value={downloadEngine} onChange={(e) => setDownloadEngine(e.target.value)}>
+            <select className="w-full rounded border px-3 py-2 text-sm" value={downloadEngine} onChange={(e) => { const next = e.target.value; setDownloadEngine(next); if (next === "openvino" && !openvinoSizes.includes(downloadModel)) setDownloadModel("large-v3"); }}>
 
+              <option value="openvino">openvino（OpenVINO GenAI）</option>
               <option value="cuda-whisper">cuda-whisper（CTranslate2 / NVIDIA CUDA）</option>
             </select>
           </label>
@@ -1111,7 +1132,7 @@ export default function SettingsASRPage() {
             <div className="mb-1 text-xs text-slate-600">model</div>
             <input className="w-full rounded border px-3 py-2 text-sm" value={downloadModel} onChange={(e) => setDownloadModel(e.target.value)} />
             <div className="mt-2 flex flex-wrap gap-2">
-              {knownSizes.map((s) => (
+              {(downloadEngine === "openvino" ? openvinoSizes : knownSizes).map((s) => (
                 <button
                   key={s}
                   type="button"
@@ -1223,7 +1244,7 @@ export default function SettingsASRPage() {
       <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
         <div className="font-semibold text-slate-700">如何在任务里使用本地模型？</div>
         <div className="mt-2">
-          在任务详情页生成字幕时，使用 asr_engine=cuda-whisper；模型可选择 large-v3、large-v3-turbo 或本地 CTranslate2 模型目录。auto-local 也只会分配 CUDA Whisper，不再选择 OpenVINO。
+          任务详情可显式选择 openvino 或 cuda-whisper，或使用系统默认引擎。auto-local 保留现有 CUDA 自动调度策略。
         </div>
       </div>
       <SettingsSaveBar

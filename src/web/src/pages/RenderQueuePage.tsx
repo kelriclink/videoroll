@@ -26,6 +26,9 @@ type TaskQueueItem = {
   render_progress?: { operation?: string; progress?: number; fps?: number; speed?: number; eta_seconds?: number | null; observed_at?: string } | null;
   timing?: { initial_queue_seconds?: number; observed_execution_seconds?: number | null; observed_retry_wait_seconds?: number | null; observed_infrastructure_wait_seconds?: number | null; observed_pause_seconds?: number | null; observed_render_queue_seconds?: number | null; interrupted_unattributed_seconds?: number | null; partial_history?: boolean };
   error_message?: string | null;
+  historical_error?: string | null;
+  waiting_reason?: string | null;
+  gpu_admission_wait_ms?: number | null;
   created_at: string;
   updated_at: string;
 };
@@ -256,7 +259,9 @@ export default function RenderQueuePage() {
       state: nextState,
       stage: status === "running" ? (event.name.startsWith("subtitle_job.") ? "subtitle" : "render") : item.stage,
       progress: Number(data.progress ?? item.progress),
-      error_message: typeof data.error_message === "string" ? data.error_message : null,
+      error_message: nextState === "running" ? null : item.error_message,
+      historical_error: typeof data.error_message === "string" ? data.error_message : item.historical_error,
+      waiting_reason: nextState === "running" && item.gpu_admission_wait_ms == null ? null : item.waiting_reason,
       updated_at: String(data.updated_at ?? item.updated_at),
     };
     const tasks = [...current.tasks];
@@ -421,6 +426,8 @@ export default function RenderQueuePage() {
                   {t.timing && <div className="text-xs text-slate-500">{timingLabel(t)}</div>}
                   <div className="break-words text-xs text-slate-500">字幕 {t.subtitle_job_id?.slice(0, 8) ?? "-"} · 渲染 {t.render_job_id?.slice(0, 8) ?? "-"}</div>
                   <div className="text-xs text-slate-500">更新 {new Date(t.updated_at).toLocaleString()}</div>
+                  {!paused && t.waiting_reason && <div className="text-xs text-slate-500">{t.waiting_reason}{t.gpu_admission_wait_ms != null ? ` · ${elapsedLabel(Math.floor(t.gpu_admission_wait_ms/1000))}` : ""}</div>}
+                  {t.historical_error && t.historical_error !== t.error_message && <TechnicalDetails summary="历史异常"><div className="break-words font-mono">{t.historical_error}</div></TechnicalDetails>}
                   {t.error_message ? (
                     <div>
                       <div className="text-xs font-medium text-rose-700 dark:text-rose-300">{queueErrorTitle(t.error_message)}</div>
@@ -464,6 +471,8 @@ export default function RenderQueuePage() {
                     <td className="py-2 pr-3 font-mono text-xs">{t.render_job_id ? t.render_job_id.slice(0, 8) : "-"}</td>
                     <td className="py-2 pr-3 text-xs text-slate-600">{new Date(t.updated_at).toLocaleString()}</td>
                     <td className="py-2 pr-3">
+                      {!paused && t.waiting_reason && <div className="text-xs text-slate-500">{t.waiting_reason}{t.gpu_admission_wait_ms != null ? ` · ${elapsedLabel(Math.floor(t.gpu_admission_wait_ms/1000))}` : ""}</div>}
+                      {t.historical_error && t.historical_error !== t.error_message && <TechnicalDetails summary="历史异常"><div className="max-w-[36rem] break-words font-mono">{t.historical_error}</div></TechnicalDetails>}
                       {t.error_message ? (
                         <TechnicalDetails summary={queueErrorTitle(t.error_message)}>
                           <div className="max-w-[36rem] whitespace-pre-wrap break-words font-mono">{t.error_message}</div>

@@ -11,6 +11,7 @@ anyhow = "1"
 hound = "3.5.1"
 tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"] }
 libc = "0.2"
+libloading = "=0.9.1"
 sha2 = "0.10"
 unicode-general-category = "1"
 tempfile = "3"

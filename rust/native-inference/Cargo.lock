@@ -1174,6 +1174,7 @@ dependencies = [
  "anyhow",
  "hound",
  "libc",
+ "libloading 0.9.1",
  "openvino",
  "openvino-genai",
  "ort",

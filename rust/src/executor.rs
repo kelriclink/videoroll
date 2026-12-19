@@ -33,6 +33,9 @@ fn infrastructure_reason(stage: Stage, err: &AppError) -> Option<&'static str> {
         return None;
     }
     match err {
+        AppError::Unavailable(s) if stage == Stage::Subtitle && s == crate::asr_broker::ADMISSION_EXPIRED => {
+            Some("ASR GPU admission waiting")
+        }
         AppError::Unavailable(s) if matches!(stage, Stage::Subtitle | Stage::Dubbing) && s == "cuda_gpu_not_ready" => {
             Some("GPU not ready")
         }
@@ -81,6 +84,8 @@ mod heartbeat_tests {
 
     #[test]
     fn infrastructure_classification_is_narrow() {
+        assert_eq!(infrastructure_reason(Stage::Subtitle,&AppError::Unavailable(crate::asr_broker::ADMISSION_EXPIRED.into())),Some("ASR GPU admission waiting"));
+        assert_eq!(infrastructure_reason(Stage::Subtitle,&AppError::Unavailable("local inference deadline exceeded".into())),None);
         assert_eq!(infrastructure_reason(Stage::Dubbing,&AppError::Unavailable("youdub_sqlite_busy".into())),Some("YouDub SQLite busy"));
         assert_eq!(infrastructure_reason(Stage::Publish,&AppError::Unavailable("youdub_sqlite_busy".into())),None);
         assert!(

@@ -290,7 +290,9 @@ impl AssetRegistry {
         let mut file = fs::File::open(p).await?;
         let mut sha = Sha256::new();
         let mut n = 0i64;
-        let mut buf = vec![0u8; 64 * 1024];
+        // Fewer async filesystem handoffs for multi-GiB media while keeping
+        // the same full-file digest and bounded memory per reader.
+        let mut buf = vec![0u8; 1024 * 1024];
         loop {
             let count = file.read(&mut buf).await?;
             if count == 0 {

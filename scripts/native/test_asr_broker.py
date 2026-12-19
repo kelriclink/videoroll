@@ -69,12 +69,82 @@ def alive(pid):
     try:return Path(f"/proc/{pid}/stat").read_text().rsplit(")",1)[1].split()[0]!="Z"
     except FileNotFoundError:return False
 
+def test_dual_openvino(binary):
+    """Isolated IPC test; mock native children, never allocates GPU memory."""
+    with tempfile.TemporaryDirectory(prefix="vr-asr-dual-") as tmp:
+        root=Path(tmp); path=root/".asr-broker-v1/ipc.sock"
+        fake=root/"fake.py"; fake.write_text(FAKE); fake.chmod(0o700)
+        int8=root/"whisper-large-v3-int8-ov"; int8.mkdir()
+        fp16=root/"whisper-large-v3-fp16-ov"; fp16.mkdir()
+        env={"PATH":os.environ["PATH"],"HOME":tmp,
+             "VIDEOROLL_V2_STORAGE_ROOT":tmp,
+             "VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE":str(fake),
+             "VIDEOROLL_V2_OPENVINO_CONCURRENCY":"2",
+             "VIDEOROLL_V2_LOCAL_INFERENCE_GPU_SLOTS":"2"}
+        child=subprocess.Popen([str(binary.resolve()),"asr-broker","--root",tmp],
+                               env=env,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL)
+        try:
+            until(lambda:path.is_socket())
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                def request(model, delay=1.5):
+                    r=infer("openvino",model,delay)
+                    r["request"]["device"]="GPU.0"
+                    return rpc(path,r)
+                a,b=[pool.submit(request,int8) for _ in range(2)]
+                active=until(lambda:(s if (s:=snapshot(path)["openvino"])["running"]==2 else None))
+                assert active["max_concurrency"]==2,active
+                ar,br=a.result(),b.result()
+                assert ar["ok"] and br["ok"],(ar,br)
+                assert ar["result"]["pid"]!=br["result"]["pid"],(ar,br)
+                after=snapshot(path)["openvino"]
+                assert after["completed"]==2 and len(after["residents"])<=1,after
+                print("PASS INT8 two independent native children; at most one idle resident",flush=True)
+                fast=pool.submit(request,int8,0.6)
+                slow=pool.submit(request,int8,2.5)
+                until(lambda:snapshot(path)["openvino"]["running"]==2)
+                first=fast.result()
+                assert first["ok"] and not slow.done(),first
+                following=pool.submit(request,int8,0.2).result()
+                assert following["ok"] and following["result"]["pid"]==first["result"]["pid"],(first,following)
+                assert slow.result()["ok"]
+                print("PASS warm INT8 child reused while sibling remains active",flush=True)
+                a,b=[pool.submit(request,fp16) for _ in range(2)]
+                active=until(lambda:(s if (s:=snapshot(path)["openvino"])["running"]==1 and s["queued"]==1 else None))
+                assert active["max_concurrency"]==1,active
+                ar,br=a.result(),b.result()
+                assert ar["ok"] and br["ok"] and ar["result"]["pid"]==br["result"]["pid"],(ar,br)
+                print("PASS FP16 stays serialized; warm child reused",flush=True)
+                # The second inference has only 1s execution budget, but
+                # must be allowed to wait >1s for the first serialized job.
+                first=pool.submit(request,fp16,2.2)
+                until(lambda:snapshot(path)["openvino"]["running"]==1)
+                queued=infer("openvino",fp16,0.2)
+                queued["request"]["device"]="GPU.0"
+                queued["request"]["job_id"]="00000000-0000-4000-8000-000000000001"
+                queued["timeout_ms"]=1000
+                following=pool.submit(rpc,path,queued)
+                pending=until(lambda:next(iter(snapshot(path)["openvino"].get("admission_waits",[])),None))
+                assert pending["job_id"]==queued["request"]["job_id"],pending
+                assert first.result()["ok"]
+                assert following.result()["ok"],"inference deadline incorrectly included admission"
+                after=snapshot(path)["openvino"]
+                assert after["last_queue_wait_ms"]>=1000 and not after["admission_waits"],after
+                print("PASS independent admission deadline and live per-job wait tracking",flush=True)
+        finally:
+            child.stdin.close()
+            child.wait(timeout=10)
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--binary",required=True,type=Path)
     parser.add_argument("--idle-test",action="store_true",
         help="verify default reuse past the old 60s deadline and configured expiry")
+    parser.add_argument("--dual-openvino-only",action="store_true")
     args=parser.parse_args()
+    if args.dual_openvino_only:
+        test_dual_openvino(args.binary)
+        return
     with tempfile.TemporaryDirectory(prefix="vr-asr-broker-") as tmp:
         root=Path(tmp); path=root/".asr-broker-v1/ipc.sock"
         fake=root/"fake.py"; fake.write_text(FAKE);fake.chmod(0o700)

@@ -28,7 +28,7 @@ const defaults: ASRDefaults = {
   cuda_idle_unload_seconds: 30,
   cuda_repetition_penalty: 1.1,
   cuda_no_repeat_ngram_size: 4,
-  openvino_device: "GPU",
+  openvino_device: "GPU.0",
   openvino_num_beams: 3,
   openvino_max_new_tokens: 512,
   openvino_vad_enabled: false,
@@ -58,6 +58,7 @@ describe("ASR settings form", () => {
     const next = asrFormReducer(initialASRForm, { type: "defaults", defaults });
     expect(next.defaultEngine).toBe("cuda-whisper");
     expect(next.defaultLanguage).toBe("en");
+    expect(next.openvinoDevice).toBe("GPU.0");
     expect(next.openvinoNumBeams).toBe("3");
     expect(next.openvinoMaxNewTokens).toBe("512");
     expect(next.openvinoVadEnabled).toBe(false);

@@ -75,6 +75,7 @@ fn legacy_allowed(method: &Method, path: &str) -> bool {
             &M::GET,
             ["subtitle", "settings" | "models" | "task_queue"]
             | ["subtitle", "asr" | "translate", "settings"]
+            | ["subtitle", "asr", "runtime"]
             | ["subtitle", "auto", "profile"]
             | ["subtitle", "translate", "model-providers"]
             | ["subtitle", "hardware", "intel"]

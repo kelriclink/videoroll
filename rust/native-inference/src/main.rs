@@ -1,5 +1,6 @@
 //! Isolated model adapter candidate. Workflow, leases and subtitle artifacts stay in the Rust parent.
 mod vad;
+mod whisper_metrics;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -256,14 +257,18 @@ impl Embedding {
         Ok(json!({"embedding":vector}))
     }
 }
+enum WhisperBackend {
+    Standard(openvino_genai::WhisperPipeline),
+    Metrics(whisper_metrics::Pipeline),
+}
 #[derive(Default)]
 struct Adapter {
     vad: Option<vad::Vad>,
-    whisper: Option<openvino_genai::WhisperPipeline>,
+    whisper: Option<WhisperBackend>,
     embedding: Option<Embedding>,
 }
 impl Adapter {
-    fn spans(&mut self, v: &[f32], threshold: f32, refine: bool) -> Result<Vec<(usize, usize)>> {
+    fn probabilities(&mut self, v: &[f32]) -> Result<Vec<f32>> {
         if silent(v) {
             return Ok(vec![]);
         }
@@ -278,33 +283,51 @@ impl Adapter {
                     .context("ort path")?,
             )?);
         }
-        let p = self.vad.as_mut().unwrap().probabilities(v)?;
+        self.vad.as_mut().unwrap().probabilities(v)
+    }
+    fn spans(&mut self, v: &[f32], threshold: f32, refine: bool) -> Result<Vec<(usize, usize)>> {
+        let p = self.probabilities(v)?;
         Ok(vad::spans(&p, v.len(), threshold, refine))
     }
     fn whisper(&mut self, v: &[f32], req: &Value) -> Result<Value> {
+        let vad_started = Instant::now();
+        let mut timing_vad = Value::Null;
         let spans = if req["vad_enabled"].as_bool().unwrap_or(true) {
-            self.spans(
-                v,
-                req["vad_threshold"].as_f64().unwrap_or(0.5) as f32,
-                false,
-            )?
+            let p = self.probabilities(v)?;
+            let threshold = req["vad_threshold"].as_f64().unwrap_or(0.5) as f32;
+            let timing_threshold = req["timing_vad_threshold"].as_f64().unwrap_or(threshold as f64) as f32;
+            let refined = vad::spans(&p, v.len(), timing_threshold, true);
+            timing_vad = json!({"available":true,"spans":refined.iter().map(|&(a,b)|json!({"start_ms":(a as f64/16.).round_ties_even() as u64,"end_ms":(b as f64/16.).round_ties_even() as u64})).collect::<Vec<_>>()});
+            vad::spans(&p, v.len(), threshold, false)
         } else if silent(v) {
             vec![]
         } else {
             vec![(0, v.len())]
         };
+        let vad_ms = vad_started.elapsed().as_millis() as u64;
         if spans.is_empty() {
-            return Ok(json!({"segments":[]}));
+            return Ok(json!({"segments":[],"timing_vad":timing_vad,"diagnostics":{"vad_ms":vad_ms,"model_load_ms":0,"inference_ms":0}}));
         }
         let model = string(req, "model_path")?;
+        let mut model_load_ms = 0u64;
         if self.whisper.is_none() {
             ov_load()?;
             let timer = Instant::now();
-            self.whisper = Some(openvino_genai::WhisperPipeline::new(
-                model,
-                string(req, "device")?,
-            )?);
-            eprintln!("model_load_seconds={:.3}", timer.elapsed().as_secs_f64());
+            let device = string(req, "device")?;
+            let cache = std::env::var_os("VIDEOROLL_OPENVINO_CACHE_DIR").map(PathBuf::from);
+            if let Some(path)=cache.as_ref(){
+                ensure!(path.is_absolute(),"OpenVINO cache path must be absolute");
+                std::fs::create_dir_all(path)?;
+            }
+            let cache = cache.as_ref().map(|p|p.to_str().context("cache path")).transpose()?;
+            self.whisper = Some(if let Some(bridge)=std::env::var_os("VIDEOROLL_OPENVINO_METRICS_BRIDGE"){
+                WhisperBackend::Metrics(whisper_metrics::Pipeline::new(Path::new(&bridge),model,device,cache)?)
+            }else if let Some(cache)=cache{
+                WhisperBackend::Standard(openvino_genai::WhisperPipeline::with_properties(model,device,&[("CACHE_DIR",cache)])?)
+            }else{
+                WhisperBackend::Standard(openvino_genai::WhisperPipeline::new(model,device)?)
+            });
+            model_load_ms = timer.elapsed().as_millis() as u64;
         }
         let pipe = self.whisper.as_mut().unwrap();
         let beams = req["num_beams"].as_u64().unwrap_or(1).clamp(1, 32);
@@ -320,56 +343,51 @@ impl Adapter {
         let mut file = tempfile::NamedTempFile::new()?;
         serde_json::to_writer(&mut file, &raw)?;
         file.flush()?;
-        let mut cfg = openvino_genai::WhisperGenerationConfig::from_json(
-            file.path().to_str().context("config path")?,
-        )?;
-        cfg.set_return_timestamps(true)?;
-        cfg.set_task("transcribe")?;
-        if let Some(lang) = req["language"]
-            .as_str()
-            .filter(|v| *v != "auto" && !v.is_empty())
-        {
-            cfg.set_language(&if lang.starts_with("<|") {
-                lang.to_owned()
-            } else {
-                format!("<|{}|>", lang.to_lowercase())
-            })?;
-        }
-        ensure!(
-            cfg.get_generation_config()?.get_max_new_tokens()? == max_tokens as usize,
-            "generation config not applied"
-        );
+        let language=req["language"].as_str().filter(|v|*v!="auto"&&!v.is_empty())
+            .map(|lang|if lang.starts_with("<|"){lang.to_owned()}else{format!("<|{}|>",lang.to_lowercase())});
+        let cfg = if matches!(pipe,WhisperBackend::Standard(_)){
+            let mut cfg = openvino_genai::WhisperGenerationConfig::from_json(file.path().to_str().context("config path")?)?;
+            cfg.set_return_timestamps(true)?;
+            cfg.set_task("transcribe")?;
+            if let Some(lang)=language.as_ref(){cfg.set_language(lang)?;}
+            ensure!(cfg.get_generation_config()?.get_max_new_tokens()?==max_tokens as usize,"generation config not applied");
+            Some(cfg)
+        }else{None};
+        let mut detailed=[0f64;8];
+        let has_detailed=matches!(pipe,WhisperBackend::Metrics(_));
         let mut rows = vec![];
         let timer = Instant::now();
         for (a, b) in spans {
             let dur = (b - a) as f64 / 16000.;
             let offset = a as f64 / 16000.;
-            let result = pipe.generate(&v[a..b], Some(&cfg))?;
-            let mut current = vec![];
-            if result.has_chunks()? {
-                for i in 0..result.get_chunks_count()? {
-                    let x = result.get_chunk_at(i)?;
-                    let start = (x.get_start_ts()? as f64).clamp(0., dur);
-                    let end = (x.get_end_ts()? as f64).clamp(start, dur);
-                    let text = x
-                        .get_text()?
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if end > start && !text.is_empty() {
-                        current.push(json!({"start":start+offset,"end":end+offset,"text":text}));
+            let (chunks,text)=match pipe {
+                WhisperBackend::Metrics(pipe)=>{
+                    let result=pipe.generate(&v[a..b],file.path(),language.as_deref())?;
+                    for (total,value) in detailed.iter_mut().zip(result.metrics){*total+=value;}
+                    (result.chunks,result.text)
+                }
+                WhisperBackend::Standard(pipe)=>{
+                    let result=pipe.generate(&v[a..b],cfg.as_ref())?;
+                    let mut chunks=Vec::new();
+                    if result.has_chunks()?{
+                        for i in 0..result.get_chunks_count()?{
+                            let x=result.get_chunk_at(i)?;
+                            chunks.push((x.get_start_ts()?,x.get_end_ts()?,x.get_text()?));
+                        }
                     }
+                    (chunks,result.get_string()?)
                 }
+            };
+            let mut current = vec![];
+            for (start,end,text) in chunks {
+                let start=(start as f64).clamp(0.,dur);
+                let end=(end as f64).clamp(start,dur);
+                let text=text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if end>start&&!text.is_empty(){current.push(json!({"start":start+offset,"end":end+offset,"text":text}));}
             }
-            if current.is_empty() {
-                let text = result
-                    .get_string()?
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if !text.is_empty() {
-                    current.push(json!({"start":offset,"end":offset+dur,"text":text}));
-                }
+            if current.is_empty(){
+                let text=text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !text.is_empty(){current.push(json!({"start":offset,"end":offset+dur,"text":text}));}
             }
             rows.extend(
                 current
@@ -377,8 +395,13 @@ impl Adapter {
                     .filter(|x| !garbage(x["text"].as_str().unwrap_or(""))),
             );
         }
-        eprintln!("inference_seconds={:.3}", timer.elapsed().as_secs_f64());
-        Ok(json!({"segments":rows}))
+        let mut diagnostics=json!({"vad_ms":vad_ms,"model_load_ms":model_load_ms,"inference_ms":timer.elapsed().as_millis() as u64});
+        if has_detailed{
+            for (name,value) in ["feature_ms","encoder_ms","decoder_ms","alignment_ms","feature_calls","encoder_calls","decoder_calls","alignment_calls"].into_iter().zip(detailed){
+                diagnostics[name]=json!(value);
+            }
+        }
+        Ok(json!({"segments":rows,"timing_vad":timing_vad,"diagnostics":diagnostics}))
     }
     fn dispatch(&mut self, req: &Value) -> Result<Value> {
         match req["kind"].as_str() {

@@ -10,13 +10,15 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
     time::Instant,
 };
 const MAX_REQUEST: usize = 256 * 1024;
 const MAX_RESPONSE: usize = 12 * 1024 * 1024;
-// Serialize requests within one role, but allow idle eviction during an exchange.
-static EXCHANGE_GATE: Mutex<()> = Mutex::const_new(());
+// INT8 OpenVINO can use two resident pipelines on A380. FP16 and all
+// other GPU models acquire both permits and remain single-instance.
+static EXCHANGE_GATE: Semaphore = Semaphore::const_new(2);
+static CPU_EXCHANGE_GATE: Mutex<()> = Mutex::const_new(());
 static SESSIONS: Mutex<Vec<Session>> = Mutex::const_new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 // CUDA ASR has an independent exchange and resident pool, so it can run
@@ -91,9 +93,55 @@ fn session_idle_timeout(model: &Value) -> Duration {
     )
 }
 fn conflicts(old: &Value, new: &Value) -> bool {
-    // One model per operation kind; conservatively at most one accelerator
-    // model per role so a new child never waits for its own resident GPU slot.
-    old["kind"] == new["kind"] || (!is_cpu(old) && !is_cpu(new))
+    // Two independent children may hold the same model identity. Different
+    // accelerator models still conflict so they cannot evict/wait on each
+    // other's device admission slots.
+    old != new && (old["kind"] == new["kind"] || (!is_cpu(old) && !is_cpu(new)))
+}
+fn openvino_parallel_concurrency() -> u32 {
+    std::env::var("VIDEOROLL_V2_OPENVINO_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1)
+        .clamp(1, 2)
+}
+fn is_int8_openvino_request(request: &Value) -> bool {
+    request["kind"] == "asr"
+        && request["engine"] == "openvino"
+        && request["model_path"]
+            .as_str()
+            .and_then(|p| Path::new(p).file_name())
+            .and_then(|p| p.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().contains("int8"))
+}
+fn openvino_gpu_permits_with(request: &Value, concurrency: u32) -> u32 {
+    if request["kind"] == "vad" {
+        0
+    } else if concurrency >= 2 && is_int8_openvino_request(request) {
+        1
+    } else {
+        2
+    }
+}
+pub(crate) fn openvino_gpu_permits(request: &Value) -> u32 {
+    openvino_gpu_permits_with(request, openvino_parallel_concurrency())
+}
+pub(crate) fn openvino_model_max_concurrency(model_path: &str) -> u32 {
+    if openvino_parallel_concurrency() >= 2
+        && Path::new(model_path)
+            .file_name()
+            .and_then(|p| p.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().contains("int8"))
+    {
+        2
+    } else {
+        1
+    }
+}
+fn should_retain_session(already_idle_same: bool, idle_role_count: usize, capacity: usize) -> bool {
+    // Keep a warm child even while a sibling is executing or waiting.
+    // One idle child per identity bounds memory, including during a burst.
+    !already_idle_same && idle_role_count < capacity
 }
 fn parse_gpu_lock_slots(value: Option<&str>) -> u8 {
     value
@@ -233,6 +281,12 @@ impl Session {
                 .env("VIDEOROLL_OPENVINO_RUNTIME", &ov)
                 .env("VIDEOROLL_SILERO_RUNTIME", &vad)
                 .env("LD_LIBRARY_PATH", libraries);
+            if let Some(cache) = std::env::var_os("VIDEOROLL_V2_LOCAL_INFERENCE_CACHE_DIR") {
+                cmd.env("VIDEOROLL_OPENVINO_CACHE_DIR", cache);
+            }
+            if let Some(bridge) = std::env::var_os("VIDEOROLL_V2_LOCAL_INFERENCE_METRICS_BRIDGE") {
+                cmd.env("VIDEOROLL_OPENVINO_METRICS_BRIDGE", bridge);
+            }
         }
         cmd.env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")
@@ -682,8 +736,25 @@ pub(crate) async fn invoke_direct(request: &Value, timeout: Duration) -> AppResu
     let lock = gpu_lock_path()?;
     let timeout = timeout.clamp(Duration::from_secs(1), Duration::from_secs(1800));
     tokio::time::timeout(timeout, async {
-        let _gate = EXCHANGE_GATE.lock().await;
-        let key = json!({"model":model_identity(request).await?,"executable":executable,"runtime":runtime_revision(),"gpu_lock":lock});
+        let model = model_identity(request).await?;
+        let vad = is_vad(&model);
+        let _cpu_gate = if vad {
+            Some(CPU_EXCHANGE_GATE.lock().await)
+        } else {
+            None
+        };
+        let permits = openvino_gpu_permits(request);
+        let _gpu_gate = if permits > 0 {
+            Some(
+                EXCHANGE_GATE
+                    .acquire_many(permits)
+                    .await
+                    .map_err(|_| unavailable("local inference gate closed"))?,
+            )
+        } else {
+            None
+        };
+        let key = json!({"model":model,"executable":executable,"runtime":runtime_revision(),"gpu_lock":lock});
         let probe = is_probe(&key["model"]);
         let mut existing = None;
         if !probe {
@@ -721,8 +792,16 @@ pub(crate) async fn invoke_direct(request: &Value, timeout: Duration) -> AppResu
         session.idle_generation = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let idle = session_idle_timeout(&session.key["model"]);
         let mut pool = SESSIONS.lock().await;
-        session.idle_task = Some(monitor_idle(session.id, session.idle_generation, idle));
-        pool.push(session);
+        let already_idle_same=pool.iter().any(|s|s.key==session.key);
+        let idle_role_count = pool.iter().filter(|s| is_vad(&s.key["model"]) == vad).count();
+        if should_retain_session(already_idle_same, idle_role_count, if vad { 1 } else { pool_capacity() }) {
+            session.idle_task = Some(monitor_idle(session.id, session.idle_generation, idle));
+            pool.push(session);
+        }else{
+            // A duplicate idle child is unnecessary; preserve the first
+            // warm child rather than evicting both during overlapping work.
+            evict(session).await;
+        }
         Ok(response)
     }).await.map_err(|_| unavailable("local inference deadline exceeded"))?
 }
@@ -758,5 +837,22 @@ mod tests {
         assert_eq!(parse_gpu_lock_slots(Some("0")), 1);
         assert_eq!(parse_gpu_lock_slots(Some("99")), 8);
         assert_eq!(parse_gpu_lock_slots(Some("3")), 3);
+    }
+    #[test]
+    fn openvino_parallelism_is_int8_only_and_vad_does_not_consume_gpu_permits() {
+        let int8 = json!({"kind":"asr","engine":"openvino","model_path":"/models/whisper-large-v3-int8-ov"});
+        let fp16 = json!({"kind":"asr","engine":"openvino","model_path":"/models/whisper-large-v3-fp16-ov"});
+        let cuda = json!({"kind":"asr","engine":"cuda-whisper","model_path":"/models/large-v3"});
+        let vad = json!({"kind":"vad","device":"CPU"});
+        assert_eq!(openvino_gpu_permits_with(&int8, 2), 1);
+        assert_eq!(openvino_gpu_permits_with(&int8, 1), 2);
+        assert_eq!(openvino_gpu_permits_with(&fp16, 2), 2);
+        assert_eq!(openvino_gpu_permits_with(&cuda, 2), 2);
+        assert_eq!(openvino_gpu_permits_with(&vad, 2), 0);
+        assert_eq!(openvino_model_max_concurrency("/models/whisper-large-v3-fp16-ov"), 1);
+        assert!(should_retain_session(false, 0, 2));
+        assert!(should_retain_session(false, 0, 1));
+        assert!(!should_retain_session(true, 0, 2));
+        assert!(!should_retain_session(false, 2, 2));
     }
 }
