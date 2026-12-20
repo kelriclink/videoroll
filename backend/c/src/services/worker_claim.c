@@ -264,6 +264,201 @@ static int check_request(const vr_json_document *request) {
     return slots == 0U || !http ? 204 : 200;
 }
 
+static bool artifact_render_spec_valid(const vr_json_document *spec) {
+    const char *text;
+    size_t length;
+    uint64_t schema_version;
+    size_t artifact_count;
+    vr_json_value root = vr_json_root_value(spec);
+    vr_json_value request = vr_json_object_get_value(spec, root, "request");
+    vr_json_value artifacts = vr_json_object_get_value(spec, root, "artifacts");
+    if (!vr_json_root_is_object(spec) ||
+        !vr_json_object_u64(spec, "schema_version", &schema_version) ||
+        schema_version > UINT32_MAX ||
+        !vr_json_object_string(spec, "render_job_id", &text, &length) ||
+        !uuid_text(text, length) ||
+        !vr_json_object_string(spec, "task_id", &text, &length) ||
+        !uuid_text(text, length) ||
+        !vr_json_object_string(spec, "mode", &text, &length) ||
+        request == NULL || !vr_json_value_is_array(spec, artifacts) ||
+        !vr_json_object_array_size(spec, "artifacts", &artifact_count)) {
+        return false;
+    }
+    for (size_t index = 0U; index < artifact_count; ++index) {
+        vr_json_value item = vr_json_array_get_value(spec, artifacts, index);
+        vr_json_value role = vr_json_object_get_value(spec, item, "role");
+        vr_json_value key = vr_json_object_get_value(spec, item, "storage_key");
+        vr_json_value size = vr_json_object_get_value(spec, item, "size_bytes");
+        vr_json_value sha = vr_json_object_get_value(spec, item, "sha256");
+        vr_json_value url = vr_json_object_get_value(spec, item, "download_url");
+        uint64_t ignored_size;
+        if (!vr_json_value_is_object(spec, item) ||
+            !vr_json_value_is_string(spec, role, &text, &length) ||
+            !vr_json_value_is_string(spec, key, &text, &length) ||
+            !vr_json_value_is_string(spec, url, &text, &length) ||
+            (size != NULL && !vr_json_value_is_null(spec, size) &&
+             !vr_json_value_u64(spec, size, &ignored_size)) ||
+            (sha != NULL && !vr_json_value_is_null(spec, sha) &&
+             !vr_json_value_is_string(spec, sha, &text, &length))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int vr_worker_artifact_open(vr_db_pool *db, const char *storage_root,
+                            const char *authorization, const char *execution_id,
+                            const char *role, size_t role_length,
+                            int *descriptor, uint64_t *file_size,
+                            const char **detail) {
+    static const char execution_query[] =
+        "SELECT e.state,COALESCE(e.lease_until>clock_timestamp(),false),e.render_spec::text "
+        "FROM vr2_render_executions e JOIN vr2_render_workers w ON w.id=e.worker_id "
+        "WHERE e.id=$1::uuid AND w.credential_hash=$2 AND w.enabled=true";
+    vr_db_result *row = NULL;
+    vr_json_document *spec = NULL;
+    vr_error error;
+    unsigned char digest[32] = {0};
+    char auth_hash[65] = {0};
+    const char *token;
+    const char *state;
+    const char *lease_active;
+    const char *spec_json;
+    size_t spec_length = 0U;
+    char *storage_key = NULL;
+    uint64_t opened_size = 0U;
+    int opened_descriptor = -1;
+    int status = 500;
+
+    if (descriptor != NULL) *descriptor = -1;
+    if (file_size != NULL) *file_size = 0U;
+    if (detail != NULL) *detail = "internal server error";
+    if (db == NULL || storage_root == NULL || authorization == NULL ||
+        execution_id == NULL || role == NULL || descriptor == NULL ||
+        file_size == NULL || detail == NULL) {
+        return 500;
+    }
+    if (strncmp(authorization, "Bearer ", 7U) != 0) {
+        *detail = "not authorized";
+        return 401;
+    }
+    token = authorization + 7U;
+    if (strlen(token) != 64U) {
+        *detail = "not authorized";
+        return 401;
+    }
+    for (size_t index = 0U; index < 64U; ++index) {
+        if (!isxdigit((unsigned char)token[index])) {
+            *detail = "not authorized";
+            return 401;
+        }
+    }
+    if (!vr_crypto_sha256((const unsigned char *)token, 64U, digest)) goto done;
+    hex_bytes(digest, sizeof(digest), auth_hash);
+    vr_crypto_clear(digest, sizeof(digest));
+    vr_error_clear(&error);
+    if (!vr_db_query_params(db, execution_query, 2,
+            (const char *const[]){execution_id, auth_hash}, &row, &error)) goto done;
+    if (vr_db_result_rows(row) != 1U) {
+        status = 401;
+        *detail = "not authorized";
+        goto done;
+    }
+    state = vr_db_result_value(row, 0U, 0U, NULL);
+    lease_active = vr_db_result_value(row, 0U, 1U, NULL);
+    if (state == NULL || lease_active == NULL) goto done;
+    if ((strcmp(state, "running") != 0 && strcmp(state, "uploading") != 0) ||
+        strcmp(lease_active, "t") != 0) {
+        status = 409;
+        *detail = "conflict: render lease expired";
+        goto done;
+    }
+    if (vr_db_result_is_null(row, 0U, 2U)) {
+        status = 409;
+        *detail = "conflict: remote render spec has not been committed";
+        goto done;
+    }
+    spec_json = vr_db_result_value(row, 0U, 2U, &spec_length);
+    if (spec_json == NULL || spec_length > 4U * 1024U * 1024U ||
+        !vr_json_parse(spec_json, spec_length, 4U * 1024U * 1024U,
+                       &spec, &error) || !artifact_render_spec_valid(spec)) {
+        status = 409;
+        *detail = "conflict: remote render spec has not been committed";
+        goto done;
+    }
+    size_t artifact_count = 0U;
+    vr_json_value root = vr_json_root_value(spec);
+    vr_json_value artifacts = vr_json_object_get_value(spec, root, "artifacts");
+    if (!vr_json_object_array_size(spec, "artifacts", &artifact_count)) {
+        status = 409;
+        *detail = "conflict: remote render spec has not been committed";
+        goto done;
+    }
+    for (size_t index = 0U; index < artifact_count; ++index) {
+        vr_json_value item = vr_json_array_get_value(spec, artifacts, index);
+        vr_json_value artifact_role = vr_json_object_get_value(spec, item, "role");
+        vr_json_value key_value = vr_json_object_get_value(spec, item, "storage_key");
+        const char *candidate_role;
+        const char *candidate_key;
+        size_t candidate_role_length = 0U;
+        size_t candidate_key_length = 0U;
+        if (!vr_json_value_is_string(spec, artifact_role,
+                                     &candidate_role, &candidate_role_length) ||
+            !vr_json_value_is_string(spec, key_value,
+                                     &candidate_key, &candidate_key_length)) {
+            status = 409;
+            *detail = "conflict: remote render spec has not been committed";
+            goto done;
+        }
+        if (candidate_role_length != role_length ||
+            memcmp(candidate_role, role, role_length) != 0) continue;
+        if (candidate_key_length == SIZE_MAX) goto done;
+        storage_key = malloc(candidate_key_length + 1U);
+        if (storage_key == NULL) goto done;
+        memcpy(storage_key, candidate_key, candidate_key_length);
+        storage_key[candidate_key_length] = '\0';
+        break;
+    }
+    if (storage_key == NULL) {
+        status = 404;
+        *detail = "resource not found: render artifact role missing";
+        goto done;
+    }
+    vr_json_document_free(spec);
+    spec = NULL;
+    vr_db_result_free(row);
+    row = NULL;
+    opened_descriptor = vr_storage_open_file(storage_root, storage_key,
+                                              &opened_size, &error);
+    if (opened_descriptor < 0) {
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            status = 400;
+            *detail = strcmp(error.message, "symbolic link in storage path") == 0
+                ? "invalid input: symbolic link in storage path"
+                : "invalid input: invalid storage key";
+        }
+        goto done;
+    }
+    if (opened_size == 0U) {
+        status = 404;
+        *detail = "resource not found: render input file is empty";
+        goto done;
+    }
+    *descriptor = opened_descriptor;
+    opened_descriptor = -1;
+    *file_size = opened_size;
+    *detail = NULL;
+    status = 200;
+done:
+    if (opened_descriptor >= 0) (void)close(opened_descriptor);
+    vr_db_result_free(row);
+    vr_json_document_free(spec);
+    free(storage_key);
+    vr_crypto_clear(digest, sizeof(digest));
+    vr_crypto_clear(auth_hash, sizeof(auth_hash));
+    return status;
+}
+
 static bool response_json(vr_db_transaction *tx, const char *execution_id,
                           const char *worker_id, const char *fence,
                           char **response, size_t *response_length, vr_error *error) {
@@ -394,7 +589,7 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
     vr_error error;
     char auth_hash[65] = {0}, fence[65] = {0};
     char *receipt_ass_key = NULL, *receipt_srt_key = NULL;
-    unsigned char digest[32];
+    unsigned char digest[32] = {0};
     size_t response_length = 0U;
     int code = 500;
     char claim_normal[sizeof(claim_normal_prefix) + sizeof(claim_normal_keys) +

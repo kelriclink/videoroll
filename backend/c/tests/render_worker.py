@@ -10,7 +10,13 @@ storage_root = Path(os.environ["VIDEOROLL_V2_STORAGE_ROOT"])
 storage_root.mkdir(parents=True, exist_ok=True)
 (storage_root / "test.mp4").write_bytes(b"native-worker-fixture")
 (storage_root / "claim-fixture").mkdir(parents=True, exist_ok=True)
-(storage_root / "claim-fixture" / "input.mp4").write_bytes(b"ordinary-render-input")
+input_fixture = bytes(range(256)) * 1024
+(storage_root / "claim-fixture" / "input.mp4").write_bytes(input_fixture)
+(storage_root / "claim-fixture" / "empty.mp4").write_bytes(b"")
+linked_fixture = storage_root / "claim-fixture" / "linked.mp4"
+if linked_fixture.exists() or linked_fixture.is_symlink():
+    linked_fixture.unlink()
+linked_fixture.symlink_to("input.mp4")
 (storage_root / "claim-fixture" / "subtitles.srt").write_text(
     "1\n00:00:00,000 --> 00:00:01,000\nWorker subtitle\n"
 )
@@ -54,6 +60,20 @@ def call(path, data=None, auth="", expected=200):
     b = json.load(r)
     assert r.status == expected, (path, r.status, b.get("detail"))
     return b
+
+
+def download(path, auth, range_header=None, expected=200):
+    headers = {"Authorization": "Bearer " + auth}
+    if range_header is not None:
+        headers["Range"] = range_header
+    req = u.Request("http://127.0.0.1:18080" + path, headers=headers)
+    try:
+        response = u.urlopen(req, timeout=4)
+    except urllib.error.HTTPError as error:
+        response = error
+    body = response.read()
+    assert response.status == expected, (path, response.status, body[:256])
+    return response.headers, body
 
 
 for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
@@ -187,7 +207,7 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         digest = hashlib.sha256((storage_root / key).read_bytes()).hexdigest()
         sql(
             f"""insert into tasks(id,source_type,source_license,status,runtime_owner) values('{t2}','local','own','subtitle_ready','rust');
-        insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values(gen_random_uuid(),'{t2}','video_raw','{key}','{digest}',21);
+        insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values(gen_random_uuid(),'{t2}','video_raw','{key}','{digest}',{len(input_fixture)});
         insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration) values('{f2}','{t2}',1,'render','running','{{}}');
         insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket) values('{j2}','{t2}','{f2}',1,'render','{j2}','awaiting','{e2}');
         insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec) values('{e2}','{j2}','{f2}','{t2}','queued',0,'noop','{{}}')"""
@@ -201,6 +221,58 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
             (storage_root / key).read_bytes()
         )
         assert normal["render_spec"]["artifacts"][0]["sha256"] == digest
+        artifact_path = base + "executions/" + e2 + "/artifacts/input"
+        headers, body = download(artifact_path, k)
+        assert body == (storage_root / key).read_bytes()
+        assert headers.get_content_type() == "application/octet-stream"
+        assert headers.get("Accept-Ranges") == "bytes"
+        assert headers.get("X-Content-Type-Options") == "nosniff", dict(headers.items())
+        assert headers.get("Content-Length") == str(len(body))
+        headers, body = download(artifact_path, k, "bytes=2-8", 206)
+        assert body == (storage_root / key).read_bytes()[2:9]
+        assert headers.get("Content-Range") == f"bytes 2-8/{len((storage_root / key).read_bytes())}"
+        headers, body = download(artifact_path, k, "bytes=20-", 206)
+        assert body == input_fixture[20:]
+        headers, body = download(artifact_path, k, "bytes=0-999999", 206)
+        assert body == input_fixture
+        assert headers.get("Content-Range") == f"bytes 0-{len(input_fixture) - 1}/{len(input_fixture)}"
+        headers, body = download(artifact_path, k, "bytes=-5", 206)
+        assert body == input_fixture[-5:]
+        _, body = download(artifact_path, k, "bytes=999999-", 400)
+        assert json.loads(body)["detail"] == "invalid input: invalid Range header"
+        _, body = download(artifact_path, k, "bytes=0-1,4-5", 400)
+        assert json.loads(body)["detail"] == "invalid input: invalid Range header"
+        _, body = download(artifact_path, "0" * 64, "bytes=999999-", 401)
+        assert json.loads(body)["detail"] == "not authorized"
+        _, body = download(base + "executions/" + e2 + "/artifacts/missing", k, expected=404)
+        assert json.loads(body)["detail"] == "resource not found: render artifact role missing"
+        api_artifact_path = "/api" + artifact_path
+        headers, body = download(api_artifact_path, k, "bytes=0-2", 206)
+        assert body == input_fixture[:3]
+        empty_spec = normal["render_spec"]
+        empty_spec["artifacts"][0]["storage_key"] = "claim-fixture/empty.mp4"
+        sql(
+            f"update vr2_render_executions set render_spec='{json.dumps(empty_spec)}' where id='{e2}'"
+        )
+        _, body = download(artifact_path, k, expected=404)
+        assert json.loads(body)["detail"] == "resource not found: render input file is empty"
+        empty_spec["artifacts"][0]["storage_key"] = "claim-fixture/linked.mp4"
+        sql(
+            f"update vr2_render_executions set render_spec='{json.dumps(empty_spec)}' where id='{e2}'"
+        )
+        _, body = download(artifact_path, k, expected=400)
+        assert json.loads(body)["detail"] == "invalid input: symbolic link in storage path"
+        empty_spec["artifacts"][0]["storage_key"] = "claim-fixture/missing.mp4"
+        sql(
+            f"update vr2_render_executions set render_spec='{json.dumps(empty_spec)}' where id='{e2}'"
+        )
+        _, body = download(artifact_path, k, expected=500)
+        assert json.loads(body)["detail"] == "internal server error"
+        sql(
+            f"update vr2_render_executions set lease_until=now()-interval '1 minute' where id='{e2}'"
+        )
+        _, body = download(artifact_path, k, expected=409)
+        assert json.loads(body)["detail"] == "conflict: render lease expired"
         sql(
             f"update vr2_render_executions set state='canceled',lease_until=null where id='{e2}'"
         )
@@ -211,7 +283,7 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         sql(
             f"""insert into tasks(id,source_type,source_license,status,runtime_owner) values('{t3}','local','own','subtitle_ready','rust');
         insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values
-            (gen_random_uuid(),'{t3}','video_raw','{key}','{digest}',21),
+            (gen_random_uuid(),'{t3}','video_raw','{key}','{digest}',{len(input_fixture)}),
             (gen_random_uuid(),'{t3}','subtitle_srt','{subtitle_key}','{subtitle_digest}',{(storage_root / subtitle_key).stat().st_size});
         insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration) values('{f3}','{t3}',1,'render','running','{render_config}');
         insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket) values('{j3}','{t3}','{f3}',1,'render','{j3}','awaiting','{e3}');
@@ -234,7 +306,7 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         sql(
             f"""insert into tasks(id,source_type,source_license,status,runtime_owner) values('{t4}','local','own','subtitle_ready','rust');
         insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values
-            (gen_random_uuid(),'{t4}','video_raw','{key}','{digest}',21),
+            (gen_random_uuid(),'{t4}','video_raw','{key}','{digest}',{len(input_fixture)}),
             (gen_random_uuid(),'{t4}','subtitle_srt','{receipt_key}','{receipt_digest}',{receipt_path.stat().st_size});
         insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration) values('{f4}','{t4}',1,'render','running','{receipt_config}');
         insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket,result) values

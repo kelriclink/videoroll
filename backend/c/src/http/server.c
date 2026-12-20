@@ -24,6 +24,7 @@
 
 #include <signal.h>
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <strings.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -31,12 +32,14 @@
 #include <string.h>
 #include <sys/types.h>
 #include <errno.h>
+#include <unistd.h>
 
 #define VR_HTTP_PATH_CAPACITY 2048U
 #define VR_HTTP_METHOD_CAPACITY 16U
 #define VR_HTTP_BODY_LIMIT (2U * 1024U * 1024U)
 #define VR_HTTP_RESPONSE_LIMIT (4U * 1024U * 1024U)
 #define VR_HTTP_WRITE_CHUNK 384U
+#define VR_HTTP_FILE_WRITE_CHUNK (64U * 1024U)
 #define VR_HTTP_HEADER_CAPACITY 4096U
 
 typedef struct {
@@ -48,8 +51,12 @@ typedef struct {
     size_t response_length;
     size_t response_offset;
     unsigned int response_status;
+    int file_descriptor;
+    uint64_t file_offset;
+    uint64_t file_remaining;
     bool wait_for_body;
     bool response_pending;
+    bool streaming_file;
 } vr_http_session;
 
 typedef struct {
@@ -82,6 +89,9 @@ static const char *http_method_name(int method) {
 }
 
 static void reset_session(vr_http_session *session) {
+    if (session->streaming_file && session->file_descriptor >= 0) {
+        (void)close(session->file_descriptor);
+    }
     vr_crypto_clear(session->request_body, session->request_body_length);
     free(session->request_body);
     vr_crypto_clear(session->response, session->response_length);
@@ -1821,6 +1831,89 @@ static int queue_response(struct lws *wsi, vr_http_session *session,
     return queue_response_with_set_cookie(wsi, session, status, json_body, NULL);
 }
 
+static int queue_file_response(struct lws *wsi, vr_http_session *session,
+                               unsigned int status, int descriptor,
+                               uint64_t start, uint64_t end, uint64_t file_size) {
+    static const unsigned char accept_ranges_header[] = "accept-ranges:";
+    static const unsigned char content_range_header[] = "content-range:";
+    static const unsigned char nosniff_header[] = "x-content-type-options:";
+    unsigned char header_buffer[LWS_PRE + 512U];
+    unsigned char *position = &header_buffer[LWS_PRE];
+    unsigned char *limit = &header_buffer[sizeof(header_buffer)];
+    char content_range[96];
+    int content_range_length;
+    const uint64_t length = end - start + 1U;
+    int written;
+
+    if (descriptor < 0 || start > end || end >= file_size ||
+        length > (uint64_t)INT64_MAX) {
+        if (descriptor >= 0) (void)close(descriptor);
+        return -1;
+    }
+    vr_crypto_clear(session->response, session->response_length);
+    free(session->response);
+    session->response = NULL;
+    session->response_length = 0U;
+    session->response_offset = 0U;
+    session->response_status = status;
+    session->file_descriptor = descriptor;
+    session->file_offset = start;
+    session->file_remaining = length;
+    session->streaming_file = true;
+    session->response_pending = true;
+
+    if (lws_add_http_common_headers(wsi, status, "application/octet-stream",
+                                    (lws_filepos_t)length, &position, limit) != 0 ||
+        lws_add_http_header_by_name(wsi, accept_ranges_header,
+                                    (const unsigned char *)"bytes", 5,
+                                    &position, limit) != 0 ||
+        lws_add_http_header_by_name(wsi, nosniff_header,
+                                    (const unsigned char *)"nosniff", 7,
+                                    &position, limit) != 0) {
+        session->response_pending = false;
+        session->streaming_file = false;
+        session->file_descriptor = -1;
+        (void)close(descriptor);
+        return -1;
+    }
+    if (status == 206U) {
+        content_range_length = snprintf(content_range, sizeof(content_range),
+                                        "bytes %llu-%llu/%llu",
+                                        (unsigned long long)start,
+                                        (unsigned long long)end,
+                                        (unsigned long long)file_size);
+        if (content_range_length < 0 ||
+            (size_t)content_range_length >= sizeof(content_range) ||
+            lws_add_http_header_by_name(wsi, content_range_header,
+                                        (const unsigned char *)content_range,
+                                        content_range_length,
+                                        &position, limit) != 0) {
+            session->response_pending = false;
+            session->streaming_file = false;
+            session->file_descriptor = -1;
+            (void)close(descriptor);
+            return -1;
+        }
+    }
+    if (lws_finalize_write_http_header(wsi, &header_buffer[LWS_PRE],
+                                       &position, limit) != 0) {
+        session->response_pending = false;
+        session->streaming_file = false;
+        session->file_descriptor = -1;
+        (void)close(descriptor);
+        return -1;
+    }
+    written = lws_callback_on_writable(wsi);
+    if (written < 0) {
+        session->response_pending = false;
+        session->streaming_file = false;
+        session->file_descriptor = -1;
+        (void)close(descriptor);
+        return -1;
+    }
+    return 0;
+}
+
 static int admin_auth_request(struct lws *wsi, vr_http_session *session,
                               const vr_http_context *context, bool setup) {
     static const char bootstrap_header[] = "x-videoroll-admin-bootstrap:";
@@ -1901,6 +1994,142 @@ static int admin_auth_request(struct lws *wsi, vr_http_session *session,
                                            reply.retry_after[0] == '\0' ? NULL : reply.retry_after);
     vr_json_document_free(document);
     return response;
+}
+
+static bool parse_range_number(const char *value, size_t length,
+                               uint64_t *number) {
+    uint64_t parsed = 0U;
+    if (value == NULL || number == NULL || length == 0U) return false;
+    for (size_t index = 0U; index < length; ++index) {
+        const unsigned char digit = (unsigned char)value[index];
+        if (digit < (unsigned char)'0' || digit > (unsigned char)'9') return false;
+        const uint64_t numeric_digit = (uint64_t)(digit - (unsigned char)'0');
+        if (parsed > (UINT64_MAX - numeric_digit) / 10U) return false;
+        parsed = parsed * 10U + numeric_digit;
+    }
+    *number = parsed;
+    return true;
+}
+
+static bool parse_worker_range(const char *requested, uint64_t size,
+                               uint64_t *start, uint64_t *end) {
+    const char *raw;
+    const char *dash;
+    size_t length;
+    size_t left_length;
+    size_t right_length;
+    uint64_t parsed_start;
+    uint64_t parsed_end;
+    if (requested == NULL || start == NULL || end == NULL || size == 0U) return false;
+    while (*requested != '\0' && isspace((unsigned char)*requested)) ++requested;
+    length = strlen(requested);
+    while (length > 0U && isspace((unsigned char)requested[length - 1U])) --length;
+    if (length < sizeof("bytes=") - 1U ||
+        memcmp(requested, "bytes=", sizeof("bytes=") - 1U) != 0) return false;
+    raw = requested + sizeof("bytes=") - 1U;
+    length -= sizeof("bytes=") - 1U;
+    if (memchr(raw, ',', length) != NULL) return false;
+    dash = memchr(raw, '-', length);
+    if (dash == NULL) return false;
+    left_length = (size_t)(dash - raw);
+    right_length = length - left_length - 1U;
+    if (left_length == 0U) {
+        uint64_t suffix;
+        if (!parse_range_number(dash + 1, right_length, &suffix) || suffix == 0U)
+            return false;
+        *start = suffix >= size ? 0U : size - suffix;
+        *end = size - 1U;
+        return true;
+    }
+    if (!parse_range_number(raw, left_length, &parsed_start) || parsed_start >= size)
+        return false;
+    if (right_length == 0U) {
+        parsed_end = size - 1U;
+    } else if (!parse_range_number(dash + 1, right_length, &parsed_end)) {
+        return false;
+    } else if (parsed_end >= size) {
+        parsed_end = size - 1U;
+    }
+    if (parsed_end < parsed_start) return false;
+    *start = parsed_start;
+    *end = parsed_end;
+    return true;
+}
+
+static bool worker_artifact_route_parts(const char *path, char execution_id[37],
+                                        const char **role, size_t *role_length) {
+    static const char prefix[] = "/render-workers/v1/executions/";
+    static const char artifact_segment[] = "/artifacts/";
+    const char *execution;
+    const char *role_start;
+    if (path == NULL || execution_id == NULL || role == NULL || role_length == NULL ||
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+    execution = path + sizeof(prefix) - 1U;
+    if (strlen(execution) < 36U + sizeof(artifact_segment) || execution[36] != '/' ||
+        memcmp(execution + 36U, artifact_segment, sizeof(artifact_segment) - 1U) != 0)
+        return false;
+    memcpy(execution_id, execution, 36U);
+    execution_id[36] = '\0';
+    if (!valid_uuid_text(execution_id)) return false;
+    role_start = execution + 36U + sizeof(artifact_segment) - 1U;
+    if (role_start[0] == '\0' || strchr(role_start, '/') != NULL) return false;
+    *role = role_start;
+    *role_length = strlen(role_start);
+    return true;
+}
+
+static int download_worker_artifact(struct lws *wsi, vr_http_session *session,
+                                    const vr_http_context *context,
+                                    const char *path) {
+    char execution_id[37];
+    char authorization[VR_HTTP_HEADER_CAPACITY];
+    char range[VR_HTTP_HEADER_CAPACITY];
+    const char *role = NULL;
+    size_t role_length = 0U;
+    const char *detail = NULL;
+    uint64_t file_size = 0U;
+    uint64_t start = 0U;
+    uint64_t end = 0U;
+    int descriptor = -1;
+    int status;
+    bool partial = false;
+    const bool have_range = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_RANGE) > 0;
+
+    if (!worker_artifact_route_parts(path, execution_id, &role, &role_length)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization)) {
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    status = vr_worker_artifact_open(context->database,
+                                     context->config->storage_root,
+                                     authorization, execution_id, role, role_length,
+                                     &descriptor, &file_size, &detail);
+    vr_crypto_clear(authorization, sizeof(authorization));
+    if (status != 200) {
+        return queue_render_management_detail(wsi, session, (unsigned int)status,
+                                              detail == NULL ? "internal server error" : detail);
+    }
+    if (have_range) {
+        if (!copy_header(wsi, WSI_TOKEN_HTTP_RANGE, range)) {
+            (void)close(descriptor);
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        if (!parse_worker_range(range, file_size, &start, &end)) {
+            (void)close(descriptor);
+            return queue_render_management_detail(
+                wsi, session, HTTP_STATUS_BAD_REQUEST,
+                "invalid input: invalid Range header");
+        }
+        partial = true;
+    } else {
+        end = file_size - 1U;
+    }
+    return queue_file_response(wsi, session, partial ? 206U : HTTP_STATUS_OK,
+                               descriptor, start, end, file_size);
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -2052,6 +2281,11 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return queue_response(
             wsi, session, 410U,
             "{\"detail\":\"Remote API query-token requests were removed; use POST JSON with Authorization: Bearer and Idempotency-Key.\"}");
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "download_artifact") == 0 &&
+        !strcmp(route->service, "orchestrator_api")) {
+        return download_worker_artifact(wsi, session, context, path);
     }
     if (!strcmp(route->service, "orchestrator_api") &&
         (!strcmp(route->handler, "local_enroll") || !strcmp(route->handler, "enroll") ||
@@ -2260,7 +2494,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
 }
 
 static int write_response(struct lws *wsi, vr_http_session *session) {
-    unsigned char buffer[LWS_PRE + VR_HTTP_WRITE_CHUNK];
+    unsigned char buffer[LWS_PRE + VR_HTTP_FILE_WRITE_CHUNK];
     unsigned char *payload = &buffer[LWS_PRE];
     size_t remaining;
     size_t amount;
@@ -2269,6 +2503,32 @@ static int write_response(struct lws *wsi, vr_http_session *session) {
 
     if (!session->response_pending) {
         return 0;
+    }
+    if (session->streaming_file) {
+        uint64_t file_remaining = session->file_remaining;
+        size_t file_amount = file_remaining > VR_HTTP_FILE_WRITE_CHUNK
+            ? VR_HTTP_FILE_WRITE_CHUNK : (size_t)file_remaining;
+        size_t loaded = 0U;
+        while (loaded < file_amount) {
+            const ssize_t count = pread(session->file_descriptor, payload + loaded,
+                                        file_amount - loaded,
+                                        (off_t)(session->file_offset + (uint64_t)loaded));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return -1;
+            loaded += (size_t)count;
+        }
+        protocol = (uint64_t)file_amount == file_remaining
+            ? LWS_WRITE_HTTP_FINAL : LWS_WRITE_HTTP;
+        result = lws_write(wsi, payload, file_amount, protocol);
+        if (result < 0 || (size_t)result != file_amount) return -1;
+        session->file_offset += (uint64_t)file_amount;
+        session->file_remaining -= (uint64_t)file_amount;
+        if (protocol == LWS_WRITE_HTTP_FINAL) {
+            session->response_pending = false;
+            reset_session(session);
+            return lws_http_transaction_completed(wsi) ? -1 : 0;
+        }
+        return lws_callback_on_writable(wsi) < 0 ? -1 : 0;
     }
     remaining = session->response_length - session->response_offset;
     amount = remaining > VR_HTTP_WRITE_CHUNK ? VR_HTTP_WRITE_CHUNK : remaining;
