@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define VR_RENDER_JSON_LIMIT (4U * 1024U * 1024U)
 
@@ -981,12 +982,10 @@ static const char executions_query[] =
     "SELECT COALESCE(jsonb_agg(" VR_EXEC_PAYLOAD
     " || CASE WHEN $5::boolean THEN jsonb_build_object("
     " 'runtime_engine',r.runtime_engine,"
-    " 'control_supported',r.native_control_safe OR ("
-    "    (r.native_control_safe AND r.native_requeue_safe AND r.attempt<5)"
-    "    OR ($6::boolean AND r.historical_p2_candidate)),"
+    " 'control_supported',r.native_control_safe,"
     " 'cancel_supported',r.native_control_safe,"
     " 'requeue_supported',(r.native_control_safe AND r.native_requeue_safe"
-    "       AND r.attempt<5) OR ($6::boolean AND r.historical_p2_candidate))"
+    "       AND r.attempt<5))"
     " || CASE WHEN $6::boolean THEN"
     "       jsonb_build_object('historical_recovery_status',r.historical_recovery_status)"
     "       ELSE '{}'::jsonb END"
@@ -1003,12 +1002,10 @@ static const char execution_detail_query[] =
     "SELECT (" VR_EXEC_PAYLOAD
     " || CASE WHEN $5::boolean THEN jsonb_build_object("
     " 'runtime_engine',r.runtime_engine,"
-    " 'control_supported',r.native_control_safe OR ("
-    "    (r.native_control_safe AND r.native_requeue_safe AND r.attempt<5)"
-    "    OR ($6::boolean AND r.historical_p2_candidate)),"
+    " 'control_supported',r.native_control_safe,"
     " 'cancel_supported',r.native_control_safe,"
     " 'requeue_supported',(r.native_control_safe AND r.native_requeue_safe"
-    "       AND r.attempt<5) OR ($6::boolean AND r.historical_p2_candidate))"
+    "       AND r.attempt<5))"
     " || CASE WHEN $6::boolean THEN"
     "       jsonb_build_object('historical_recovery_status',r.historical_recovery_status)"
     "       ELSE '{}'::jsonb END"
@@ -1314,8 +1311,7 @@ static bool p2_failure_record(vr_db_transaction *transaction,
             goto done;
         }
     }
-    vr_db_result_free(old_events);
-    old_events = NULL;
+
     parameters[0] = operation_id;
     parameters[1] = operation_key;
     parameters[2] = task_id;
@@ -1333,13 +1329,6 @@ static bool p2_failure_record(vr_db_transaction *transaction,
     if (!owned) {
         vr_error_set(error, VR_ERROR_CONFLICT,
                      "historical dubbing notification belongs to another runtime");
-        goto done;
-    }
-    /* Re-read the locked old outbox keys, then settle only untouched rows. */
-    parameters[0] = operation_key;
-    if (!execution_tx_query(transaction, old_events_query, 1, parameters,
-                            &old_events, error)) {
-        succeeded = false;
         goto done;
     }
     for (row = 0U; row < vr_db_result_rows(old_events); ++row) {
@@ -1543,11 +1532,6 @@ static bool native_execution_action(vr_db_pool *database,
                              sizeof(expired_text), false, &is_null, error)) goto done;
     vr_db_result_free(result);
     result = NULL;
-    (void)historical_p2;
-    (void)task_status;
-    (void)attempt_text;
-    (void)uploaded_asset;
-    (void)expired_text;
     expected_stage[0] = '\0';
     (void)snprintf(expected_stage, sizeof(expected_stage), "%s",
                   strcmp(mode, "dub_burn_in") == 0 ? "dubbing" : "render");
@@ -1918,7 +1902,7 @@ static bool python_execution_action(vr_db_pool *database,
             !p2_failure_record(transaction, task_id, dubbing_id, job_id,
                                execution_id, failure_message, error)) goto done;
     }
-    if (!requeue && (strcmp(state_before, "claimed") == 0 ||
+    if ((strcmp(state_before, "claimed") == 0 ||
                      strcmp(state_before, "running") == 0 ||
                      strcmp(state_before, "uploading") == 0)) {
         parameters[0] = worker_id;
@@ -2025,4 +2009,427 @@ done:
         free(reason);
     }
     return succeeded;
+}
+
+/* Explicit wire projection: never serialize the credential hash or internal columns. */
+#define WORKER_INFO                                                                                \
+    "jsonb_build_object('id',w.id,'worker_key',w.worker_key,'name',w.name,"                        \
+    "'platform',w.platform,'architecture',w.architecture,'version',w.version,"                     \
+    "'protocol_version',w.protocol_version,'render_spec_versions',w.render_spec_versions,"         \
+    "'capabilities',w.capabilities,'resources',w.resources,'labels',w.labels,"                     \
+    "'status',w.status,'enabled',w.enabled,'draining',w.draining,'max_concurrency',w.max_"         \
+    "concurrency,"                                                                                 \
+    "'last_seen_at',w.last_seen_at,'active_jobs',CASE WHEN w.runtime_engine='python' THEN "        \
+    "w.active_jobs"                                                                                \
+    " ELSE (SELECT count(*) FROM render_executions e WHERE e.worker_id=w.id AND "                  \
+    "e.runtime_engine='rust-v2'"                                                                   \
+    " AND e.state IN ('running','uploading','paused','canceled') AND e.lease_until>now()) END)"
+
+static const char register_worker[] =
+    "WITH locked AS (SELECT id FROM render_worker_enrollments WHERE NOT $6::bool AND "
+    "runtime_engine=$2"
+    " AND token_hash=$1 AND status='active' AND consumed_at IS NULL AND expires_at>now() FOR "
+    "UPDATE),"
+    " invitation AS (SELECT id FROM locked UNION ALL SELECT NULL::uuid WHERE $6), "
+    " worker AS (INSERT INTO render_workers AS "
+    "old(id,worker_key,name,platform,architecture,version,"
+    " protocol_version,render_spec_versions,capabilities,resources,labels,max_concurrency,"
+    " credential_hash,credential_issued_at,status,runtime_engine)"
+    " SELECT gen_random_uuid(),p->>'worker_key',p->>'name',p->>'platform',p->>'architecture',"
+    " coalesce(p->>'version',''),coalesce((p->>'protocol_version')::int,1),"
+    " coalesce(p->'render_spec_versions','[1]'),coalesce(p->'capabilities','{}'),"
+    " coalesce(p->'resources','{}'),CASE WHEN $6 THEN "
+    "coalesce(p->'labels','{}')||jsonb_build_object('local',true,'standalone',true)"
+    " ELSE coalesce(p->'labels','{}') END,coalesce((p->>'max_concurrency')::int,1),"
+    " $4,now(),'online',$2 FROM invitation CROSS JOIN (SELECT $3::jsonb p) input"
+    " ON CONFLICT(worker_key) DO UPDATE SET name=excluded.name,platform=excluded.platform,"
+    " architecture=excluded.architecture,version=excluded.version,protocol_version=excluded."
+    "protocol_version,"
+    " render_spec_versions=excluded.render_spec_versions,capabilities=excluded.capabilities,"
+    " resources=excluded.resources,labels=CASE WHEN $2='python' AND old.labels ? "
+    "'disabled_render_device_ids'"
+    " THEN "
+    "excluded.labels||jsonb_build_object('disabled_render_device_ids',old.labels->'disabled_render_"
+    "device_ids')"
+    " ELSE excluded.labels END,max_concurrency=CASE WHEN $2='python' THEN old.max_concurrency ELSE "
+    "excluded.max_concurrency END,"
+    " enabled=$6 OR old.enabled OR $2='rust-v2',draining=old.draining AND $2='python',"
+    " credential_hash=$4,credential_issued_at=now(),credential_revoked_at=NULL,status='online',"
+    " last_seen_at=now(),updated_at=now() WHERE old.runtime_engine=$2 RETURNING *),"
+    " consumed AS (UPDATE render_worker_enrollments i SET "
+    "worker_id=w.id,status='consumed',consumed_at=now()"
+    " FROM worker w,invitation a WHERE i.id=a.id RETURNING i.id)"
+    " SELECT jsonb_build_object('worker'," WORKER_INFO
+    ",'credential',$5::text)::text FROM worker w WHERE $6 OR EXISTS(SELECT FROM consumed)"
+    " UNION ALL SELECT 'collision' FROM invitation WHERE NOT EXISTS(SELECT FROM worker)";
+
+static const char node_heartbeat[] =
+    "WITH worker AS (UPDATE render_workers w SET status=p->>'status',resources=p->'resources',"
+    " capabilities=coalesce(nullif(p->'capabilities','null'),w.capabilities),"
+    " draining=w.draining OR ($2='python' AND p->>'status'='draining'),"
+    " active_jobs=CASE WHEN $2='python' THEN (SELECT count(*) FROM render_executions e"
+    " WHERE e.worker_id=w.id AND e.state IN ('claimed','running','uploading')) ELSE w.active_jobs "
+    "END,"
+    " last_seen_at=now(),updated_at=now() FROM (SELECT $3::jsonb p) input"
+    " WHERE w.id=$4::uuid AND w.runtime_engine=$2 AND w.enabled AND w.credential_hash=$1"
+    " AND w.credential_revoked_at IS NULL RETURNING w.*) SELECT " WORKER_INFO
+    "::text FROM worker w";
+
+static const char poll_cancel[] =
+    "SELECT jsonb_build_object('cancel_requested',stopped OR reason IS NOT "
+    "NULL,'reason',reason)::text FROM ("
+    " SELECT ($2='rust-v2' AND e.state IN ('paused','canceled')) stopped,CASE"
+    " WHEN $2='python' THEN CASE WHEN e.state NOT IN ('claimed','running','uploading') THEN "
+    "'execution is '||e.state"
+    " WHEN e.lease_until<=now() THEN 'render execution lease expired'"
+    " WHEN j.id IS NULL OR j.status='canceled' THEN 'render job canceled'"
+    " WHEN t.id IS NULL OR t.status='canceled' OR (t.status='published' AND NOT coalesce("
+    " jsonb_typeof(j.request_json->'dubbing_job_id')='string' AND "
+    "j.request_json->>'dubbing_job_id'<>'',false))"
+    " THEN 'task stopped or terminal' END"
+    " WHEN e.state IN ('paused','canceled') THEN e.error_message"
+    " WHEN f.id IS NULL OR t.id IS NULL THEN 'render workflow disappeared'"
+    " WHEN t.status='canceled' OR f.state<>'running' THEN 'render canceled: "
+    "task='||upper(t.status::text)||',workflow='||f.state END reason"
+    " FROM render_executions e JOIN render_workers w ON w.id=e.worker_id"
+    " LEFT JOIN render_jobs j ON j.id=e.render_job_id LEFT JOIN tasks t ON "
+    "t.id=coalesce(j.task_id,e.task_id)"
+    " LEFT JOIN pipeline_runs f ON f.id=e.workflow_id AND f.task_id=t.id AND f.engine='rust-v2'"
+    " WHERE e.id=$3::uuid AND w.enabled AND w.credential_revoked_at IS NULL AND "
+    "w.credential_hash=$1"
+    " AND w.runtime_engine=$2 AND e.runtime_engine=$2) decision";
+
+static bool wire_hash(const char *token, char hash[65]) {
+    unsigned char digest[32];
+    if (!vr_crypto_sha256((const unsigned char *)token, strlen(token), digest))
+        return false;
+    bytes_to_hex(digest, sizeof(digest), hash);
+    return true;
+}
+
+static bool wire_label(const char *s, size_t n, bool legacy, size_t limit) {
+    size_t count = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c & 192) != 128)
+            ++count;
+        if (!legacy &&
+            (c < 32 || c == 127 || (c == 194 && i + 1 < n && (unsigned char)s[i + 1] < 160)))
+            return false;
+    }
+    return n > 0 && (legacy ? n : count) <= limit;
+}
+
+static int validate_enroll(vr_json_document *d, bool legacy, bool local) {
+    const char *keys[] = {"worker_key", "name", "platform", "architecture", "version"};
+    for (size_t i = 0; i < 5; i++) {
+        const char *s;
+        size_t n;
+        if (i >= 3 && !vr_json_object_has(d, keys[i]))
+            continue;
+        if (i == 3 && vr_json_object_is_null(d, keys[i]))
+            continue;
+        if (!vr_json_object_string(d, keys[i], &s, &n))
+            return 422;
+        if (i < 3 && !wire_label(s, n, legacy, i == 2 ? 32 : 128))
+            return 400;
+        if (i >= 3 && n > (i == 3 ? 32U : 64U))
+            return 400;
+    }
+    int64_t protocol = 1, slots = 1;
+    if ((vr_json_object_has(d, "protocol_version") &&
+         !vr_json_object_i64(d, "protocol_version", &protocol)) ||
+        (vr_json_object_has(d, "max_concurrency") &&
+         !vr_json_object_i64(d, "max_concurrency", &slots)))
+        return 422;
+    if (protocol < 1 || protocol > (legacy ? 100 : 1) || slots < 1 || slots > 32)
+        return 400;
+    if (vr_json_object_has(d, "render_spec_versions")) {
+        size_t n;
+        bool v1 = false;
+        if (!vr_json_object_array_size(d, "render_spec_versions", &n))
+            return 422;
+        vr_json_value a =
+            vr_json_object_get_value(d, vr_json_root_value(d), "render_spec_versions");
+        for (size_t i = 0; i < n; i++) {
+            int64_t v;
+            if (!vr_json_value_i64(d, vr_json_array_get_value(d, a, i), &v) || v < INT32_MIN ||
+                v > INT32_MAX)
+                return 422;
+            if (local && (v < 1 || v > 100))
+                return 400;
+            if (v == 1)
+                v1 = true;
+        }
+        if (legacy ? (!n || n > 16) : !v1)
+            return 400;
+    }
+    return 200;
+}
+
+static int report_execution(vr_db_pool *db, const char *id, const char *hash, bool legacy,
+                            bool logs, vr_json_document *d, char **response) {
+    static const char lock[] =
+        "SELECT e.fence_token,e.state,coalesce(e.lease_until>clock_timestamp(),$2='python'),"
+        " EXISTS(SELECT FROM render_jobs j WHERE j.id=e.render_job_id AND "
+        "j.lease_owner='render-worker:'||e.id::text)"
+        " FROM render_executions e JOIN render_workers w ON w.id=e.worker_id"
+        " WHERE e.id=$3::uuid AND w.enabled AND w.credential_revoked_at IS NULL AND "
+        "w.credential_hash=$1"
+        " AND w.runtime_engine=$2 AND e.runtime_engine=$2 FOR UPDATE OF e";
+    static const char update[] =
+        "UPDATE render_executions SET updated_at=now(),"
+        " log_tail=CASE WHEN NOT $3::bool THEN log_tail WHEN $4::bool THEN "
+        "right(coalesce(log_tail,'')||($2::jsonb->>'text'),262144)"
+        " ELSE right(coalesce(log_tail,'')||chr(10)||($2::jsonb->>'text'),100000) END,"
+        " state=CASE WHEN $4 AND NOT $3 THEN 'running' ELSE state END,"
+        " heartbeat_at=CASE WHEN $4 AND NOT $3 THEN now() ELSE heartbeat_at END,"
+        " lease_until=CASE WHEN $3 THEN lease_until WHEN $4 THEN now()+interval '180 seconds' ELSE "
+        "now()+interval '240 seconds' END,"
+        " progress=CASE WHEN $3 THEN progress ELSE "
+        "coalesce(($2::jsonb->>'progress')::int,progress) END,"
+        " metrics=CASE WHEN $3 THEN metrics ELSE coalesce($2::jsonb->'metrics','null'::jsonb) END"
+        " WHERE id=$1::uuid RETURNING "
+        "jsonb_build_object('id',id,'worker_id',worker_id,'attempt',attempt,"
+        " 'render_job_id',coalesce(render_job_id,job_id),'fence_token',fence_token,'state',state,"
+        " 'transfer_mode',CASE WHEN $4 THEN transfer_mode ELSE 'http' END,'progress',progress,"
+        " 'lease_until',lease_until,'render_spec',render_spec)::text";
+    const char *fence, *s;
+    size_t n, len, out;
+    int64_t progress = 0;
+    bool supplied =
+        !logs && vr_json_object_has(d, "progress") && !vr_json_object_is_null(d, "progress");
+    if (!vr_json_object_string(d, "fence_token", &fence, &n))
+        return 422;
+    if (legacy && (n < 16 || n > 64))
+        return 400;
+    if (logs) {
+        if (!vr_json_object_string(d, "text", &s, &len))
+            return 422;
+        size_t chars = 0;
+        for (size_t i = 0; i < len; i++)
+            if (((unsigned char)s[i] & 192) != 128)
+                chars++;
+        if ((legacy ? chars : len) > 65536)
+            return 400;
+    } else {
+        if (supplied && !vr_json_object_i64(d, "progress", &progress))
+            return 422;
+        if (progress < 0 || progress > 100 ||
+            (legacy && !vr_json_value_is_object(
+                           d, vr_json_object_get_value(d, vr_json_root_value(d), "metrics"))))
+            return 400;
+        if (vr_json_object_has(d, "stage") && !vr_json_object_is_null(d, "stage")) {
+            if (!vr_json_object_string(d, "stage", &s, &len))
+                return 422;
+            if (len > 64 || (len && !wire_label(s, len, legacy, 64)))
+                return 400;
+        }
+    }
+    vr_db_transaction *tx = NULL;
+    vr_db_result *row = NULL;
+    vr_error error;
+    char *payload = NULL;
+    int code = 500;
+    const char *params[] = {hash, legacy ? "python" : "rust-v2", id};
+    if (!vr_db_transaction_begin(db, &tx, &error) ||
+        !vr_db_transaction_query(tx, lock, 3, params, &row, &error))
+        goto done;
+    if (!vr_db_result_rows(row)) {
+        code = 401;
+        goto done;
+    }
+    const char *saved = vr_db_result_value(row, 0, 0, &len);
+    const char *state = vr_db_result_value(row, 0, 1, NULL);
+    if (!saved || !n || n != len ||
+        !vr_crypto_constant_time_equal((const unsigned char *)saved, (const unsigned char *)fence,
+                                       n) ||
+        (strcmp(state, "running") && strcmp(state, "uploading") &&
+         (!legacy || strcmp(state, "claimed"))) ||
+        (!(legacy && logs) && strcmp(vr_db_result_value(row, 0, 2, NULL), "t")) ||
+        (legacy && !logs && strcmp(vr_db_result_value(row, 0, 3, NULL), "t"))) {
+        code = 409;
+        goto done;
+    }
+    vr_db_result_free(row);
+    row = NULL;
+    if (!vr_json_object_remove(d, "fence_token", &error) ||
+        !vr_json_write(d, &payload, &out, &error))
+        goto done;
+    const char *args[] = {id, payload, logs ? "true" : "false", legacy ? "true" : "false"};
+    if (!vr_db_transaction_query(tx, update, 4, args, &row, &error) ||
+        !result_json(row, true, NULL, response, &out, &error))
+        goto done;
+    bool committed = vr_db_transaction_commit(tx, &error);
+    tx = NULL;
+    if (!committed)
+        goto done;
+    /* Commit the worker lease before waiting for a legacy business job lock. */
+    if (legacy && supplied) {
+        vr_db_result_free(row);
+        row = NULL;
+        if (!vr_db_query_params(db,
+                                "UPDATE render_jobs j SET heartbeat_at=e.heartbeat_at,"
+                                " lease_until=e.lease_until,progress=e.progress,updated_at=now() "
+                                "FROM render_executions e"
+                                " WHERE e.id=$1::uuid AND e.render_job_id=j.id AND "
+                                "j.lease_owner='render-worker:'||e.id::text"
+                                " RETURNING j.id",
+                                1, args, &row, &error))
+            goto done;
+        if (!vr_db_result_rows(row)) {
+            code = 409;
+            goto done;
+        }
+    }
+    code = 200;
+done:
+    if (tx)
+        vr_db_transaction_rollback(tx);
+    vr_db_result_free(row);
+    free(payload);
+    if (code != 200) {
+        free(*response);
+        *response = NULL;
+    }
+    return code;
+}
+
+int vr_worker_wire(vr_db_pool *db, const char *action, const char *id, const char *auth,
+                   const char *body, size_t length, bool allow_legacy, char **response) {
+    bool local = !strcmp(action, "local_enroll");
+    bool enroll = local || !strcmp(action, "enroll"), poll = !strcmp(action, "execution_cancel");
+    vr_json_document *d = NULL;
+    vr_db_result *row = NULL;
+    vr_error error;
+    char *payload = NULL;
+    size_t payload_size = 0;
+    char hash[65], secret[69] = {0}, password[65];
+    const char *token = NULL;
+    size_t n = 0, out = 0;
+    int status = 422;
+    *response = NULL;
+    if (!poll &&
+        (!body || !vr_json_parse(body, length, 2097152, &d, &error) || !vr_json_root_is_object(d)))
+        goto done;
+    if (local)
+        token = "";
+    else if (enroll) {
+        if (!vr_json_object_string(d, "enrollment_token", &token, &n) || memchr(token, 0, n))
+            goto done;
+    } else {
+        status = 401;
+        if (strncasecmp(auth, "Bearer ", 7))
+            goto done;
+        token = auth + 7;
+        n = strlen(token);
+    }
+    bool legacy = local || !strncmp(token, enroll ? "vre_" : "vrw_", 4);
+    if (!enroll && (legacy ? (n < 16 || n > 256)
+                           : (strncmp(auth, "Bearer ", 7) || n != 64 ||
+                              strspn(token, "0123456789abcdefABCDEF") != 64)))
+        goto done;
+    if (legacy && !poll && !allow_legacy) {
+        status = 409;
+        goto done;
+    }
+    status = 500;
+    if (!wire_hash(token, hash))
+        goto done;
+    if (!poll && !enroll && strcmp(action, "heartbeat")) {
+        status =
+            report_execution(db, id, hash, legacy, !strcmp(action, "execution_logs"), d, response);
+        goto done;
+    }
+    const char *params[] = {hash,   legacy ? "python" : "rust-v2", poll ? id : body, id,
+                            secret, local ? "true" : "false"};
+    const char *sql = poll ? poll_cancel : node_heartbeat;
+    int count = poll ? 3 : 4;
+    if (legacy && !poll) {
+        const char *fields[] = {"resources", "capabilities", "labels"};
+        for (size_t i = 0; i < (enroll ? 3U : 2U); i++) {
+            if (!vr_json_object_has(d, fields[i]) ||
+                (!enroll && i == 1 && vr_json_object_is_null(d, fields[i])))
+                continue;
+            if (!vr_json_value_is_object(
+                    d, vr_json_object_get_value(d, vr_json_root_value(d), fields[i]))) {
+                status = 400;
+                goto done;
+            }
+        }
+    }
+    if (enroll) {
+        status = validate_enroll(d, legacy, local);
+        if (status != 200)
+            goto done;
+        if (!local && (legacy ? (n < 32 || n > 256) : n != 64)) {
+            status = 400;
+            goto done;
+        }
+        status = 500;
+        if (legacy) {
+            unsigned char bytes[48];
+            memcpy(secret, "vrw_", 4);
+            if (!vr_crypto_random_bytes(bytes, sizeof(bytes)) ||
+                !vr_crypto_base64url_encode(bytes, sizeof(bytes), secret + 4, 65, &out) ||
+                !wire_hash(secret, password))
+                goto done;
+            vr_crypto_clear(bytes, sizeof(bytes));
+        } else if (!enrollment_token(true, secret, password, &error))
+            goto done;
+        params[3] = password;
+        sql = register_worker;
+        count = 6;
+    } else if (!poll) {
+        const char *s;
+        status = 422;
+        if (!vr_json_object_string(d, "status", &s, &n) || memchr(s, 0, n) ||
+            !vr_json_object_has(d, "resources"))
+            goto done;
+        if (strcmp(s, "online") && strcmp(s, "busy") && strcmp(s, "paused") &&
+            strcmp(s, "draining")) {
+            status = 400;
+            goto done;
+        }
+        if (vr_json_object_has(d, "active_execution_ids")) {
+            if (!vr_json_object_array_size(d, "active_execution_ids", &n))
+                goto done;
+            if (n > 64) {
+                status = 400;
+                goto done;
+            }
+            for (size_t i = 0; i < n; i++) {
+                size_t len;
+                if (!vr_json_object_array_string(d, "active_execution_ids", i, &s, &len) ||
+                    len != 36 || !execution_uuid_text_valid(s))
+                    goto done;
+            }
+        }
+    }
+    status = 500;
+    if (!poll) {
+        if (enroll && !vr_json_object_remove(d, "enrollment_token", &error))
+            goto done;
+        if (!vr_json_write(d, &payload, &payload_size, &error))
+            goto done;
+        params[2] = payload;
+    }
+    if (!vr_db_query_params(db, sql, count, params, &row, &error))
+        goto done;
+    if (!vr_db_result_rows(row)) {
+        status = 401;
+        goto done;
+    }
+    if (enroll && !strcmp(vr_db_result_value(row, 0, 0, NULL), "collision")) {
+        status = 409;
+        goto done;
+    }
+    if (result_json(row, true, NULL, response, &out, &error))
+        status = 200;
+done:
+    vr_db_result_free(row);
+    vr_json_document_free(d);
+    free(payload);
+    vr_crypto_clear(secret, sizeof(secret));
+    return status;
 }

@@ -23,6 +23,8 @@
 #include <libwebsockets.h>
 
 #include <signal.h>
+#include <arpa/inet.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -171,6 +173,20 @@ static bool copy_custom_header(struct lws *wsi, const char *name,
     }
     output[(size_t)copied < VR_HTTP_HEADER_CAPACITY ? (size_t)copied : 0U] = '\0';
     return true;
+}
+
+static bool local_worker_peer(struct lws *wsi) {
+    char ip[64];
+    struct in6_addr v6;
+    unsigned char v[4];
+    if (!lws_get_peer_simple(wsi, ip, sizeof(ip)))
+        return false;
+    if (inet_pton(AF_INET, ip, v) == 1)
+        return v[0] == 10 || v[0] == 127 || (v[0] == 172 && v[1] >= 16 && v[1] <= 31) ||
+               (v[0] == 192 && v[1] == 168) || (v[0] == 169 && v[1] == 254);
+    return inet_pton(AF_INET6, ip, &v6) == 1 &&
+           (IN6_IS_ADDR_LOOPBACK(&v6) || IN6_IS_ADDR_LINKLOCAL(&v6) ||
+            (v6.s6_addr[0] & 0xfe) == 0xfc);
 }
 
 static bool public_auth_endpoint(const vr_route_contract *route) {
@@ -2036,6 +2052,52 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return queue_response(
             wsi, session, 410U,
             "{\"detail\":\"Remote API query-token requests were removed; use POST JSON with Authorization: Bearer and Idempotency-Key.\"}");
+    }
+    if (!strcmp(route->service, "orchestrator_api") &&
+        (!strcmp(route->handler, "local_enroll") || !strcmp(route->handler, "enroll") ||
+         !strcmp(route->handler, "heartbeat") || !strcmp(route->handler, "execution_logs") ||
+         !strcmp(route->handler, "execution_progress") ||
+         !strcmp(route->handler, "execution_heartbeat") ||
+         !strcmp(route->handler, "execution_cancel")) &&
+        !strncmp(path, "/render-workers/v1/", 19)) {
+        char id[37] = {0};
+        char *response = NULL;
+        if (strcmp(route->handler, "enroll") && strcmp(route->handler, "local_enroll")) {
+            const char *end = strrchr(path, '/');
+            if (!end || end - path < 37 || end[-37] != '/')
+                return queue_response(wsi, session, 400, "{}");
+            memcpy(id, end - 36, 36);
+            if (!valid_uuid_text(id))
+                return queue_response(wsi, session, 400, "{\"detail\":\"invalid UUID\"}");
+        }
+        if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization))
+            return queue_response(wsi, session, 401, "{\"detail\":\"not authorized\"}");
+        if (!strcmp(route->handler, "local_enroll")) {
+            const char *secret = context->config->bootstrap_secret;
+            if (!local_worker_peer(wsi))
+                return queue_render_management_detail(
+                    wsi, session, 403, "local enrollment restricted to private networks");
+            if (!secret || !*secret || strncasecmp(authorization, "Bearer ", 7) ||
+                strlen(authorization + 7) != strlen(secret) ||
+                !vr_crypto_constant_time_equal((const unsigned char *)secret,
+                                               (const unsigned char *)authorization + 7,
+                                               strlen(secret)))
+                return queue_render_management_detail(wsi, session, 401, "not authorized");
+        }
+        int code = vr_worker_wire(context->database, route->handler, id, authorization,
+                                  session->request_body, session->request_body_length,
+                                  render_management_writes_enabled(false), &response);
+        vr_crypto_clear(authorization, sizeof(authorization));
+        if (code != 200)
+            return queue_render_management_detail(wsi, session, (unsigned int)code,
+                                                  code == 401   ? "not authorized"
+                                                  : code == 409 ? "render worker control conflict"
+                                                  : code == 500 ? "internal server error"
+                                                                : "invalid render worker request");
+        int queued = queue_response(wsi, session, 200, response);
+        vr_crypto_clear(response, strlen(response));
+        free(response);
+        return queued;
     }
     if (!public_auth_endpoint(route)) {
         const vr_http_context *request_context = context;
