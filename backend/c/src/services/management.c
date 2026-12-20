@@ -56,8 +56,8 @@ static bool query_json(vr_db_pool *database, const char *sql, int count,
     return succeeded;
 }
 
-static bool trim_unicode_space(const char *value, size_t length,
-                               size_t *start, size_t *trimmed_length) {
+bool vr_management_trim_unicode_space(const char *value, size_t length,
+                                      size_t *start, size_t *trimmed_length) {
     int32_t left = 0;
     int32_t right;
     if (value == NULL || start == NULL || trimmed_length == NULL ||
@@ -187,7 +187,7 @@ bool vr_management_render_server_url(vr_db_pool *database,
     if (vr_db_result_rows(stored) > 0U && !vr_db_result_is_null(stored, 0U, 0U)) {
         const char *raw = vr_db_result_value(stored, 0U, 0U, &length);
         if (raw == NULL || length > VR_MANAGEMENT_JSON_LIMIT ||
-            !trim_unicode_space(raw, length, &start, &trimmed_length)) {
+            !vr_management_trim_unicode_space(raw, length, &start, &trimmed_length)) {
             vr_db_result_free(stored);
             vr_error_set(error, VR_ERROR_INTERNAL,
                          "stored render connection URL exceeds its limit");
@@ -294,7 +294,7 @@ bool vr_management_render_connection_update_json(vr_db_pool *database,
     if (!vr_json_root_is_object(document) ||
         !vr_json_object_string(document, "server_url", &raw, &raw_length) ||
         memchr(raw, '\0', raw_length) != NULL ||
-        !trim_unicode_space(raw, raw_length, &start, &cleaned_length)) {
+        !vr_management_trim_unicode_space(raw, raw_length, &start, &cleaned_length)) {
         vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
                      "server_url must be a string");
         goto done;

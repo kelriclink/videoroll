@@ -1190,6 +1190,134 @@ static bool enrollment_uuid_from_path(const char *path, char output[37]) {
     return true;
 }
 
+static bool worker_uuid_from_path(const char *path, const char *suffix,
+                                  char output[37]) {
+    static const char prefix[] = "/render-management/workers/";
+    const char *segment;
+    size_t segment_length;
+    size_t suffix_length = suffix == NULL ? 0U : strlen(suffix);
+    char candidate[37];
+    if (path == NULL || output == NULL ||
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+    segment = path + sizeof(prefix) - 1U;
+    segment_length = strlen(segment);
+    if (segment_length != 36U + suffix_length ||
+        (suffix != NULL && memcmp(segment + 36U, suffix, suffix_length) != 0)) {
+        return false;
+    }
+    memcpy(candidate, segment, 36U);
+    candidate[36] = '\0';
+    if (!valid_uuid_text(candidate)) return false;
+    memcpy(output, candidate, sizeof(candidate));
+    return true;
+}
+
+static int path_hex_value(unsigned char byte) {
+    if (byte >= (unsigned char)'0' && byte <= (unsigned char)'9') {
+        return (int)(byte - (unsigned char)'0');
+    }
+    if (byte >= (unsigned char)'a' && byte <= (unsigned char)'f') {
+        return (int)(byte - (unsigned char)'a') + 10;
+    }
+    if (byte >= (unsigned char)'A' && byte <= (unsigned char)'F') {
+        return (int)(byte - (unsigned char)'A') + 10;
+    }
+    return -1;
+}
+
+static bool path_utf8_byte(unsigned char byte, unsigned int *remaining,
+                           unsigned char *next_min, unsigned char *next_max) {
+    if (*remaining == 0U) {
+        if (byte <= 0x7fU) return true;
+        if (byte >= 0xc2U && byte <= 0xdfU) {
+            *remaining = 1U;
+        } else if (byte == 0xe0U) {
+            *remaining = 2U;
+            *next_min = 0xa0U;
+        } else if ((byte >= 0xe1U && byte <= 0xecU) ||
+                   (byte >= 0xeeU && byte <= 0xefU)) {
+            *remaining = 2U;
+        } else if (byte == 0xedU) {
+            *remaining = 2U;
+            *next_max = 0x9fU;
+        } else if (byte == 0xf0U) {
+            *remaining = 3U;
+            *next_min = 0x90U;
+        } else if (byte >= 0xf1U && byte <= 0xf3U) {
+            *remaining = 3U;
+        } else if (byte == 0xf4U) {
+            *remaining = 3U;
+            *next_max = 0x8fU;
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if (byte < *next_min || byte > *next_max) return false;
+    --*remaining;
+    *next_min = 0x80U;
+    *next_max = 0xbfU;
+    return true;
+}
+
+static bool device_path_from_path(const char *path, char worker_id[37],
+                                  char device_id[257], size_t *device_id_length) {
+    static const char prefix[] = "/render-management/workers/";
+    static const char devices_marker[] = "/devices/";
+    const char *segment;
+    const char *encoded;
+    char candidate[37];
+    size_t encoded_length;
+    size_t cursor = 0U;
+    size_t output_length = 0U;
+    unsigned int utf8_remaining = 0U;
+    unsigned char utf8_next_min = 0x80U;
+    unsigned char utf8_next_max = 0xbfU;
+    if (path == NULL || worker_id == NULL || device_id == NULL ||
+        device_id_length == NULL ||
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+    segment = path + sizeof(prefix) - 1U;
+    if (strlen(segment) < 36U + sizeof(devices_marker) - 1U) return false;
+    memcpy(candidate, segment, 36U);
+    candidate[36] = '\0';
+    if (!valid_uuid_text(candidate) ||
+        memcmp(segment + 36U, devices_marker, sizeof(devices_marker) - 1U) != 0) {
+        return false;
+    }
+    encoded = segment + 36U + sizeof(devices_marker) - 1U;
+    encoded_length = strlen(encoded);
+    if (encoded_length == 0U) return false;
+    while (cursor < encoded_length) {
+        unsigned char byte = (unsigned char)encoded[cursor];
+        if (byte == (unsigned char)'%') {
+            int high;
+            int low;
+            if (cursor + 2U >= encoded_length) return false;
+            high = path_hex_value((unsigned char)encoded[cursor + 1U]);
+            low = path_hex_value((unsigned char)encoded[cursor + 2U]);
+            if (high < 0 || low < 0) return false;
+            byte = (unsigned char)((unsigned int)high * 16U + (unsigned int)low);
+            cursor += 3U;
+        } else {
+            ++cursor;
+        }
+        if (byte == 0U ||
+            !path_utf8_byte(byte, &utf8_remaining,
+                            &utf8_next_min, &utf8_next_max)) return false;
+        if (output_length < 256U) {
+            device_id[output_length] = (char)byte;
+            ++output_length;
+        } else {
+            output_length = 257U;
+        }
+    }
+    if (utf8_remaining != 0U) return false;
+    device_id[output_length <= 256U ? output_length : 256U] = '\0';
+    *device_id_length = output_length;
+    memcpy(worker_id, candidate, sizeof(candidate));
+    return true;
+}
+
 static bool render_management_writes_enabled(bool native) {
     const char *allow_v1_control = getenv("VIDEOROLL_V2_ALLOW_V1_RENDER_CONTROL");
     return native || (allow_v1_control != NULL &&
@@ -1215,14 +1343,11 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
             context->database, native, &response, &response_length, &error);
     } else if (strcmp(handler, "create_enrollment") == 0) {
         char origin[272];
-        if (!render_management_writes_enabled(native)) {
-            return queue_response(wsi, session, 409U,
-                "{\"detail\":\"V1 RenderWorker controls disabled until explicitly enabled on an isolated or audited deployment\"}");
-        }
         request_origin(wsi, origin);
         succeeded = vr_render_management_enrollment_create_json(
             context->database, session->request_body,
-            session->request_body_length, native, origin,
+            session->request_body_length, native,
+            render_management_writes_enabled(native), origin,
             &response, &response_length, &error);
     } else if (strcmp(handler, "revoke_enrollment") == 0) {
         char enrollment_id[37];
@@ -1230,12 +1355,43 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                                   "{\"detail\":\"invalid UUID\"}");
         }
-        if (!render_management_writes_enabled(native)) {
-            return queue_response(wsi, session, 409U,
-                "{\"detail\":\"V1 RenderWorker controls disabled until explicitly enabled on an isolated or audited deployment\"}");
-        }
         succeeded = vr_render_management_enrollment_revoke_json(
             context->database, enrollment_id, native,
+            render_management_writes_enabled(native),
+            &response, &response_length, &error);
+    } else if (strcmp(handler, "control_worker") == 0) {
+        char worker_id[37];
+        if (!worker_uuid_from_path(path, NULL, worker_id)) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid UUID\"}");
+        }
+        succeeded = vr_render_management_worker_update_json(
+            context->database, worker_id, native,
+            render_management_writes_enabled(native),
+            session->request_body, session->request_body_length,
+            &response, &response_length, &error);
+    } else if (strcmp(handler, "revoke_worker") == 0) {
+        char worker_id[37];
+        if (!worker_uuid_from_path(path, "/revoke-credential", worker_id)) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid UUID\"}");
+        }
+        succeeded = vr_render_management_worker_revoke_json(
+            context->database, worker_id, native,
+            render_management_writes_enabled(native),
+            &response, &response_length, &error);
+    } else if (strcmp(handler, "control_device") == 0) {
+        char worker_id[37];
+        char device_id[257];
+        size_t device_id_length;
+        if (!device_path_from_path(path, worker_id, device_id, &device_id_length)) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid render device path\"}");
+        }
+        succeeded = vr_render_management_device_update_json(
+            context->database, worker_id, device_id, device_id_length,
+            native, render_management_writes_enabled(native),
+            session->request_body, session->request_body_length,
             &response, &response_length, &error);
     } else if (strcmp(handler, "executions") == 0) {
         char worker_id[64];
@@ -1279,23 +1435,56 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
     if (!succeeded) {
         if (error.code == VR_ERROR_INVALID_CONFIGURATION) {
             return queue_response(wsi, session, 422U,
-                                  "{\"detail\":\"invalid render enrollment JSON body\"}");
+                strcmp(handler, "control_worker") == 0
+                    ? "{\"detail\":\"invalid render worker JSON body\"}"
+                    : (strcmp(handler, "control_device") == 0
+                        ? "{\"detail\":\"invalid render device JSON body\"}"
+                        : "{\"detail\":\"invalid render enrollment JSON body\"}"));
         }
         if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            const char *detail = "{\"detail\":\"invalid render management request\"}";
+            if (strcmp(handler, "create_enrollment") == 0) {
+                detail = "{\"detail\":\"label must be <=128 bytes, ttl_minutes 5..1440\"}";
+            } else if (strcmp(handler, "control_worker") == 0 &&
+                       strcmp(error.message, "max_concurrency must be between 1 and 32") == 0) {
+                detail = "{\"detail\":\"max_concurrency must be between 1 and 32\"}";
+            } else if (strcmp(handler, "control_worker") == 0 &&
+                       strcmp(error.message, "worker_key must be 1..128 characters") == 0) {
+                detail = "{\"detail\":\"worker_key must be 1..128 characters\"}";
+            } else if (strcmp(handler, "control_device") == 0) {
+                detail = "{\"detail\":\"render device ID is invalid\"}";
+            }
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  strcmp(handler, "create_enrollment") == 0
-                                      ? "{\"detail\":\"label must be <=128 bytes, ttl_minutes 5..1440\"}"
-                                      : "{\"detail\":\"invalid render management request\"}");
+                                  detail);
         }
         if (error.code == VR_ERROR_NOT_FOUND) {
-            return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
-                                  strcmp(handler, "revoke_enrollment") == 0
-                                      ? "{\"detail\":\"render worker enrollment not found\"}"
-                                      : "{\"detail\":\"render execution not found\"}");
+            const char *detail = "{\"detail\":\"render execution not found\"}";
+            if (strcmp(handler, "revoke_enrollment") == 0) {
+                detail = "{\"detail\":\"render worker enrollment not found\"}";
+            } else if (strcmp(handler, "control_worker") == 0 ||
+                       strcmp(handler, "revoke_worker") == 0) {
+                detail = "{\"detail\":\"render worker not found\"}";
+            } else if (strcmp(handler, "control_device") == 0) {
+                detail = strcmp(error.message, "render worker not found") == 0
+                    ? "{\"detail\":\"render worker not found\"}"
+                    : "{\"detail\":\"render device not found on worker\"}";
+            }
+            return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND, detail);
         }
         if (error.code == VR_ERROR_CONFLICT) {
+            if (strcmp(handler, "control_worker") == 0 &&
+                strcmp(error.message, "render worker key is already in use") == 0) {
+                return queue_response(wsi, session, 409U,
+                    "{\"detail\":\"render worker key is already in use\"}");
+            }
+            if (strcmp(handler, "control_device") == 0 &&
+                strcmp(error.message,
+                       "native render device scheduling is not yet supported; drain the entire worker instead") == 0) {
+                return queue_response(wsi, session, 409U,
+                    "{\"detail\":\"native render device scheduling is not yet supported; drain the entire worker instead\"}");
+            }
             return queue_response(wsi, session, 409U,
-                                  "{\"detail\":\"render management control conflict\"}");
+                "{\"detail\":\"V1 RenderWorker controls disabled until explicitly enabled on an isolated or audited deployment\"}");
         }
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
@@ -1803,7 +1992,11 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
            strcmp(route->handler, "executions") == 0 ||
            strcmp(route->handler, "execution") == 0)) ||
          (strcmp(session->method, "POST") == 0 &&
-          strcmp(route->handler, "create_enrollment") == 0) ||
+          (strcmp(route->handler, "create_enrollment") == 0 ||
+           strcmp(route->handler, "revoke_worker") == 0)) ||
+         (strcmp(session->method, "PATCH") == 0 &&
+          (strcmp(route->handler, "control_worker") == 0 ||
+           strcmp(route->handler, "control_device") == 0)) ||
          (strcmp(session->method, "DELETE") == 0 &&
           strcmp(route->handler, "revoke_enrollment") == 0))) {
         return render_management_handler(wsi, session, context, path,

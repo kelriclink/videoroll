@@ -10,16 +10,28 @@
 bool vr_render_management_workers_json(vr_db_pool *database, bool native,
                                        char **json, size_t *json_length,
                                        vr_error *error);
+bool vr_render_management_worker_update_json(
+    vr_db_pool *database, const char *worker_id, bool native,
+    bool writes_enabled, const char *request_body, size_t request_body_length,
+    char **json, size_t *json_length, vr_error *error);
+bool vr_render_management_worker_revoke_json(
+    vr_db_pool *database, const char *worker_id, bool native,
+    bool writes_enabled, char **json, size_t *json_length, vr_error *error);
+bool vr_render_management_device_update_json(
+    vr_db_pool *database, const char *worker_id,
+    const char *device_id, size_t device_id_length, bool native,
+    bool writes_enabled, const char *request_body, size_t request_body_length,
+    char **json, size_t *json_length, vr_error *error);
 bool vr_render_management_enrollments_json(vr_db_pool *database, bool native,
                                            char **json, size_t *json_length,
                                            vr_error *error);
 bool vr_render_management_enrollment_create_json(
     vr_db_pool *database, const char *request_body, size_t request_body_length,
-    bool native, const char *request_origin, char **json, size_t *json_length,
-    vr_error *error);
+    bool native, bool writes_enabled, const char *request_origin,
+    char **json, size_t *json_length, vr_error *error);
 bool vr_render_management_enrollment_revoke_json(
     vr_db_pool *database, const char *enrollment_id, bool native,
-    char **json, size_t *json_length, vr_error *error);
+    bool writes_enabled, char **json, size_t *json_length, vr_error *error);
 bool vr_render_management_executions_json(vr_db_pool *database,
                                           const char *worker_id,
                                           const char *task_id,
