@@ -411,6 +411,11 @@ bool vr_json_value_is_bool(const vr_json_document *document, vr_json_value value
     return true;
 }
 
+bool vr_json_value_is_null(const vr_json_document *document, vr_json_value value) {
+    const yyjson_val *node = immutable_value(document, value);
+    return node != NULL && yyjson_is_null(node);
+}
+
 bool vr_json_value_write(const vr_json_document *document, vr_json_value value,
                          size_t max_bytes, char **output, size_t *output_length,
                          vr_error *error) {
@@ -567,6 +572,68 @@ bool vr_json_array_object_set_string(vr_json_document *document, size_t index,
     string_value = yyjson_mut_strncpy(document->mutable_document, value, value_length);
     if (key_value == NULL || string_value == NULL ||
         !yyjson_mut_obj_put(object, key_value, string_value)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON array object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+static yyjson_mut_val *object_array_item(vr_json_document *document,
+                                         const char *array_key, size_t index,
+                                         vr_error *error) {
+    yyjson_mut_val *root;
+    yyjson_mut_val *array;
+    if (array_key == NULL || (root = mutable_root(document, error)) == NULL ||
+        !yyjson_mut_is_obj(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON object array");
+        return NULL;
+    }
+    array = yyjson_mut_obj_get(root, array_key);
+    if (!yyjson_mut_is_arr(array) || index >= yyjson_mut_arr_size(array) ||
+        !yyjson_mut_is_obj(yyjson_mut_arr_get(array, index))) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON array object field");
+        return NULL;
+    }
+    return yyjson_mut_arr_get(array, index);
+}
+
+bool vr_json_object_array_object_set_string(vr_json_document *document,
+                                           const char *array_key, size_t index,
+                                           const char *key, const char *value,
+                                           size_t value_length, vr_error *error) {
+    yyjson_mut_val *object;
+    yyjson_mut_val *key_value;
+    yyjson_mut_val *string_value;
+    if (key == NULL || value == NULL ||
+        (object = object_array_item(document, array_key, index, error)) == NULL)
+        return false;
+    key_value = yyjson_mut_strcpy(document->mutable_document, key);
+    string_value = yyjson_mut_strncpy(document->mutable_document, value, value_length);
+    if (key_value == NULL || string_value == NULL ||
+        !yyjson_mut_obj_put(object, key_value, string_value)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON array object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_object_array_object_set_i64(vr_json_document *document,
+                                         const char *array_key, size_t index,
+                                         const char *key, int64_t value,
+                                         vr_error *error) {
+    yyjson_mut_val *object;
+    yyjson_mut_val *key_value;
+    yyjson_mut_val *integer_value;
+    if (key == NULL ||
+        (object = object_array_item(document, array_key, index, error)) == NULL)
+        return false;
+    key_value = yyjson_mut_strcpy(document->mutable_document, key);
+    integer_value = yyjson_mut_sint(document->mutable_document, value);
+    if (key_value == NULL || integer_value == NULL ||
+        !yyjson_mut_obj_put(object, key_value, integer_value)) {
         vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON array object field");
         return false;
     }

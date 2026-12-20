@@ -51,7 +51,12 @@ bool vr_render_management_execution_action_json(
     const char *request_body, size_t request_body_length,
     char **json, size_t *json_length, vr_error *error);
 
+int vr_worker_claim(vr_db_pool *db, const char *storage_root,
+                    const char *worker_id, const char *authorization,
+                    const char *body, size_t body_length, char **response);
+
 int vr_worker_wire(vr_db_pool *db,const char *action,const char *id,const char *auth,
+                   const char *storage_root,
                    const char *body,size_t length,bool allow_legacy,char **response);
 
 #endif

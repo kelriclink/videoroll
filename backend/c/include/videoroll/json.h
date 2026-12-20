@@ -46,6 +46,7 @@ bool vr_json_value_is_string(const vr_json_document *document, vr_json_value val
                              const char **text, size_t *text_length);
 bool vr_json_value_is_bool(const vr_json_document *document, vr_json_value value,
                            bool *result);
+bool vr_json_value_is_null(const vr_json_document *document, vr_json_value value);
 bool vr_json_value_write(const vr_json_document *document, vr_json_value value,
                          size_t max_bytes, char **output, size_t *output_length,
                          vr_error *error);
@@ -64,6 +65,14 @@ bool vr_json_object_entry_at(const vr_json_document *document, vr_json_value obj
 bool vr_json_array_object_set_string(vr_json_document *document, size_t index,
                                      const char *key, const char *value,
                                      size_t value_length, vr_error *error);
+bool vr_json_object_array_object_set_string(vr_json_document *document,
+                                           const char *array_key, size_t index,
+                                           const char *key, const char *value,
+                                           size_t value_length, vr_error *error);
+bool vr_json_object_array_object_set_i64(vr_json_document *document,
+                                         const char *array_key, size_t index,
+                                         const char *key, int64_t value,
+                                         vr_error *error);
 bool vr_json_array_object_remove(vr_json_document *document, size_t index,
                                  const char *key, vr_error *error);
 bool vr_json_object_set_string(vr_json_document *document, const char *key,

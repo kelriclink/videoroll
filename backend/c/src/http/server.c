@@ -2085,9 +2085,11 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                 return queue_render_management_detail(wsi, session, 401, "not authorized");
         }
         int code = vr_worker_wire(context->database, route->handler, id, authorization,
-                                  session->request_body, session->request_body_length,
+                                  context->config->storage_root, session->request_body,
+                                  session->request_body_length,
                                   render_management_writes_enabled(false), &response);
         vr_crypto_clear(authorization, sizeof(authorization));
+        if (response == NULL && code == 200) code = 500;
         if (code != 200)
             return queue_render_management_detail(wsi, session, (unsigned int)code,
                                                   code == 401   ? "not authorized"

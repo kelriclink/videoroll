@@ -5,10 +5,18 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* Reads a regular file below the configured root without following symlinks. */
 bool vr_storage_read_file(const char *storage_root, const char *storage_key,
                          size_t max_bytes, char **contents,
                          size_t *contents_length, vr_error *error);
+
+/* Opens a regular file below the configured root without following symlinks. */
+int vr_storage_open_file(const char *storage_root, const char *storage_key,
+                         uint64_t *file_size, vr_error *error);
+bool vr_storage_file_sha256(const char *storage_root, const char *storage_key,
+                            char hex_digest[65], uint64_t *file_size,
+                            vr_error *error);
 
 #endif

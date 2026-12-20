@@ -2,6 +2,7 @@
 
 #include "videoroll/storage.h"
 
+#include <openssl/evp.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -141,6 +142,77 @@ static int open_storage_key(const char *storage_root, const char *key,
     (void)close(directory);
     vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
     return -1;
+}
+
+int vr_storage_open_file(const char *storage_root, const char *storage_key,
+                         uint64_t *file_size, vr_error *error) {
+    struct stat status;
+    int descriptor;
+    if (file_size == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage file arguments");
+        return -1;
+    }
+    *file_size = 0U;
+    descriptor = open_storage_key(storage_root, storage_key,
+                                  storage_key == NULL ? 0U : strlen(storage_key), error);
+    if (descriptor < 0) return -1;
+    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0) {
+        (void)close(descriptor);
+        vr_error_set(error, VR_ERROR_INTERNAL, "storage file is unavailable");
+        return -1;
+    }
+    *file_size = (uint64_t)status.st_size;
+    vr_error_clear(error);
+    return descriptor;
+}
+
+bool vr_storage_file_sha256(const char *storage_root, const char *storage_key,
+                            char hex_digest[65], uint64_t *file_size,
+                            vr_error *error) {
+    static const char digits[] = "0123456789abcdef";
+    unsigned char buffer[1024U * 1024U];
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digest_length = 0U;
+    EVP_MD_CTX *context = NULL;
+    uint64_t total = 0U;
+    int descriptor = -1;
+    bool succeeded = false;
+    if (hex_digest == NULL || file_size == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage digest arguments");
+        return false;
+    }
+    memset(hex_digest, 0, 65U);
+    descriptor = vr_storage_open_file(storage_root, storage_key, file_size, error);
+    if (descriptor < 0) return false;
+    context = EVP_MD_CTX_new();
+    if (context == NULL || EVP_DigestInit_ex(context, EVP_sha256(), NULL) != 1) goto done;
+    for (;;) {
+        ssize_t count = read(descriptor, buffer, sizeof(buffer));
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0 || (uint64_t)count > UINT64_MAX - total) goto done;
+        if (count == 0) break;
+        if (EVP_DigestUpdate(context, buffer, (size_t)count) != 1) goto done;
+        total += (uint64_t)count;
+    }
+    if (EVP_DigestFinal_ex(context, digest, &digest_length) != 1 || digest_length != 32U)
+        goto done;
+    for (size_t index = 0U; index < 32U; ++index) {
+        hex_digest[index * 2U] = digits[digest[index] >> 4U];
+        hex_digest[index * 2U + 1U] = digits[digest[index] & 15U];
+    }
+    *file_size = total;
+    succeeded = true;
+done:
+    if (descriptor >= 0) (void)close(descriptor);
+    EVP_MD_CTX_free(context);
+    OPENSSL_cleanse(buffer, sizeof(buffer));
+    OPENSSL_cleanse(digest, sizeof(digest));
+    if (!succeeded) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to hash storage file");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
 }
 
 bool vr_storage_read_file(const char *storage_root, const char *storage_key,

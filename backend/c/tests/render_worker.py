@@ -2,9 +2,18 @@
 
 import uuid, hashlib, subprocess, json, urllib.request as u, urllib.error
 import os
+from pathlib import Path
 
 admin = os.environ["VIDEOROLL_V2_INTERNAL_TOKEN"]
 bootstrap = os.environ["ADMIN_BOOTSTRAP_SECRET"]
+storage_root = Path(os.environ["VIDEOROLL_V2_STORAGE_ROOT"])
+storage_root.mkdir(parents=True, exist_ok=True)
+(storage_root / "test.mp4").write_bytes(b"native-worker-fixture")
+(storage_root / "claim-fixture").mkdir(parents=True, exist_ok=True)
+(storage_root / "claim-fixture" / "input.mp4").write_bytes(b"ordinary-render-input")
+(storage_root / "claim-fixture" / "subtitles.srt").write_text(
+    "1\n00:00:00,000 --> 00:00:01,000\nWorker subtitle\n"
+)
 
 
 def sql(q):
@@ -86,7 +95,8 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
             available_slots=1, accepted_transfer_modes=["http"], available_encoders=[]
         )
         call(claim, req, "0" * 64, 401)
-        call(claim, dict(req, available_encoders=["a" * 81]), k, 400)
+        call(claim, dict(req, available_encoders=["a" * 81]), k, 422)
+        call(claim, dict(req, available_slots=0), "0" * 64, 401)
         spec = dict(
             schema_version=1,
             render_job_id=j,
@@ -169,7 +179,73 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         call("/api/v1/render-management/executions/" + e + "/requeue", {}, admin)
         assert sql(f"select active_jobs from render_workers where id='{w}'") == "0"
     else:
-        sql(f"update render_executions set state='canceled' where id='{e}'")
+        sql(
+            f"update render_executions set state='canceled',lease_until=now()-interval '1 minute' where id='{e}'"
+        )
+        t2, f2, j2, e2 = [str(uuid.uuid4()) for _ in range(4)]
+        key = "claim-fixture/input.mp4"
+        digest = hashlib.sha256((storage_root / key).read_bytes()).hexdigest()
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner) values('{t2}','local','own','subtitle_ready','rust');
+        insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values(gen_random_uuid(),'{t2}','video_raw','{key}','{digest}',21);
+        insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration) values('{f2}','{t2}',1,'render','running','{{}}');
+        insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket) values('{j2}','{t2}','{f2}',1,'render','{j2}','awaiting','{e2}');
+        insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec) values('{e2}','{j2}','{f2}','{t2}','queued',0,'noop','{{}}')"""
+        )
+        normal = call(claim, req, k)
+        assert normal["execution"]["id"] == e2
+        assert normal["render_spec"]["mode"] == "noop"
+        assert normal["render_spec"]["request"]["native_profile_frozen"] is False
+        assert normal["render_spec"]["request"]["input_key"] == key
+        assert normal["render_spec"]["artifacts"][0]["size_bytes"] == len(
+            (storage_root / key).read_bytes()
+        )
+        assert normal["render_spec"]["artifacts"][0]["sha256"] == digest
+        sql(
+            f"update vr2_render_executions set state='canceled',lease_until=null where id='{e2}'"
+        )
+        t3, f3, j3, e3 = [str(uuid.uuid4()) for _ in range(4)]
+        subtitle_key = "claim-fixture/subtitles.srt"
+        subtitle_digest = hashlib.sha256((storage_root / subtitle_key).read_bytes()).hexdigest()
+        render_config = json.dumps({"render": {"burn_in": False, "soft_sub": True}})
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner) values('{t3}','local','own','subtitle_ready','rust');
+        insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values
+            (gen_random_uuid(),'{t3}','video_raw','{key}','{digest}',21),
+            (gen_random_uuid(),'{t3}','subtitle_srt','{subtitle_key}','{subtitle_digest}',{(storage_root / subtitle_key).stat().st_size});
+        insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration) values('{f3}','{t3}',1,'render','running','{render_config}');
+        insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket) values('{j3}','{t3}','{f3}',1,'render','{j3}','awaiting','{e3}');
+        insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec) values('{e3}','{j3}','{f3}','{t3}','queued',0,'noop','{{}}')"""
+        )
+        soft = call(claim, req, k)
+        assert soft["execution"]["id"] == e3
+        assert soft["render_spec"]["mode"] == "soft_sub"
+        assert [a["role"] for a in soft["render_spec"]["artifacts"]] == ["input", "srt"]
+        assert soft["render_spec"]["artifacts"][1]["sha256"] == subtitle_digest
+        sql(f"update vr2_render_executions set state='canceled',lease_until=null where id='{e3}'")
+        t4, f4, j4, e4, subtitle_job = [str(uuid.uuid4()) for _ in range(5)]
+        receipt_key = f"v2/sub/{t4}/{subtitle_job}/subtitle.srt"
+        receipt_path = storage_root / receipt_key
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text("1\n00:00:00,000 --> 00:00:01,000\nReceipt subtitle\n")
+        receipt_digest = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+        receipt_config = json.dumps({"render": {"burn_in": False, "soft_sub": True}})
+        receipt_json = json.dumps({"srt_key": receipt_key, "ass_key": None})
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner) values('{t4}','local','own','subtitle_ready','rust');
+        insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values
+            (gen_random_uuid(),'{t4}','video_raw','{key}','{digest}',21),
+            (gen_random_uuid(),'{t4}','subtitle_srt','{receipt_key}','{receipt_digest}',{receipt_path.stat().st_size});
+        insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration) values('{f4}','{t4}',1,'render','running','{receipt_config}');
+        insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket,result) values
+            ('{subtitle_job}','{t4}','{f4}',1,'subtitle','{subtitle_job}','succeeded','{subtitle_job}','{receipt_json}'),
+            ('{j4}','{t4}','{f4}',1,'render','{j4}','awaiting','{e4}',null);
+        insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec) values('{e4}','{j4}','{f4}','{t4}','queued',0,'noop','{{}}')"""
+        )
+        receipt = call(claim, req, k)
+        assert receipt["execution"]["id"] == e4
+        assert receipt["render_spec"]["request"]["srt_key"] == receipt_key
+        assert receipt["render_spec"]["artifacts"][1]["sha256"] == receipt_digest
     assert call(a + "cancel", None, k)["cancel_requested"]
     call(a + "heartbeat", d1, k, 409)
     call(base + str(uuid.uuid4()) + "/heartbeat", d, k, 401)
