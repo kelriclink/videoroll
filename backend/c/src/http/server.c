@@ -2434,6 +2434,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
          !strcmp(route->handler, "claim") || !strcmp(route->handler, "heartbeat") || !strcmp(route->handler, "execution_logs") ||
          !strcmp(route->handler, "execution_progress") ||
          !strcmp(route->handler, "execution_heartbeat") ||
+         !strcmp(route->handler, "fail") ||
          !strcmp(route->handler, "execution_cancel")) &&
         !strncmp(path, "/render-workers/v1/", 19)) {
         char id[37] = {0};

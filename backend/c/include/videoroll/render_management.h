@@ -83,5 +83,8 @@ void vr_worker_output_upload_abort(vr_worker_output_upload *upload);
 int vr_worker_wire(vr_db_pool *db,const char *action,const char *id,const char *auth,
                    const char *storage_root,
                    const char *body,size_t length,bool allow_legacy,char **response);
+int vr_worker_execution_fail(vr_db_pool *db, const char *execution_id,
+                             const char *credential_hash, const char *body,
+                             size_t body_length, char **response);
 
 #endif

@@ -1,0 +1,607 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "videoroll/render_management.h"
+
+#include "videoroll/crypto.h"
+#include "videoroll/json.h"
+#include "videoroll/management.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <unicode/uchar.h>
+#include <unicode/utf8.h>
+
+#define VR_WORKER_FAILURE_ERROR_LIMIT 8192U
+#define VR_WORKER_FAILURE_DETAIL_LIMIT 1000U
+
+static void failure_hex(const unsigned char *bytes, size_t length, char *output) {
+    static const char digits[] = "0123456789abcdef";
+    size_t index;
+    for (index = 0U; index < length; ++index) {
+        output[index * 2U] = digits[bytes[index] >> 4U];
+        output[index * 2U + 1U] = digits[bytes[index] & 0x0fU];
+    }
+    output[length * 2U] = '\0';
+}
+
+static bool failure_cell_copy(const vr_db_result *result, size_t row,
+                              size_t column, char *output,
+                              size_t output_capacity, bool nullable,
+                              bool *is_null) {
+    const char *value;
+    size_t length = 0U;
+    if (result == NULL || output == NULL || output_capacity == 0U ||
+        is_null == NULL || row >= vr_db_result_rows(result) ||
+        column >= vr_db_result_columns(result)) {
+        return false;
+    }
+    *is_null = vr_db_result_is_null(result, row, column);
+    if (*is_null) {
+        if (!nullable) return false;
+        output[0] = '\0';
+        return true;
+    }
+    value = vr_db_result_value(result, row, column, &length);
+    if (value == NULL || length >= output_capacity) return false;
+    memcpy(output, value, length);
+    output[length] = '\0';
+    return true;
+}
+
+static bool failure_tx_command(vr_db_transaction *transaction,
+                               const char *sql, int parameter_count,
+                               const char *const parameters[],
+                               bool require_one) {
+    vr_db_result *result = NULL;
+    unsigned long affected = 0UL;
+    bool succeeded = false;
+    vr_error error;
+    if (!vr_db_transaction_query(transaction, sql, parameter_count,
+                                 parameters, &result, &error)) {
+        goto done;
+    }
+    if (!vr_db_result_affected_rows(result, &affected) ||
+        (require_one && affected != 1UL)) {
+        goto done;
+    }
+    succeeded = true;
+done:
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+static bool failure_tx_boolean(vr_db_transaction *transaction,
+                               const char *sql, int parameter_count,
+                               const char *const parameters[], bool *value) {
+    vr_db_result *result = NULL;
+    const char *raw;
+    bool succeeded = false;
+    vr_error error;
+    if (value == NULL ||
+        !vr_db_transaction_query(transaction, sql, parameter_count,
+                                 parameters, &result, &error) ||
+        vr_db_result_rows(result) != 1U) {
+        goto done;
+    }
+    raw = vr_db_result_value(result, 0U, 0U, NULL);
+    if (raw == NULL) goto done;
+    if (strcmp(raw, "t") == 0 || strcmp(raw, "true") == 0) {
+        *value = true;
+    } else if (strcmp(raw, "f") == 0 || strcmp(raw, "false") == 0) {
+        *value = false;
+    } else {
+        goto done;
+    }
+    succeeded = true;
+done:
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+static bool failure_copy_json(const vr_db_result *result,
+                              char **json, size_t *json_length) {
+    const char *raw;
+    size_t length = 0U;
+    char *copy;
+    if (result == NULL || json == NULL || json_length == NULL ||
+        vr_db_result_rows(result) != 1U ||
+        vr_db_result_is_null(result, 0U, 0U)) {
+        return false;
+    }
+    raw = vr_db_result_value(result, 0U, 0U, &length);
+    if (raw == NULL || length > 4U * 1024U * 1024U) return false;
+    copy = malloc(length + 1U);
+    if (copy == NULL) return false;
+    memcpy(copy, raw, length);
+    copy[length] = '\0';
+    *json = copy;
+    *json_length = length;
+    return true;
+}
+
+static bool failure_normalize(const char *value, size_t length,
+                              char **normalized, size_t *normalized_length) {
+    char *output;
+    size_t used = 0U;
+    bool have_character = false;
+    bool pending_space = false;
+    int32_t cursor = 0;
+    int32_t limit;
+    if (value == NULL || normalized == NULL || normalized_length == NULL ||
+        length > (size_t)INT32_MAX) {
+        return false;
+    }
+    output = malloc(length + 1U);
+    if (output == NULL) return false;
+    limit = (int32_t)length;
+    while (cursor < limit) {
+        int32_t start = cursor;
+        UChar32 character;
+        U8_NEXT((const uint8_t *)value, cursor, limit, character);
+        if (character < 0) {
+            free(output);
+            return false;
+        }
+        if (u_isUWhiteSpace(character)) {
+            if (have_character) pending_space = true;
+            continue;
+        }
+        if (pending_space) output[used++] = ' ';
+        memcpy(output + used, value + start, (size_t)(cursor - start));
+        used += (size_t)(cursor - start);
+        have_character = true;
+        pending_space = false;
+    }
+    output[used] = '\0';
+    *normalized = output;
+    *normalized_length = used;
+    return true;
+}
+
+static bool failure_record_queue_error(vr_db_transaction *transaction,
+                                       const char *task_id,
+                                       const char *stage,
+                                       const char *error,
+                                       size_t error_length) {
+    static const char record_sql[] =
+        "WITH clock AS (SELECT extract(epoch FROM clock_timestamp())::bigint AS now),"
+        " current AS (SELECT COALESCE((SELECT value_json FROM app_settings"
+        " WHERE key='workflow.global_pause'),jsonb_build_object('paused',false)) AS value),"
+        " active AS (SELECT current.value,clock.now FROM current CROSS JOIN clock"
+        " WHERE COALESCE(current.value->'paused'='true'::jsonb,false)=false),"
+        " filtered AS (SELECT active.value,active.now,COALESCE(("
+        "  SELECT jsonb_agg(sample.value ORDER BY sample.ordinality)"
+        "  FROM jsonb_array_elements(CASE WHEN jsonb_typeof(active.value->'samples')='array'"
+        "       THEN active.value->'samples' ELSE '[]'::jsonb END)"
+        "       WITH ORDINALITY AS sample(value,ordinality)"
+        "  WHERE (CASE WHEN jsonb_typeof(sample.value->'at')='number'"
+        "                   AND (sample.value->>'at') ~ '^-?[0-9]+$'"
+        "              THEN (sample.value->>'at')::numeric ELSE NULL::numeric END)"
+        "              BETWEEN active.now-300 AND active.now"
+        "    AND NOT (sample.value->>'stage'=$2 AND"
+        "             sample.value->>'fingerprint'=$3 AND"
+        "             sample.value->>'task'=$1)"
+        " ),'[]'::jsonb) AS samples FROM active),"
+        " counted AS (SELECT filtered.value,filtered.now,filtered.samples,"
+        "   (SELECT count(*) FROM jsonb_array_elements(filtered.samples) AS item(value)"
+        "    WHERE item.value->>'stage'=$2 AND item.value->>'fingerprint'=$3)+1 AS count,"
+        "   filtered.samples || jsonb_build_array(jsonb_build_object('stage',$2::text,"
+        "      'fingerprint',$3::text,'task',$1::text,'at',filtered.now)) AS all_samples"
+        " FROM filtered),"
+        " next_value AS (SELECT CASE WHEN counted.count>=3 THEN"
+        "   jsonb_build_object('paused',true,'source','repeated_error','stage',$2::text,"
+        "     'count',counted.count,'window_seconds',300,'triggered_at',counted.now)"
+        " ELSE jsonb_build_object('paused',false,'samples',COALESCE(("
+        "   SELECT jsonb_agg(sample.value ORDER BY sample.ordinality)"
+        "   FROM jsonb_array_elements(counted.all_samples)"
+        "        WITH ORDINALITY AS sample(value,ordinality)"
+        "   WHERE sample.ordinality>jsonb_array_length(counted.all_samples)-256"
+        " ),'[]'::jsonb)) END AS value_json FROM counted)"
+        " INSERT INTO app_settings(key,value_json,version)"
+        " SELECT 'workflow.global_pause',next_value.value_json,1 FROM next_value"
+        " ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,"
+        " version=app_settings.version+1,updated_at=now()"
+        " RETURNING value_json->'paused'='true'::jsonb";
+    unsigned char digest[32];
+    char fingerprint[65];
+    char *normalized = NULL;
+    size_t normalized_length = 0U;
+    vr_db_result *result = NULL;
+    vr_error db_error;
+    bool succeeded = false;
+    const char *parameters[3];
+    if (!failure_normalize(error, error_length, &normalized,
+                           &normalized_length) || normalized_length == 0U ||
+        !vr_crypto_sha256((const unsigned char *)normalized,
+                          normalized_length, digest)) {
+        goto done;
+    }
+    failure_hex(digest, sizeof(digest), fingerprint);
+    parameters[0] = task_id;
+    parameters[1] = stage;
+    parameters[2] = fingerprint;
+    if (!vr_db_transaction_query(transaction, record_sql, 3, parameters,
+                                 &result, &db_error)) {
+        goto done;
+    }
+    /* A pre-existing pause intentionally suppresses new samples. */
+    succeeded = vr_db_result_rows(result) <= 1U;
+done:
+    vr_crypto_clear(digest, sizeof(digest));
+    free(normalized);
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+static bool fail_external(vr_db_pool *database, const char *job_id,
+                          const char *execution_id, const char *error,
+                          size_t error_length, int *status) {
+    static const char gate_sql[] =
+        "SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))";
+    static const char peek_sql[] =
+        "SELECT task_id::text,workflow_id::text,stage FROM operation_inbox"
+        " WHERE id=$1::uuid AND runtime_engine='rust-v2'";
+    static const char task_lock_sql[] =
+        "SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE";
+    static const char workflow_lock_sql[] =
+        "SELECT state FROM pipeline_runs WHERE id=$1::uuid AND task_id=$2::uuid"
+        " AND engine='rust-v2' FOR UPDATE";
+    static const char job_lock_sql[] =
+        "SELECT status,external_ticket,stage,COALESCE(last_error=left($4::text,1000),false)::text"
+        " FROM operation_inbox WHERE id=$1::uuid AND task_id=$2::uuid"
+        " AND workflow_id=$3::uuid AND runtime_engine='rust-v2' FOR UPDATE";
+    static const char p2_receipt_sql[] =
+        "SELECT EXISTS(SELECT 1 FROM render_executions WHERE job_id=$1::uuid"
+        " AND id::text=$2 AND runtime_engine='rust-v2' AND mode='dub_burn_in'"
+        " AND state='failed')";
+    static const char job_update_sql[] =
+        "UPDATE operation_inbox SET status='failed',last_error=left($1::text,1000),"
+        " finished_at=now(),updated_at=now() WHERE id=$2::uuid"
+        " AND runtime_engine='rust-v2'";
+    static const char workflow_update_sql[] =
+        "UPDATE pipeline_runs SET state='failed',error_message=left($1::text,1000),"
+        " updated_at=now() WHERE id=$2::uuid AND engine='rust-v2'";
+    static const char task_update_sql[] =
+        "UPDATE tasks SET status='failed'::task_status,error_code='V2_REMOTE_RENDER_FAILED',"
+        " error_message=left($1::text,1000),updated_at=now() WHERE id=$2::uuid"
+        " AND status NOT IN ('canceled'::task_status,'published'::task_status)";
+    static const char event_sql[] =
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES(gen_random_uuid(),$2::uuid,$3::uuid,'render.remote_failed',"
+        " jsonb_build_object('error',left($1::text,1000)))";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    vr_error db_error;
+    char task_id[37];
+    char workflow_id[37];
+    char peek_stage[48];
+    char flow_state[48];
+    char job_state[48];
+    char job_stage[48];
+    char external_ticket[1100];
+    char last_error_matches[16];
+    bool is_null = false;
+    bool valid_receipt = false;
+    bool succeeded = false;
+    int code = 500;
+    const char *parameters[4];
+
+    if (!vr_db_transaction_begin(database, &transaction, &db_error)) goto done;
+    if (!vr_db_transaction_query(transaction, gate_sql, 0, NULL,
+                                 &result, &db_error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = job_id;
+    if (!vr_db_transaction_query(transaction, peek_sql, 1, parameters,
+                                 &result, &db_error)) goto done;
+    if (vr_db_result_rows(result) != 1U ||
+        !failure_cell_copy(result, 0U, 0U, task_id, sizeof(task_id),
+                           false, &is_null) ||
+        !failure_cell_copy(result, 0U, 1U, workflow_id, sizeof(workflow_id),
+                           false, &is_null) ||
+        !failure_cell_copy(result, 0U, 2U, peek_stage, sizeof(peek_stage),
+                           false, &is_null)) {
+        code = 409;
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (strcmp(peek_stage, "render") != 0 && strcmp(peek_stage, "dubbing") != 0) {
+        code = 422;
+        goto done;
+    }
+    parameters[0] = task_id;
+    if (!vr_db_transaction_query(transaction, task_lock_sql, 1, parameters,
+                                 &result, &db_error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        code = 409;
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = workflow_id;
+    parameters[1] = task_id;
+    if (!vr_db_transaction_query(transaction, workflow_lock_sql, 2, parameters,
+                                 &result, &db_error)) goto done;
+    if (vr_db_result_rows(result) != 1U ||
+        !failure_cell_copy(result, 0U, 0U, flow_state, sizeof(flow_state),
+                           false, &is_null)) {
+        code = 409;
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = job_id;
+    parameters[1] = task_id;
+    parameters[2] = workflow_id;
+    parameters[3] = error;
+    if (!vr_db_transaction_query(transaction, job_lock_sql, 4, parameters,
+                                 &result, &db_error)) goto done;
+    if (vr_db_result_rows(result) != 1U ||
+        !failure_cell_copy(result, 0U, 0U, job_state, sizeof(job_state),
+                           false, &is_null) ||
+        !failure_cell_copy(result, 0U, 1U, external_ticket,
+                           sizeof(external_ticket), true, &is_null) ||
+        !failure_cell_copy(result, 0U, 2U, job_stage, sizeof(job_stage),
+                           false, &is_null) ||
+        !failure_cell_copy(result, 0U, 3U, last_error_matches,
+                           sizeof(last_error_matches), false, &is_null)) {
+        code = 409;
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (strcmp(job_stage, peek_stage) != 0) {
+        code = 409;
+        goto done;
+    }
+    if (strcmp(peek_stage, "dubbing") == 0) {
+        parameters[0] = job_id;
+        parameters[1] = execution_id;
+        if (!failure_tx_boolean(transaction, p2_receipt_sql, 2, parameters,
+                                &valid_receipt)) goto done;
+        if (!valid_receipt) {
+            code = 409;
+            goto done;
+        }
+    }
+    if (strcmp(external_ticket, execution_id) == 0 &&
+        strcmp(job_state, "failed") == 0 && strcmp(flow_state, "failed") == 0 &&
+        strcmp(last_error_matches, "true") == 0) {
+        if (!vr_db_transaction_commit(transaction, &db_error)) {
+            transaction = NULL;
+            goto done;
+        }
+        transaction = NULL;
+        succeeded = true;
+        code = 200;
+        goto done;
+    }
+    if (strcmp(external_ticket, execution_id) != 0 ||
+        strcmp(job_state, "awaiting") != 0 || strcmp(flow_state, "running") != 0) {
+        code = 409;
+        goto done;
+    }
+    parameters[0] = error;
+    parameters[1] = job_id;
+    if (!failure_tx_command(transaction, job_update_sql, 2, parameters, true) ||
+        !failure_tx_command(transaction, workflow_update_sql, 2,
+                            (const char *const[]){error, workflow_id}, true) ||
+        !failure_tx_command(transaction, task_update_sql, 2,
+                            (const char *const[]){error, task_id}, false) ||
+        !failure_record_queue_error(transaction, task_id, peek_stage,
+                                    error, error_length) ||
+        !failure_tx_command(transaction, event_sql, 3,
+                            (const char *const[]){error, workflow_id, job_id}, true)) {
+        goto done;
+    }
+    if (!vr_db_transaction_commit(transaction, &db_error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    succeeded = true;
+    code = 200;
+done:
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_db_result_free(result);
+    if (status != NULL) *status = succeeded ? 200 : code;
+    return succeeded;
+}
+
+int vr_worker_execution_fail(vr_db_pool *database, const char *execution_id,
+                             const char *credential_hash, const char *body,
+                             size_t body_length, char **response) {
+    static const char lock_sql[] =
+        "SELECT e.fence_token,e.state,e.attempt,e.job_id::text,e.uploaded_asset_id::text,"
+        " COALESCE(e.lease_until>clock_timestamp(),false)::text"
+        " FROM render_executions e JOIN render_workers w ON w.id=e.worker_id"
+        " WHERE e.id=$3::uuid AND e.runtime_engine=$2"
+        " AND w.runtime_engine=$2 AND w.enabled AND w.credential_revoked_at IS NULL"
+        " AND w.credential_hash=$1 FOR UPDATE OF e";
+    static const char stop_update_sql[] =
+        "UPDATE render_executions SET lease_until=NULL,updated_at=now()"
+        " WHERE id=$1::uuid RETURNING jsonb_build_object('id',id,'render_job_id',job_id,"
+        " 'worker_id',worker_id,'attempt',attempt,'fence_token',COALESCE(fence_token,''),"
+        " 'state',state,'transfer_mode','http','progress',progress,'lease_until',lease_until,"
+        " 'render_spec',render_spec)::text";
+    static const char failure_update_sql[] =
+        "UPDATE render_executions SET state=CASE WHEN $2::boolean THEN 'queued' ELSE 'failed' END,"
+        " worker_id=CASE WHEN $2::boolean THEN NULL ELSE worker_id END,"
+        " fence_token=CASE WHEN $2::boolean THEN NULL ELSE fence_token END,lease_until=NULL,"
+        " error_message=left($3::text,1000),updated_at=now(),"
+        " finished_at=CASE WHEN $2::boolean THEN NULL ELSE now() END WHERE id=$1::uuid"
+        " RETURNING jsonb_build_object('id',id,'render_job_id',job_id,'worker_id',worker_id,"
+        " 'attempt',attempt,'fence_token',COALESCE(fence_token,''),'state',state,"
+        " 'transfer_mode','http','progress',progress,'lease_until',lease_until,"
+        " 'render_spec',render_spec)::text";
+    vr_json_document *document = NULL;
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    vr_error error;
+    const char *fence;
+    const char *detail;
+    size_t fence_length = 0U;
+    size_t detail_length = 0U;
+    size_t trim_start = 0U;
+    size_t trim_length = 0U;
+    bool retryable = true;
+    bool is_null = false;
+    bool will_retry;
+    char state[32];
+    char attempt_text[32];
+    char job_id[37];
+    char lease_live[16];
+    long attempt;
+    char *attempt_end = NULL;
+    char *detail_copy = NULL;
+    char *json = NULL;
+    size_t json_length = 0U;
+    int code = 422;
+    bool committed = false;
+
+    if (response == NULL) return 422;
+    *response = NULL;
+    if (database == NULL || execution_id == NULL || credential_hash == NULL ||
+        body == NULL ||
+        !vr_json_parse(body, body_length, 2U * 1024U * 1024U,
+                       &document, &error) || !vr_json_root_is_object(document)) {
+        goto done;
+    }
+    if (!vr_json_object_string(document, "fence_token", &fence, &fence_length) ||
+        memchr(fence, '\0', fence_length) != NULL ||
+        !vr_json_object_string(document, "error", &detail, &detail_length) ||
+        detail_length > VR_WORKER_FAILURE_ERROR_LIMIT ||
+        memchr(detail, '\0', detail_length) != NULL ||
+        !vr_management_trim_unicode_space(detail, detail_length,
+                                           &trim_start, &trim_length) ||
+        trim_length == 0U ||
+        (vr_json_object_has(document, "retryable") &&
+         !vr_json_object_bool(document, "retryable", &retryable))) {
+        goto done;
+    }
+    (void)trim_start;
+    detail_copy = malloc(detail_length + 1U);
+    if (detail_copy == NULL) {
+        code = 500;
+        goto done;
+    }
+    memcpy(detail_copy, detail, detail_length);
+    detail_copy[detail_length] = '\0';
+    if (!vr_db_transaction_begin(database, &transaction, &error) ||
+        !vr_db_transaction_query(transaction, lock_sql, 3,
+                                 (const char *const[]){credential_hash, "rust-v2", execution_id},
+                                 &result, &error)) {
+        code = 500;
+        goto done;
+    }
+    if (vr_db_result_rows(result) != 1U) {
+        code = 401;
+        goto done;
+    }
+    const char *saved_fence = vr_db_result_value(result, 0U, 0U, NULL);
+    const char *saved_state = vr_db_result_value(result, 0U, 1U, NULL);
+    size_t saved_fence_length = 0U;
+    if (saved_fence != NULL) {
+        (void)vr_db_result_value(result, 0U, 0U, &saved_fence_length);
+    }
+    if (!failure_cell_copy(result, 0U, 1U, state, sizeof(state), false,
+                           &is_null) ||
+        !failure_cell_copy(result, 0U, 2U, attempt_text, sizeof(attempt_text),
+                           false, &is_null) ||
+        !failure_cell_copy(result, 0U, 3U, job_id, sizeof(job_id), false,
+                           &is_null) ||
+        !failure_cell_copy(result, 0U, 5U, lease_live, sizeof(lease_live),
+                           false, &is_null)) {
+        code = 500;
+        goto done;
+    }
+    (void)saved_state;
+    bool fence_matches = saved_fence != NULL &&
+        saved_fence_length == fence_length &&
+        vr_crypto_constant_time_equal((const unsigned char *)saved_fence,
+                                      (const unsigned char *)fence,
+                                      fence_length);
+    if (strcmp(state, "canceled") == 0 || strcmp(state, "paused") == 0) {
+        if (!fence_matches) {
+            code = 409;
+            goto done;
+        }
+        vr_db_result_free(result);
+        result = NULL;
+        if (!vr_db_transaction_query(transaction, stop_update_sql, 1,
+                                     (const char *const[]){execution_id},
+                                     &result, &error) ||
+            !failure_copy_json(result, &json, &json_length)) {
+            code = 500;
+            goto done;
+        }
+        if (!vr_db_transaction_commit(transaction, &error)) {
+            transaction = NULL;
+            code = 500;
+            goto done;
+        }
+        transaction = NULL;
+        committed = true;
+        code = 200;
+        goto done;
+    }
+    if ((strcmp(state, "running") != 0 && strcmp(state, "uploading") != 0) ||
+        !fence_matches || strcmp(lease_live, "true") != 0) {
+        code = 409;
+        goto done;
+    }
+    if (!vr_db_result_is_null(result, 0U, 4U)) {
+        code = 409;
+        goto done;
+    }
+    errno = 0;
+    attempt = strtol(attempt_text, &attempt_end, 10);
+    if (errno != 0 || attempt_end == attempt_text || *attempt_end != '\0' ||
+        attempt < 0L || attempt > (long)INT_MAX) {
+        code = 500;
+        goto done;
+    }
+    will_retry = retryable && attempt < 5L;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, failure_update_sql, 3,
+                                 (const char *const[]){execution_id,
+                                     will_retry ? "true" : "false", detail_copy},
+                                 &result, &error) ||
+        !failure_copy_json(result, &json, &json_length)) {
+        code = 500;
+        goto done;
+    }
+    if (!vr_db_transaction_commit(transaction, &error)) {
+        transaction = NULL;
+        code = 500;
+        goto done;
+    }
+    transaction = NULL;
+    committed = true;
+    if (!will_retry) {
+        int scheduler_status = 500;
+        if (!fail_external(database, job_id, execution_id, detail_copy,
+                           detail_length, &scheduler_status)) {
+            code = scheduler_status;
+            goto done;
+        }
+    }
+    code = 200;
+done:
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_db_result_free(result);
+    vr_json_document_free(document);
+    free(detail_copy);
+    if (code == 200 && committed && json != NULL) {
+        *response = json;
+        json = NULL;
+    }
+    free(json);
+    return code;
+}

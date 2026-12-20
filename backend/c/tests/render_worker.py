@@ -120,6 +120,32 @@ def upload(path, body, auth, boundary, expected=200):
     return payload
 
 
+sql(
+    "insert into app_settings(key,value_json,version) "
+    "values('workflow.global_pause','{\"paused\":false,\"samples\":[]}'::jsonb,1) "
+    "on conflict(key) do update set value_json=excluded.value_json,"
+    "version=app_settings.version+1,updated_at=now()"
+)
+
+
+def native_failure_case(worker_id, stage="render", attempt=1, mode="burn_in"):
+    task_id, flow_id, job_id, execution_id = [str(uuid.uuid4()) for _ in range(4)]
+    fence = uuid.uuid4().hex * 2
+    sql(
+        f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+        values('{task_id}','local','own','subtitle_ready','rust');
+        insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+        values('{flow_id}','{task_id}',1,'{stage}','running','{{}}');
+        insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket)
+        values('{job_id}','{task_id}','{flow_id}',1,'{stage}','{job_id}','awaiting','{execution_id}');
+        insert into vr2_render_executions(id,job_id,workflow_id,task_id,worker_id,state,attempt,
+            mode,fence_token,lease_until,render_spec)
+        values('{execution_id}','{job_id}','{flow_id}','{task_id}','{worker_id}','running',
+            {attempt},'{mode}','{fence}',now()+interval '4 minutes','{{}}')"""
+    )
+    return task_id, flow_id, job_id, execution_id, fence
+
+
 for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
     token = prefix + uuid.uuid4().hex * 2
     sql(
@@ -239,6 +265,12 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
     assert not call(a + "cancel", None, k)["cancel_requested"]
     assert sql(f"select log_tail from render_executions where id='{e}'") == "你好"
     if prefix:
+        call(
+            a + "fail",
+            {"fence_token": "isolated-fence-1234", "error": "legacy failure"},
+            k,
+            401,
+        )
         call(a + "output?fence_token=wrong-fence-1234", None, k, 409)
         call(a + "output?fence_token=isolated-fence-1234", None, k, 404)
         legacy_asset_id = str(uuid.uuid4())
@@ -260,6 +292,12 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         sql(
             f"update render_executions set state='canceled',lease_until=now()-interval '1 minute' where id='{e}'"
         )
+        stopped = call(
+            a + "fail",
+            {"fence_token": d1["fence_token"], "error": "worker stopped"},
+            k,
+        )
+        assert stopped["state"] == "canceled" and stopped["lease_until"] is None
         t2, f2, j2, e2 = [str(uuid.uuid4()) for _ in range(4)]
         key = "claim-fixture/input.mp4"
         digest = hashlib.sha256((storage_root / key).read_bytes()).hexdigest()
@@ -458,6 +496,60 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         assert receipt["execution"]["id"] == e4
         assert receipt["render_spec"]["request"]["srt_key"] == receipt_key
         assert receipt["render_spec"]["artifacts"][1]["sha256"] == receipt_digest
+
+        fail_task, fail_flow, fail_job, fail_execution, fail_fence = native_failure_case(w)
+        fail_path = base + "executions/" + fail_execution + "/fail"
+        call(fail_path, {"fence_token": "wrong-fence", "error": "renderer error"}, k, 409)
+        call(fail_path, {"fence_token": fail_fence, "error": " \u00a0\t "}, k, 422)
+        retry = call(fail_path, {"fence_token": fail_fence, "error": "temporary renderer error"}, k)
+        assert retry["state"] == "queued"
+        assert retry["worker_id"] is None and retry["fence_token"] == ""
+        assert retry["lease_until"] is None and retry["render_job_id"] == fail_job
+        assert sql(f"select state from vr2_jobs where id='{fail_job}'") == "awaiting"
+        assert sql(f"select state from vr2_workflows where id='{fail_flow}'") == "running"
+
+        p2_task, p2_flow, p2_job, p2_execution, p2_fence = native_failure_case(
+            w, stage="dubbing", attempt=5, mode="dub_burn_in"
+        )
+        p2_reply = call(
+            base + "executions/" + p2_execution + "/fail",
+            {"fence_token": p2_fence, "error": "P2 render failed"},
+            k,
+        )
+        assert p2_reply["state"] == "failed" and p2_reply["lease_until"] is None
+        assert sql(f"select state from vr2_jobs where id='{p2_job}'") == "failed"
+        assert sql(f"select state from vr2_workflows where id='{p2_flow}'") == "failed"
+        assert sql(f"select status::text from tasks where id='{p2_task}'") == "failed"
+        assert sql(
+            f"select count(*) from workflow_events where workflow_id='{p2_flow}' and kind='render.remote_failed'"
+        ) == "1"
+
+        repeated_errors = [
+            "remote  engine failure",
+            "remote\tengine failure",
+            "remote\nengine  failure",
+        ]
+        repeated_ids = []
+        for repeated_error in repeated_errors:
+            task_id, flow_id, job_id, execution_id, fence = native_failure_case(
+                w, attempt=5
+            )
+            repeated_ids.append((task_id, flow_id, job_id, execution_id))
+            failed = call(
+                base + "executions/" + execution_id + "/fail",
+                {"fence_token": fence, "error": repeated_error},
+                k,
+            )
+            assert failed["state"] == "failed"
+        assert sql(
+            "select value_json->>'paused' from app_settings where key='workflow.global_pause'"
+        ) == "true"
+        for task_id, flow_id, job_id, execution_id in repeated_ids:
+            assert sql(f"select state from vr2_jobs where id='{job_id}'") == "failed"
+            assert sql(f"select state from vr2_workflows where id='{flow_id}'") == "failed"
+            assert sql(
+                f"select count(*) from workflow_events where workflow_id='{flow_id}' and kind='render.remote_failed'"
+            ) == "1"
     assert call(a + "cancel", None, k)["cancel_requested"]
     call(a + "heartbeat", d1, k, 409)
     call(base + str(uuid.uuid4()) + "/heartbeat", d, k, 401)
