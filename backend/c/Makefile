@@ -20,7 +20,7 @@ SOURCES := \
 	third_party/yyjson/src/yyjson.c
 
 ifeq ($(VR_WITH_BACKEND_LIBRARIES),1)
-SOURCES += src/http/server.c src/infra/db/postgres.c src/infra/crypto/openssl.c src/infra/crypto/secret_compat.c src/infra/net/trusted_proxy.c src/infra/net/curl_runtime.c src/infra/storage/safe_read.c src/app/auth.c src/services/admin_auth.c src/services/alerts.c src/services/ai_usage.c src/services/settings_read.c src/services/settings_review.c src/services/settings_youtube.c src/services/settings_write.c src/services/task_read.c src/services/youtube_home_feed.c src/services/youtube_home_scan.c src/services/youtube_sources.c
+SOURCES += src/http/server.c src/infra/db/postgres.c src/infra/crypto/openssl.c src/infra/crypto/secret_compat.c src/infra/net/trusted_proxy.c src/infra/net/curl_runtime.c src/infra/storage/safe_read.c src/app/auth.c src/services/admin_auth.c src/services/alerts.c src/services/ai_usage.c src/services/management.c src/services/settings_read.c src/services/settings_review.c src/services/settings_youtube.c src/services/settings_write.c src/services/task_read.c src/services/youtube_home_feed.c src/services/youtube_home_scan.c src/services/youtube_sources.c
 endif
 OBJECTS := $(SOURCES:%.c=$(BUILD_DIR)/%.o)
 TARGET := $(BUILD_DIR)/videoroll-c

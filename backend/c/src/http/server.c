@@ -6,6 +6,7 @@
 #include "videoroll/admin_auth.h"
 #include "videoroll/alerts.h"
 #include "videoroll/ai_usage.h"
+#include "videoroll/management.h"
 #include "videoroll/contracts.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
@@ -991,6 +992,129 @@ static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
     return result;
 }
 
+static bool request_header_space(unsigned char value) {
+    return value == (unsigned char)' ' || value == (unsigned char)'\t' ||
+           value == (unsigned char)'\n' || value == (unsigned char)'\r' ||
+           value == (unsigned char)'\f' || value == (unsigned char)'\v';
+}
+
+static void request_origin(struct lws *wsi, char origin[272]) {
+    static const char forwarded_host_name[] = "x-forwarded-host:";
+    static const char forwarded_proto_name[] = "x-forwarded-proto:";
+    char forwarded_host[VR_HTTP_HEADER_CAPACITY];
+    char host_header[VR_HTTP_HEADER_CAPACITY];
+    char forwarded_proto[VR_HTTP_HEADER_CAPACITY];
+    const char *host = host_header;
+    size_t host_length;
+    size_t start = 0U;
+    size_t end;
+    size_t index;
+    bool valid = true;
+    const char *scheme = "http";
+
+    if (!copy_custom_header(wsi, forwarded_host_name, forwarded_host) ||
+        !copy_header(wsi, WSI_TOKEN_HOST, host_header)) {
+        host_header[0] = '\0';
+        forwarded_host[0] = '\0';
+    }
+    if (lws_hdr_custom_length(wsi, forwarded_host_name,
+                              (int)(sizeof(forwarded_host_name) - 1U)) > 0) {
+        host = forwarded_host;
+    }
+    host_length = strlen(host);
+    while (start < host_length && request_header_space((unsigned char)host[start])) {
+        ++start;
+    }
+    end = host_length;
+    while (end > start && request_header_space((unsigned char)host[end - 1U])) {
+        --end;
+    }
+    host_length = end - start;
+    if (host_length == 0U || host_length > 255U) valid = false;
+    for (index = 0U; valid && index < host_length; ++index) {
+        const unsigned char byte = (unsigned char)host[start + index];
+        if (!((byte >= (unsigned char)'a' && byte <= (unsigned char)'z') ||
+              (byte >= (unsigned char)'A' && byte <= (unsigned char)'Z') ||
+              (byte >= (unsigned char)'0' && byte <= (unsigned char)'9') ||
+              byte == (unsigned char)'.' || byte == (unsigned char)'-' ||
+              byte == (unsigned char)'_' || byte == (unsigned char)':' ||
+              byte == (unsigned char)'[' || byte == (unsigned char)']')) {
+            valid = false;
+        }
+    }
+    if (!valid) {
+        host = "127.0.0.1";
+        start = 0U;
+        host_length = strlen(host);
+    } else {
+        host += start;
+    }
+
+    if (copy_custom_header(wsi, forwarded_proto_name, forwarded_proto)) {
+        char *comma = strchr(forwarded_proto, ',');
+        size_t proto_length = comma == NULL ? strlen(forwarded_proto) :
+            (size_t)(comma - forwarded_proto);
+        size_t proto_start = 0U;
+        size_t proto_end = proto_length;
+        while (proto_start < proto_end &&
+               request_header_space((unsigned char)forwarded_proto[proto_start])) {
+            ++proto_start;
+        }
+        while (proto_end > proto_start &&
+               request_header_space((unsigned char)forwarded_proto[proto_end - 1U])) {
+            --proto_end;
+        }
+        if (proto_end - proto_start == 5U &&
+            memcmp(forwarded_proto + proto_start, "https", 5U) == 0) {
+            scheme = "https";
+        }
+    }
+    (void)snprintf(origin, 272U, "%s://%.*s", scheme,
+                   (int)host_length, host);
+}
+
+static int management_handler(struct lws *wsi, vr_http_session *session,
+                              const vr_http_context *context,
+                              const char *handler) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    bool succeeded;
+    int result;
+    if (strcmp(handler, "recent_native_jobs") == 0) {
+        succeeded = vr_management_dubbing_summary_json(
+            context->database, &response, &response_length, &error);
+    } else if (strcmp(handler, "connection") == 0) {
+        char origin[272];
+        request_origin(wsi, origin);
+        succeeded = vr_management_render_connection_json(
+            context->database, origin, &response, &response_length, &error);
+    } else if (strcmp(handler, "update_connection") == 0) {
+        succeeded = vr_management_render_connection_update_json(
+            context->database, session->request_body, session->request_body_length,
+            &response, &response_length, &error);
+    } else {
+        return queue_response(wsi, session, HTTP_STATUS_NOT_IMPLEMENTED,
+                              "{\"detail\":\"C handler is not migrated yet\"}");
+    }
+    if (!succeeded) {
+        if (error.code == VR_ERROR_INVALID_CONFIGURATION) {
+            return queue_response(wsi, session, 422U,
+                                  "{\"detail\":\"invalid server_url JSON body\"}");
+        }
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid server_url\"}");
+        }
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
 static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
                                    const vr_http_context *context,
                                    const char *handler) {
@@ -1469,6 +1593,14 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
          (strcmp(session->method, "PUT") == 0 &&
           strcmp(route->handler, "put_ai_usage_pricing") == 0))) {
         return ai_usage_handler(wsi, session, context, route->handler);
+    }
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        ((strcmp(session->method, "GET") == 0 &&
+          (strcmp(route->handler, "recent_native_jobs") == 0 ||
+           strcmp(route->handler, "connection") == 0)) ||
+         (strcmp(session->method, "PUT") == 0 &&
+          strcmp(route->handler, "update_connection") == 0))) {
+        return management_handler(wsi, session, context, route->handler);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "list_tasks") == 0) {
