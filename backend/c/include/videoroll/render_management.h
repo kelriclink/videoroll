@@ -64,6 +64,22 @@ int vr_worker_output_probe(vr_db_pool *db, const char *authorization,
                            char **response, size_t *response_length,
                            char *detail, size_t detail_capacity);
 
+typedef struct vr_worker_output_upload vr_worker_output_upload;
+int vr_worker_output_upload_begin(vr_db_pool *db, const char *storage_root,
+                                  const char *ffprobe_binary,
+                                  const char *authorization,
+                                  const char *execution_id,
+                                  const char *content_type,
+                                  vr_worker_output_upload **upload,
+                                  const char **detail);
+int vr_worker_output_upload_feed(vr_worker_output_upload *upload,
+                                 const void *data, size_t length,
+                                 const char **detail);
+int vr_worker_output_upload_finish(vr_worker_output_upload *upload,
+                                   char **response, size_t *response_length,
+                                   const char **detail);
+void vr_worker_output_upload_abort(vr_worker_output_upload *upload);
+
 int vr_worker_wire(vr_db_pool *db,const char *action,const char *id,const char *auth,
                    const char *storage_root,
                    const char *body,size_t length,bool allow_legacy,char **response);

@@ -20,6 +20,32 @@ linked_fixture.symlink_to("input.mp4")
 (storage_root / "claim-fixture" / "subtitles.srt").write_text(
     "1\n00:00:00,000 --> 00:00:01,000\nWorker subtitle\n"
 )
+uploaded_fixture = storage_root / "worker-upload-fixture.mp4"
+subprocess.run(
+    [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1280x720:r=30:d=2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-qp",
+        "0",
+        "-movflags",
+        "+faststart",
+        str(uploaded_fixture),
+    ],
+    check=True,
+)
+uploaded_bytes = uploaded_fixture.read_bytes()
+assert len(uploaded_bytes) > 2 * 1024 * 1024
 
 
 def sql(q):
@@ -74,6 +100,24 @@ def download(path, auth, range_header=None, expected=200):
     body = response.read()
     assert response.status == expected, (path, response.status, body[:256])
     return response.headers, body
+
+
+def upload(path, body, auth, boundary, expected=200):
+    req = u.Request(
+        "http://127.0.0.1:18080" + path,
+        body,
+        {
+            "Authorization": "Bearer " + auth,
+            "Content-Type": "multipart/form-data; boundary=" + boundary,
+        },
+    )
+    try:
+        response = u.urlopen(req, timeout=20)
+    except urllib.error.HTTPError as error:
+        response = error
+    payload = json.load(response)
+    assert response.status == expected, (path, response.status, payload.get("detail"))
+    return payload
 
 
 for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
@@ -254,6 +298,69 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         assert output_asset["size_bytes"] == len(input_fixture)
         api_output = call("/api" + output_path + "?fence_token=" + output_fence, None, k)
         assert api_output == output_asset
+
+        upload_task, upload_flow, upload_job, upload_execution = [
+            str(uuid.uuid4()) for _ in range(4)
+        ]
+        upload_fence = uuid.uuid4().hex * 2
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+            values('{upload_task}','local','own','subtitle_ready','rust');
+            insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+            values('{upload_flow}','{upload_task}',1,'render','running','{{}}');
+            insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket)
+            values('{upload_job}','{upload_task}','{upload_flow}',1,'render','{upload_job}','awaiting','{upload_execution}');
+            insert into vr2_render_executions(id,job_id,workflow_id,task_id,worker_id,state,attempt,mode,fence_token,lease_until,render_spec)
+            values('{upload_execution}','{upload_job}','{upload_flow}','{upload_task}','{w}','running',1,'burn_in','{upload_fence}',now()+interval '4 minutes','{{}}')"""
+        )
+        boundary = "worker-output-" + uuid.uuid4().hex
+        file_part = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"render.mp4\"\r\n"
+            "Content-Type: video/mp4\r\n\r\n"
+        ).encode() + uploaded_bytes + b"\r\n"
+        fence_part = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"fence_token\"\r\n\r\n"
+            f"{upload_fence}\r\n--{boundary}--\r\n"
+        ).encode()
+        bad_boundary = "worker-output-bad-" + uuid.uuid4().hex
+        bad_upload = (
+            f"--{bad_boundary}\r\nContent-Disposition: form-data; name=\"fence_token\"\r\n\r\n"
+            f"{'0' * 64}\r\n--{bad_boundary}\r\n"
+            "Content-Disposition: form-data; name=\"file\"; filename=\"render.mp4\"\r\n"
+            "Content-Type: video/mp4\r\n\r\n"
+        ).encode() + uploaded_bytes + f"\r\n--{bad_boundary}--\r\n".encode()
+        upload_path = f"/api/render-workers/v1/executions/{upload_execution}/output"
+        destination = (
+            storage_root
+            / "v2"
+            / "render"
+            / upload_task
+            / f"remote-{upload_execution}.mp4"
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.symlink_to(uploaded_fixture)
+        upload(upload_path, bad_upload, k, bad_boundary, 400)
+        assert destination.is_symlink()
+        destination.unlink()
+        upload(upload_path, bad_upload, k, bad_boundary, 409)
+        uploaded = upload(upload_path, file_part + fence_part, k, boundary)
+        assert uploaded["task_id"] == upload_task
+        assert uploaded["kind"] == "video_final"
+        assert uploaded["sha256"] == hashlib.sha256(uploaded_bytes).hexdigest()
+        assert uploaded["size_bytes"] == len(uploaded_bytes)
+        assert (storage_root / uploaded["storage_key"]).read_bytes() == uploaded_bytes
+        assert sql(
+            f"select state || ':' || uploaded_asset_id::text from vr2_render_executions where id='{upload_execution}'"
+        ) == "uploading:" + uploaded["id"]
+        assert call(
+            f"/render-workers/v1/executions/{upload_execution}/output?fence_token={upload_fence}",
+            None,
+            k,
+        )["id"] == uploaded["id"]
+        sql(
+            f"update vr2_render_executions set lease_until=now()-interval '1 minute' where id='{upload_execution}'"
+        )
+
         artifact_path = base + "executions/" + e2 + "/artifacts/input"
         headers, body = download(artifact_path, k)
         assert body == (storage_root / key).read_bytes()

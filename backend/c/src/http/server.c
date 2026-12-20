@@ -54,9 +54,13 @@ typedef struct {
     int file_descriptor;
     uint64_t file_offset;
     uint64_t file_remaining;
+    vr_worker_output_upload *worker_upload;
+    const char *worker_upload_detail;
+    unsigned int worker_upload_error;
     bool wait_for_body;
     bool response_pending;
     bool streaming_file;
+    bool worker_upload_request;
 } vr_http_session;
 
 typedef struct {
@@ -89,6 +93,10 @@ static const char *http_method_name(int method) {
 }
 
 static void reset_session(vr_http_session *session) {
+    if (session->worker_upload != NULL) {
+        vr_worker_output_upload_abort(session->worker_upload);
+        session->worker_upload = NULL;
+    }
     if (session->streaming_file && session->file_descriptor >= 0) {
         (void)close(session->file_descriptor);
     }
@@ -2190,6 +2198,77 @@ static int probe_worker_output(struct lws *wsi, vr_http_session *session,
     return queued;
 }
 
+static int finish_worker_output_upload(struct lws *wsi, vr_http_session *session) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    const char *detail = session->worker_upload_detail;
+    unsigned int status = session->worker_upload_error;
+    if (status == 0U && session->worker_upload != NULL) {
+        status = (unsigned int)vr_worker_output_upload_finish(
+            session->worker_upload, &response, &response_length, &detail);
+    }
+    if (session->worker_upload != NULL) {
+        vr_worker_output_upload_abort(session->worker_upload);
+        session->worker_upload = NULL;
+    }
+    if (status == 200U) {
+        (void)response_length;
+        int queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
+        free(response);
+        return queued;
+    }
+    free(response);
+    return queue_render_management_detail(
+        wsi, session, status == 0U ? HTTP_STATUS_BAD_REQUEST : status,
+        detail == NULL ? "invalid render worker request" : detail);
+}
+
+static int start_worker_output_upload(struct lws *wsi, vr_http_session *session,
+                                      const vr_http_context *context,
+                                      const char *path) {
+    char execution_id[37];
+    char authorization[VR_HTTP_HEADER_CAPACITY];
+    char content_type[VR_HTTP_HEADER_CAPACITY];
+    const char *detail = NULL;
+    int status;
+    if (!worker_output_route_execution_id(path, execution_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization) ||
+        !copy_header(wsi, WSI_TOKEN_HTTP_CONTENT_TYPE, content_type)) {
+        vr_crypto_clear(authorization, sizeof(authorization));
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    status = vr_worker_output_upload_begin(
+        context->database, context->config->storage_root,
+        context->config->ffprobe_binary, authorization, execution_id,
+        content_type[0] == '\0' ? NULL : content_type,
+        &session->worker_upload, &detail);
+    vr_crypto_clear(authorization, sizeof(authorization));
+    const int content_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
+    const int transfer_encoding = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_TRANSFER_ENCODING);
+    if (status != 200) {
+        if (content_length > 0 || transfer_encoding > 0) {
+            session->worker_upload_request = true;
+            session->worker_upload_error = (unsigned int)status;
+            session->worker_upload_detail = detail;
+            session->wait_for_body = true;
+            return 0;
+        }
+        return queue_render_management_detail(
+            wsi, session, (unsigned int)status,
+            detail == NULL ? "internal server error" : detail);
+    }
+    session->worker_upload_request = true;
+    session->worker_upload_error = 0U;
+    session->worker_upload_detail = NULL;
+    session->wait_for_body = content_length > 0 || transfer_encoding > 0;
+    if (session->wait_for_body) return 0;
+    return finish_worker_output_upload(wsi, session);
+}
+
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
                            const vr_http_context *context) {
     const bool internal_service = strcmp(context->service_role, "orchestrator_api") != 0;
@@ -2661,6 +2740,14 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             session->path[(size_t)(query - session->path)] = '\0';
         }
         (void)snprintf(session->method, sizeof(session->method), "%s", method_name);
+        if (strcmp(session->method, "POST") == 0 &&
+            strcmp(context->service_role, "orchestrator_api") == 0) {
+            const char *normalized = contract_path(session->path);
+            char execution_id[37];
+            if (worker_output_route_execution_id(normalized, execution_id)) {
+                return start_worker_output_upload(wsi, session, context, normalized);
+            }
+        }
         content_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
         session->wait_for_body = content_length > 0;
         if (!session->wait_for_body) {
@@ -2672,12 +2759,28 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (session == NULL || session->response_pending) {
             return -1;
         }
+        if (session->worker_upload_request) {
+            if (session->worker_upload_error != 0U || session->worker_upload == NULL) return 0;
+            const char *detail = NULL;
+            int status = vr_worker_output_upload_feed(session->worker_upload,
+                                                       input, length, &detail);
+            if (status != 200) {
+                session->worker_upload_error = (unsigned int)status;
+                session->worker_upload_detail = detail;
+                vr_worker_output_upload_abort(session->worker_upload);
+                session->worker_upload = NULL;
+            }
+            return 0;
+        }
         return append_request_body(wsi, session, input, length);
     case LWS_CALLBACK_HTTP_BODY_COMPLETION:
         if (session == NULL || session->response_pending) {
             return -1;
         }
         session->wait_for_body = false;
+        if (session->worker_upload_request) {
+            return finish_worker_output_upload(wsi, session);
+        }
         return dispatch_request(wsi, session, context);
     case LWS_CALLBACK_HTTP_WRITEABLE:
         return session == NULL ? -1 : write_response(wsi, session);

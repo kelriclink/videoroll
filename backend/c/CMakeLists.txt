@@ -82,6 +82,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/settings_write.c
         src/services/task_read.c
         src/services/worker_claim.c
+        src/services/worker_output_upload.c
         src/services/youtube_home_feed.c
         src/services/youtube_home_scan.c
         src/services/youtube_sources.c
