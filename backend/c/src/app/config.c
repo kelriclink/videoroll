@@ -1,0 +1,344 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "videoroll/config.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *env_nonempty(const char *name) {
+    const char *value = getenv(name);
+    return value != NULL && value[0] != '\0' ? value : NULL;
+}
+
+static const char *env_nonempty_trimmed(const char *name) {
+    const char *value = getenv(name);
+    const char *cursor;
+    if (value == NULL) {
+        return NULL;
+    }
+    for (cursor = value; *cursor != '\0'; ++cursor) {
+        if (isspace((unsigned char)*cursor) == 0) {
+            return value;
+        }
+    }
+    return NULL;
+}
+
+static bool env_exact_true(const char *name) {
+    const char *value = getenv(name);
+    return value != NULL && strcmp(value, "true") == 0;
+}
+
+static uint64_t cleanup_grace_seconds(void) {
+    const char *raw = getenv("FAILED_TASK_RESOURCE_RETENTION_HOURS");
+    char *end = NULL;
+    long long hours;
+    if (raw == NULL || raw[0] == '\0') {
+        return 48U * 3600U;
+    }
+    errno = 0;
+    hours = strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0') {
+        return 48U * 3600U;
+    }
+    if (hours < 1) {
+        hours = 1;
+    } else if (hours > 3650LL * 24LL) {
+        hours = 3650LL * 24LL;
+    }
+    return (uint64_t)hours * 3600U;
+}
+
+static bool parse_port(const char *text, uint16_t *port) {
+    char *end = NULL;
+    unsigned long parsed;
+    const char *cursor;
+
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    for (cursor = text; *cursor != '\0'; ++cursor) {
+        if (*cursor < '0' || *cursor > '9') {
+            return false;
+        }
+    }
+    errno = 0;
+    parsed = strtoul(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || parsed == 0UL || parsed > 65535UL) {
+        return false;
+    }
+    *port = (uint16_t)parsed;
+    return true;
+}
+
+static bool parse_bind(const char *text, char *host, size_t host_capacity, uint16_t *port) {
+    const char *port_text;
+    const char *host_start;
+    size_t host_length;
+    struct in_addr ipv4;
+    struct in6_addr ipv6;
+
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+
+    if (text[0] == '[') {
+        const char *close = strchr(text, ']');
+        if (close == NULL || close[1] != ':') {
+            return false;
+        }
+        host_start = text + 1;
+        host_length = (size_t)(close - host_start);
+        port_text = close + 2;
+        if (host_length == 0U || host_length >= host_capacity) {
+            return false;
+        }
+        memcpy(host, host_start, host_length);
+        host[host_length] = '\0';
+        if (inet_pton(AF_INET6, host, &ipv6) != 1) {
+            return false;
+        }
+    } else {
+        const char *colon = strrchr(text, ':');
+        if (colon == NULL || strchr(text, ':') != colon) {
+            return false;
+        }
+        host_start = text;
+        host_length = (size_t)(colon - text);
+        port_text = colon + 1;
+        if (host_length == 0U || host_length >= host_capacity) {
+            return false;
+        }
+        memcpy(host, host_start, host_length);
+        host[host_length] = '\0';
+        if (inet_pton(AF_INET, host, &ipv4) != 1) {
+            return false;
+        }
+    }
+
+    return parse_port(port_text, port);
+}
+
+static uint32_t worker_count(void) {
+    const char *raw = getenv("VIDEOROLL_V2_WORKERS");
+    char *end = NULL;
+    unsigned long parsed;
+
+    if (raw == NULL || raw[0] == '\0') {
+        return 2U;
+    }
+    for (const char *cursor = raw; *cursor != '\0'; ++cursor) {
+        if (*cursor < '0' || *cursor > '9') {
+            return 2U;
+        }
+    }
+    errno = 0;
+    parsed = strtoul(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0') {
+        return 2U;
+    }
+    if (parsed == 0UL) {
+        return 1U;
+    }
+    if (parsed > 32UL) {
+        return 32U;
+    }
+    return (uint32_t)parsed;
+}
+
+bool vr_config_load(vr_config *config, vr_error *error) {
+    const char *bind;
+    const char *cookies;
+
+    if (config == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "config output must not be NULL");
+        return false;
+    }
+    memset(config, 0, sizeof(*config));
+    vr_error_clear(error);
+
+    config->database_url = getenv("DATABASE_URL");
+    if (config->database_url == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION, "DATABASE_URL is required");
+        return false;
+    }
+    config->storage_root = getenv("VIDEOROLL_V2_STORAGE_ROOT");
+    if (config->storage_root == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "VIDEOROLL_V2_STORAGE_ROOT is required");
+        return false;
+    }
+    config->internal_token = getenv("VIDEOROLL_V2_INTERNAL_TOKEN");
+    if (config->internal_token == NULL || strlen(config->internal_token) < 32U) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "VIDEOROLL_V2_INTERNAL_TOKEN must be at least 32 bytes");
+        return false;
+    }
+
+    bind = getenv("VIDEOROLL_V2_BIND");
+    if (bind == NULL) {
+        bind = "127.0.0.1:18080";
+    }
+    if (!parse_bind(bind, config->bind_host, sizeof(config->bind_host), &config->bind_port)) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "VIDEOROLL_V2_BIND must be an IPv4 or bracketed IPv6 socket address");
+        return false;
+    }
+
+    config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");
+    config->bootstrap_secret = env_nonempty("ADMIN_BOOTSTRAP_SECRET");
+    config->worker_gateway = env_nonempty_trimmed("VIDEOROLL_V2_WORKER_GATEWAY");
+    config->download_binary = getenv("VIDEOROLL_V2_YT_DLP");
+    if (config->download_binary == NULL) config->download_binary = "yt-dlp";
+    config->youtube_proxy = getenv("YOUTUBE_PROXY");
+    config->youtube_cookie_file = env_nonempty_trimmed("YOUTUBE_COOKIE_FILE");
+    config->ffmpeg_binary = env_nonempty("VIDEOROLL_V2_FFMPEG");
+    if (config->ffmpeg_binary == NULL) {
+        config->ffmpeg_binary = env_nonempty("FFMPEG_PATH");
+    }
+    if (config->ffmpeg_binary == NULL) {
+        config->ffmpeg_binary = "ffmpeg";
+    }
+    config->ffprobe_binary = getenv("VIDEOROLL_V2_FFPROBE");
+    if (config->ffprobe_binary == NULL) config->ffprobe_binary = "ffprobe";
+
+    config->asr_endpoint = env_nonempty("VIDEOROLL_V2_ASR_ENDPOINT");
+    config->asr_api_key = env_nonempty("VIDEOROLL_V2_ASR_API_KEY");
+    config->asr_model = getenv("VIDEOROLL_V2_ASR_MODEL");
+    if (config->asr_model == NULL) config->asr_model = "whisper-large-v3-turbo";
+    config->youdub_python = getenv("VIDEOROLL_V2_YOUDUB_PYTHON");
+    config->youdub_bridge = getenv("VIDEOROLL_V2_YOUDUB_BRIDGE");
+    config->youdub_runtime = getenv("VIDEOROLL_V2_YOUDUB_RUNTIME");
+    config->legacy_orchestrator_url = env_nonempty("VIDEOROLL_V2_LEGACY_ORCHESTRATOR_URL");
+    config->legacy_publish_allowed = env_exact_true("VIDEOROLL_V2_ENABLE_LEGACY_PUBLISH");
+    config->social_publisher_url = env_nonempty_trimmed("VIDEOROLL_V2_SOCIAL_PUBLISHER_URL");
+    config->social_publish_allowed = env_exact_true("VIDEOROLL_V2_ENABLE_SAU_PUBLISH");
+    config->social_storage_root = getenv("VIDEOROLL_V2_SAU_STORAGE_ROOT");
+    config->native_bilibili_allowed = env_exact_true("VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI");
+    config->native_bilibili_cookie = env_nonempty("VIDEOROLL_V2_BILIBILI_COOKIE");
+    config->native_bilibili_csrf = env_nonempty("VIDEOROLL_V2_BILIBILI_CSRF");
+    config->native_bilibili_api_base = env_nonempty("VIDEOROLL_V2_BILIBILI_API_BASE");
+    config->embedding_endpoint = env_nonempty("VIDEOROLL_V2_EMBEDDING_ENDPOINT");
+    config->embedding_model = env_nonempty("VIDEOROLL_V2_EMBEDDING_MODEL");
+    config->embedding_api_key = env_nonempty("VIDEOROLL_V2_EMBEDDING_KEY");
+    config->compat_orchestrator_url = env_nonempty("VIDEOROLL_V2_COMPAT_URL");
+    config->compat_writes_allowed = env_exact_true("VIDEOROLL_V2_COMPAT_WRITE");
+    config->playout_root = getenv("VIDEOROLL_V2_PLAYOUT_ROOT");
+    config->trusted_proxy_cidrs = getenv("TRUSTED_PROXY_CIDRS");
+    if (config->trusted_proxy_cidrs == NULL) config->trusted_proxy_cidrs = "";
+    config->trusted_proxy_hosts = getenv("TRUSTED_PROXY_HOSTS");
+    if (config->trusted_proxy_hosts == NULL) config->trusted_proxy_hosts = "";
+
+    cookies = getenv("VIDEOROLL_V2_SECURE_COOKIES");
+    config->secure_cookies = !(cookies != NULL &&
+                               (strcmp(cookies, "false") == 0 || strcmp(cookies, "0") == 0));
+    config->worker_count = worker_count();
+    config->worker_poll_seconds = 3U;
+    config->job_lease_seconds = 180U;
+    config->cleanup_grace_seconds = cleanup_grace_seconds();
+    {
+        const char *subtitles = getenv("VIDEOROLL_V2_BILIBILI_SUBTITLES");
+        config->native_bilibili_subtitles = !(subtitles != NULL &&
+            (strcmp(subtitles, "false") == 0 || strcmp(subtitles, "0") == 0));
+    }
+    config->source_scanner_enabled = env_exact_true("VIDEOROLL_V2_SOURCE_SCANNER");
+    config->remote_renderer_enabled = env_exact_true("VIDEOROLL_V2_REMOTE_RENDER");
+    return true;
+}
+
+typedef struct {
+    const char *data;
+    size_t length;
+} string_span;
+
+static string_span trimmed_secret(const char *secret) {
+    string_span span = {secret, 0U};
+    const char *end;
+    if (secret == NULL) {
+        return span;
+    }
+    while (*span.data != '\0' && isspace((unsigned char)*span.data) != 0) {
+        ++span.data;
+    }
+    end = span.data + strlen(span.data);
+    while (end > span.data && isspace((unsigned char)end[-1]) != 0) {
+        --end;
+    }
+    span.length = (size_t)(end - span.data);
+    return span;
+}
+
+static bool equal_ascii_case(string_span candidate, const char *literal) {
+    size_t index;
+    const size_t literal_length = strlen(literal);
+    if (candidate.length != literal_length) {
+        return false;
+    }
+    for (index = 0U; index < literal_length; ++index) {
+        unsigned char byte = (unsigned char)candidate.data[index];
+        if (byte >= (unsigned char)'A' && byte <= (unsigned char)'Z') {
+            byte = (unsigned char)(byte + ('a' - 'A'));
+        }
+        if (byte != (unsigned char)literal[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool validate_secret_span(string_span secret, vr_error *error) {
+    static const char *const rejected[] = {
+        "change-me",
+        "changeme",
+        "videoroll-development-internal-secret",
+        "videoroll-development-bootstrap-secret",
+    };
+    size_t rejected_count = sizeof(rejected) / sizeof(rejected[0]);
+    size_t index;
+
+    if (secret.data == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "INTERNAL_API_SECRET is required for internal service roles");
+        return false;
+    }
+    if (secret.length < 16U) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "INTERNAL_API_SECRET must be at least 16 bytes after trimming");
+        return false;
+    }
+    for (index = 0U; index < rejected_count; ++index) {
+        if (equal_ascii_case(secret, rejected[index])) {
+            vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                         "INTERNAL_API_SECRET must not use a development default");
+            return false;
+        }
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_config_internal_service_secret(const vr_config *config, char *output,
+                                      size_t output_capacity, vr_error *error) {
+    const string_span secret = trimmed_secret(
+        config == NULL ? NULL : config->legacy_internal_secret);
+    if (!validate_secret_span(secret, error)) {
+        return false;
+    }
+    if (output == NULL || output_capacity <= secret.length) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "internal service secret output buffer is too small");
+        return false;
+    }
+    memcpy(output, secret.data, secret.length);
+    output[secret.length] = '\0';
+    return true;
+}
+
+bool vr_config_validate_internal_service(const vr_config *config, vr_error *error) {
+    const string_span secret = trimmed_secret(
+        config == NULL ? NULL : config->legacy_internal_secret);
+    return validate_secret_span(secret, error);
+}

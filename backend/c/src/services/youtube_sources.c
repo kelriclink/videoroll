@@ -1,0 +1,4074 @@
+#define _GNU_SOURCE
+
+#include "videoroll/youtube_sources.h"
+
+#include "videoroll/crypto.h"
+#include "videoroll/curl_runtime.h"
+#include "videoroll/json.h"
+#include "videoroll/secret_compat.h"
+#include "videoroll/settings_youtube.h"
+
+#include <curl/curl.h>
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define VR_YOUTUBE_SOURCES_JSON_LIMIT (2U * 1024U * 1024U)
+#define VR_YOUTUBE_RESOLVER_OUTPUT_LIMIT (1024U * 1024U)
+#define VR_YOUTUBE_RESOLVER_TIMEOUT_SECONDS 45.0
+#define VR_YOUTUBE_SCAN_OUTPUT_LIMIT (20U * 1024U * 1024U)
+#define VR_YOUTUBE_SCAN_TIMEOUT_SECONDS 240.0
+
+extern char **environ;
+
+static const char source_fields_sql[] =
+    "SELECT id::text AS id,source_type::text AS source_type,source_id,"
+    "COALESCE(NULLIF(trim(source_url),''),CASE WHEN source_type='channel'::youtube_source_type "
+    "THEN 'https://www.youtube.com/channel/'||source_id "
+    "ELSE 'https://www.youtube.com/playlist?list='||source_id END) AS source_url,"
+    "display_name,license::text AS license,proof_url,enabled,scan_interval_minutes,scan_limit,"
+    "auto_process,(scan_lock_owner IS NOT NULL AND scan_lock_until>now()) AS scan_running,"
+    "last_scan_started_at,last_scan_finished_at,last_scan_discovered_count,"
+    "last_scan_created_count,last_scan_started_pipeline_count,last_scan_skipped_duplicates,"
+    "last_scan_error,last_nonempty_scan_finished_at,last_nonempty_discovered_count,"
+    "total_scan_count,total_failed_scan_count,total_created_count,total_started_pipeline_count,"
+    "created_at,updated_at FROM youtube_sources";
+
+typedef struct {
+    const char *value;
+    char *owned;
+    bool present;
+} vr_patch_text;
+
+typedef struct {
+    char **items;
+    size_t count;
+    size_t capacity;
+} vr_source_args;
+
+typedef struct {
+    char *data;
+    size_t length;
+    size_t capacity;
+} vr_source_buffer;
+
+typedef struct {
+    char kind[9];
+    char id[129];
+    char *title;
+} vr_resolved_source;
+
+typedef struct {
+    char id[12];
+    bool has_published_at;
+    int64_t published_at;
+    uint32_t published_nanoseconds;
+    size_t sequence;
+    bool ingested;
+} vr_scan_video;
+
+typedef struct {
+    vr_scan_video *items;
+    size_t count;
+    size_t capacity;
+    size_t *slots;
+    size_t slot_count;
+} vr_scan_feed;
+
+static bool trimmed_copy(const char *text, size_t length, size_t max_characters,
+                         char **copy, vr_error *error);
+static bool decode_utf8(const unsigned char *text, size_t remaining,
+                        size_t *width);
+
+static void source_buffer_clear(vr_source_buffer *buffer) {
+    free(buffer->data);
+    memset(buffer, 0, sizeof(*buffer));
+}
+
+static bool source_buffer_append(vr_source_buffer *buffer, const char *text,
+                                 size_t length, vr_error *error) {
+    size_t needed;
+    size_t capacity;
+    char *resized;
+    if (length > VR_YOUTUBE_SOURCES_JSON_LIMIT - buffer->length) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "YouTube source resolver arguments are too large");
+        return false;
+    }
+    needed = buffer->length + length;
+    if (needed == 0U) return true;
+    if (needed > buffer->capacity) {
+        capacity = buffer->capacity == 0U ? 128U : buffer->capacity;
+        while (capacity < needed) {
+            if (capacity > VR_YOUTUBE_SOURCES_JSON_LIMIT / 2U) {
+                capacity = VR_YOUTUBE_SOURCES_JSON_LIMIT;
+                break;
+            }
+            capacity *= 2U;
+        }
+        resized = realloc(buffer->data, capacity + 1U);
+        if (resized == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "unable to allocate YouTube source resolver arguments");
+            return false;
+        }
+        buffer->data = resized;
+        buffer->capacity = capacity;
+    }
+    if (length != 0U) memcpy(buffer->data + buffer->length, text, length);
+    buffer->length = needed;
+    buffer->data[buffer->length] = '\0';
+    return true;
+}
+
+static bool source_buffer_append_cstr(vr_source_buffer *buffer, const char *text,
+                                      vr_error *error) {
+    return source_buffer_append(buffer, text, strlen(text), error);
+}
+
+static bool source_args_add(vr_source_args *arguments, const char *text,
+                            size_t length, vr_error *error) {
+    char **resized;
+    char *copy;
+    size_t capacity;
+    if (memchr(text, '\0', length) != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "YouTube extractor argument contains a NUL character");
+        return false;
+    }
+    if (arguments->count + 2U > arguments->capacity) {
+        capacity = arguments->capacity == 0U ? 8U : arguments->capacity * 2U;
+        if (capacity < arguments->count + 2U ||
+            capacity > SIZE_MAX / sizeof(*resized)) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "YouTube source resolver argument list is too large");
+            return false;
+        }
+        resized = realloc(arguments->items, capacity * sizeof(*resized));
+        if (resized == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "unable to allocate YouTube source resolver arguments");
+            return false;
+        }
+        arguments->items = resized;
+        arguments->capacity = capacity;
+    }
+    copy = malloc(length + 1U);
+    if (copy == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                     "unable to copy YouTube source resolver argument");
+        return false;
+    }
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    arguments->items[arguments->count++] = copy;
+    arguments->items[arguments->count] = NULL;
+    return true;
+}
+
+static bool source_args_add_cstr(vr_source_args *arguments, const char *text,
+                                 vr_error *error) {
+    return source_args_add(arguments, text, strlen(text), error);
+}
+
+static void source_args_clear(vr_source_args *arguments) {
+    size_t index;
+    for (index = 0U; index < arguments->count; ++index) free(arguments->items[index]);
+    free(arguments->items);
+    memset(arguments, 0, sizeof(*arguments));
+}
+
+static bool source_id_valid(const char *kind, const char *identifier,
+                            size_t length) {
+    static const char *const playlist_prefixes[] = {
+        "PL", "UU", "LL", "FL", "RD", "OLAK5uy_"
+    };
+    size_t index;
+    bool valid_prefix = false;
+    if (kind == NULL || identifier == NULL || length > 128U) return false;
+    for (index = 0U; index < length; ++index) {
+        const unsigned char byte = (unsigned char)identifier[index];
+        if (!((byte >= (unsigned char)'a' && byte <= (unsigned char)'z') ||
+              (byte >= (unsigned char)'A' && byte <= (unsigned char)'Z') ||
+              (byte >= (unsigned char)'0' && byte <= (unsigned char)'9') ||
+              byte == (unsigned char)'_' || byte == (unsigned char)'-')) return false;
+    }
+    if (strcmp(kind, "channel") == 0)
+        return length >= 16U && length >= 2U && identifier[0] == 'U' && identifier[1] == 'C';
+    if (strcmp(kind, "playlist") != 0 || length < 12U) return false;
+    for (index = 0U; index < sizeof(playlist_prefixes) / sizeof(playlist_prefixes[0]); ++index) {
+        const size_t prefix_length = strlen(playlist_prefixes[index]);
+        if (length >= prefix_length && memcmp(identifier, playlist_prefixes[index], prefix_length) == 0) {
+            valid_prefix = true;
+            break;
+        }
+    }
+    return valid_prefix;
+}
+
+static bool starts_with(const char *text, const char *prefix) {
+    const size_t prefix_length = strlen(prefix);
+    return strncmp(text, prefix, prefix_length) == 0;
+}
+
+static bool url_decode(const char *encoded, size_t encoded_length,
+                       char **decoded, size_t *decoded_length,
+                       vr_error *error) {
+    int output_length = 0;
+    char *output;
+    *decoded = NULL;
+    *decoded_length = 0U;
+    if (encoded_length > (size_t)INT_MAX) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube source URL is too long");
+        return false;
+    }
+    output = curl_easy_unescape(NULL, encoded, (int)encoded_length, &output_length);
+    if (output == NULL || output_length < 0) {
+        if (output != NULL) curl_free(output);
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to decode YouTube source URL");
+        return false;
+    }
+    if (memchr(output, '\0', (size_t)output_length) != NULL) {
+        curl_free(output);
+        return true;
+    }
+    *decoded = output;
+    *decoded_length = (size_t)output_length;
+    return true;
+}
+
+static bool query_parameter(const char *query, const char *wanted,
+                            char **value, size_t *value_length,
+                            vr_error *error) {
+    size_t cursor = 0U;
+    const size_t query_length = strlen(query);
+    *value = NULL;
+    *value_length = 0U;
+    while (cursor <= query_length) {
+        size_t end = cursor;
+        size_t equals;
+        char *key = NULL;
+        size_t key_length = 0U;
+        while (end < query_length && query[end] != '&') ++end;
+        equals = cursor;
+        while (equals < end && query[equals] != '=') ++equals;
+        if (!url_decode(query + cursor, equals - cursor, &key, &key_length, error)) return false;
+        if (key != NULL && key_length == strlen(wanted) &&
+            memcmp(key, wanted, key_length) == 0) {
+            const size_t value_start = equals < end ? equals + 1U : end;
+            curl_free(key);
+            return url_decode(query + value_start, end - value_start,
+                              value, value_length, error);
+        }
+        if (key != NULL) curl_free(key);
+        if (end == query_length) break;
+        cursor = end + 1U;
+    }
+    return true;
+}
+
+static bool source_url_parse(CURLU **url, const char *normalized,
+                             bool direct, vr_error *error) {
+    char *scheme = NULL;
+    char *host = NULL;
+    char *user = NULL;
+    char *password = NULL;
+    bool allowed;
+    *url = curl_url();
+    if (*url == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to parse YouTube source URL");
+        return false;
+    }
+    if (curl_url_set(*url, CURLUPART_URL, normalized, 0U) != CURLUE_OK ||
+        curl_url_get(*url, CURLUPART_SCHEME, &scheme, 0U) != CURLUE_OK ||
+        curl_url_get(*url, CURLUPART_HOST, &host, 0U) != CURLUE_OK) {
+        curl_free(scheme);
+        curl_free(host);
+        curl_url_cleanup(*url);
+        *url = NULL;
+        return true;
+    }
+    (void)curl_url_get(*url, CURLUPART_USER, &user, 0U);
+    (void)curl_url_get(*url, CURLUPART_PASSWORD, &password, 0U);
+    allowed = strcasecmp(scheme, "https") == 0 &&
+              (strcasecmp(host, "youtube.com") == 0 ||
+               strcasecmp(host, "www.youtube.com") == 0 ||
+               strcasecmp(host, "m.youtube.com") == 0) &&
+              (user == NULL || user[0] == '\0') && password == NULL;
+    curl_free(scheme);
+    curl_free(host);
+    curl_free(user);
+    curl_free(password);
+    if (!allowed) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     direct ? "source_url must use the YouTube HTTPS website"
+                            : "source_url must point to YouTube HTTPS");
+        curl_url_cleanup(*url);
+        *url = NULL;
+        return false;
+    }
+    return true;
+}
+
+static bool youtube_video_id_valid(const char *identifier, size_t length) {
+    size_t index;
+    if (identifier == NULL || length != 11U) return false;
+    for (index = 0U; index < length; ++index) {
+        const unsigned char byte = (unsigned char)identifier[index];
+        if (!((byte >= (unsigned char)'a' && byte <= (unsigned char)'z') ||
+              (byte >= (unsigned char)'A' && byte <= (unsigned char)'Z') ||
+              (byte >= (unsigned char)'0' && byte <= (unsigned char)'9') ||
+              byte == (unsigned char)'_' || byte == (unsigned char)'-')) return false;
+    }
+    return true;
+}
+
+static bool youtube_video_id_from_url(const char *raw, char output[12],
+                                      vr_error *error) {
+    CURLU *url = NULL;
+    char *scheme = NULL;
+    char *host = NULL;
+    char *user = NULL;
+    char *password = NULL;
+    char *path = NULL;
+    char *query_text = NULL;
+    char *identifier = NULL;
+    size_t identifier_length = 0U;
+    const char *cursor;
+    const char *first_end;
+    bool accepted_host;
+    bool identifier_from_curl = false;
+    bool succeeded = false;
+    if (!vr_curl_runtime_init(error)) return false;
+    url = curl_url();
+    if (url == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to parse YouTube URL");
+        goto done;
+    }
+    if (curl_url_set(url, CURLUPART_URL, raw, 0U) != CURLUE_OK ||
+        curl_url_get(url, CURLUPART_SCHEME, &scheme, 0U) != CURLUE_OK ||
+        curl_url_get(url, CURLUPART_HOST, &host, 0U) != CURLUE_OK) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid URL");
+        goto done;
+    }
+    (void)curl_url_get(url, CURLUPART_USER, &user, 0U);
+    (void)curl_url_get(url, CURLUPART_PASSWORD, &password, 0U);
+    if (strcasecmp(scheme, "http") != 0 && strcasecmp(scheme, "https") != 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "source must use HTTP(S)");
+        goto done;
+    }
+    accepted_host = strcasecmp(host, "youtube.com") == 0 ||
+                    strcasecmp(host, "www.youtube.com") == 0 ||
+                    strcasecmp(host, "m.youtube.com") == 0 ||
+                    strcasecmp(host, "music.youtube.com") == 0 ||
+                    strcasecmp(host, "youtu.be") == 0 ||
+                    strcasecmp(host, "www.youtu.be") == 0;
+    if (!accepted_host) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "only YouTube video sources are accepted");
+        goto done;
+    }
+    if ((user != NULL && user[0] != '\0') || password != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "credentials in URL are not supported");
+        goto done;
+    }
+    if (curl_url_get(url, CURLUPART_PATH, &path, 0U) != CURLUE_OK) path = strdup("");
+    if (path == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to read YouTube URL path");
+        goto done;
+    }
+    cursor = path;
+    if (*cursor == '/') ++cursor;
+    first_end = cursor;
+    while (*first_end != '\0' && *first_end != '/') ++first_end;
+    if (strcasecmp(host, "youtu.be") == 0 ||
+        strcasecmp(host, "www.youtu.be") == 0) {
+        identifier_length = (size_t)(first_end - cursor);
+        identifier = strndup(cursor, identifier_length);
+    } else if ((size_t)(first_end - cursor) == strlen("watch") &&
+               memcmp(cursor, "watch", strlen("watch")) == 0) {
+        if (curl_url_get(url, CURLUPART_QUERY, &query_text, 0U) == CURLUE_OK &&
+            !query_parameter(query_text, "v", &identifier,
+                             &identifier_length, error)) goto done;
+        identifier_from_curl = identifier != NULL;
+    } else if (((size_t)(first_end - cursor) == strlen("shorts") &&
+                memcmp(cursor, "shorts", strlen("shorts")) == 0) ||
+               ((size_t)(first_end - cursor) == strlen("live") &&
+                memcmp(cursor, "live", strlen("live")) == 0) ||
+               ((size_t)(first_end - cursor) == strlen("embed") &&
+                memcmp(cursor, "embed", strlen("embed")) == 0)) {
+        cursor = *first_end == '/' ? first_end + 1 : first_end;
+        first_end = cursor;
+        while (*first_end != '\0' && *first_end != '/') ++first_end;
+        identifier_length = (size_t)(first_end - cursor);
+        identifier = strndup(cursor, identifier_length);
+    }
+    if (identifier == NULL || !youtube_video_id_valid(identifier, identifier_length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "URL is not a single YouTube video with a valid video ID");
+        goto done;
+    }
+    memcpy(output, identifier, 11U);
+    output[11] = '\0';
+    succeeded = true;
+done:
+    free(scheme);
+    free(host);
+    free(user);
+    free(password);
+    free(path);
+    free(query_text);
+    if (identifier != NULL) {
+        if (identifier_from_curl) curl_free(identifier);
+        else free(identifier);
+    }
+    curl_url_cleanup(url);
+    return succeeded;
+}
+
+static bool verify_ingest_proof(const char *text, size_t length,
+                                char **proof, vr_error *error) {
+    CURLU *url = NULL;
+    char *trimmed = NULL;
+    char *scheme = NULL;
+    char *host = NULL;
+    char *user = NULL;
+    char *password = NULL;
+    char *copy = NULL;
+    bool succeeded = false;
+    *proof = NULL;
+    if (length > 2048U) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "proof URL too long");
+        return false;
+    }
+    if (memchr(text, '\0', length) != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "proof URL must be HTTP(S) without credentials");
+        return false;
+    }
+    if (!trimmed_copy(text, length, SIZE_MAX, &trimmed, error)) return false;
+    if (trimmed == NULL) return true;
+    free(trimmed);
+    if (!vr_curl_runtime_init(error)) return false;
+    url = curl_url();
+    if (url == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to parse proof URL");
+        goto done;
+    }
+    if (curl_url_set(url, CURLUPART_URL, text, 0U) != CURLUE_OK ||
+        curl_url_get(url, CURLUPART_SCHEME, &scheme, 0U) != CURLUE_OK ||
+        curl_url_get(url, CURLUPART_HOST, &host, 0U) != CURLUE_OK) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        goto done;
+    }
+    (void)curl_url_get(url, CURLUPART_USER, &user, 0U);
+    (void)curl_url_get(url, CURLUPART_PASSWORD, &password, 0U);
+    if ((strcasecmp(scheme, "http") != 0 && strcasecmp(scheme, "https") != 0) ||
+        (user != NULL && user[0] != '\0') || password != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "proof URL must be HTTP(S) without credentials");
+        goto done;
+    }
+    copy = malloc(length + 1U);
+    if (copy == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy proof URL");
+        goto done;
+    }
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    *proof = copy;
+    copy = NULL;
+    succeeded = true;
+done:
+    free(copy);
+    free(scheme);
+    free(host);
+    free(user);
+    free(password);
+    curl_url_cleanup(url);
+    return succeeded;
+}
+
+static bool normalize_direct_source_url(const char *raw, char **normalized,
+                                        vr_error *error) {
+    const char *prefix = NULL;
+    size_t prefix_length;
+    size_t raw_length;
+    char *result;
+    *normalized = NULL;
+    if (raw[0] == '@') prefix = "https://www.youtube.com/";
+    else if (starts_with(raw, "youtube.com/") ||
+             starts_with(raw, "www.youtube.com/") ||
+             starts_with(raw, "m.youtube.com/")) prefix = "https://";
+    prefix_length = prefix == NULL ? 0U : strlen(prefix);
+    raw_length = strlen(raw);
+    if (raw_length > SIZE_MAX - prefix_length - 1U) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "YouTube source URL is too large");
+        return false;
+    }
+    result = malloc(prefix_length + raw_length + 1U);
+    if (result == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to normalize YouTube source URL");
+        return false;
+    }
+    if (prefix != NULL) memcpy(result, prefix, prefix_length);
+    memcpy(result + prefix_length, raw, raw_length + 1U);
+    *normalized = result;
+    return true;
+}
+
+static bool normalize_resolver_source_url(const char *raw, char **normalized,
+                                          vr_error *error) {
+    const char *prefix = NULL;
+    size_t prefix_length;
+    size_t raw_length;
+    char *result;
+    *normalized = NULL;
+    if (raw[0] == '@') prefix = "https://www.youtube.com/";
+    else if (starts_with(raw, "youtube.com/")) prefix = "https://";
+    prefix_length = prefix == NULL ? 0U : strlen(prefix);
+    raw_length = strlen(raw);
+    if (raw_length > SIZE_MAX - prefix_length - 1U) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "YouTube source URL is too large");
+        return false;
+    }
+    result = malloc(prefix_length + raw_length + 1U);
+    if (result == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to normalize YouTube source URL");
+        return false;
+    }
+    if (prefix != NULL) memcpy(result, prefix, prefix_length);
+    memcpy(result + prefix_length, raw, raw_length + 1U);
+    *normalized = result;
+    return true;
+}
+
+static bool direct_source(const char *raw, vr_resolved_source *resolved,
+                          bool *found, vr_error *error) {
+    CURLU *url = NULL;
+    char *normalized = NULL;
+    char *query = NULL;
+    char *path = NULL;
+    char *identifier = NULL;
+    size_t identifier_length = 0U;
+    size_t raw_length = strlen(raw);
+    *found = false;
+    if (source_id_valid("channel", raw, raw_length)) {
+        memcpy(resolved->kind, "channel", sizeof("channel"));
+        memcpy(resolved->id, raw, raw_length + 1U);
+        *found = true;
+        return true;
+    }
+    if (source_id_valid("playlist", raw, raw_length)) {
+        memcpy(resolved->kind, "playlist", sizeof("playlist"));
+        memcpy(resolved->id, raw, raw_length + 1U);
+        *found = true;
+        return true;
+    }
+    if (!normalize_direct_source_url(raw, &normalized, error)) return false;
+    if (!vr_curl_runtime_init(error)) {
+        free(normalized);
+        return false;
+    }
+    if (!source_url_parse(&url, normalized, true, error)) {
+        free(normalized);
+        return false;
+    }
+    free(normalized);
+    if (url == NULL) return true;
+    if (curl_url_get(url, CURLUPART_QUERY, &query, 0U) == CURLUE_OK && query != NULL) {
+        if (!query_parameter(query, "list", &identifier, &identifier_length, error)) goto fail;
+        if (identifier != NULL && source_id_valid("playlist", identifier, identifier_length)) {
+            memcpy(resolved->kind, "playlist", sizeof("playlist"));
+            memcpy(resolved->id, identifier, identifier_length);
+            resolved->id[identifier_length] = '\0';
+            *found = true;
+            goto done;
+        }
+        curl_free(identifier);
+        identifier = NULL;
+        if (!query_parameter(query, "channel_id", &identifier,
+                             &identifier_length, error)) goto fail;
+        if (identifier != NULL && source_id_valid("channel", identifier, identifier_length)) {
+            memcpy(resolved->kind, "channel", sizeof("channel"));
+            memcpy(resolved->id, identifier, identifier_length);
+            resolved->id[identifier_length] = '\0';
+            *found = true;
+            goto done;
+        }
+    }
+    if (curl_url_get(url, CURLUPART_PATH, &path, 0U) == CURLUE_OK && path != NULL) {
+        const char *first = path;
+        const char *second;
+        const char *end;
+        if (*first == '/') ++first;
+        second = strchr(first, '/');
+        if (second != NULL && (size_t)(second - first) == strlen("channel") &&
+            memcmp(first, "channel", strlen("channel")) == 0) {
+            const size_t id_start = (size_t)(second - path) + 1U;
+            end = strchr(path + id_start, '/');
+            identifier_length = end == NULL ? strlen(path + id_start)
+                                              : (size_t)(end - (path + id_start));
+            if (source_id_valid("channel", path + id_start, identifier_length)) {
+                memcpy(resolved->kind, "channel", sizeof("channel"));
+                memcpy(resolved->id, path + id_start, identifier_length);
+                resolved->id[identifier_length] = '\0';
+                *found = true;
+            }
+        }
+    }
+done:
+    curl_free(identifier);
+    curl_free(query);
+    curl_free(path);
+    curl_url_cleanup(url);
+    return true;
+fail:
+    curl_free(identifier);
+    curl_free(query);
+    curl_free(path);
+    curl_url_cleanup(url);
+    return false;
+}
+
+static bool append_extractor_group(const vr_json_document *document,
+                                   const char *extractor, size_t extractor_length,
+                                   vr_json_value options, bool has_options,
+                                   bool compatibility, vr_source_args *arguments,
+                                   vr_error *error) {
+    vr_source_buffer fields = {0};
+    vr_source_buffer argument = {0};
+    size_t option_count = 0U;
+    size_t option_index;
+    bool is_youtube = extractor_length == strlen("youtube") &&
+                      memcmp(extractor, "youtube", strlen("youtube")) == 0;
+    bool succeeded = false;
+    if (!has_options || !vr_json_value_is_object(document, options)) {
+        if (!(compatibility && is_youtube)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "extractor arguments must be objects");
+            goto done;
+        }
+    } else {
+        option_count = vr_json_value_size(document, options);
+        for (option_index = 0U; option_index < option_count; ++option_index) {
+            const char *key = NULL;
+            size_t key_length = 0U;
+            vr_json_value list;
+            size_t item_count;
+            size_t item_index;
+            if (!vr_json_object_entry_at(document, options, option_index,
+                                         &key, &key_length, &list)) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "extractor arguments must be objects");
+                goto done;
+            }
+            if (compatibility && is_youtube && key_length == strlen("player_client") &&
+                memcmp(key, "player_client", key_length) == 0) continue;
+            if (!vr_json_value_is_array(document, list)) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "extractor argument values must be lists");
+                goto done;
+            }
+            if (fields.length != 0U && !source_buffer_append_cstr(&fields, ";", error))
+                goto done;
+            if (!source_buffer_append(&fields, key, key_length, error) ||
+                !source_buffer_append_cstr(&fields, "=", error)) goto done;
+            item_count = vr_json_value_size(document, list);
+            for (item_index = 0U; item_index < item_count; ++item_index) {
+                vr_json_value item = vr_json_array_get_value(document, list, item_index);
+                const char *text = NULL;
+                size_t text_length = 0U;
+                if (!vr_json_value_is_string(document, item, &text, &text_length)) {
+                    vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                                 "extractor argument must be a string");
+                    goto done;
+                }
+                if (item_index != 0U && !source_buffer_append_cstr(&fields, ",", error))
+                    goto done;
+                if (!source_buffer_append(&fields, text, text_length, error)) goto done;
+            }
+        }
+    }
+    if (compatibility && is_youtube) {
+        if (fields.length != 0U && !source_buffer_append_cstr(&fields, ";", error)) goto done;
+        if (!source_buffer_append_cstr(&fields,
+                                       "player_client=default,web_embedded", error)) goto done;
+    }
+    if (fields.length == 0U) {
+        succeeded = true;
+        goto done;
+    }
+    if (!source_buffer_append(&argument, extractor, extractor_length, error) ||
+        !source_buffer_append_cstr(&argument, ":", error) ||
+        !source_buffer_append(&argument, fields.data, fields.length, error) ||
+        !source_args_add_cstr(arguments, "--extractor-args", error) ||
+        !source_args_add(arguments, argument.data, argument.length, error)) goto done;
+    succeeded = true;
+done:
+    source_buffer_clear(&fields);
+    source_buffer_clear(&argument);
+    return succeeded;
+}
+
+static bool build_extractor_args(bool compatibility, vr_source_args *arguments,
+                                 vr_error *error) {
+    const char *raw = getenv("YOUTUBE_EXTRACTOR_ARGS_JSON");
+    vr_json_document *document = NULL;
+    vr_json_value root;
+    size_t length = raw == NULL ? 0U : strlen(raw);
+    size_t entry_count;
+    size_t entry_index;
+    bool youtube_found = false;
+    bool succeeded = false;
+    if (length == 0U) {
+        if (compatibility)
+            return append_extractor_group(NULL, "youtube", strlen("youtube"),
+                                          NULL, false, true, arguments, error);
+        return true;
+    }
+    if (!vr_json_parse(raw, length, VR_YOUTUBE_SOURCES_JSON_LIMIT,
+                       &document, error)) return false;
+    if (!vr_json_root_is_object(document)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "YOUTUBE_EXTRACTOR_ARGS_JSON must be a JSON object");
+        goto done;
+    }
+    root = vr_json_root_value(document);
+    entry_count = vr_json_value_size(document, root);
+    for (entry_index = 0U; entry_index < entry_count; ++entry_index) {
+        const char *extractor = NULL;
+        size_t extractor_length = 0U;
+        vr_json_value options;
+        bool is_youtube;
+        if (!vr_json_object_entry_at(document, root, entry_index,
+                                     &extractor, &extractor_length, &options)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "YOUTUBE_EXTRACTOR_ARGS_JSON must be a JSON object");
+            goto done;
+        }
+        is_youtube = extractor_length == strlen("youtube") &&
+                     memcmp(extractor, "youtube", strlen("youtube")) == 0;
+        if (is_youtube) youtube_found = true;
+        if (!append_extractor_group(document, extractor, extractor_length,
+                                    options, true, compatibility && is_youtube,
+                                    arguments, error)) goto done;
+    }
+    if (compatibility && !youtube_found &&
+        !append_extractor_group(document, "youtube", strlen("youtube"),
+                                NULL, false, true, arguments, error)) goto done;
+    succeeded = true;
+done:
+    vr_json_document_free(document);
+    return succeeded;
+}
+
+static bool add_transport_args(vr_source_args *arguments, vr_error *error) {
+    static const char default_user_agent[] =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+    const char *user_agent = getenv("YOUTUBE_USER_AGENT");
+    const char *raw_timeout = getenv("YTDLP_SOCKET_TIMEOUT_SECONDS");
+    double timeout_value = 20.0;
+    char timeout_text[64];
+    char *end = NULL;
+    if (user_agent == NULL) user_agent = default_user_agent;
+    if (!source_args_add_cstr(arguments, "--retries", error) ||
+        !source_args_add_cstr(arguments, "3", error) ||
+        !source_args_add_cstr(arguments, "--fragment-retries", error) ||
+        !source_args_add_cstr(arguments, "3", error) ||
+        !source_args_add_cstr(arguments, "--user-agent", error) ||
+        !source_args_add_cstr(arguments, user_agent, error)) return false;
+    if (raw_timeout != NULL) {
+        const double parsed = strtod(raw_timeout, &end);
+        while (end != NULL && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) ++end;
+        if (end != raw_timeout && end != NULL && *end == '\0' &&
+            isfinite(parsed) && parsed > 0.0) timeout_value = parsed;
+    }
+    (void)snprintf(timeout_text, sizeof(timeout_text), "%.15g", timeout_value);
+    return source_args_add_cstr(arguments, "--socket-timeout", error) &&
+           source_args_add_cstr(arguments, timeout_text, error);
+}
+
+static double monotonic_seconds(void) {
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0.0;
+    return (double)value.tv_sec + (double)value.tv_nsec / 1000000000.0;
+}
+
+static bool append_capture(vr_source_buffer *output, const char *data,
+                           size_t length, size_t output_limit, bool *too_large) {
+    size_t capacity;
+    char *resized;
+    if (length > output_limit - output->length) {
+        *too_large = true;
+        return false;
+    }
+    if (output->length + length > output->capacity) {
+        capacity = output->capacity == 0U ? 4096U : output->capacity;
+        while (capacity < output->length + length) capacity *= 2U;
+        if (capacity > output_limit) capacity = output_limit;
+        resized = realloc(output->data, capacity + 1U);
+        if (resized == NULL) return false;
+        output->data = resized;
+        output->capacity = capacity;
+    }
+    memcpy(output->data + output->length, data, length);
+    output->length += length;
+    output->data[output->length] = '\0';
+    return true;
+}
+
+static bool run_source_process(vr_source_args *arguments, size_t output_limit,
+                               double timeout_seconds, const char *timeout_message,
+                               vr_error_code size_code, const char *size_message,
+                               char **output,
+                               size_t *output_length, int *exit_code,
+                               vr_error *error) {
+    posix_spawn_file_actions_t actions;
+    int output_pipe[2] = {-1, -1};
+    int spawn_error;
+    int child_status = 0;
+    int flags;
+    pid_t child;
+    bool actions_initialized = false;
+    bool child_done = false;
+    bool pipe_done = false;
+    bool timed_out = false;
+    bool too_large = false;
+    bool capture_failed = false;
+    vr_source_buffer captured = {0};
+    const double deadline = monotonic_seconds() + timeout_seconds;
+    *output = NULL;
+    *output_length = 0U;
+    *exit_code = -1;
+    if (pipe(output_pipe) != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
+        return false;
+    }
+    flags = fcntl(output_pipe[0], F_GETFL, 0);
+    if (flags < 0 || fcntl(output_pipe[0], F_SETFL, flags | O_NONBLOCK) < 0 ||
+        posix_spawn_file_actions_init(&actions) != 0) {
+        close(output_pipe[0]);
+        close(output_pipe[1]);
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
+        return false;
+    }
+    actions_initialized = true;
+    spawn_error = posix_spawn_file_actions_adddup2(&actions, output_pipe[1], STDOUT_FILENO);
+    if (spawn_error == 0)
+        spawn_error = posix_spawn_file_actions_addclose(&actions, output_pipe[0]);
+    if (spawn_error == 0)
+        spawn_error = posix_spawn_file_actions_addclose(&actions, output_pipe[1]);
+    if (spawn_error == 0)
+        spawn_error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO,
+                                                       "/dev/null", O_RDONLY, 0);
+    if (spawn_error == 0)
+        spawn_error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
+                                                       "/dev/null", O_WRONLY, 0);
+    if (spawn_error != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(output_pipe[0]);
+        close(output_pipe[1]);
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
+        return false;
+    }
+    spawn_error = posix_spawnp(&child, arguments->items[0], &actions, NULL,
+                               arguments->items, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    actions_initialized = false;
+    close(output_pipe[1]);
+    output_pipe[1] = -1;
+    if (spawn_error != 0) {
+        close(output_pipe[0]);
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
+        return false;
+    }
+    while (!(child_done && pipe_done)) {
+        char chunk[8192];
+        ssize_t bytes_read;
+        while (!pipe_done) {
+            bytes_read = read(output_pipe[0], chunk, sizeof(chunk));
+            if (bytes_read > 0) {
+                if (!append_capture(&captured, chunk, (size_t)bytes_read,
+                                    output_limit, &too_large)) {
+                    if (!too_large) capture_failed = true;
+                    break;
+                }
+            } else if (bytes_read == 0) {
+                pipe_done = true;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else {
+                capture_failed = true;
+                break;
+            }
+        }
+        if (too_large || capture_failed) break;
+        if (!child_done) {
+            pid_t waited = waitpid(child, &child_status, WNOHANG);
+            if (waited == child) child_done = true;
+            else if (waited < 0 && errno != EINTR) {
+                capture_failed = true;
+                break;
+            }
+        }
+        if (child_done && pipe_done) break;
+        if (monotonic_seconds() >= deadline) {
+            timed_out = true;
+            break;
+        }
+        {
+            struct pollfd descriptor;
+            descriptor.fd = output_pipe[0];
+            descriptor.events = POLLIN | POLLHUP;
+            descriptor.revents = 0;
+            if (poll(&descriptor, 1U, 100) < 0 && errno != EINTR) {
+                capture_failed = true;
+                break;
+            }
+        }
+    }
+    if (timed_out || too_large || capture_failed) {
+        (void)kill(child, SIGKILL);
+        while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+        child_done = true;
+    } else if (!child_done) {
+        while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+        child_done = true;
+    }
+    close(output_pipe[0]);
+    if (actions_initialized) posix_spawn_file_actions_destroy(&actions);
+    if (timed_out) {
+        source_buffer_clear(&captured);
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "%s", timeout_message);
+        return false;
+    }
+    if (too_large) {
+        source_buffer_clear(&captured);
+        vr_error_set(error, size_code, "%s", size_message);
+        return false;
+    }
+    if (capture_failed || !WIFEXITED(child_status)) {
+        source_buffer_clear(&captured);
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to read YouTube source resolver output");
+        return false;
+    }
+    *exit_code = WEXITSTATUS(child_status);
+    *output = captured.data == NULL ? strdup("") : captured.data;
+    *output_length = captured.length;
+    if (*output == NULL) {
+        source_buffer_clear(&captured);
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                     "unable to allocate YouTube source resolver output");
+        return false;
+    }
+    captured.data = NULL;
+    return true;
+}
+
+static bool ensure_private_cookie_directory(const vr_config *config,
+                                            char **directory,
+                                            vr_error *error) {
+    struct stat status;
+    size_t root_length;
+    char *path;
+    int length;
+    *directory = NULL;
+    if (config->storage_root == NULL || config->storage_root[0] == '\0') {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "secure cookies require a configured storage root");
+        return false;
+    }
+    root_length = strlen(config->storage_root);
+    if (root_length > SIZE_MAX - sizeof("/.videoroll-private")) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "YouTube cookie directory path is too long");
+        return false;
+    }
+    path = malloc(root_length + sizeof("/.videoroll-private"));
+    if (path == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate YouTube cookie directory");
+        return false;
+    }
+    length = snprintf(path, root_length + sizeof("/.videoroll-private"),
+                      "%s/.videoroll-private", config->storage_root);
+    if (length < 0 || (size_t)length >= root_length + sizeof("/.videoroll-private")) {
+        free(path);
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "YouTube cookie directory path is too long");
+        return false;
+    }
+    if (lstat(path, &status) != 0) {
+        if (errno != ENOENT || (mkdir(path, 0700) != 0 && errno != EEXIST)) {
+            free(path);
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "unable to create secure YouTube cookie directory");
+            return false;
+        }
+        if (lstat(path, &status) != 0) {
+            free(path);
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "unable to inspect secure YouTube cookie directory");
+            return false;
+        }
+    }
+    if (!S_ISDIR(status.st_mode) || S_ISLNK(status.st_mode) ||
+        (status.st_mode & 077U) != 0U) {
+        free(path);
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "YouTube cookie directory must be private and must not be a symlink");
+        return false;
+    }
+    *directory = path;
+    return true;
+}
+
+static bool write_temporary_cookie_file(const vr_config *config,
+                                        const char *cookies, size_t cookies_length,
+                                        char **path, vr_error *error) {
+    char *directory = NULL;
+    char *template = NULL;
+    size_t directory_length;
+    int descriptor = -1;
+    size_t written = 0U;
+    bool succeeded = false;
+    *path = NULL;
+    if (!ensure_private_cookie_directory(config, &directory, error)) return false;
+    directory_length = strlen(directory);
+    if (directory_length > SIZE_MAX - sizeof("/yt-source-XXXXXX")) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "YouTube cookie path is too long");
+        goto done;
+    }
+    template = malloc(directory_length + sizeof("/yt-source-XXXXXX"));
+    if (template == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate YouTube cookie path");
+        goto done;
+    }
+    (void)snprintf(template, directory_length + sizeof("/yt-source-XXXXXX"),
+                   "%s/yt-source-XXXXXX", directory);
+    descriptor = mkstemp(template);
+    if (descriptor < 0 || fchmod(descriptor, 0600) != 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "unable to create secure YouTube cookie file");
+        goto done;
+    }
+    while (written < cookies_length) {
+        ssize_t amount = write(descriptor, cookies + written, cookies_length - written);
+        if (amount > 0) written += (size_t)amount;
+        else if (amount < 0 && errno == EINTR) continue;
+        else {
+            vr_error_set(error, VR_ERROR_INTERNAL, "unable to write temporary YouTube cookie file");
+            goto done;
+        }
+    }
+    if (fsync(descriptor) != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to sync temporary YouTube cookie file");
+        goto done;
+    }
+    if (close(descriptor) != 0) {
+        descriptor = -1;
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to close temporary YouTube cookie file");
+        goto done;
+    }
+    descriptor = -1;
+    *path = template;
+    template = NULL;
+    succeeded = true;
+done:
+    if (descriptor >= 0) close(descriptor);
+    if (template != NULL) {
+        (void)unlink(template);
+        free(template);
+    }
+    free(directory);
+    return succeeded;
+}
+
+static bool is_regular_file(const char *path) {
+    struct stat status;
+    return path != NULL && stat(path, &status) == 0 && S_ISREG(status.st_mode);
+}
+
+static bool resolver_cookie_path(const vr_config *config, bool cookies_enabled,
+                                 const char *cookies, size_t cookies_length,
+                                 char **cookie_path, char **temporary_path,
+                                 vr_error *error) {
+    *cookie_path = NULL;
+    *temporary_path = NULL;
+    if (config->youtube_cookie_file != NULL &&
+        (!cookies_enabled || is_regular_file(config->youtube_cookie_file))) {
+        *cookie_path = strdup(config->youtube_cookie_file);
+        if (*cookie_path == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "unable to copy configured YouTube cookie path");
+            return false;
+        }
+        return true;
+    }
+    if (cookies_enabled && cookies != NULL && cookies_length != 0U) {
+        if (!write_temporary_cookie_file(config, cookies, cookies_length,
+                                         temporary_path, error)) return false;
+        *cookie_path = strdup(*temporary_path);
+        if (*cookie_path == NULL) {
+            (void)unlink(*temporary_path);
+            free(*temporary_path);
+            *temporary_path = NULL;
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "unable to copy temporary YouTube cookie path");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool run_ytdlp_resolver(const vr_config *config, const char *url,
+                               const char *proxy, const char *cookie_path,
+                               bool compatibility, char **output,
+                               size_t *output_length, vr_error *error) {
+    vr_source_args arguments = {0};
+    int exit_code = -1;
+    bool succeeded = false;
+    const char *binary = config->download_binary == NULL
+        ? "yt-dlp" : config->download_binary;
+    if (!source_args_add_cstr(&arguments, binary, error) ||
+        !source_args_add_cstr(&arguments, "--ignore-config", error) ||
+        !source_args_add_cstr(&arguments, "--skip-download", error) ||
+        !source_args_add_cstr(&arguments, "--flat-playlist", error) ||
+        !source_args_add_cstr(&arguments, "--dump-single-json", error) ||
+        !source_args_add_cstr(&arguments, "--playlist-end", error) ||
+        !source_args_add_cstr(&arguments, "1", error) ||
+        !source_args_add_cstr(&arguments, "--no-warnings", error)) goto done;
+    if (proxy != NULL && proxy[0] != '\0' &&
+        (!source_args_add_cstr(&arguments, "--proxy", error) ||
+         !source_args_add_cstr(&arguments, proxy, error))) goto done;
+    if (cookie_path != NULL && cookie_path[0] != '\0' &&
+        (!source_args_add_cstr(&arguments, "--cookies", error) ||
+         !source_args_add_cstr(&arguments, cookie_path, error))) goto done;
+    if (!add_transport_args(&arguments, error) ||
+        !build_extractor_args(compatibility, &arguments, error) ||
+        !source_args_add_cstr(&arguments, "--", error) ||
+        !source_args_add_cstr(&arguments, url, error)) goto done;
+    if (!run_source_process(&arguments, VR_YOUTUBE_RESOLVER_OUTPUT_LIMIT,
+                            VR_YOUTUBE_RESOLVER_TIMEOUT_SECONDS,
+                            "YouTube source resolution timed out",
+                            VR_ERROR_INVALID_ARGUMENT,
+                            "failed to resolve YouTube channel/playlist",
+                            output, output_length, &exit_code, error)) goto done;
+    if (exit_code != 0 || *output_length > VR_YOUTUBE_RESOLVER_OUTPUT_LIMIT) {
+        free(*output);
+        *output = NULL;
+        *output_length = 0U;
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "failed to resolve YouTube channel/playlist");
+        goto done;
+    }
+    succeeded = true;
+done:
+    source_args_clear(&arguments);
+    return succeeded;
+}
+
+static bool metadata_string(const vr_json_document *document, const char *key,
+                            const char **value, size_t *length) {
+    return vr_json_object_string(document, key, value, length);
+}
+
+static bool resolve_alias(const vr_config *config, vr_db_pool *database,
+                          const char *raw, vr_resolved_source *resolved,
+                          vr_error *error) {
+    char *normalized = NULL;
+    char *cookies = NULL;
+    size_t cookies_length = 0U;
+    char *proxy = NULL;
+    size_t proxy_length = 0U;
+    char *cookie_path = NULL;
+    char *temporary_cookie_path = NULL;
+    char *output = NULL;
+    size_t output_length = 0U;
+    bool cookies_enabled = false;
+    bool compatibility = false;
+    bool succeeded = false;
+    vr_json_document *metadata = NULL;
+    const char *type = NULL;
+    size_t type_length = 0U;
+    const char *playlist_id = NULL;
+    size_t playlist_id_length = 0U;
+    const char *identifier = NULL;
+    size_t identifier_length = 0U;
+    const char *channel_id = NULL;
+    size_t channel_id_length = 0U;
+    const char *title = NULL;
+    size_t title_length = 0U;
+    bool playlist_is_playlist;
+    CURLU *parsed_url = NULL;
+    if (!normalize_resolver_source_url(raw, &normalized, error) ||
+        !vr_curl_runtime_init(error)) goto done;
+    if (!source_url_parse(&parsed_url, normalized, false, error)) goto done;
+    if (parsed_url == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "source_url must be a YouTube channel, playlist or @handle");
+        goto done;
+    }
+    curl_url_cleanup(parsed_url);
+    parsed_url = NULL;
+    if (!vr_settings_youtube_runtime_input_json(config, database,
+                                                &cookies, &cookies_length,
+                                                &proxy, &proxy_length,
+                                                &cookies_enabled, &compatibility,
+                                                error)) goto done;
+    (void)proxy_length;
+    if (!resolver_cookie_path(config, cookies_enabled, cookies, cookies_length,
+                              &cookie_path, &temporary_cookie_path, error)) goto done;
+    if (!run_ytdlp_resolver(config, normalized, proxy, cookie_path,
+                            compatibility, &output, &output_length, error)) goto done;
+    if (!vr_json_parse(output, output_length, VR_YOUTUBE_RESOLVER_OUTPUT_LIMIT,
+                       &metadata, error)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid yt-dlp source metadata");
+        goto done;
+    }
+    (void)metadata_string(metadata, "playlist_id", &playlist_id, &playlist_id_length);
+    (void)metadata_string(metadata, "_type", &type, &type_length);
+    playlist_is_playlist = type != NULL && type_length == strlen("playlist") &&
+                           memcmp(type, "playlist", type_length) == 0;
+    if (playlist_id == NULL && playlist_is_playlist) {
+        (void)metadata_string(metadata, "id", &playlist_id, &playlist_id_length);
+    }
+    (void)metadata_string(metadata, "channel_id", &channel_id, &channel_id_length);
+    (void)metadata_string(metadata, "id", &identifier, &identifier_length);
+    if (source_id_valid("playlist", playlist_id, playlist_id_length)) {
+        memcpy(resolved->kind, "playlist", sizeof("playlist"));
+        memcpy(resolved->id, playlist_id, playlist_id_length);
+        resolved->id[playlist_id_length] = '\0';
+    } else {
+        if (channel_id == NULL) {
+            channel_id = identifier;
+            channel_id_length = identifier_length;
+        }
+        if (!source_id_valid("channel", channel_id, channel_id_length)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "cannot resolve YouTube channel/playlist ID");
+            goto done;
+        }
+        memcpy(resolved->kind, "channel", sizeof("channel"));
+        memcpy(resolved->id, channel_id, channel_id_length);
+        resolved->id[channel_id_length] = '\0';
+    }
+    if (vr_json_object_has(metadata, "channel")) {
+        (void)metadata_string(metadata, "channel", &title, &title_length);
+    } else if (vr_json_object_has(metadata, "uploader")) {
+        (void)metadata_string(metadata, "uploader", &title, &title_length);
+    } else {
+        (void)metadata_string(metadata, "title", &title, &title_length);
+    }
+    if (title != NULL && !trimmed_copy(title, title_length, 255U,
+                                       &resolved->title, error)) goto done;
+    succeeded = true;
+done:
+    if (temporary_cookie_path != NULL) (void)unlink(temporary_cookie_path);
+    free(temporary_cookie_path);
+    free(cookie_path);
+    vr_secret_compat_free(cookies, cookies_length);
+    free(proxy);
+    free(normalized);
+    free(output);
+    curl_url_cleanup(parsed_url);
+    vr_json_document_free(metadata);
+    return succeeded;
+}
+
+static uint64_t scan_id_hash(const char *id) {
+    uint64_t value = UINT64_C(1469598103934665603);
+    size_t index;
+    for (index = 0U; index < 11U; ++index) {
+        value ^= (unsigned char)id[index];
+        value *= UINT64_C(1099511628211);
+    }
+    return value;
+}
+
+static bool scan_feed_resize(vr_scan_feed *feed, size_t slot_count,
+                             vr_error *error) {
+    size_t *slots = calloc(slot_count, sizeof(*slots));
+    size_t index;
+    if (slots == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to index YouTube scan feed");
+        return false;
+    }
+    for (index = 0U; index < feed->count; ++index) {
+        size_t slot = (size_t)(scan_id_hash(feed->items[index].id) % slot_count);
+        while (slots[slot] != 0U) slot = (slot + 1U) % slot_count;
+        slots[slot] = index + 1U;
+    }
+    free(feed->slots);
+    feed->slots = slots;
+    feed->slot_count = slot_count;
+    return true;
+}
+
+static bool scan_feed_add(vr_scan_feed *feed, const char *id,
+                          bool has_date, int64_t published_at,
+                          uint32_t published_nanoseconds,
+                          vr_error *error) {
+    size_t slot;
+    size_t capacity;
+    vr_scan_video *resized;
+    if (feed->slot_count == 0U && !scan_feed_resize(feed, 1024U, error)) return false;
+    if ((feed->count + 1U) * 10U >= feed->slot_count * 7U) {
+        if (feed->slot_count > SIZE_MAX / 2U ||
+            !scan_feed_resize(feed, feed->slot_count * 2U, error)) return false;
+    }
+    slot = (size_t)(scan_id_hash(id) % feed->slot_count);
+    while (feed->slots[slot] != 0U) {
+        const vr_scan_video *existing = &feed->items[feed->slots[slot] - 1U];
+        if (memcmp(existing->id, id, 11U) == 0) return true;
+        slot = (slot + 1U) % feed->slot_count;
+    }
+    if (feed->count >= 200000U) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                     "YouTube feed exceeded candidate budget");
+        return false;
+    }
+    if (feed->count == feed->capacity) {
+        capacity = feed->capacity == 0U ? 128U : feed->capacity * 2U;
+        if (capacity > 200000U) capacity = 200000U;
+        if (capacity > SIZE_MAX / sizeof(*resized)) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "YouTube scan feed is too large");
+            return false;
+        }
+        resized = realloc(feed->items, capacity * sizeof(*resized));
+        if (resized == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate YouTube scan feed");
+            return false;
+        }
+        feed->items = resized;
+        feed->capacity = capacity;
+    }
+    memcpy(feed->items[feed->count].id, id, 11U);
+    feed->items[feed->count].id[11] = '\0';
+    feed->items[feed->count].has_published_at = has_date;
+    feed->items[feed->count].published_at = published_at;
+    feed->items[feed->count].published_nanoseconds = published_nanoseconds;
+    feed->items[feed->count].sequence = feed->count;
+    feed->items[feed->count].ingested = false;
+    feed->slots[slot] = feed->count + 1U;
+    ++feed->count;
+    return true;
+}
+
+static bool scan_date_from_yyyymmdd(const char *text, size_t length,
+                                    int64_t *epoch) {
+    struct tm value;
+    struct tm checked;
+    char buffer[9];
+    char *end;
+    time_t parsed;
+    int expected_year;
+    int expected_month;
+    int expected_day;
+    if (length != 8U) return false;
+    memcpy(buffer, text, 8U);
+    buffer[8] = '\0';
+    if (strspn(buffer, "0123456789") != 8U) return false;
+    memset(&value, 0, sizeof(value));
+    end = strptime(buffer, "%Y%m%d", &value);
+    if (end == NULL || *end != '\0') return false;
+    expected_year = value.tm_year;
+    expected_month = value.tm_mon;
+    expected_day = value.tm_mday;
+    value.tm_isdst = 0;
+    parsed = timegm(&value);
+    if (parsed == (time_t)-1 || gmtime_r(&parsed, &checked) == NULL ||
+        checked.tm_year != expected_year || checked.tm_mon != expected_month ||
+        checked.tm_mday != expected_day) return false;
+    *epoch = (int64_t)parsed;
+    return true;
+}
+
+static bool scan_json_date(const vr_json_document *document,
+                           bool *has_date, int64_t *published_at,
+                           uint32_t *published_nanoseconds) {
+    static const char *const timestamp_keys[] = {"timestamp", "release_timestamp"};
+    static const char *const date_keys[] = {"upload_date", "release_date"};
+    size_t index;
+    int64_t value;
+    const char *text;
+    size_t length;
+    *has_date = false;
+    *published_nanoseconds = 0U;
+    for (index = 0U; index < sizeof(timestamp_keys) / sizeof(timestamp_keys[0]); ++index) {
+        if (vr_json_object_i64(document, timestamp_keys[index], &value)) {
+            time_t converted = (time_t)value;
+            struct tm checked;
+            if ((int64_t)converted == value && gmtime_r(&converted, &checked) != NULL) {
+                *has_date = true;
+                *published_at = value;
+                return true;
+            }
+        }
+    }
+    for (index = 0U; index < sizeof(date_keys) / sizeof(date_keys[0]); ++index) {
+        if (vr_json_object_string(document, date_keys[index], &text, &length) &&
+            scan_date_from_yyyymmdd(text, length, published_at)) {
+            *has_date = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+static bool scan_feed_parse_flat(char *output, size_t output_length,
+                                 vr_scan_feed *feed, vr_error *error) {
+    size_t cursor = 0U;
+    while (cursor < output_length) {
+        size_t width = 0U;
+        if (!decode_utf8((const unsigned char *)output + cursor,
+                         output_length - cursor, &width)) {
+            vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                         "yt-dlp returned non-UTF8 metadata");
+            return false;
+        }
+        cursor += width;
+    }
+    cursor = 0U;
+    if (output_length > VR_YOUTUBE_SCAN_OUTPUT_LIMIT) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "YouTube feed exceeded size budget");
+        return false;
+    }
+    while (cursor < output_length) {
+        size_t end = cursor;
+        size_t length;
+        char saved;
+        vr_json_document *document = NULL;
+        const char *id = NULL;
+        size_t id_length = 0U;
+        const char *live = NULL;
+        size_t live_length = 0U;
+        bool has_date;
+        int64_t published_at = 0;
+        uint32_t published_nanoseconds = 0U;
+        vr_error ignored;
+        while (end < output_length && output[end] != '\n') ++end;
+        length = end - cursor;
+        while (length > 0U && output[cursor + length - 1U] == '\r') --length;
+        saved = output[cursor + length];
+        output[cursor + length] = '\0';
+        if (length != 0U && vr_json_parse(output + cursor, length,
+                                           VR_YOUTUBE_SCAN_OUTPUT_LIMIT,
+                                           &document, &ignored) &&
+            vr_json_root_is_object(document) &&
+            vr_json_object_string(document, "id", &id, &id_length) &&
+            id_length == 11U &&
+            (!vr_json_object_string(document, "live_status", &live, &live_length) ||
+             !((live_length == strlen("is_live") && memcmp(live, "is_live", live_length) == 0) ||
+               (live_length == strlen("is_upcoming") && memcmp(live, "is_upcoming", live_length) == 0)))) {
+            size_t index;
+            bool valid = true;
+            for (index = 0U; index < id_length; ++index) {
+                const unsigned char byte = (unsigned char)id[index];
+                if (!((byte >= (unsigned char)'a' && byte <= (unsigned char)'z') ||
+                      (byte >= (unsigned char)'A' && byte <= (unsigned char)'Z') ||
+                      (byte >= (unsigned char)'0' && byte <= (unsigned char)'9') ||
+                      byte == (unsigned char)'_' || byte == (unsigned char)'-')) valid = false;
+            }
+            if (valid && scan_json_date(document, &has_date, &published_at,
+                                        &published_nanoseconds) &&
+                !scan_feed_add(feed, id, has_date, published_at,
+                               published_nanoseconds, error)) {
+                vr_json_document_free(document);
+                output[cursor + length] = saved;
+                return false;
+            }
+        }
+        vr_json_document_free(document);
+        output[cursor + length] = saved;
+        cursor = end < output_length ? end + 1U : end;
+    }
+    return true;
+}
+
+static int scan_video_compare(const void *left_pointer, const void *right_pointer) {
+    const vr_scan_video *left = left_pointer;
+    const vr_scan_video *right = right_pointer;
+    if (left->has_published_at != right->has_published_at)
+        return left->has_published_at ? -1 : 1;
+    if (left->has_published_at && left->published_at != right->published_at)
+        return left->published_at > right->published_at ? -1 : 1;
+    if (left->has_published_at &&
+        left->published_nanoseconds != right->published_nanoseconds)
+        return left->published_nanoseconds > right->published_nanoseconds ? -1 : 1;
+    return left->sequence < right->sequence ? -1 : left->sequence > right->sequence ? 1 : 0;
+}
+
+static void scan_feed_clear(vr_scan_feed *feed) {
+    free(feed->items);
+    free(feed->slots);
+    memset(feed, 0, sizeof(*feed));
+}
+
+static vr_scan_video *scan_feed_find(vr_scan_feed *feed, const char *id) {
+    size_t slot;
+    if (feed->slot_count == 0U) return NULL;
+    slot = (size_t)(scan_id_hash(id) % feed->slot_count);
+    while (feed->slots[slot] != 0U) {
+        vr_scan_video *item = &feed->items[feed->slots[slot] - 1U];
+        if (memcmp(item->id, id, 11U) == 0) return item;
+        slot = (slot + 1U) % feed->slot_count;
+    }
+    return NULL;
+}
+
+static bool scan_run_flat_feed(const vr_config *config, const char *url,
+                               const char *proxy, const char *cookie_path,
+                               bool compatibility, vr_scan_feed *feed,
+                               vr_error *error) {
+    vr_source_args arguments = {0};
+    char *output = NULL;
+    size_t output_length = 0U;
+    int exit_code = -1;
+    const char *binary = config->download_binary == NULL
+        ? "yt-dlp" : config->download_binary;
+    bool succeeded = false;
+    if (!source_args_add_cstr(&arguments, binary, error) ||
+        !source_args_add_cstr(&arguments, "--ignore-config", error) ||
+        !source_args_add_cstr(&arguments, "--flat-playlist", error) ||
+        !source_args_add_cstr(&arguments, "--dump-json", error) ||
+        !source_args_add_cstr(&arguments, "--no-warnings", error) ||
+        !source_args_add_cstr(&arguments, "--no-playlist-reverse", error)) goto done;
+    if (proxy != NULL && proxy[0] != '\0' &&
+        (!source_args_add_cstr(&arguments, "--proxy", error) ||
+         !source_args_add_cstr(&arguments, proxy, error))) goto done;
+    if (cookie_path != NULL && cookie_path[0] != '\0' &&
+        (!source_args_add_cstr(&arguments, "--cookies", error) ||
+         !source_args_add_cstr(&arguments, cookie_path, error))) goto done;
+    if (!add_transport_args(&arguments, error) ||
+        !build_extractor_args(compatibility, &arguments, error) ||
+        !source_args_add_cstr(&arguments, "--", error) ||
+        !source_args_add_cstr(&arguments, url, error) ||
+        !run_source_process(&arguments, VR_YOUTUBE_SCAN_OUTPUT_LIMIT,
+                            VR_YOUTUBE_SCAN_TIMEOUT_SECONDS,
+                            "yt-dlp source scan exceeded 4 minutes",
+                            VR_ERROR_UNAVAILABLE,
+                            "YouTube feed exceeded size budget",
+                            &output, &output_length, &exit_code, error)) goto done;
+    if (exit_code != 0) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                     "yt-dlp source scan returned exit status %d", exit_code);
+        goto done;
+    }
+    succeeded = scan_feed_parse_flat(output, output_length, feed, error);
+done:
+    free(output);
+    source_args_clear(&arguments);
+    return succeeded;
+}
+
+static bool scan_parse_rfc3339(const char *text, size_t length, int64_t *epoch,
+                               uint32_t *nanoseconds) {
+    struct tm value;
+    struct tm checked;
+    size_t cursor = 19U;
+    static const size_t offsets[6] = {0U, 5U, 8U, 11U, 14U, 17U};
+    static const size_t widths[6] = {4U, 2U, 2U, 2U, 2U, 2U};
+    int fields[6] = {0};
+    size_t field;
+    int offset_sign = 0, offset_hour = 0, offset_minute = 0;
+    uint32_t fraction = 0U;
+    size_t fraction_digits = 0U;
+    time_t parsed;
+    if (length < 20U || length >= 128U) return false;
+    if (text[4] != '-' || text[7] != '-' ||
+        (text[10] != 'T' && text[10] != 't') ||
+        text[13] != ':' || text[16] != ':') return false;
+    for (field = 0U; field < 6U; ++field) {
+        size_t index;
+        for (index = 0U; index < widths[field]; ++index) {
+            const char byte = text[offsets[field] + index];
+            if (byte < '0' || byte > '9') return false;
+            fields[field] = fields[field] * 10 + (byte - '0');
+        }
+    }
+    if (cursor < length && text[cursor] == '.') {
+        ++cursor;
+        while (cursor < length && text[cursor] >= '0' && text[cursor] <= '9') {
+            if (fraction_digits < 9U)
+                fraction = fraction * 10U + (uint32_t)(text[cursor] - '0');
+            ++fraction_digits;
+            ++cursor;
+        }
+        if (fraction_digits == 0U) return false;
+        while (fraction_digits < 9U) {
+            fraction *= 10U;
+            ++fraction_digits;
+        }
+    }
+    if (cursor < length && (text[cursor] == 'Z' || text[cursor] == 'z')) {
+        ++cursor;
+    } else if (cursor + 6U == length &&
+               (text[cursor] == '+' || text[cursor] == '-')) {
+        size_t index;
+        offset_sign = text[cursor] == '+' ? 1 : -1;
+        if (text[cursor + 3U] != ':') return false;
+        for (index = 1U; index <= 5U; ++index) {
+            if (index == 3U) continue;
+            if (text[cursor + index] < '0' || text[cursor + index] > '9') return false;
+        }
+        offset_hour = (text[cursor + 1U] - '0') * 10 + (text[cursor + 2U] - '0');
+        offset_minute = (text[cursor + 4U] - '0') * 10 + (text[cursor + 5U] - '0');
+        cursor += 6U;
+        if (offset_hour > 23 || offset_minute > 59) return false;
+    } else {
+        return false;
+    }
+    if (cursor != length || fields[1] < 1 || fields[1] > 12 ||
+        fields[2] < 1 || fields[2] > 31 || fields[3] > 23 ||
+        fields[4] > 59 || fields[5] > 60) return false;
+    memset(&value, 0, sizeof(value));
+    value.tm_year = fields[0] - 1900;
+    value.tm_mon = fields[1] - 1;
+    value.tm_mday = fields[2];
+    value.tm_hour = fields[3];
+    value.tm_min = fields[4];
+    value.tm_sec = fields[5] == 60 ? 59 : fields[5];
+    value.tm_isdst = 0;
+    parsed = timegm(&value);
+    if (gmtime_r(&parsed, &checked) == NULL ||
+        checked.tm_year != fields[0] - 1900 || checked.tm_mon != fields[1] - 1 ||
+        checked.tm_mday != fields[2] || checked.tm_hour != fields[3] ||
+        checked.tm_min != fields[4] || checked.tm_sec != value.tm_sec) return false;
+    *epoch = (int64_t)parsed + (fields[5] == 60 ? 1 : 0) - (int64_t)offset_sign *
+             ((int64_t)offset_hour * 3600 + (int64_t)offset_minute * 60);
+    *nanoseconds = fraction;
+    return true;
+}
+
+static bool scan_xml_tag(const char *start, const char *end, const char *tag,
+                         const char **value, size_t *value_length) {
+    char opening[64];
+    char closing[64];
+    size_t tag_length = strlen(tag);
+    const char *found;
+    const char *finish;
+    if (tag_length + 3U >= sizeof(opening)) return false;
+    (void)snprintf(opening, sizeof(opening), "<%s>", tag);
+    (void)snprintf(closing, sizeof(closing), "</%s>", tag);
+    found = strstr(start, opening);
+    if (found == NULL || found >= end) return false;
+    found += strlen(opening);
+    finish = strstr(found, closing);
+    if (finish == NULL || finish > end) return false;
+    *value = found;
+    *value_length = (size_t)(finish - found);
+    return true;
+}
+
+static size_t scan_rss_write(char *data, size_t size, size_t count, void *context) {
+    vr_source_buffer *buffer = context;
+    size_t length;
+    vr_error ignored;
+    if (size != 0U && count > SIZE_MAX / size) return 0U;
+    length = size * count;
+    return source_buffer_append(buffer, data, length, &ignored) ? length : 0U;
+}
+
+static bool scan_fetch_rss(const char *kind, const char *id, const char *proxy,
+                           vr_scan_feed *feed, vr_error *error) {
+    static const char default_user_agent[] =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+    CURL *client = NULL;
+    vr_source_buffer response = {0};
+    char url[256];
+    char *escaped = NULL;
+    long status = 0L;
+    CURLcode code;
+    const char *parameter = strcmp(kind, "channel") == 0 ? "channel_id" : "playlist_id";
+    const char *user_agent = getenv("YOUTUBE_USER_AGENT");
+    const char *cursor;
+    bool succeeded = false;
+    int url_length;
+    if (!vr_curl_runtime_init(error)) return false;
+    if (user_agent == NULL) user_agent = default_user_agent;
+    escaped = curl_easy_escape(NULL, id, 0);
+    if (escaped == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to encode YouTube RSS source ID");
+        goto done;
+    }
+    url_length = snprintf(url, sizeof(url),
+                          "https://www.youtube.com/feeds/videos.xml?%s=%s",
+                          parameter, escaped);
+    curl_free(escaped);
+    escaped = NULL;
+    if (url_length < 0 || (size_t)url_length >= sizeof(url)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "YouTube RSS URL is too long");
+        goto done;
+    }
+    client = curl_easy_init();
+    if (client == NULL) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to initialize YouTube RSS request");
+        goto done;
+    }
+    (void)curl_easy_setopt(client, CURLOPT_URL, url);
+    (void)curl_easy_setopt(client, CURLOPT_TIMEOUT, 20L);
+    (void)curl_easy_setopt(client, CURLOPT_NOSIGNAL, 1L);
+    (void)curl_easy_setopt(client, CURLOPT_FOLLOWLOCATION, 0L);
+    (void)curl_easy_setopt(client, CURLOPT_USERAGENT, user_agent);
+    (void)curl_easy_setopt(client, CURLOPT_WRITEFUNCTION, scan_rss_write);
+    (void)curl_easy_setopt(client, CURLOPT_WRITEDATA, &response);
+    if (proxy != NULL && proxy[0] != '\0') (void)curl_easy_setopt(client, CURLOPT_PROXY, proxy);
+    code = curl_easy_perform(client);
+    if (code != CURLE_OK) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "YouTube RSS request failed");
+        goto done;
+    }
+    (void)curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &status);
+    if (status < 200L || status >= 300L) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "YouTube RSS request failed with HTTP %ld", status);
+        goto done;
+    }
+    if (response.data == NULL || strstr(response.data, "<feed") == NULL ||
+        strstr(response.data, "</feed>") == NULL) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "YouTube RSS response is not an Atom feed");
+        goto done;
+    }
+    cursor = response.data;
+    while ((cursor = strstr(cursor, "<entry")) != NULL) {
+        const char *entry_end = strstr(cursor, "</entry>");
+        const char *video_id = NULL;
+        const char *published = NULL;
+        size_t video_id_length = 0U;
+        size_t published_length = 0U;
+        int64_t date;
+        uint32_t nanoseconds = 0U;
+        size_t index;
+        bool valid = true;
+        if (entry_end == NULL) break;
+        if (scan_xml_tag(cursor, entry_end, "yt:videoId", &video_id, &video_id_length) &&
+            video_id_length == 11U) {
+            for (index = 0U; index < video_id_length; ++index) {
+                const unsigned char byte = (unsigned char)video_id[index];
+                if (!((byte >= (unsigned char)'a' && byte <= (unsigned char)'z') ||
+                      (byte >= (unsigned char)'A' && byte <= (unsigned char)'Z') ||
+                      (byte >= (unsigned char)'0' && byte <= (unsigned char)'9') ||
+                      byte == (unsigned char)'_' || byte == (unsigned char)'-')) valid = false;
+            }
+            if (valid && scan_xml_tag(cursor, entry_end, "published",
+                                      &published, &published_length)) {
+                while (published_length > 0U && isspace((unsigned char)*published)) {
+                    ++published;
+                    --published_length;
+                }
+                while (published_length > 0U &&
+                       isspace((unsigned char)published[published_length - 1U]))
+                    --published_length;
+                if (!scan_parse_rfc3339(published, published_length, &date,
+                                        &nanoseconds)) {
+                    vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                                 "invalid YouTube RSS published date");
+                    goto done;
+                }
+                if (!scan_feed_add(feed, video_id, true, date, nanoseconds, error))
+                    goto done;
+            }
+        }
+        cursor = entry_end + strlen("</entry>");
+    }
+    succeeded = true;
+done:
+    free(escaped);
+    if (client != NULL) curl_easy_cleanup(client);
+    source_buffer_clear(&response);
+    return succeeded;
+}
+
+static bool query(vr_db_pool *database, const char *sql, int parameter_count,
+                  const char *const parameters[], vr_db_result **result,
+                  vr_error *error) {
+    return vr_db_query_params(database, sql, parameter_count, parameters,
+                              result, error);
+}
+
+static bool copy_json_column(vr_db_result *result, char **json,
+                             size_t *json_length, vr_error *error) {
+    const char *value;
+    size_t length = 0U;
+    char *copy;
+    if (vr_db_result_rows(result) != 1U || vr_db_result_columns(result) < 1U ||
+        vr_db_result_is_null(result, 0U, 0U)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "database returned invalid YouTube source JSON");
+        return false;
+    }
+    value = vr_db_result_value(result, 0U, 0U, &length);
+    if (value == NULL || length > VR_YOUTUBE_SOURCES_JSON_LIMIT || length == SIZE_MAX) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "database returned invalid YouTube source JSON");
+        return false;
+    }
+    copy = malloc(length + 1U);
+    if (copy == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy YouTube source JSON");
+        return false;
+    }
+    memcpy(copy, value, length);
+    copy[length] = '\0';
+    *json = copy;
+    *json_length = length;
+    return true;
+}
+
+static bool copy_result_text(vr_db_result *result, size_t row, size_t column,
+                             char **text, vr_error *error) {
+    size_t length = 0U;
+    const char *value;
+    *text = NULL;
+    if (vr_db_result_is_null(result, row, column)) return true;
+    value = vr_db_result_value(result, row, column, &length);
+    if (value == NULL || length == SIZE_MAX) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "database returned an invalid YouTube source value");
+        return false;
+    }
+    *text = malloc(length + 1U);
+    if (*text == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy YouTube source value");
+        return false;
+    }
+    memcpy(*text, value, length);
+    (*text)[length] = '\0';
+    return true;
+}
+
+static bool source_uuid_from_path(const char *path, char output[37],
+                                  vr_error *error) {
+    static const char source_path[] = "/youtube/sources/";
+    const char *start;
+    const char *end;
+    size_t length;
+    size_t index;
+    if (path == NULL) goto invalid;
+    start = strstr(path, source_path);
+    if (start == NULL) goto invalid;
+    start += sizeof(source_path) - 1U;
+    end = start;
+    while (*end != '\0' && *end != '/' && *end != '?') ++end;
+    length = (size_t)(end - start);
+    if (length != 36U) goto invalid;
+    for (index = 0U; index < length; ++index) {
+        const char byte = start[index];
+        if (index == 8U || index == 13U || index == 18U || index == 23U) {
+            if (byte != '-') goto invalid;
+        } else if (!((byte >= '0' && byte <= '9') ||
+                     (byte >= 'a' && byte <= 'f') ||
+                     (byte >= 'A' && byte <= 'F'))) {
+            goto invalid;
+        }
+    }
+    memcpy(output, start, length);
+    output[length] = '\0';
+    return true;
+invalid:
+    vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid YouTube source ID");
+    return false;
+}
+
+static bool decode_utf8(const unsigned char *text, size_t remaining,
+                        size_t *width) {
+    size_t needed;
+    uint32_t codepoint;
+    size_t index;
+    if (remaining == 0U) return false;
+    if (text[0] < 0x80U) {
+        *width = 1U;
+        return true;
+    }
+    if (text[0] >= 0xc2U && text[0] <= 0xdfU) {
+        needed = 2U;
+        codepoint = (uint32_t)(text[0] & 0x1fU);
+    } else if (text[0] >= 0xe0U && text[0] <= 0xefU) {
+        needed = 3U;
+        codepoint = (uint32_t)(text[0] & 0x0fU);
+    } else if (text[0] >= 0xf0U && text[0] <= 0xf4U) {
+        needed = 4U;
+        codepoint = (uint32_t)(text[0] & 0x07U);
+    } else {
+        return false;
+    }
+    if (remaining < needed) return false;
+    for (index = 1U; index < needed; ++index) {
+        if ((text[index] & 0xc0U) != 0x80U) return false;
+        codepoint = (codepoint << 6U) | (uint32_t)(text[index] & 0x3fU);
+    }
+    if ((needed == 3U && codepoint < 0x800U) ||
+        (needed == 4U && codepoint < 0x10000U) ||
+        (codepoint >= 0xd800U && codepoint <= 0xdfffU) || codepoint > 0x10ffffU) {
+        return false;
+    }
+    *width = needed;
+    return true;
+}
+
+static bool unicode_whitespace(uint32_t codepoint) {
+    return (codepoint >= 0x09U && codepoint <= 0x0dU) || codepoint == 0x20U ||
+           codepoint == 0x85U || codepoint == 0xa0U || codepoint == 0x1680U ||
+           (codepoint >= 0x2000U && codepoint <= 0x200aU) ||
+           codepoint == 0x2028U || codepoint == 0x2029U || codepoint == 0x202fU ||
+           codepoint == 0x205fU || codepoint == 0x3000U;
+}
+
+static bool trim_utf8_span(const char *text, size_t length,
+                           size_t *start, size_t *end) {
+    size_t cursor = 0U;
+    size_t first = length;
+    size_t last = 0U;
+    while (cursor < length) {
+        size_t width = 0U;
+        uint32_t codepoint;
+        if ((unsigned char)text[cursor] == 0U ||
+            !decode_utf8((const unsigned char *)text + cursor, length - cursor, &width)) {
+            return false;
+        }
+        /* Decode the scalar value after its byte width has been checked. */
+        if (width == 1U) {
+            codepoint = (uint32_t)(unsigned char)text[cursor];
+        } else {
+            size_t index;
+            const unsigned char *bytes = (const unsigned char *)text + cursor;
+            if (width == 2U) codepoint = (uint32_t)(bytes[0] & 0x1fU);
+            else if (width == 3U) codepoint = (uint32_t)(bytes[0] & 0x0fU);
+            else codepoint = (uint32_t)(bytes[0] & 0x07U);
+            for (index = 1U; index < width; ++index)
+                codepoint = (codepoint << 6U) | (uint32_t)(bytes[index] & 0x3fU);
+        }
+        if (!unicode_whitespace(codepoint)) {
+            if (first == length) first = cursor;
+            last = cursor + width;
+        }
+        cursor += width;
+    }
+    *start = first == length ? 0U : first;
+    *end = first == length ? 0U : last;
+    return true;
+}
+
+static bool trimmed_copy(const char *text, size_t length, size_t max_characters,
+                         char **copy, vr_error *error) {
+    size_t start;
+    size_t end;
+    size_t cursor;
+    size_t characters = 0U;
+    size_t copied_end;
+    char *result;
+    *copy = NULL;
+    if (!trim_utf8_span(text, length, &start, &end)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid UTF-8 YouTube source text");
+        return false;
+    }
+    if (start == end) return true;
+    cursor = start;
+    copied_end = start;
+    while (cursor < end && characters < max_characters) {
+        size_t width = 0U;
+        if (!decode_utf8((const unsigned char *)text + cursor, end - cursor, &width)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid UTF-8 YouTube source text");
+            return false;
+        }
+        cursor += width;
+        copied_end = cursor;
+        ++characters;
+    }
+    result = malloc(copied_end - start + 1U);
+    if (result == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy YouTube source text");
+        return false;
+    }
+    memcpy(result, text + start, copied_end - start);
+    result[copied_end - start] = '\0';
+    *copy = result;
+    return true;
+}
+
+static bool optional_text(const vr_json_document *document, const char *key,
+                          bool trim_and_limit, size_t max_characters,
+                          vr_patch_text *field, vr_error *error) {
+    vr_json_value value;
+    const char *text;
+    size_t length;
+    memset(field, 0, sizeof(*field));
+    field->present = vr_json_object_has(document, key);
+    if (!field->present) return true;
+    value = vr_json_object_get_value(document, vr_json_root_value(document), key);
+    if (value == NULL || vr_json_object_is_null(document, key)) return true;
+    if (!vr_json_value_is_string(document, value, &text, &length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "%s must be a string or null", key);
+        return false;
+    }
+    if (trim_and_limit) {
+        if (!trimmed_copy(text, length, max_characters, &field->owned, error)) return false;
+        field->value = field->owned;
+    } else {
+        if (memchr(text, '\0', length) != NULL) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "%s contains a NUL character", key);
+            return false;
+        }
+        field->owned = malloc(length + 1U);
+        if (field->owned == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy YouTube source field");
+            return false;
+        }
+        memcpy(field->owned, text, length);
+        field->owned[length] = '\0';
+        field->value = field->owned;
+    }
+    return true;
+}
+
+static bool optional_boolean(const vr_json_document *document, const char *key,
+                             char storage[6], const char **parameter,
+                             vr_error *error) {
+    vr_json_value value;
+    bool parsed;
+    *parameter = NULL;
+    if (!vr_json_object_has(document, key)) return true;
+    value = vr_json_object_get_value(document, vr_json_root_value(document), key);
+    if (value == NULL || vr_json_object_is_null(document, key)) return true;
+    if (!vr_json_value_is_bool(document, value, &parsed)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "%s must be a boolean or null", key);
+        return false;
+    }
+    (void)snprintf(storage, 6U, "%s", parsed ? "true" : "false");
+    *parameter = storage;
+    return true;
+}
+
+static bool optional_integer(const vr_json_document *document, const char *key,
+                             int64_t minimum, int64_t maximum,
+                             char storage[32], const char **parameter,
+                             vr_error *error) {
+    vr_json_value value;
+    int64_t parsed;
+    *parameter = NULL;
+    if (!vr_json_object_has(document, key)) return true;
+    value = vr_json_object_get_value(document, vr_json_root_value(document), key);
+    if (value == NULL || vr_json_object_is_null(document, key)) return true;
+    if (!vr_json_value_i64(document, value, &parsed) ||
+        parsed < minimum || parsed > maximum) {
+        if (strcmp(key, "scan_interval_minutes") == 0) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "scan_interval_minutes must be 1..1440");
+        } else {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "scan_limit must be 1..200");
+        }
+        return false;
+    }
+    (void)snprintf(storage, 32U, "%lld", (long long)parsed);
+    *parameter = storage;
+    return true;
+}
+
+static bool valid_license(const char *license) {
+    return license != NULL &&
+           (strcmp(license, "own") == 0 || strcmp(license, "authorized") == 0 ||
+            strcmp(license, "cc") == 0 || strcmp(license, "unknown") == 0);
+}
+
+static bool load_source_json(vr_db_pool *database, const char *id,
+                             char **json, size_t *json_length,
+                             vr_error *error) {
+    char sql[1024];
+    const char *parameters[] = {id};
+    vr_db_result *result = NULL;
+    bool succeeded = false;
+    int sql_length = snprintf(sql, sizeof(sql),
+        "SELECT row_to_json(source_row)::text FROM (%s WHERE id=$1::uuid) source_row",
+        source_fields_sql);
+    if (sql_length < 0 || (size_t)sql_length >= sizeof(sql)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to build YouTube source query");
+        return false;
+    }
+    if (!query(database, sql, 1, parameters, &result, error)) return false;
+    if (vr_db_result_rows(result) == 0U) {
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
+    } else {
+        succeeded = copy_json_column(result, json, json_length, error);
+    }
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+static bool create_boolean(const vr_json_document *document, const char *key,
+                           bool fallback, bool *value, vr_error *error) {
+    vr_json_value item;
+    if (!vr_json_object_has(document, key)) {
+        *value = fallback;
+        return true;
+    }
+    item = vr_json_object_get_value(document, vr_json_root_value(document), key);
+    if (item == NULL || !vr_json_value_is_bool(document, item, value)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "%s must be a boolean", key);
+        return false;
+    }
+    return true;
+}
+
+static bool create_integer(const vr_json_document *document, const char *key,
+                           int64_t fallback, int64_t minimum, int64_t maximum,
+                           int64_t *value, vr_error *error) {
+    vr_json_value item;
+    if (!vr_json_object_has(document, key)) {
+        *value = fallback;
+        return true;
+    }
+    item = vr_json_object_get_value(document, vr_json_root_value(document), key);
+    if (item == NULL || !vr_json_value_i64(document, item, value)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "%s must be an integer", key);
+        return false;
+    }
+    if (*value < minimum || *value > maximum) {
+        if (strcmp(key, "scan_interval_minutes") == 0)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "scan_interval_minutes must be 1..1440");
+        else
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "scan_limit must be 1..200");
+        return false;
+    }
+    return true;
+}
+
+static bool requested_source_type(const char *text, char **type,
+                                  vr_error *error) {
+    *type = NULL;
+    if (text == NULL) return true;
+    if (strcmp(text, "channel") != 0 && strcmp(text, "playlist") != 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "source_type must be channel or playlist");
+        return false;
+    }
+    *type = strdup(text);
+    if (*type == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy YouTube source type");
+        return false;
+    }
+    return true;
+}
+
+static bool resolve_source_input(const vr_config *config, vr_db_pool *database,
+                                 const char *type, const char *source_id,
+                                 const char *source_url,
+                                 vr_resolved_source *resolved,
+                                 vr_error *error) {
+    bool found = false;
+    size_t source_id_length;
+    memset(resolved, 0, sizeof(*resolved));
+    if (type != NULL && strcmp(type, "channel") != 0 && strcmp(type, "playlist") != 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "source_type must be channel or playlist");
+        return false;
+    }
+    if (source_url != NULL) {
+        if (!direct_source(source_url, resolved, &found, error)) return false;
+        if (!found && !resolve_alias(config, database, source_url, resolved, error)) return false;
+    } else {
+        if (type == NULL) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "source_type/source_id or source_url is required");
+            return false;
+        }
+        if (source_id == NULL) source_id = "";
+        source_id_length = strlen(source_id);
+        if (!source_id_valid(type, source_id, source_id_length)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube source ID is malformed");
+            return false;
+        }
+        (void)snprintf(resolved->kind, sizeof(resolved->kind), "%s", type);
+        memcpy(resolved->id, source_id, source_id_length + 1U);
+    }
+    if (type != NULL && strcmp(type, resolved->kind) != 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "source_url resolved as %s, but source_type is %s",
+                     resolved->kind, type);
+        free(resolved->title);
+        resolved->title = NULL;
+        return false;
+    }
+    return true;
+}
+
+static bool make_uuid(char output[37], vr_error *error) {
+    static const char hex[] = "0123456789abcdef";
+    unsigned char bytes[16];
+    size_t input_index;
+    size_t output_index = 0U;
+    if (!vr_crypto_random_bytes(bytes, sizeof(bytes))) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to create a YouTube source ID");
+        return false;
+    }
+    bytes[6] = (unsigned char)((bytes[6] & 0x0fU) | 0x40U);
+    bytes[8] = (unsigned char)((bytes[8] & 0x3fU) | 0x80U);
+    for (input_index = 0U; input_index < sizeof(bytes); ++input_index) {
+        if (input_index == 4U || input_index == 6U ||
+            input_index == 8U || input_index == 10U) output[output_index++] = '-';
+        output[output_index++] = hex[bytes[input_index] >> 4U];
+        output[output_index++] = hex[bytes[input_index] & 0x0fU];
+    }
+    output[output_index] = '\0';
+    vr_crypto_clear(bytes, sizeof(bytes));
+    return true;
+}
+
+bool vr_youtube_sources_create_json(vr_db_pool *database, const vr_config *config,
+                                    const char *body, size_t body_length,
+                                    char **json, size_t *json_length,
+                                    vr_error *error) {
+    static const char insert_sql[] =
+        "INSERT INTO youtube_sources(id,source_type,source_id,source_url,display_name,"
+        "license,proof_url,enabled,scan_interval_minutes,scan_limit,auto_process,"
+        "last_scan_discovered_count,last_scan_created_count,"
+        "last_scan_started_pipeline_count,last_scan_skipped_duplicates) "
+        "VALUES($1::uuid,$2::youtube_source_type,$3,$4,$5,$6::youtube_source_license,"
+        "$7,$8::boolean,$9::integer,$10::integer,$11::boolean,0,0,0,0) "
+        "ON CONFLICT(source_type,source_id) DO UPDATE SET "
+        "source_url=EXCLUDED.source_url,"
+        "display_name=COALESCE(EXCLUDED.display_name,youtube_sources.display_name),"
+        "license=EXCLUDED.license,proof_url=EXCLUDED.proof_url,"
+        "enabled=EXCLUDED.enabled,scan_interval_minutes=EXCLUDED.scan_interval_minutes,"
+        "scan_limit=EXCLUDED.scan_limit,auto_process=EXCLUDED.auto_process,updated_at=now() "
+        "RETURNING id::text";
+    vr_json_document *document = NULL;
+    vr_db_result *result = NULL;
+    vr_patch_text type_field = {0};
+    vr_patch_text identifier_field = {0};
+    vr_patch_text url_field = {0};
+    vr_patch_text license_field = {0};
+    vr_patch_text proof_field = {0};
+    vr_resolved_source resolved = {{0}, {0}, NULL};
+    char *requested_type = NULL;
+    char source_uuid[37];
+    char canonical_url[256];
+    char enabled_text[6];
+    char auto_text[6];
+    char interval_text[32];
+    char limit_text[32];
+    char *row_id = NULL;
+    size_t row_id_length = 0U;
+    int64_t interval = 60;
+    int64_t limit = 20;
+    bool enabled = true;
+    bool auto_process = true;
+    const char *parameters[11];
+    int canonical_length;
+    bool succeeded = false;
+    *json = NULL;
+    *json_length = 0U;
+    if (!vr_json_parse(body, body_length, VR_YOUTUBE_SOURCES_JSON_LIMIT,
+                       &document, error)) return false;
+    if (!vr_json_root_is_object(document)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "request body must be a JSON object");
+        goto done;
+    }
+    if (!optional_text(document, "source_type", true, SIZE_MAX, &type_field, error) ||
+        !optional_text(document, "source_id", true, SIZE_MAX, &identifier_field, error) ||
+        !optional_text(document, "source_url", true, SIZE_MAX, &url_field, error) ||
+        !optional_text(document, "proof_url", true, SIZE_MAX, &proof_field, error)) goto done;
+    if (!vr_json_object_has(document, "license")) {
+        license_field.value = "own";
+    } else if (vr_json_object_is_null(document, "license") ||
+               !optional_text(document, "license", false, 0U, &license_field, error)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "license must be a string");
+        goto done;
+    }
+    if (!create_boolean(document, "enabled", true, &enabled, error) ||
+        !create_boolean(document, "auto_process", true, &auto_process, error) ||
+        !create_integer(document, "scan_interval_minutes", 60, 1, 1440,
+                        &interval, error) ||
+        !create_integer(document, "scan_limit", 20, 1, 200, &limit, error)) goto done;
+    if (!valid_license(license_field.value)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "unsupported source license");
+        goto done;
+    }
+    if (!requested_source_type(type_field.value, &requested_type, error) ||
+        !resolve_source_input(config, database, requested_type,
+                              identifier_field.value, url_field.value,
+                              &resolved, error)) goto done;
+    if (!make_uuid(source_uuid, error)) goto done;
+    if (strcmp(resolved.kind, "channel") == 0) {
+        canonical_length = snprintf(canonical_url, sizeof(canonical_url),
+                                    "https://www.youtube.com/channel/%s", resolved.id);
+    } else {
+        canonical_length = snprintf(canonical_url, sizeof(canonical_url),
+                                    "https://www.youtube.com/playlist?list=%s", resolved.id);
+    }
+    if (canonical_length < 0 || (size_t)canonical_length >= sizeof(canonical_url)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to build canonical YouTube source URL");
+        goto done;
+    }
+    (void)snprintf(enabled_text, sizeof(enabled_text), "%s", enabled ? "true" : "false");
+    (void)snprintf(auto_text, sizeof(auto_text), "%s", auto_process ? "true" : "false");
+    (void)snprintf(interval_text, sizeof(interval_text), "%lld", (long long)interval);
+    (void)snprintf(limit_text, sizeof(limit_text), "%lld", (long long)limit);
+    parameters[0] = source_uuid;
+    parameters[1] = resolved.kind;
+    parameters[2] = resolved.id;
+    parameters[3] = canonical_url;
+    parameters[4] = resolved.title;
+    parameters[5] = license_field.value;
+    parameters[6] = proof_field.value;
+    parameters[7] = enabled_text;
+    parameters[8] = interval_text;
+    parameters[9] = limit_text;
+    parameters[10] = auto_text;
+    if (!query(database, insert_sql, 11, parameters, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U || vr_db_result_is_null(result, 0U, 0U)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "YouTube source upsert returned no ID");
+        goto done;
+    }
+    row_id = (char *)vr_db_result_value(result, 0U, 0U, &row_id_length);
+    if (row_id == NULL || row_id_length != 36U) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "YouTube source upsert returned an invalid ID");
+        goto done;
+    }
+    {
+        char stable_id[37];
+        memcpy(stable_id, row_id, row_id_length);
+        stable_id[row_id_length] = '\0';
+        vr_db_result_free(result);
+        result = NULL;
+        succeeded = load_source_json(database, stable_id, json, json_length, error);
+    }
+done:
+    vr_db_result_free(result);
+    vr_json_document_free(document);
+    free(type_field.owned);
+    free(identifier_field.owned);
+    free(url_field.owned);
+    free(license_field.owned);
+    free(proof_field.owned);
+    free(requested_type);
+    free(resolved.title);
+    return succeeded;
+}
+
+static bool source_tx_query(vr_db_transaction *transaction, const char *sql,
+                            int parameter_count, const char *const parameters[],
+                            vr_db_result **result, vr_error *error) {
+    return vr_db_transaction_query(transaction, sql, parameter_count,
+                                   parameters, result, error);
+}
+
+static void uuid_compact(const char uuid[37], char compact[33]) {
+    size_t input;
+    size_t output = 0U;
+    for (input = 0U; input < 36U; ++input)
+        if (uuid[input] != '-') compact[output++] = uuid[input];
+    compact[output] = '\0';
+}
+
+static bool youtube_ingest_owned(vr_db_pool *database, const char *task_uuid,
+                                 bool *owned, vr_error *error) {
+    static const char sql[] =
+        "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=$1::uuid AND "
+        "(t.runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows v "
+        "WHERE v.task_id=t.id)))";
+    const char *parameters[1] = {task_uuid};
+    vr_db_result *result = NULL;
+    size_t length = 0U;
+    const char *value;
+    bool succeeded = false;
+    *owned = false;
+    if (!query(database, sql, 1, parameters, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "database returned invalid task ownership");
+        goto done;
+    }
+    value = vr_db_result_value(result, 0U, 0U, &length);
+    if (value == NULL || length != 1U) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "database returned invalid task ownership");
+        goto done;
+    }
+    *owned = value[0] == 't';
+    succeeded = true;
+done:
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+static bool youtube_ingest_create_task(vr_db_pool *database,
+                                       const char *video_id,
+                                       const char *license,
+                                       char task_uuid[37], bool *deduped,
+                                       vr_error *error) {
+    static const char advisory_sql[] =
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
+    static const char existing_sql[] =
+        "SELECT task_id FROM ingested_videos "
+        "WHERE platform='youtube' AND source_id=$1";
+    static const char task_sql[] =
+        "INSERT INTO tasks(id,source_type,source_url,source_license,status,priority,"
+        "origin_kind,origin_run_id,restart_generation,created_by,source_proof_url,retry_count) "
+        "VALUES($1::uuid,'youtube'::source_type,$2,$3::source_license,'created'::task_status,"
+        "0,'source_scan',$4,0,'source_scan',NULL,0)";
+    static const char ingested_sql[] =
+        "INSERT INTO ingested_videos(id,platform,source_id,task_id,published_at) "
+        "VALUES($1::uuid,'youtube',$2,$3::uuid,NULL) "
+        "ON CONFLICT(platform,source_id) DO NOTHING";
+    static const char owner_sql[] =
+        "UPDATE tasks SET runtime_owner='rust',runtime_origin='youtube_manual' "
+        "WHERE id=$1::uuid";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    char insert_uuid[37];
+    char run_uuid[37];
+    char run_compact[33];
+    char source_url[96];
+    const char *parameters[4];
+    unsigned long inserted = 0UL;
+    bool succeeded = false;
+    *deduped = false;
+    task_uuid[0] = '\0';
+    if (!make_uuid(task_uuid, error) || !make_uuid(insert_uuid, error) ||
+        !make_uuid(run_uuid, error)) goto done;
+    uuid_compact(run_uuid, run_compact);
+    (void)snprintf(source_url, sizeof(source_url),
+                   "https://www.youtube.com/watch?v=%s", video_id);
+    if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
+    parameters[0] = video_id;
+    if (!source_tx_query(transaction, advisory_sql, 1, parameters, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!source_tx_query(transaction, existing_sql, 1, parameters, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 0U) {
+        size_t length = 0U;
+        const char *existing = vr_db_result_value(result, 0U, 0U, &length);
+        if (existing == NULL || length != 36U) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "database returned an invalid ingested task ID");
+            goto done;
+        }
+        memcpy(task_uuid, existing, length);
+        task_uuid[length] = '\0';
+        vr_db_result_free(result);
+        result = NULL;
+        if (!vr_db_transaction_commit(transaction, error)) {
+            transaction = NULL;
+            goto done;
+        }
+        transaction = NULL;
+        *deduped = true;
+        succeeded = true;
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = task_uuid;
+    parameters[1] = source_url;
+    parameters[2] = license;
+    parameters[3] = run_compact;
+    if (!source_tx_query(transaction, task_sql, 4, parameters, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = insert_uuid;
+    parameters[1] = video_id;
+    parameters[2] = task_uuid;
+    if (!source_tx_query(transaction, ingested_sql, 3, parameters, &result, error) ||
+        !vr_db_result_affected_rows(result, &inserted)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (inserted != 1UL) {
+        vr_db_transaction_rollback(transaction);
+        transaction = NULL;
+        parameters[0] = video_id;
+        if (!query(database, existing_sql, 1, parameters, &result, error)) goto done;
+        if (vr_db_result_rows(result) != 1U) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "YouTube ingest dedupe winner disappeared");
+            goto done;
+        }
+        {
+            size_t length = 0U;
+            const char *existing = vr_db_result_value(result, 0U, 0U, &length);
+            if (existing == NULL || length != 36U) {
+                vr_error_set(error, VR_ERROR_INTERNAL,
+                             "database returned an invalid ingested task ID");
+                goto done;
+            }
+            memcpy(task_uuid, existing, length);
+            task_uuid[length] = '\0';
+        }
+        *deduped = true;
+        succeeded = true;
+        goto done;
+    }
+    parameters[0] = task_uuid;
+    if (!source_tx_query(transaction, owner_sql, 1, parameters, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    succeeded = true;
+done:
+    vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_crypto_clear(run_compact, sizeof(run_compact));
+    vr_crypto_clear(run_uuid, sizeof(run_uuid));
+    if (!succeeded) task_uuid[0] = '\0';
+    return succeeded;
+}
+
+static bool scan_epoch_text(int64_t epoch, uint32_t nanoseconds, char output[32]) {
+    time_t value = (time_t)epoch;
+    struct tm converted;
+    size_t length;
+    int written;
+    if ((int64_t)value != epoch || gmtime_r(&value, &converted) == NULL) return false;
+    length = strftime(output, 32U, "%Y-%m-%dT%H:%M:%S", &converted);
+    if (length == 0U) return false;
+    if (nanoseconds != 0U)
+        written = snprintf(output + length, 32U - length, ".%09uZ", nanoseconds);
+    else
+        written = snprintf(output + length, 32U - length, "Z");
+    return written > 0 && (size_t)written < 32U - length;
+}
+
+static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
+                             const char *lease_token, const char *video_id,
+                             const char *license, const char *proof_url,
+                             bool auto_process, bool has_published_at,
+                             int64_t published_at, uint32_t published_nanoseconds,
+                             bool *duplicate,
+                             char task_uuid[37], char workflow_uuid[37],
+                             bool *workflow_started, char **start_error,
+                             vr_error *error) {
+    static const char advisory_sql[] =
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
+    static const char lease_sql[] =
+        "SELECT id FROM youtube_sources WHERE id=$1::uuid AND scan_lock_owner=$2 "
+        "AND scan_lock_until>clock_timestamp() FOR UPDATE";
+    static const char existing_sql[] =
+        "SELECT task_id FROM ingested_videos WHERE platform='youtube' AND source_id=$1";
+    static const char task_sql[] =
+        "INSERT INTO tasks(id,source_type,source_url,source_license,status,priority,"
+        "origin_kind,origin_run_id,restart_generation,created_by,source_proof_url,retry_count) "
+        "VALUES($1,'youtube'::source_type,$2,$3::source_license,'ingested'::task_status,0,"
+        "$4,$5,0,$6,$7,0)";
+    static const char ingest_sql[] =
+        "INSERT INTO ingested_videos(id,platform,source_id,task_id,published_at) "
+        "VALUES($1::uuid,'youtube',$2,$3::uuid,$4::timestamptz) "
+        "ON CONFLICT(platform,source_id) DO NOTHING";
+    static const char owner_sql[] =
+        "UPDATE tasks SET runtime_owner='rust',runtime_origin=$2 WHERE id=$1::uuid";
+    static const char savepoint_sql[] = "SAVEPOINT scan_enqueue";
+    static const char rollback_sql[] = "ROLLBACK TO SAVEPOINT scan_enqueue";
+    static const char release_sql[] = "RELEASE SAVEPOINT scan_enqueue";
+    static const char workflow_sql[] =
+        "INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration) "
+        "VALUES($1::uuid,$2::uuid,1,'running','download',$3::jsonb)";
+    static const char inbox_sql[] =
+        "INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
+        "request_json,max_attempts,runtime_engine) "
+        "VALUES($1::uuid,$2::uuid,$3::uuid,'download',1,$4,'{}'::jsonb,4,'rust-v2') "
+        "ON CONFLICT(operation_key) DO NOTHING";
+    static const char event_sql[] =
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) "
+        "VALUES($1::uuid,$2::uuid,NULL,'workflow.started',$3::jsonb)";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    char insert_uuid[37];
+    char run_uuid[37];
+    char run_compact[33];
+    char created_by[96];
+    char source_url[96];
+    char operation_key[96];
+    char event_json[96];
+    char published_text[32];
+    const char *parameters[7];
+    unsigned long inserted = 0UL;
+    bool succeeded = false;
+    bool enqueue_failed = false;
+    *duplicate = false;
+    *workflow_started = false;
+    *start_error = NULL;
+    task_uuid[0] = '\0';
+    workflow_uuid[0] = '\0';
+    (void)snprintf(source_url, sizeof(source_url),
+                   "https://www.youtube.com/watch?v=%s", video_id);
+    if (!make_uuid(task_uuid, error) || !make_uuid(workflow_uuid, error) ||
+        !make_uuid(insert_uuid, error) || !make_uuid(run_uuid, error)) return false;
+    uuid_compact(run_uuid, run_compact);
+    if (auto_process)
+        (void)snprintf(created_by, sizeof(created_by),
+                       "auto_youtube;auto_publish=;run_id=%s", run_compact);
+    if (has_published_at &&
+        !scan_epoch_text(published_at, published_nanoseconds, published_text)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid YouTube publication date");
+        goto done;
+    }
+    if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
+    parameters[0] = video_id;
+    if (!source_tx_query(transaction, advisory_sql, 1, parameters, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = source_uuid;
+    parameters[1] = lease_token;
+    if (!source_tx_query(transaction, lease_sql, 2, parameters, &result, error)) goto done;
+    if (vr_db_result_rows(result) == 0U) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "YouTube source scan lease lost");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = video_id;
+    if (!source_tx_query(transaction, existing_sql, 1, parameters, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 0U) {
+        vr_db_result_free(result);
+        result = NULL;
+        if (!vr_db_transaction_commit(transaction, error)) {
+            transaction = NULL;
+            goto done;
+        }
+        transaction = NULL;
+        *duplicate = true;
+        succeeded = true;
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = task_uuid;
+    parameters[1] = source_url;
+    parameters[2] = license;
+    parameters[3] = auto_process ? "auto_youtube" : NULL;
+    parameters[4] = auto_process ? run_compact : NULL;
+    parameters[5] = auto_process ? created_by : NULL;
+    parameters[6] = proof_url;
+    if (!source_tx_query(transaction, task_sql, 7, parameters, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = insert_uuid;
+    parameters[1] = video_id;
+    parameters[2] = task_uuid;
+    parameters[3] = has_published_at ? published_text : NULL;
+    if (!source_tx_query(transaction, ingest_sql, 4, parameters, &result, error) ||
+        !vr_db_result_affected_rows(result, &inserted)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (inserted != 1UL) {
+        vr_db_transaction_rollback(transaction);
+        transaction = NULL;
+        *duplicate = true;
+        succeeded = true;
+        goto done;
+    }
+    parameters[0] = task_uuid;
+    parameters[1] = auto_process ? "youtube_auto" : "youtube_manual";
+    if (!source_tx_query(transaction, owner_sql, 2, parameters, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (auto_process) {
+        static const char workflow_configuration[] = "{\"legacy_auto_runtime_profile\":true}";
+        if (!source_tx_query(transaction, savepoint_sql, 0, NULL, &result, error)) goto done;
+        vr_db_result_free(result);
+        result = NULL;
+        parameters[0] = workflow_uuid;
+        parameters[1] = task_uuid;
+        parameters[2] = workflow_configuration;
+        if (!source_tx_query(transaction, workflow_sql, 3, parameters, &result, error)) {
+            enqueue_failed = true;
+        } else {
+            vr_db_result_free(result);
+            result = NULL;
+        }
+        if (!enqueue_failed) {
+            (void)snprintf(operation_key, sizeof(operation_key),
+                           "vr2:%s:download:1", workflow_uuid);
+            if (!make_uuid(insert_uuid, error)) goto done;
+            parameters[0] = insert_uuid;
+            parameters[1] = workflow_uuid;
+            parameters[2] = task_uuid;
+            parameters[3] = operation_key;
+            if (!source_tx_query(transaction, inbox_sql, 4, parameters, &result, error)) {
+                enqueue_failed = true;
+            } else {
+                vr_db_result_free(result);
+                result = NULL;
+            }
+        }
+        if (!enqueue_failed) {
+            if (!make_uuid(insert_uuid, error)) goto done;
+            (void)snprintf(event_json, sizeof(event_json),
+                           "{\"generation\":1,\"video_id\":\"%s\"}", video_id);
+            parameters[0] = insert_uuid;
+            parameters[1] = workflow_uuid;
+            parameters[2] = event_json;
+            if (!source_tx_query(transaction, event_sql, 3, parameters, &result, error)) {
+                enqueue_failed = true;
+            } else {
+                vr_db_result_free(result);
+                result = NULL;
+            }
+        }
+        if (enqueue_failed) {
+            char message[sizeof(error->message)];
+            (void)snprintf(message, sizeof(message), "%s", error->message);
+            if (!source_tx_query(transaction, rollback_sql, 0, NULL, &result, error)) goto done;
+            vr_db_result_free(result);
+            result = NULL;
+            if (!source_tx_query(transaction, release_sql, 0, NULL, &result, error)) goto done;
+            vr_db_result_free(result);
+            result = NULL;
+            *start_error = strdup(message);
+            if (*start_error == NULL) {
+                vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                             "unable to preserve YouTube pipeline enqueue error");
+                goto done;
+            }
+        } else {
+            if (!source_tx_query(transaction, release_sql, 0, NULL, &result, error)) goto done;
+            vr_db_result_free(result);
+            result = NULL;
+            *workflow_started = true;
+        }
+    }
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    succeeded = true;
+done:
+    if (result != NULL) vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    if (!succeeded) {
+        free(*start_error);
+        *start_error = NULL;
+    }
+    vr_crypto_clear(run_compact, sizeof(run_compact));
+    vr_crypto_clear(run_uuid, sizeof(run_uuid));
+    return succeeded;
+}
+
+typedef struct {
+    vr_db_pool *database;
+    char source_uuid[37];
+    char token[37];
+    int64_t ttl_seconds;
+    pthread_mutex_t mutex;
+    pthread_cond_t condition;
+    pthread_t thread;
+    bool stopping;
+    bool lost;
+    bool started;
+} vr_source_scan_lease;
+
+static int64_t source_scan_ttl(void) {
+    const char *raw = getenv("YOUTUBE_SOURCE_SCAN_LOCK_TTL_SECONDS");
+    char *end = NULL;
+    long long value;
+    if (raw == NULL) return 900;
+    errno = 0;
+    value = strtoll(raw, &end, 10);
+    if (errno == ERANGE || end == raw || end == NULL || *end != '\0') return 900;
+    return value < 60 ? 60 : (int64_t)value;
+}
+
+static bool source_scan_renew(vr_source_scan_lease *lease) {
+    static const char sql[] =
+        "UPDATE youtube_sources SET scan_lock_until=now()+($3::bigint*interval '1 second') "
+        "WHERE id=$1::uuid AND scan_lock_owner=$2 AND scan_lock_until>now()";
+    char ttl[32];
+    const char *parameters[3];
+    vr_db_result *result = NULL;
+    vr_error error;
+    unsigned long rows = 0UL;
+    bool renewed = false;
+    (void)snprintf(ttl, sizeof(ttl), "%lld", (long long)lease->ttl_seconds);
+    parameters[0] = lease->source_uuid;
+    parameters[1] = lease->token;
+    parameters[2] = ttl;
+    if (query(lease->database, sql, 3, parameters, &result, &error) &&
+        vr_db_result_affected_rows(result, &rows) && rows == 1UL) renewed = true;
+    vr_db_result_free(result);
+    return renewed;
+}
+
+static void *source_scan_heartbeat(void *context) {
+    vr_source_scan_lease *lease = context;
+    int64_t seconds = lease->ttl_seconds / 3;
+    if (seconds < 15) seconds = 15;
+    if (seconds > 60) seconds = 60;
+    for (;;) {
+        struct timespec wake;
+        int wait_result = 0;
+        (void)clock_gettime(CLOCK_REALTIME, &wake);
+        wake.tv_sec += (time_t)seconds;
+        (void)pthread_mutex_lock(&lease->mutex);
+        while (!lease->stopping && wait_result != ETIMEDOUT)
+            wait_result = pthread_cond_timedwait(&lease->condition, &lease->mutex, &wake);
+        if (lease->stopping) {
+            (void)pthread_mutex_unlock(&lease->mutex);
+            break;
+        }
+        (void)pthread_mutex_unlock(&lease->mutex);
+        if (!source_scan_renew(lease)) {
+            (void)pthread_mutex_lock(&lease->mutex);
+            lease->lost = true;
+            (void)pthread_mutex_unlock(&lease->mutex);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static bool source_scan_heartbeat_start(vr_source_scan_lease *lease,
+                                        vr_db_pool *database,
+                                        const char *source_uuid,
+                                        const char *token, int64_t ttl,
+                                        vr_error *error) {
+    int result;
+    memset(lease, 0, sizeof(*lease));
+    lease->database = database;
+    lease->ttl_seconds = ttl;
+    (void)snprintf(lease->source_uuid, sizeof(lease->source_uuid), "%s", source_uuid);
+    (void)snprintf(lease->token, sizeof(lease->token), "%s", token);
+    result = pthread_mutex_init(&lease->mutex, NULL);
+    if (result != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to initialize YouTube scan lease heartbeat");
+        return false;
+    }
+    result = pthread_cond_init(&lease->condition, NULL);
+    if (result != 0) {
+        (void)pthread_mutex_destroy(&lease->mutex);
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to initialize YouTube scan lease heartbeat");
+        return false;
+    }
+    result = pthread_create(&lease->thread, NULL, source_scan_heartbeat, lease);
+    if (result != 0) {
+        (void)pthread_cond_destroy(&lease->condition);
+        (void)pthread_mutex_destroy(&lease->mutex);
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube scan lease heartbeat");
+        return false;
+    }
+    lease->started = true;
+    return true;
+}
+
+static bool source_scan_heartbeat_stop(vr_source_scan_lease *lease) {
+    bool lost;
+    if (!lease->started) return false;
+    (void)pthread_mutex_lock(&lease->mutex);
+    lease->stopping = true;
+    (void)pthread_cond_signal(&lease->condition);
+    (void)pthread_mutex_unlock(&lease->mutex);
+    (void)pthread_join(lease->thread, NULL);
+    (void)pthread_mutex_lock(&lease->mutex);
+    lost = lease->lost;
+    (void)pthread_mutex_unlock(&lease->mutex);
+    (void)pthread_cond_destroy(&lease->condition);
+    (void)pthread_mutex_destroy(&lease->mutex);
+    lease->started = false;
+    return lost;
+}
+
+static bool source_scan_finish(vr_db_pool *database, const char *source_uuid,
+                               const char *token, bool feed_completed,
+                               size_t discovered, size_t created,
+                               size_t duplicates, size_t pipelines,
+                               const char *scan_error, vr_error *error) {
+    static const char sql[] =
+        "UPDATE youtube_sources SET last_scan_finished_at=now(),"
+        "last_scan_discovered_count=CASE WHEN $8::boolean THEN $1::integer ELSE last_scan_discovered_count END,"
+        "last_scan_created_count=CASE WHEN $8::boolean THEN $2::integer ELSE last_scan_created_count END,"
+        "last_scan_skipped_duplicates=CASE WHEN $8::boolean THEN $3::integer ELSE last_scan_skipped_duplicates END,"
+        "last_scan_started_pipeline_count=CASE WHEN $8::boolean THEN $4::integer ELSE last_scan_started_pipeline_count END,"
+        "last_scan_error=$5,last_nonempty_scan_finished_at=CASE WHEN $8::boolean AND $1::integer>0 THEN now() "
+        "ELSE COALESCE(last_nonempty_scan_finished_at,CASE WHEN last_scan_discovered_count>0 THEN last_scan_finished_at END) END,"
+        "last_nonempty_discovered_count=CASE WHEN $8::boolean AND $1::integer>0 THEN $1::integer "
+        "WHEN last_nonempty_scan_finished_at IS NULL AND last_scan_discovered_count>0 THEN last_scan_discovered_count "
+        "ELSE last_nonempty_discovered_count END,total_scan_count=COALESCE(total_scan_count,0)+"
+        "CASE WHEN $8::boolean AND $5::text IS NULL THEN 1 ELSE 0 END,total_failed_scan_count=COALESCE(total_failed_scan_count,0)+"
+        "CASE WHEN $5::text IS NULL THEN 0 ELSE 1 END,total_created_count=COALESCE(total_created_count,0)+$2::integer,"
+        "total_started_pipeline_count=COALESCE(total_started_pipeline_count,0)+$4::integer,"
+        "scan_lock_owner=NULL,scan_lock_until=NULL,updated_at=now() WHERE id=$6::uuid AND scan_lock_owner=$7";
+    char discovered_text[32], created_text[32], duplicates_text[32], pipelines_text[32];
+    const char *parameters[8];
+    vr_db_result *result = NULL;
+    unsigned long rows = 0UL;
+    bool succeeded = false;
+    (void)snprintf(discovered_text, sizeof(discovered_text), "%zu", discovered);
+    (void)snprintf(created_text, sizeof(created_text), "%zu", created);
+    (void)snprintf(duplicates_text, sizeof(duplicates_text), "%zu", duplicates);
+    (void)snprintf(pipelines_text, sizeof(pipelines_text), "%zu", pipelines);
+    parameters[0] = discovered_text;
+    parameters[1] = created_text;
+    parameters[2] = duplicates_text;
+    parameters[3] = pipelines_text;
+    parameters[4] = scan_error;
+    parameters[5] = source_uuid;
+    parameters[6] = token;
+    parameters[7] = feed_completed ? "true" : "false";
+    if (!query(database, sql, 8, parameters, &result, error) ||
+        !vr_db_result_affected_rows(result, &rows)) goto done;
+    if (rows != 1UL) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "YouTube source scan lease lost before finish");
+        goto done;
+    }
+    succeeded = true;
+done:
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+static bool source_scan_mark_existing(vr_db_pool *database, vr_scan_feed *feed,
+                                      vr_error *error) {
+    static const char sql_prefix[] =
+        "SELECT source_id FROM ingested_videos WHERE platform='youtube' AND source_id IN (";
+    size_t start;
+    for (start = 0U; start < feed->count; start += 500U) {
+        const size_t count = feed->count - start < 500U ? feed->count - start : 500U;
+        const size_t sql_capacity = sizeof(sql_prefix) + count * 6U;
+        char *sql = malloc(sql_capacity);
+        const char **parameters = calloc(count, sizeof(*parameters));
+        size_t position;
+        size_t index;
+        vr_db_result *result = NULL;
+        bool succeeded = false;
+        if (sql == NULL || parameters == NULL) {
+            free(sql);
+            free(parameters);
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "unable to allocate YouTube scan dedupe query");
+            return false;
+        }
+        memcpy(sql, sql_prefix, sizeof(sql_prefix));
+        position = sizeof(sql_prefix) - 1U;
+        for (index = 0U; index < count; ++index) {
+            int written;
+            written = snprintf(sql + position, sql_capacity - position,
+                               "%s$%zu", index == 0U ? "" : ",", index + 1U);
+            if (written < 0 || (size_t)written >= sql_capacity - position) goto done;
+            position += (size_t)written;
+            parameters[index] = feed->items[start + index].id;
+        }
+        if (position + 2U >= sql_capacity) goto done;
+        memcpy(sql + position, ")", 2U);
+        if (!query(database, sql, (int)count, parameters, &result, error)) goto done;
+        for (index = 0U; index < vr_db_result_rows(result); ++index) {
+            size_t length = 0U;
+            const char *value = vr_db_result_value(result, index, 0U, &length);
+            char id[12];
+            vr_scan_video *item;
+            if (value == NULL || length != 11U) continue;
+            memcpy(id, value, 11U);
+            id[11] = '\0';
+            item = scan_feed_find(feed, id);
+            if (item != NULL) item->ingested = true;
+        }
+        succeeded = true;
+done:
+        if (!succeeded && error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INTERNAL, "unable to build YouTube scan dedupe query");
+        vr_db_result_free(result);
+        free(sql);
+        free(parameters);
+        if (!succeeded) return false;
+    }
+    return true;
+}
+
+static bool source_scan_response(size_t discovered, size_t duplicates,
+                                 char *const *created, size_t created_count,
+                                 char *const *started, size_t started_count,
+                                 char **json, size_t *json_length,
+                                 vr_error *error) {
+    vr_json_document *document = NULL;
+    const char **created_values = NULL;
+    const char **started_values = NULL;
+    size_t *created_lengths = NULL;
+    size_t *started_lengths = NULL;
+    size_t index;
+    bool succeeded = false;
+    *json = NULL;
+    *json_length = 0U;
+    created_values = calloc(created_count == 0U ? 1U : created_count, sizeof(*created_values));
+    started_values = calloc(started_count == 0U ? 1U : started_count, sizeof(*started_values));
+    created_lengths = calloc(created_count == 0U ? 1U : created_count, sizeof(*created_lengths));
+    started_lengths = calloc(started_count == 0U ? 1U : started_count, sizeof(*started_lengths));
+    if (created_values == NULL || started_values == NULL || created_lengths == NULL ||
+        started_lengths == NULL || !vr_json_parse("{}", 2U, 2U, &document, error)) goto done;
+    for (index = 0U; index < created_count; ++index) {
+        created_values[index] = created[index];
+        created_lengths[index] = strlen(created[index]);
+    }
+    for (index = 0U; index < started_count; ++index) {
+        started_values[index] = started[index];
+        started_lengths[index] = strlen(started[index]);
+    }
+    if (!vr_json_object_set_i64(document, "discovered_count", (int64_t)discovered, error) ||
+        !vr_json_object_set_i64(document, "skipped_duplicates", (int64_t)duplicates, error) ||
+        !vr_json_object_set_string_array(document, "created_task_ids", created_values,
+                                         created_lengths, created_count, error) ||
+        !vr_json_object_set_string_array(document, "started_pipeline_job_ids", started_values,
+                                         started_lengths, started_count, error) ||
+        !vr_json_write(document, json, json_length, error)) goto done;
+    succeeded = true;
+done:
+    free(created_values);
+    free(started_values);
+    free(created_lengths);
+    free(started_lengths);
+    vr_json_document_free(document);
+    if (!succeeded) {
+        free(*json);
+        *json = NULL;
+        *json_length = 0U;
+    }
+    return succeeded;
+}
+
+static bool source_scan_id_valid(const char *type, const char *id, size_t length) {
+    size_t index;
+    if ((strcmp(type, "channel") != 0 && strcmp(type, "playlist") != 0) ||
+        length < 8U || length > 128U) return false;
+    for (index = 0U; index < length; ++index) {
+        const unsigned char byte = (unsigned char)id[index];
+        if (!((byte >= (unsigned char)'a' && byte <= (unsigned char)'z') ||
+              (byte >= (unsigned char)'A' && byte <= (unsigned char)'Z') ||
+              (byte >= (unsigned char)'0' && byte <= (unsigned char)'9') ||
+              byte == (unsigned char)'_' || byte == (unsigned char)'-')) return false;
+    }
+    return true;
+}
+
+static bool source_scan_claim(vr_db_pool *database, const char *source_uuid,
+                              char token[37], int64_t ttl, char **started_at,
+                              vr_error *error) {
+    static const char sql[] =
+        "UPDATE youtube_sources SET scan_lock_owner=$1,"
+        "scan_lock_until=now()+($3::bigint*interval '1 second'),last_scan_started_at=now(),"
+        "last_scan_error=NULL,updated_at=now() WHERE id=$2::uuid AND "
+        "(scan_lock_until IS NULL OR scan_lock_until<now()) RETURNING "
+        "to_char(last_scan_started_at AT TIME ZONE 'UTC',"
+        "'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')";
+    char ttl_text[32];
+    const char *parameters[3];
+    vr_db_result *result = NULL;
+    bool succeeded = false;
+    if (started_at != NULL) *started_at = NULL;
+    if (!make_uuid(token, error)) return false;
+    (void)snprintf(ttl_text, sizeof(ttl_text), "%lld", (long long)ttl);
+    parameters[0] = token;
+    parameters[1] = source_uuid;
+    parameters[2] = ttl_text;
+    if (!query(database, sql, 3, parameters, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "source is missing or already being scanned");
+        goto done;
+    }
+    if (started_at != NULL && !copy_result_text(result, 0U, 0U, started_at, error))
+        goto done;
+    succeeded = true;
+done:
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+static bool source_scan_execute(vr_db_pool *database, const vr_config *config,
+                                const char *source_uuid,
+                                bool has_limit_override, int64_t limit_override,
+                                bool has_auto_override, bool auto_override,
+                                bool has_since, int64_t since,
+                                uint32_t since_nanoseconds,
+                                const char *claimed_token,
+                                char **json, size_t *json_length,
+                                vr_error *error) {
+    static const char source_sql[] =
+        "SELECT source_type::text,source_id,license::text,proof_url,scan_limit,auto_process "
+        "FROM youtube_sources WHERE id=$1::uuid AND scan_lock_owner=$2 "
+        "AND scan_lock_until>now()";
+    char token[37] = {0};
+    char *source_type = NULL;
+    char *source_id = NULL;
+    char *license = NULL;
+    char *proof_url = NULL;
+    char *stored_limit_text = NULL;
+    char *stored_auto_text = NULL;
+    char *cookies = NULL;
+    size_t cookies_length = 0U;
+    char *proxy = NULL;
+    size_t proxy_length = 0U;
+    char *cookie_path = NULL;
+    char *temporary_cookie_path = NULL;
+    vr_db_result *source = NULL;
+    vr_scan_feed feed = {0};
+    vr_source_scan_lease lease;
+    char **created = NULL;
+    char **started = NULL;
+    size_t created_count = 0U;
+    size_t started_count = 0U;
+    size_t discovered = 0U;
+    size_t duplicates = 0U;
+    size_t pipelines = 0U;
+    size_t selected_count = 0U;
+    int64_t limit = 20;
+    bool auto_process = true;
+    bool cookies_enabled = false;
+    bool compatibility = false;
+    bool heartbeat_started = false;
+    bool feed_completed = false;
+    bool fetched_any = false;
+    bool succeeded = false;
+    bool lease_lost = false;
+    bool operation_failed = false;
+    char *pipeline_error = NULL;
+    char scan_error[1001];
+    vr_error operation_error;
+    char feed_urls[2][256];
+    size_t feed_url_count = 0U;
+    size_t feed_index;
+    int64_t ttl = source_scan_ttl();
+    const char *parameters[2];
+    *json = NULL;
+    *json_length = 0U;
+    if (error != NULL) vr_error_clear(error);
+    memset(&lease, 0, sizeof(lease));
+    scan_error[0] = '\0';
+    if (claimed_token == NULL) {
+        if (!source_scan_claim(database, source_uuid, token, ttl, NULL, error)) goto done;
+    } else {
+        (void)snprintf(token, sizeof(token), "%s", claimed_token);
+    }
+    parameters[0] = source_uuid;
+    parameters[1] = token;
+    if (!query(database, source_sql, 2, parameters, &source, error)) goto done;
+    if (vr_db_result_rows(source) != 1U ||
+        !copy_result_text(source, 0U, 0U, &source_type, error) ||
+        !copy_result_text(source, 0U, 1U, &source_id, error) ||
+        !copy_result_text(source, 0U, 2U, &license, error) ||
+        !copy_result_text(source, 0U, 3U, &proof_url, error) ||
+        !copy_result_text(source, 0U, 4U, &stored_limit_text, error) ||
+        !copy_result_text(source, 0U, 5U, &stored_auto_text, error)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_CONFLICT, "YouTube source scan claim expired");
+        goto done;
+    }
+    vr_db_result_free(source);
+    source = NULL;
+    if (!source_scan_id_valid(source_type, source_id, strlen(source_id))) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube source ID malformed");
+        goto done;
+    }
+    if (!valid_license(license)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "unsupported source license");
+        goto done;
+    }
+    if (stored_limit_text != NULL) {
+        char *end = NULL;
+        long parsed = strtol(stored_limit_text, &end, 10);
+        if (end != stored_limit_text && end != NULL && *end == '\0') limit = parsed;
+    }
+    if (limit < 1) limit = 1;
+    if (limit > 200) limit = 200;
+    if (has_limit_override) limit = limit_override;
+    if (stored_auto_text != NULL)
+        auto_process = strcmp(stored_auto_text, "t") == 0 || strcmp(stored_auto_text, "true") == 0;
+    if (has_auto_override) auto_process = auto_override;
+    if (strcmp(source_type, "channel") == 0) {
+        (void)snprintf(feed_urls[0], sizeof(feed_urls[0]),
+                       "https://www.youtube.com/channel/%s/videos", source_id);
+        (void)snprintf(feed_urls[1], sizeof(feed_urls[1]),
+                       "https://www.youtube.com/channel/%s/shorts", source_id);
+        feed_url_count = 2U;
+    } else {
+        (void)snprintf(feed_urls[0], sizeof(feed_urls[0]),
+                       "https://www.youtube.com/playlist?list=%s", source_id);
+        feed_url_count = 1U;
+    }
+    if (!source_scan_heartbeat_start(&lease, database, source_uuid,
+                                     token, ttl, error)) goto done;
+    heartbeat_started = true;
+    if (!vr_settings_youtube_runtime_input_json(config, database,
+                                                &cookies, &cookies_length,
+                                                &proxy, &proxy_length,
+                                                &cookies_enabled, &compatibility,
+                                                error) ||
+        !resolver_cookie_path(config, cookies_enabled, cookies, cookies_length,
+                              &cookie_path, &temporary_cookie_path, error)) goto finish;
+    for (feed_index = 0U; feed_index < feed_url_count; ++feed_index) {
+        vr_error tab_error;
+        if (scan_run_flat_feed(config, feed_urls[feed_index], proxy, cookie_path,
+                               compatibility, &feed, &tab_error)) {
+            fetched_any = true;
+            vr_error_clear(error);
+        } else {
+            (void)tab_error;
+            vr_error_clear(error);
+        }
+    }
+    if (feed.count == 0U) {
+        vr_error rss_error;
+        if (scan_fetch_rss(source_type, source_id, proxy, &feed, &rss_error)) {
+            vr_error_clear(error);
+        } else if (!fetched_any) {
+            vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                         "all YouTube feed fetch attempts failed");
+            goto finish;
+        } else {
+            vr_error_clear(error);
+        }
+    }
+    if (strcmp(source_type, "channel") == 0 && feed.count > 1U) {
+        qsort(feed.items, feed.count, sizeof(*feed.items), scan_video_compare);
+        if (!scan_feed_resize(&feed, feed.slot_count == 0U ? 1024U : feed.slot_count, error))
+            goto finish;
+    }
+    if (has_since) {
+        size_t read_index;
+        size_t write_index = 0U;
+        for (read_index = 0U; read_index < feed.count; ++read_index) {
+            if (!feed.items[read_index].has_published_at ||
+                feed.items[read_index].published_at < since ||
+                (feed.items[read_index].published_at == since &&
+                 feed.items[read_index].published_nanoseconds <= since_nanoseconds))
+                continue;
+            if (write_index != read_index) feed.items[write_index] = feed.items[read_index];
+            ++write_index;
+        }
+        feed.count = write_index;
+        if (!scan_feed_resize(&feed, feed.slot_count == 0U ? 1024U : feed.slot_count, error))
+            goto finish;
+    }
+    feed_completed = true;
+    discovered = feed.count;
+    if (!source_scan_mark_existing(database, &feed, error)) goto finish;
+    for (feed_index = 0U; feed_index < feed.count; ++feed_index)
+        if (feed.items[feed_index].ingested) ++duplicates;
+    created = calloc((size_t)limit, sizeof(*created));
+    started = calloc((size_t)limit, sizeof(*started));
+    if (created == NULL || started == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate YouTube scan response");
+        goto finish;
+    }
+    for (feed_index = 0U; feed_index < feed.count && selected_count < (size_t)limit; ++feed_index) {
+        bool duplicate;
+        bool workflow_started;
+        char task_uuid[37];
+        char workflow_uuid[37];
+        char *start_error = NULL;
+        if (feed.items[feed_index].ingested) continue;
+        ++selected_count;
+        if (!scan_create_task(database, source_uuid, token, feed.items[feed_index].id,
+                              license, proof_url, auto_process,
+                              feed.items[feed_index].has_published_at,
+                              feed.items[feed_index].published_at,
+                              feed.items[feed_index].published_nanoseconds,
+                              &duplicate, task_uuid, workflow_uuid,
+                              &workflow_started, &start_error, error)) {
+            free(start_error);
+            goto finish;
+        }
+        if (duplicate) {
+            ++duplicates;
+        } else {
+            created[created_count] = strdup(task_uuid);
+            if (created[created_count] == NULL) {
+                free(start_error);
+                vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                             "unable to build YouTube scan response");
+                goto finish;
+            }
+            ++created_count;
+            if (workflow_started) {
+                started[started_count] = strdup(workflow_uuid);
+                if (started[started_count] == NULL) {
+                    free(start_error);
+                    vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                                 "unable to build YouTube scan response");
+                    goto finish;
+                }
+                ++started_count;
+                ++pipelines;
+            }
+        }
+        if (start_error != NULL) {
+            char annotated_error[1001];
+            (void)snprintf(annotated_error, sizeof(annotated_error),
+                           "%s: start pipeline failed: %s",
+                           feed.items[feed_index].id, start_error);
+            free(pipeline_error);
+            free(start_error);
+            pipeline_error = strdup(annotated_error);
+            if (pipeline_error == NULL) {
+                vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                             "unable to preserve YouTube pipeline enqueue error");
+                goto finish;
+            }
+        }
+    }
+    vr_error_clear(error);
+finish:
+    if (heartbeat_started) {
+        lease_lost = source_scan_heartbeat_stop(&lease);
+        heartbeat_started = false;
+    }
+    if (lease_lost && (error == NULL || error->code == VR_ERROR_NONE))
+        vr_error_set(error, VR_ERROR_CONFLICT, "YouTube source scan lease lost");
+    if (error != NULL && error->code != VR_ERROR_NONE)
+        (void)snprintf(scan_error, sizeof(scan_error), "%s", error->message);
+    else if (pipeline_error != NULL)
+        (void)snprintf(scan_error, sizeof(scan_error), "%s", pipeline_error);
+    if (error != NULL && error->code != VR_ERROR_NONE) {
+        operation_error = *error;
+        operation_failed = true;
+    }
+    if (heartbeat_started == false && token[0] != '\0') {
+        vr_error finish_error;
+        if (!source_scan_finish(database, source_uuid, token, feed_completed,
+                                discovered, created_count, duplicates, pipelines,
+                                scan_error[0] == '\0' ? NULL : scan_error,
+                                &finish_error)) {
+            if (error != NULL) *error = finish_error;
+            goto done;
+        }
+    }
+    if (operation_failed) {
+        if (error != NULL) *error = operation_error;
+        goto done;
+    }
+    if (error != NULL) vr_error_clear(error);
+    if (!source_scan_response(discovered, duplicates, created, created_count,
+                              started, started_count, json, json_length, error)) goto done;
+    succeeded = true;
+done:
+    if (heartbeat_started) (void)source_scan_heartbeat_stop(&lease);
+    for (feed_index = 0U; feed_index < created_count; ++feed_index) free(created[feed_index]);
+    for (feed_index = 0U; feed_index < started_count; ++feed_index) free(started[feed_index]);
+    free(created);
+    free(started);
+    free(pipeline_error);
+    free(source_type);
+    free(source_id);
+    free(license);
+    free(proof_url);
+    free(stored_limit_text);
+    free(stored_auto_text);
+    vr_db_result_free(source);
+    scan_feed_clear(&feed);
+    if (temporary_cookie_path != NULL) (void)unlink(temporary_cookie_path);
+    free(temporary_cookie_path);
+    free(cookie_path);
+    vr_secret_compat_free(cookies, cookies_length);
+    free(proxy);
+    vr_crypto_clear(token, sizeof(token));
+    if (!succeeded) {
+        free(*json);
+        *json = NULL;
+        *json_length = 0U;
+    }
+    return succeeded;
+}
+
+#define VR_YOUTUBE_SOURCE_SCAN_WORKER_LIMIT 4U
+
+typedef struct {
+    vr_db_pool *database;
+    const vr_config *config;
+    char source_uuid[37];
+    char token[37];
+    bool has_limit;
+    int64_t limit;
+    bool has_auto;
+    bool auto_process;
+} vr_source_scan_worker_args;
+
+static pthread_mutex_t source_scan_workers_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t source_scan_workers_condition = PTHREAD_COND_INITIALIZER;
+static size_t source_scan_workers_active;
+
+static bool source_scan_worker_reserve(vr_error *error) {
+    bool reserved = false;
+    (void)pthread_mutex_lock(&source_scan_workers_mutex);
+    if (source_scan_workers_active < VR_YOUTUBE_SOURCE_SCAN_WORKER_LIMIT) {
+        ++source_scan_workers_active;
+        reserved = true;
+    }
+    (void)pthread_mutex_unlock(&source_scan_workers_mutex);
+    if (!reserved)
+        vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                     "YouTube source scan worker capacity reached");
+    return reserved;
+}
+
+static void source_scan_worker_release(void) {
+    (void)pthread_mutex_lock(&source_scan_workers_mutex);
+    if (source_scan_workers_active != 0U) --source_scan_workers_active;
+    (void)pthread_cond_broadcast(&source_scan_workers_condition);
+    (void)pthread_mutex_unlock(&source_scan_workers_mutex);
+}
+
+void vr_youtube_sources_wait_background(void) {
+    (void)pthread_mutex_lock(&source_scan_workers_mutex);
+    while (source_scan_workers_active != 0U)
+        (void)pthread_cond_wait(&source_scan_workers_condition,
+                                &source_scan_workers_mutex);
+    (void)pthread_mutex_unlock(&source_scan_workers_mutex);
+}
+
+static void *source_scan_worker(void *context) {
+    vr_source_scan_worker_args *arguments = context;
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    (void)source_scan_execute(arguments->database, arguments->config,
+                              arguments->source_uuid, arguments->has_limit,
+                              arguments->limit, arguments->has_auto,
+                              arguments->auto_process, false, 0, 0U,
+                              arguments->token, &response, &response_length,
+                              &error);
+    free(response);
+    vr_crypto_clear(arguments->token, sizeof(arguments->token));
+    free(arguments);
+    source_scan_worker_release();
+    return NULL;
+}
+
+static void source_scan_release_claim(vr_db_pool *database,
+                                      const char *source_uuid,
+                                      const char *token) {
+    static const char sql[] =
+        "UPDATE youtube_sources SET scan_lock_owner=NULL,scan_lock_until=NULL,"
+        "updated_at=now() WHERE id=$1::uuid AND scan_lock_owner=$2";
+    const char *parameters[2] = {source_uuid, token};
+    vr_db_result *result = NULL;
+    vr_error ignored;
+    (void)query(database, sql, 2, parameters, &result, &ignored);
+    vr_db_result_free(result);
+}
+
+static bool source_scan_accepted_response(const char *started_at,
+                                          char **json, size_t *json_length,
+                                          vr_error *error) {
+    vr_json_document *document = NULL;
+    bool succeeded = false;
+    *json = NULL;
+    *json_length = 0U;
+    if (started_at == NULL ||
+        !vr_json_parse("{}", 2U, 2U, &document, error) ||
+        !vr_json_object_set_bool(document, "accepted", true, error) ||
+        !vr_json_object_set_string(document, "scan_started_at", started_at,
+                                   strlen(started_at), error) ||
+        !vr_json_write(document, json, json_length, error)) goto done;
+    succeeded = true;
+done:
+    vr_json_document_free(document);
+    if (!succeeded) {
+        free(*json);
+        *json = NULL;
+        *json_length = 0U;
+    }
+    return succeeded;
+}
+
+bool vr_youtube_sources_scan_json(vr_db_pool *database, const vr_config *config,
+                                  const char *path, const char *body,
+                                  size_t body_length, char **json,
+                                  size_t *json_length, vr_error *error) {
+    char source_uuid[37];
+    vr_json_document *document = NULL;
+    bool has_limit = false;
+    bool has_auto = false;
+    bool auto_process = true;
+    int64_t limit = 20;
+    const char *parameters[1];
+    vr_db_result *source = NULL;
+    bool succeeded;
+    *json = NULL;
+    *json_length = 0U;
+    if (!source_uuid_from_path(path, source_uuid, error)) return false;
+    if (body_length != 0U) {
+        vr_json_value value;
+        if (!vr_json_parse(body, body_length, VR_YOUTUBE_SOURCES_JSON_LIMIT,
+                           &document, error)) return false;
+        if (!vr_json_root_is_object(document)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "request body must be a JSON object");
+            vr_json_document_free(document);
+            return false;
+        }
+        if (vr_json_object_has(document, "limit")) {
+            value = vr_json_object_get_value(document, vr_json_root_value(document), "limit");
+            if (vr_json_object_is_null(document, "limit")) {
+                has_limit = false;
+            } else if (value == NULL || !vr_json_value_i64(document, value, &limit) ||
+                       limit < 1 || limit > 200) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "scan_limit must be 1..200");
+                vr_json_document_free(document);
+                return false;
+            } else {
+                has_limit = true;
+            }
+        }
+        if (vr_json_object_has(document, "auto_process")) {
+            value = vr_json_object_get_value(document, vr_json_root_value(document),
+                                             "auto_process");
+            if (vr_json_object_is_null(document, "auto_process")) {
+                has_auto = false;
+            } else if (value == NULL || !vr_json_value_is_bool(document, value, &auto_process)) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "auto_process must be a boolean or null");
+                vr_json_document_free(document);
+                return false;
+            } else {
+                has_auto = true;
+            }
+        }
+    }
+    parameters[0] = source_uuid;
+    if (!query(database, "SELECT id FROM youtube_sources WHERE id=$1::uuid",
+               1, parameters, &source, error)) {
+        vr_json_document_free(document);
+        return false;
+    }
+    if (vr_db_result_rows(source) == 0U) {
+        vr_db_result_free(source);
+        vr_json_document_free(document);
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
+        return false;
+    }
+    vr_db_result_free(source);
+    source = NULL;
+    succeeded = source_scan_execute(database, config, source_uuid, has_limit,
+                                    limit, has_auto, auto_process, false, 0, 0U,
+                                    NULL,
+                                    json, json_length, error);
+    vr_json_document_free(document);
+    return succeeded;
+}
+
+bool vr_youtube_sources_scan_start_json(vr_db_pool *database,
+                                        const vr_config *config,
+                                        const char *path, const char *body,
+                                        size_t body_length, char **json,
+                                        size_t *json_length, vr_error *error) {
+    char source_uuid[37];
+    char token[37] = {0};
+    char *started_at = NULL;
+    vr_json_document *document = NULL;
+    vr_db_result *source = NULL;
+    vr_source_scan_worker_args *arguments = NULL;
+    pthread_attr_t thread_attributes;
+    pthread_t thread;
+    bool has_limit = false;
+    bool has_auto = false;
+    bool auto_process = true;
+    bool worker_reserved = false;
+    bool attributes_initialized = false;
+    bool launched = false;
+    int64_t limit = 20;
+    int thread_result;
+    const char *parameters[1];
+    bool succeeded = false;
+    *json = NULL;
+    *json_length = 0U;
+    if (error != NULL) vr_error_clear(error);
+    if (!source_uuid_from_path(path, source_uuid, error)) goto done;
+    if (body_length != 0U) {
+        vr_json_value value;
+        if (!vr_json_parse(body, body_length, VR_YOUTUBE_SOURCES_JSON_LIMIT,
+                           &document, error)) goto done;
+        if (!vr_json_root_is_object(document)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "request body must be a JSON object");
+            goto done;
+        }
+        if (vr_json_object_has(document, "limit")) {
+            value = vr_json_object_get_value(document, vr_json_root_value(document), "limit");
+            if (vr_json_object_is_null(document, "limit")) {
+                has_limit = false;
+            } else if (value == NULL || !vr_json_value_i64(document, value, &limit) ||
+                       limit < 1 || limit > 200) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "scan_limit must be 1..200");
+                goto done;
+            } else {
+                has_limit = true;
+            }
+        }
+        if (vr_json_object_has(document, "auto_process")) {
+            value = vr_json_object_get_value(document, vr_json_root_value(document),
+                                             "auto_process");
+            if (vr_json_object_is_null(document, "auto_process")) {
+                has_auto = false;
+            } else if (value == NULL || !vr_json_value_is_bool(document, value, &auto_process)) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "auto_process must be a boolean or null");
+                goto done;
+            } else {
+                has_auto = true;
+            }
+        }
+    }
+    parameters[0] = source_uuid;
+    if (!query(database, "SELECT id FROM youtube_sources WHERE id=$1::uuid",
+               1, parameters, &source, error)) goto done;
+    if (vr_db_result_rows(source) == 0U) {
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
+        goto done;
+    }
+    vr_db_result_free(source);
+    source = NULL;
+    if (!source_scan_claim(database, source_uuid, token, source_scan_ttl(),
+                           &started_at, error)) goto done;
+    if (!source_scan_worker_reserve(error)) goto done;
+    worker_reserved = true;
+    if (!source_scan_accepted_response(started_at, json, json_length, error)) goto done;
+    arguments = calloc(1U, sizeof(*arguments));
+    if (arguments == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                     "unable to allocate YouTube source scan worker");
+        goto done;
+    }
+    arguments->database = database;
+    arguments->config = config;
+    (void)snprintf(arguments->source_uuid, sizeof(arguments->source_uuid), "%s", source_uuid);
+    (void)snprintf(arguments->token, sizeof(arguments->token), "%s", token);
+    arguments->has_limit = has_limit;
+    arguments->limit = limit;
+    arguments->has_auto = has_auto;
+    arguments->auto_process = auto_process;
+    thread_result = pthread_attr_init(&thread_attributes);
+    if (thread_result != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "unable to initialize YouTube source scan worker");
+        goto done;
+    }
+    attributes_initialized = true;
+    thread_result = pthread_attr_setdetachstate(&thread_attributes,
+                                                PTHREAD_CREATE_DETACHED);
+    if (thread_result == 0)
+        thread_result = pthread_create(&thread, &thread_attributes,
+                                       source_scan_worker, arguments);
+    if (thread_result != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "unable to start YouTube source scan worker");
+        goto done;
+    }
+    launched = true;
+    worker_reserved = false;
+    arguments = NULL;
+    succeeded = true;
+done:
+    if (attributes_initialized) (void)pthread_attr_destroy(&thread_attributes);
+    if (!launched && token[0] != '\0')
+        source_scan_release_claim(database, source_uuid, token);
+    if (!launched && worker_reserved) source_scan_worker_release();
+    if (!launched) free(arguments);
+    free(started_at);
+    vr_db_result_free(source);
+    vr_json_document_free(document);
+    vr_crypto_clear(token, sizeof(token));
+    if (!succeeded) {
+        free(*json);
+        *json = NULL;
+        *json_length = 0U;
+    }
+    return succeeded;
+}
+
+bool vr_youtube_sources_scan_identity_json(vr_db_pool *database,
+                                           const vr_config *config,
+                                           const char *body, size_t body_length,
+                                           char **json, size_t *json_length,
+                                           vr_error *error) {
+    vr_json_document *document = NULL;
+    vr_patch_text type = {0};
+    vr_patch_text source_id = {0};
+    vr_patch_text since_text = {0};
+    int64_t limit = 20;
+    int64_t since = 0;
+    uint32_t since_nanoseconds = 0U;
+    bool auto_process = true;
+    bool has_since = false;
+    bool has_limit = true;
+    bool has_auto = true;
+    char source_uuid[37];
+    char *row_id = NULL;
+    size_t row_id_length = 0U;
+    const char *parameters[2];
+    vr_db_result *result = NULL;
+    bool succeeded = false;
+    *json = NULL;
+    *json_length = 0U;
+    if (!vr_json_parse(body, body_length, VR_YOUTUBE_SOURCES_JSON_LIMIT,
+                       &document, error)) return false;
+    if (!vr_json_root_is_object(document) ||
+        !optional_text(document, "source_type", false, 0U, &type, error) ||
+        !optional_text(document, "source_id", false, 0U, &source_id, error) ||
+        !optional_text(document, "since", false, 0U, &since_text, error)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "request body must be a JSON object");
+        goto done;
+    }
+    if (type.value == NULL || source_id.value == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "source_type and source_id are required");
+        goto done;
+    }
+    if (vr_json_object_has(document, "limit")) {
+        if (!vr_json_object_i64(document, "limit", &limit) || limit < 1 || limit > 200) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "scan_limit must be 1..200");
+            goto done;
+        }
+    }
+    if (vr_json_object_has(document, "auto_process")) {
+        if (!vr_json_object_bool(document, "auto_process", &auto_process)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "auto_process must be a boolean");
+            goto done;
+        }
+    }
+    if (since_text.value != NULL) {
+        has_since = scan_parse_rfc3339(since_text.value, strlen(since_text.value),
+                                       &since, &since_nanoseconds);
+        if (!has_since) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "since must be an RFC3339 timestamp");
+            goto done;
+        }
+    }
+    parameters[0] = type.value;
+    parameters[1] = source_id.value;
+    if (!query(database,
+               "SELECT id::text FROM youtube_sources WHERE source_type::text=$1 AND source_id=$2",
+               2, parameters, &result, error)) goto done;
+    if (vr_db_result_rows(result) == 0U) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "source not found");
+        goto done;
+    }
+    row_id = (char *)vr_db_result_value(result, 0U, 0U, &row_id_length);
+    if (row_id == NULL || row_id_length != 36U) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "YouTube source query returned an invalid ID");
+        goto done;
+    }
+    memcpy(source_uuid, row_id, row_id_length);
+    source_uuid[row_id_length] = '\0';
+    vr_db_result_free(result);
+    result = NULL;
+    succeeded = source_scan_execute(database, config, source_uuid, has_limit,
+                                    limit, has_auto, auto_process, has_since, since,
+                                    since_nanoseconds,
+                                    NULL,
+                                    json, json_length, error);
+done:
+    vr_db_result_free(result);
+    vr_json_document_free(document);
+    free(type.owned);
+    free(source_id.owned);
+    free(since_text.owned);
+    return succeeded;
+}
+
+bool vr_youtube_ingest_json(vr_db_pool *database, const char *body,
+                            size_t body_length, bool *deduped,
+                            char **json, size_t *json_length,
+                            vr_error *error) {
+    vr_json_document *document = NULL;
+    vr_json_document *response = NULL;
+    const char *url = NULL;
+    const char *license = "authorized";
+    const char *proof_text = NULL;
+    size_t url_length = 0U;
+    size_t license_length = 0U;
+    size_t proof_length = 0U;
+    vr_json_value value;
+    char video_id[12];
+    char task_uuid[37];
+    char *proof = NULL;
+    bool has_auto_publish = false;
+    bool auto_publish;
+    bool owned = false;
+    bool succeeded = false;
+    const char *parameters[2];
+    vr_db_result *result = NULL;
+    *deduped = false;
+    *json = NULL;
+    *json_length = 0U;
+    if (error != NULL) vr_error_clear(error);
+    if (!vr_json_parse(body, body_length, VR_YOUTUBE_SOURCES_JSON_LIMIT,
+                       &document, error)) goto done;
+    if (!vr_json_root_is_object(document)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "request body must be a JSON object");
+        goto done;
+    }
+    if (!vr_json_object_string(document, "url", &url, &url_length) ||
+        memchr(url, '\0', url_length) != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "url must be a string");
+        goto done;
+    }
+    if (vr_json_object_has(document, "license")) {
+        if (!vr_json_object_string(document, "license", &license, &license_length) ||
+            memchr(license, '\0', license_length) != NULL) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "license must be a string");
+            goto done;
+        }
+    } else {
+        license_length = strlen(license);
+    }
+    if (vr_json_object_has(document, "proof_url") &&
+        !vr_json_object_is_null(document, "proof_url")) {
+        value = vr_json_object_get_value(document, vr_json_root_value(document),
+                                         "proof_url");
+        if (value == NULL ||
+            !vr_json_value_is_string(document, value, &proof_text, &proof_length)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "proof_url must be a string or null");
+            goto done;
+        }
+    }
+    if (vr_json_object_has(document, "auto_publish") &&
+        !vr_json_object_is_null(document, "auto_publish")) {
+        value = vr_json_object_get_value(document, vr_json_root_value(document),
+                                         "auto_publish");
+        if (value == NULL ||
+            !vr_json_value_is_bool(document, value, &auto_publish)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "auto_publish must be a boolean or null");
+            goto done;
+        }
+        has_auto_publish = true;
+    }
+    (void)has_auto_publish;
+    (void)auto_publish;
+    if (!((license_length == 3U && memcmp(license, "own", 3U) == 0) ||
+          (license_length == 10U && memcmp(license, "authorized", 10U) == 0) ||
+          (license_length == 2U && memcmp(license, "cc", 2U) == 0) ||
+          (license_length == 7U && memcmp(license, "unknown", 7U) == 0))) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid YouTube license");
+        goto done;
+    }
+    if (proof_text != NULL &&
+        !verify_ingest_proof(proof_text, proof_length, &proof, error)) goto done;
+    if (!youtube_video_id_from_url(url, video_id, error)) goto done;
+    if (!youtube_ingest_create_task(database, video_id, license,
+                                    task_uuid, deduped, error)) goto done;
+    if (*deduped) {
+        vr_error ownership_error;
+        if (!youtube_ingest_owned(database, task_uuid, &owned, &ownership_error) ||
+            !owned) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "YouTube video was imported by the original V1 service");
+            goto done;
+        }
+    } else if (proof != NULL) {
+        static const char proof_sql[] =
+            "UPDATE tasks SET source_proof_url=$1 WHERE id=$2::uuid";
+        parameters[0] = proof;
+        parameters[1] = task_uuid;
+        if (!query(database, proof_sql, 2, parameters, &result, error)) goto done;
+        vr_db_result_free(result);
+        result = NULL;
+    }
+    if (!vr_json_parse("{}", 2U, 2U, &response, error) ||
+        !vr_json_object_set_string(response, "task_id", task_uuid,
+                                   strlen(task_uuid), error) ||
+        !vr_json_object_set_bool(response, "deduped", *deduped, error) ||
+        !vr_json_object_set_string(response, "source_id", video_id,
+                                   strlen(video_id), error) ||
+        !vr_json_write(response, json, json_length, error)) goto done;
+    succeeded = true;
+done:
+    vr_db_result_free(result);
+    vr_json_document_free(response);
+    vr_json_document_free(document);
+    free(proof);
+    if (!succeeded) {
+        free(*json);
+        *json = NULL;
+        *json_length = 0U;
+    }
+    return succeeded;
+}
+
+bool vr_youtube_sources_list_json(vr_db_pool *database, char **json,
+                                  size_t *json_length, vr_error *error) {
+    static const char sql[] =
+        "SELECT COALESCE(json_agg(to_json(source_row) ORDER BY created_at DESC)::text,'[]') "
+        "FROM (";
+    static const char tail[] = ") source_row";
+    const size_t source_length = sizeof(source_fields_sql) - 1U;
+    const size_t sql_length = sizeof(sql) - 1U;
+    const size_t tail_length = sizeof(tail) - 1U;
+    char *statement;
+    vr_db_result *result = NULL;
+    bool succeeded;
+    *json = NULL;
+    *json_length = 0U;
+    if (source_length > SIZE_MAX - sql_length - tail_length - 1U) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "YouTube source query is too large");
+        return false;
+    }
+    statement = malloc(sql_length + source_length + tail_length + 1U);
+    if (statement == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate YouTube source query");
+        return false;
+    }
+    memcpy(statement, sql, sql_length);
+    memcpy(statement + sql_length, source_fields_sql, source_length);
+    memcpy(statement + sql_length + source_length, tail, tail_length + 1U);
+    succeeded = query(database, statement, 0, NULL, &result, error) &&
+                copy_json_column(result, json, json_length, error);
+    free(statement);
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
+                                   const char *body, size_t body_length,
+                                   char **json, size_t *json_length,
+                                   vr_error *error) {
+    static const char update_sql[] =
+        "UPDATE youtube_sources SET license=COALESCE($1::youtube_source_license,license),"
+        "proof_url=CASE WHEN $2::boolean THEN $3::text ELSE proof_url END,"
+        "enabled=COALESCE($4::boolean,enabled),"
+        "scan_interval_minutes=COALESCE($5::integer,scan_interval_minutes),"
+        "scan_limit=COALESCE($6::integer,scan_limit),"
+        "auto_process=COALESCE($7::boolean,auto_process),"
+        "display_name=CASE WHEN $8::boolean THEN $9::text ELSE display_name END,"
+        "updated_at=now() WHERE id=$10::uuid";
+    char id[37];
+    char interval_storage[32];
+    char limit_storage[32];
+    char enabled_storage[6];
+    char auto_storage[6];
+    char proof_set_storage[6];
+    char display_set_storage[6];
+    const char *license_parameter = NULL;
+    const char *interval_parameter = NULL;
+    const char *limit_parameter = NULL;
+    const char *enabled_parameter = NULL;
+    const char *auto_parameter = NULL;
+    const char *proof_set_parameter;
+    const char *display_set_parameter;
+    const char *parameters[10];
+    vr_patch_text license = {0};
+    vr_patch_text proof = {0};
+    vr_patch_text display = {0};
+    vr_json_document *document = NULL;
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    unsigned long affected_rows = 0UL;
+    bool succeeded = false;
+    *json = NULL;
+    *json_length = 0U;
+    if (!source_uuid_from_path(path, id, error)) return false;
+    if (!vr_json_parse(body, body_length, VR_YOUTUBE_SOURCES_JSON_LIMIT,
+                       &document, error)) return false;
+    if (!vr_json_root_is_object(document)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "request body must be a JSON object");
+        goto done;
+    }
+    if (!optional_text(document, "license", false, 0U, &license, error) ||
+        !optional_text(document, "proof_url", true, SIZE_MAX, &proof, error) ||
+        !optional_text(document, "display_name", true, 255U, &display, error) ||
+        !optional_boolean(document, "enabled", enabled_storage, &enabled_parameter, error) ||
+        !optional_boolean(document, "auto_process", auto_storage, &auto_parameter, error) ||
+        !optional_integer(document, "scan_interval_minutes", 1, 1440,
+                          interval_storage, &interval_parameter, error) ||
+        !optional_integer(document, "scan_limit", 1, 200,
+                          limit_storage, &limit_parameter, error)) goto done;
+    if (license.value != NULL) {
+        if (!valid_license(license.value)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "unsupported source license");
+            goto done;
+        }
+        license_parameter = license.value;
+    }
+    (void)snprintf(proof_set_storage, sizeof(proof_set_storage), "%s",
+                   proof.present ? "true" : "false");
+    (void)snprintf(display_set_storage, sizeof(display_set_storage), "%s",
+                   display.present ? "true" : "false");
+    proof_set_parameter = proof_set_storage;
+    display_set_parameter = display_set_storage;
+    parameters[0] = license_parameter;
+    parameters[1] = proof_set_parameter;
+    parameters[2] = proof.value;
+    parameters[3] = enabled_parameter;
+    parameters[4] = interval_parameter;
+    parameters[5] = limit_parameter;
+    parameters[6] = auto_parameter;
+    parameters[7] = display_set_parameter;
+    parameters[8] = display.value;
+    parameters[9] = id;
+    if (!vr_db_transaction_begin(database, &transaction, error) ||
+        !vr_db_transaction_query(transaction, update_sql, 10, parameters,
+                                 &result, error)) goto done;
+    if (!vr_db_result_affected_rows(result, &affected_rows)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "database did not return affected row count");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (affected_rows == 0UL) {
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
+        goto done;
+    }
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    succeeded = load_source_json(database, id, json, json_length, error);
+done:
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_db_result_free(result);
+    vr_json_document_free(document);
+    free(license.owned);
+    free(proof.owned);
+    free(display.owned);
+    return succeeded;
+}
+
+bool vr_youtube_sources_delete_json(vr_db_pool *database, const char *path,
+                                    char **json, size_t *json_length,
+                                    vr_error *error) {
+    static const char sql[] = "DELETE FROM youtube_sources WHERE id=$1::uuid";
+    char id[37];
+    const char *parameters[1];
+    vr_db_result *result = NULL;
+    unsigned long affected_rows = 0UL;
+    *json = NULL;
+    *json_length = 0U;
+    if (!source_uuid_from_path(path, id, error)) return false;
+    parameters[0] = id;
+    if (!query(database, sql, 1, parameters, &result, error)) return false;
+    if (!vr_db_result_affected_rows(result, &affected_rows)) {
+        vr_db_result_free(result);
+        vr_error_set(error, VR_ERROR_INTERNAL, "database did not return affected row count");
+        return false;
+    }
+    vr_db_result_free(result);
+    if (affected_rows == 0UL) {
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
+        return false;
+    }
+    *json = strdup("{\"ok\":true}");
+    if (*json == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate YouTube source response");
+        return false;
+    }
+    *json_length = strlen(*json);
+    return true;
+}

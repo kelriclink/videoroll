@@ -1,0 +1,1726 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "videoroll/http_server.h"
+
+#include "videoroll/auth.h"
+#include "videoroll/admin_auth.h"
+#include "videoroll/alerts.h"
+#include "videoroll/ai_usage.h"
+#include "videoroll/contracts.h"
+#include "videoroll/crypto.h"
+#include "videoroll/json.h"
+#include "videoroll/settings_read.h"
+#include "videoroll/settings_review.h"
+#include "videoroll/settings_youtube.h"
+#include "videoroll/settings_write.h"
+#include "videoroll/task_read.h"
+#include "videoroll/trusted_proxy.h"
+#include "videoroll/youtube_home_scan.h"
+#include "videoroll/youtube_sources.h"
+
+#include <libwebsockets.h>
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <errno.h>
+
+#define VR_HTTP_PATH_CAPACITY 2048U
+#define VR_HTTP_METHOD_CAPACITY 16U
+#define VR_HTTP_BODY_LIMIT (2U * 1024U * 1024U)
+#define VR_HTTP_RESPONSE_LIMIT (4U * 1024U * 1024U)
+#define VR_HTTP_WRITE_CHUNK 384U
+#define VR_HTTP_HEADER_CAPACITY 4096U
+
+typedef struct {
+    char path[VR_HTTP_PATH_CAPACITY];
+    char method[VR_HTTP_METHOD_CAPACITY];
+    char *response;
+    char *request_body;
+    size_t request_body_length;
+    size_t response_length;
+    size_t response_offset;
+    unsigned int response_status;
+    bool wait_for_body;
+    bool response_pending;
+} vr_http_session;
+
+typedef struct {
+    const vr_config *config;
+    vr_db_pool *database;
+    const char *service_role;
+} vr_http_context;
+
+static int queue_response(struct lws *wsi, vr_http_session *session,
+                          unsigned int status, const char *json_body);
+
+static volatile sig_atomic_t vr_stop_requested;
+
+static void request_stop(int signal_number) {
+    (void)signal_number;
+    vr_stop_requested = 1;
+}
+
+static const char *http_method_name(int method) {
+    switch (method) {
+    case LWSHUMETH_GET: return "GET";
+    case LWSHUMETH_POST: return "POST";
+    case LWSHUMETH_PUT: return "PUT";
+    case LWSHUMETH_PATCH: return "PATCH";
+    case LWSHUMETH_DELETE: return "DELETE";
+    case LWSHUMETH_HEAD: return "HEAD";
+    case LWSHUMETH_OPTIONS: return "OPTIONS";
+    default: return "UNKNOWN";
+    }
+}
+
+static void reset_session(vr_http_session *session) {
+    vr_crypto_clear(session->request_body, session->request_body_length);
+    free(session->request_body);
+    free(session->response);
+    memset(session, 0, sizeof(*session));
+}
+
+static const char *contract_path(const char *path) {
+    static const char prefix[] = "/api/v1";
+    static const char auth_prefix[] = "/api/auth";
+    if (strcmp(path, "/health") == 0 || strcmp(path, "/ready") == 0) {
+        return path;
+    }
+    if (strncmp(path, auth_prefix, sizeof(auth_prefix) - 1U) == 0 &&
+        (path[sizeof(auth_prefix) - 1U] == '/' || path[sizeof(auth_prefix) - 1U] == '\0')) {
+        const char *stripped = path + 4U;
+        return stripped[0] == '\0' ? "/" : stripped;
+    }
+    if (strncmp(path, prefix, sizeof(prefix) - 1U) == 0 &&
+        (path[sizeof(prefix) - 1U] == '/' || path[sizeof(prefix) - 1U] == '\0')) {
+        const char *stripped = path + sizeof(prefix) - 1U;
+        return stripped[0] == '\0' ? "/" : stripped;
+    }
+    return NULL;
+}
+
+static bool copy_header(struct lws *wsi, enum lws_token_indexes token,
+                        char output[VR_HTTP_HEADER_CAPACITY]) {
+    const int length = lws_hdr_total_length(wsi, token);
+    int copied;
+    output[0] = '\0';
+    if (length <= 0 || (size_t)length >= VR_HTTP_HEADER_CAPACITY) {
+        return true;
+    }
+    copied = lws_hdr_copy(wsi, output, (int)VR_HTTP_HEADER_CAPACITY, token);
+    if (copied < 0) {
+        output[0] = '\0';
+        return false;
+    }
+    output[(size_t)copied < VR_HTTP_HEADER_CAPACITY ? (size_t)copied : 0U] = '\0';
+    return true;
+}
+
+static bool copy_internal_token_header(struct lws *wsi,
+                                       char output[VR_HTTP_HEADER_CAPACITY]) {
+    static const char name[] = "x-videoroll-v2-internal-token:";
+    int copied;
+    const int length = lws_hdr_custom_length(wsi, name, (int)(sizeof(name) - 1U));
+    output[0] = '\0';
+    if (length <= 0 || (size_t)length >= VR_HTTP_HEADER_CAPACITY) {
+        return true;
+    }
+    copied = lws_hdr_custom_copy(wsi, output, (int)VR_HTTP_HEADER_CAPACITY,
+                                 name, (int)(sizeof(name) - 1U));
+    if (copied < 0) {
+        output[0] = '\0';
+        return false;
+    }
+    output[(size_t)copied < VR_HTTP_HEADER_CAPACITY ? (size_t)copied : 0U] = '\0';
+    return true;
+}
+
+static bool copy_custom_header(struct lws *wsi, const char *name,
+                              char output[VR_HTTP_HEADER_CAPACITY]) {
+    const int name_length = (int)strlen(name);
+    const int length = lws_hdr_custom_length(wsi, name, name_length);
+    int copied;
+    output[0] = '\0';
+    if (length <= 0 || (size_t)length >= VR_HTTP_HEADER_CAPACITY) {
+        return true;
+    }
+    copied = lws_hdr_custom_copy(wsi, output, (int)VR_HTTP_HEADER_CAPACITY,
+                                 name, name_length);
+    if (copied < 0) {
+        output[0] = '\0';
+        return false;
+    }
+    output[(size_t)copied < VR_HTTP_HEADER_CAPACITY ? (size_t)copied : 0U] = '\0';
+    return true;
+}
+
+static bool public_auth_endpoint(const vr_route_contract *route) {
+    if (route == NULL || strcmp(route->service, "orchestrator_api") != 0) {
+        return false;
+    }
+    /* The remote YouTube route has its own Bearer auth on POST, and its
+     * retired GET must remain publicly discoverable with HTTP 410. */
+    if (strcmp(route->path, "/remote/auto/youtube") == 0) {
+        return true;
+    }
+    return strcmp(route->path, "/auth/status") == 0 ||
+            strcmp(route->path, "/auth/login") == 0 ||
+            strcmp(route->path, "/auth/logout") == 0 ||
+            strcmp(route->path, "/auth/setup") == 0;
+}
+
+static bool query_limit(struct lws *wsi, char value[32], long long *limit,
+                        bool *provided) {
+    char raw[64];
+    char *end = NULL;
+    long long parsed;
+    int length = lws_get_urlarg_by_name_safe(wsi, "limit", raw, (int)sizeof(raw));
+    *provided = length >= 0;
+    if (length < 0) {
+        *limit = 50;
+        (void)snprintf(value, 32U, "%d", 50);
+        return true;
+    }
+    if ((size_t)length >= sizeof(raw) - 1U || length == 0) {
+        return false;
+    }
+    errno = 0;
+    parsed = strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0') {
+        return false;
+    }
+    if (parsed < 1) {
+        parsed = 1;
+    } else if (parsed > 500) {
+        parsed = 500;
+    }
+    *limit = parsed;
+    return snprintf(value, 32U, "%lld", parsed) > 0;
+}
+
+static bool query_status(struct lws *wsi, char status[64], bool *provided) {
+    int length = lws_get_urlarg_by_name_safe(wsi, "status", status, 64);
+    *provided = length >= 0;
+    if (length < 0) {
+        status[0] = '\0';
+        return true;
+    }
+    return length > 0 && length < 63 && vr_task_status_valid(status);
+}
+
+static int respond_task_read(struct lws *wsi, vr_http_session *session,
+                             vr_task_read_status result,
+                             vr_json_payload *payload) {
+    int response;
+    if (result == VR_TASK_READ_NOT_FOUND) {
+        return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
+                              "{\"detail\":\"resource not found: task not found\"}");
+    }
+    if (result == VR_TASK_READ_ITEM_NOT_FOUND) {
+        return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
+                              "{\"detail\":\"resource not found: publish_meta not saved\"}");
+    }
+    if (result != VR_TASK_READ_OK || payload == NULL || payload->data == NULL) {
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    response = queue_response(wsi, session, HTTP_STATUS_OK, payload->data);
+    vr_json_payload_clear(payload);
+    return response;
+}
+
+static int list_tasks(struct lws *wsi, vr_http_session *session,
+                      const vr_http_context *context) {
+    char status[64];
+    char limit_value[32];
+    bool status_provided;
+    bool limit_provided;
+    long long limit;
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!query_status(wsi, status, &status_provided)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid TaskStatus filter\"}");
+    }
+    if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid limit query parameter\"}");
+    }
+    (void)limit_provided;
+    (void)limit_value;
+    result = vr_task_list_json(context->database, context->config->storage_root,
+                               status_provided ? status : NULL,
+                               limit, &payload, &error);
+    if (result != VR_TASK_READ_OK) {
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static bool valid_uuid_text(const char *input) {
+    size_t index;
+    if (input == NULL || strlen(input) != 36U) {
+        return false;
+    }
+    for (index = 0U; index < 36U; ++index) {
+        const char byte = input[index];
+        if (index == 8U || index == 13U || index == 18U || index == 23U) {
+            if (byte != '-') {
+                return false;
+            }
+        } else if (!((byte >= '0' && byte <= '9') ||
+                     (byte >= 'a' && byte <= 'f') ||
+                     (byte >= 'A' && byte <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool task_uuid_from_path(const char *path, const char *suffix, char output[37]) {
+    static const char prefix[] = "/tasks/";
+    const char *segment;
+    if (strncmp(path, prefix, sizeof(prefix) - 1U) != 0) {
+        return false;
+    }
+    segment = path + sizeof(prefix) - 1U;
+    if (strlen(segment) < 36U || !valid_uuid_text(segment)) {
+        char candidate[37];
+        if (strlen(segment) < 36U) {
+            return false;
+        }
+        memcpy(candidate, segment, 36U);
+        candidate[36] = '\0';
+        if (!valid_uuid_text(candidate)) {
+            return false;
+        }
+        memcpy(output, candidate, sizeof(candidate));
+    } else {
+        memcpy(output, segment, 37U);
+    }
+    if (suffix != NULL) {
+        return strcmp(segment + 36U, suffix) == 0;
+    }
+    return segment[36] == '\0';
+}
+
+static int get_task(struct lws *wsi, vr_http_session *session,
+                    const vr_http_context *context, const char *path) {
+    char id[37];
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!task_uuid_from_path(path, NULL, id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    result = vr_task_get_json(context->database, context->config->storage_root,
+                              id, &payload, &error);
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static int list_task_assets(struct lws *wsi, vr_http_session *session,
+                            const vr_http_context *context, const char *path) {
+    char task_id[37];
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!task_uuid_from_path(path, "/assets", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    result = vr_task_assets_json(context->database, task_id, &payload, &error);
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static int list_task_subtitle_jobs(struct lws *wsi, vr_http_session *session,
+                                   const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char limit_value[32];
+    long long limit;
+    bool limit_provided;
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!task_uuid_from_path(path, "/subtitle_jobs", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid limit query parameter\"}");
+    }
+    (void)limit_provided;
+    (void)limit_value;
+    result = vr_task_subtitle_jobs_json(context->database, task_id, limit,
+                                        &payload, &error);
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static int list_task_playout_assets(struct lws *wsi, vr_http_session *session,
+                                    const vr_http_context *context, const char *path) {
+    char task_id[37];
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!task_uuid_from_path(path, "/playout-assets", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    result = vr_task_playout_assets_json(context->database, task_id, &payload, &error);
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static int list_converted_videos(struct lws *wsi, vr_http_session *session,
+                                 const vr_http_context *context) {
+    char limit_value[32];
+    long long limit;
+    bool limit_provided;
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid limit query parameter\"}");
+    }
+    (void)limit_provided;
+    (void)limit_value;
+    if (limit > 200) limit = 200;
+    result = vr_task_converted_videos_json(context->database, limit, &payload, &error);
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static int list_task_dubbing_jobs(struct lws *wsi, vr_http_session *session,
+                                  const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char limit_value[32];
+    long long limit;
+    bool limit_provided;
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!task_uuid_from_path(path, "/dubbing_jobs", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid limit query parameter\"}");
+    }
+    (void)limit_provided;
+    (void)limit_value;
+    result = vr_task_dubbing_jobs_json(context->database, task_id, limit, &payload, &error);
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static int list_task_publish_jobs(struct lws *wsi, vr_http_session *session,
+                                  const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char limit_value[32];
+    long long limit;
+    bool limit_provided;
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!task_uuid_from_path(path, "/publish_jobs", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid limit query parameter\"}");
+    }
+    (void)limit_provided;
+    (void)limit_value;
+    result = vr_task_publish_jobs_json(context->database, task_id, limit, &payload, &error);
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static int list_task_publish_batches(struct lws *wsi, vr_http_session *session,
+                                     const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char raw[64];
+    char *end = NULL;
+    long long limit = 20;
+    const int raw_length = lws_get_urlarg_by_name_safe(
+        wsi, "limit", raw, (int)sizeof(raw));
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!task_uuid_from_path(path, "/publish_batches", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    if (raw_length >= 0) {
+        if (raw_length == 0 || (size_t)raw_length >= sizeof(raw) - 1U) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"limit must be between 1 and 100\"}");
+        }
+        errno = 0;
+        limit = strtoll(raw, &end, 10);
+        if (errno != 0 || end == raw || *end != '\0' || limit < 1 || limit > 100) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"limit must be between 1 and 100\"}");
+        }
+    }
+    result = vr_task_publish_batches_json(context->database, task_id, limit,
+                                          &payload, &error);
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static int get_task_publish_meta(struct lws *wsi, vr_http_session *session,
+                                 const vr_http_context *context, const char *path) {
+    char task_id[37];
+    vr_json_payload payload = {0};
+    vr_error error;
+    vr_task_read_status result;
+
+    if (!task_uuid_from_path(path, "/publish_meta", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    result = vr_task_publish_meta_json(context->database, context->config->storage_root,
+                                       task_id, &payload, &error);
+    if (result == VR_TASK_READ_ERROR && error.code == VR_ERROR_INVALID_ARGUMENT) {
+        char body[384];
+        (void)snprintf(body, sizeof(body), "{\"detail\":\"invalid input: %s\"}", error.message);
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, body);
+    }
+    return respond_task_read(wsi, session, result, &payload);
+}
+
+static bool cleanup_flag_enabled(const char *name) {
+    const char *value = getenv(name);
+    return value != NULL && (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+}
+
+static int get_storage_settings(struct lws *wsi, vr_http_session *session,
+                                const vr_http_context *context) {
+    char raw[16] = {0};
+    char *response = NULL;
+    size_t response_length = 0U;
+    const int raw_length = lws_get_urlarg_by_name_safe(
+        wsi, "include_capabilities", raw, (int)sizeof(raw));
+    bool include_capabilities = false;
+    vr_error error;
+
+    if (raw_length >= 0) {
+        if (strcmp(raw, "true") == 0) {
+            include_capabilities = true;
+        } else if (strcmp(raw, "false") != 0) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"include_capabilities must be a boolean\"}");
+        }
+    }
+    if (!vr_settings_storage_json(
+            context->database, include_capabilities,
+            cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP"),
+            cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_SCHEDULED_CLEANUP"),
+            context->config->cleanup_grace_seconds / 3600U,
+            &response, &response_length, &error)) {
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    {
+        const int result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+        free(response);
+        return result;
+    }
+}
+
+static int put_storage_settings(struct lws *wsi, vr_http_session *session,
+                                const vr_http_context *context) {
+    vr_json_document *document = NULL;
+    bool asset_ttl_days_changed = false;
+    int64_t asset_ttl_days = 0;
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int result;
+
+    if (!vr_json_parse(session->request_body, session->request_body_length,
+                       VR_HTTP_BODY_LIMIT, &document, &error)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid JSON body\"}");
+    }
+    if (!vr_json_root_is_object(document)) {
+        vr_json_document_free(document);
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid input: storage settings must be an object\"}");
+    }
+    if (vr_json_object_has(document, "asset_ttl_days") &&
+        !vr_json_object_is_null(document, "asset_ttl_days")) {
+        if (!vr_json_object_i64(document, "asset_ttl_days", &asset_ttl_days)) {
+            vr_json_document_free(document);
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid input: asset_ttl_days must be an integer\"}");
+        }
+        asset_ttl_days_changed = true;
+    }
+    if (!vr_settings_storage_update_json(context->database, asset_ttl_days_changed,
+                                         asset_ttl_days, &response,
+                                         &response_length, &error)) {
+        vr_json_document_free(document);
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    vr_json_document_free(document);
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static int get_remote_api_settings(struct lws *wsi, vr_http_session *session,
+                                   const vr_http_context *context) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+
+    if (!vr_settings_remote_api_json(context->database, &response,
+                                     &response_length, &error)) {
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    {
+        const int result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+        free(response);
+        return result;
+    }
+}
+
+static int get_publish_review_settings(struct lws *wsi, vr_http_session *session,
+                                       const vr_http_context *context) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int result;
+
+    if (!vr_settings_review_json(context->database, &response,
+                                 &response_length, &error)) {
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static int put_publish_review_settings(struct lws *wsi, vr_http_session *session,
+                                       const vr_http_context *context) {
+    vr_json_document *document = NULL;
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int result;
+
+    if (!vr_json_parse(session->request_body, session->request_body_length,
+                       VR_HTTP_BODY_LIMIT, &document, &error)) {
+        return queue_response(wsi, session, 422U,
+                              "{\"detail\":\"invalid JSON body\"}");
+    }
+    if (!vr_json_root_is_object(document)) {
+        vr_json_document_free(document);
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid input: review settings must be object\"}");
+    }
+    vr_json_document_free(document);
+    document = NULL;
+    if (!vr_settings_review_update_json(context->database,
+                                        session->request_body,
+                                        session->request_body_length,
+                                        &response, &response_length, &error)) {
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            char body[384];
+            (void)snprintf(body, sizeof(body),
+                           "{\"detail\":\"invalid input: %s\"}", error.message);
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, body);
+        }
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static int get_youtube_settings(struct lws *wsi, vr_http_session *session,
+                                const vr_http_context *context) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int result;
+    if (!vr_settings_youtube_json(context->database, context->config,
+                                  &response, &response_length, &error)) {
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            char body[384];
+            (void)snprintf(body, sizeof(body),
+                           "{\"detail\":\"invalid input: %s\"}", error.message);
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, body);
+        }
+        if (error.code == VR_ERROR_UNAVAILABLE) {
+            return queue_response(wsi, session, 502U,
+                                  "{\"detail\":\"upstream temporarily unavailable\"}");
+        }
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static int put_youtube_settings(struct lws *wsi, vr_http_session *session,
+                                const vr_http_context *context) {
+    vr_json_document *document = NULL;
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int result;
+    if (!vr_json_parse(session->request_body, session->request_body_length,
+                       VR_HTTP_BODY_LIMIT, &document, &error)) {
+        return queue_response(wsi, session, 422U,
+                              "{\"detail\":\"invalid JSON body\"}");
+    }
+    vr_json_document_free(document);
+    if (!vr_settings_youtube_update_json(context->database, context->config,
+                                         session->request_body,
+                                         session->request_body_length,
+                                         &response, &response_length, &error)) {
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            char body[384];
+            (void)snprintf(body, sizeof(body),
+                           "{\"detail\":\"invalid input: %s\"}", error.message);
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, body);
+        }
+        if (error.code == VR_ERROR_UNAVAILABLE) {
+            return queue_response(wsi, session, 502U,
+                                  "{\"detail\":\"upstream temporarily unavailable\"}");
+        }
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static int test_youtube_proxy(struct lws *wsi, vr_http_session *session,
+                              const vr_http_context *context) {
+    vr_json_document *document = NULL;
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int result;
+    if (!vr_json_parse(session->request_body, session->request_body_length,
+                       VR_HTTP_BODY_LIMIT, &document, &error)) {
+        return queue_response(wsi, session, 422U,
+                              "{\"detail\":\"invalid JSON body\"}");
+    }
+    vr_json_document_free(document);
+    if (!vr_settings_youtube_test_proxy_json(context->database, context->config,
+                                             session->request_body,
+                                             session->request_body_length,
+                                             &response, &response_length, &error)) {
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            char body[384];
+            (void)snprintf(body, sizeof(body),
+                           "{\"detail\":\"invalid input: %s\"}", error.message);
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, body);
+        }
+        if (error.code == VR_ERROR_UNAVAILABLE) {
+            return queue_response(wsi, session, 502U,
+                                  "{\"detail\":\"upstream temporarily unavailable\"}");
+        }
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static int run_youtube_home_scan(struct lws *wsi, vr_http_session *session,
+                                 const vr_http_context *context) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    unsigned int status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
+    const char *message = "internal server error";
+    int result;
+    if (!vr_youtube_home_scan_run_json(context->database, context->config,
+                                       &response, &response_length, &error)) {
+        char body[384];
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            status = HTTP_STATUS_BAD_REQUEST;
+            (void)snprintf(body, sizeof(body), "{\"detail\":\"invalid input: %s\"}",
+                           error.message);
+        } else if (error.code == VR_ERROR_CONFLICT) {
+            status = 409U;
+            message = error.message[0] == '\0'
+                ? "YOUTUBE_HOME_SCAN_ALREADY_RUNNING: another home scan is active"
+                : error.message;
+        } else if (error.code == VR_ERROR_UNAVAILABLE) {
+            status = 502U;
+            message = "upstream temporarily unavailable";
+        }
+        if (error.code != VR_ERROR_INVALID_ARGUMENT) {
+            (void)snprintf(body, sizeof(body), "{\"detail\":\"%s\"}", message);
+        }
+        return queue_response(wsi, session, status, body);
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static bool valid_alert_status(const char *status) {
+    return strcmp(status, "all") == 0 || strcmp(status, "active") == 0 ||
+           strcmp(status, "open") == 0 || strcmp(status, "acknowledged") == 0 ||
+           strcmp(status, "resolved") == 0;
+}
+
+static bool alert_uuid_from_path(const char *path, const char *suffix,
+                                 char output[37]) {
+    static const char prefix[] = "/operations/alerts/";
+    const char *segment;
+    size_t suffix_length;
+    size_t path_length;
+    if (path == NULL || suffix == NULL || output == NULL ||
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+    segment = path + sizeof(prefix) - 1U;
+    suffix_length = strlen(suffix);
+    path_length = strlen(segment);
+    if (path_length != 36U + suffix_length ||
+        memcmp(segment + 36U, suffix, suffix_length) != 0) return false;
+    memcpy(output, segment, 36U);
+    output[36] = '\0';
+    return valid_uuid_text(output);
+}
+
+static int respond_alert_service_error(struct lws *wsi, vr_http_session *session,
+                                       const vr_error *error) {
+    if (error->code == VR_ERROR_INVALID_CONFIGURATION) {
+        return queue_response(wsi, session, 422U,
+                              "{\"detail\":\"invalid alert report body\"}");
+    }
+    if (error->code == VR_ERROR_INVALID_ARGUMENT) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid alert request\"}");
+    }
+    if (error->code == VR_ERROR_NOT_FOUND) {
+        return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
+                              "{\"detail\":\"alert not found\"}");
+    }
+    return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                          "{\"detail\":\"internal server error\"}");
+}
+
+static int alerts_handler(struct lws *wsi, vr_http_session *session,
+                          const vr_http_context *context, const char *path,
+                          const char *handler) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int result;
+
+    if (strcmp(handler, "get_alerts") == 0) {
+        char status[64] = "all";
+        char raw_limit[64];
+        char raw_task_id[64];
+        char *end = NULL;
+        int64_t limit = 200;
+        int status_length;
+        int limit_length;
+        int task_id_length;
+        const char *task_id = NULL;
+        status_length = lws_get_urlarg_by_name_safe(wsi, "status", status,
+                                                     (int)sizeof(status));
+        if (status_length >= 0 &&
+            (status_length == 0 || (size_t)status_length >= sizeof(status) - 1U ||
+             !valid_alert_status(status))) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid alert status\"}");
+        }
+        limit_length = lws_get_urlarg_by_name_safe(wsi, "limit", raw_limit,
+                                                    (int)sizeof(raw_limit));
+        if (limit_length >= 0) {
+            long long parsed;
+            if (limit_length == 0 || (size_t)limit_length >= sizeof(raw_limit) - 1U) {
+                return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                      "{\"detail\":\"alert limit must be 1..1000\"}");
+            }
+            errno = 0;
+            parsed = strtoll(raw_limit, &end, 10);
+            if (errno != 0 || end == raw_limit || *end != '\0' || parsed < 1 || parsed > 1000) {
+                return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                      "{\"detail\":\"alert limit must be 1..1000\"}");
+            }
+            limit = (int64_t)parsed;
+        }
+        task_id_length = lws_get_urlarg_by_name_safe(wsi, "task_id", raw_task_id,
+                                                      (int)sizeof(raw_task_id));
+        if (task_id_length >= 0) {
+            if (task_id_length != 36 || !valid_uuid_text(raw_task_id)) {
+                return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                      "{\"detail\":\"invalid task_id\"}");
+            }
+            task_id = raw_task_id;
+        }
+        if (!vr_alerts_list_json(context->database, status, task_id, limit,
+                                 &response, &response_length, &error)) {
+            return respond_alert_service_error(wsi, session, &error);
+        }
+    } else if (strcmp(handler, "post_alert_report") == 0) {
+        if (!vr_alerts_report_json(context->database, session->request_body,
+                                   session->request_body_length,
+                                   &response, &response_length, &error)) {
+            return respond_alert_service_error(wsi, session, &error);
+        }
+    } else if (strcmp(handler, "post_alert_scan") == 0) {
+        if (!vr_alerts_scan_json(context->database, &response,
+                                 &response_length, &error)) {
+            return respond_alert_service_error(wsi, session, &error);
+        }
+    } else if (strcmp(handler, "acknowledge_alert") == 0 ||
+               strcmp(handler, "resolve_alert") == 0) {
+        char alert_id[37];
+        const bool resolve = strcmp(handler, "resolve_alert") == 0;
+        if (!alert_uuid_from_path(path, resolve ? "/resolve" : "/ack", alert_id)) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid UUID\"}");
+        }
+        if (!vr_alerts_transition_json(context->database, alert_id, resolve,
+                                       &response, &response_length, &error)) {
+            return respond_alert_service_error(wsi, session, &error);
+        }
+    } else {
+        return queue_response(wsi, session, HTTP_STATUS_NOT_IMPLEMENTED,
+                              "{\"detail\":\"C handler is not migrated yet\"}");
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static bool query_bounded_i64(struct lws *wsi, const char *name, int64_t fallback,
+                              int64_t minimum, int64_t maximum,
+                              int64_t *output) {
+    char raw[64];
+    char *end = NULL;
+    const int length = lws_get_urlarg_by_name_safe(wsi, name, raw, (int)sizeof(raw));
+    long long parsed;
+    *output = fallback;
+    if (length < 0) return true;
+    if (length == 0 || (size_t)length >= sizeof(raw) - 1U) return false;
+    errno = 0;
+    parsed = strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' ||
+        parsed < (long long)minimum || parsed > (long long)maximum) return false;
+    *output = (int64_t)parsed;
+    return true;
+}
+
+static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
+                            const vr_http_context *context, const char *handler) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int result;
+    bool succeeded;
+    if (strcmp(handler, "get_ai_usage_pricing") == 0) {
+        succeeded = vr_ai_usage_pricing_json(context->database, &response,
+                                             &response_length, &error);
+    } else if (strcmp(handler, "put_ai_usage_pricing") == 0) {
+        succeeded = vr_ai_usage_pricing_update_json(
+            context->database, session->request_body, session->request_body_length,
+            &response, &response_length, &error);
+    } else if (strcmp(handler, "get_ai_usage") == 0) {
+        int64_t hours;
+        int64_t recent_limit;
+        if (!query_bounded_i64(wsi, "hours", 24, 1, 2160, &hours) ||
+            !query_bounded_i64(wsi, "recent_limit", 50, 1, 200, &recent_limit)) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"hours must be 1..2160 and recent_limit 1..200\"}");
+        }
+        succeeded = vr_ai_usage_summary_json(context->database, hours, recent_limit,
+                                              &response, &response_length, &error);
+    } else {
+        return queue_response(wsi, session, HTTP_STATUS_NOT_IMPLEMENTED,
+                              "{\"detail\":\"C handler is not migrated yet\"}");
+    }
+    if (!succeeded) {
+        if (error.code == VR_ERROR_INVALID_CONFIGURATION) {
+            return queue_response(wsi, session, 422U,
+                                  "{\"detail\":\"invalid AI pricing JSON body\"}");
+        }
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid AI usage or pricing input\"}");
+        }
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
+                                   const vr_http_context *context,
+                                   const char *handler) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    bool succeeded;
+    bool asynchronous = strcmp(handler, "start_source_scan") == 0;
+    bool ingestion = strcmp(handler, "ingest_single") == 0;
+    bool deduped = false;
+    int result;
+    if (strcmp(handler, "list_sources") == 0) {
+        succeeded = vr_youtube_sources_list_json(context->database, &response,
+                                                  &response_length, &error);
+    } else if (strcmp(handler, "create_source") == 0) {
+        succeeded = vr_youtube_sources_create_json(
+            context->database, context->config, session->request_body,
+            session->request_body_length, &response, &response_length, &error);
+    } else if (strcmp(handler, "patch_source") == 0) {
+        succeeded = vr_youtube_sources_patch_json(
+            context->database, session->path, session->request_body,
+            session->request_body_length, &response, &response_length, &error);
+    } else if (strcmp(handler, "scan_source") == 0) {
+        succeeded = vr_youtube_sources_scan_identity_json(
+            context->database, context->config, session->request_body,
+            session->request_body_length, &response, &response_length, &error);
+    } else if (strcmp(handler, "scan_source_by_row_id") == 0) {
+        succeeded = vr_youtube_sources_scan_json(
+            context->database, context->config, session->path,
+            session->request_body, session->request_body_length,
+            &response, &response_length, &error);
+    } else if (asynchronous) {
+        succeeded = vr_youtube_sources_scan_start_json(
+            context->database, context->config, session->path,
+            session->request_body, session->request_body_length,
+            &response, &response_length, &error);
+    } else if (ingestion) {
+        succeeded = vr_youtube_ingest_json(
+            context->database, session->request_body,
+            session->request_body_length, &deduped,
+            &response, &response_length, &error);
+    } else {
+        succeeded = vr_youtube_sources_delete_json(context->database, session->path,
+                                                    &response, &response_length, &error);
+    }
+    if (!succeeded) {
+        char body[384];
+        unsigned int status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
+        const char *detail = "internal server error";
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            status = HTTP_STATUS_BAD_REQUEST;
+            detail = error.message;
+            (void)snprintf(body, sizeof(body), "{\"detail\":\"%s\"}", detail);
+        } else if (error.code == VR_ERROR_NOT_FOUND) {
+            status = HTTP_STATUS_NOT_FOUND;
+            (void)snprintf(body, sizeof(body), "{\"detail\":\"source not found\"}");
+        } else if (error.code == VR_ERROR_CONFLICT) {
+            status = 409U;
+            (void)snprintf(body, sizeof(body), "{\"detail\":\"%s\"}", error.message);
+        } else if (error.code == VR_ERROR_UNAVAILABLE) {
+            status = asynchronous ? 503U : 502U;
+            (void)snprintf(body, sizeof(body), asynchronous
+                           ? "{\"detail\":\"scan worker temporarily unavailable\"}"
+                           : "{\"detail\":\"upstream temporarily unavailable\"}");
+        } else {
+            (void)snprintf(body, sizeof(body), "{\"detail\":\"%s\"}", detail);
+        }
+        return queue_response(wsi, session, status, body);
+    }
+    (void)response_length;
+    result = queue_response(wsi, session,
+                            asynchronous ? 202U
+                                         : ingestion && !deduped ? 201U
+                                                                 : HTTP_STATUS_OK,
+                            response);
+    free(response);
+    return result;
+}
+
+static int put_remote_api_settings(struct lws *wsi, vr_http_session *session,
+                                   const vr_http_context *context) {
+    vr_json_document *document = NULL;
+    const char *token = NULL;
+    size_t token_length = 0U;
+    bool token_changed = false;
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int result;
+
+    if (!vr_json_parse(session->request_body, session->request_body_length,
+                       VR_HTTP_BODY_LIMIT, &document, &error)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid JSON body\"}");
+    }
+    if (!vr_json_root_is_object(document)) {
+        vr_json_document_free(document);
+        return queue_response(wsi, session, 422U,
+                              "{\"detail\":\"request body must be an object\"}");
+    }
+    if (!vr_json_object_has_only_field(document, "token")) {
+        vr_json_document_free(document);
+        return queue_response(wsi, session, 422U,
+                              "{\"detail\":\"request body contains an unknown field\"}");
+    }
+    if (vr_json_object_has(document, "token") &&
+        !vr_json_object_is_null(document, "token")) {
+        if (!vr_json_object_string(document, "token", &token, &token_length)) {
+            vr_json_document_free(document);
+            return queue_response(wsi, session, 422U,
+                                  "{\"detail\":\"token must be a string or null\"}");
+        }
+        token_changed = true;
+    }
+    if (!vr_settings_remote_api_update_json(context->database, token_changed,
+                                            token, token_length, &response,
+                                            &response_length, &error)) {
+        vr_json_document_free(document);
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid input: remote API token must contain 8–512 characters\"}");
+        }
+        if (error.code == VR_ERROR_CONFLICT) {
+            return queue_response(wsi, session, 409U,
+                                  "{\"detail\":\"remote API settings are not a JSON object\"}");
+        }
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    vr_json_document_free(document);
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
+static int queue_response_with_headers(struct lws *wsi, vr_http_session *session,
+                                       unsigned int status, const char *json_body,
+                                       const char *set_cookie, const char *retry_after) {
+    static const unsigned char retry_header[] = "retry-after:";
+    int written;
+    unsigned char header_buffer[LWS_PRE + 512U];
+    unsigned char *position = &header_buffer[LWS_PRE];
+    unsigned char *end = &header_buffer[sizeof(header_buffer)];
+    const size_t length = strlen(json_body);
+
+    if (length > VR_HTTP_RESPONSE_LIMIT) {
+        status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
+        json_body = "{\"detail\":\"response exceeds configured limit\"}";
+    }
+    session->response_length = strlen(json_body);
+    free(session->response);
+    session->response = malloc(session->response_length + 1U);
+    if (session->response == NULL) {
+        session->response_length = 0U;
+        return -1;
+    }
+    memcpy(session->response, json_body, session->response_length + 1U);
+    session->response_offset = 0U;
+    session->response_status = status;
+    session->response_pending = true;
+
+    if (lws_add_http_common_headers(wsi, status, "application/json",
+                                   (lws_filepos_t)session->response_length,
+                                   &position, end) != 0) {
+        session->response_pending = false;
+        return -1;
+    }
+    if (set_cookie != NULL &&
+        lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_SET_COOKIE,
+                                     (const unsigned char *)set_cookie,
+                                     (int)strlen(set_cookie), &position, end) != 0) {
+        session->response_pending = false;
+        return -1;
+    }
+    if (retry_after != NULL &&
+        lws_add_http_header_by_name(wsi, retry_header,
+                                    (const unsigned char *)retry_after,
+                                    (int)strlen(retry_after), &position, end) != 0) {
+        session->response_pending = false;
+        return -1;
+    }
+    if (lws_finalize_write_http_header(wsi, &header_buffer[LWS_PRE], &position, end) != 0) {
+        session->response_pending = false;
+        return -1;
+    }
+    written = lws_callback_on_writable(wsi);
+    return written < 0 ? -1 : 0;
+}
+
+static int queue_response_with_set_cookie(struct lws *wsi, vr_http_session *session,
+                                          unsigned int status, const char *json_body,
+                                          const char *set_cookie) {
+    return queue_response_with_headers(wsi, session, status, json_body, set_cookie, NULL);
+}
+
+static int queue_response(struct lws *wsi, vr_http_session *session,
+                          unsigned int status, const char *json_body) {
+    return queue_response_with_set_cookie(wsi, session, status, json_body, NULL);
+}
+
+static int admin_auth_request(struct lws *wsi, vr_http_session *session,
+                              const vr_http_context *context, bool setup) {
+    static const char bootstrap_header[] = "x-videoroll-admin-bootstrap:";
+    vr_json_document *document = NULL;
+    vr_admin_auth_reply reply;
+    vr_error error;
+    const char *password = NULL;
+    size_t password_length = 0U;
+    char bootstrap_secret[VR_HTTP_HEADER_CAPACITY] = {0};
+    char peer_ip[64];
+    char forwarded_for[VR_HTTP_HEADER_CAPACITY];
+    char source_ip[64];
+    const bool have_forwarded = copy_header(wsi, WSI_TOKEN_X_FORWARDED_FOR, forwarded_for);
+    const bool ambiguous_forwarded =
+        lws_hdr_fragment_length(wsi, WSI_TOKEN_X_FORWARDED_FOR, 1) >= 0;
+    const bool have_password =
+        vr_json_parse(session->request_body, session->request_body_length,
+                      VR_HTTP_BODY_LIMIT, &document, &error) &&
+        vr_json_root_is_object(document) &&
+        vr_json_object_string(document, "password", &password, &password_length);
+    const char *peer = lws_get_peer_simple(wsi, peer_ip, sizeof(peer_ip));
+    int response;
+
+    if (!have_password) {
+        vr_json_document_free(document);
+        return queue_response(wsi, session, 422U,
+                              "{\"detail\":\"request body must contain a string password\"}");
+    }
+    if (!have_forwarded) {
+        vr_crypto_clear((void *)password, password_length);
+        vr_json_document_free(document);
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    if (peer == NULL || peer[0] == '\0') {
+        (void)snprintf(peer_ip, sizeof(peer_ip), "unknown");
+    }
+    if (!vr_trusted_proxy_source_ip(context->config, peer_ip, forwarded_for,
+                                    ambiguous_forwarded, source_ip, sizeof(source_ip))) {
+        vr_crypto_clear((void *)password, password_length);
+        vr_json_document_free(document);
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    if (setup) {
+        if (!copy_custom_header(wsi, bootstrap_header, bootstrap_secret)) {
+            vr_crypto_clear((void *)password, password_length);
+            vr_crypto_clear(bootstrap_secret, sizeof(bootstrap_secret));
+            vr_json_document_free(document);
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        {
+            const bool setup_ok = vr_admin_setup(
+                context->database, context->config, source_ip,
+                bootstrap_secret, strlen(bootstrap_secret), password,
+                password_length, &reply, &error);
+            vr_crypto_clear((void *)password, password_length);
+            vr_crypto_clear(bootstrap_secret, sizeof(bootstrap_secret));
+            if (!setup_ok) {
+                vr_json_document_free(document);
+                return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                      "{\"detail\":\"internal server error\"}");
+            }
+        }
+    } else {
+        const bool login_ok = vr_admin_login(context->database, context->config, source_ip,
+                                             password, password_length, &reply, &error);
+        vr_crypto_clear((void *)password, password_length);
+        if (!login_ok) {
+            vr_json_document_free(document);
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+    }
+    response = queue_response_with_headers(wsi, session, reply.status, reply.body,
+                                           reply.set_cookie[0] == '\0' ? NULL : reply.set_cookie,
+                                           reply.retry_after[0] == '\0' ? NULL : reply.retry_after);
+    vr_json_document_free(document);
+    return response;
+}
+
+static int dispatch_request(struct lws *wsi, vr_http_session *session,
+                           const vr_http_context *context) {
+    const bool internal_service = strcmp(context->service_role, "orchestrator_api") != 0;
+    const char *path = internal_service ? session->path : contract_path(session->path);
+    const vr_route_contract *route = path == NULL ? NULL :
+        (internal_service
+             ? vr_legacy_route_find_in_service(context->service_role, session->method, path)
+             : vr_legacy_route_find(session->method, path));
+    char authorization[VR_HTTP_HEADER_CAPACITY];
+    char internal_token[VR_HTTP_HEADER_CAPACITY];
+    char cookie[VR_HTTP_HEADER_CAPACITY];
+
+    if (strcmp(session->method, "GET") == 0 && path != NULL && strcmp(path, "/health") == 0) {
+        return queue_response(wsi, session, HTTP_STATUS_OK,
+                              !internal_service && strcmp(session->path, "/health") == 0
+                                  ? "{\"status\":\"ok\",\"service\":\"videoroll-v2\"}"
+                                  : "{\"status\":\"ok\"}");
+    }
+    if (!internal_service && strcmp(session->method, "GET") == 0 &&
+        strcmp(session->path, "/ready") == 0 && path != NULL && strcmp(path, "/ready") == 0) {
+        const vr_http_context *request_context = context;
+        vr_db_result *result = NULL;
+        vr_error ignored_error;
+        if (!vr_db_query_params(request_context->database, "SELECT 1", 0, NULL,
+                                &result, &ignored_error)) {
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        vr_db_result_free(result);
+        return queue_response(wsi, session, HTTP_STATUS_OK, "{\"database\":\"ok\"}");
+    }
+    if (!internal_service && route == NULL) {
+        return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
+                              "{\"detail\":\"Not Found\"}");
+    }
+    if (internal_service) {
+        static const char service_token_header[] = "x-videoroll-internal-token:";
+        char supplied_token[VR_HTTP_HEADER_CAPACITY];
+        char expected_token[68];
+        vr_error auth_error;
+        const bool have_token = copy_custom_header(wsi, service_token_header, supplied_token);
+        const char *token_start = supplied_token;
+        size_t token_length;
+        if (!have_token || supplied_token[0] == '\0') {
+            return queue_response(wsi, session, HTTP_STATUS_UNAUTHORIZED,
+                                  "{\"detail\":\"internal service credentials required\"}");
+        }
+        token_length = strlen(supplied_token);
+        while (token_length > 0U && (*token_start == ' ' || *token_start == '\t')) {
+            ++token_start;
+            --token_length;
+        }
+        while (token_length > 0U &&
+               (token_start[token_length - 1U] == ' ' || token_start[token_length - 1U] == '\t')) {
+            --token_length;
+        }
+        if (token_length == 0U) {
+            return queue_response(wsi, session, HTTP_STATUS_UNAUTHORIZED,
+                                  "{\"detail\":\"internal service credentials required\"}");
+        }
+        if (!vr_auth_internal_service_token(context->config, expected_token,
+                                            sizeof(expected_token), &auth_error) ||
+            token_length != strlen(expected_token) ||
+            !vr_crypto_constant_time_equal((const unsigned char *)token_start,
+                                           (const unsigned char *)expected_token,
+                                           token_length)) {
+            vr_crypto_clear(expected_token, sizeof(expected_token));
+            return queue_response(wsi, session, HTTP_STATUS_FORBIDDEN,
+                                  "{\"detail\":\"invalid internal service credentials\"}");
+        }
+        vr_crypto_clear(expected_token, sizeof(expected_token));
+        if (route == NULL) {
+            return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
+                                  "{\"detail\":\"Not Found\"}");
+        }
+        if (strcmp(session->method, "GET") == 0 &&
+            strcmp(route->handler, "list_sources") == 0) {
+            return youtube_sources_handler(wsi, session, context, route->handler);
+        }
+        if (strcmp(session->method, "POST") == 0 &&
+            strcmp(route->handler, "create_source") == 0) {
+            return youtube_sources_handler(wsi, session, context, route->handler);
+        }
+        if (strcmp(session->method, "POST") == 0 &&
+            (strcmp(route->handler, "scan_source") == 0 ||
+             strcmp(route->handler, "scan_source_by_row_id") == 0 ||
+             strcmp(route->handler, "start_source_scan") == 0 ||
+             strcmp(route->handler, "ingest_single") == 0)) {
+            return youtube_sources_handler(wsi, session, context, route->handler);
+        }
+        if (strcmp(session->method, "PATCH") == 0 &&
+            strcmp(route->handler, "patch_source") == 0) {
+            return youtube_sources_handler(wsi, session, context, route->handler);
+        }
+        if (strcmp(session->method, "DELETE") == 0 &&
+            strcmp(route->handler, "delete_source") == 0) {
+            return youtube_sources_handler(wsi, session, context, route->handler);
+        }
+        return queue_response(wsi, session, HTTP_STATUS_NOT_IMPLEMENTED,
+                              "{\"detail\":\"C handler is not migrated yet\"}");
+    }
+    if (strcmp(session->method, "GET") == 0 && strcmp(path, "/auth/status") == 0) {
+        const vr_http_context *request_context = context;
+        char password_hash[512];
+        char body[96];
+        const bool have_headers = copy_header(wsi, WSI_TOKEN_HTTP_COOKIE, cookie);
+        bool trusted;
+        int body_length;
+        if (!vr_auth_load_admin_password_hash(request_context->database,
+                                             password_hash, sizeof(password_hash), NULL)) {
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        trusted = have_headers && vr_auth_admin_cookie_valid(
+            request_context->config->legacy_internal_secret, password_hash, cookie);
+        body_length = snprintf(body, sizeof(body), "{\"password_set\":%s,\"trusted\":%s}",
+                               password_hash[0] == '\0' ? "false" : "true",
+                               trusted ? "true" : "false");
+        if (body_length < 0 || (size_t)body_length >= sizeof(body)) {
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        return queue_response(wsi, session, HTTP_STATUS_OK, body);
+    }
+    if (strcmp(session->method, "POST") == 0 && strcmp(path, "/auth/logout") == 0) {
+        const vr_http_context *request_context = context;
+        const char *secure_flag = request_context->config->secure_cookies ? "Secure; " : "";
+        char set_cookie[160];
+        int header_length = snprintf(set_cookie, sizeof(set_cookie),
+                                     "videoroll_admin_device=; Max-Age=0; Path=/; "
+                                     "HttpOnly; SameSite=Lax; %s", secure_flag);
+        if (header_length < 0 || (size_t)header_length >= sizeof(set_cookie)) {
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        return queue_response_with_set_cookie(wsi, session, HTTP_STATUS_OK,
+                                              "{\"trusted\":false}", set_cookie);
+    }
+    if (strcmp(session->method, "POST") == 0 && strcmp(path, "/auth/login") == 0) {
+        return admin_auth_request(wsi, session, context, false);
+    }
+    if (strcmp(session->method, "POST") == 0 && strcmp(path, "/auth/setup") == 0) {
+        return admin_auth_request(wsi, session, context, true);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "remote_auto_youtube_legacy") == 0) {
+        return queue_response(
+            wsi, session, 410U,
+            "{\"detail\":\"Remote API query-token requests were removed; use POST JSON with Authorization: Bearer and Idempotency-Key.\"}");
+    }
+    if (!public_auth_endpoint(route)) {
+        const vr_http_context *request_context = context;
+        const bool headers_ok = copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization) &&
+                                copy_internal_token_header(wsi, internal_token) &&
+                                copy_header(wsi, WSI_TOKEN_HTTP_COOKIE, cookie);
+        vr_error ignored_error;
+        if (!headers_ok || !vr_auth_request_authorized(
+                request_context->database, request_context->config,
+                authorization, internal_token, cookie, &ignored_error)) {
+            return queue_response(wsi, session, HTTP_STATUS_UNAUTHORIZED,
+                                  "{\"detail\":\"not authorized\"}");
+        }
+    }
+    if (strcmp(route->service, "youtube_ingest") == 0 &&
+        ((strcmp(session->method, "GET") == 0 &&
+          strcmp(route->handler, "list_sources") == 0) ||
+         (strcmp(session->method, "POST") == 0 &&
+          (strcmp(route->handler, "create_source") == 0 ||
+           strcmp(route->handler, "scan_source") == 0 ||
+           strcmp(route->handler, "scan_source_by_row_id") == 0 ||
+           strcmp(route->handler, "start_source_scan") == 0 ||
+           strcmp(route->handler, "ingest_single") == 0)) ||
+         (strcmp(session->method, "PATCH") == 0 &&
+          strcmp(route->handler, "patch_source") == 0) ||
+         (strcmp(session->method, "DELETE") == 0 &&
+          strcmp(route->handler, "delete_source") == 0))) {
+        return youtube_sources_handler(wsi, session, context, route->handler);
+    }
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        ((strcmp(session->method, "GET") == 0 &&
+          strcmp(route->handler, "get_alerts") == 0) ||
+         (strcmp(session->method, "POST") == 0 &&
+          (strcmp(route->handler, "post_alert_report") == 0 ||
+           strcmp(route->handler, "post_alert_scan") == 0 ||
+           strcmp(route->handler, "acknowledge_alert") == 0 ||
+           strcmp(route->handler, "resolve_alert") == 0)))) {
+        return alerts_handler(wsi, session, context, path, route->handler);
+    }
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        ((strcmp(session->method, "GET") == 0 &&
+          (strcmp(route->handler, "get_ai_usage") == 0 ||
+           strcmp(route->handler, "get_ai_usage_pricing") == 0)) ||
+         (strcmp(session->method, "PUT") == 0 &&
+          strcmp(route->handler, "put_ai_usage_pricing") == 0))) {
+        return ai_usage_handler(wsi, session, context, route->handler);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "list_tasks") == 0) {
+        return list_tasks(wsi, session, context);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_task") == 0) {
+        return get_task(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "list_task_assets") == 0) {
+        return list_task_assets(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "subtitle_jobs") == 0) {
+        return list_task_subtitle_jobs(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "list_task_playout_assets") == 0) {
+        return list_task_playout_assets(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "converted") == 0) {
+        return list_converted_videos(wsi, session, context);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "dubbing_jobs") == 0) {
+        return list_task_dubbing_jobs(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "publish_jobs") == 0) {
+        return list_task_publish_jobs(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "list_task_publish_batches") == 0) {
+        return list_task_publish_batches(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_task_publish_meta") == 0) {
+        return get_task_publish_meta(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_storage_settings") == 0) {
+        return get_storage_settings(wsi, session, context);
+    }
+    if (strcmp(session->method, "PUT") == 0 &&
+        strcmp(route->handler, "put_storage_settings") == 0) {
+        return put_storage_settings(wsi, session, context);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_remote_api_settings_view") == 0) {
+        return get_remote_api_settings(wsi, session, context);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_publish_review_settings_view") == 0) {
+        return get_publish_review_settings(wsi, session, context);
+    }
+    if (strcmp(session->method, "PUT") == 0 &&
+        strcmp(route->handler, "put_remote_api_settings_view") == 0) {
+        return put_remote_api_settings(wsi, session, context);
+    }
+    if (strcmp(session->method, "PUT") == 0 &&
+        strcmp(route->handler, "put_publish_review_settings_view") == 0) {
+        return put_publish_review_settings(wsi, session, context);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_youtube_settings_view") == 0) {
+        return get_youtube_settings(wsi, session, context);
+    }
+    if (strcmp(session->method, "PUT") == 0 &&
+        strcmp(route->handler, "put_youtube_settings_view") == 0) {
+        return put_youtube_settings(wsi, session, context);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "test_youtube_proxy") == 0) {
+        return test_youtube_proxy(wsi, session, context);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "run_youtube_home_scan_now") == 0) {
+        return run_youtube_home_scan(wsi, session, context);
+    }
+    return queue_response(wsi, session, HTTP_STATUS_NOT_IMPLEMENTED,
+                          "{\"detail\":\"C handler is not migrated yet\"}");
+}
+
+static int write_response(struct lws *wsi, vr_http_session *session) {
+    unsigned char buffer[LWS_PRE + VR_HTTP_WRITE_CHUNK];
+    unsigned char *payload = &buffer[LWS_PRE];
+    size_t remaining;
+    size_t amount;
+    enum lws_write_protocol protocol;
+    int result;
+
+    if (!session->response_pending) {
+        return 0;
+    }
+    remaining = session->response_length - session->response_offset;
+    amount = remaining > VR_HTTP_WRITE_CHUNK ? VR_HTTP_WRITE_CHUNK : remaining;
+    memcpy(payload, session->response + session->response_offset, amount);
+    protocol = amount == remaining ? LWS_WRITE_HTTP_FINAL : LWS_WRITE_HTTP;
+    result = lws_write(wsi, payload, amount, protocol);
+    if (result < 0 || (size_t)result != amount) {
+        return -1;
+    }
+    session->response_offset += amount;
+    if (protocol == LWS_WRITE_HTTP_FINAL) {
+        session->response_pending = false;
+        reset_session(session);
+        return lws_http_transaction_completed(wsi) ? -1 : 0;
+    }
+    return lws_callback_on_writable(wsi) < 0 ? -1 : 0;
+}
+
+static int append_request_body(struct lws *wsi, vr_http_session *session,
+                               const void *input, size_t length) {
+    char *resized;
+    if (length > VR_HTTP_BODY_LIMIT - session->request_body_length) {
+        (void)lws_return_http_status(wsi, HTTP_STATUS_REQ_ENTITY_TOO_LARGE,
+                                     "request body exceeds 2 MiB");
+        return -1;
+    }
+    if (length == 0U) {
+        return 0;
+    }
+    resized = realloc(session->request_body, session->request_body_length + length);
+    if (resized == NULL) {
+        (void)lws_return_http_status(wsi, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                     "unable to buffer request");
+        return -1;
+    }
+    memcpy(resized + session->request_body_length, input, length);
+    session->request_body = resized;
+    session->request_body_length += length;
+    return 0;
+}
+
+static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
+                           void *user, void *input, size_t length) {
+    vr_http_session *session = user;
+    const vr_http_context *context = lws_context_user(lws_get_context(wsi));
+
+    switch (reason) {
+    case LWS_CALLBACK_HTTP: {
+        char *uri = NULL;
+        int uri_length = 0;
+        const int method = lws_http_get_uri_and_method(wsi, &uri, &uri_length);
+        const char *method_name = http_method_name(method);
+        const char *query;
+        int content_length;
+        if (session == NULL || input == NULL || method < 0 || uri == NULL || uri_length <= 0) {
+            return -1;
+        }
+        reset_session(session);
+        if ((size_t)uri_length >= sizeof(session->path)) {
+            return queue_response(wsi, session, HTTP_STATUS_REQ_URI_TOO_LONG,
+                                  "{\"detail\":\"URI too long\"}");
+        }
+        memcpy(session->path, uri, (size_t)uri_length);
+        session->path[uri_length] = '\0';
+        query = strchr(session->path, '?');
+        if (query != NULL) {
+            session->path[(size_t)(query - session->path)] = '\0';
+        }
+        (void)snprintf(session->method, sizeof(session->method), "%s", method_name);
+        content_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
+        session->wait_for_body = content_length > 0;
+        if (!session->wait_for_body) {
+            return dispatch_request(wsi, session, context);
+        }
+        return 0;
+    }
+    case LWS_CALLBACK_HTTP_BODY:
+        if (session == NULL || session->response_pending) {
+            return -1;
+        }
+        return append_request_body(wsi, session, input, length);
+    case LWS_CALLBACK_HTTP_BODY_COMPLETION:
+        if (session == NULL || session->response_pending) {
+            return -1;
+        }
+        session->wait_for_body = false;
+        return dispatch_request(wsi, session, context);
+    case LWS_CALLBACK_HTTP_WRITEABLE:
+        return session == NULL ? -1 : write_response(wsi, session);
+    case LWS_CALLBACK_CLOSED_HTTP:
+        if (session != NULL) {
+            reset_session(session);
+        }
+        return 0;
+    default:
+        return lws_callback_http_dummy(wsi, reason, user, input, length);
+    }
+}
+
+int vr_http_server_run(const vr_config *config, vr_db_pool *database,
+                       const char *service_role, vr_error *error) {
+    static const struct lws_protocols protocols[] = {
+        {"http", vr_lws_callback, sizeof(vr_http_session), 0U, 0U, NULL, 0U},
+        {NULL, NULL, 0U, 0U, 0U, NULL, 0U},
+    };
+    struct lws_context_creation_info info;
+    struct lws_context *context;
+    struct sigaction action;
+    vr_http_context http_context;
+    char service_token[68];
+    int service_result = 0;
+
+    if (config == NULL || database == NULL || service_role == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "HTTP server config and database are required");
+        return -1;
+    }
+    vr_error_clear(error);
+    if (strcmp(service_role, "orchestrator_api") != 0 &&
+        !vr_auth_internal_service_token(config, service_token,
+                                        sizeof(service_token), error)) {
+        return -1;
+    }
+    vr_crypto_clear(service_token, sizeof(service_token));
+    http_context.config = config;
+    http_context.database = database;
+    http_context.service_role = service_role;
+    memset(&info, 0, sizeof(info));
+    info.port = (int)config->bind_port;
+    info.iface = config->bind_host;
+    info.protocols = protocols;
+    info.user = &http_context;
+    info.uid = (uid_t)-1;
+    info.gid = (gid_t)-1;
+    info.options = LWS_SERVER_OPTION_VALIDATE_UTF8;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = request_stop;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) != 0 || sigaction(SIGTERM, &action, NULL) != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to install HTTP shutdown signal handlers");
+        return -1;
+    }
+    lws_set_log_level(LLL_ERR | LLL_WARN, NULL);
+    context = lws_create_context(&info);
+    if (context == NULL) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to create libwebsockets context");
+        return -1;
+    }
+
+    vr_stop_requested = 0;
+    while (!vr_stop_requested) {
+        service_result = lws_service(context, 250);
+        if (service_result < 0) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "libwebsockets event loop failed");
+            break;
+        }
+    }
+    lws_context_destroy(context);
+    return service_result < 0 ? -1 : 0;
+}

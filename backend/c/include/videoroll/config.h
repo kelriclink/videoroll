@@ -1,0 +1,65 @@
+#ifndef VIDEOROLL_CONFIG_H
+#define VIDEOROLL_CONFIG_H
+
+#include "videoroll/error.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define VR_CONFIG_HOST_CAPACITY 46U
+
+typedef struct {
+    const char *database_url;
+    const char *storage_root;
+    const char *internal_token;
+    const char *legacy_internal_secret;
+    const char *bootstrap_secret;
+    const char *worker_gateway;
+    const char *download_binary;
+    const char *youtube_proxy;
+    const char *youtube_cookie_file;
+    const char *ffmpeg_binary;
+    const char *ffprobe_binary;
+    const char *asr_endpoint;
+    const char *asr_api_key;
+    const char *asr_model;
+    const char *youdub_python;
+    const char *youdub_bridge;
+    const char *youdub_runtime;
+    const char *legacy_orchestrator_url;
+    const char *social_publisher_url;
+    const char *social_storage_root;
+    const char *native_bilibili_cookie;
+    const char *native_bilibili_csrf;
+    const char *native_bilibili_api_base;
+    const char *embedding_endpoint;
+    const char *embedding_model;
+    const char *embedding_api_key;
+    const char *compat_orchestrator_url;
+    const char *playout_root;
+    const char *trusted_proxy_cidrs;
+    const char *trusted_proxy_hosts;
+    char bind_host[VR_CONFIG_HOST_CAPACITY];
+    uint16_t bind_port;
+    uint32_t worker_count;
+    uint32_t worker_poll_seconds;
+    uint32_t job_lease_seconds;
+    uint64_t cleanup_grace_seconds;
+    bool secure_cookies;
+    bool legacy_publish_allowed;
+    bool native_bilibili_allowed;
+    bool social_publish_allowed;
+    bool native_bilibili_subtitles;
+    bool source_scanner_enabled;
+    bool remote_renderer_enabled;
+    bool compat_writes_allowed;
+} vr_config;
+
+/* Environment strings are borrowed and must not be changed after load. */
+bool vr_config_load(vr_config *config, vr_error *error);
+bool vr_config_validate_internal_service(const vr_config *config, vr_error *error);
+bool vr_config_internal_service_secret(const vr_config *config, char *output,
+                                      size_t output_capacity, vr_error *error);
+
+#endif

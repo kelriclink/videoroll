@@ -1,0 +1,347 @@
+{
+  "schema_version": 1,
+  "head_revision": "a829cd4",
+  "note": "Immutable source identity snapshot. The C service must use the existing schema and preserve migration history; no migration is executed by this generator.",
+  "counts": {
+    "alembic": 13,
+    "sqlx": 43
+  },
+  "entries": [
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0001_security_architecture.py",
+      "sha256": "d08acdbbb2d909a7b887a84f8734142fdac7620f6c9218d42174edc7f6a62c92",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0002_bilibili_upload_progress.py",
+      "sha256": "d8be1018bc3bd5254cce7fe7513373fdfc7606c5f2f001bda39791239a8f6a4a",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0003_task_stop_controls.py",
+      "sha256": "ac6b8ce63e6f050b12f2b5d94e1093d210a5725e09e9dbfbfd543047335d44c4",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0004_playout_asset_links.py",
+      "sha256": "0bf7432dd8680233774cb3d4c7d1fb3966040bdf5d4a328035e2db1327e05564",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0005_operations_center.py",
+      "sha256": "e2b90b986b45ea2d7ca2eba61461f1a773ab6c8f06043cfe6d6766519d32f2c9",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0006_agent_runtime.py",
+      "sha256": "8e0b975c27aea82dbf58c30569d8d32b650a8c2569979e93b9eea5da6e49d22c",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0007_render_workers.py",
+      "sha256": "d422670eaf1b2c93c7b1aaf2f4b7ff1f0e1ca7f7bc563e382ff1ad7dea8fc724",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0008_render_worker_credentials.py",
+      "sha256": "82c26a64ea2a4dfc860864bfb98054436c80d22ef4e93913ae9b152be8158da7",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0009_pipeline_runs.py",
+      "sha256": "f87be8e93326e0f6b7a31b2aa1c9feed640cdb729e0a844086ac02994d0500c7",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0010_remove_legacy_task_queue.py",
+      "sha256": "50e7d09fcf762e4388a4274684fb4219d5a5daa242fc143ac4f53320f1bbd6dc",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0011_dubbing_jobs.py",
+      "sha256": "8a2365c04b75c716cda90db851f05a7d20b04a22ef173d44fa42705d5f8c3399",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0012_source_scan_stats.py",
+      "sha256": "e90695a38d1035b94b0f35c83bd5be767fea487788d7c43f7ade437f7ef222c7",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "alembic",
+      "path": "migrations/versions/0013_execution_state.py",
+      "sha256": "63bc0fb57531842c93da5f3c3391b3832ddc672c152bc797331d0a0de37d4378",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261121000001_v2_control_plane.sql",
+      "sha256": "6b614de6b4e741d999c74d327618c046a03e0ff0ebf9508eaae7877e041d44f5",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261121000002_storage_reference_fence.sql",
+      "sha256": "79324e9f3091ffd13e6137c6d3d54705ed905af44f4fea749a03dcc5e79944c3",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000003_dubbing_records.sql",
+      "sha256": "ccb8dd6b824e23f86c867cc67b11dbb9268eb01f86ba818def1cbef3cedbdbd0",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000004_workdir_gc.sql",
+      "sha256": "67e9c048a61d7973826ca07f9cd3249a0b2173445c8f6d9dbfc73784baab6150",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000005_gc_hold.sql",
+      "sha256": "6d0f06ae095c93ef8eb78d9ad7d32a54b827a7280a192a2b8d1740a783f8afc0",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000006_settings.sql",
+      "sha256": "e30d7914c74824327019c19ef15d6b16b339c123d6b2aff88e523b46bae4ca1d",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000007_remote_renderer.sql",
+      "sha256": "1e92979f694bf7103fddf2d93ff7257dee4e6e939e8f4f2e3261257b3d358137",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000008_rag_knowledge.sql",
+      "sha256": "b7ea0bf94569982452cc6fe8abdb6bbb1558c71495bb223f8a338ab0b8242366",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000009_playout_links.sql",
+      "sha256": "75d228c453dd9e86a69ac06a73938d5635c5a125412a93ed13e0a3e6fca6c82d",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000010_playout_detachment.sql",
+      "sha256": "447ab898fc862040f1a2d61abf62080a1071022998b1cab6a0cc478d61170ceb",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000011_bilibili_native_subtitles.sql",
+      "sha256": "121dcfca9d627232987a16b2add389aa3ad9550d98c43d4a4310e67dcc61d955",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000012_v2_task_ownership.sql",
+      "sha256": "179c1fa30ba2eb2f282832a7773c980e201783eafd6e49b7d7e6675d6a990044",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000013_v2_publish_meta.sql",
+      "sha256": "47ad3822a5ba338597138896d8175e713f9960a1ef9eb271005546f5578162c4",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000014_v2_download_progress.sql",
+      "sha256": "808ea3c189ee51d93d3eb643448277f0b2a00a83f7973d2f9480ebca2625bbcb",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000015_v2_publish_review.sql",
+      "sha256": "93ca79b1883b13def16811134ba6658e818cfb99d4135a04f7bd6de9a68604af",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000016_v2_alerts.sql",
+      "sha256": "d110980779d90889ea3799022f56daa7afd79a8505480c2a728f2cd3202a46a1",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000017_bilibili_p2_append.sql",
+      "sha256": "3275972d243d421ebc61211245a6d8efd3dc788133c82754682ba8b918c601cd",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261122000018_social_publish_intents.sql",
+      "sha256": "07e070939b3f6fae7f942122d27780543b5d0590472316ca058e3cd896d8fd27",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000019_unify_settings_alerts.sql",
+      "sha256": "a13003213e696e2de5d9d0a1933711dae7fbad5a57c6397635a781e03e9e0d20",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000020_unify_task_ownership.sql",
+      "sha256": "4984bc42f4ce05eb184a7cc88c8a71b6d069b248cad5bbe955826f40b4af13b0",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000021_unify_task_titles.sql",
+      "sha256": "0da41d84adcaa170735ff2020a29f1e57c609ff83de14247b532c021d9e6f6db",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000022_unify_pipeline_runs.sql",
+      "sha256": "c9b99f3512b3537777cb0ab29c3b3afaf48e1f3eaab3d0bc7490e1683ac89183",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000023_unify_operation_inbox.sql",
+      "sha256": "4da0ef435973a153623e15f3a0d4cf12a48147f5f0ff99baa53a67ee45bce012",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000024_unify_render_workers.sql",
+      "sha256": "e7c708eb9464ff1ab58c1697d54a214e8b2c4e5b082810900d544804948b2f10",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000025_unify_render_executions.sql",
+      "sha256": "4797694163c34e01e2fa49c7439fb5a15e661cafaac31bbb6f51c1a54bb55169",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000026_unify_dubbing_runs.sql",
+      "sha256": "5b694021930fc6dd1f80d4e64a615743bdab04c796b61d05772bff2eb5790ab6",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000027_unify_bilibili_p2.sql",
+      "sha256": "10f1f262ca6238df1d33fb1a083069b101674c9bb91c8fc2ed5987009da62472",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000028_unify_social_publish_intents.sql",
+      "sha256": "a03bbc9db75ede61411709bfc3f3306a040be64b26b6f0d39fff484a0cde59cc",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000029_canonical_support_tables.sql",
+      "sha256": "8b6d0a317c683a66cb85feb15804dc7591551ae5b99b6004fa3b0091db6eef9b",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000030_task_metadata_progress.sql",
+      "sha256": "cf5b912007f92e58c4442804902fc3c90e9e57593afbc038594730f4c122f1ca",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000031_unify_bilibili_subtitle_syncs.sql",
+      "sha256": "812e53338fea9ac3dfe05743239083b1688ffe5cf2210c2293a94a381e180a20",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000032_unify_rag_original_tables.sql",
+      "sha256": "cf6380ff2e2c351f04d814552544960eb2ed05e01a8f8f871252d0a4c8f31004",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000033_unify_original_playout.sql",
+      "sha256": "ab4a84bdac48dba2787a778297573fde45b1df0572b010bae6648822aedc27a6",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261123000034_original_agent_history.sql",
+      "sha256": "c028a7d8433c64b4a76aee0b542b306659e3eaf0ff9a11d44a274a87f0d34318",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261124000035_sau_check_queue_indexes.sql",
+      "sha256": "47cb453468e6183ed9a6c85cea62d1a9ef274ce8b38bb3bfe14458332f7973a6",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261124000036_sau_login_session_indexes.sql",
+      "sha256": "04c9266cb61adde69d3edd82634bc016f7ebb10a72113ba80a2f66d6245548c3",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261124000037_sau_native_publish_queue.sql",
+      "sha256": "1d45855e6d9c856a429fbff14527053d7f937447fb7cf77bd7ca928baf299ce0",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261124000038_native_publish_batch_events.sql",
+      "sha256": "c57b916860735986d686e4982ff0ac91d5b41c5d9294d7d9921816ce45a4cb1d",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261124000039_native_render_receipt_index.sql",
+      "sha256": "71547f9abf42b579758c3a3ec2732eb5aae86c9016b16c8fc786c37c5b81d94b",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261125000040_original_translation_memory.sql",
+      "sha256": "bef94c1ca357eec98a10634dd1402d261883590be2526bc58dc13ae95a48a41b",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261125000041_historical_p2_append.sql",
+      "sha256": "6aff77544cf073910bd059023fa8b1334878a7f3dba4bc9819971fa423c832ea",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261127000042_realtime_commit_notifications.sql",
+      "sha256": "c8e3ae53771f6bec0687ccd24a204a939715bfa314379c9075e751550f31ad24",
+      "c_migration_state": "not_started"
+    },
+    {
+      "group": "sqlx",
+      "path": "rust/migrations/20261205000043_bili_subtitle_track_intent.sql",
+      "sha256": "5dc74e09e115317a5d9dc5fb0088d8b11a2982731276f0ab2c8025191e605871",
+      "c_migration_state": "not_started"
+    }
+  ]
+}

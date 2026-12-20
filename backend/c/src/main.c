@@ -1,0 +1,163 @@
+#include "videoroll/contracts.h"
+#include "videoroll/config.h"
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+#include "videoroll/db.h"
+#include "videoroll/http_server.h"
+#include "videoroll/youtube_sources.h"
+#endif
+
+#include <stdio.h>
+#include <string.h>
+
+#ifndef VR_VERSION
+#define VR_VERSION "dev"
+#endif
+
+static void print_usage(const char *program) {
+    (void)printf("VideoRoll C backend %s\n", VR_VERSION);
+    (void)printf("Usage:\n");
+    (void)printf("  %s --help\n", program);
+    (void)printf("  %s --version\n", program);
+    (void)printf("  %s contract-audit\n", program);
+    (void)printf("  %s contract-route METHOD PATH\n", program);
+    (void)printf("  %s config-check\n", program);
+    (void)printf("  %s api\n", program);
+    (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest\n", program);
+}
+
+static int print_contract_audit(void) {
+    static const char *const methods[] = {"GET", "POST", "PUT", "DELETE", "PATCH", "WEBSOCKET"};
+    const size_t method_count = sizeof(methods) / sizeof(methods[0]);
+    size_t method_index;
+    size_t route_index;
+    size_t partial = 0U;
+    size_t implemented = 0U;
+    size_t verified = 0U;
+    size_t service_adapters = 0U;
+
+    (void)printf("legacy routes: %zu\n", vr_legacy_route_count);
+    for (route_index = 0U; route_index < vr_legacy_route_count; ++route_index) {
+        implemented += strcmp(vr_legacy_routes[route_index].c_migration_status, "implemented") == 0;
+        partial += strcmp(vr_legacy_routes[route_index].c_migration_status, "partial") == 0;
+        verified += strcmp(vr_legacy_routes[route_index].contract_status, "verified") == 0;
+        service_adapters += vr_legacy_routes[route_index].service_native_adapter;
+    }
+    (void)printf("  C implemented: %zu\n", implemented);
+    (void)printf("  C partial: %zu\n", partial);
+    (void)printf("  contract verified: %zu\n", verified);
+    (void)printf("  internal service allow-list: %zu\n", service_adapters);
+    for (method_index = 0U; method_index < method_count; ++method_index) {
+        size_t count = 0U;
+        for (route_index = 0U; route_index < vr_legacy_route_count; ++route_index) {
+            if (strcmp(vr_legacy_routes[route_index].method, methods[method_index]) == 0) {
+                ++count;
+            }
+        }
+        (void)printf("  %-9s %zu\n", methods[method_index], count);
+    }
+
+    return 0;
+}
+
+static int config_check(void) {
+    vr_config config;
+    vr_error error;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "configuration error: %s\n", error.message);
+        return 2;
+    }
+    (void)printf("configuration valid: bind=%s:%u workers=%u secure_cookies=%s\n",
+                 config.bind_host,
+                 (unsigned int)config.bind_port,
+                 (unsigned int)config.worker_count,
+                 config.secure_cookies ? "true" : "false");
+    return 0;
+}
+
+static int run_role(const char *service_role) {
+    vr_config config;
+    vr_error error;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "configuration error: %s\n", error.message);
+        return 2;
+    }
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_db_pool *database = NULL;
+    if (!vr_db_pool_open(config.database_url, 12U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "database error: %s\n", error.message);
+        return 1;
+    }
+    if (vr_http_server_run(&config, database, service_role, &error) != 0) {
+        vr_youtube_sources_wait_background();
+        (void)fprintf(stderr, "HTTP server error: %s\n", error.message);
+        vr_db_pool_close(database);
+        return 1;
+    }
+    vr_youtube_sources_wait_background();
+    vr_db_pool_close(database);
+    return 0;
+#else
+    (void)config;
+    (void)service_role;
+    (void)fprintf(stderr,
+                  "HTTP service requires a build with VR_WITH_BACKEND_LIBRARIES=ON "
+                  "(CMake) or VR_WITH_BACKEND_LIBRARIES=1 (Make)\n");
+    return 2;
+#endif
+}
+
+static const char *service_name(const char *argument) {
+    if (strcmp(argument, "bilibili-publisher") == 0) return "bilibili_publisher";
+    if (strcmp(argument, "subtitle-service") == 0) return "subtitle_service";
+    if (strcmp(argument, "youtube-ingest") == 0) return "youtube_ingest";
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+        print_usage(argv[0]);
+        return 0;
+    }
+    if (strcmp(argv[1], "--version") == 0) {
+        (void)printf("%s\n", VR_VERSION);
+        return 0;
+    }
+    if (strcmp(argv[1], "contract-audit") == 0) {
+        return print_contract_audit();
+    }
+    if (strcmp(argv[1], "config-check") == 0 && argc == 2) {
+        return config_check();
+    }
+    if (strcmp(argv[1], "api") == 0 && argc == 2) {
+        return run_role("orchestrator_api");
+    }
+    if (strcmp(argv[1], "service") == 0 && argc == 3) {
+        const char *role = service_name(argv[2]);
+        if (role == NULL) {
+            (void)fprintf(stderr, "unsupported service role: %s\n", argv[2]);
+            return 2;
+        }
+        return run_role(role);
+    }
+    if (strcmp(argv[1], "contract-route") == 0 && argc == 4) {
+        const vr_route_contract *route = vr_legacy_route_find(argv[2], argv[3]);
+        if (route == NULL) {
+            (void)fprintf(stderr, "no legacy contract for %s %s\n", argv[2], argv[3]);
+            return 2;
+        }
+        (void)printf("service=%s method=%s path=%s handler=%s response_model=%s c_status=%s contract_status=%s service_adapter=%s\n",
+                     route->service,
+                     route->method,
+                     route->path,
+                     route->handler,
+                     route->response_model == NULL ? "-" : route->response_model,
+                     route->c_migration_status,
+                     route->contract_status,
+                     route->service_native_adapter ? "true" : "false");
+        return 0;
+    }
+
+    (void)fprintf(stderr, "unknown command or invalid arguments\n");
+    print_usage(argv[0]);
+    return 2;
+}

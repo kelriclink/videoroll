@@ -1,0 +1,46 @@
+#ifndef VIDEOROLL_DB_H
+#define VIDEOROLL_DB_H
+
+#include "videoroll/error.h"
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef struct vr_db_pool vr_db_pool;
+typedef struct vr_db_result vr_db_result;
+typedef struct vr_db_transaction vr_db_transaction;
+
+typedef enum {
+    VR_DB_RESULT_COMMAND = 0,
+    VR_DB_RESULT_ROWS
+} vr_db_result_kind;
+
+/* Opens independent libpq connections; a connection is leased to one caller. */
+bool vr_db_pool_open(const char *database_url, size_t connection_count,
+                     unsigned int acquire_timeout_seconds,
+                     vr_db_pool **pool, vr_error *error);
+void vr_db_pool_close(vr_db_pool *pool);
+
+/* Values are text-format parameters; a NULL value binds SQL NULL. */
+bool vr_db_query_params(vr_db_pool *pool, const char *sql,
+                        int parameter_count, const char *const values[],
+                        vr_db_result **result, vr_error *error);
+bool vr_db_transaction_begin(vr_db_pool *pool, vr_db_transaction **transaction,
+                             vr_error *error);
+bool vr_db_transaction_query(vr_db_transaction *transaction, const char *sql,
+                             int parameter_count, const char *const values[],
+                             vr_db_result **result, vr_error *error);
+bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error);
+void vr_db_transaction_rollback(vr_db_transaction *transaction);
+void vr_db_result_free(vr_db_result *result);
+vr_db_result_kind vr_db_result_type(const vr_db_result *result);
+size_t vr_db_result_rows(const vr_db_result *result);
+size_t vr_db_result_columns(const vr_db_result *result);
+const char *vr_db_result_column_name(const vr_db_result *result, size_t column);
+bool vr_db_result_is_null(const vr_db_result *result, size_t row, size_t column);
+const char *vr_db_result_value(const vr_db_result *result, size_t row, size_t column,
+                               size_t *value_length);
+bool vr_db_result_affected_rows(const vr_db_result *result, unsigned long *affected_rows);
+
+#endif

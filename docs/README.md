@@ -9,6 +9,8 @@
 | [项目 README](../README.md) | 项目定位、现行架构、流程与快速开始 |
 | [功能手册](FEATURES.md) | 全部主要业务子系统、用户操作、配置及功能边界 |
 | [优化记录](OPTIMIZATIONS.md) | Rust 迁移、可靠性、吞吐、媒体质量与近期变更的代码证据 |
+| [Rust 转 C 评估](C_PORTING_ANALYSIS.md) | 当前 Rust 规模、兼容性约束、C 库边界与分阶段迁移建议 |
+| [C 后端工程](../backend/c/README.md) | C 工程构建、兼容边界与当前逐路由迁移进度 |
 | [Rust 原生部署](../deploy/rust-native/README.md) | Rust systemd 角色、环境、组装和切换 |
 | [YouDub 阶段调度](youdub-phase-scheduling.md) | 长短视频、GPU/CPU 阶段隔离；后续 CPU 扩展见优化记录 |
 | [Remote API](REMOTE_API.md) | 外部接入协议参考 |

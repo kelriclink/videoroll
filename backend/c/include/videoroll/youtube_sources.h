@@ -1,0 +1,42 @@
+#ifndef VIDEOROLL_YOUTUBE_SOURCES_H
+#define VIDEOROLL_YOUTUBE_SOURCES_H
+
+#include "videoroll/config.h"
+#include "videoroll/db.h"
+
+#include <stddef.h>
+
+bool vr_youtube_sources_list_json(vr_db_pool *database, char **json,
+                                  size_t *json_length, vr_error *error);
+bool vr_youtube_sources_create_json(vr_db_pool *database, const vr_config *config,
+                                    const char *body, size_t body_length,
+                                    char **json, size_t *json_length,
+                                    vr_error *error);
+bool vr_youtube_sources_scan_json(vr_db_pool *database, const vr_config *config,
+                                  const char *path, const char *body,
+                                  size_t body_length, char **json,
+                                  size_t *json_length, vr_error *error);
+bool vr_youtube_sources_scan_identity_json(vr_db_pool *database,
+                                           const vr_config *config,
+                                           const char *body, size_t body_length,
+                                           char **json, size_t *json_length,
+                                           vr_error *error);
+bool vr_youtube_sources_scan_start_json(vr_db_pool *database,
+                                        const vr_config *config,
+                                        const char *path, const char *body,
+                                        size_t body_length, char **json,
+                                        size_t *json_length, vr_error *error);
+void vr_youtube_sources_wait_background(void);
+bool vr_youtube_ingest_json(vr_db_pool *database, const char *body,
+                            size_t body_length, bool *deduped,
+                            char **json, size_t *json_length,
+                            vr_error *error);
+bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
+                                   const char *body, size_t body_length,
+                                   char **json, size_t *json_length,
+                                   vr_error *error);
+bool vr_youtube_sources_delete_json(vr_db_pool *database, const char *path,
+                                    char **json, size_t *json_length,
+                                    vr_error *error);
+
+#endif

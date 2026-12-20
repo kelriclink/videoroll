@@ -1,0 +1,112 @@
+cmake_minimum_required(VERSION 3.18)
+
+project(videoroll_c VERSION 0.1.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
+
+include(cmake/Dependencies.cmake)
+
+add_library(vr_contracts STATIC
+    src/contracts/legacy_routes.c
+    src/contracts/path_match.c
+)
+target_include_directories(vr_contracts PUBLIC include)
+target_compile_options(vr_contracts PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+)
+
+add_library(vr_app STATIC
+    src/app/config.c
+    src/app/error.c
+)
+target_include_directories(vr_app PUBLIC include)
+target_compile_options(vr_app PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+)
+
+add_library(vr_yyjson STATIC third_party/yyjson/src/yyjson.c)
+target_include_directories(vr_yyjson PUBLIC third_party/yyjson/src)
+target_compile_options(vr_yyjson PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
+)
+
+add_library(vr_json STATIC src/infra/json.c)
+target_include_directories(vr_json PUBLIC include)
+target_link_libraries(vr_json PUBLIC vr_app vr_yyjson)
+target_compile_options(vr_json PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+)
+
+if(VR_WITH_BACKEND_LIBRARIES)
+    find_package(Threads REQUIRED)
+    add_library(vr_storage STATIC src/infra/storage/safe_read.c)
+    target_include_directories(vr_storage PUBLIC include)
+    target_link_libraries(vr_storage PUBLIC vr_app)
+    target_compile_options(vr_storage PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+    )
+    add_library(vr_db STATIC src/infra/db/postgres.c)
+    target_include_directories(vr_db PUBLIC include)
+    target_link_libraries(vr_db PUBLIC vr_external_deps Threads::Threads)
+    target_compile_options(vr_db PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+    )
+    add_library(vr_crypto STATIC
+        src/infra/crypto/openssl.c
+        src/infra/crypto/secret_compat.c
+    )
+    target_include_directories(vr_crypto PUBLIC include)
+    target_link_libraries(vr_crypto PUBLIC OpenSSL::Crypto)
+    target_compile_options(vr_crypto PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+    )
+    add_library(vr_auth STATIC src/app/auth.c)
+    target_include_directories(vr_auth PUBLIC include)
+    target_link_libraries(vr_auth PUBLIC vr_db vr_crypto)
+    target_compile_options(vr_auth PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+    )
+    add_library(vr_services STATIC
+        src/services/admin_auth.c
+        src/services/alerts.c
+        src/services/ai_usage.c
+        src/services/settings_read.c
+        src/services/settings_review.c
+        src/services/settings_youtube.c
+        src/services/settings_write.c
+        src/services/task_read.c
+        src/services/youtube_home_feed.c
+        src/services/youtube_home_scan.c
+        src/services/youtube_sources.c
+        src/infra/net/trusted_proxy.c
+        src/infra/net/curl_runtime.c
+    )
+    target_include_directories(vr_services PUBLIC include)
+    target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC)
+    target_compile_options(vr_services PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+    )
+endif()
+
+add_executable(videoroll-c src/main.c)
+target_link_libraries(videoroll-c PRIVATE vr_contracts vr_app vr_json vr_external_deps)
+target_compile_definitions(videoroll-c PRIVATE VR_VERSION="${PROJECT_VERSION}")
+if(VR_WITH_BACKEND_LIBRARIES)
+    add_library(vr_http STATIC src/http/server.c)
+    target_include_directories(vr_http PUBLIC include)
+    target_link_libraries(vr_http PUBLIC vr_contracts vr_app vr_auth vr_db vr_json vr_services vr_external_deps)
+    target_compile_options(vr_http PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+    )
+    target_compile_definitions(videoroll-c PRIVATE VR_HAVE_BACKEND_LIBRARIES)
+    target_link_libraries(videoroll-c PRIVATE vr_http)
+endif()
+target_compile_options(videoroll-c PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+)
+
+install(TARGETS videoroll-c RUNTIME DESTINATION bin)

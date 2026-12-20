@@ -1,0 +1,2688 @@
+{
+  "schema_version": 1,
+  "head_revision": "a829cd4",
+  "legacy_revision": "89ef85b",
+  "note": "Names only; sample values and credentials are intentionally omitted. Classify each name before implementing config compatibility.",
+  "counts": {
+    "legacy_env_example": 95,
+    "legacy_python_source_read": 48,
+    "rust_source_read": 199,
+    "rust_template_active": 37,
+    "rust_template_documented": 69
+  },
+  "entries": [
+    {
+      "name": "ADMIN_BOOTSTRAP_SECRET",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "APP_GID",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "APP_UID",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "BILIBILI_PUBLISHER_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "BILIBILI_PUBLISH_MODE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "BILIBILI_UPLOAD_WORKERS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "CELERY_PUB_CONCURRENCY",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "CELERY_SUB_CONCURRENCY_DB_ATTEMPTS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "CELERY_SUB_CONCURRENCY_DB_DELAY_SECONDS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "CELERY_SUB_CONCURRENCY_FALLBACK",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "CELERY_SUB_MAX_MEMORY_MB",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "CELERY_SUB_MAX_TASKS_PER_CHILD",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "CLOUDFLARE_ASR_MAX_CONCURRENCY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "CORS_ALLOW_ORIGINS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "DATABASE_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "DEPLOYMENT_ROLE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "DEVELOPMENT_MODE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "DOUYIN_COOKIE_AUTH_HEADLESS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "EGRESS_GATEWAY_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "FAILED_TASK_RESOURCE_RETENTION_HOURS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "FFMPEG_PATH",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "GROQ_ASR_GATE_WAIT_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "GROQ_ASR_MAX_CONCURRENCY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_ADMIN_EMAIL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_ADMIN_NAME",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_ADMIN_PASSWORD",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_CLIENT_TOKEN",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_COOKIE_DOMAIN",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_COOKIE_INSECURE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_DATABASE_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_DUBBING_WORKER_NAME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_DUBBING_WORKER_SLOTS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_SERVER_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_SUBTITLE_WORKER_NAME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_SUBTITLE_WORKER_SLOTS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_TENANT_NAME",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_TENANT_SLUG",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_VERSION",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_WORKER_NAME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HATCHET_WORKER_SLOTS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HF_TOKEN",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HOSTNAME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HTTPS_PROXY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HTTP_PROXY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "HUGGING_FACE_HUB_TOKEN",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "INSTALL_ASR",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "INTEL_GPU_RENDER_DEVICE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "INTERNAL_API_SECRET",
+      "legacy_env_example": true,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "LOG_LEVEL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "MOSS_TTS_CODEC_DIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "MOSS_TTS_MODEL_DIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "OPERATIONS_ALERT_SCAN_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "ORCHESTRATOR_SHUTDOWN_TIMEOUT_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "ORCHESTRATOR_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "PATH",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "PLAYOUT_HOST",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "PUBLISHING_TASK_TIMEOUT_HOURS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "PUBLISH_ADDR",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "ProgramW6432",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "REDIS_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "RENDER_WORKER_BACKEND",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "RENDER_WORKER_ENROLLMENT_TOKEN",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "RENDER_WORKER_GPU_DEVICE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "RENDER_WORKER_KEY",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "RENDER_WORKER_MAX_CONCURRENCY",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "RENDER_WORKER_NAME",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "RENDER_WORKER_SERVER_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SAU_ACCOUNT_CHECK_TIMEOUT_SECONDS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SAU_COOKIES_DIR",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SAU_EXECUTABLE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SAU_HEADLESS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SAU_LOCK_MARGIN_SECONDS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SAU_OUTPUT_MAX_BYTES",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SAU_RUNTIME_DIR",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SAU_UPLOAD_TIMEOUT_SECONDS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SOCIAL_LOGIN_BROWSER_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SOCIAL_LOGIN_DISPLAY",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SOCIAL_LOGIN_TIMEOUT_SECONDS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SOCIAL_PUBLISHER_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SOCIAL_PUBLISH_CONCURRENCY",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SOCIAL_PUBLISH_WORK_DIR",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "STORAGE_CLEANUP_INTERVAL_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "STORAGE_CLEANUP_SCAN_LIMIT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "STORAGE_HOST_ROOT",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "STORAGE_PARTIAL_RETENTION_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "STORAGE_RESOURCE_CLEANUP_LOCK_TTL_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "STORAGE_ROOT",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_ASR_ENGINE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_AUTO_CUDA_MODEL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_CLOUDFLARE_ACCOUNT_ID",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_CLOUDFLARE_API_KEY",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_CLOUDFLARE_MODEL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_DICTIONARY_DATA_DIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_EXTERNAL_WHISPER_API_KEY",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_EXTERNAL_WHISPER_BASE_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_EXTERNAL_WHISPER_MAX_CONCURRENCY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_EXTERNAL_WHISPER_MODEL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_GROQ_WHISPER_API_KEY",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_GROQ_WHISPER_MODEL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_LOCAL_ASR_MEMORY_MB",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_MEMORY_RESERVE_MB",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_OPENVINO_DEVICE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_OPENVINO_MAX_NEW_TOKENS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_OPENVINO_MODEL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_OPENVINO_NUM_BEAMS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_OPENVINO_VAD_ENABLED",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_OPENVINO_VAD_THRESHOLD",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_RAG_EMBEDDING_API_KEY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_RAG_EMBEDDING_MODEL_DIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_SERVICE_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_WHISPER_COMPUTE_TYPE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_WHISPER_CPU_THREADS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_WHISPER_DEVICE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_WHISPER_MODEL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_WHISPER_MODEL_DIR",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "SUBTITLE_WHISPER_NUM_WORKERS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "TMPDIR",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "TRUSTED_PROXY_CIDRS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "TRUSTED_PROXY_HOSTS",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "TZ",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_AGENT_BUILTIN_SKILLS_DIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_AGENT_SKILLS_DIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_AV1_RATE_TEST_ROOT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_DATA_ROOT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_DUAL_GPU_TEST_ROOT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_FERNET_KEY_PATH",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_PAUSE_BACKGROUND_JOBS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_RENDER_BENCH_ROOT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_RENDER_SMOKE_10BIT_SOURCE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_RENDER_SMOKE_ASS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_RENDER_SMOKE_SOURCE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_RUN_VAAPI_SMOKE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_ACTIVITY_MAPPING_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_AUTO_RUNTIME_PROFILE_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_BILI_ACCOUNT_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_COLLECTION_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_CONTENT_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_DOWNLOAD_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_DUB_HANDOFF_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_DUB_LANES_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_EXHAUSTED_LEASE_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_EXTERNAL_WHISPER_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_HOST_RESOURCES",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_INDEX_ECHO_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_INDEX_ECHO_VIDEO",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_INDEX_ECHO_VIDEO_ONLY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_LIVE_THINKING_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_PARALLEL_ECHO_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_PARALLEL_TRANSLATION_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_PUBLISH_GATE_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_RAG_SHARED_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_READABILITY_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_READABILITY_FIXTURE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_REALTIME_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_REAL_LOCAL_WORDS_FIXTURE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_RENDER_LANES_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_RESEARCH_FENCE_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_SCAN_INTAKE_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_SOURCE_SCAN_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_TERMINAL_STORAGE_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_THINKING_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_TITLE_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_TRANSLATION_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_YOUDUB_LOCAL_DB_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_YOUDUB_LOCAL_RUNTIME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_YOUDUB_LOCAL_VIDEO",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_TEST_YOUDUB_RENDER_FIXTURE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_TEST_ASR_LOOPBACK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_TEST_BILIBILI_LOOPBACK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_TEST_BILI_DISCOVERY_LOOPBACK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_TEST_HF_LOOPBACK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_TEST_MODEL_CATALOG_LOOPBACK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_TEST_WIKI_LOOPBACK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_TEST_YOUTUBE_HOME_LOOPBACK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_V1_PROVIDER_WRITES",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_V1_RENDER_CONTROL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_V1_SCHEDULED_CLEANUP",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ALLOW_V1_WORKDIR_CLEANUP",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ASR_API_KEY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ASR_ENDPOINT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ASR_MODEL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ASR_RENDER_DEVICE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ASS_CACHE_MIB",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_BILIBILI_API_BASE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_BILIBILI_COOKIE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_BILIBILI_CSRF",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_BILIBILI_SUBTITLES",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_BIND",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_COMPAT_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_COMPAT_WRITE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_CUDA_ASR_ADAPTIVE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_CUDA_ASR_IDLE_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_CUDA_ASR_OVERLAP",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_DUBBING_BACKEND",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_DUBBING_CPU_EXTRA",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_DUBBING_LONG_MINUTES",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_DUBBING_SLOTS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_EGRESS_ALLOW_CONTAINER_BIND",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_EGRESS_BIND",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_EMBEDDING_ENDPOINT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_EMBEDDING_KEY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_EMBEDDING_MODEL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ENABLE_LEGACY_PUBLISH",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_ENABLE_SAU_PUBLISH",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_FFMPEG",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_FFPROBE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_INDEX_ECHO_MODEL_REVISION",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_INDEX_ECHO_PYTHON",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_INDEX_ECHO_RUNTIME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_INDEX_ECHO_SCRIPT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_INDEX_ECHO_UPSTREAM",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_INDEX_ECHO_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_INDEX_ENDPOINT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_INTERNAL_TOKEN",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_LEGACY_ORCHESTRATOR_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_LOCAL_INFERENCE_CACHE_DIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_LOCAL_INFERENCE_GPU_IDLE_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_LOCAL_INFERENCE_GPU_LOCK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_LOCAL_INFERENCE_GPU_SLOTS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_LOCAL_INFERENCE_IDLE_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_LOCAL_INFERENCE_METRICS_BRIDGE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_LOCAL_INFERENCE_POOL_SIZE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_MOSS_COHORT_WAIT_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_NATIVE_OUTBOX_ONLY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_OPENVINO_CONCURRENCY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_OPENVINO_RUNTIME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_PLAYOUT_ROOT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_PUBLISH_SLOTS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_REMOTE_RENDER",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_RENDER_GPU_AUTO",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_RENDER_MANAGEMENT_NATIVE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_RENDER_SLOTS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SAU_BIND",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SAU_STORAGE_ROOT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SECURE_COOKIES",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SERVICE_ALLOW_CONTAINER_BIND",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SILERO_RUNTIME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SOCIAL_PUBLISHER_URL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SOURCE_SCANNER",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_STANDALONE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_STORAGE_ROOT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_SUBTITLE_SLOTS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_TEST_BILIBILI_BASE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_TEST_BILI_DISCOVERY_BASE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_TEST_EGRESS_DB",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_TEST_EGRESS_LOOPBACK",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_TEST_HF_BASE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_TEST_WIKI_ENDPOINT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_TEST_YOUTUBE_HOME_BASE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_WORKERS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_WORKER_GATEWAY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_WORK_DIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_YOUDUB_AUDIO_ONLY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_YOUDUB_BRIDGE",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_YOUDUB_PRELOAD",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_YOUDUB_PYTHON",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_YOUDUB_RUNTIME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_V2_YT_DLP",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": true,
+      "rust_template_documented": true,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_YOUDUB_AUDIO_ONLY",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_YOUDUB_PYTHON",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_YOUDUB_RESIDENT",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VIDEOROLL_YOUDUB_RUNTIME",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VITE_FFPLAYOUT_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "VOXCPM_MODEL_DIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "WEB_PORT",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "WINDIR",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "WORKDIR_MAINTENANCE_LOCK_TTL_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "WORKDIR_RECENT_GRACE_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "WORKER_LEASE_RECOVERY_INTERVAL_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "WORKFLOW_AUDIT_RECONCILE_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "WORKFOLDER",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "WORK_DIR",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_COOKIE_FILE",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_EXTRACTOR_ARGS_JSON",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_HOME_SCAN_LOCK_TTL_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_HOME_SCAN_TICK_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_INGEST_URL",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_PROXY",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_SOURCE_SCAN_LOCK_TTL_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_SOURCE_SCAN_TICK_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_THUMBNAIL_MAX_BYTES",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YOUTUBE_USER_AGENT",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YTDLP_SOCKET_TIMEOUT_SECONDS",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": true,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "YTDLP_VERSION",
+      "legacy_env_example": true,
+      "legacy_python_source_read": false,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "http_proxy",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    },
+    {
+      "name": "https_proxy",
+      "legacy_env_example": false,
+      "legacy_python_source_read": true,
+      "rust_source_read": false,
+      "rust_template_active": false,
+      "rust_template_documented": false,
+      "c_migration_action": "unclassified"
+    }
+  ]
+}

@@ -1,0 +1,762 @@
+#include "videoroll/json.h"
+
+#include "yyjson.h"
+
+#include <stdlib.h>
+
+struct vr_json_document {
+    yyjson_doc *document;
+    yyjson_mut_doc *mutable_document;
+};
+
+static bool make_mutable(vr_json_document *document, vr_error *error) {
+    if (document == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "JSON document must not be NULL");
+        return false;
+    }
+    if (document->mutable_document == NULL) {
+        document->mutable_document = yyjson_doc_mut_copy(document->document, NULL);
+        if (document->mutable_document == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to create mutable JSON document");
+            return false;
+        }
+    }
+    return true;
+}
+
+static yyjson_mut_val *mutable_root(vr_json_document *document, vr_error *error) {
+    if (!make_mutable(document, error)) {
+        return NULL;
+    }
+    return yyjson_mut_doc_get_root(document->mutable_document);
+}
+
+bool vr_json_parse(const char *input, size_t input_length, size_t max_bytes,
+                   vr_json_document **document, vr_error *error) {
+    yyjson_read_err read_error = {0};
+    vr_json_document *result;
+
+    if (document == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "JSON document output must not be NULL");
+        return false;
+    }
+    *document = NULL;
+    vr_error_clear(error);
+    if (input == NULL || input_length == 0U) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "JSON input must not be empty");
+        return false;
+    }
+    if (max_bytes == 0U || input_length > max_bytes) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "JSON input exceeds the configured byte limit");
+        return false;
+    }
+
+    result = calloc(1U, sizeof(*result));
+    if (result == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate JSON document handle");
+        return false;
+    }
+    result->document = yyjson_read_opts((char *)(void *)input, input_length, 0U, NULL, &read_error);
+    if (result->document == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON at byte %zu: %s",
+                     read_error.pos,
+                     read_error.msg == NULL ? "parse error" : read_error.msg);
+        free(result);
+        return false;
+    }
+    *document = result;
+    return true;
+}
+
+void vr_json_document_free(vr_json_document *document) {
+    if (document == NULL) {
+        return;
+    }
+    yyjson_doc_free(document->document);
+    yyjson_mut_doc_free(document->mutable_document);
+    free(document);
+}
+
+bool vr_json_root_is_object(const vr_json_document *document) {
+    if (document == NULL) {
+        return false;
+    }
+    return document->mutable_document != NULL
+               ? yyjson_mut_is_obj(yyjson_mut_doc_get_root(document->mutable_document))
+               : yyjson_is_obj(yyjson_doc_get_root(document->document));
+}
+
+bool vr_json_object_has(const vr_json_document *document, const char *key) {
+    const yyjson_val *root;
+    if (document == NULL || key == NULL) {
+        return false;
+    }
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *mutable = yyjson_mut_doc_get_root(document->mutable_document);
+        return yyjson_mut_is_obj(mutable) && yyjson_mut_obj_get(mutable, key) != NULL;
+    }
+    root = yyjson_doc_get_root(document->document);
+    return yyjson_is_obj(root) && yyjson_obj_get(root, key) != NULL;
+}
+
+bool vr_json_object_is_null(const vr_json_document *document, const char *key) {
+    if (document == NULL || key == NULL) {
+        return false;
+    }
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *root = yyjson_mut_doc_get_root(document->mutable_document);
+        const yyjson_mut_val *item;
+        if (!yyjson_mut_is_obj(root)) {
+            return false;
+        }
+        item = yyjson_mut_obj_get(root, key);
+        return item != NULL && yyjson_mut_is_null(item);
+    }
+    {
+        const yyjson_val *root = yyjson_doc_get_root(document->document);
+        const yyjson_val *item;
+        if (!yyjson_is_obj(root)) {
+            return false;
+        }
+        item = yyjson_obj_get(root, key);
+        return item != NULL && yyjson_is_null(item);
+    }
+}
+
+bool vr_json_object_has_only_field(const vr_json_document *document,
+                                   const char *allowed_key) {
+    if (document == NULL || allowed_key == NULL) {
+        return false;
+    }
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *root = yyjson_mut_doc_get_root(document->mutable_document);
+        size_t count;
+        if (!yyjson_mut_is_obj(root)) return false;
+        count = yyjson_mut_obj_size(root);
+        return count <= 1U && (count == 0U || yyjson_mut_obj_get(root, allowed_key) != NULL);
+    }
+    {
+        const yyjson_val *root = yyjson_doc_get_root(document->document);
+        size_t count;
+        if (!yyjson_is_obj(root)) return false;
+        count = yyjson_obj_size(root);
+        return count <= 1U && (count == 0U || yyjson_obj_get(root, allowed_key) != NULL);
+    }
+}
+
+bool vr_json_object_has_only_keys(const vr_json_document *document,
+                                  const char *const allowed_keys[],
+                                  size_t allowed_key_count) {
+    const yyjson_val *root;
+    yyjson_obj_iter iterator;
+    yyjson_val *key;
+
+    if (document == NULL || (allowed_key_count != 0U && allowed_keys == NULL) ||
+        document->mutable_document != NULL) {
+        return false;
+    }
+    root = yyjson_doc_get_root(document->document);
+    if (!yyjson_is_obj(root)) return false;
+    if (!yyjson_obj_iter_init(root, &iterator)) return false;
+    while ((key = yyjson_obj_iter_next(&iterator)) != NULL) {
+        const char *name = yyjson_get_str(key);
+        const size_t name_length = yyjson_get_len(key);
+        size_t index;
+        bool allowed = false;
+        if (name == NULL) return false;
+        for (index = 0U; index < allowed_key_count; ++index) {
+            if (allowed_keys[index] != NULL && strlen(allowed_keys[index]) == name_length &&
+                memcmp(allowed_keys[index], name, name_length) == 0) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed) return false;
+    }
+    return true;
+}
+
+bool vr_json_object_i64(const vr_json_document *document, const char *key,
+                        int64_t *value) {
+    if (document == NULL || key == NULL || value == NULL) return false;
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *root = yyjson_mut_doc_get_root(document->mutable_document);
+        const yyjson_mut_val *item;
+        if (!yyjson_mut_is_obj(root)) return false;
+        item = yyjson_mut_obj_get(root, key);
+        if (yyjson_mut_is_sint(item)) {
+            *value = yyjson_mut_get_sint(item);
+            return true;
+        }
+        if (yyjson_mut_is_uint(item) && yyjson_mut_get_uint(item) <= (uint64_t)INT64_MAX) {
+            *value = (int64_t)yyjson_mut_get_uint(item);
+            return true;
+        }
+        return false;
+    }
+    {
+        const yyjson_val *root = yyjson_doc_get_root(document->document);
+        const yyjson_val *item;
+        if (!yyjson_is_obj(root)) return false;
+        item = yyjson_obj_get(root, key);
+        if (yyjson_is_sint(item)) {
+            *value = yyjson_get_sint(item);
+            return true;
+        }
+        if (yyjson_is_uint(item) && yyjson_get_uint(item) <= (uint64_t)INT64_MAX) {
+            *value = (int64_t)yyjson_get_uint(item);
+            return true;
+        }
+        return false;
+    }
+}
+
+bool vr_json_object_u64(const vr_json_document *document, const char *key,
+                        uint64_t *value) {
+    if (document == NULL || key == NULL || value == NULL) return false;
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *root = yyjson_mut_doc_get_root(document->mutable_document);
+        const yyjson_mut_val *item;
+        if (!yyjson_mut_is_obj(root)) return false;
+        item = yyjson_mut_obj_get(root, key);
+        if (yyjson_mut_is_uint(item)) {
+            *value = yyjson_mut_get_uint(item);
+            return true;
+        }
+        if (yyjson_mut_is_sint(item) && yyjson_mut_get_sint(item) >= 0) {
+            *value = (uint64_t)yyjson_mut_get_sint(item);
+            return true;
+        }
+        return false;
+    }
+    {
+        const yyjson_val *root = yyjson_doc_get_root(document->document);
+        const yyjson_val *item;
+        if (!yyjson_is_obj(root)) return false;
+        item = yyjson_obj_get(root, key);
+        if (yyjson_is_uint(item)) {
+            *value = yyjson_get_uint(item);
+            return true;
+        }
+        if (yyjson_is_sint(item) && yyjson_get_sint(item) >= 0) {
+            *value = (uint64_t)yyjson_get_sint(item);
+            return true;
+        }
+        return false;
+    }
+}
+
+bool vr_json_object_array_size(const vr_json_document *document, const char *key,
+                               size_t *size) {
+    if (document == NULL || key == NULL || size == NULL) return false;
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *root = yyjson_mut_doc_get_root(document->mutable_document);
+        const yyjson_mut_val *item;
+        if (!yyjson_mut_is_obj(root)) return false;
+        item = yyjson_mut_obj_get(root, key);
+        if (!yyjson_mut_is_arr(item)) return false;
+        *size = yyjson_mut_arr_size(item);
+        return true;
+    }
+    {
+        const yyjson_val *root = yyjson_doc_get_root(document->document);
+        const yyjson_val *item;
+        if (!yyjson_is_obj(root)) return false;
+        item = yyjson_obj_get(root, key);
+        if (!yyjson_is_arr(item)) return false;
+        *size = yyjson_arr_size(item);
+        return true;
+    }
+}
+
+bool vr_json_object_array_string(const vr_json_document *document, const char *key,
+                                 size_t index, const char **value,
+                                 size_t *value_length) {
+    if (document == NULL || key == NULL || value == NULL || value_length == NULL) {
+        return false;
+    }
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *root = yyjson_mut_doc_get_root(document->mutable_document);
+        const yyjson_mut_val *array;
+        const yyjson_mut_val *item;
+        if (!yyjson_mut_is_obj(root)) return false;
+        array = yyjson_mut_obj_get(root, key);
+        if (!yyjson_mut_is_arr(array)) return false;
+        item = yyjson_mut_arr_get(array, index);
+        if (!yyjson_mut_is_str(item)) return false;
+        *value = yyjson_mut_get_str(item);
+        *value_length = yyjson_mut_get_len(item);
+        return *value != NULL;
+    }
+    {
+        const yyjson_val *root = yyjson_doc_get_root(document->document);
+        const yyjson_val *array;
+        const yyjson_val *item;
+        if (!yyjson_is_obj(root)) return false;
+        array = yyjson_obj_get(root, key);
+        if (!yyjson_is_arr(array)) return false;
+        item = yyjson_arr_get(array, index);
+        if (!yyjson_is_str(item)) return false;
+        *value = yyjson_get_str(item);
+        *value_length = yyjson_get_len(item);
+        return *value != NULL;
+    }
+}
+
+bool vr_json_object_string(const vr_json_document *document, const char *key,
+                           const char **value, size_t *value_length) {
+    const yyjson_val *root;
+    const yyjson_val *item;
+    if (document == NULL || key == NULL || value == NULL || value_length == NULL) {
+        return false;
+    }
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *mutable = yyjson_mut_doc_get_root(document->mutable_document);
+        const yyjson_mut_val *mutable_item;
+        if (!yyjson_mut_is_obj(mutable)) {
+            return false;
+        }
+        mutable_item = yyjson_mut_obj_get(mutable, key);
+        if (!yyjson_mut_is_str(mutable_item)) {
+            return false;
+        }
+        *value = yyjson_mut_get_str(mutable_item);
+        *value_length = yyjson_mut_get_len(mutable_item);
+        return *value != NULL;
+    }
+    root = yyjson_doc_get_root(document->document);
+    if (!yyjson_is_obj(root)) return false;
+    item = yyjson_obj_get(root, key);
+    if (!yyjson_is_str(item)) return false;
+    *value = yyjson_get_str(item);
+    *value_length = yyjson_get_len(item);
+    return *value != NULL;
+}
+
+bool vr_json_object_bool(const vr_json_document *document, const char *key, bool *value) {
+    const yyjson_val *root;
+    const yyjson_val *item;
+    if (document == NULL || key == NULL || value == NULL) {
+        return false;
+    }
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *mutable = yyjson_mut_doc_get_root(document->mutable_document);
+        const yyjson_mut_val *mutable_item;
+        if (!yyjson_mut_is_obj(mutable)) return false;
+        mutable_item = yyjson_mut_obj_get(mutable, key);
+        if (!yyjson_mut_is_bool(mutable_item)) return false;
+        *value = yyjson_mut_get_bool(mutable_item);
+        return true;
+    }
+    root = yyjson_doc_get_root(document->document);
+    if (!yyjson_is_obj(root)) return false;
+    item = yyjson_obj_get(root, key);
+    if (!yyjson_is_bool(item)) return false;
+    *value = yyjson_get_bool(item);
+    return true;
+}
+
+bool vr_json_array_size(const vr_json_document *document, size_t *size) {
+    if (document == NULL || size == NULL) return false;
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *root = yyjson_mut_doc_get_root(document->mutable_document);
+        if (!yyjson_mut_is_arr(root)) return false;
+        *size = yyjson_mut_arr_size(root);
+        return true;
+    }
+    {
+        const yyjson_val *root = yyjson_doc_get_root(document->document);
+        if (!yyjson_is_arr(root)) return false;
+        *size = yyjson_arr_size(root);
+    }
+    return true;
+}
+
+static const yyjson_val *immutable_value(const vr_json_document *document,
+                                         vr_json_value value) {
+    if (document == NULL || document->document == NULL || value == NULL ||
+        document->mutable_document != NULL) return NULL;
+    return (const yyjson_val *)value;
+}
+
+vr_json_value vr_json_root_value(const vr_json_document *document) {
+    if (document == NULL || document->document == NULL ||
+        document->mutable_document != NULL) return NULL;
+    return yyjson_doc_get_root(document->document);
+}
+
+bool vr_json_value_is_object(const vr_json_document *document, vr_json_value value) {
+    return yyjson_is_obj(immutable_value(document, value));
+}
+
+bool vr_json_value_is_array(const vr_json_document *document, vr_json_value value) {
+    return yyjson_is_arr(immutable_value(document, value));
+}
+
+bool vr_json_value_is_string(const vr_json_document *document, vr_json_value value,
+                             const char **text, size_t *text_length) {
+    const yyjson_val *node = immutable_value(document, value);
+    if (text == NULL || text_length == NULL || !yyjson_is_str(node)) return false;
+    *text = yyjson_get_str(node);
+    *text_length = yyjson_get_len(node);
+    return *text != NULL;
+}
+
+bool vr_json_value_is_bool(const vr_json_document *document, vr_json_value value,
+                           bool *result) {
+    const yyjson_val *node = immutable_value(document, value);
+    if (result == NULL || !yyjson_is_bool(node)) return false;
+    *result = yyjson_get_bool(node);
+    return true;
+}
+
+bool vr_json_value_write(const vr_json_document *document, vr_json_value value,
+                         size_t max_bytes, char **output, size_t *output_length,
+                         vr_error *error) {
+    const yyjson_val *node = immutable_value(document, value);
+    size_t length = 0U;
+    char *serialized;
+    if (node == NULL || max_bytes == 0U || output == NULL || output_length == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid JSON value serialization arguments");
+        return false;
+    }
+    *output = NULL;
+    *output_length = 0U;
+    serialized = yyjson_val_write(node, 0U, &length);
+    if (serialized == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                     "unable to serialize JSON value");
+        return false;
+    }
+    if (length > max_bytes) {
+        free(serialized);
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "JSON value exceeds the configured byte limit");
+        return false;
+    }
+    *output = serialized;
+    *output_length = length;
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_value_i64(const vr_json_document *document, vr_json_value value,
+                       int64_t *result) {
+    const yyjson_val *node = immutable_value(document, value);
+    if (result == NULL) return false;
+    if (yyjson_is_sint(node)) {
+        *result = yyjson_get_sint(node);
+        return true;
+    }
+    if (yyjson_is_uint(node) && yyjson_get_uint(node) <= (uint64_t)INT64_MAX) {
+        *result = (int64_t)yyjson_get_uint(node);
+        return true;
+    }
+    return false;
+}
+
+bool vr_json_value_u64(const vr_json_document *document, vr_json_value value,
+                       uint64_t *result) {
+    const yyjson_val *node = immutable_value(document, value);
+    if (result == NULL) return false;
+    if (yyjson_is_uint(node)) {
+        *result = yyjson_get_uint(node);
+        return true;
+    }
+    if (yyjson_is_sint(node) && yyjson_get_sint(node) >= 0) {
+        *result = (uint64_t)yyjson_get_sint(node);
+        return true;
+    }
+    return false;
+}
+
+size_t vr_json_value_size(const vr_json_document *document, vr_json_value value) {
+    const yyjson_val *node = immutable_value(document, value);
+    if (yyjson_is_obj(node)) return yyjson_obj_size(node);
+    if (yyjson_is_arr(node)) return yyjson_arr_size(node);
+    return 0U;
+}
+
+vr_json_value vr_json_object_get_value(const vr_json_document *document,
+                                       vr_json_value object, const char *key) {
+    const yyjson_val *node = immutable_value(document, object);
+    if (key == NULL || !yyjson_is_obj(node)) return NULL;
+    return yyjson_obj_get(node, key);
+}
+
+vr_json_value vr_json_array_get_value(const vr_json_document *document,
+                                      vr_json_value array, size_t index) {
+    const yyjson_val *node = immutable_value(document, array);
+    if (!yyjson_is_arr(node) || index >= yyjson_arr_size(node)) return NULL;
+    return yyjson_arr_get(node, index);
+}
+
+bool vr_json_object_entry_at(const vr_json_document *document, vr_json_value object,
+                             size_t index, const char **key, size_t *key_length,
+                             vr_json_value *value) {
+    const yyjson_val *node = immutable_value(document, object);
+    yyjson_obj_iter iterator;
+    yyjson_val *item_key;
+    size_t current;
+    if (key == NULL || key_length == NULL || value == NULL || !yyjson_is_obj(node) ||
+        index >= yyjson_obj_size(node) || !yyjson_obj_iter_init(node, &iterator)) return false;
+    item_key = NULL;
+    for (current = 0U; current <= index; ++current) {
+        item_key = yyjson_obj_iter_next(&iterator);
+        if (item_key == NULL) return false;
+    }
+    *key = yyjson_get_str(item_key);
+    *key_length = yyjson_get_len(item_key);
+    *value = yyjson_obj_iter_get_val(item_key);
+    return *key != NULL && *value != NULL;
+}
+
+bool vr_json_array_object_string(const vr_json_document *document, size_t index,
+                                 const char *key, const char **value,
+                                 size_t *value_length) {
+    if (document == NULL || key == NULL || value == NULL || value_length == NULL) return false;
+    if (document->mutable_document != NULL) {
+        const yyjson_mut_val *root = yyjson_mut_doc_get_root(document->mutable_document);
+        const yyjson_mut_val *object;
+        const yyjson_mut_val *item;
+        if (!yyjson_mut_is_arr(root)) return false;
+        object = yyjson_mut_arr_get(root, index);
+        if (!yyjson_mut_is_obj(object)) return false;
+        item = yyjson_mut_obj_get(object, key);
+        if (!yyjson_mut_is_str(item)) return false;
+        *value = yyjson_mut_get_str(item);
+        *value_length = yyjson_mut_get_len(item);
+        return *value != NULL;
+    }
+    {
+        const yyjson_val *root = yyjson_doc_get_root(document->document);
+        const yyjson_val *object;
+        const yyjson_val *item;
+        if (!yyjson_is_arr(root)) return false;
+        object = yyjson_arr_get(root, index);
+        if (!yyjson_is_obj(object)) return false;
+        item = yyjson_obj_get(object, key);
+        if (!yyjson_is_str(item)) return false;
+        *value = yyjson_get_str(item);
+        *value_length = yyjson_get_len(item);
+        return *value != NULL;
+    }
+}
+
+bool vr_json_array_object_set_string(vr_json_document *document, size_t index,
+                                     const char *key, const char *value,
+                                     size_t value_length, vr_error *error) {
+    yyjson_mut_val *root;
+    yyjson_mut_val *object;
+    yyjson_mut_val *key_value;
+    yyjson_mut_val *string_value;
+    if (key == NULL || value == NULL || (root = mutable_root(document, error)) == NULL ||
+        !yyjson_mut_is_arr(root) || index >= yyjson_mut_arr_size(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON array object field");
+        return false;
+    }
+    object = yyjson_mut_arr_get(root, index);
+    if (!yyjson_mut_is_obj(object)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "JSON array item is not an object");
+        return false;
+    }
+    key_value = yyjson_mut_strcpy(document->mutable_document, key);
+    string_value = yyjson_mut_strncpy(document->mutable_document, value, value_length);
+    if (key_value == NULL || string_value == NULL ||
+        !yyjson_mut_obj_put(object, key_value, string_value)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON array object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_array_object_remove(vr_json_document *document, size_t index,
+                                 const char *key, vr_error *error) {
+    yyjson_mut_val *root;
+    yyjson_mut_val *object;
+    if (key == NULL || (root = mutable_root(document, error)) == NULL ||
+        !yyjson_mut_is_arr(root) || index >= yyjson_mut_arr_size(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON array object field");
+        return false;
+    }
+    object = yyjson_mut_arr_get(root, index);
+    if (!yyjson_mut_is_obj(object)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "JSON array item is not an object");
+        return false;
+    }
+    (void)yyjson_mut_obj_remove_str(object, key);
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_object_set_string(vr_json_document *document, const char *key,
+                               const char *value, size_t value_length,
+                               vr_error *error) {
+    yyjson_mut_val *root;
+    yyjson_mut_val *key_value;
+    yyjson_mut_val *string_value;
+    if (key == NULL || value == NULL || (root = mutable_root(document, error)) == NULL ||
+        !yyjson_mut_is_obj(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON object field");
+        return false;
+    }
+    key_value = yyjson_mut_strcpy(document->mutable_document, key);
+    string_value = yyjson_mut_strncpy(document->mutable_document, value, value_length);
+    if (key_value == NULL || string_value == NULL ||
+        !yyjson_mut_obj_put(root, key_value, string_value)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_object_set_bool(vr_json_document *document, const char *key,
+                             bool value, vr_error *error) {
+    yyjson_mut_val *root;
+    yyjson_mut_val *key_value;
+    yyjson_mut_val *boolean_value;
+    if (key == NULL || (root = mutable_root(document, error)) == NULL ||
+        !yyjson_mut_is_obj(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON object field");
+        return false;
+    }
+    key_value = yyjson_mut_strcpy(document->mutable_document, key);
+    boolean_value = yyjson_mut_bool(document->mutable_document, value);
+    if (key_value == NULL || boolean_value == NULL ||
+        !yyjson_mut_obj_put(root, key_value, boolean_value)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_object_set_i64(vr_json_document *document, const char *key,
+                            int64_t value, vr_error *error) {
+    yyjson_mut_val *root;
+    yyjson_mut_val *key_value;
+    yyjson_mut_val *integer_value;
+    if (key == NULL || (root = mutable_root(document, error)) == NULL ||
+        !yyjson_mut_is_obj(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON object field");
+        return false;
+    }
+    key_value = yyjson_mut_strcpy(document->mutable_document, key);
+    integer_value = yyjson_mut_sint(document->mutable_document, value);
+    if (key_value == NULL || integer_value == NULL ||
+        !yyjson_mut_obj_put(root, key_value, integer_value)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_object_set_null(vr_json_document *document, const char *key,
+                             vr_error *error) {
+    yyjson_mut_val *root;
+    yyjson_mut_val *key_value;
+    yyjson_mut_val *null_value;
+    if (key == NULL || (root = mutable_root(document, error)) == NULL ||
+        !yyjson_mut_is_obj(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON object field");
+        return false;
+    }
+    key_value = yyjson_mut_strcpy(document->mutable_document, key);
+    null_value = yyjson_mut_null(document->mutable_document);
+    if (key_value == NULL || null_value == NULL ||
+        !yyjson_mut_obj_put(root, key_value, null_value)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_object_set_string_array(vr_json_document *document, const char *key,
+                                     const char *const values[],
+                                     const size_t value_lengths[], size_t count,
+                                     vr_error *error) {
+    yyjson_mut_val *root;
+    yyjson_mut_val *key_value;
+    yyjson_mut_val *array;
+    size_t index;
+    if (key == NULL || (count != 0U && (values == NULL || value_lengths == NULL)) ||
+        (root = mutable_root(document, error)) == NULL || !yyjson_mut_is_obj(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON object field");
+        return false;
+    }
+    key_value = yyjson_mut_strcpy(document->mutable_document, key);
+    array = yyjson_mut_arr(document->mutable_document);
+    if (key_value == NULL || array == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON object field");
+        return false;
+    }
+    for (index = 0U; index < count; ++index) {
+        yyjson_mut_val *item;
+        if (values[index] == NULL) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "JSON array string is missing");
+            return false;
+        }
+        item = yyjson_mut_strncpy(document->mutable_document, values[index],
+                                  value_lengths[index]);
+        if (item == NULL || !yyjson_mut_arr_append(array, item)) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to build JSON string array");
+            return false;
+        }
+    }
+    if (!yyjson_mut_obj_put(root, key_value, array)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_object_remove(vr_json_document *document, const char *key,
+                           vr_error *error) {
+    yyjson_mut_val *root;
+    if (key == NULL || (root = mutable_root(document, error)) == NULL ||
+        !yyjson_mut_is_obj(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON object field");
+        return false;
+    }
+    (void)yyjson_mut_obj_remove_str(root, key);
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_write(const vr_json_document *document, char **output,
+                   size_t *output_length, vr_error *error) {
+    size_t length = 0U;
+    char *serialized;
+    if (document == NULL || output == NULL || output_length == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON serialization arguments");
+        return false;
+    }
+    *output = NULL;
+    *output_length = 0U;
+    serialized = document->mutable_document != NULL
+        ? yyjson_mut_write(document->mutable_document, 0U, &length)
+        : yyjson_write(document->document, 0U, &length);
+    if (serialized == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to serialize JSON document");
+        return false;
+    }
+    *output = serialized;
+    *output_length = length;
+    vr_error_clear(error);
+    return true;
+}
