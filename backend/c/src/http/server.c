@@ -10,6 +10,7 @@
 #include "videoroll/contracts.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
+#include "videoroll/render_management.h"
 #include "videoroll/settings_read.h"
 #include "videoroll/settings_review.h"
 #include "videoroll/settings_youtube.h"
@@ -1115,6 +1116,140 @@ static int management_handler(struct lws *wsi, vr_http_session *session,
     return result;
 }
 
+static bool native_render_management(void) {
+    const char *value = getenv("VIDEOROLL_V2_RENDER_MANAGEMENT_NATIVE");
+    return value != NULL && (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+}
+
+static bool native_historical_p2_render(bool native) {
+    const char *outbox = getenv("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY");
+    const char *allow_v1_control = getenv("VIDEOROLL_V2_ALLOW_V1_RENDER_CONTROL");
+    const bool native_outbox_only = outbox != NULL && strcmp(outbox, "true") == 0;
+    const bool v1_control_allowed = allow_v1_control != NULL &&
+        (strcmp(allow_v1_control, "true") == 0 || strcmp(allow_v1_control, "1") == 0);
+    return native_outbox_only && native && !v1_control_allowed;
+}
+
+static bool query_optional_uuid(struct lws *wsi, const char *name,
+                                char output[64], const char **value) {
+    const int length = lws_get_urlarg_by_name_safe(wsi, name, output, 64);
+    *value = NULL;
+    if (length < 0) return true;
+    if (length != 36 || !valid_uuid_text(output)) return false;
+    *value = output;
+    return true;
+}
+
+static bool query_execution_limit(struct lws *wsi, int64_t *limit) {
+    char raw[64];
+    char *cursor;
+    char *end = NULL;
+    int length;
+    long long parsed;
+    *limit = 100;
+    length = lws_get_urlarg_by_name_safe(wsi, "limit", raw, (int)sizeof(raw));
+    if (length < 0) return true;
+    if (length == 0 || (size_t)length >= sizeof(raw) - 1U) return false;
+    cursor = raw;
+    if (*cursor == '+' || *cursor == '-') ++cursor;
+    if (*cursor == '\0') return false;
+    for (; *cursor != '\0'; ++cursor) {
+        if (*cursor < '0' || *cursor > '9') return false;
+    }
+    errno = 0;
+    parsed = strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0') return false;
+    if (parsed < 1) parsed = 1;
+    if (parsed > 500) parsed = 500;
+    *limit = (int64_t)parsed;
+    return true;
+}
+
+static bool execution_uuid_from_path(const char *path, char output[37]) {
+    static const char prefix[] = "/render-management/executions/";
+    const char *segment;
+    if (path == NULL || output == NULL ||
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+    segment = path + sizeof(prefix) - 1U;
+    if (strlen(segment) != 36U || !valid_uuid_text(segment)) return false;
+    memcpy(output, segment, 36U);
+    output[36] = '\0';
+    return true;
+}
+
+static int render_management_handler(struct lws *wsi, vr_http_session *session,
+                                     const vr_http_context *context,
+                                     const char *path, const char *handler) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    const bool native = native_render_management();
+    const bool historical_p2 = native_historical_p2_render(native);
+    bool succeeded;
+    int result;
+    if (strcmp(handler, "workers") == 0) {
+        succeeded = vr_render_management_workers_json(
+            context->database, native, &response, &response_length, &error);
+    } else if (strcmp(handler, "enrollments") == 0) {
+        succeeded = vr_render_management_enrollments_json(
+            context->database, native, &response, &response_length, &error);
+    } else if (strcmp(handler, "executions") == 0) {
+        char worker_id[64];
+        char task_id[64];
+        char state[VR_HTTP_PATH_CAPACITY];
+        const char *worker_filter;
+        const char *task_filter;
+        const char *state_filter = NULL;
+        int state_length;
+        int64_t limit;
+        if (!query_optional_uuid(wsi, "worker_id", worker_id, &worker_filter) ||
+            !query_optional_uuid(wsi, "task_id", task_id, &task_filter) ||
+            !query_execution_limit(wsi, &limit)) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid render execution filter\"}");
+        }
+        state_length = lws_get_urlarg_by_name_safe(
+            wsi, "state", state, (int)sizeof(state));
+        if (state_length > 0 && (size_t)state_length < sizeof(state) - 1U &&
+            state[0] != '\0') {
+            state_filter = state;
+        } else if (state_length >= (int)sizeof(state) - 1) {
+            state_filter = "__state_filter_exceeds_http_limit__";
+        }
+        succeeded = vr_render_management_executions_json(
+            context->database, worker_filter, task_filter, state_filter, limit,
+            native, historical_p2, &response, &response_length, &error);
+    } else if (strcmp(handler, "execution") == 0) {
+        char execution_id[37];
+        if (!execution_uuid_from_path(path, execution_id)) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid UUID\"}");
+        }
+        succeeded = vr_render_management_execution_json(
+            context->database, execution_id, native, historical_p2,
+            &response, &response_length, &error);
+    } else {
+        return queue_response(wsi, session, HTTP_STATUS_NOT_IMPLEMENTED,
+                              "{\"detail\":\"C handler is not migrated yet\"}");
+    }
+    if (!succeeded) {
+        if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid render management request\"}");
+        }
+        if (error.code == VR_ERROR_NOT_FOUND) {
+            return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
+                                  "{\"detail\":\"render execution not found\"}");
+        }
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)response_length;
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
+}
+
 static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
                                    const vr_http_context *context,
                                    const char *handler) {
@@ -1601,6 +1736,15 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
          (strcmp(session->method, "PUT") == 0 &&
           strcmp(route->handler, "update_connection") == 0))) {
         return management_handler(wsi, session, context, route->handler);
+    }
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        strcmp(session->method, "GET") == 0 &&
+        (strcmp(route->handler, "workers") == 0 ||
+         strcmp(route->handler, "enrollments") == 0 ||
+         strcmp(route->handler, "executions") == 0 ||
+         strcmp(route->handler, "execution") == 0)) {
+        return render_management_handler(wsi, session, context, path,
+                                         route->handler);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "list_tasks") == 0) {

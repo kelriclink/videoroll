@@ -1,0 +1,30 @@
+#ifndef VIDEOROLL_RENDER_MANAGEMENT_H
+#define VIDEOROLL_RENDER_MANAGEMENT_H
+
+#include "videoroll/db.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+
+bool vr_render_management_workers_json(vr_db_pool *database, bool native,
+                                       char **json, size_t *json_length,
+                                       vr_error *error);
+bool vr_render_management_enrollments_json(vr_db_pool *database, bool native,
+                                           char **json, size_t *json_length,
+                                           vr_error *error);
+bool vr_render_management_executions_json(vr_db_pool *database,
+                                          const char *worker_id,
+                                          const char *task_id,
+                                          const char *state,
+                                          int64_t limit, bool native,
+                                          bool historical_p2,
+                                          char **json, size_t *json_length,
+                                          vr_error *error);
+bool vr_render_management_execution_json(vr_db_pool *database,
+                                         const char *execution_id,
+                                         bool native, bool historical_p2,
+                                         char **json, size_t *json_length,
+                                         vr_error *error);
+
+#endif

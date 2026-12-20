@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "source_path": "rust/docs/LEGACY_ROUTE_CATALOG.json",
-  "source_revision": "5a581e5",
+  "source_revision": "4c09929",
   "source_sha256": "17bbd921be3c22a756d1b96a55ecf91c8f9e757bca4fbac75c38d3d016d3f8a6",
   "note": "Route inventory only; service_native_adapter snapshots the Rust internal service allow-list and is not a C implementation or parity signoff.",
   "routes": [
@@ -521,7 +521,7 @@
       "handler": "enrollments",
       "operation_id": null,
       "response_model": "list[EnrollmentAdminRead]",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -560,7 +560,7 @@
       "handler": "executions",
       "operation_id": null,
       "response_model": "list[ExecutionAdminRead]",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -573,7 +573,7 @@
       "handler": "execution",
       "operation_id": null,
       "response_model": "ExecutionAdminRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -612,7 +612,7 @@
       "handler": "workers",
       "operation_id": null,
       "response_model": "list[WorkerAdminRead]",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
