@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 static const char empty_claim[] =
@@ -454,6 +455,229 @@ done:
     vr_db_result_free(row);
     vr_json_document_free(spec);
     free(storage_key);
+    vr_crypto_clear(digest, sizeof(digest));
+    vr_crypto_clear(auth_hash, sizeof(auth_hash));
+    return status;
+}
+
+static void output_probe_set_detail(char *detail, size_t capacity,
+                                    const char *message) {
+    if (detail != NULL && capacity > 0U) {
+        (void)snprintf(detail, capacity, "%s", message);
+    }
+}
+
+static bool output_probe_fence_matches(const char *saved, size_t saved_length,
+                                       const char *received) {
+    const size_t received_length = received == NULL ? 0U : strlen(received);
+    return saved_length > 0U && saved_length == received_length &&
+        vr_crypto_constant_time_equal((const unsigned char *)saved,
+                                      (const unsigned char *)received,
+                                      saved_length);
+}
+
+int vr_worker_output_probe(vr_db_pool *db, const char *authorization,
+                           const char *execution_id, const char *fence_token,
+                           char **response, size_t *response_length,
+                           char *detail, size_t detail_capacity) {
+    static const char native_query[] =
+        "SELECT e.fence_token,e.uploaded_asset_id::text,"
+        "CASE WHEN a.id IS NULL THEN NULL ELSE jsonb_build_object('id',a.id,"
+        "'task_id',a.task_id,'kind',a.kind::text,'storage_key',a.storage_key,"
+        "'sha256',a.sha256,'size_bytes',a.size_bytes,'duration_ms',a.duration_ms,"
+        "'created_at',a.created_at)::text END FROM vr2_render_workers w "
+        "JOIN vr2_render_executions e ON e.worker_id=w.id "
+        "LEFT JOIN assets a ON a.id=e.uploaded_asset_id "
+        "WHERE w.credential_hash=$1 AND w.enabled=true AND e.id=$2::uuid";
+    static const char legacy_worker_query[] =
+        "SELECT id::text FROM render_workers WHERE credential_hash=$1 "
+        "AND runtime_engine='python' AND credential_revoked_at IS NULL AND enabled=true";
+    static const char legacy_execution_query[] =
+        "SELECT worker_id::text,fence_token,state,"
+        "output_json->>'uploaded_output_asset_id' FROM render_executions "
+        "WHERE id=$1::uuid";
+    static const char legacy_asset_query[] =
+        "SELECT jsonb_build_object('id',id,'kind',kind::text,'storage_key',storage_key,"
+        "'sha256',sha256,'size_bytes',size_bytes,'duration_ms',duration_ms,"
+        "'created_at',created_at)::text FROM assets WHERE id=$1::uuid";
+    vr_db_result *row = NULL;
+    vr_error error;
+    unsigned char digest[32] = {0};
+    char auth_hash[65] = {0};
+    const char *token;
+    const char *saved_fence;
+    const char *asset_id;
+    size_t token_length;
+    size_t saved_fence_length = 0U;
+    size_t asset_id_length = 0U;
+    bool legacy = false;
+    int status = 500;
+
+    if (response != NULL) *response = NULL;
+    if (response_length != NULL) *response_length = 0U;
+    output_probe_set_detail(detail, detail_capacity, "internal server error");
+    if (db == NULL || authorization == NULL || execution_id == NULL ||
+        fence_token == NULL || response == NULL || response_length == NULL ||
+        detail == NULL || detail_capacity == 0U) return 500;
+    if (strncasecmp(authorization, "Bearer ", 7U) != 0) {
+        output_probe_set_detail(detail, detail_capacity, "not authorized");
+        return 401;
+    }
+    token = authorization + 7U;
+    token_length = strlen(token);
+    if (token_length >= 16U && token_length <= 256U &&
+        strncmp(token, "vrw_", 4U) == 0) {
+        legacy = true;
+    } else if (strncmp(authorization, "Bearer ", 7U) == 0 && token_length == 64U) {
+        bool hexadecimal = true;
+        for (size_t index = 0U; index < token_length; ++index) {
+            if (!isxdigit((unsigned char)token[index])) hexadecimal = false;
+        }
+        if (!hexadecimal) {
+            output_probe_set_detail(detail, detail_capacity, "not authorized");
+            return 401;
+        }
+    } else {
+        output_probe_set_detail(detail, detail_capacity, "not authorized");
+        return 401;
+    }
+    if (!vr_crypto_sha256((const unsigned char *)token, token_length, digest)) goto done;
+    hex_bytes(digest, sizeof(digest), auth_hash);
+    vr_crypto_clear(digest, sizeof(digest));
+    vr_error_clear(&error);
+
+    if (!legacy) {
+        if (!vr_db_query_params(db, native_query, 2,
+                (const char *const[]){auth_hash, execution_id}, &row, &error)) goto done;
+        if (vr_db_result_rows(row) != 1U) {
+            status = 401;
+            output_probe_set_detail(detail, detail_capacity, "not authorized");
+            goto done;
+        }
+        if (vr_db_result_is_null(row, 0U, 0U)) {
+            saved_fence = "";
+        } else {
+            saved_fence = vr_db_result_value(row, 0U, 0U, &saved_fence_length);
+        }
+        if (saved_fence == NULL ||
+            !output_probe_fence_matches(saved_fence, saved_fence_length, fence_token)) {
+            status = 409;
+            output_probe_set_detail(detail, detail_capacity,
+                                    "conflict: render execution fenced");
+            goto done;
+        }
+        if (vr_db_result_is_null(row, 0U, 1U)) {
+            status = 404;
+            output_probe_set_detail(detail, detail_capacity,
+                                    "resource not found: execution output not yet uploaded");
+            goto done;
+        }
+        if (vr_db_result_is_null(row, 0U, 2U)) {
+            status = 404;
+            output_probe_set_detail(detail, detail_capacity,
+                                    "resource not found: asset not found");
+            goto done;
+        }
+        if (!copy_column(row, 2U, response, response_length, &error)) goto done;
+        status = 200;
+        detail[0] = '\0';
+        goto done;
+    }
+
+    if (!vr_db_query_params(db, legacy_worker_query, 1,
+            (const char *const[]){auth_hash}, &row, &error)) goto done;
+    if (vr_db_result_rows(row) != 1U) {
+        status = 401;
+        output_probe_set_detail(detail, detail_capacity, "not authorized");
+        goto done;
+    }
+    size_t worker_id_length = 0U;
+    const char *worker_id = vr_db_result_value(row, 0U, 0U, &worker_id_length);
+    char worker_id_copy[37];
+    if (!uuid_text(worker_id, worker_id_length)) goto done;
+    memcpy(worker_id_copy, worker_id, sizeof(worker_id_copy) - 1U);
+    worker_id_copy[36] = '\0';
+    vr_db_result_free(row);
+    row = NULL;
+    if (!vr_db_query_params(db, legacy_execution_query, 1,
+            (const char *const[]){execution_id}, &row, &error)) goto done;
+    if (vr_db_result_rows(row) == 0U) {
+        status = 404;
+        output_probe_set_detail(detail, detail_capacity,
+                                "resource not found: render execution not found");
+        goto done;
+    }
+    size_t assigned_worker_length = 0U;
+    const char *assigned_worker = vr_db_result_value(row, 0U, 0U,
+                                                     &assigned_worker_length);
+    if (assigned_worker == NULL || assigned_worker_length != sizeof(worker_id_copy) - 1U)
+        goto done;
+    if (memcmp(assigned_worker, worker_id_copy, sizeof(worker_id_copy) - 1U) != 0) {
+        status = 401;
+        output_probe_set_detail(detail, detail_capacity, "not authorized");
+        goto done;
+    }
+    if (vr_db_result_is_null(row, 0U, 1U)) goto done;
+    saved_fence = vr_db_result_value(row, 0U, 1U, &saved_fence_length);
+    if (saved_fence == NULL) goto done;
+    token_length = strlen(fence_token);
+    if (token_length < 16U || token_length > 64U) {
+        status = 400;
+        output_probe_set_detail(detail, detail_capacity,
+                                "invalid input: invalid render execution fence token");
+        goto done;
+    }
+    if (!output_probe_fence_matches(saved_fence, saved_fence_length, fence_token)) {
+        status = 409;
+        output_probe_set_detail(detail, detail_capacity,
+                                "conflict: stale render execution fence token");
+        goto done;
+    }
+    const char *state = vr_db_result_value(row, 0U, 2U, NULL);
+    if (state == NULL) goto done;
+    if (strcmp(state, "claimed") != 0 && strcmp(state, "running") != 0 &&
+        strcmp(state, "uploading") != 0) {
+        status = 409;
+        (void)snprintf(detail, detail_capacity,
+                       "conflict: render execution is %.48s", state);
+        goto done;
+    }
+    if (vr_db_result_is_null(row, 0U, 3U)) {
+        status = 404;
+        output_probe_set_detail(detail, detail_capacity,
+                                "resource not found: render output not registered");
+        goto done;
+    }
+    asset_id = vr_db_result_value(row, 0U, 3U, &asset_id_length);
+    if (!uuid_text(asset_id, asset_id_length)) {
+        status = 404;
+        output_probe_set_detail(detail, detail_capacity,
+                                "resource not found: render output not registered");
+        goto done;
+    }
+    char asset_id_copy[37];
+    memcpy(asset_id_copy, asset_id, 36U);
+    asset_id_copy[36] = '\0';
+    vr_db_result_free(row);
+    row = NULL;
+    if (!vr_db_query_params(db, legacy_asset_query, 1,
+            (const char *const[]){asset_id_copy}, &row, &error)) goto done;
+    if (vr_db_result_rows(row) == 0U) {
+        status = 404;
+        output_probe_set_detail(detail, detail_capacity,
+                                "resource not found: render output asset missing");
+        goto done;
+    }
+    if (!copy_column(row, 0U, response, response_length, &error)) goto done;
+    status = 200;
+    detail[0] = '\0';
+done:
+    vr_db_result_free(row);
+    if (status != 200) {
+        free(*response);
+        *response = NULL;
+        *response_length = 0U;
+    }
     vr_crypto_clear(digest, sizeof(digest));
     vr_crypto_clear(auth_hash, sizeof(auth_hash));
     return status;

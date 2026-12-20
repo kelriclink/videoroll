@@ -2078,6 +2078,23 @@ static bool worker_artifact_route_parts(const char *path, char execution_id[37],
     return true;
 }
 
+static bool worker_output_route_execution_id(const char *path,
+                                             char execution_id[37]) {
+    static const char prefix[] = "/render-workers/v1/executions/";
+    static const char output_suffix[] = "/output";
+    const char *execution;
+    if (path == NULL || execution_id == NULL ||
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+    execution = path + sizeof(prefix) - 1U;
+    if (strlen(execution) != 36U + sizeof(output_suffix) - 1U ||
+        execution[36] != '/' ||
+        memcmp(execution + 36U, output_suffix, sizeof(output_suffix) - 1U) != 0)
+        return false;
+    memcpy(execution_id, execution, 36U);
+    execution_id[36] = '\0';
+    return valid_uuid_text(execution_id);
+}
+
 static int download_worker_artifact(struct lws *wsi, vr_http_session *session,
                                     const vr_http_context *context,
                                     const char *path) {
@@ -2130,6 +2147,47 @@ static int download_worker_artifact(struct lws *wsi, vr_http_session *session,
     }
     return queue_file_response(wsi, session, partial ? 206U : HTTP_STATUS_OK,
                                descriptor, start, end, file_size);
+}
+
+static int probe_worker_output(struct lws *wsi, vr_http_session *session,
+                               const vr_http_context *context, const char *path) {
+    char execution_id[37];
+    char authorization[VR_HTTP_HEADER_CAPACITY];
+    char fence_token[VR_HTTP_HEADER_CAPACITY] = {0};
+    char detail[256];
+    char *response = NULL;
+    size_t response_length = 0U;
+    const int fence_length = lws_get_urlarg_by_name_safe(
+        wsi, "fence_token", fence_token, (int)sizeof(fence_token));
+    int status;
+    int queued;
+
+    if (!worker_output_route_execution_id(path, execution_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    if (fence_length < 0 || (size_t)fence_length >= sizeof(fence_token) - 1U) {
+        return queue_render_management_detail(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                              "invalid render worker request");
+    }
+    if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization)) {
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    status = vr_worker_output_probe(context->database, authorization, execution_id,
+                                    fence_token, &response, &response_length,
+                                    detail, sizeof(detail));
+    vr_crypto_clear(authorization, sizeof(authorization));
+    if (status != 200) {
+        return queue_render_management_detail(wsi, session, (unsigned int)status,
+                                              detail[0] == '\0'
+                                                  ? "internal server error" : detail);
+    }
+    (void)response_length;
+    queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    vr_crypto_clear(response, strlen(response));
+    free(response);
+    return queued;
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -2286,6 +2344,11 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "download_artifact") == 0 &&
         !strcmp(route->service, "orchestrator_api")) {
         return download_worker_artifact(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "registered_output") == 0 &&
+        !strcmp(route->service, "orchestrator_api")) {
+        return probe_worker_output(wsi, session, context, path);
     }
     if (!strcmp(route->service, "orchestrator_api") &&
         (!strcmp(route->handler, "local_enroll") || !strcmp(route->handler, "enroll") ||

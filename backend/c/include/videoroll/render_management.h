@@ -59,6 +59,10 @@ int vr_worker_artifact_open(vr_db_pool *db, const char *storage_root,
                             const char *role, size_t role_length,
                             int *descriptor, uint64_t *file_size,
                             const char **detail);
+int vr_worker_output_probe(vr_db_pool *db, const char *authorization,
+                           const char *execution_id, const char *fence_token,
+                           char **response, size_t *response_length,
+                           char *detail, size_t detail_capacity);
 
 int vr_worker_wire(vr_db_pool *db,const char *action,const char *id,const char *auth,
                    const char *storage_root,

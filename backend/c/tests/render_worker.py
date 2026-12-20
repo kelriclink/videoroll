@@ -195,6 +195,20 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
     assert not call(a + "cancel", None, k)["cancel_requested"]
     assert sql(f"select log_tail from render_executions where id='{e}'") == "你好"
     if prefix:
+        call(a + "output?fence_token=wrong-fence-1234", None, k, 409)
+        call(a + "output?fence_token=isolated-fence-1234", None, k, 404)
+        legacy_asset_id = str(uuid.uuid4())
+        fixture_sha = hashlib.sha256((storage_root / "test.mp4").read_bytes()).hexdigest()
+        sql(
+            f"""insert into assets(id,task_id,kind,storage_key,sha256,size_bytes)
+            values('{legacy_asset_id}','{t}','video_final','test.mp4','{fixture_sha}',21);
+            update render_executions set output_json=jsonb_build_object('uploaded_output_asset_id','{legacy_asset_id}') where id='{e}'"""
+        )
+        legacy_output = call(a + "output?fence_token=isolated-fence-1234", None, k)
+        assert legacy_output["id"] == legacy_asset_id
+        assert legacy_output["kind"] == "video_final"
+        assert legacy_output["storage_key"] == "test.mp4"
+        assert "task_id" not in legacy_output
         call(h, d, k)
         call("/api/v1/render-management/executions/" + e + "/requeue", {}, admin)
         assert sql(f"select active_jobs from render_workers where id='{w}'") == "0"
@@ -221,6 +235,25 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
             (storage_root / key).read_bytes()
         )
         assert normal["render_spec"]["artifacts"][0]["sha256"] == digest
+        output_path = base + "executions/" + e2 + "/output"
+        output_fence = normal["execution"]["fence_token"]
+        call(output_path, None, k, 400)
+        call(output_path + "?fence_token=wrong-fence-1234", None, k, 409)
+        call(output_path + "?fence_token=" + output_fence, None, k, 404)
+        output_asset_id = sql(
+            f"select id::text from assets where task_id='{t2}' and storage_key='{key}' order by created_at desc limit 1"
+        )
+        sql(
+            f"update vr2_render_executions set uploaded_asset_id='{output_asset_id}' where id='{e2}'"
+        )
+        output_asset = call(output_path + "?fence_token=" + output_fence, None, k)
+        assert output_asset["id"] == output_asset_id
+        assert output_asset["task_id"] == t2
+        assert output_asset["storage_key"] == key
+        assert output_asset["kind"] == "video_raw"
+        assert output_asset["size_bytes"] == len(input_fixture)
+        api_output = call("/api" + output_path + "?fence_token=" + output_fence, None, k)
+        assert api_output == output_asset
         artifact_path = base + "executions/" + e2 + "/artifacts/input"
         headers, body = download(artifact_path, k)
         assert body == (storage_root / key).read_bytes()
