@@ -1191,6 +1191,23 @@ static bool execution_uuid_from_path(const char *path, char output[37]) {
     return true;
 }
 
+static bool execution_action_uuid_from_path(const char *path,
+                                            const char *action,
+                                            char output[37]) {
+    static const char prefix[] = "/render-management/executions/";
+    const char *segment;
+    size_t action_length;
+    if (path == NULL || action == NULL || output == NULL ||
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+    action_length = strlen(action);
+    segment = path + sizeof(prefix) - 1U;
+    if (strlen(segment) != 36U + action_length ||
+        memcmp(segment + 36U, action, action_length) != 0) return false;
+    memcpy(output, segment, 36U);
+    output[36] = '\0';
+    return valid_uuid_text(output);
+}
+
 static bool enrollment_uuid_from_path(const char *path, char output[37]) {
     static const char prefix[] = "/render-management/enrollments/";
     const char *segment;
@@ -1338,6 +1355,34 @@ static bool render_management_writes_enabled(bool native) {
          strcmp(allow_v1_control, "1") == 0));
 }
 
+static int queue_render_management_detail(struct lws *wsi,
+                                          vr_http_session *session,
+                                          unsigned int status,
+                                          const char *detail) {
+    static const char empty_object[] = "{}";
+    vr_json_document *document = NULL;
+    char *body = NULL;
+    size_t body_length = 0U;
+    int result;
+    vr_error error;
+    if (detail == NULL ||
+        !vr_json_parse(empty_object, sizeof(empty_object) - 1U, 128U,
+                       &document, &error) ||
+        !vr_json_object_set_string(document, "detail", detail,
+                                   strlen(detail), &error) ||
+        !vr_json_write(document, &body, &body_length, &error)) {
+        vr_json_document_free(document);
+        free(body);
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    (void)body_length;
+    result = queue_response(wsi, session, status, body);
+    free(body);
+    vr_json_document_free(document);
+    return result;
+}
+
 static int render_management_handler(struct lws *wsi, vr_http_session *session,
                                      const vr_http_context *context,
                                      const char *path, const char *handler) {
@@ -1462,12 +1507,30 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
         succeeded = vr_render_management_execution_json(
             context->database, execution_id, native, historical_p2,
             &response, &response_length, &error);
+    } else if (strcmp(handler, "cancel") == 0 ||
+               strcmp(handler, "requeue") == 0) {
+        char execution_id[37];
+        const bool requeue = strcmp(handler, "requeue") == 0;
+        if (!execution_action_uuid_from_path(path,
+                requeue ? "/requeue" : "/cancel", execution_id)) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid UUID\"}");
+        }
+        succeeded = vr_render_management_execution_action_json(
+            context->database, execution_id, requeue, native, historical_p2,
+            render_management_writes_enabled(native), session->request_body,
+            session->request_body_length, &response, &response_length, &error);
     } else {
         return queue_response(wsi, session, HTTP_STATUS_NOT_IMPLEMENTED,
                               "{\"detail\":\"C handler is not migrated yet\"}");
     }
     if (!succeeded) {
         if (error.code == VR_ERROR_INVALID_CONFIGURATION) {
+            if (strcmp(handler, "cancel") == 0 ||
+                strcmp(handler, "requeue") == 0) {
+                return queue_response(wsi, session, 422U,
+                    "{\"detail\":\"invalid execution action JSON body\"}");
+            }
             return queue_response(wsi, session, 422U,
                 strcmp(handler, "control_worker") == 0
                     ? "{\"detail\":\"invalid render worker JSON body\"}"
@@ -1477,7 +1540,11 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
         }
         if (error.code == VR_ERROR_INVALID_ARGUMENT) {
             const char *detail = "{\"detail\":\"invalid render management request\"}";
-            if (strcmp(handler, "create_enrollment") == 0) {
+            if (strcmp(handler, "cancel") == 0 ||
+                strcmp(handler, "requeue") == 0) {
+                return queue_render_management_detail(wsi, session, 400U,
+                                                       error.message);
+            } else if (strcmp(handler, "create_enrollment") == 0) {
                 detail = "{\"detail\":\"label must be <=128 bytes, ttl_minutes 5..1440\"}";
             } else if (strcmp(handler, "control_worker") == 0 &&
                        strcmp(error.message, "max_concurrency must be between 1 and 32") == 0) {
@@ -1506,6 +1573,11 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
             return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND, detail);
         }
         if (error.code == VR_ERROR_CONFLICT) {
+            if (strcmp(handler, "cancel") == 0 ||
+                strcmp(handler, "requeue") == 0) {
+                return queue_render_management_detail(wsi, session, 409U,
+                                                       error.message);
+            }
             if (strcmp(handler, "control_worker") == 0 &&
                 strcmp(error.message, "render worker key is already in use") == 0) {
                 return queue_response(wsi, session, 409U,
@@ -2028,7 +2100,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
            strcmp(route->handler, "protocol") == 0)) ||
          (strcmp(session->method, "POST") == 0 &&
           (strcmp(route->handler, "create_enrollment") == 0 ||
-           strcmp(route->handler, "revoke_worker") == 0)) ||
+           strcmp(route->handler, "revoke_worker") == 0 ||
+           strcmp(route->handler, "cancel") == 0 ||
+           strcmp(route->handler, "requeue") == 0)) ||
          (strcmp(session->method, "PATCH") == 0 &&
           (strcmp(route->handler, "control_worker") == 0 ||
            strcmp(route->handler, "control_device") == 0)) ||

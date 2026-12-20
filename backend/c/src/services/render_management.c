@@ -1109,3 +1109,920 @@ bool vr_render_management_execution_json(vr_db_pool *database,
     return execution_query(database, execution_detail_query, parameters, 6, false,
                            json, json_length, error);
 }
+
+static bool execution_tx_query(vr_db_transaction *transaction, const char *sql,
+                               int parameter_count,
+                               const char *const parameters[],
+                               vr_db_result **result, vr_error *error) {
+    return vr_db_transaction_query(transaction, sql, parameter_count,
+                                   parameters, result, error);
+}
+
+static bool execution_tx_command(vr_db_transaction *transaction,
+                                 const char *sql, int parameter_count,
+                                 const char *const parameters[],
+                                 bool require_one, vr_error *error) {
+    vr_db_result *result = NULL;
+    unsigned long affected = 0UL;
+    bool succeeded = false;
+    if (!execution_tx_query(transaction, sql, parameter_count, parameters,
+                            &result, error)) return false;
+    if (!vr_db_result_affected_rows(result, &affected)) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "render execution update did not return an affected-row count");
+        goto done;
+    }
+    if (require_one && affected != 1UL) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "render execution changed while applying the action");
+        goto done;
+    }
+    succeeded = true;
+done:
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+static bool execution_cell_copy(const vr_db_result *result, size_t row,
+                                size_t column, char *output,
+                                size_t output_capacity, bool nullable,
+                                bool *is_null, vr_error *error) {
+    const char *value;
+    size_t length = 0U;
+    if (result == NULL || output == NULL || output_capacity == 0U ||
+        is_null == NULL || row >= vr_db_result_rows(result) ||
+        column >= vr_db_result_columns(result)) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "invalid render execution database result");
+        return false;
+    }
+    *is_null = vr_db_result_is_null(result, row, column);
+    if (*is_null) {
+        if (!nullable) {
+            vr_error_set(error, VR_ERROR_INTERNAL,
+                         "render execution database result is missing a required value");
+            return false;
+        }
+        output[0] = '\0';
+        return true;
+    }
+    value = vr_db_result_value(result, row, column, &length);
+    if (value == NULL || length >= output_capacity) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "render execution database value exceeds its expected size");
+        return false;
+    }
+    memcpy(output, value, length);
+    output[length] = '\0';
+    return true;
+}
+
+static bool execution_uuid_text_valid(const char *value) {
+    size_t index;
+    if (value == NULL || strlen(value) != 36U) return false;
+    for (index = 0U; index < 36U; ++index) {
+        unsigned char byte = (unsigned char)value[index];
+        if (index == 8U || index == 13U || index == 18U || index == 23U) {
+            if (byte != (unsigned char)'-') return false;
+        } else if (!((byte >= (unsigned char)'0' && byte <= (unsigned char)'9') ||
+                     (byte >= (unsigned char)'a' && byte <= (unsigned char)'f') ||
+                     (byte >= (unsigned char)'A' && byte <= (unsigned char)'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool execution_uuid_text_canonicalize(char value[37]) {
+    size_t index;
+    if (!execution_uuid_text_valid(value)) return false;
+    for (index = 0U; index < 36U; ++index) {
+        if (value[index] >= 'A' && value[index] <= 'F') {
+            value[index] = (char)(value[index] + ('a' - 'A'));
+        }
+    }
+    return true;
+}
+
+static bool execution_tx_single_bool(vr_db_transaction *transaction,
+                                     const char *sql, int parameter_count,
+                                     const char *const parameters[],
+                                     bool *value, vr_error *error) {
+    vr_db_result *result = NULL;
+    char text[16];
+    bool is_null = false;
+    bool succeeded = false;
+    if (value == NULL ||
+        !execution_tx_query(transaction, sql, parameter_count, parameters,
+                            &result, error)) return false;
+    if (vr_db_result_rows(result) != 1U ||
+        !execution_cell_copy(result, 0U, 0U, text, sizeof(text), false,
+                             &is_null, error)) goto done;
+    if (strcmp(text, "true") == 0 || strcmp(text, "t") == 0) {
+        *value = true;
+    } else if (strcmp(text, "false") == 0 || strcmp(text, "f") == 0) {
+        *value = false;
+    } else {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "invalid boolean render execution result");
+        goto done;
+    }
+    succeeded = true;
+done:
+    vr_db_result_free(result);
+    return succeeded;
+}
+
+static bool execution_tx_commit_read(vr_db_transaction **transaction,
+                                     vr_db_pool *database,
+                                     const char *execution_id, bool native,
+                                     bool historical_p2, char **json,
+                                     size_t *json_length, vr_error *error) {
+    if (transaction == NULL || *transaction == NULL ||
+        !vr_db_transaction_commit(*transaction, error)) {
+        if (transaction != NULL) *transaction = NULL;
+        return false;
+    }
+    *transaction = NULL;
+    return vr_render_management_execution_json(database, execution_id, native,
+                                               historical_p2, json,
+                                               json_length, error);
+}
+
+static bool p2_failure_record(vr_db_transaction *transaction,
+                              const char *task_id, const char *dubbing_id,
+                              const char *render_job_id,
+                              const char *execution_id, const char *message,
+                              vr_error *error) {
+    static const char old_events_query[] =
+        "SELECT id::text,status,attempt_count,lease_owner,lease_until,"
+        "delivered_at,task_name FROM outbox_events WHERE operation_key=$1 FOR UPDATE";
+    static const char inbox_insert[] =
+        "INSERT INTO operation_inbox(id,operation_key,runtime_engine,status,"
+        "task_id,request_json,result_json,completed_at)"
+        " VALUES($1::uuid,$2,'rust-render-events','completed',$3::uuid,"
+        " jsonb_build_object('dubbing_job_id',$4::uuid,'render_job_id',$5::uuid,"
+        " 'execution_id',$6::uuid),jsonb_build_object('status','failed','error',$7::text),now())"
+        " ON CONFLICT(operation_key) DO NOTHING";
+    static const char ownership_query[] =
+        "SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE operation_key=$1"
+        " AND runtime_engine='rust-render-events' AND status='completed'"
+        " AND task_id=$2::uuid AND request_json->>'execution_id'=$3::text)::text";
+    static const char settle_outbox[] =
+        "UPDATE outbox_events SET status='native_completed',"
+        " task_name='rust.render.dubbing_failed',delivered_at=now(),updated_at=now()"
+        " WHERE id=$1::uuid AND status='pending'";
+    char operation_key[160];
+    char operation_id[37];
+    const char *parameters[7];
+    vr_db_result *old_events = NULL;
+    bool owned = false;
+    bool succeeded = false;
+    size_t row;
+    if (snprintf(operation_key, sizeof(operation_key),
+                 "workflow-dubbing-finished:%s:failed", dubbing_id) < 0 ||
+        !random_uuid_text(operation_id, error)) return false;
+    parameters[0] = operation_key;
+    if (!execution_tx_query(transaction, old_events_query, 1, parameters,
+                            &old_events, error)) return false;
+    for (row = 0U; row < vr_db_result_rows(old_events); ++row) {
+        char status[48];
+        char task_name[128];
+        char attempts_text[32];
+        bool is_null = false;
+        bool prior_native_completion;
+        bool untouched_pending;
+        if (!execution_cell_copy(old_events, row, 1U, status, sizeof(status),
+                                 false, &is_null, error) ||
+            !execution_cell_copy(old_events, row, 2U, attempts_text,
+                                 sizeof(attempts_text), false, &is_null, error) ||
+            !execution_cell_copy(old_events, row, 6U, task_name,
+                                 sizeof(task_name), false, &is_null, error)) {
+            goto done;
+        }
+        prior_native_completion = strcmp(status, "native_completed") == 0 &&
+            strcmp(task_name, "rust.render.dubbing_failed") == 0;
+        untouched_pending = strcmp(status, "pending") == 0 &&
+            strcmp(attempts_text, "0") == 0 &&
+            vr_db_result_is_null(old_events, row, 3U) &&
+            vr_db_result_is_null(old_events, row, 4U) &&
+            vr_db_result_is_null(old_events, row, 5U) &&
+            strcmp(task_name, "subtitle_service.push_dubbing_workflow_event") == 0;
+        if (!prior_native_completion && !untouched_pending) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "legacy dubbing event may already have been delivered");
+            goto done;
+        }
+    }
+    vr_db_result_free(old_events);
+    old_events = NULL;
+    parameters[0] = operation_id;
+    parameters[1] = operation_key;
+    parameters[2] = task_id;
+    parameters[3] = dubbing_id;
+    parameters[4] = render_job_id;
+    parameters[5] = execution_id;
+    parameters[6] = message;
+    if (!execution_tx_command(transaction, inbox_insert, 7, parameters,
+                              false, error)) goto done;
+    parameters[0] = operation_key;
+    parameters[1] = task_id;
+    parameters[2] = execution_id;
+    if (!execution_tx_single_bool(transaction, ownership_query, 3,
+                                  parameters, &owned, error)) goto done;
+    if (!owned) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "historical dubbing notification belongs to another runtime");
+        goto done;
+    }
+    /* Re-read the locked old outbox keys, then settle only untouched rows. */
+    parameters[0] = operation_key;
+    if (!execution_tx_query(transaction, old_events_query, 1, parameters,
+                            &old_events, error)) {
+        succeeded = false;
+        goto done;
+    }
+    for (row = 0U; row < vr_db_result_rows(old_events); ++row) {
+        char status[48];
+        char event_id[37];
+        bool is_null = false;
+        if (!execution_cell_copy(old_events, row, 0U, event_id,
+                                 sizeof(event_id), false, &is_null, error) ||
+            !execution_cell_copy(old_events, row, 1U, status,
+                                 sizeof(status), false, &is_null, error)) {
+            succeeded = false;
+            goto done;
+        }
+        if (strcmp(status, "pending") != 0) continue;
+        parameters[0] = event_id;
+        if (!execution_tx_command(transaction, settle_outbox, 1, parameters,
+                                  true, error)) {
+            goto done;
+        }
+    }
+    succeeded = true;
+done:
+    vr_db_result_free(old_events);
+    return succeeded;
+}
+
+static bool native_execution_action(vr_db_pool *database,
+                                    const char *execution_id,
+                                    const char *reason, bool requeue,
+                                    bool historical_p2, char **json,
+                                    size_t *json_length, vr_error *error) {
+    static const char peek_query[] =
+        "SELECT task_id::text,workflow_id::text,job_id::text,runtime_engine"
+        " FROM render_executions WHERE id=$1::uuid";
+    static const char task_lock[] =
+        "SELECT runtime_owner,status::text FROM tasks WHERE id=$1::uuid FOR UPDATE";
+    static const char workflow_lock[] =
+        "SELECT state,current_stage FROM pipeline_runs"
+        " WHERE id=$1::uuid AND task_id=$2::uuid AND engine='rust-v2' FOR UPDATE";
+    static const char job_lock[] =
+        "SELECT status,external_ticket,stage FROM operation_inbox"
+        " WHERE id=$1::uuid AND task_id=$2::uuid AND workflow_id=$3::uuid"
+        " AND stage IN ('render','dubbing') AND runtime_engine='rust-v2' FOR UPDATE";
+    static const char execution_lock[] =
+        "SELECT state,attempt,uploaded_asset_id::text,mode,"
+        " COALESCE(lease_until<=now(),false)::text FROM render_executions"
+        " WHERE id=$1::uuid AND task_id=$2::uuid AND workflow_id=$3::uuid"
+        " AND job_id=$4::uuid AND runtime_engine='rust-v2' FOR UPDATE";
+    static const char other_active_query[] =
+        "SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE workflow_id=$1::uuid"
+        " AND runtime_engine='rust-v2' AND id<>$2::uuid"
+        " AND status IN ('pending','running','awaiting','unknown'))::text";
+    static const char requeue_update[] =
+        "UPDATE render_executions SET state='queued',worker_id=NULL,"
+        " fence_token=NULL,lease_until=NULL,progress=0,finished_at=NULL,"
+        " error_message=$2,updated_at=now() WHERE id=$1::uuid";
+    static const char cancel_execution_update[] =
+        "UPDATE render_executions SET state='canceled',lease_until=CASE"
+        " WHEN state IN ('running','uploading') AND lease_until>now()"
+        " THEN lease_until ELSE NULL END,finished_at=now(),error_message=$2,"
+        " updated_at=now() WHERE id=$1::uuid";
+    static const char cancel_job_update[] =
+        "UPDATE operation_inbox SET status='canceled',lease_token=NULL,"
+        " lease_until=NULL,last_error=$2,finished_at=now(),updated_at=now()"
+        " WHERE id=$1::uuid AND runtime_engine='rust-v2'";
+    static const char cancel_workflow_update[] =
+        "UPDATE pipeline_runs SET state='canceled',error_message=$2,updated_at=now()"
+        " WHERE id=$1::uuid AND engine='rust-v2'";
+    static const char cancel_task_update[] =
+        "UPDATE tasks SET status='canceled'::task_status,updated_at=now()"
+        " WHERE id=$1::uuid";
+    static const char event_insert[] =
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES($1::uuid,$2::uuid,$3::uuid,$4,"
+        " jsonb_build_object('execution_id',$5::uuid,'reason',$6::text))";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    const char *parameters[6];
+    char task_id[37];
+    char workflow_id[37];
+    char job_id[37];
+    char engine[32];
+    char runtime_owner[64];
+    char task_status[48];
+    char workflow_state[48];
+    char current_stage[48];
+    char job_state[48];
+    char external_ticket[64];
+    char job_stage[48];
+    char execution_state[48];
+    char attempt_text[32];
+    char uploaded_asset[64];
+    char mode[48];
+    char expired_text[16];
+    char event_id[37];
+    char expected_stage[48];
+    bool is_null = false;
+    bool other_active = false;
+    long attempt;
+    char *attempt_end = NULL;
+    bool succeeded = false;
+    if (!vr_db_transaction_begin(database, &transaction, error)) return false;
+    parameters[0] = execution_id;
+    if (!execution_tx_query(transaction, peek_query, 1, parameters,
+                            &result, error)) goto done;
+    if (vr_db_result_rows(result) == 0U) {
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "render execution not found");
+        goto done;
+    }
+    if (!execution_cell_copy(result, 0U, 3U, engine, sizeof(engine),
+                             false, &is_null, error)) goto done;
+    if (strcmp(engine, "python") == 0) {
+        const char *detail = "historical render executions are read-only";
+        if (requeue) {
+            detail = historical_p2
+                ? "historical P2 recovery worker is not migrated to C"
+                : "historical P2 recovery requires native-only management after legacy drain";
+        }
+        vr_error_set(error, VR_ERROR_CONFLICT, "%s", detail);
+        goto done;
+    }
+    if (strcmp(engine, "rust-v2") != 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "historical render executions are read-only");
+        goto done;
+    }
+    if (!execution_cell_copy(result, 0U, 0U, task_id, sizeof(task_id),
+                             false, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 1U, workflow_id,
+                             sizeof(workflow_id), false, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 2U, job_id, sizeof(job_id),
+                             false, &is_null, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = task_id;
+    if (!execution_tx_query(transaction, task_lock, 1, parameters,
+                            &result, error)) goto done;
+    if (vr_db_result_rows(result) == 0U) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "render task identity mismatch");
+        goto done;
+    }
+    if (!execution_cell_copy(result, 0U, 0U, runtime_owner,
+                             sizeof(runtime_owner), true, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 1U, task_status,
+                             sizeof(task_status), false, &is_null, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = workflow_id;
+    parameters[1] = task_id;
+    if (!execution_tx_query(transaction, workflow_lock, 2, parameters,
+                            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "render workflow identity mismatch");
+        goto done;
+    }
+    if (!execution_cell_copy(result, 0U, 0U, workflow_state,
+                             sizeof(workflow_state), false, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 1U, current_stage,
+                             sizeof(current_stage), true, &is_null, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = job_id;
+    parameters[1] = task_id;
+    parameters[2] = workflow_id;
+    if (!execution_tx_query(transaction, job_lock, 3, parameters,
+                            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "render job identity mismatch");
+        goto done;
+    }
+    if (!execution_cell_copy(result, 0U, 0U, job_state,
+                             sizeof(job_state), false, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 1U, external_ticket,
+                             sizeof(external_ticket), true, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 2U, job_stage,
+                             sizeof(job_stage), false, &is_null, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = execution_id;
+    parameters[1] = task_id;
+    parameters[2] = workflow_id;
+    parameters[3] = job_id;
+    if (!execution_tx_query(transaction, execution_lock, 4, parameters,
+                            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "render execution identity mismatch");
+        goto done;
+    }
+    if (!execution_cell_copy(result, 0U, 0U, execution_state,
+                             sizeof(execution_state), false, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 1U, attempt_text,
+                             sizeof(attempt_text), false, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 2U, uploaded_asset,
+                             sizeof(uploaded_asset), true, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 3U, mode, sizeof(mode), false,
+                             &is_null, error) ||
+        !execution_cell_copy(result, 0U, 4U, expired_text,
+                             sizeof(expired_text), false, &is_null, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    (void)historical_p2;
+    (void)task_status;
+    (void)attempt_text;
+    (void)uploaded_asset;
+    (void)expired_text;
+    expected_stage[0] = '\0';
+    (void)snprintf(expected_stage, sizeof(expected_stage), "%s",
+                  strcmp(mode, "dub_burn_in") == 0 ? "dubbing" : "render");
+    if (strcmp(job_stage, expected_stage) != 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "render mode/stage mismatch");
+        goto done;
+    }
+    if (strcmp(runtime_owner, "rust") != 0 ||
+        strcmp(external_ticket, execution_id) != 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "render ownership or ticket mismatch");
+        goto done;
+    }
+    if (!requeue && strcmp(execution_state, "canceled") == 0 &&
+        strcmp(workflow_state, "canceled") == 0 &&
+        strcmp(job_state, "canceled") == 0) {
+        succeeded = execution_tx_commit_read(&transaction, database,
+            execution_id, true, historical_p2, json, json_length, error);
+        goto done;
+    }
+    attempt = strtol(attempt_text, &attempt_end, 10);
+    if (attempt_end == attempt_text || *attempt_end != '\0') {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "invalid render execution attempt number");
+        goto done;
+    }
+    if ((strcmp(execution_state, "queued") != 0 &&
+         strcmp(execution_state, "running") != 0 &&
+         strcmp(execution_state, "uploading") != 0) ||
+        uploaded_asset[0] != '\0' || strcmp(workflow_state, "running") != 0 ||
+        strcmp(current_stage, expected_stage) != 0 ||
+        strcmp(job_state, "awaiting") != 0 ||
+        strcmp(task_status, "canceled") == 0 ||
+        strcmp(task_status, "failed") == 0 ||
+        strcmp(task_status, "published") == 0 ||
+        strcmp(task_status, "publishing") == 0 ||
+        (requeue && strcmp(execution_state, "queued") != 0 &&
+         strcmp(expired_text, "true") != 0)) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "render control requires an eligible execution without uploaded output in a running render stage");
+        goto done;
+    }
+    parameters[0] = workflow_id;
+    parameters[1] = job_id;
+    if (!execution_tx_single_bool(transaction, other_active_query, 2,
+                                  parameters, &other_active, error)) goto done;
+    if (other_active) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "another workflow stage is active or uncertain");
+        goto done;
+    }
+    if (requeue) {
+        if (attempt >= 5L) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "render retry budget exhausted; restart the task workflow");
+            goto done;
+        }
+        if (strcmp(execution_state, "queued") == 0) {
+            succeeded = execution_tx_commit_read(&transaction, database,
+                execution_id, true, historical_p2, json, json_length, error);
+            goto done;
+        }
+        parameters[0] = execution_id;
+        parameters[1] = reason;
+        if (!execution_tx_command(transaction, requeue_update, 2,
+                                  parameters, true, error)) goto done;
+    } else {
+        parameters[0] = execution_id;
+        parameters[1] = reason;
+        if (!execution_tx_command(transaction, cancel_execution_update, 2,
+                                  parameters, true, error)) goto done;
+        parameters[0] = job_id;
+        parameters[1] = reason;
+        if (!execution_tx_command(transaction, cancel_job_update, 2,
+                                  parameters, true, error)) goto done;
+        parameters[0] = workflow_id;
+        parameters[1] = reason;
+        if (!execution_tx_command(transaction, cancel_workflow_update, 2,
+                                  parameters, true, error)) goto done;
+        parameters[0] = task_id;
+        if (!execution_tx_command(transaction, cancel_task_update, 1,
+                                  parameters, true, error)) goto done;
+    }
+    if (!random_uuid_text(event_id, error)) goto done;
+    parameters[0] = event_id;
+    parameters[1] = workflow_id;
+    parameters[2] = job_id;
+    parameters[3] = requeue ? "render.admin_requeued" : "workflow.canceled";
+    parameters[4] = execution_id;
+    parameters[5] = reason;
+    if (!execution_tx_command(transaction, event_insert, 6, parameters,
+                              true, error)) goto done;
+    succeeded = execution_tx_commit_read(&transaction, database,
+        execution_id, true, historical_p2, json, json_length, error);
+done:
+    vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    return succeeded;
+}
+
+static bool python_execution_action(vr_db_pool *database,
+                                    const char *execution_id,
+                                    const char *reason, bool requeue,
+                                    bool native, bool historical_p2,
+                                    char **json, size_t *json_length,
+                                    vr_error *error) {
+    static const char task_id_query[] =
+        "SELECT j.task_id::text FROM render_executions e"
+        " JOIN render_jobs j ON j.id=e.render_job_id"
+        " WHERE e.id=$1::uuid AND e.runtime_engine='python'";
+    static const char task_lock[] =
+        "SELECT COALESCE(runtime_owner,'') FROM tasks WHERE id=$1::uuid FOR UPDATE";
+    static const char execution_lock[] =
+        "SELECT state,render_job_id::text,worker_id::text"
+        " FROM render_executions WHERE id=$1::uuid AND runtime_engine='python' FOR UPDATE";
+    static const char job_lock[] =
+        "SELECT status,CASE WHEN jsonb_typeof(request_json->'dubbing_job_id')='string'"
+        " THEN CASE WHEN length(request_json->>'dubbing_job_id')<=36"
+        " THEN request_json->>'dubbing_job_id' ELSE 'invalid' END ELSE NULL END,"
+        " COALESCE(lease_owner,''),task_id::text"
+        " FROM render_jobs WHERE id=$1::uuid FOR UPDATE";
+    static const char dubbing_lock[] =
+        "SELECT id::text,task_id::text,status,output_json->>'render_job_id'"
+        " FROM dubbing_jobs WHERE id=$1::uuid FOR UPDATE";
+    static const char dubbing_requeue_update[] =
+        "UPDATE dubbing_jobs SET status='rendering',error_message=NULL,"
+        " output_json=jsonb_set(CASE WHEN jsonb_typeof(output_json)='object'"
+        " THEN output_json ELSE '{}'::jsonb END,'{youdub}',"
+        " (CASE WHEN jsonb_typeof(output_json->'youdub')='object'"
+        " THEN output_json->'youdub' ELSE '{}'::jsonb END)||"
+        " jsonb_build_object('stage','rendering_p2'),true),updated_at=now()"
+        " WHERE id=$1::uuid";
+    static const char execution_requeue_update[] =
+        "UPDATE render_executions SET state='canceled',"
+        " finished_at=COALESCE(finished_at,now()),error_message=$1,updated_at=now()"
+        " WHERE id=$2::uuid AND state IN ('claimed','running','uploading')";
+    static const char job_requeue_update[] =
+        "UPDATE render_jobs SET status='queued',progress=0,started_at=NULL,"
+        " finished_at=NULL,error_message=$1,retry_count=retry_count+1,"
+        " lease_owner=NULL,lease_until=NULL,heartbeat_at=now(),updated_at=now()"
+        " WHERE id=$2::uuid";
+    static const char execution_cancel_update[] =
+        "UPDATE render_executions SET state='canceled',error_message=$1,"
+        " finished_at=now(),updated_at=now() WHERE id=$2::uuid";
+    static const char job_cancel_update[] =
+        "UPDATE render_jobs SET status='canceled',error_message=$1,"
+        " finished_at=now(),lease_owner=NULL,lease_until=NULL,heartbeat_at=now(),"
+        " updated_at=now() WHERE id=$2::uuid";
+    static const char old_flow_query[] =
+        "SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE task_id=$1::uuid"
+        " AND engine<>'rust-v2' AND state NOT IN"
+        " ('succeeded','failed','canceled','completed'))::text";
+    static const char dubbing_cancel_update[] =
+        "UPDATE dubbing_jobs SET status='failed',error_message=left($1,2000),"
+        " updated_at=now() WHERE id=$2::uuid";
+    static const char worker_decrement[] =
+        "UPDATE render_workers SET active_jobs=GREATEST(0,active_jobs-1),"
+        " status='online',updated_at=now() WHERE id=$1::uuid";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    const char *parameters[4];
+    char task_id[37];
+    char owner[96];
+    char task_owner[64];
+    char state_before[48];
+    char job_id[37];
+    char worker_id[37];
+    char job_status[48];
+    char lease_owner[128];
+    char job_task_id[37];
+    char dubbing_id[37];
+    char dubbing_task_id[37];
+    char dubbing_status[48];
+    char dubbing_render_job_id[37];
+    char failure_message[1200];
+    bool has_dubbing = false;
+    bool is_null = false;
+    bool old_flow = false;
+    bool succeeded = false;
+    if (!vr_db_transaction_begin(database, &transaction, error)) return false;
+    parameters[0] = execution_id;
+    if (!execution_tx_query(transaction, task_id_query, 1, parameters,
+                            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U ||
+        !execution_cell_copy(result, 0U, 0U, task_id, sizeof(task_id),
+                             false, &is_null, error)) {
+        if (vr_db_result_rows(result) == 0U) {
+            vr_error_set(error, VR_ERROR_NOT_FOUND,
+                         "render execution not found");
+        }
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = task_id;
+    if (!execution_tx_query(transaction, task_lock, 1, parameters,
+                            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U ||
+        !execution_cell_copy(result, 0U, 0U, task_owner, sizeof(task_owner),
+                             false, &is_null, error)) {
+        if (vr_db_result_rows(result) == 0U) {
+            vr_error_set(error, VR_ERROR_NOT_FOUND, "render task not found");
+        }
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = execution_id;
+    if (!execution_tx_query(transaction, execution_lock, 1, parameters,
+                            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "render execution not found");
+        goto done;
+    }
+    if (!execution_cell_copy(result, 0U, 0U, state_before,
+                             sizeof(state_before), false, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 1U, job_id, sizeof(job_id), false,
+                             &is_null, error) ||
+        !execution_cell_copy(result, 0U, 2U, worker_id, sizeof(worker_id),
+                             false, &is_null, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = job_id;
+    if (!execution_tx_query(transaction, job_lock, 1, parameters,
+                            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "render job not found");
+        goto done;
+    }
+    if (!execution_cell_copy(result, 0U, 0U, job_status, sizeof(job_status),
+                             false, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 1U, dubbing_id,
+                             sizeof(dubbing_id), true, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 2U, lease_owner,
+                             sizeof(lease_owner), false, &is_null, error) ||
+        !execution_cell_copy(result, 0U, 3U, job_task_id,
+                             sizeof(job_task_id), false, &is_null, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (strcmp(task_id, job_task_id) != 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "render job task identity mismatch");
+        goto done;
+    }
+    if (!requeue && strcmp(state_before, "claimed") != 0 &&
+        strcmp(state_before, "running") != 0 &&
+        strcmp(state_before, "uploading") != 0) {
+        succeeded = execution_tx_commit_read(&transaction, database,
+            execution_id, native, historical_p2, json, json_length, error);
+        goto done;
+    }
+    has_dubbing = dubbing_id[0] != '\0';
+    if (has_dubbing && !execution_uuid_text_canonicalize(dubbing_id)) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "invalid P2 dubbing job ID");
+        goto done;
+    }
+    if (snprintf(owner, sizeof(owner), "render-worker:%s", execution_id) < 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "unable to format render execution owner");
+        goto done;
+    }
+    if ((requeue || strcmp(state_before, "claimed") == 0 ||
+         strcmp(state_before, "running") == 0 ||
+         strcmp(state_before, "uploading") == 0) && lease_owner[0] != '\0' &&
+        strcmp(lease_owner, owner) != 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "render job is owned by another execution");
+        goto done;
+    }
+    if (has_dubbing) {
+        parameters[0] = dubbing_id;
+        if (!execution_tx_query(transaction, dubbing_lock, 1, parameters,
+                                &result, error)) goto done;
+        if (vr_db_result_rows(result) == 1U) {
+            if (!execution_cell_copy(result, 0U, 0U, dubbing_id,
+                                     sizeof(dubbing_id), false, &is_null, error) ||
+                !execution_cell_copy(result, 0U, 1U, dubbing_task_id,
+                                     sizeof(dubbing_task_id), false, &is_null, error) ||
+                !execution_cell_copy(result, 0U, 2U, dubbing_status,
+                                     sizeof(dubbing_status), false, &is_null, error) ||
+                !execution_cell_copy(result, 0U, 3U, dubbing_render_job_id,
+                                     sizeof(dubbing_render_job_id), true,
+                                     &is_null, error)) goto done;
+            has_dubbing = true;
+        } else {
+            has_dubbing = false;
+            if (requeue) {
+                vr_error_set(error, VR_ERROR_CONFLICT,
+                             "P2 dubbing state cannot be requeued");
+                goto done;
+            }
+        }
+        vr_db_result_free(result);
+        result = NULL;
+        if (requeue && (strcmp(dubbing_task_id, job_task_id) != 0 ||
+                        strcmp(dubbing_status, "canceled") == 0 ||
+                        strcmp(dubbing_status, "succeeded") == 0)) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "P2 dubbing state cannot be requeued");
+            goto done;
+        }
+    }
+    if (requeue) {
+        if (strcmp(task_owner, "rust") == 0) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "historical render cannot be requeued by Rust; restart the native render or dubbing stage");
+            goto done;
+        }
+        if (strcmp(state_before, "canceled") == 0 &&
+            strcmp(job_status, "queued") == 0) {
+            succeeded = execution_tx_commit_read(&transaction, database,
+                execution_id, native, historical_p2, json, json_length, error);
+            goto done;
+        }
+        if (has_dubbing &&
+            (strcmp(dubbing_status, "paused") == 0 ||
+             strcmp(dubbing_status, "failed") == 0)) {
+            parameters[0] = dubbing_id;
+            if (!execution_tx_command(transaction, dubbing_requeue_update, 1,
+                                      parameters, true, error)) goto done;
+        }
+        parameters[0] = reason;
+        parameters[1] = execution_id;
+        if (!execution_tx_command(transaction, execution_requeue_update, 2,
+                                  parameters, false, error)) goto done;
+        parameters[0] = reason;
+        parameters[1] = job_id;
+        if (!execution_tx_command(transaction, job_requeue_update, 2,
+                                  parameters, true, error)) goto done;
+    } else {
+        parameters[0] = reason;
+        parameters[1] = execution_id;
+        if (!execution_tx_command(transaction, execution_cancel_update, 2,
+                                  parameters, true, error)) goto done;
+        if (strcmp(lease_owner, owner) == 0) {
+            parameters[0] = reason;
+            parameters[1] = job_id;
+            if (!execution_tx_command(transaction, job_cancel_update, 2,
+                                      parameters, true, error)) goto done;
+        }
+    }
+    if (!requeue && has_dubbing && strcmp(lease_owner, owner) == 0 &&
+        strcmp(dubbing_status, "rendering") == 0) {
+        if (snprintf(failure_message, sizeof(failure_message),
+                     "P2 render canceled: %s", reason) < 0) {
+            vr_error_set(error, VR_ERROR_INTERNAL,
+                         "unable to format P2 cancellation message");
+            goto done;
+        }
+        if (strcmp(dubbing_task_id, task_id) != 0 ||
+            strcmp(dubbing_render_job_id, job_id) != 0) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "P2 render does not own dubbing job");
+            goto done;
+        }
+        parameters[0] = task_id;
+        if (!execution_tx_single_bool(transaction, old_flow_query, 1,
+                                      parameters, &old_flow, error)) goto done;
+        if (strcmp(task_owner, "rust") != 0 || old_flow) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "P2 render belongs to historical Python workflow; drain or migrate ownership before Rust cancellation");
+            goto done;
+        }
+        parameters[0] = failure_message;
+        parameters[1] = dubbing_id;
+        if (!execution_tx_command(transaction, dubbing_cancel_update, 2,
+                                  parameters, true, error) ||
+            !p2_failure_record(transaction, task_id, dubbing_id, job_id,
+                               execution_id, failure_message, error)) goto done;
+    }
+    if (!requeue && (strcmp(state_before, "claimed") == 0 ||
+                     strcmp(state_before, "running") == 0 ||
+                     strcmp(state_before, "uploading") == 0)) {
+        parameters[0] = worker_id;
+        if (!execution_tx_command(transaction, worker_decrement, 1,
+                                  parameters, true, error)) goto done;
+    }
+    succeeded = execution_tx_commit_read(&transaction, database,
+        execution_id, native, historical_p2, json, json_length, error);
+done:
+    vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    return succeeded;
+}
+
+bool vr_render_management_execution_action_json(
+    vr_db_pool *database, const char *execution_id, bool requeue,
+    bool native, bool historical_p2, bool writes_enabled,
+    const char *request_body, size_t request_body_length,
+    char **json, size_t *json_length, vr_error *error) {
+    static const char default_reason[] = "canceled by coordinator";
+    vr_json_document *document = NULL;
+    const char *reason_view = default_reason;
+    size_t reason_length = sizeof(default_reason) - 1U;
+    size_t trim_start = 0U;
+    size_t trim_length = 0U;
+    char canonical_execution_id[37];
+    char *reason = NULL;
+    bool succeeded = false;
+    if (!valid_query(database, json, json_length, error)) return false;
+    if (execution_id == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid render execution id");
+        return false;
+    }
+    if (!execution_uuid_text_valid(execution_id)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid render execution id");
+        return false;
+    }
+    memcpy(canonical_execution_id, execution_id, 36U);
+    canonical_execution_id[36] = '\0';
+    (void)execution_uuid_text_canonicalize(canonical_execution_id);
+    if (request_body == NULL || request_body_length == 0U ||
+        !vr_json_parse(request_body, request_body_length,
+                       2U * 1024U * 1024U, &document, error)) {
+        if (error == NULL || error->code != VR_ERROR_OUT_OF_MEMORY) {
+            vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                         "invalid execution action JSON body");
+        }
+        return false;
+    }
+    if (!vr_json_root_is_object(document)) {
+        vr_json_document_free(document);
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "execution action body must be an object");
+        return false;
+    }
+    if (vr_json_object_has(document, "reason") &&
+        !vr_json_object_is_null(document, "reason")) {
+        if (!vr_json_object_string(document, "reason", &reason_view,
+                                   &reason_length)) {
+            vr_json_document_free(document);
+            vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                         "execution action reason must be a string or null");
+            return false;
+        }
+    }
+    if (!vr_management_trim_unicode_space(reason_view, reason_length,
+                                          &trim_start, &trim_length) ||
+        trim_length == 0U || reason_length > 1024U ||
+        memchr(reason_view, '\0', reason_length) != NULL) {
+        vr_json_document_free(document);
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "reason must be 1..1024 characters");
+        return false;
+    }
+    reason = malloc(reason_length + 1U);
+    if (reason == NULL) {
+        vr_json_document_free(document);
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                     "unable to copy render execution action reason");
+        return false;
+    }
+    memcpy(reason, reason_view, reason_length);
+    reason[reason_length] = '\0';
+    vr_json_document_free(document);
+    document = NULL;
+    (void)trim_start;
+    if (!writes_enabled) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "V1 RenderWorker controls disabled until explicitly enabled on an isolated or audited deployment");
+        goto done;
+    }
+    if (native) {
+        succeeded = native_execution_action(database, canonical_execution_id, reason,
+            requeue, historical_p2, json, json_length, error);
+    } else {
+        succeeded = python_execution_action(database, canonical_execution_id, reason,
+            requeue, native, historical_p2, json, json_length, error);
+    }
+done:
+    if (reason != NULL) {
+        vr_crypto_clear(reason, reason_length);
+        free(reason);
+    }
+    return succeeded;
+}

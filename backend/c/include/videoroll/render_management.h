@@ -45,5 +45,10 @@ bool vr_render_management_execution_json(vr_db_pool *database,
                                          bool native, bool historical_p2,
                                          char **json, size_t *json_length,
                                          vr_error *error);
+bool vr_render_management_execution_action_json(
+    vr_db_pool *database, const char *execution_id, bool requeue,
+    bool native, bool historical_p2, bool writes_enabled,
+    const char *request_body, size_t request_body_length,
+    char **json, size_t *json_length, vr_error *error);
 
 #endif
