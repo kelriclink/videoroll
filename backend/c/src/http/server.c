@@ -2055,7 +2055,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     }
     if (!strcmp(route->service, "orchestrator_api") &&
         (!strcmp(route->handler, "local_enroll") || !strcmp(route->handler, "enroll") ||
-         !strcmp(route->handler, "heartbeat") || !strcmp(route->handler, "execution_logs") ||
+         !strcmp(route->handler, "claim") || !strcmp(route->handler, "heartbeat") || !strcmp(route->handler, "execution_logs") ||
          !strcmp(route->handler, "execution_progress") ||
          !strcmp(route->handler, "execution_heartbeat") ||
          !strcmp(route->handler, "execution_cancel")) &&

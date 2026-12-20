@@ -2295,6 +2295,140 @@ done:
     return code;
 }
 
+/* Only pinned P2 jobs can be safely dispatched before ordinary manifest assembly lands. */
+static int claim_pinned(vr_db_pool *db, const char *id, const char *hash, vr_json_document *d,
+                        char **response) {
+    static const char empty[] =
+        "{\"execution\":null,\"render_spec\":null,\"retry_after_seconds\":5}";
+    static const char check[] =
+        "WITH req AS (SELECT $3::jsonb p) SELECT CASE "
+        "WHEN (jsonb_typeof(p->'available_slots')='number' AND p->>'available_slots' ~ '^[0-9]+$' "
+        "AND jsonb_typeof(p->'accepted_transfer_modes')='array' AND "
+        "jsonb_typeof(p->'available_encoders')='array') IS NOT TRUE THEN 422 "
+        "WHEN (p->>'available_slots')::numeric>18446744073709551615 OR EXISTS(SELECT FROM "
+        "jsonb_array_elements((p->'available_encoders')||(p->'accepted_transfer_modes')) v WHERE "
+        "jsonb_typeof(v)<>'string') THEN 422 "
+        "WHEN jsonb_array_length(p->'available_encoders')>128 OR EXISTS(SELECT FROM "
+        "jsonb_array_elements_text(p->'available_encoders') v WHERE octet_length(v)>80 OR v ~ "
+        "'[[:cntrl:]]') THEN 400 "
+        "WHEN p->>'available_slots'='0' OR NOT ((p->'accepted_transfer_modes') ? 'http') OR "
+        "draining OR status IN ('paused','draining') OR last_seen_at<now()-interval '5 minutes' "
+        "OR (capabilities->'dub_burn_in'='true'::jsonb) IS NOT TRUE OR COALESCE((SELECT "
+        "value_json->'paused'='true'::jsonb FROM app_settings WHERE "
+        "key='workflow.global_pause'),false) THEN 200 ELSE 0 END "
+        "FROM vr2_render_workers,req WHERE id=$1 AND credential_hash=$2 AND enabled FOR UPDATE";
+    static const char take[] =
+        "WITH ready AS( "
+        "SELECT r.id FROM vr2_render_executions r "
+        "JOIN vr2_jobs j ON j.id=r.job_id "
+        "JOIN vr2_workflows w ON w.id=r.workflow_id "
+        "JOIN tasks t ON t.id=r.task_id "
+        "WHERE w.state='running' AND j.state='awaiting' "
+        "AND j.external_ticket=r.id::text "
+        "AND j.task_id=r.task_id AND j.workflow_id=r.workflow_id AND j.stage='dubbing' AND "
+        "r.mode='dub_burn_in' "
+        "AND w.task_id=r.task_id AND w.current_stage=j.stage AND t.runtime_owner='rust' "
+        "AND r.attempt < 5 "
+        "AND r.uploaded_asset_id IS NULL "
+        "AND upper(t.status::text) NOT IN ('CANCELED','FAILED') "
+        "AND ( "
+        "r.state='queued' "
+        "OR (r.state IN ('running','uploading') AND r.lease_until<now()) "
+        ") "
+        "ORDER BY t.priority DESC,r.created_at "
+        "FOR UPDATE OF r SKIP LOCKED LIMIT 1 "
+        ") "
+        ", changed AS (UPDATE vr2_render_executions r SET "
+        "worker_id=$1,fence_token=$2,attempt=r.attempt+1,state='running', "
+        "progress=0,lease_until=now()+(240*interval '1 second'), "
+        "updated_at=now() "
+        "FROM ready WHERE r.id=ready.id AND (SELECT count(*) FROM vr2_render_executions WHERE "
+        "worker_id=$1 "
+        "AND state IN ('running','uploading','canceled','paused') AND lease_until>now()) "
+        "< (SELECT max_concurrency FROM vr2_render_workers WHERE id=$1) RETURNING r.*) "
+        "SELECT CASE WHEN spec->>'mode'=mode AND spec->>'render_job_id'=job_id::text "
+        "AND spec->>'task_id'=task_id::text AND spec ? 'request' "
+        "AND jsonb_typeof(spec->'schema_version')='number' AND spec->>'schema_version' ~ "
+        "'^[0-9]{1,10}$' "
+        "AND (spec->'schema_version') <= '4294967295'::jsonb "
+        "AND jsonb_typeof(spec->'artifacts')='array' THEN CASE WHEN NOT EXISTS ( "
+        "SELECT FROM jsonb_array_elements(spec->'artifacts') a WHERE "
+        "(jsonb_typeof(a->'role')='string' AND jsonb_typeof(a->'storage_key')='string' "
+        "AND jsonb_typeof(a->'download_url')='string' "
+        "AND coalesce(jsonb_typeof(a->'sha256'),'null') IN ('null','string') "
+        "AND (coalesce(jsonb_typeof(a->'size_bytes'),'null')='null' OR "
+        "(jsonb_typeof(a->'size_bytes')='number' AND a->>'size_bytes' ~ '^[0-9]+$' "
+        "AND a->'size_bytes'<='18446744073709551615'::jsonb))) IS NOT TRUE) "
+        "THEN jsonb_build_object('execution',jsonb_build_object('id',id,'worker_id',worker_id, "
+        "'render_job_id',job_id,'attempt',attempt,'fence_token',fence_token,'state',state, "
+        "'progress',progress,'transfer_mode','http','lease_until',lease_until,'render_spec',spec), "
+        "'render_spec',spec,'retry_after_seconds',5)::text END END "
+        "FROM (SELECT *,render_spec AS spec FROM changed) c ";
+    vr_db_transaction *tx = NULL;
+    vr_db_result *row = NULL;
+    vr_error error;
+    char *payload = NULL, secret[69] = {0}, password[65];
+    size_t size = 0;
+    int code = 500;
+    if (!vr_json_write(d, &payload, &size, &error))
+        goto done;
+    const char *args[] = {id, hash, payload};
+    if (!vr_db_transaction_begin(db, &tx, &error) ||
+        !execution_tx_query(tx, "SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",
+                            0, NULL, &row, &error))
+        goto done;
+    vr_db_result_free(row);
+    row = NULL;
+    if (!execution_tx_query(tx, check, 3, args, &row, &error))
+        goto done;
+    if (!vr_db_result_rows(row)) {
+        code = 401;
+        goto done;
+    }
+    int check_code = atoi(vr_db_result_value(row, 0, 0, NULL));
+    if (check_code == 200)
+        goto none;
+    if (check_code) {
+        code = check_code;
+        goto done;
+    }
+    vr_db_result_free(row);
+    row = NULL;
+    const char *lease[] = {id, secret};
+    if (!enrollment_token(true, secret, password, &error) ||
+        !execution_tx_query(tx, take, 2, lease, &row, &error))
+        goto done;
+    if (!vr_db_result_rows(row))
+        goto none;
+    if (!vr_db_result_value(row, 0, 0, NULL)) {
+        code = 409;
+        goto done;
+    }
+    if (!result_json(row, true, NULL, response, &size, &error))
+        goto done;
+    bool committed = vr_db_transaction_commit(tx, &error);
+    tx = NULL;
+    if (!committed) {
+        free(*response);
+        *response = NULL;
+        goto done;
+    }
+    code = 200;
+    goto done;
+none:
+    *response = malloc(sizeof empty);
+    if (*response) {
+        memcpy(*response, empty, sizeof empty);
+        code = 200;
+    }
+done:
+    if (tx)
+        vr_db_transaction_rollback(tx);
+    vr_db_result_free(row);
+    free(payload);
+    vr_crypto_clear(secret, sizeof secret);
+    return code;
+}
 int vr_worker_wire(vr_db_pool *db, const char *action, const char *id, const char *auth,
                    const char *body, size_t length, bool allow_legacy, char **response) {
     bool local = !strcmp(action, "local_enroll");
@@ -2329,6 +2463,7 @@ int vr_worker_wire(vr_db_pool *db, const char *action, const char *id, const cha
                            : (strncmp(auth, "Bearer ", 7) || n != 64 ||
                               strspn(token, "0123456789abcdefABCDEF") != 64)))
         goto done;
+    if (legacy && !strcmp(action, "claim")) goto done;
     if (legacy && !poll && !allow_legacy) {
         status = 409;
         goto done;
@@ -2336,6 +2471,10 @@ int vr_worker_wire(vr_db_pool *db, const char *action, const char *id, const cha
     status = 500;
     if (!wire_hash(token, hash))
         goto done;
+    if (!strcmp(action, "claim")) {
+        status = claim_pinned(db, id, hash, d, response);
+        goto done;
+    }
     if (!poll && !enroll && strcmp(action, "heartbeat")) {
         status =
             report_execution(db, id, hash, legacy, !strcmp(action, "execution_logs"), d, response);
