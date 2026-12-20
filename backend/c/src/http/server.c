@@ -90,7 +90,19 @@ static void reset_session(vr_http_session *session) {
 static const char *contract_path(const char *path) {
     static const char prefix[] = "/api/v1";
     static const char auth_prefix[] = "/api/auth";
+    static const char legacy_worker_prefix[] = "/api/render-workers/v1";
+    static const char native_worker_prefix[] = "/render-workers/v1";
     if (strcmp(path, "/health") == 0 || strcmp(path, "/ready") == 0) {
+        return path;
+    }
+    if (strncmp(path, legacy_worker_prefix, sizeof(legacy_worker_prefix) - 1U) == 0 &&
+        (path[sizeof(legacy_worker_prefix) - 1U] == '/' ||
+         path[sizeof(legacy_worker_prefix) - 1U] == '\0')) {
+        return path + 4U;
+    }
+    if (strncmp(path, native_worker_prefix, sizeof(native_worker_prefix) - 1U) == 0 &&
+        (path[sizeof(native_worker_prefix) - 1U] == '/' ||
+         path[sizeof(native_worker_prefix) - 1U] == '\0')) {
         return path;
     }
     if (strncmp(path, auth_prefix, sizeof(auth_prefix) - 1U) == 0 &&
@@ -173,7 +185,8 @@ static bool public_auth_endpoint(const vr_route_contract *route) {
     return strcmp(route->path, "/auth/status") == 0 ||
             strcmp(route->path, "/auth/login") == 0 ||
             strcmp(route->path, "/auth/logout") == 0 ||
-            strcmp(route->path, "/auth/setup") == 0;
+            strcmp(route->path, "/auth/setup") == 0 ||
+            strcmp(route->path, "/render-workers/v1/protocol") == 0;
 }
 
 static bool query_limit(struct lws *wsi, char value[32], long long *limit,
@@ -1335,6 +1348,27 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
     const bool historical_p2 = native_historical_p2_render(native);
     bool succeeded;
     int result;
+    if (strcmp(handler, "protocol") == 0) {
+        static const char legacy_protocol[] =
+            "{\"protocol_version\":1,\"render_spec_versions\":[1],"
+            "\"transfer_modes\":[\"http\"],\"features\":["
+            "\"worker_registration\",\"capability_report\",\"pull_claim\","
+            "\"lease_heartbeat\",\"progress\",\"log_tail\",\"range_download\","
+            "\"output_upload\",\"fencing\",\"retryable_failure\",\"cancel_poll\"],"
+            "\"lease_seconds\":180}";
+        static const char native_protocol[] =
+            "{\"protocol_version\":1,\"render_spec_versions\":[1],"
+            "\"transfer_modes\":[\"http\"],\"features\":["
+            "\"worker_registration\",\"capability_report\",\"pull_claim\","
+            "\"lease_heartbeat\",\"progress\",\"log_tail\",\"range_download\","
+            "\"output_upload\",\"fencing\",\"retryable_failure\",\"cancel_poll\"],"
+            "\"lease_seconds\":240}";
+        static const char legacy_prefix[] = "/api/render-workers/v1/";
+        const bool legacy = strncmp(session->path, legacy_prefix,
+                                    sizeof(legacy_prefix) - 1U) == 0;
+        return queue_response(wsi, session, HTTP_STATUS_OK,
+                              legacy ? legacy_protocol : native_protocol);
+    }
     if (strcmp(handler, "workers") == 0) {
         succeeded = vr_render_management_workers_json(
             context->database, native, &response, &response_length, &error);
@@ -1990,7 +2024,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
           (strcmp(route->handler, "workers") == 0 ||
            strcmp(route->handler, "enrollments") == 0 ||
            strcmp(route->handler, "executions") == 0 ||
-           strcmp(route->handler, "execution") == 0)) ||
+           strcmp(route->handler, "execution") == 0 ||
+           strcmp(route->handler, "protocol") == 0)) ||
          (strcmp(session->method, "POST") == 0 &&
           (strcmp(route->handler, "create_enrollment") == 0 ||
            strcmp(route->handler, "revoke_worker") == 0)) ||
