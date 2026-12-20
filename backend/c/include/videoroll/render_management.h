@@ -13,6 +13,13 @@ bool vr_render_management_workers_json(vr_db_pool *database, bool native,
 bool vr_render_management_enrollments_json(vr_db_pool *database, bool native,
                                            char **json, size_t *json_length,
                                            vr_error *error);
+bool vr_render_management_enrollment_create_json(
+    vr_db_pool *database, const char *request_body, size_t request_body_length,
+    bool native, const char *request_origin, char **json, size_t *json_length,
+    vr_error *error);
+bool vr_render_management_enrollment_revoke_json(
+    vr_db_pool *database, const char *enrollment_id, bool native,
+    char **json, size_t *json_length, vr_error *error);
 bool vr_render_management_executions_json(vr_db_pool *database,
                                           const char *worker_id,
                                           const char *task_id,

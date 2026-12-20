@@ -161,32 +161,28 @@ bool vr_management_dubbing_summary_json(vr_db_pool *database, char **json,
     return query_json(database, query, 0, NULL, json, json_length, error);
 }
 
-bool vr_management_render_connection_json(vr_db_pool *database,
-                                          const char *request_origin,
-                                          char **json, size_t *json_length,
-                                          vr_error *error) {
+bool vr_management_render_server_url(vr_db_pool *database,
+                                     const char *request_origin,
+                                     char **server_url,
+                                     size_t *server_url_length,
+                                     vr_error *error) {
     static const char stored_query[] =
         "SELECT CASE WHEN jsonb_typeof(value_json->'server_url')='string'"
         " THEN value_json->>'server_url' END FROM app_settings"
         " WHERE key='render_worker_connection'";
-    static const char response_query[] =
-        "SELECT jsonb_build_object('server_url',$1::text,"
-        " 'worker_api_path','/api/render-workers/v1','protocol_version',1)::text";
     vr_db_result *stored = NULL;
-    const char *selected = request_origin;
     size_t length = 0U;
     size_t start = 0U;
     size_t trimmed_length = 0U;
-    char *trimmed = NULL;
-    const char *parameters[1];
-    bool succeeded = false;
-    if (database == NULL || request_origin == NULL || json == NULL || json_length == NULL) {
+    char *selected = NULL;
+    if (database == NULL || request_origin == NULL || server_url == NULL ||
+        server_url_length == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                     "invalid render connection query");
+                     "invalid render server URL query");
         return false;
     }
-    *json = NULL;
-    *json_length = 0U;
+    *server_url = NULL;
+    *server_url_length = 0U;
     if (!vr_db_query_params(database, stored_query, 0, NULL, &stored, error)) return false;
     if (vr_db_result_rows(stored) > 0U && !vr_db_result_is_null(stored, 0U, 0U)) {
         const char *raw = vr_db_result_value(stored, 0U, 0U, &length);
@@ -198,23 +194,61 @@ bool vr_management_render_connection_json(vr_db_pool *database,
             return false;
         }
         if (trimmed_length > 0U) {
-            trimmed = malloc(trimmed_length + 1U);
-            if (trimmed == NULL) {
+            selected = malloc(trimmed_length + 1U);
+            if (selected == NULL) {
                 vr_db_result_free(stored);
                 vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
                              "unable to copy render connection URL");
                 return false;
             }
-            memcpy(trimmed, raw + start, trimmed_length);
-            trimmed[trimmed_length] = '\0';
-            selected = trimmed;
+            memcpy(selected, raw + start, trimmed_length);
+            selected[trimmed_length] = '\0';
         }
     }
     vr_db_result_free(stored);
-    parameters[0] = selected;
+    if (selected == NULL) {
+        const size_t origin_length = strlen(request_origin);
+        selected = malloc(origin_length + 1U);
+        if (selected == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "unable to copy request render server URL");
+            return false;
+        }
+        memcpy(selected, request_origin, origin_length + 1U);
+        trimmed_length = origin_length;
+    }
+    *server_url = selected;
+    *server_url_length = trimmed_length;
+    return true;
+}
+
+bool vr_management_render_connection_json(vr_db_pool *database,
+                                          const char *request_origin,
+                                          char **json, size_t *json_length,
+                                          vr_error *error) {
+    static const char response_query[] =
+        "SELECT jsonb_build_object('server_url',$1::text,"
+        " 'worker_api_path','/api/render-workers/v1','protocol_version',1)::text";
+    char *server_url = NULL;
+    size_t server_url_length = 0U;
+    const char *parameters[1];
+    bool succeeded;
+    if (json == NULL || json_length == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid render connection query");
+        return false;
+    }
+    *json = NULL;
+    *json_length = 0U;
+    if (!vr_management_render_server_url(database, request_origin,
+                                         &server_url, &server_url_length, error)) {
+        return false;
+    }
+    (void)server_url_length;
+    parameters[0] = server_url;
     succeeded = query_json(database, response_query, 1, parameters,
                            json, json_length, error);
-    free(trimmed);
+    free(server_url);
     return succeeded;
 }
 

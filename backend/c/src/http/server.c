@@ -82,6 +82,7 @@ static const char *http_method_name(int method) {
 static void reset_session(vr_http_session *session) {
     vr_crypto_clear(session->request_body, session->request_body_length);
     free(session->request_body);
+    vr_crypto_clear(session->response, session->response_length);
     free(session->response);
     memset(session, 0, sizeof(*session));
 }
@@ -1177,6 +1178,25 @@ static bool execution_uuid_from_path(const char *path, char output[37]) {
     return true;
 }
 
+static bool enrollment_uuid_from_path(const char *path, char output[37]) {
+    static const char prefix[] = "/render-management/enrollments/";
+    const char *segment;
+    if (path == NULL || output == NULL ||
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+    segment = path + sizeof(prefix) - 1U;
+    if (strlen(segment) != 36U || !valid_uuid_text(segment)) return false;
+    memcpy(output, segment, 36U);
+    output[36] = '\0';
+    return true;
+}
+
+static bool render_management_writes_enabled(bool native) {
+    const char *allow_v1_control = getenv("VIDEOROLL_V2_ALLOW_V1_RENDER_CONTROL");
+    return native || (allow_v1_control != NULL &&
+        (strcmp(allow_v1_control, "true") == 0 ||
+         strcmp(allow_v1_control, "1") == 0));
+}
+
 static int render_management_handler(struct lws *wsi, vr_http_session *session,
                                      const vr_http_context *context,
                                      const char *path, const char *handler) {
@@ -1193,6 +1213,30 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
     } else if (strcmp(handler, "enrollments") == 0) {
         succeeded = vr_render_management_enrollments_json(
             context->database, native, &response, &response_length, &error);
+    } else if (strcmp(handler, "create_enrollment") == 0) {
+        char origin[272];
+        if (!render_management_writes_enabled(native)) {
+            return queue_response(wsi, session, 409U,
+                "{\"detail\":\"V1 RenderWorker controls disabled until explicitly enabled on an isolated or audited deployment\"}");
+        }
+        request_origin(wsi, origin);
+        succeeded = vr_render_management_enrollment_create_json(
+            context->database, session->request_body,
+            session->request_body_length, native, origin,
+            &response, &response_length, &error);
+    } else if (strcmp(handler, "revoke_enrollment") == 0) {
+        char enrollment_id[37];
+        if (!enrollment_uuid_from_path(path, enrollment_id)) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid UUID\"}");
+        }
+        if (!render_management_writes_enabled(native)) {
+            return queue_response(wsi, session, 409U,
+                "{\"detail\":\"V1 RenderWorker controls disabled until explicitly enabled on an isolated or audited deployment\"}");
+        }
+        succeeded = vr_render_management_enrollment_revoke_json(
+            context->database, enrollment_id, native,
+            &response, &response_length, &error);
     } else if (strcmp(handler, "executions") == 0) {
         char worker_id[64];
         char task_id[64];
@@ -1233,19 +1277,32 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
                               "{\"detail\":\"C handler is not migrated yet\"}");
     }
     if (!succeeded) {
+        if (error.code == VR_ERROR_INVALID_CONFIGURATION) {
+            return queue_response(wsi, session, 422U,
+                                  "{\"detail\":\"invalid render enrollment JSON body\"}");
+        }
         if (error.code == VR_ERROR_INVALID_ARGUMENT) {
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"invalid render management request\"}");
+                                  strcmp(handler, "create_enrollment") == 0
+                                      ? "{\"detail\":\"label must be <=128 bytes, ttl_minutes 5..1440\"}"
+                                      : "{\"detail\":\"invalid render management request\"}");
         }
         if (error.code == VR_ERROR_NOT_FOUND) {
             return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
-                                  "{\"detail\":\"render execution not found\"}");
+                                  strcmp(handler, "revoke_enrollment") == 0
+                                      ? "{\"detail\":\"render worker enrollment not found\"}"
+                                      : "{\"detail\":\"render execution not found\"}");
+        }
+        if (error.code == VR_ERROR_CONFLICT) {
+            return queue_response(wsi, session, 409U,
+                                  "{\"detail\":\"render management control conflict\"}");
         }
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
     }
     (void)response_length;
     result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    vr_crypto_clear(response, response_length);
     free(response);
     return result;
 }
@@ -1395,12 +1452,14 @@ static int queue_response_with_headers(struct lws *wsi, vr_http_session *session
     unsigned char *position = &header_buffer[LWS_PRE];
     unsigned char *end = &header_buffer[sizeof(header_buffer)];
     const size_t length = strlen(json_body);
+    const size_t previous_response_length = session->response_length;
 
     if (length > VR_HTTP_RESPONSE_LIMIT) {
         status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
         json_body = "{\"detail\":\"response exceeds configured limit\"}";
     }
     session->response_length = strlen(json_body);
+    vr_crypto_clear(session->response, previous_response_length);
     free(session->response);
     session->response = malloc(session->response_length + 1U);
     if (session->response == NULL) {
@@ -1738,11 +1797,15 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return management_handler(wsi, session, context, route->handler);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        strcmp(session->method, "GET") == 0 &&
-        (strcmp(route->handler, "workers") == 0 ||
-         strcmp(route->handler, "enrollments") == 0 ||
-         strcmp(route->handler, "executions") == 0 ||
-         strcmp(route->handler, "execution") == 0)) {
+        ((strcmp(session->method, "GET") == 0 &&
+          (strcmp(route->handler, "workers") == 0 ||
+           strcmp(route->handler, "enrollments") == 0 ||
+           strcmp(route->handler, "executions") == 0 ||
+           strcmp(route->handler, "execution") == 0)) ||
+         (strcmp(session->method, "POST") == 0 &&
+          strcmp(route->handler, "create_enrollment") == 0) ||
+         (strcmp(session->method, "DELETE") == 0 &&
+          strcmp(route->handler, "revoke_enrollment") == 0))) {
         return render_management_handler(wsi, session, context, path,
                                          route->handler);
     }
