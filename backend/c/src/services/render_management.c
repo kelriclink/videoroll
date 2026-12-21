@@ -2334,6 +2334,10 @@ int vr_worker_wire(vr_db_pool *db, const char *action, const char *id, const cha
         status = 401;
         goto done;
     }
+    if (legacy && !strcmp(action, "complete")) {
+        status = 401;
+        goto done;
+    }
     if (legacy && !strcmp(action, "claim")) goto done;
     if (legacy && !poll && !allow_legacy) {
         status = 409;
@@ -2344,6 +2348,15 @@ int vr_worker_wire(vr_db_pool *db, const char *action, const char *id, const cha
         goto done;
     if (!strcmp(action, "claim")) {
         status = vr_worker_claim(db, storage_root, id, auth, body, length, response);
+        goto done;
+    }
+    if (!poll && !enroll && !strcmp(action, "complete")) {
+        if (legacy) {
+            status = 401;
+            goto done;
+        }
+        status = vr_worker_execution_complete(db, storage_root, id, hash,
+                                              body, length, response);
         goto done;
     }
     if (!poll && !enroll && !strcmp(action, "fail")) {

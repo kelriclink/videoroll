@@ -398,6 +398,110 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         sql(
             f"update vr2_render_executions set lease_until=now()-interval '1 minute' where id='{upload_execution}'"
         )
+        complete_path = f"/render-workers/v1/executions/{upload_execution}/complete"
+        completion = {
+            "fence_token": upload_fence,
+            "output_asset_id": uploaded["id"],
+            "output": {},
+        }
+        call(complete_path, completion, k, 409)
+        sql(
+            f"update vr2_render_executions set lease_until=now()+interval '4 minutes' where id='{upload_execution}'"
+        )
+        call(complete_path, dict(completion, fence_token="wrong-completion-fence"), k, 409)
+        completed = call(complete_path, completion, k)
+        assert completed["id"] == upload_execution
+        assert completed["state"] == "completed" and completed["progress"] == 100
+        assert sql(
+            f"select state||':'||progress from render_executions where id='{upload_execution}'"
+        ) == "completed:100"
+        assert sql(f"select state from vr2_jobs where id='{upload_job}'") == "succeeded"
+        assert sql(f"select current_stage from vr2_workflows where id='{upload_flow}'") == "dubbing"
+        assert sql(
+            f"select result_json->>'asset_id' from operation_inbox where id='{upload_job}'"
+        ) == uploaded["id"]
+        assert call(complete_path, completion, k)["state"] == "completed"
+        call(complete_path, dict(completion, fence_token="wrong-completion-fence"), k, 409)
+        sql(
+            f"update render_executions set uploaded_asset_id=null,metrics=COALESCE(metrics,'{{}}'::jsonb)||jsonb_build_object('resource_retired',true) where id='{upload_execution}'"
+        )
+        assert call(complete_path, completion, k)["state"] == "completed"
+        call(complete_path, dict(completion, fence_token="wrong-completion-fence"), k, 409)
+
+        noop_task, noop_flow, noop_job, noop_execution = [
+            str(uuid.uuid4()) for _ in range(4)
+        ]
+        noop_fence = uuid.uuid4().hex * 2
+        noop_spec = {"request": {"input_key": key}}
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+            values('{noop_task}','local','own','subtitle_ready','rust');
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes)
+            values(gen_random_uuid(),'{noop_task}','video_raw','{key}','{digest}',{len(input_fixture)});
+            insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+            values('{noop_flow}','{noop_task}',1,'render','running','{{}}');
+            insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket)
+            values('{noop_job}','{noop_task}','{noop_flow}',1,'render','{noop_job}','awaiting','{noop_execution}');
+            insert into vr2_render_executions(id,job_id,workflow_id,task_id,worker_id,state,
+                attempt,mode,fence_token,lease_until,render_spec)
+            values('{noop_execution}','{noop_job}','{noop_flow}','{noop_task}','{w}','running',
+                1,'noop','{noop_fence}',now()+interval '4 minutes','{json.dumps(noop_spec)}')"""
+        )
+        noop_path = f"/render-workers/v1/executions/{noop_execution}/complete"
+        noop_body = {"fence_token": noop_fence, "output": {}}
+        noop_completed = call(noop_path, noop_body, k)
+        assert noop_completed["state"] == "completed" and noop_completed["progress"] == 100
+        assert sql(
+            f"select count(*) from assets where task_id='{noop_task}' and kind::text='video_final' and storage_key='{key}'"
+        ) == "1"
+        assert sql(f"select status::text from tasks where id='{noop_task}'") == "rendered"
+        assert sql(
+            f"select result_json->>'asset_id' from operation_inbox where id='{noop_job}'"
+        ) == ""
+        assert call(noop_path, noop_body, k)["state"] == "completed"
+
+        p2_task, p2_flow, p2_job, p2_execution = [str(uuid.uuid4()) for _ in range(4)]
+        p2_fence = uuid.uuid4().hex * 2
+        p2_model_job = str(uuid.uuid4())
+        p2_key = f"v2/render/{p2_task}/remote-{p2_execution}.mp4"
+        p2_file = storage_root / p2_key
+        p2_file.parent.mkdir(parents=True, exist_ok=True)
+        p2_file.write_bytes(uploaded_bytes)
+        p2_digest = hashlib.sha256(uploaded_bytes).hexdigest()
+        p2_srt_key = "claim-fixture/subtitles.srt"
+        p2_srt_digest = hashlib.sha256((storage_root / p2_srt_key).read_bytes()).hexdigest()
+        p2_spec = {
+            "request": {
+                "input_key": key,
+                "dubbing_source_srt_key": p2_srt_key,
+                "dubbing_model_job_id": p2_model_job,
+            }
+        }
+        p2_asset = str(uuid.uuid4())
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+            values('{p2_task}','local','own','subtitle_ready','rust');
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values
+            (gen_random_uuid(),'{p2_task}','video_raw','{key}','{digest}',{len(input_fixture)}),
+            (gen_random_uuid(),'{p2_task}','subtitle_srt','{p2_srt_key}','{p2_srt_digest}',{(storage_root / p2_srt_key).stat().st_size}),
+            ('{p2_asset}','{p2_task}','video_dubbed','{p2_key}','{p2_digest}',{len(uploaded_bytes)});
+            insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+            values('{p2_flow}','{p2_task}',1,'dubbing','running','{{}}');
+            insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket)
+            values('{p2_job}','{p2_task}','{p2_flow}',1,'dubbing','{p2_job}','awaiting','{p2_execution}');
+            insert into vr2_render_executions(id,job_id,workflow_id,task_id,worker_id,state,
+                attempt,mode,fence_token,lease_until,render_spec,uploaded_asset_id)
+            values('{p2_execution}','{p2_job}','{p2_flow}','{p2_task}','{w}','uploading',
+                1,'dub_burn_in','{p2_fence}',now()+interval '4 minutes','{json.dumps(p2_spec)}','{p2_asset}')"""
+        )
+        p2_path = f"/render-workers/v1/executions/{p2_execution}/complete"
+        p2_body = {"fence_token": p2_fence, "output": {}}
+        p2_completed = call(p2_path, p2_body, k)
+        assert p2_completed["state"] == "completed"
+        assert sql(f"select dubbing_model_status from operation_inbox where id='{p2_job}'") == "succeeded"
+        assert sql(f"select dubbing_model_job_id::text from operation_inbox where id='{p2_job}'") == p2_model_job
+        assert sql(f"select current_stage from vr2_workflows where id='{p2_flow}'") == "publish"
+        assert call(p2_path, p2_body, k)["state"] == "completed"
 
         artifact_path = base + "executions/" + e2 + "/artifacts/input"
         headers, body = download(artifact_path, k)

@@ -56,7 +56,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/render-workers/v1/enroll", "enroll", "WorkerEnrollResponse", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/render-workers/v1/executions/{execution_id}/artifacts/{role}", "download_artifact", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/render-workers/v1/executions/{execution_id}/cancel", "execution_cancel", "ExecutionCancelRead", "implemented", "inventory_only", false},
-    {"orchestrator_api", "POST", "/render-workers/v1/executions/{execution_id}/complete", "complete", "ExecutionRead", "not_started", "inventory_only", false},
+    {"orchestrator_api", "POST", "/render-workers/v1/executions/{execution_id}/complete", "complete", "ExecutionRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/render-workers/v1/executions/{execution_id}/fail", "fail", "ExecutionRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/render-workers/v1/executions/{execution_id}/heartbeat", "execution_heartbeat", "ExecutionRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/render-workers/v1/executions/{execution_id}/logs", "execution_logs", "ExecutionRead", "implemented", "inventory_only", false},

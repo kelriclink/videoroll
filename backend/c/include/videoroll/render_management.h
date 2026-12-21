@@ -86,5 +86,9 @@ int vr_worker_wire(vr_db_pool *db,const char *action,const char *id,const char *
 int vr_worker_execution_fail(vr_db_pool *db, const char *execution_id,
                              const char *credential_hash, const char *body,
                              size_t body_length, char **response);
+int vr_worker_execution_complete(vr_db_pool *db, const char *storage_root,
+                                 const char *execution_id,
+                                 const char *credential_hash, const char *body,
+                                 size_t body_length, char **response);
 
 #endif
