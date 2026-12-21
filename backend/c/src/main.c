@@ -3,6 +3,7 @@
 #ifdef VR_HAVE_BACKEND_LIBRARIES
 #include "videoroll/db.h"
 #include "videoroll/http_server.h"
+#include "videoroll/render_recovery.h"
 #include "videoroll/youtube_sources.h"
 #endif
 
@@ -22,6 +23,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s contract-route METHOD PATH\n", program);
     (void)printf("  %s config-check\n", program);
     (void)printf("  %s api\n", program);
+    (void)printf("  %s render-tick\n", program);
     (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest\n", program);
 }
 
@@ -113,6 +115,35 @@ static const char *service_name(const char *argument) {
     return NULL;
 }
 
+static int render_tick(void) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error;
+    vr_db_pool *database = NULL;
+    size_t settled = 0U;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "configuration error: %s\n", error.message);
+        return 2;
+    }
+    /* The scan retains one result while the receipt handler uses a second connection. */
+    if (!vr_db_pool_open(config.database_url, 2U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "database error: %s\n", error.message);
+        return 1;
+    }
+    bool okay = vr_render_recovery_tick(database, config.storage_root, &settled, &error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr, "render tick error: %s\n", error.message);
+        return 1;
+    }
+    (void)printf("settled render receipts: %zu\n", settled);
+    return 0;
+#else
+    (void)fprintf(stderr, "render-tick requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
@@ -130,6 +161,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "api") == 0 && argc == 2) {
         return run_role("orchestrator_api");
+    }
+    if (strcmp(argv[1], "render-tick") == 0 && argc == 2) {
+        return render_tick();
     }
     if (strcmp(argv[1], "service") == 0 && argc == 3) {
         const char *role = service_name(argv[2]);

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/render_management.h"
+#include "render_receipt.h"
 
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
@@ -214,12 +215,15 @@ static bool failure_record_queue_error(vr_db_transaction *transaction,
     vr_error db_error;
     bool succeeded = false;
     const char *parameters[3];
-    if (!failure_normalize(error, error_length, &normalized,
-                           &normalized_length) || normalized_length == 0U ||
-        !vr_crypto_sha256((const unsigned char *)normalized,
-                          normalized_length, digest)) {
+    if (!failure_normalize(error, error_length, &normalized, &normalized_length)) {
         goto done;
     }
+    if (normalized_length == 0U) {
+        succeeded = true;
+        goto done;
+    }
+    if (!vr_crypto_sha256((const unsigned char *)normalized, normalized_length, digest))
+        goto done;
     failure_hex(digest, sizeof(digest), fingerprint);
     parameters[0] = task_id;
     parameters[1] = stage;
@@ -237,9 +241,9 @@ done:
     return succeeded;
 }
 
-static bool fail_external(vr_db_pool *database, const char *job_id,
-                          const char *execution_id, const char *error,
-                          size_t error_length, int *status) {
+bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,
+                             const char *execution_id, const char *error,
+                             size_t error_length, int *status) {
     static const char gate_sql[] =
         "SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))";
     static const char peek_sql[] =
@@ -586,8 +590,8 @@ int vr_worker_execution_fail(vr_db_pool *database, const char *execution_id,
     committed = true;
     if (!will_retry) {
         int scheduler_status = 500;
-        if (!fail_external(database, job_id, execution_id, detail_copy,
-                           detail_length, &scheduler_status)) {
+        if (!vr_render_settle_failed(database, job_id, execution_id, detail_copy,
+                                     detail_length, &scheduler_status)) {
             code = scheduler_status;
             goto done;
         }

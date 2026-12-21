@@ -3,6 +3,7 @@
 import uuid, hashlib, subprocess, json, urllib.request as u, urllib.error
 import os
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 admin = os.environ["VIDEOROLL_V2_INTERNAL_TOKEN"]
 bootstrap = os.environ["ADMIN_BOOTSTRAP_SECRET"]
@@ -148,6 +149,114 @@ def native_failure_case(worker_id, stage="render", attempt=1, mode="burn_in"):
     return task_id, flow_id, job_id, execution_id, fence
 
 
+def render_tick():
+    binary = os.environ.get(
+        "VIDEOROLL_C_TEST_BINARY",
+        str(Path(__file__).resolve().parents[1] / ".deps/cmake-build/videoroll-c"),
+    )
+    subprocess.run([binary, "render-tick"], check=True, timeout=15)
+
+
+def check_render_recovery(worker, credential, file_part, fence_part, boundary, upload_fence):
+    def upload_case():
+        task, flow, job, execution, fence = native_failure_case(worker, attempt=5)
+        endpoint = f"/render-workers/v1/executions/{execution}"
+        body = file_part + fence_part.replace(upload_fence.encode(), fence.encode(), 1)
+        asset = upload(endpoint + "/output", body, credential, boundary)
+        return task, flow, job, execution, fence, asset, endpoint
+
+    task, flow, job, execution, fence, asset, endpoint = upload_case()
+    _, _, corrupt_job, corrupt_execution, _, corrupt_asset, _ = upload_case()
+    _, _, live_job, live_execution, _, _, _ = upload_case()
+    _, orphan_flow, orphan_job, orphan_execution, _, orphan_asset, _ = upload_case()
+    _, _, spent_job, spent_execution, _ = native_failure_case(worker, attempt=5)
+    _, _, reset_job, reset_execution, _ = native_failure_case(worker, attempt=2)
+    _, _, canceled_job, canceled_execution, _ = native_failure_case(worker, attempt=5)
+    _, _, foreign_job, foreign_execution, _ = native_failure_case(worker, attempt=5)
+    _, _, failed_job, failed_execution, _ = native_failure_case(worker)
+    noop_task, noop_flow, noop_job, noop_execution, _ = native_failure_case(worker, mode="noop")
+    noop_key = f"claim-fixture/legacy-noop-{noop_task}.mp4"
+    (storage_root / noop_key).write_bytes(input_fixture)
+    corrupt_path = storage_root / corrupt_asset["storage_key"]
+    corrupt = bytearray(corrupt_path.read_bytes())
+    corrupt[-1] ^= 1
+    corrupt_path.write_bytes(corrupt)
+    sql(
+        f"""update render_executions set state='paused' where id in ('{execution}','{reset_execution}');
+        update render_executions set state='canceled' where id='{canceled_execution}';
+        update render_executions set lease_until=now()-interval '1 minute'
+        where id in ('{corrupt_execution}','{orphan_execution}','{spent_execution}','{reset_execution}',
+                     '{canceled_execution}','{foreign_execution}');
+        delete from storage_object_refs where storage_key='{orphan_asset['storage_key']}'
+        and owner_type='workflow' and owner_id='{orphan_flow}' and role='video_final';
+        update operation_inbox set external_ticket=gen_random_uuid()::text where id='{foreign_job}';
+        update render_executions set state='failed',error_message='',lease_until=null where id='{failed_execution}';
+        insert into assets(id,task_id,kind,storage_key)
+        values(gen_random_uuid(),'{noop_task}','video_final','{noop_key}');
+        update render_executions set state='completed',lease_until=null,
+        render_spec='{json.dumps({'request': {'input_key': noop_key}})}',output_json='{{}}'
+        where id='{noop_execution}'"""
+    )
+    render_tick()
+    assert sql(f"select state from render_executions where id='{execution}'") == "paused"
+    assert sql(f"select status from operation_inbox where id='{job}'") == "awaiting"
+    assert sql(f"select status from operation_inbox where id='{failed_job}'") == "failed"
+    assert sql(f"select status from operation_inbox where id='{spent_job}'") == "failed"
+    assert sql(f"select state||':'||attempt from render_executions where id='{spent_execution}'") == "failed:5"
+    assert sql(
+        f"select count(*) from workflow_events where job_id='{spent_job}' and kind='render.remote_failed'"
+    ) == "1"
+    assert sql(
+        f"select state,attempt,worker_id,lease_until from render_executions where id='{reset_execution}'"
+    ) == "queued|2||"
+    assert sql(
+        f"select state,lease_until from render_executions where id='{canceled_execution}'"
+    ) == "canceled|"
+    assert sql(f"select status from operation_inbox where id='{noop_job}'") == "succeeded"
+    assert sql(f"select current_stage from pipeline_runs where id='{noop_flow}'") == "dubbing"
+    assert sql(
+        f"select result_json->>'storage_key' from operation_inbox where id='{noop_job}'"
+    ) == noop_key
+
+    complete = {"fence_token": fence, "output_asset_id": asset["id"], "output": {}}
+    call(endpoint + "/complete", complete, credential, 409)
+    call(endpoint + "/fail", {"fence_token": fence, "error": "paused"}, credential)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(lambda _: render_tick(), range(3)))
+    render_tick()
+    assert sql(
+        f"select state,attempt,uploaded_asset_id,lease_until from render_executions where id='{execution}'"
+    ) == f"completed|5|{asset['id']}|"
+    assert sql(
+        f"""select j.result_json=e.output_json from operation_inbox j
+        join render_executions e on e.job_id=j.id where j.id='{job}' and j.status='succeeded'"""
+    ) == "t"
+    assert sql(
+        f"select count(*) from operation_inbox where workflow_id='{flow}' and stage='dubbing'"
+    ) == "1"
+    assert sql(
+        f"select count(*) from workflow_events where job_id='{job}' and kind='job.succeeded'"
+    ) == "1"
+    assert call(endpoint + "/complete", complete, credential)["state"] == "completed"
+    call(endpoint + "/complete", dict(complete, fence_token="old-fence"), credential, 409)
+    for candidate_job, candidate_execution, state in (
+        (corrupt_job, corrupt_execution, "uploading"),
+        (orphan_job, orphan_execution, "uploading"),
+        (live_job, live_execution, "uploading"),
+        (foreign_job, foreign_execution, "running"),
+        (canceled_job, canceled_execution, "canceled"),
+    ):
+        assert sql(f"select status from operation_inbox where id='{candidate_job}'") == "awaiting"
+        assert sql(f"select state from render_executions where id='{candidate_execution}'") == state
+    # Remove the live/queued fixtures from renderer selection for later cases.
+    sql(
+        f"""update render_executions set state='canceled',lease_until=null
+        where id in ('{live_execution}','{reset_execution}');
+        update operation_inbox set status='canceled' where id='{reset_job}'"""
+    )
+    print("render recovery PASS", flush=True)
+
+
 for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
     token = prefix + uuid.uuid4().hex * 2
     sql(
@@ -180,8 +289,6 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         sql(
             f"insert into vr2_workflows(id,task_id,generation,current_stage,state) values('{f}','{t}',1,'render','running');insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket) values('{j}','{t}','{f}',1,'render','{j}','awaiting','{e}');insert into vr2_render_executions(id,job_id,workflow_id,task_id,worker_id,state,lease_until,fence_token) values('{e}','{j}','{f}','{t}','{w}','running',now()+interval '1 minute','isolated-fence-1234')"
         )
-        from concurrent.futures import ThreadPoolExecutor
-
         claim = base + w + "/claim"
         req = dict(
             available_slots=1, accepted_transfer_modes=["http"], available_encoders=[]
@@ -308,11 +415,12 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values(gen_random_uuid(),'{t2}','video_raw','{key}','{digest}',{len(input_fixture)});
         insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration) values('{f2}','{t2}',1,'render','running','{{}}');
         insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket) values('{j2}','{t2}','{f2}',1,'render','{j2}','awaiting','{e2}');
-        insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec) values('{e2}','{j2}','{f2}','{t2}','queued',0,'noop','{{}}')"""
+        insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,render_spec) values('{e2}','{j2}','{f2}','{t2}','queued',0,'{{}}')"""
         )
         normal = call(claim, req, k)
         assert normal["execution"]["id"] == e2
         assert normal["render_spec"]["mode"] == "noop"
+        assert sql(f"select mode from render_executions where id='{e2}'") == "noop"
         assert normal["render_spec"]["request"]["native_profile_frozen"] is False
         assert normal["render_spec"]["request"]["input_key"] == key
         assert normal["render_spec"]["artifacts"][0]["size_bytes"] == len(
@@ -504,6 +612,8 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         assert sql(f"select dubbing_model_job_id::text from operation_inbox where id='{p2_job}'") == p2_model_job
         assert sql(f"select current_stage from vr2_workflows where id='{p2_flow}'") == "publish"
         assert call(p2_path, p2_body, k)["state"] == "completed"
+
+        check_render_recovery(w, k, file_part, fence_part, boundary, upload_fence)
 
         artifact_path = base + "executions/" + e2 + "/artifacts/input"
         headers, body = download(artifact_path, k)
@@ -790,15 +900,21 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
             "auto_publish_platforms": ["bilibili"],
             "auto_dub_p2": False,
             "render": {"burn_in": False, "soft_sub": True},
+            "subtitle_resume_plan": resume_plan,
         }
-        explicit_result = {"srt_key": explicit_srt_key, "ass_key": None}
+        explicit_result = {
+            "srt_key": explicit_srt_key,
+            "ass_key": None,
+            "subtitle_resume_plan": resume_plan,
+        }
         sql(
             f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
             values('{explicit_task}','local','own','subtitle_ready','rust');
-            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes)
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes,created_at)
             values
-                (gen_random_uuid(),'{explicit_task}','video_raw','{explicit_input_key}','{explicit_input_digest}',{len(input_fixture)}),
-                (gen_random_uuid(),'{explicit_task}','subtitle_srt','{explicit_srt_key}','{explicit_srt_digest}',{explicit_srt_path.stat().st_size});
+                (gen_random_uuid(),'{explicit_task}','video_raw','{key}','{digest}',{len(input_fixture)},now()-interval '1 minute'),
+                (gen_random_uuid(),'{explicit_task}','video_raw','{explicit_input_key}','{explicit_input_digest}',{len(input_fixture)},now()),
+                (gen_random_uuid(),'{explicit_task}','subtitle_srt','{explicit_srt_key}','{explicit_srt_digest}',{explicit_srt_path.stat().st_size},now());
             insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
             values('{explicit_flow}','{explicit_task}',1,'render','running','{json.dumps(explicit_config)}');
             insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket,result) values
@@ -811,6 +927,7 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         assert explicit_claim["execution"]["id"] == explicit_execution
         explicit_spec = explicit_claim["render_spec"]
         assert explicit_spec["mode"] == "soft_sub"
+        assert sql(f"select mode from render_executions where id='{explicit_execution}'") == "soft_sub"
         assert explicit_spec["request"]["input_key"] == explicit_input_key
         assert explicit_spec["request"]["srt_key"] == explicit_srt_key
         assert [a["role"] for a in explicit_spec["artifacts"]] == ["input", "srt"]
@@ -845,11 +962,14 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         sql(
             f"update vr2_render_executions set state='canceled',lease_until=null where id='{explicit_execution}'"
         )
+        explicit_input_path.write_bytes(input_fixture)
 
         no_receipt_task, no_receipt_flow, no_receipt_job, no_receipt_execution = [
             str(uuid.uuid4()) for _ in range(4)
         ]
-        no_receipt_config = dict(explicit_config)
+        no_receipt_config = {
+            k: v for k, v in explicit_config.items() if k != "subtitle_resume_plan"
+        }
         sql(
             f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
             values('{no_receipt_task}','local','own','subtitle_ready','rust');

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/render_management.h"
+#include "render_receipt.h"
 
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
@@ -352,11 +353,9 @@ done:
     return okay;
 }
 
-static bool completion_asset_record(vr_db_pool *database, const char *asset_id,
-                                    const char *task_id, const char *execution_id,
-                                    const char *mode, char storage_key[2048],
-                                    char sha256[65], uint64_t *asset_size,
-                                    bool require_digest) {
+bool vr_render_read_output_asset(vr_db_pool *database,
+                                 const vr_render_receipt *receipt,
+                                 bool require_digest, vr_render_asset *asset) {
     static const char query[] =
         "SELECT task_id::text,kind::text,storage_key,sha256,size_bytes::text"
         " FROM assets WHERE id=$1::uuid";
@@ -365,34 +364,31 @@ static bool completion_asset_record(vr_db_pool *database, const char *asset_id,
     bool is_null = false;
     bool okay = false;
     char size_text[32];
-    const char *kind = strcmp(mode, "dub_burn_in") == 0 ? "video_dubbed" : "video_final";
+    const char *kind = strcmp(receipt->mode, "dub_burn_in") == 0 ? "video_dubbed" : "video_final";
+    if (receipt->asset_id == NULL) return false;
     if (!vr_db_query_params(database, query, 1,
-                            (const char *const[]){asset_id}, &result, &error) ||
+                            (const char *const[]){receipt->asset_id}, &result, &error) ||
         vr_db_result_rows(result) != 1U) goto done;
     const char *owner = vr_db_result_value(result, 0U, 0U, NULL);
     const char *saved_kind = vr_db_result_value(result, 0U, 1U, NULL);
-    if (owner == NULL || strcmp(owner, task_id) != 0 || saved_kind == NULL ||
+    if (owner == NULL || strcmp(owner, receipt->task_id) != 0 || saved_kind == NULL ||
         strcmp(saved_kind, kind) != 0 ||
-        !completion_cell_copy(result, 0U, 2U, storage_key, 2048U,
+        !completion_cell_copy(result, 0U, 2U, asset->key, sizeof(asset->key),
                               false, &is_null) ||
-        !completion_key_matches(task_id, execution_id, mode, storage_key)) goto done;
+        !completion_key_matches(receipt->task_id, receipt->id,
+                                receipt->mode, asset->key)) goto done;
     if (require_digest) {
-        const char *saved_digest;
-        const char *saved_size;
         char *end = NULL;
         unsigned long long parsed;
-        if (!completion_cell_copy(result, 0U, 3U, sha256, 65U,
-                                  false, &is_null) || strlen(sha256) != 64U ||
+        if (!completion_cell_copy(result, 0U, 3U, asset->sha256, sizeof(asset->sha256),
+                                  false, &is_null) || strlen(asset->sha256) != 64U ||
             !completion_cell_copy(result, 0U, 4U, size_text, sizeof(size_text),
                                   false, &is_null)) goto done;
-        saved_digest = vr_db_result_value(result, 0U, 3U, NULL);
-        saved_size = size_text;
-        if (saved_digest == NULL || saved_size == NULL) goto done;
         errno = 0;
-        parsed = strtoull(saved_size, &end, 10);
-        if (errno != 0 || end == saved_size || *end != '\0' || parsed == 0ULL ||
+        parsed = strtoull(size_text, &end, 10);
+        if (errno != 0 || end == size_text || *end != '\0' || parsed == 0ULL ||
             parsed > (unsigned long long)INT64_MAX) goto done;
-        *asset_size = (uint64_t)parsed;
+        asset->size = (uint64_t)parsed;
     }
     okay = true;
 done:
@@ -788,6 +784,59 @@ done:
     return okay;
 }
 
+int vr_render_replay_completed(vr_db_pool *database, const char *storage_root,
+                               const vr_render_receipt *receipt) {
+    const bool noop = strcmp(receipt->mode, "noop") == 0;
+    const bool p2 = strcmp(receipt->mode, "dub_burn_in") == 0;
+    const char *asset_id = noop ? NULL : receipt->asset_id;
+    const char *key;
+    char *input_key = NULL;
+    size_t input_key_length = 0U;
+    vr_render_asset asset;
+    uint64_t file_size;
+    char file_sha[65];
+    bool owned;
+    vr_json_document *saved = NULL;
+    char *expected = NULL;
+    size_t expected_length = 0U;
+    vr_error error;
+    int status = 409;
+
+    if (noop) {
+        if (!completion_spec_input_key(receipt->render_spec, &input_key,
+                                       &input_key_length) ||
+            !completion_noop_asset_exists(database, receipt->task_id, input_key,
+                                          &owned) || !owned) goto done;
+        key = input_key;
+    } else {
+        if (!vr_render_read_output_asset(database, receipt, p2, &asset)) goto done;
+        key = asset.key;
+    }
+    if (!completion_file_info(storage_root, key, &file_size, file_sha, p2) ||
+        (p2 && (file_size != asset.size || strcmp(file_sha, asset.sha256) != 0)))
+        goto done;
+
+    status = 500;
+    if (receipt->output_json == NULL ||
+        !vr_json_parse(receipt->output_json, strlen(receipt->output_json),
+                       VR_WORKER_COMPLETE_JSON_LIMIT, &saved, &error) ||
+        !completion_receipt_json(database, receipt->id, asset_id, key, receipt->mode,
+                                 &expected, &expected_length)) goto done;
+    /* Both strings are PostgreSQL's text representation of JSONB. */
+    if (vr_json_object_has(saved, "remote_completed") &&
+        strcmp(receipt->output_json, expected) != 0) {
+        status = 409;
+        goto done;
+    }
+    (void)completion_settle_external(database, receipt->job_id, receipt->id,
+                                     expected, expected_length, &status);
+done:
+    vr_json_document_free(saved);
+    free(input_key);
+    free(expected);
+    return status;
+}
+
 static bool completion_execution_json(vr_db_pool *database,
                                       const char *execution_id,
                                       char **response,
@@ -897,14 +946,12 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
     char *input_key = NULL;
     size_t input_key_length = 0U;
     char output_key[2048];
-    char asset_sha[65];
+    vr_render_asset asset;
     char file_sha[65];
     char size_text[32];
     uint64_t file_size = 0U;
-    uint64_t asset_size = 0U;
     bool noop = false;
     bool retired = false;
-    bool noop_asset_owned = false;
     bool settled = false;
     int status = 422;
 
@@ -1005,13 +1052,22 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
         goto done;
     }
     noop = strcmp(mode, "noop") == 0;
-    if (strcmp(state, "completed") != 0) {
-        if ((strcmp(state, "running") != 0 && strcmp(state, "uploading") != 0) ||
-            !completion_fence_matches(saved_fence, fence_token, fence_length) ||
-            !lease_live) {
-            status = 409;
-            goto done;
-        }
+    vr_render_receipt receipt = {
+        execution_id, job_id, task_id, workflow_id, mode,
+        uploaded_asset_is_null ? NULL : uploaded_asset_id, render_spec, stored_output
+    };
+    if (strcmp(state, "completed") == 0) {
+        status = vr_render_replay_completed(database, storage_root, &receipt);
+        size_t response_length = 0U;
+        if (status == 200 && !completion_execution_json(database, execution_id,
+                                                       response, &response_length))
+            status = 500;
+        goto done;
+    }
+    if ((strcmp(state, "running") != 0 && strcmp(state, "uploading") != 0) ||
+        !completion_fence_matches(saved_fence, fence_token, fence_length) || !lease_live) {
+        status = 409;
+        goto done;
     }
     if (noop) {
         if (!completion_spec_input_key(render_spec, &input_key, &input_key_length) ||
@@ -1021,19 +1077,17 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
         }
         memcpy(output_key, input_key, input_key_length + 1U);
     } else {
-        if (uploaded_asset_is_null ||
-            !completion_asset_record(database, uploaded_asset_id, task_id,
-                                     execution_id, mode, output_key, asset_sha,
-                                     &asset_size,
-                                     strcmp(mode, "dub_burn_in") == 0)) {
+        if (!vr_render_read_output_asset(database, &receipt,
+                                         strcmp(mode, "dub_burn_in") == 0, &asset)) {
             status = 409;
             goto done;
         }
+        memcpy(output_key, asset.key, strlen(asset.key) + 1U);
     }
     if (strcmp(mode, "dub_burn_in") == 0) {
         if (!completion_file_info(storage_root, output_key, &file_size,
                                   file_sha, true) ||
-            strcmp(file_sha, asset_sha) != 0 || file_size != asset_size) {
+            strcmp(file_sha, asset.sha256) != 0 || file_size != asset.size) {
             status = 409;
             goto done;
         }
@@ -1046,56 +1100,6 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
     } else if (!completion_file_info(storage_root, output_key, &file_size,
                                      NULL, false)) {
         status = 409;
-        goto done;
-    }
-    if (strcmp(state, "completed") == 0) {
-        if (noop) {
-            if (!completion_noop_asset_exists(database, task_id, output_key,
-                                              &noop_asset_owned) ||
-                !noop_asset_owned) {
-                status = 409;
-                goto done;
-            }
-        }
-        if (!completion_receipt_json(database, execution_id,
-                uploaded_asset_is_null ? NULL : uploaded_asset_id,
-                output_key, mode, &receipt_json, &receipt_length)) {
-            status = 500;
-            goto done;
-        }
-        vr_json_document *saved_document = NULL;
-        if (!vr_json_parse(stored_output, stored_output_length,
-                           VR_WORKER_COMPLETE_JSON_LIMIT,
-                           &saved_document, &error)) {
-            vr_json_document_free(saved_document);
-            status = 500;
-            goto done;
-        }
-        if (vr_json_object_has(saved_document, "remote_completed")) {
-            bool same = completion_receipt_matches(saved_document, execution_id,
-                uploaded_asset_is_null ? NULL : uploaded_asset_id,
-                output_key, mode);
-            vr_json_document_free(saved_document);
-            if (!same) {
-                status = 409;
-                goto done;
-            }
-        } else {
-            vr_json_document_free(saved_document);
-        }
-        int settle_status = 500;
-        if (!completion_settle_external(database, job_id, execution_id,
-                receipt_json, receipt_length, &settle_status)) {
-            status = settle_status;
-            goto done;
-        }
-        size_t response_length = 0U;
-        if (!completion_execution_json(database, execution_id,
-                                       response, &response_length)) {
-            status = 500;
-            goto done;
-        }
-        status = 200;
         goto done;
     }
     if (!completion_receipt_json(database, execution_id,

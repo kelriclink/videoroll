@@ -76,6 +76,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/ai_usage.c
         src/services/management.c
         src/services/render_management.c
+        src/services/render_recovery.c
         src/services/settings_read.c
         src/services/settings_review.c
         src/services/settings_youtube.c
