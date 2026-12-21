@@ -294,6 +294,8 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
             available_slots=1, accepted_transfer_modes=["http"], available_encoders=[]
         )
         call(claim, req, "0" * 64, 401)
+        call(claim, dict(req, available_slots="1"), "0" * 64, 422)
+        call(claim, dict(req, accepted_transfer_modes=[1]), "0" * 64, 422)
         call(claim, dict(req, available_encoders=["a" * 81]), k, 422)
         call(claim, dict(req, available_slots=0), "0" * 64, 401)
         spec = dict(

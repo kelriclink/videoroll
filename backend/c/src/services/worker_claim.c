@@ -242,6 +242,27 @@ static bool has_control(const char *value, size_t length) {
     return false;
 }
 
+static bool claim_request_shape(const vr_json_document *request) {
+    uint64_t slots;
+    size_t count;
+    const char *value;
+    size_t length;
+    if (!vr_json_object_u64(request, "available_slots", &slots) ||
+        !vr_json_object_array_size(request, "accepted_transfer_modes", &count)) return false;
+    for (size_t i = 0U; i < count; ++i) {
+        if (!vr_json_object_array_string(request, "accepted_transfer_modes", i,
+                                         &value, &length)) return false;
+    }
+    if (!vr_json_object_array_size(request, "available_encoders", &count)) return false;
+    for (size_t i = 0U; i < count; ++i) {
+        if (!vr_json_object_array_string(request, "available_encoders", i,
+                                         &value, &length)) return false;
+    }
+    (void)slots;
+    (void)length;
+    return true;
+}
+
 static int check_request(const vr_json_document *request) {
     uint64_t slots;
     size_t count;
@@ -908,6 +929,10 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
     if (!vr_json_root_is_object(request)) {
         vr_json_document_free(request);
         return 422;
+    }
+    if (!claim_request_shape(request)) {
+        code = 422;
+        goto done;
     }
     if (authorization == NULL || strncmp(authorization, "Bearer ", 7U) != 0 ||
         strlen(authorization + 7U) != 64U) { code = 401; goto done; }
