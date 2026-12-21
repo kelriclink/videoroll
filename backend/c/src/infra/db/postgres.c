@@ -210,8 +210,13 @@ static bool execute_query(PGconn *connection, const char *sql, int parameter_cou
     }
     status = PQresultStatus(query_result);
     if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK) {
+        const char *sqlstate = PQresultErrorField(query_result, PG_DIAG_SQLSTATE);
+        const vr_error_code error_code =
+            sqlstate != NULL && strcmp(sqlstate, "55P03") == 0
+                ? VR_ERROR_LOCK_BUSY
+                : VR_ERROR_INTERNAL;
         PQclear(query_result);
-        vr_error_set(error, VR_ERROR_INTERNAL, "PostgreSQL rejected a parameterized query");
+        vr_error_set(error, error_code, "PostgreSQL rejected a parameterized query");
         return false;
     }
     *result = query_result;

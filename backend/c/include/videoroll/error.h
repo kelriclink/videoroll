@@ -12,7 +12,8 @@ typedef enum {
     VR_ERROR_NOT_FOUND,
     VR_ERROR_INTERNAL,
     VR_ERROR_CONFLICT,
-    VR_ERROR_UNAVAILABLE
+    VR_ERROR_UNAVAILABLE,
+    VR_ERROR_LOCK_BUSY
 } vr_error_code;
 
 typedef struct {

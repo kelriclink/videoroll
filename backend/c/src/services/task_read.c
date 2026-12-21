@@ -4,6 +4,7 @@
 
 #include "videoroll/json.h"
 #include "videoroll/storage.h"
+#include "videoroll/task_publish_reconcile.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,6 +110,135 @@ static bool query_one_json(vr_db_pool *database, const char *sql, int parameter_
     copied = copy_result_json(result, 0U, 0U, payload, error);
     vr_db_result_free(result);
     return copied;
+}
+
+static bool valid_task_id_text(const char *value, size_t length) {
+    size_t index;
+    if (value == NULL || length != 36U) return false;
+    for (index = 0U; index < length; ++index) {
+        const char byte = value[index];
+        if (index == 8U || index == 13U || index == 18U || index == 23U) {
+            if (byte != '-') return false;
+        } else if (!((byte >= '0' && byte <= '9') ||
+                     (byte >= 'a' && byte <= 'f') ||
+                     (byte >= 'A' && byte <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool task_ids_from_payload(const vr_json_payload *payload,
+                                  char ids[][37], const char *id_values[],
+                                  size_t *count, vr_error *error) {
+    vr_json_document *document = NULL;
+    size_t item_count = 0U;
+    size_t index;
+    if (payload == NULL || payload->data == NULL || ids == NULL || id_values == NULL ||
+        count == NULL || !vr_json_parse(payload->data, payload->length,
+                                        4U * 1024U * 1024U, &document, error)) {
+        return false;
+    }
+    if (!vr_json_array_size(document, &item_count) ||
+        item_count > VR_TASK_PUBLISH_RECONCILE_LIMIT) {
+        vr_json_document_free(document);
+        vr_error_set(error, VR_ERROR_INTERNAL, "task list has an invalid reconciliation page");
+        return false;
+    }
+    for (index = 0U; index < item_count; ++index) {
+        const char *id = NULL;
+        size_t id_length = 0U;
+        if (!vr_json_array_object_string(document, index, "id", &id, &id_length) ||
+            !valid_task_id_text(id, id_length)) {
+            vr_json_document_free(document);
+            vr_error_set(error, VR_ERROR_INTERNAL, "task list returned an invalid task identifier");
+            return false;
+        }
+        memcpy(ids[index], id, 36U);
+        ids[index][36] = '\0';
+        id_values[index] = ids[index];
+    }
+    *count = item_count;
+    vr_json_document_free(document);
+    return true;
+}
+
+static bool format_task_id_array(const char *const ids[], const bool selected[],
+                                 size_t count, char *output, size_t capacity,
+                                 size_t *selected_count) {
+    size_t cursor = 0U;
+    size_t index;
+    size_t emitted = 0U;
+    if (ids == NULL || selected == NULL || output == NULL || selected_count == NULL ||
+        count > VR_TASK_PUBLISH_RECONCILE_LIMIT || capacity < 3U) return false;
+    output[cursor++] = '{';
+    for (index = 0U; index < count; ++index) {
+        if (!selected[index]) continue;
+        if (!valid_task_id_text(ids[index], strlen(ids[index])) || cursor + 38U > capacity) {
+            return false;
+        }
+        if (emitted > 0U) output[cursor++] = ',';
+        memcpy(output + cursor, ids[index], 36U);
+        cursor += 36U;
+        ++emitted;
+    }
+    output[cursor++] = '}';
+    output[cursor] = '\0';
+    *selected_count = emitted;
+    return true;
+}
+
+static bool refresh_reconciled_task_payload(vr_db_pool *database,
+                                            const char *const ids[], size_t count,
+                                            const bool repaired[], const char *status,
+                                            vr_json_payload *payload, vr_error *error) {
+    char sql[4096];
+    char selected_array[VR_TASK_PUBLISH_RECONCILE_LIMIT * 37U + 2U];
+    char repaired_array[VR_TASK_PUBLISH_RECONCILE_LIMIT * 37U + 2U];
+    const char *parameters[3];
+    size_t repaired_count = 0U;
+    size_t all_count = 0U;
+    bool not_found = false;
+    int length;
+    vr_json_payload refreshed = {0};
+
+    /* Serialize the selected page without changing its order. */
+    {
+        bool all[VR_TASK_PUBLISH_RECONCILE_LIMIT];
+        size_t index;
+        for (index = 0U; index < count; ++index) all[index] = true;
+        if (!format_task_id_array(ids, all, count, selected_array,
+                                  sizeof(selected_array), &all_count) ||
+            all_count != count ||
+            !format_task_id_array(ids, repaired, count, repaired_array,
+                                  sizeof(repaired_array), &repaired_count)) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "task ID array serialization failed");
+            return false;
+        }
+    }
+    if (repaired_count == 0U) return true;
+    length = snprintf(sql, sizeof(sql),
+        "WITH requested AS (SELECT r.id,r.ordinality FROM unnest($1::uuid[])"
+        " WITH ORDINALITY AS r(id,ordinality))"
+        " SELECT COALESCE(json_agg(to_jsonb(task) ORDER BY requested.ordinality),"
+        " '[]'::json)::text FROM requested"
+        " JOIN LATERAL (%s WHERE t.id=requested.id) AS task ON TRUE"
+        " WHERE $2::text IS NULL OR requested.id <> ALL($3::uuid[]) OR task.status=$2",
+        task_view);
+    if (length < 0 || (size_t)length >= sizeof(sql)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "reconciled task query exceeds its limit");
+        return false;
+    }
+    parameters[0] = selected_array;
+    parameters[1] = status;
+    parameters[2] = repaired_array;
+    if (!query_one_json(database, sql, 3, parameters, false,
+                        &refreshed, &not_found, error)) {
+        return false;
+    }
+    vr_json_payload_clear(payload);
+    *payload = refreshed;
+    return true;
 }
 
 static bool unicode_space(unsigned int codepoint) {
@@ -309,7 +439,13 @@ vr_task_read_status vr_task_list_json(vr_db_pool *database, const char *storage_
     char sql[4096];
     char limit_text[32];
     const char *parameters[2];
+    char task_ids[VR_TASK_PUBLISH_RECONCILE_LIMIT][37];
+    const char *task_id_values[VR_TASK_PUBLISH_RECONCILE_LIMIT];
+    bool repaired[VR_TASK_PUBLISH_RECONCILE_LIMIT] = {false};
+    size_t task_count = 0U;
     bool not_found = false;
+    bool any_repaired = false;
+    size_t index;
     int length;
 
     if (database == NULL || storage_root == NULL || payload == NULL || limit < 1 || limit > 500 ||
@@ -338,6 +474,22 @@ vr_task_read_status vr_task_list_json(vr_db_pool *database, const char *storage_
                         payload, &not_found, error)) {
         return VR_TASK_READ_ERROR;
     }
+    if (!task_ids_from_payload(payload, task_ids, task_id_values,
+                               &task_count, error) ||
+        !vr_task_publish_reconcile(database, task_id_values, task_count,
+                                   repaired, task_count, error)) {
+        vr_json_payload_clear(payload);
+        return VR_TASK_READ_ERROR;
+    }
+    for (index = 0U; index < task_count; ++index) {
+        any_repaired = any_repaired || repaired[index];
+    }
+    if (any_repaired &&
+        !refresh_reconciled_task_payload(database, task_id_values, task_count,
+                                         repaired, status, payload, error)) {
+        vr_json_payload_clear(payload);
+        return VR_TASK_READ_ERROR;
+    }
     if (!enrich_task_payload(storage_root, payload, error)) {
         vr_json_payload_clear(payload);
         return VR_TASK_READ_ERROR;
@@ -351,6 +503,8 @@ vr_task_read_status vr_task_get_json(vr_db_pool *database, const char *storage_r
                                      vr_json_payload *payload, vr_error *error) {
     char sql[4096];
     const char *parameters[1];
+    const char *task_ids[1];
+    bool repaired[1] = {false};
     bool not_found = false;
     int length;
     if (database == NULL || storage_root == NULL || task_id == NULL || payload == NULL) {
@@ -358,6 +512,10 @@ vr_task_read_status vr_task_get_json(vr_db_pool *database, const char *storage_r
         return VR_TASK_READ_ERROR;
     }
     memset(payload, 0, sizeof(*payload));
+    task_ids[0] = task_id;
+    if (!vr_task_publish_reconcile(database, task_ids, 1U, repaired, 1U, error)) {
+        return VR_TASK_READ_ERROR;
+    }
     length = snprintf(sql, sizeof(sql), "SELECT row_to_json(task)::text FROM (%s"
                       " WHERE t.id=$1::uuid) AS task", task_view);
     if (length < 0 || (size_t)length >= sizeof(sql)) {

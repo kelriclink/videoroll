@@ -10,30 +10,36 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 65 | 7 | 60 |
+| `orchestrator_api` | 132 | 67 | 5 | 60 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **77** | **8** | **132** |
+| **合计** | **217** | **79** | **6** | **132** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近一次变更集中在 YouTube 元数据读取和投稿元数据、审核及草稿生成。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
+### 本次迁移记录：任务读取时投稿状态协调
+
+- 已完整对照 `rust/src/legacy_contracts.rs` 中 `V1Task`、任务视图、状态校验、标题回填、`list_tasks`、`get_task`、`read_visible_task`；完整读取 `rust/src/publish_legacy_reconcile.rs` 和 `rust/src/task_ownership.rs` 的 blockers 查询，并检查 `rust/tests/legacy_publish_reconcile_isolated.py`、相关 schema bootstrap 与迁移 SQL。
+- C 在 `src/services/task_publish_reconcile.c` 实现只读触发的保守补偿：只处理本次分页或详情中的任务，只在独立发布回执已确认且所有权、活动任务、账本和锁围栏允许时把任务状态改为 `published`；`SKIP LOCKED`/`NOWAIT` 冲突安全跳过，不重放发布任务、operation 或 outbox 账本。`src/services/task_read.c` 在修复后按原分页顺序刷新原页，状态筛选只移除被修复后不再匹配的项，不补取下一页。
+- 改动集中在 `src/services/task_publish_reconcile.c`、`include/videoroll/task_publish_reconcile.h`、`src/services/task_read.c`、`src/infra/db/postgres.c`、`include/videoroll/error.h` 和 CMake 源文件清单；仅复用现有 libpq/项目接口，没有新增第三方依赖，也没有改 schema 或配置格式。
+- 已通过 `cmake --build backend/c/.deps/cmake-build --target videoroll-c -j2`。隔离 PostgreSQL 用例 `python3 backend/c/tests/task_publish_reconcile.py` 通过，覆盖列表/详情补偿、分页和状态筛选、回执与所有权围栏、并发冲突以及不重放发布/账本。该用例不是完整的 Rust↔C 请求响应差分验收，因此两条路由的 `contract_status` 仍为 `inventory_only`；真实平台投稿副作用也不在本用例范围内。
+
 ## 迁移顺序
 
-### 0. 先收尾 8 条部分实现路由
+### 0. 收尾剩余 6 条部分实现路由
 
 优先把已经开始的路径做完整，避免在不完整的任务/租约状态上继续叠加功能：
 
-- `GET /tasks` 和 `GET /tasks/{task_id}`：补齐读取时的独立投稿状态协调，保留 Rust 的筛选、分页顺序、字段及并发保护。
 - `POST /tasks/{task_id}/actions/subtitle`、`subtitle_resume`、`subtitle_retranslate` 以及 `POST /subtitle/jobs`：补完剩余 admission 分支和服务角色行为；明确现有 Rust 字幕执行器仍负责哪些执行阶段。
 - `POST /render-workers/v1/{worker_id}/claim`：完成 claim 的全部工作类型、租约/fence 与请求响应边界。
 - `POST /render-management/executions/{execution_id}/requeue`：补齐历史 P2 持久化恢复工作。
 
-这些路由目前分别标为 partial；完成代码后仍需逐项差分测试，才能更新为 `contract_verified`。
+任务列表和详情的读取时投稿状态协调已迁移并登记为 `implemented`。上面剩余路由完成代码后仍需逐项差分测试，才能更新为 `contract_verified`。
 
 ### 1. 恢复任务创建、状态控制和动作 admission
 
@@ -114,4 +120,4 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 ## 下一步
 
-从 `GET /tasks` 与 `GET /tasks/{task_id}` 的投稿状态协调开始，先完整阅读 Rust 读取函数、其调用的 publish reconciliation、相关 SQL/schema 和测试，再补 C 行为与隔离数据库差分。随后关闭其余 6 条 partial 路由，再进入任务创建及状态控制。
+先收尾剩余 6 条 partial 路由：从字幕 admission/action 的剩余分支开始，对照 Rust handler、执行器边界和相关 PostgreSQL/文件行为；随后完成 Worker claim 与历史 P2 requeue。每项都按既定要求完整阅读相关 Rust 调用链后再迁移和隔离验证，然后进入任务创建及状态控制。

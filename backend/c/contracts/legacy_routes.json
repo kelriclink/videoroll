@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "source_path": "rust/docs/LEGACY_ROUTE_CATALOG.json",
-  "source_revision": "510cf7d",
+  "source_revision": "5e2c5b6",
   "source_sha256": "17bbd921be3c22a756d1b96a55ecf91c8f9e757bca4fbac75c38d3d016d3f8a6",
   "note": "Route inventory only; service_native_adapter snapshots the Rust internal service allow-list and is not a C implementation or parity signoff.",
   "routes": [
@@ -1210,7 +1210,7 @@
       "handler": "list_tasks",
       "operation_id": null,
       "response_model": "list[TaskRead]",
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1275,7 +1275,7 @@
       "handler": "get_task",
       "operation_id": null,
       "response_model": "TaskRead",
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

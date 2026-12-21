@@ -84,6 +84,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/publish_meta.c
         src/services/publish_draft.c
         src/services/publish_review.c
+        src/services/task_publish_reconcile.c
         src/services/task_read.c
         src/services/subtitle_jobs.c
         src/services/subtitle_request.c
