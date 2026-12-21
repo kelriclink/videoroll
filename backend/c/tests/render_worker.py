@@ -130,6 +130,19 @@ sql(
     "version=app_settings.version+1,updated_at=now()"
 )
 
+# This integration test is run against a disposable database that may be reused.
+# Retire existing fixture executions so the global claim queue cannot hand
+# them to a worker created by this invocation.
+sql(
+    "update vr2_render_executions e set state='canceled',worker_id=null,"
+    "lease_until=null,updated_at=now() from vr2_jobs j,vr2_workflows w,tasks t "
+    "where e.job_id=j.id and e.workflow_id=w.id and e.task_id=t.id "
+    "and j.workflow_id=w.id and j.task_id=t.id and j.operation_key=j.id::text "
+    "and w.state='running' and t.runtime_owner='rust' "
+    "and t.source_type::text='local' and t.source_license::text='own' "
+    "and e.state in ('queued','running','uploading')"
+)
+
 
 def native_failure_case(worker_id, stage="render", attempt=1, mode="burn_in"):
     task_id, flow_id, job_id, execution_id = [str(uuid.uuid4()) for _ in range(4)]
