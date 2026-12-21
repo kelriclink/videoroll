@@ -6,12 +6,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define VR_STORAGE_KEY_LIMIT 1024U
+
+static atomic_uint_fast64_t storage_temp_sequence = ATOMIC_VAR_INIT(1U);
 
 static bool storage_component_is_symlink(int directory, const char *name) {
     struct stat status;
@@ -287,4 +291,132 @@ bool vr_storage_read_file(const char *storage_root, const char *storage_key,
     *contents = buffer;
     *contents_length = offset;
     return true;
+}
+
+bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
+                             const char *contents, size_t contents_length,
+                             vr_error *error) {
+    char path[VR_STORAGE_KEY_LIMIT + 1U];
+    char temporary[96] = {0};
+    size_t key_length;
+    size_t cursor = 0U;
+    size_t written = 0U;
+    unsigned int attempt;
+    int directory = -1;
+    int descriptor = -1;
+    bool okay = false;
+    bool temporary_created = false;
+    if (storage_root == NULL || storage_root[0] == '\0' || storage_key == NULL ||
+        (contents_length != 0U && contents == NULL)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage write arguments");
+        return false;
+    }
+    key_length = strlen(storage_key);
+    if (!vr_storage_key_valid(storage_key, key_length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
+        return false;
+    }
+    memcpy(path, storage_key, key_length + 1U);
+    directory = open(storage_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "storage root is unavailable");
+        return false;
+    }
+    while (cursor < key_length) {
+        size_t end = cursor;
+        int next;
+        while (end < key_length && path[end] != '/') ++end;
+        if (end == key_length) break;
+        path[end] = '\0';
+        next = openat(directory, path + cursor,
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (next < 0 && errno == ENOENT) {
+            if (mkdirat(directory, path + cursor, S_IRWXU) != 0 && errno != EEXIST) {
+                vr_error_set(error, VR_ERROR_INTERNAL, "metadata directory is unavailable");
+                goto done;
+            }
+            next = openat(directory, path + cursor,
+                          O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        }
+        if (next < 0) {
+            const int cause = errno;
+            const bool symlink = (cause == ELOOP || cause == ENOTDIR) &&
+                storage_component_is_symlink(directory, path + cursor);
+            vr_error_set(error, symlink ? VR_ERROR_INVALID_ARGUMENT : VR_ERROR_INTERNAL,
+                         symlink ? "symbolic link in storage path" :
+                                   "metadata directory is unavailable");
+            goto done;
+        }
+        close(directory);
+        directory = next;
+        cursor = end + 1U;
+    }
+    {
+        struct stat existing;
+        if (fstatat(directory, path + cursor, &existing, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISLNK(existing.st_mode)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "symbolic link in storage path");
+            goto done;
+        }
+    }
+    for (attempt = 0U; attempt < 32U; ++attempt) {
+        const uint64_t sequence = atomic_fetch_add_explicit(&storage_temp_sequence, 1U,
+                                                             memory_order_relaxed);
+        const int length = snprintf(temporary, sizeof(temporary),
+                                    ".vr-write-%ld-%llu", (long)getpid(),
+                                    (unsigned long long)sequence);
+        if (length < 0 || (size_t)length >= sizeof(temporary)) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "metadata temporary filename failed");
+            goto done;
+        }
+        descriptor = openat(directory, temporary,
+                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                            S_IRUSR | S_IWUSR);
+        if (descriptor >= 0) {
+            temporary_created = true;
+            break;
+        }
+        if (errno != EEXIST) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "metadata temporary file unavailable");
+            goto done;
+        }
+    }
+    if (descriptor < 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "metadata temporary file collision");
+        goto done;
+    }
+    while (written < contents_length) {
+        const ssize_t amount = write(descriptor, contents + written,
+                                     contents_length - written);
+        if (amount > 0) {
+            written += (size_t)amount;
+        } else if (amount < 0 && errno == EINTR) {
+            continue;
+        } else {
+            vr_error_set(error, VR_ERROR_INTERNAL, "metadata snapshot write failed");
+            goto done;
+        }
+    }
+    if (fsync(descriptor) != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "metadata snapshot sync failed");
+        goto done;
+    }
+    if (close(descriptor) != 0) {
+        descriptor = -1;
+        vr_error_set(error, VR_ERROR_INTERNAL, "metadata snapshot close failed");
+        goto done;
+    }
+    descriptor = -1;
+    if (renameat(directory, temporary, directory, path + cursor) != 0 || fsync(directory) != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "metadata snapshot replace failed");
+        goto done;
+    }
+    okay = true;
+    vr_error_clear(error);
+done:
+    if (descriptor >= 0) (void)close(descriptor);
+    if (!okay && temporary_created && directory >= 0)
+        (void)unlinkat(directory, temporary, 0);
+    if (directory >= 0) (void)close(directory);
+    return okay;
 }

@@ -81,6 +81,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/settings_review.c
         src/services/settings_youtube.c
         src/services/settings_write.c
+        src/services/publish_meta.c
         src/services/task_read.c
         src/services/subtitle_jobs.c
         src/services/subtitle_request.c

@@ -15,6 +15,7 @@
 #include "videoroll/settings_review.h"
 #include "videoroll/settings_youtube.h"
 #include "videoroll/settings_write.h"
+#include "videoroll/publish_meta.h"
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/task_read.h"
 #include "videoroll/youtube_meta.h"
@@ -624,6 +625,42 @@ static int get_task_publish_meta(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, body);
     }
     return respond_task_read(wsi, session, result, &payload);
+}
+
+static int put_task_publish_meta(struct lws *wsi, vr_http_session *session,
+                                 const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char *response = NULL;
+    vr_error error;
+    int status;
+    vr_error_clear(&error);
+    if (!task_uuid_from_path(path, "/publish_meta", task_id)) {
+        status = 400;
+        vr_error_set(&error, VR_ERROR_INVALID_ARGUMENT, "invalid UUID");
+    } else {
+        status = vr_publish_meta_save(context->database, context->config->storage_root,
+                                      task_id, session->request_body,
+                                      session->request_body_length, &response, &error);
+    }
+    if (status != 200) {
+        char detail[320];
+        const char *prefix = status == 400 ? "invalid input: " :
+                             status == 404 ? "resource not found: " :
+                             status == 409 ? "conflict: " : "";
+        const char *message = status == 400 || status == 404 || status == 409
+            ? error.message : "internal server error";
+        const int length = snprintf(detail, sizeof(detail), "%s%s", prefix,
+                                     message == NULL ? "internal server error" : message);
+        if (length < 0 || (size_t)length >= sizeof(detail))
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        return queue_render_management_detail(wsi, session, (unsigned int)status, detail);
+    }
+    {
+        const int result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+        free(response);
+        return result;
+    }
 }
 
 static bool cleanup_flag_enabled(const char *name) {
@@ -2809,6 +2846,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_task_publish_meta") == 0) {
         return get_task_publish_meta(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "PUT") == 0 &&
+        strcmp(route->handler, "put_task_publish_meta") == 0) {
+        return put_task_publish_meta(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_storage_settings") == 0) {

@@ -20,5 +20,9 @@ int vr_storage_open_file(const char *storage_root, const char *storage_key,
 bool vr_storage_file_sha256(const char *storage_root, const char *storage_key,
                             char hex_digest[65], uint64_t *file_size,
                             vr_error *error);
+/* Atomically replaces a regular file below the configured root. */
+bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
+                             const char *contents, size_t contents_length,
+                             vr_error *error);
 
 #endif

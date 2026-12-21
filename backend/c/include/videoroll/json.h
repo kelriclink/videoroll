@@ -101,5 +101,11 @@ bool vr_json_object_remove(vr_json_document *document, const char *key,
                            vr_error *error);
 bool vr_json_write(const vr_json_document *document, char **output,
                    size_t *output_length, vr_error *error);
+bool vr_json_write_pretty(const vr_json_document *document, char **output,
+                          size_t *output_length, vr_error *error);
+/* Serializes recursively with lexicographically sorted object keys. */
+bool vr_json_write_canonical(const vr_json_document *document, size_t max_bytes,
+                             char **output, size_t *output_length,
+                             vr_error *error);
 
 #endif
