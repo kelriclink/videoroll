@@ -17,6 +17,7 @@
 #include "videoroll/settings_write.h"
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/task_read.h"
+#include "videoroll/youtube_meta.h"
 #include "videoroll/trusted_proxy.h"
 #include "videoroll/youtube_home_scan.h"
 #include "videoroll/youtube_sources.h"
@@ -72,6 +73,10 @@ typedef struct {
 
 static int queue_response(struct lws *wsi, vr_http_session *session,
                           unsigned int status, const char *json_body);
+static int queue_render_management_detail(struct lws *wsi,
+                                          vr_http_session *session,
+                                          unsigned int status,
+                                          const char *detail);
 
 static volatile sig_atomic_t vr_stop_requested;
 
@@ -376,6 +381,50 @@ static int get_task(struct lws *wsi, vr_http_session *session,
     result = vr_task_get_json(context->database, context->config->storage_root,
                               id, &payload, &error);
     return respond_task_read(wsi, session, result, &payload);
+}
+
+static int get_task_youtube_metadata(struct lws *wsi, vr_http_session *session,
+                                     const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char *response = NULL;
+    vr_error error;
+    vr_error_clear(&error);
+    if (!task_uuid_from_path(path, "/youtube_meta", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    int status = vr_task_youtube_metadata(context->database,
+        context->config->storage_root, task_id, &response, &error);
+    if (status != 200) {
+        const char *message = status == 500 ? "internal server error" : error.message;
+        return queue_render_management_detail(wsi, session, (unsigned int)status, message);
+    }
+    int queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return queued;
+}
+
+static int get_task_youtube_download_progress(struct lws *wsi,
+                                              vr_http_session *session,
+                                              const vr_http_context *context,
+                                              const char *path) {
+    char task_id[37];
+    char *response = NULL;
+    vr_error error;
+    vr_error_clear(&error);
+    if (!task_uuid_from_path(path, "/youtube_download_progress", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    int status = vr_task_youtube_download_progress(context->database,
+        context->config->storage_root, task_id, &response, &error);
+    if (status != 200) {
+        const char *message = status == 500 ? "internal server error" : error.message;
+        return queue_render_management_detail(wsi, session, (unsigned int)status, message);
+    }
+    int queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return queued;
 }
 
 static int list_task_assets(struct lws *wsi, vr_http_session *session,
@@ -2694,6 +2743,14 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_task") == 0) {
         return get_task(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_cached_youtube_meta") == 0) {
+        return get_task_youtube_metadata(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_youtube_download_progress") == 0) {
+        return get_task_youtube_download_progress(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "list_task_assets") == 0) {

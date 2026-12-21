@@ -741,6 +741,28 @@ bool vr_json_object_set_i64(vr_json_document *document, const char *key,
     return true;
 }
 
+bool vr_json_object_set_u64(vr_json_document *document, const char *key,
+                            uint64_t value, vr_error *error) {
+    yyjson_mut_val *root;
+    yyjson_mut_val *key_value;
+    yyjson_mut_val *integer_value;
+    if (key == NULL || (root = mutable_root(document, error)) == NULL ||
+        !yyjson_mut_is_obj(root)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON object field");
+        return false;
+    }
+    key_value = yyjson_mut_strcpy(document->mutable_document, key);
+    integer_value = yyjson_mut_uint(document->mutable_document, value);
+    if (key_value == NULL || integer_value == NULL ||
+        !yyjson_mut_obj_put(root, key_value, integer_value)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
 bool vr_json_object_set_null(vr_json_document *document, const char *key,
                              vr_error *error) {
     yyjson_mut_val *root;

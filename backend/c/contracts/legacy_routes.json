@@ -1782,7 +1782,7 @@
       "handler": "get_youtube_download_progress",
       "operation_id": null,
       "response_model": "YouTubeDownloadProgressRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1795,7 +1795,7 @@
       "handler": "get_cached_youtube_meta",
       "operation_id": null,
       "response_model": "YouTubeMetaRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

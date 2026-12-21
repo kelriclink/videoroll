@@ -84,6 +84,8 @@ bool vr_json_object_set_bool(vr_json_document *document, const char *key,
                              bool value, vr_error *error);
 bool vr_json_object_set_i64(vr_json_document *document, const char *key,
                             int64_t value, vr_error *error);
+bool vr_json_object_set_u64(vr_json_document *document, const char *key,
+                            uint64_t value, vr_error *error);
 bool vr_json_object_set_null(vr_json_document *document, const char *key,
                              vr_error *error);
 bool vr_json_object_copy_value(vr_json_document *document, const char *key,
