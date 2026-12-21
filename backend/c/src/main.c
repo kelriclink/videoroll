@@ -3,6 +3,7 @@
 #ifdef VR_HAVE_BACKEND_LIBRARIES
 #include "videoroll/db.h"
 #include "videoroll/http_server.h"
+#include "videoroll/historical_p2_render.h"
 #include "videoroll/render_recovery.h"
 #include "videoroll/youtube_sources.h"
 #endif
@@ -24,6 +25,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s config-check\n", program);
     (void)printf("  %s api\n", program);
     (void)printf("  %s render-tick\n", program);
+    (void)printf("  %s historical-p2-tick\n", program);
     (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest\n", program);
 }
 
@@ -144,6 +146,36 @@ static int render_tick(void) {
 #endif
 }
 
+static int historical_p2_tick(void) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error;
+    vr_db_pool *database = NULL;
+    bool processed = false;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "configuration error: %s\n", error.message);
+        return 2;
+    }
+    /* The encoder renews its lease through a second pool connection. */
+    if (!vr_db_pool_open(config.database_url, 2U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "database error: %s\n", error.message);
+        return 1;
+    }
+    bool okay = vr_historical_p2_render_tick(database, config.storage_root,
+        config.ffmpeg_binary, config.ffprobe_binary, &processed, &error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr, "historical P2 tick error: %s\n", error.message);
+        return 1;
+    }
+    (void)printf("historical P2 operation processed: %s\n", processed ? "yes" : "no");
+    return 0;
+#else
+    (void)fprintf(stderr, "historical-p2-tick requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
@@ -164,6 +196,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "render-tick") == 0 && argc == 2) {
         return render_tick();
+    }
+    if (strcmp(argv[1], "historical-p2-tick") == 0 && argc == 2) {
+        return historical_p2_tick();
     }
     if (strcmp(argv[1], "service") == 0 && argc == 3) {
         const char *role = service_name(argv[2]);

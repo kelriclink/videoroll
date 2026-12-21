@@ -1,6 +1,7 @@
 #include "videoroll/render_management.h"
 
 #include "videoroll/crypto.h"
+#include "videoroll/historical_p2_render.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 
@@ -982,10 +983,10 @@ static const char executions_query[] =
     "SELECT COALESCE(jsonb_agg(" VR_EXEC_PAYLOAD
     " || CASE WHEN $5::boolean THEN jsonb_build_object("
     " 'runtime_engine',r.runtime_engine,"
-    " 'control_supported',r.native_control_safe,"
+    " 'control_supported',(r.native_control_safe OR ($6::boolean AND r.historical_p2_candidate)),"
     " 'cancel_supported',r.native_control_safe,"
-    " 'requeue_supported',(r.native_control_safe AND r.native_requeue_safe"
-    "       AND r.attempt<5))"
+    " 'requeue_supported',((r.native_control_safe AND r.native_requeue_safe"
+    "       AND r.attempt<5) OR ($6::boolean AND r.historical_p2_candidate)))"
     " || CASE WHEN $6::boolean THEN"
     "       jsonb_build_object('historical_recovery_status',r.historical_recovery_status)"
     "       ELSE '{}'::jsonb END"
@@ -1002,10 +1003,10 @@ static const char execution_detail_query[] =
     "SELECT (" VR_EXEC_PAYLOAD
     " || CASE WHEN $5::boolean THEN jsonb_build_object("
     " 'runtime_engine',r.runtime_engine,"
-    " 'control_supported',r.native_control_safe,"
+    " 'control_supported',(r.native_control_safe OR ($6::boolean AND r.historical_p2_candidate)),"
     " 'cancel_supported',r.native_control_safe,"
-    " 'requeue_supported',(r.native_control_safe AND r.native_requeue_safe"
-    "       AND r.attempt<5))"
+    " 'requeue_supported',((r.native_control_safe AND r.native_requeue_safe"
+    "       AND r.attempt<5) OR ($6::boolean AND r.historical_p2_candidate)))"
     " || CASE WHEN $6::boolean THEN"
     "       jsonb_build_object('historical_recovery_status',r.historical_recovery_status)"
     "       ELSE '{}'::jsonb END"
@@ -1442,10 +1443,18 @@ static bool native_execution_action(vr_db_pool *database,
                              false, &is_null, error)) goto done;
     if (strcmp(engine, "python") == 0) {
         const char *detail = "historical render executions are read-only";
+        if (requeue && historical_p2) {
+            vr_db_result_free(result);
+            result = NULL;
+            vr_db_transaction_rollback(transaction);
+            transaction = NULL;
+            if (!vr_historical_p2_enqueue(database, execution_id, reason, error)) goto done;
+            succeeded = vr_render_management_execution_json(database, execution_id,
+                true, true, json, json_length, error);
+            goto done;
+        }
         if (requeue) {
-            detail = historical_p2
-                ? "historical P2 recovery worker is not migrated to C"
-                : "historical P2 recovery requires native-only management after legacy drain";
+            detail = "historical P2 recovery requires native-only management after legacy drain";
         }
         vr_error_set(error, VR_ERROR_CONFLICT, "%s", detail);
         goto done;
