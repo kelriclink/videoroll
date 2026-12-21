@@ -319,8 +319,39 @@ call_action(pending, {"indices": [999]}, expected=400)
 call({**selective, "artifacts": {"source_segments_key": f"v2/sub/{pending}/foreign/segments.json"}},
      expected=400)
 assert sql(f"select count(*) from vr2_workflows where task_id='{pending}'") == "2"
-call({**pending_request, "after_render": {"publish": True, "payload": {"platforms": ["bilibili"]}}},
-     expected=501)
+call({**pending_request, "after_render": {"publish": True, "publish_payload": {
+    "platforms": ["bilibili", "bilibili"]}}}, expected=400)
+call({**pending_request, "after_render": {"publish": True, "publish_payload": {
+    "platforms": ["bilibili"], "unexpected": True}}}, expected=400)
+call({**pending_request, "after_render": {"publish": True, "publish_payload": {
+    "platforms": ["bilibili"], "meta": {"title": ""}}}}, expected=400)
+
+explicit_task, explicit_raw, explicit_request = seed()
+explicit_meta = {"title": "After render fixture", "typeid": 1,
+                 "tags": ["fixture"], "copyright": 1}
+explicit_publish = {
+    "platforms": ["bilibili"], "meta": explicit_meta,
+    "platform_options": {"bilibili": {"typeid_mode": "meta"}},
+}
+explicit_receipt = call({**explicit_request, "after_render": {
+    "publish": True, "publish_payload": explicit_publish,
+}})
+explicit_flow = workflow(explicit_task)
+explicit_config = explicit_flow["config"]
+assert explicit_config["after_render_publish"]["platforms"] == ["bilibili"]
+assert explicit_config["after_render_publish"]["meta"] == explicit_meta
+assert explicit_config["after_render_input"] == {
+    "key": explicit_raw, "sha256": hashlib.sha256(b"fixture media bytes").hexdigest(),
+}
+assert explicit_config["auto_publish"] is True
+assert explicit_config["auto_publish_platforms"] == ["bilibili"]
+assert explicit_config["auto_dub_p2"] is False
+assert explicit_receipt["status"] == "queued"
+assert sql(f"select count(*) from publish_batches where task_id='{explicit_task}'") == "0"
+assert sql(f"select count(*) from publish_jobs where task_id='{explicit_task}'") == "0"
+assert call({**explicit_request, "after_render": {
+    "publish": True, "publish_payload": explicit_publish,
+}}) == explicit_receipt
 call_action(str(uuid.uuid4()), {"indices": [1]}, expected=404)
 no_raw_task = str(uuid.uuid4())
 sql(f"insert into tasks(id,source_type,source_license,runtime_owner,status) "
@@ -428,6 +459,7 @@ call_task_action(manual_task, "subtitle", {
     **manual_body, "translate_glossary": {"PCB-board": "甲", "pcb board": "乙"}
 }, expected=400)
 call_task_action(manual_task, "subtitle", {**manual_body, "auto_publish": True}, expected=400)
+call_task_action(manual_task, "subtitle", {**manual_body, "resume": None}, expected=400)
 manual_no_raw = str(uuid.uuid4())
 sql(f"insert into tasks(id,source_type,source_license,runtime_owner,status) "
     f"values('{manual_no_raw}','local','own','rust','downloaded')")

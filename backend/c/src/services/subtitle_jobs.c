@@ -15,6 +15,15 @@
 #include <unicode/utf16.h>
 #include <unicode/utf8.h>
 
+static bool native_mixed_publish_enabled(void) {
+    const char *outbox = getenv("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY");
+    const char *mixed = getenv("VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH");
+    const char *sau = getenv("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH");
+    return outbox != NULL && strcmp(outbox, "true") == 0 &&
+           mixed != NULL && strcmp(mixed, "true") == 0 &&
+           sau != NULL && strcmp(sau, "true") == 0;
+}
+
 static bool reply(const vr_db_result *row, size_t column, char **json, vr_error *error) {
     size_t length;
     const char *value = vr_db_result_value(row, 0U, column, &length);
@@ -307,6 +316,13 @@ static bool validate_manual_action(const vr_json_document *document, vr_error *e
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "subtitle action must be an object");
         return false;
     }
+    vr_json_value resume_node = vr_json_object_get_value(document, root, "resume");
+    bool resume_value;
+    if (resume_node != NULL && !vr_json_value_is_bool(document, resume_node, &resume_value)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid subtitle job field types or limits");
+        return false;
+    }
     static const char *const string_fields[] = {
         "ass_style", "video_codec", "video_preset", "asr_engine", "asr_language",
         "asr_model", "translate_provider", "translate_model_provider_id",
@@ -460,8 +476,7 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " COALESCE(lower(trim(origin_kind)) IN ('auto_youtube','youtube_home_scan','youtube_task_restart'),false)"
         " OR COALESCE(lower(trim(split_part(created_by,';',1)))"
         " IN ('auto_youtube','youtube_home_scan','youtube_task_restart'),false)"
-        " FROM tasks t WHERE t.id=$1::uuid AND (runtime_owner='rust' OR"
-        " EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id)) FOR UPDATE OF t";
+        " FROM tasks t WHERE t.id=$1::uuid FOR UPDATE OF t";
     static const char legacy_sql[] =
         "SELECT jsonb_build_object('job_id',id,'status',status::text)::text"
         " FROM subtitle_jobs WHERE task_id=$1::uuid AND status::text IN ('queued','running')"
@@ -493,7 +508,12 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " || CASE WHEN NOT $1::boolean THEN"
         " '{\"auto_publish\":false,\"auto_publish_platforms\":[],\"auto_dub_p2\":false}'::jsonb ELSE '{}'::jsonb END"
         " || CASE WHEN $5::jsonb IS NOT NULL THEN jsonb_build_object('subtitle_resume_plan',$5::jsonb)"
-        " ELSE '{}'::jsonb END)::text";
+        " ELSE '{}'::jsonb END||COALESCE($6::jsonb,'{}'::jsonb))::text";
+    static const char explicit_after_render_sql[] =
+        "SELECT jsonb_build_object('after_render_publish',$1::jsonb,"
+        " 'after_render_input',jsonb_build_object('key',$2::text,'sha256',$3::text),"
+        " 'auto_publish',true,'auto_publish_platforms',($1::jsonb)->'platforms',"
+        " 'auto_dub_p2',false)::text";
     static const char resume_action_sql[] =
         "SELECT (jsonb_build_object('auto_publish',false,'auto_publish_platforms','[]'::jsonb)||"
         " CASE WHEN $1::jsonb IS NOT NULL THEN jsonb_build_object('subtitle_resume_plan',$1::jsonb,"
@@ -552,8 +572,9 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     vr_subtitle_request request = {0};
     vr_db_transaction *tx = NULL;
     vr_db_result *row = NULL, *config = NULL;
-    char *plan = NULL, *selective_overrides = NULL;
+    char *plan = NULL, *selective_overrides = NULL, *after_render_overrides = NULL;
     char flow_id[37];
+    char raw_sha[65];
     int code = 500;
     *response = NULL;
     if (!vr_subtitle_read_request(body, length, &request, error)) goto done;
@@ -597,14 +618,40 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     }
     if (request.selective &&
         !selective_indices_are_integers(request.document, request.selective_indices, error)) goto done;
-    if (request.explicit_publish) {
-        code = 501;
-        vr_error_set(error, VR_ERROR_UNAVAILABLE, "explicit after_render publishing is not migrated to C");
-        goto done;
-    }
     if (request.selective &&
         !vr_subtitle_retranslate_prepare(tx, root, &request, &selective_overrides, error)) goto done;
-    if (request.after_render && !request.automatic) {
+    if (request.explicit_publish) {
+        const char *after_parameters[3];
+        size_t after_length;
+        const char *after_json;
+        if (!native_mixed_publish_enabled()) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "explicit after_render requires native-only publication batch mode");
+            goto done;
+        }
+        if (request.automatic) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "explicit after_render payload requires runtime_profile=false");
+            goto done;
+        }
+        if (!vr_subtitle_asset_digest(tx, root, request.task_id, "video_raw",
+                                      request.raw_key, raw_sha, error)) goto done;
+        after_parameters[0] = request.after_render_publish_json;
+        after_parameters[1] = request.raw_key;
+        after_parameters[2] = raw_sha;
+        if (!vr_db_transaction_query(tx, explicit_after_render_sql, 3,
+                                     after_parameters, &config, error)) goto done;
+        after_json = vr_db_result_value(config, 0U, 0U, &after_length);
+        if (after_json == NULL || (after_render_overrides = malloc(after_length + 1U)) == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "unable to serialize after_render subtitle settings");
+            goto done;
+        }
+        memcpy(after_render_overrides, after_json, after_length + 1U);
+        vr_db_result_free(config);
+        config = NULL;
+    }
+    if (request.after_render && !request.automatic && !request.explicit_publish) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "after_render runtime profile requires automatic subtitle execution");
         goto done;
     }
@@ -638,9 +685,9 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         overrides = vr_db_result_value(config, 0U, 0U, NULL);
         if (overrides == NULL) goto done;
     } else {
-        if (!vr_db_transaction_query(tx, configuration_sql, 5, (const char *const[]){
+        if (!vr_db_transaction_query(tx, configuration_sql, 6, (const char *const[]){
                 request.automatic ? "true" : "false", request.resume ? "true" : "false",
-                request.subtitle, request.render, plan}, &config, error)) goto done;
+                request.subtitle, request.render, plan, after_render_overrides}, &config, error)) goto done;
         overrides = vr_db_result_value(config, 0U, 0U, NULL);
         if (overrides == NULL) goto done;
     }
@@ -727,6 +774,7 @@ done:
     if (tx != NULL) vr_db_transaction_rollback(tx);
     free(plan);
     free(selective_overrides);
+    free(after_render_overrides);
     vr_subtitle_request_free(&request);
     if (code != 200) {
         free(*response);

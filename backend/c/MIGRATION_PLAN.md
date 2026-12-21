@@ -29,6 +29,13 @@
 - 改动集中在 `src/services/task_publish_reconcile.c`、`include/videoroll/task_publish_reconcile.h`、`src/services/task_read.c`、`src/infra/db/postgres.c`、`include/videoroll/error.h` 和 CMake 源文件清单；仅复用现有 libpq/项目接口，没有新增第三方依赖，也没有改 schema 或配置格式。
 - 已通过 `cmake --build backend/c/.deps/cmake-build --target videoroll-c -j2`。隔离 PostgreSQL 用例 `python3 backend/c/tests/task_publish_reconcile.py` 通过，覆盖列表/详情补偿、分页和状态筛选、回执与所有权围栏、并发冲突以及不重放发布/账本。该用例不是完整的 Rust↔C 请求响应差分验收，因此两条路由的 `contract_status` 仍为 `inventory_only`；真实平台投稿副作用也不在本用例范围内。
 
+### 本次迁移记录：字幕 job 显式 after_render admission
+
+- 改动前完整对照了 `rust/src/subtitle_jobs_create_v1.rs` 的请求解析、profile 推断、任务锁和创建/复用顺序；`rust/src/subtitle_resume_v1.rs`、`subtitle_retranslate_v1.rs`；`rust/src/task_manual.rs` 的 `SubtitleAction`、`subtitle_config`、`manual_subtitle`、`resume_subtitle`；`rust/src/scheduler.rs::restart_at_inner`；以及 `rust/src/social_publish.rs::{validate_after_render,mixed_enabled,explicit_input,explicit_render_inputs,explicit_after_render}`、`rust/src/sau_publish_native_v1.rs::normalize_meta`、`rust/src/publish_meta.rs::normalized`。同时检查了相关 C admission/数据库代码和既有 `backend/c/tests/subtitle_jobs.py`。
+- C 的 `subtitle_request.c` 现在逐项校验显式目标、账号 UUID、平台 metadata/options、Bilibili metadata 与 SAU title/tag，并拒绝 review bypass、forced retry、fresh batch、P2 parts 和未请求平台配置；`subtitle_jobs.c` 要求 native-only outbox、mixed publish、native SAU 三个开关精确为 `true`，读取并校验当前 raw video 后把 key/SHA-256、发布 payload、`auto_publish` 和平台列表写入已有 workflow configuration。Python 活跃 subtitle job 检查仍先于 raw asset 和 C ownership 检查。手动 action 的 `resume: null` 也改为与 Rust bool 字段一致地拒绝。
+- 业务逻辑使用现有 C JSON、libpq、存储和 ICU 接口，没有新增依赖、schema 或配置格式。`backend/c/src/services/publish_meta.c` 提供不写库的 metadata validator；`subtitle_resume.c` 暴露同一 asset SHA 校验供 admission 复用。执行器仍由 Rust subtitle/render worker 处理，所以 `/subtitle/jobs` 继续标为 `partial`，没有提前更新路由状态。
+- `cmake --build backend/c/.deps/cmake-build --target videoroll-c -j2` 通过。隔离 PostgreSQL（测试基表加 `rust/migrations/*.sql`）下 `python3 backend/c/tests/subtitle_jobs.py` 通过，覆盖 API/subtitle-service 认证、普通及自动 profile、Python active-job 复用、resume digest、selective retranslation、manual action、显式 after_render 配置与 replay；并确认 admission 未写 `publish_batches` 或 `publish_jobs`。这不是 Rust↔C 完整差分，也没有启动 subtitle executor 或真实 Bilibili/SAU 外部发布，契约状态继续为 `inventory_only`。
+
 ## 迁移顺序
 
 ### 0. 收尾剩余 6 条部分实现路由

@@ -15,9 +15,9 @@ static bool conflict(vr_error *error, const char *message) {
     return false;
 }
 
-static bool artifact_digest(vr_db_transaction *tx, const char *root,
-                             const char *task, const char *kind, const char *key,
-                             char digest[65], vr_error *error) {
+bool vr_subtitle_asset_digest(vr_db_transaction *tx, const char *root,
+                              const char *task, const char *kind, const char *key,
+                              char digest[65], vr_error *error) {
     static const char sql[] =
         "SELECT sha256,size_bytes::text FROM assets WHERE task_id=$1::uuid"
         " AND kind::text=$2 AND storage_key=$3 ORDER BY created_at DESC,id DESC LIMIT 1";
@@ -184,8 +184,8 @@ bool vr_subtitle_resume_prepare(vr_db_transaction *tx, const char *root,
         conflict(error, "source artifact missing");
         goto done;
     }
-    if (!artifact_digest(tx, root, request->task_id, "video_raw", request->raw_key, video_sha, error) ||
-        !artifact_digest(tx, root, request->task_id, "segments_json", source, source_sha, error) ||
+    if (!vr_subtitle_asset_digest(tx, root, request->task_id, "video_raw", request->raw_key, video_sha, error) ||
+        !vr_subtitle_asset_digest(tx, root, request->task_id, "segments_json", source, source_sha, error) ||
         !snapshot(root, request->task_id, source, "segments", actual, error)) goto done;
     if (strcmp(source_sha, actual) != 0) {
         conflict(error, "source snapshot changed");

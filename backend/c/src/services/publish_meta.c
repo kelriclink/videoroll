@@ -535,6 +535,59 @@ done:
     return okay;
 }
 
+bool vr_publish_meta_normalize_json(const char *body, size_t body_length,
+                                    char **normalized, vr_error *error) {
+    vr_json_document *document = NULL;
+    char *canonical = NULL;
+    char *pretty = NULL;
+    char *compact = NULL;
+    size_t canonical_length = 0U;
+    size_t pretty_length = 0U;
+    size_t compact_length = 0U;
+    bool okay = false;
+    if (normalized != NULL) *normalized = NULL;
+    if (error == NULL) return false;
+    if (body == NULL || normalized == NULL || body_length > VR_PUBLISH_META_INPUT_LIMIT) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid publish metadata request");
+        return false;
+    }
+    vr_error_clear(error);
+    if (!vr_json_parse(body, body_length, VR_PUBLISH_META_INPUT_LIMIT, &document, error) ||
+        !vr_json_root_is_object(document) ||
+        !vr_json_write_canonical(document, VR_PUBLISH_META_INPUT_LIMIT,
+                                 &canonical, &canonical_length, error)) {
+        if (error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "publish_meta must be a JSON object");
+        goto done;
+    }
+    if (canonical_length > VR_PUBLISH_META_MAX_BYTES) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "publish_meta exceeds 64KiB");
+        goto done;
+    }
+    vr_json_document_free(document);
+    document = NULL;
+    if (!vr_json_parse(canonical, canonical_length, VR_PUBLISH_META_MAX_BYTES,
+                       &document, error) || !vr_json_root_is_object(document) ||
+        !validate_keys_and_duplicates(document, error) ||
+        !normalize_meta(document, &compact, &compact_length,
+                        &pretty, &pretty_length, error)) {
+        goto done;
+    }
+    if (pretty_length > VR_PUBLISH_META_MAX_BYTES) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "publish metadata exceeds read budget");
+        goto done;
+    }
+    *normalized = compact;
+    compact = NULL;
+    okay = true;
+done:
+    vr_json_document_free(document);
+    free(canonical);
+    free(pretty);
+    free(compact);
+    return okay;
+}
+
 static int error_status(const vr_error *error) {
     if (error == NULL) return 500;
     if (error->code == VR_ERROR_INVALID_ARGUMENT) return 400;
