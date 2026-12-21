@@ -85,6 +85,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_jobs.c
         src/services/subtitle_request.c
         src/services/subtitle_resume.c
+        src/services/subtitle_retranslate.c
         src/services/worker_claim.c
         src/services/worker_completion.c
         src/services/worker_failure.c

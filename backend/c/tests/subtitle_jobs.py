@@ -48,6 +48,23 @@ def call(body=None, *, job=None, expected=200, service=False, auth=True):
         return value
 
 
+def call_action(task, body, *, expected=200):
+    req = Request(
+        f"http://127.0.0.1:18080/api/v1/tasks/{task}/actions/subtitle_retranslate",
+        data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json",
+                 "x-videoroll-v2-internal-token": token},
+    )
+    try:
+        response = urlopen(req, timeout=12)
+    except HTTPError as error:
+        response = error
+    with response:
+        value = json.load(response)
+        assert response.status == expected, (response.status, expected, value)
+        return value
+
+
 def asset(task, kind, key, content):
     path = root / key
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,8 +206,131 @@ call(protected_request, expected=409)
 assert workflow(protected)["generation"] == 1
 
 pending, _, pending_request = seed()
-call({**pending_request, "selective_retranslate": {"indices": [1]}}, expected=501)
+raw_key = pending_request["input"]["key"]
+source_flow, source_job = str(uuid.uuid4()), str(uuid.uuid4())
+segments_key = f"v2/sub/{pending}/{source_job}/segments.json"
+srt_key = f"v2/sub/{pending}/{source_job}/subtitle.srt"
+snapshot = {
+    "source": [{"start_ms": 100, "end_ms": 900, "text": "one"},
+               {"start_ms": 1000, "end_ms": 1800, "text": "two"},
+               {"start_ms": 2000, "end_ms": 2900, "text": "three"}],
+    "translated": [{"start_ms": 100, "end_ms": 900, "text": "旧译 one"},
+                   {"start_ms": 1000, "end_ms": 1800, "text": "旧译 two"},
+                   {"start_ms": 2000, "end_ms": 2900, "text": "旧译 three"}],
+    "translation": True,
+}
+source_config = {
+    "subtitle": {"translate_enabled": True, "translate_provider": "openai",
+                 "translate_model_provider_id": "legacy",
+                 "translate_model_id": "legacy-test-model", "target_lang": "zh"},
+    "render": {"burn_in": True, "video_codec": "h264"},
+    "auto_publish": False, "auto_publish_platforms": [],
+}
+snapshot_bytes = json.dumps(snapshot, ensure_ascii=False).encode()
+asset(pending, "segments_json", segments_key, snapshot_bytes)
+asset(pending, "subtitle_srt", srt_key,
+      b"1\n00:00:00,100 --> 00:00:00,900\nold one\n\n")
+source_config_sql = json.dumps(source_config, ensure_ascii=False).replace("'", "''")
+sql(f"""insert into vr2_workflows(id,task_id,generation,state,current_stage,configuration)
+  values('{source_flow}','{pending}',1,'succeeded','cleanup','{source_config_sql}'::jsonb);
+  insert into vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state)
+  values('{source_job}','{source_flow}','{pending}','subtitle',1,'fixture:{source_job}','succeeded')""")
+catalog = {"providers": [{"id": "fixture", "base_url": "http://127.0.0.1:18082/v1",
+                          "models": [{"id": "legacy-test-model"}],
+                          "api_key_enc": "dbplain:v1:selective-test-key"}]}
+profile = {"translate_enabled": True, "translate_provider": "openai",
+           "translate_model_provider_id": "fixture", "translate_model_id": "legacy-test-model",
+           "auto_publish": False}
+for key, value in (("subtitle.model_providers", catalog), ("subtitle.auto_profile", profile)):
+    encoded = json.dumps(value, ensure_ascii=False).replace("'", "''")
+    sql(f"insert into app_settings(key,value_json,version) values('{key}','{encoded}'::jsonb,1) "
+        "on conflict(key) do update set value_json=excluded.value_json")
+selective = {"task_id": pending, "input": {"key": raw_key}, "resume": True,
+             "runtime_profile": False, "output_prefix": f"sub/{pending}/",
+             "selective_retranslate": {"indices": [1, 3],
+                                       "base_translated_segments_key": segments_key},
+             "artifacts": {"source_segments_key": segments_key,
+                           "final_subtitle_segments_key": segments_key}}
+selected = call_action(pending, {"indices": [3, 1, 3]})
+assert selected["status"] == "queued"
+selective_flow = workflow(pending)
+assert selective_flow["generation"] == 2
+selective_config = selective_flow["config"]
+assert selective_config["selective_retranslate"] == {
+    "indices": [1, 3], "base_segments_key": segments_key,
+    "base_sha256": hashlib.sha256(snapshot_bytes).hexdigest(), "source_job_id": source_job,
+}
+assert selective_config["subtitle"]["translate_enabled"] is True
+assert selective_config["subtitle"]["translate_model_provider_id"] == "legacy"
+assert selective_config["subtitle"]["translate_provider"] == "openai"
+assert selective_config["render"] == source_config["render"]
+assert selective_config["standalone_subtitle_runtime_profile"] is False
+assert selective_config["auto_publish"] is False
+assert selective_config["auto_publish_platforms"] == []
+assert call(selective) == selected
+with ThreadPoolExecutor(max_workers=4) as pool:
+    replays = list(pool.map(lambda _: call_action(pending, {"indices": [1, 3]}), range(4)))
+assert all(replay == selected for replay in replays), replays
+call_action(pending, {"indices": [2]}, expected=409)
+call_action(pending, {"indices": [999]}, expected=400)
+call({**selective, "artifacts": {"source_segments_key": f"v2/sub/{pending}/foreign/segments.json"}},
+     expected=400)
+assert sql(f"select count(*) from vr2_workflows where task_id='{pending}'") == "2"
 call({**pending_request, "after_render": {"publish": True, "payload": {"platforms": ["bilibili"]}}},
      expected=501)
-assert sql(f"select count(*) from vr2_workflows where task_id='{pending}'") == "0"
+call_action(str(uuid.uuid4()), {"indices": [1]}, expected=404)
+no_raw_task = str(uuid.uuid4())
+sql(f"insert into tasks(id,source_type,source_license,runtime_owner,status) "
+    f"values('{no_raw_task}','local','own','rust','downloaded')")
+call_action(no_raw_task, {"indices": [1]}, expected=409)
+assert sql(f"select count(*) from vr2_workflows where task_id='{no_raw_task}'") == "0"
+
+invalid_snapshot_task, _, _ = seed()
+invalid_flow, invalid_job = str(uuid.uuid4()), str(uuid.uuid4())
+invalid_segments = f"v2/sub/{invalid_snapshot_task}/{invalid_job}/segments.json"
+invalid_srt = f"v2/sub/{invalid_snapshot_task}/{invalid_job}/subtitle.srt"
+bad_snapshot = {"source": [{"start_ms": 0, "end_ms": 1000, "text": "source"}],
+                "translated": [{"start_ms": 0, "end_ms": 1000, "text": "translation"}],
+                "translation": False}
+asset(invalid_snapshot_task, "segments_json", invalid_segments,
+      json.dumps(bad_snapshot).encode())
+asset(invalid_snapshot_task, "subtitle_srt", invalid_srt, b"1\n00:00:00,000 --> 00:00:01,000\ntranslation\n")
+invalid_config = {"subtitle": {"translate_provider": "mock"}, "render": {"video_codec": "h264"}}
+invalid_config_sql = json.dumps(invalid_config).replace("'", "''")
+sql(f"""insert into vr2_workflows(id,task_id,generation,state,current_stage,configuration)
+  values('{invalid_flow}','{invalid_snapshot_task}',1,'succeeded','cleanup','{invalid_config_sql}'::jsonb);
+  insert into vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state)
+  values('{invalid_job}','{invalid_flow}','{invalid_snapshot_task}','subtitle',1,'fixture:{invalid_job}','succeeded')""")
+call_action(invalid_snapshot_task, {"indices": [1]}, expected=409)
+assert sql(f"select count(*) from vr2_workflows where task_id='{invalid_snapshot_task}'") == "1"
+valid_snapshot = {**bad_snapshot, "translation": True}
+(root / invalid_segments).write_text(json.dumps(valid_snapshot), encoding="utf-8")
+sql(f"update vr2_workflows set configuration=configuration||'{{\"subtitle\":{{\"translate_provider\":\"mock\"}}}}'::jsonb where id='{invalid_flow}'")
+call_action(invalid_snapshot_task, {"indices": [1]}, expected=409)
+assert sql(f"select count(*) from vr2_workflows where task_id='{invalid_snapshot_task}'") == "1"
+sql(f"update vr2_workflows set configuration=jsonb_set(configuration,'{{subtitle,translate_provider}}', '\"index_translate\"'::jsonb) where id='{invalid_flow}'")
+index_selected = call_action(invalid_snapshot_task, {"indices": [1]})
+assert index_selected["status"] == "queued"
+assert workflow(invalid_snapshot_task)["config"]["subtitle"]["translate_provider"] == "index_translate"
+
+oversized_task, _, _ = seed()
+oversized_flow, oversized_job = str(uuid.uuid4()), str(uuid.uuid4())
+oversized_key = f"v2/sub/{oversized_task}/{oversized_job}/segments.json"
+asset(oversized_task, "segments_json", oversized_key, b" " * (8 * 1024 * 1024 + 1))
+sql(f"""insert into vr2_workflows(id,task_id,generation,state,current_stage,configuration)
+  values('{oversized_flow}','{oversized_task}',1,'succeeded','cleanup','{{}}'::jsonb);
+  insert into vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state)
+  values('{oversized_job}','{oversized_flow}','{oversized_task}','subtitle',1,'fixture:{oversized_job}','succeeded')""")
+call_action(oversized_task, {"indices": [1]}, expected=400)
+
+missing_task, _, _ = seed()
+missing_flow, missing_job = str(uuid.uuid4()), str(uuid.uuid4())
+missing_key = f"v2/sub/{missing_task}/{missing_job}/segments.json"
+sql(f"""insert into assets(id,task_id,kind,storage_key,size_bytes)
+  values(gen_random_uuid(),'{missing_task}','segments_json','{missing_key}',0);
+  insert into vr2_workflows(id,task_id,generation,state,current_stage,configuration)
+  values('{missing_flow}','{missing_task}',1,'succeeded','cleanup','{{}}'::jsonb);
+  insert into vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state)
+  values('{missing_job}','{missing_flow}','{missing_task}','subtitle',1,'fixture:{missing_job}','succeeded')""")
+call_action(missing_task, {"indices": [1]}, expected=500)
 print("subtitle jobs PASS", flush=True)

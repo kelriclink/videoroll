@@ -77,8 +77,26 @@ static int error_status(const vr_error *error) {
     }
 }
 
-int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *body,
-                           size_t length, char **response, vr_error *error) {
+static bool selective_indices_are_integers(const vr_json_document *document,
+                                           vr_json_value values, vr_error *error) {
+    if (!vr_json_value_is_array(document, values)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "selective indices must be integers");
+        return false;
+    }
+    size_t count = vr_json_value_size(document, values);
+    for (size_t i = 0U; i < count; ++i) {
+        int64_t index;
+        if (!vr_json_value_i64(document, vr_json_array_get_value(document, values, i), &index)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "selective indices must be integers");
+            return false;
+        }
+    }
+    return true;
+}
+
+static int subtitle_job_create(vr_db_pool *database, const char *root, const char *body,
+                               size_t length, bool selective_action,
+                               char **response, vr_error *error) {
     static const char task_sql[] =
         "SELECT lower(t.status::text),t.runtime_owner,"
         " COALESCE(lower(trim(origin_kind)) IN ('auto_youtube','youtube_home_scan','youtube_task_restart'),false)"
@@ -93,6 +111,8 @@ int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *b
     static const char raw_sql[] =
         "SELECT storage_key FROM assets WHERE task_id=$1::uuid AND kind='video_raw'"
         " ORDER BY created_at DESC,id DESC LIMIT 1";
+    static const char has_raw_sql[] =
+        "SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='video_raw'::asset_kind)";
     static const char guard_sql[] =
         "SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='subtitle_srt')"
         " AND NOT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
@@ -133,11 +153,18 @@ int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *b
         " COALESCE((SELECT configuration FROM previous),'{}'::jsonb) AS config),"
         " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
         " SELECT gen_random_uuid(),$1::uuid,generation,'running','subtitle',"
-        " (config-ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
+        " ((config-(CASE WHEN $3::boolean THEN ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
+        " 'after_render_publish','after_render_input','legacy_auto_runtime_profile','selective_retranslate',"
+        " 'subtitle_resume_plan','auto_publish','auto_publish_platforms','auto_dub_p2','dubbing','publish',"
+        " 'auto_publish_dubbing_job_id','p1_first','parallel_echo','parallel_youdub','post_publish_p2',"
+        " 'post_publish_auto_append']::text[] ELSE ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
         " 'after_render_publish','after_render_input','legacy_auto_runtime_profile','subtitle','render',"
         " 'selective_retranslate','subtitle_resume_plan','auto_publish','auto_publish_platforms','auto_dub_p2',"
         " 'dubbing','publish','auto_publish_dubbing_job_id','p1_first','parallel_echo','parallel_youdub',"
-        " 'post_publish_p2','post_publish_auto_append'])||$2::jsonb FROM base RETURNING id,generation),"
+        " 'post_publish_p2','post_publish_auto_append']::text[] END))||CASE WHEN $3::boolean THEN"
+        " (($2::jsonb-'subtitle')||jsonb_build_object('subtitle',"
+        " COALESCE(config->'subtitle','{}'::jsonb)||COALESCE(($2::jsonb)->'subtitle','{}'::jsonb)))"
+        " ELSE $2::jsonb END) FROM base RETURNING id,generation),"
         " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
         " request_json,max_attempts,runtime_engine) SELECT gen_random_uuid(),id,$1::uuid,'subtitle',"
         " generation,'vr2:'||id::text||':subtitle:'||generation::text,'{}'::jsonb,5,'rust-v2'"
@@ -152,7 +179,7 @@ int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *b
     vr_subtitle_request request = {0};
     vr_db_transaction *tx = NULL;
     vr_db_result *row = NULL, *config = NULL;
-    char *plan = NULL;
+    char *plan = NULL, *selective_overrides = NULL;
     char flow_id[37];
     int code = 500;
     *response = NULL;
@@ -176,34 +203,40 @@ int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *b
     vr_db_result_free(row);
     row = NULL;
     if (!vr_db_transaction_query(tx, legacy_sql, 1, task, &row, error)) goto done;
-    if (vr_db_result_rows(row) == 1U) {
+    if (vr_db_result_rows(row) == 1U && !selective_action) {
         if (reply(row, 0U, response, error)) code = 200;
         goto done;
     }
     vr_db_result_free(row);
     row = NULL;
-    if (!vr_db_transaction_query(tx, raw_sql, 1, task, &row, error)) goto done;
-    const char *latest = vr_db_result_value(row, 0U, 0U, NULL);
-    if (latest == NULL || strcmp(latest, request.raw_key) != 0) {
-        vr_error_set(error, VR_ERROR_CONFLICT, "requested input.key is not the task's current raw video asset");
-        goto done;
+    if (!selective_action) {
+        if (!vr_db_transaction_query(tx, raw_sql, 1, task, &row, error)) goto done;
+        const char *latest = vr_db_result_value(row, 0U, 0U, NULL);
+        if (latest == NULL || strcmp(latest, request.raw_key) != 0) {
+            vr_error_set(error, VR_ERROR_CONFLICT, "requested input.key is not the task's current raw video asset");
+            goto done;
+        }
+        vr_db_result_free(row);
+        row = NULL;
+        if (!verify_original(tx, root, &request, error)) goto done;
     }
-    vr_db_result_free(row);
-    row = NULL;
-    if (!verify_original(tx, root, &request, error)) goto done;
-    if (request.selective || request.explicit_publish) {
+    if (request.selective &&
+        !selective_indices_are_integers(request.document, request.selective_indices, error)) goto done;
+    if (request.explicit_publish) {
         code = 501;
-        vr_error_set(error, VR_ERROR_UNAVAILABLE, "%s is not migrated to C",
-                     request.selective ? "selective retranslation" : "explicit after_render publishing");
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "explicit after_render publishing is not migrated to C");
         goto done;
     }
+    if (request.selective &&
+        !vr_subtitle_retranslate_prepare(tx, root, &request, &selective_overrides, error)) goto done;
     if (request.after_render && !request.automatic) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "after_render runtime profile requires automatic subtitle execution");
         goto done;
     }
-    if (!vr_subtitle_resume_prepare(tx, root, &request, &plan, error) ||
+    if ((!request.selective && !vr_subtitle_resume_prepare(tx, root, &request, &plan, error)) ||
         !vr_db_transaction_query(tx, guard_sql, 1, task, &row, error)) goto done;
-    if (plan == NULL && strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") == 0) {
+    if (!request.selective && plan == NULL &&
+        strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") == 0) {
         vr_error_set(error, VR_ERROR_CONFLICT, "existing subtitles cannot be silently reused as a new V1 subtitle job");
         goto done;
     }
@@ -218,12 +251,17 @@ int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *b
     }
     vr_db_result_free(row);
     row = NULL;
-    if (!vr_db_transaction_query(tx, configuration_sql, 5, (const char *const[]){
-            request.automatic ? "true" : "false", request.resume ? "true" : "false",
-            request.subtitle, request.render, plan}, &config, error)) goto done;
-    size_t config_length;
-    const char *overrides = vr_db_result_value(config, 0U, 0U, &config_length);
-    if (overrides == NULL) goto done;
+    const char *overrides = NULL;
+    if (request.selective) {
+        overrides = selective_overrides;
+    } else {
+        if (!vr_db_transaction_query(tx, configuration_sql, 5, (const char *const[]){
+                request.automatic ? "true" : "false", request.resume ? "true" : "false",
+                request.subtitle, request.render, plan}, &config, error)) goto done;
+        overrides = vr_db_result_value(config, 0U, 0U, NULL);
+        if (overrides == NULL) goto done;
+    }
+    size_t config_length = strlen(overrides);
     if (config_length > VR_SUBTITLE_OVERRIDES_LIMIT) {
         vr_json_document *document = NULL;
         char *compact = NULL;
@@ -277,7 +315,21 @@ int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *b
                          "subtitle result is uncertain; do not reschedule" : "native subtitle stage is not schedulable");
             goto done;
         }
-    } else if (!vr_db_transaction_query(tx, insert_sql, 2, parameters, &row, error)) goto done;
+    } else {
+        if (selective_action) {
+            if (!vr_db_transaction_query(tx, has_raw_sql, 1, task, &row, error)) goto done;
+            if (strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") != 0) {
+                vr_error_set(error, VR_ERROR_CONFLICT,
+                             "stage subtitle requires an existing V2 video_raw asset");
+                goto done;
+            }
+            vr_db_result_free(row);
+            row = NULL;
+        }
+        if (!vr_db_transaction_query(tx, insert_sql, 3,
+                (const char *const[]){request.task_id, overrides,
+                                      request.selective ? "true" : "false"}, &row, error)) goto done;
+    }
     if (!reply(row, existing ? 1U : 0U, response, error)) goto done;
     bool committed = vr_db_transaction_commit(tx, error);
     tx = NULL;
@@ -287,6 +339,7 @@ done:
     vr_db_result_free(config);
     if (tx != NULL) vr_db_transaction_rollback(tx);
     free(plan);
+    free(selective_overrides);
     vr_subtitle_request_free(&request);
     if (code != 200) {
         free(*response);
@@ -294,6 +347,62 @@ done:
         if (code == 500) code = error_status(error);
     }
     return code;
+}
+
+int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *body,
+                           size_t length, char **response, vr_error *error) {
+    return subtitle_job_create(database, root, body, length, false, response, error);
+}
+
+int vr_subtitle_retranslate_action(vr_db_pool *database, const char *root,
+                                   const char *task_id, const char *body,
+                                   size_t length, char **response, vr_error *error) {
+    static const char request_sql[] =
+        "SELECT jsonb_build_object('task_id',$1::uuid,'runtime_profile',false,"
+        "'input',jsonb_build_object('type','storage','key','v2/raw/'||$1::text||'/selective-action.mp4'),"
+        "'selective_retranslate',jsonb_build_object('indices',$2::jsonb))::text";
+    vr_json_document *document = NULL;
+    vr_db_result *row = NULL;
+    char *indices = NULL, *request_body = NULL;
+    int status = 500;
+    *response = NULL;
+    if (!vr_json_parse(body, length, 2U * 1024U * 1024U, &document, error)) return 400;
+    vr_json_value root_value = vr_json_root_value(document);
+    vr_json_value values = vr_json_object_get_value(document, root_value, "indices");
+    if (!vr_json_value_is_object(document, root_value) || !vr_json_value_is_array(document, values)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "indices must contain 1..5000 entries");
+        status = 400;
+        goto done;
+    }
+    if (!selective_indices_are_integers(document, values, error)) {
+        status = 400;
+        goto done;
+    }
+    size_t index_length = 0U;
+    if (!vr_json_value_write(document, values, 1024U * 1024U,
+                             &indices, &index_length, error)) {
+        status = 400;
+        goto done;
+    }
+    (void)index_length;
+    if (!vr_db_query_params(database, request_sql, 2,
+            (const char *const[]){task_id, indices}, &row, error)) goto done;
+    size_t request_length;
+    const char *serialized = vr_db_result_value(row, 0U, 0U, &request_length);
+    request_body = malloc(request_length + 1U);
+    if (serialized == NULL || request_body == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to serialize selective subtitle request");
+        goto done;
+    }
+    memcpy(request_body, serialized, request_length + 1U);
+    status = subtitle_job_create(database, root, request_body, request_length, true,
+                                 response, error);
+done:
+    vr_db_result_free(row);
+    vr_json_document_free(document);
+    free(indices);
+    free(request_body);
+    return status;
 }
 
 /* chrono emits UTC with no fraction for whole seconds, otherwise 3 or 6 digits. */

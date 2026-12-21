@@ -208,8 +208,15 @@ static bool parse_policy(vr_subtitle_request *request, vr_json_value root, vr_er
     if (request->selective) {
         if (request->explicit_profile && request->automatic)
             return invalid(error, "native selective retranslation freezes the prior source configuration; runtime_profile=true is not supported");
-        if (!vr_json_value_is_array(doc, optional(doc, selective, "indices")))
+        request->selective_indices = optional(doc, selective, "indices");
+        if (!vr_json_value_is_array(doc, request->selective_indices))
             return invalid(error, "selective indices required");
+        vr_json_value base = optional(doc, selective, "base_translated_segments_key");
+        if (base != NULL) {
+            request->base_segments_key = string(doc, base);
+            if (request->base_segments_key == NULL)
+                return invalid(error, "base snapshot key must be string");
+        }
         vr_json_value context = optional(doc, selective, "translation_context_key");
         const char *context_key = string(doc, context);
         if (context != NULL && (context_key == NULL || *context_key != '\0'))

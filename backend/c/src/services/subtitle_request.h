@@ -12,6 +12,8 @@ typedef struct {
     const char *raw_key;
     const char *source_key;
     const char *final_key;
+    const char *base_segments_key;
+    vr_json_value selective_indices;
     char *subtitle;
     char *render;
     bool explicit_profile;
@@ -31,5 +33,8 @@ void vr_subtitle_request_free(vr_subtitle_request *request);
 bool vr_subtitle_resume_prepare(vr_db_transaction *tx, const char *root,
                                 const vr_subtitle_request *request, char **plan,
                                 vr_error *error);
+bool vr_subtitle_retranslate_prepare(vr_db_transaction *tx, const char *root,
+                                     const vr_subtitle_request *request,
+                                     char **overrides, vr_error *error);
 
 #endif

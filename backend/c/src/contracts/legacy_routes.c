@@ -113,7 +113,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/stop", "stop_task", "TaskRead", "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/subtitle", "enqueue_subtitle_job", "RemoteJobResponse", "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/subtitle_resume", "resume_subtitle_job", "RemoteJobResponse", "not_started", "inventory_only", false},
-    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/subtitle_retranslate", "retranslate_subtitle_indices", "RemoteJobResponse", "not_started", "inventory_only", false},
+    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/subtitle_retranslate", "retranslate_subtitle_indices", "RemoteJobResponse", "partial", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/youtube_download", "download_youtube", "YouTubeDownloadActionResponse", "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/youtube_download_enqueue", "enqueue_youtube_download", NULL, "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/youtube_meta", "fetch_youtube_meta", "YouTubeMetaActionResponse", "not_started", "inventory_only", false},
