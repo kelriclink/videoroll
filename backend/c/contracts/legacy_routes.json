@@ -1418,7 +1418,7 @@
       "handler": "enqueue_subtitle_job",
       "operation_id": null,
       "response_model": "RemoteJobResponse",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1431,7 +1431,7 @@
       "handler": "resume_subtitle_job",
       "operation_id": null,
       "response_model": "RemoteJobResponse",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

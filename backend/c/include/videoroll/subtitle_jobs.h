@@ -8,6 +8,11 @@ int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *b
 int vr_subtitle_retranslate_action(vr_db_pool *database, const char *root,
                                    const char *task_id, const char *body,
                                    size_t length, char **response, vr_error *error);
+int vr_subtitle_manual_action(vr_db_pool *database, const char *root,
+                              const char *task_id, const char *body,
+                              size_t length, char **response, vr_error *error);
+int vr_subtitle_resume_action(vr_db_pool *database, const char *root,
+                              const char *task_id, char **response, vr_error *error);
 int vr_subtitle_job_get(vr_db_pool *database, const char *job_id,
                         char **response, vr_error *error);
 

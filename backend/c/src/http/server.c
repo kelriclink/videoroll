@@ -1691,6 +1691,67 @@ static int subtitle_retranslate_handler(struct lws *wsi, vr_http_session *sessio
     return queued;
 }
 
+static int subtitle_manual_action_handler(struct lws *wsi, vr_http_session *session,
+                                          const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char *response = NULL;
+    vr_error error;
+    vr_error_clear(&error);
+    if (!task_uuid_from_path(path, "/actions/subtitle", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    int status = vr_subtitle_manual_action(context->database,
+        context->config->storage_root, task_id, session->request_body,
+        session->request_body_length, &response, &error);
+    if (status != 200) {
+        char detail[300];
+        const char *prefix = status == 400 ? "invalid input: " :
+                             status == 404 ? "resource not found: " :
+                             status == 409 ? "conflict: " : "";
+        const char *message = status == 500 ? "internal server error" :
+                              status == 502 ? "upstream temporarily unavailable" : error.message;
+        int detail_length = snprintf(detail, sizeof(detail), "%s%s", prefix, message);
+        if (detail_length < 0 || (size_t)detail_length >= sizeof(detail))
+            return queue_render_management_detail(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                                  "internal server error");
+        return queue_render_management_detail(wsi, session, (unsigned int)status, detail);
+    }
+    int queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return queued;
+}
+
+static int subtitle_resume_action_handler(struct lws *wsi, vr_http_session *session,
+                                          const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char *response = NULL;
+    vr_error error;
+    vr_error_clear(&error);
+    if (!task_uuid_from_path(path, "/actions/subtitle_resume", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    int status = vr_subtitle_resume_action(context->database,
+        context->config->storage_root, task_id, &response, &error);
+    if (status != 200) {
+        char detail[300];
+        const char *prefix = status == 400 ? "invalid input: " :
+                             status == 404 ? "resource not found: " :
+                             status == 409 ? "conflict: " : "";
+        const char *message = status == 500 ? "internal server error" :
+                              status == 502 ? "upstream temporarily unavailable" : error.message;
+        int detail_length = snprintf(detail, sizeof(detail), "%s%s", prefix, message);
+        if (detail_length < 0 || (size_t)detail_length >= sizeof(detail))
+            return queue_render_management_detail(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                                  "internal server error");
+        return queue_render_management_detail(wsi, session, (unsigned int)status, detail);
+    }
+    int queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return queued;
+}
+
 static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
                                    const vr_http_context *context,
                                    const char *handler) {
@@ -2553,6 +2614,14 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service, "subtitle_service") == 0 &&
         (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
         return subtitle_job_handler(wsi, session, context, path);
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "enqueue_subtitle_job") == 0)
+        return subtitle_manual_action_handler(wsi, session, context, path);
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "resume_subtitle_job") == 0)
+        return subtitle_resume_action_handler(wsi, session, context, path);
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "retranslate_subtitle_indices") == 0)

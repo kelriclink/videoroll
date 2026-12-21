@@ -9,6 +9,12 @@
 #include <string.h>
 #include <strings.h>
 
+#include <unicode/uchar.h>
+#include <unicode/unorm2.h>
+#include <unicode/ustring.h>
+#include <unicode/utf16.h>
+#include <unicode/utf8.h>
+
 static bool reply(const vr_db_result *row, size_t column, char **json, vr_error *error) {
     size_t length;
     const char *value = vr_db_result_value(row, 0U, column, &length);
@@ -94,8 +100,360 @@ static bool selective_indices_are_integers(const vr_json_document *document,
     return true;
 }
 
+static vr_json_value action_value(const vr_json_document *document, vr_json_value root,
+                                  const char *key) {
+    vr_json_value value = vr_json_object_get_value(document, root, key);
+    return vr_json_value_is_null(document, value) ? NULL : value;
+}
+
+static bool action_string(const vr_json_document *document, vr_json_value root,
+                          const char *key, const char **text, size_t *length,
+                          vr_error *error) {
+    vr_json_value value = action_value(document, root, key);
+    if (value == NULL) return true;
+    if (!vr_json_value_is_string(document, value, text, length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid subtitle job field types or limits");
+        return false;
+    }
+    return true;
+}
+
+static bool action_bool(const vr_json_document *document, vr_json_value root,
+                        const char *key, bool *present, bool *result,
+                        vr_error *error) {
+    vr_json_value value = action_value(document, root, key);
+    *present = value != NULL;
+    if (value == NULL) return true;
+    if (!vr_json_value_is_bool(document, value, result)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid subtitle job field types or limits");
+        return false;
+    }
+    return true;
+}
+
+static bool action_integer(const vr_json_document *document, vr_json_value root,
+                           const char *key, int64_t minimum, int64_t maximum,
+                           bool *present, int64_t *result, vr_error *error) {
+    vr_json_value value = action_value(document, root, key);
+    *present = value != NULL;
+    if (value == NULL) return true;
+    if (!vr_json_value_i64(document, value, result) ||
+        *result < minimum || *result > maximum) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid subtitle job field types or limits");
+        return false;
+    }
+    return true;
+}
+
+static bool string_is(const char *text, size_t length, const char *expected) {
+    return text != NULL && strlen(expected) == length && memcmp(text, expected, length) == 0;
+}
+
+static bool unicode_text_info(const char *text, size_t length, size_t *characters,
+                              bool *nonblank) {
+    int32_t offset = 0;
+    size_t count = 0U;
+    bool has_nonblank = false;
+    if (length > (size_t)INT32_MAX) return false;
+    while (offset < (int32_t)length) {
+        UChar32 codepoint;
+        U8_NEXT((const uint8_t *)text, offset, (int32_t)length, codepoint);
+        if (codepoint < 0) return false;
+        if (!u_isUWhiteSpace(codepoint)) has_nonblank = true;
+        ++count;
+    }
+    *characters = count;
+    *nonblank = has_nonblank;
+    return true;
+}
+
+static char *normalize_glossary_term(const char *text, size_t length) {
+    UErrorCode status = U_ZERO_ERROR;
+    const UNormalizer2 *nfkc = unorm2_getNFKCInstance(&status);
+    UChar *source = NULL, *normalized = NULL, *lower = NULL, *filtered = NULL;
+    char *result = NULL;
+    int32_t source_length = 0, normalized_length, lower_length, output_length = 0;
+    int32_t utf8_length = 0;
+    bool pending_space = false;
+    if (U_FAILURE(status) || length > (size_t)INT32_MAX) return NULL;
+    status = U_ZERO_ERROR;
+    (void)u_strFromUTF8(NULL, 0, &source_length, text, (int32_t)length, &status);
+    if (status != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(status)) goto done;
+    status = U_ZERO_ERROR;
+    source = calloc((size_t)source_length + 1U, sizeof(*source));
+    if (source == NULL) goto done;
+    (void)u_strFromUTF8(source, source_length + 1, NULL, text, (int32_t)length, &status);
+    if (U_FAILURE(status)) goto done;
+    status = U_ZERO_ERROR;
+    normalized_length = unorm2_normalize(nfkc, source, source_length, NULL, 0, &status);
+    if (status != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(status)) goto done;
+    status = U_ZERO_ERROR;
+    normalized = calloc((size_t)normalized_length + 1U, sizeof(*normalized));
+    if (normalized == NULL) goto done;
+    normalized_length = unorm2_normalize(nfkc, source, source_length, normalized,
+                                          normalized_length + 1, &status);
+    if (U_FAILURE(status)) goto done;
+    status = U_ZERO_ERROR;
+    lower_length = u_strToLower(NULL, 0, normalized, normalized_length, "root", &status);
+    if (status != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(status)) goto done;
+    status = U_ZERO_ERROR;
+    lower = calloc((size_t)lower_length + 1U, sizeof(*lower));
+    filtered = calloc((size_t)lower_length + 1U, sizeof(*filtered));
+    if (lower == NULL || filtered == NULL) goto done;
+    lower_length = u_strToLower(lower, lower_length + 1, normalized,
+                                normalized_length, "root", &status);
+    if (U_FAILURE(status)) goto done;
+    for (int32_t offset = 0; offset < lower_length;) {
+        UChar32 codepoint;
+        uint32_t first = (uint32_t)lower[offset++];
+        if (first >= UINT32_C(0xd800) && first <= UINT32_C(0xdbff) && offset < lower_length) {
+            uint32_t second = (uint32_t)lower[offset];
+            if (second >= UINT32_C(0xdc00) && second <= UINT32_C(0xdfff)) {
+                ++offset;
+                codepoint = (UChar32)(UINT32_C(0x10000) +
+                    ((first - UINT32_C(0xd800)) << 10U) + second - UINT32_C(0xdc00));
+            } else {
+                codepoint = (UChar32)first;
+            }
+        } else {
+            codepoint = (UChar32)first;
+        }
+        if (u_isUWhiteSpace(codepoint) || codepoint == '_' || codepoint == '-') {
+            if (output_length > 0) pending_space = true;
+            continue;
+        }
+        if (pending_space) filtered[output_length++] = (UChar)0x20;
+        pending_space = false;
+        U16_APPEND_UNSAFE(filtered, output_length, codepoint);
+    }
+    status = U_ZERO_ERROR;
+    (void)u_strToUTF8(NULL, 0, &utf8_length, filtered, output_length, &status);
+    if (status != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(status)) goto done;
+    status = U_ZERO_ERROR;
+    result = malloc((size_t)utf8_length + 1U);
+    if (result == NULL) goto done;
+    (void)u_strToUTF8(result, utf8_length + 1, NULL, filtered, output_length, &status);
+    if (U_FAILURE(status)) {
+        free(result);
+        result = NULL;
+    }
+done:
+    free(source);
+    free(normalized);
+    free(lower);
+    free(filtered);
+    return result;
+}
+
+static bool validate_action_glossary(const vr_json_document *document, vr_json_value root,
+                                     vr_error *error) {
+    vr_json_value glossary = action_value(document, root, "translate_glossary");
+    char *normalized[64] = {0};
+    size_t count = 0U;
+    bool okay = false;
+    if (glossary == NULL) return true;
+    if (!vr_json_value_is_object(document, glossary)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "translate_glossary must be an object");
+        return false;
+    }
+    count = vr_json_value_size(document, glossary);
+    if (count > 64U) goto invalid;
+    for (size_t i = 0U; i < count; ++i) {
+        const char *key;
+        size_t key_length, key_chars, value_length, value_chars;
+        vr_json_value value;
+        const char *translation;
+        bool key_nonblank, value_nonblank;
+        if (!vr_json_object_entry_at(document, glossary, i, &key, &key_length, &value) ||
+            !vr_json_value_is_string(document, value, &translation, &value_length) ||
+            !unicode_text_info(key, key_length, &key_chars, &key_nonblank) ||
+            !unicode_text_info(translation, value_length, &value_chars, &value_nonblank) ||
+            !key_nonblank || !value_nonblank || key_chars > 240U || value_chars > 240U)
+            goto invalid;
+        normalized[i] = normalize_glossary_term(key, key_length);
+        if (normalized[i] == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to normalize translation glossary");
+            goto done;
+        }
+        if (normalized[i][0] == '\0') goto invalid;
+        for (size_t j = 0U; j < i; ++j) {
+            if (strcmp(normalized[i], normalized[j]) == 0) goto invalid;
+        }
+    }
+    okay = true;
+    goto done;
+invalid:
+    vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                 "invalid translation glossary (maximum 64 distinct bounded term mappings)");
+done:
+    for (size_t i = 0U; i < count && i < 64U; ++i) free(normalized[i]);
+    return okay;
+}
+
+static bool validate_manual_action(const vr_json_document *document, vr_error *error,
+                                   char mode[16], bool *has_mode) {
+    static const char *const engines[] = {
+        "auto", "openvino", "cuda-whisper", "auto-local", "cloudflare-workers-ai"
+    };
+    vr_json_value root = vr_json_root_value(document);
+    const char *text = NULL;
+    size_t length = 0U;
+    bool present, value;
+    int64_t number;
+    if (!vr_json_value_is_object(document, root)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "subtitle action must be an object");
+        return false;
+    }
+    static const char *const string_fields[] = {
+        "ass_style", "video_codec", "video_preset", "asr_engine", "asr_language",
+        "asr_model", "translate_provider", "translate_model_provider_id",
+        "translate_model_id", "target_lang", "translate_style", "youtube_subtitle_mode"
+    };
+    for (size_t i = 0U; i < sizeof(string_fields) / sizeof(string_fields[0]); ++i) {
+        if (!action_string(document, root, string_fields[i], &text, &length, error)) return false;
+    }
+    static const char *const bool_fields[] = {
+        "resume", "burn_in", "soft_sub", "use_intel_gpu", "translate_enabled",
+        "bilingual", "prefer_youtube_subtitles", "translate_enable_summary", "auto_publish"
+    };
+    bool resume = false, auto_publish = false;
+    for (size_t i = 0U; i < sizeof(bool_fields) / sizeof(bool_fields[0]); ++i) {
+        if (!action_bool(document, root, bool_fields[i], &present, &value, error)) return false;
+        if (strcmp(bool_fields[i], "resume") == 0 && present) resume = value;
+        if (strcmp(bool_fields[i], "auto_publish") == 0 && present) auto_publish = value;
+    }
+    (void)resume;
+    if (auto_publish) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "selected legacy subtitle source, engine, summary or automatic publish option has no native V2 equivalent");
+        return false;
+    }
+    if (action_value(document, root, "publish_payload") != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "selected legacy subtitle source, engine, summary or automatic publish option has no native V2 equivalent");
+        return false;
+    }
+    if (!action_integer(document, root, "video_crf", 0, UINT8_MAX, &present, &number, error) ||
+        !action_integer(document, root, "primary_font_scale_percent", 25, 300, &present, &number, error) ||
+        !action_integer(document, root, "secondary_font_scale_percent", 25, 300, &present, &number, error) ||
+        !action_integer(document, root, "translate_batch_size", 1, 50, &present, &number, error) ||
+        !action_integer(document, root, "translate_parallelism", 1, 8, &present, &number, error))
+        return false;
+    vr_json_value engine = action_value(document, root, "asr_engine");
+    if (engine != NULL) {
+        if (!vr_json_value_is_string(document, engine, &text, &length)) return false;
+        bool allowed_engine = false;
+        for (size_t i = 0U; i < sizeof(engines) / sizeof(engines[0]); ++i)
+            allowed_engine = allowed_engine || string_is(text, length, engines[i]);
+        if (!allowed_engine) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "selected legacy subtitle source, engine, summary or automatic publish option has no native V2 equivalent");
+            return false;
+        }
+    }
+    if (action_value(document, root, "asr_model") != NULL &&
+        (engine == NULL || !vr_json_value_is_string(document, engine, &text, &length) ||
+         string_is(text, length, "auto"))) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "selected legacy subtitle source, engine, summary or automatic publish option has no native V2 equivalent");
+        return false;
+    }
+    vr_json_value codec = action_value(document, root, "video_codec");
+    if (codec != NULL && (!vr_json_value_is_string(document, codec, &text, &length) ||
+        (!string_is(text, length, "h264") && !string_is(text, length, "av1")))) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "V2 supports only h264 or av1 render codec");
+        return false;
+    }
+    vr_json_value formats = action_value(document, root, "formats");
+    if (formats != NULL) {
+        if (!vr_json_value_is_array(document, formats)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid subtitle job field types or limits");
+            return false;
+        }
+        for (size_t i = 0U; i < vr_json_value_size(document, formats); ++i) {
+            vr_json_value item = vr_json_array_get_value(document, formats, i);
+            if (!vr_json_value_is_string(document, item, &text, &length)) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid subtitle job field types or limits");
+                return false;
+            }
+            if (!string_is(text, length, "srt") && !string_is(text, length, "ass")) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "only srt and ass subtitle formats supported by V2");
+                return false;
+            }
+        }
+    }
+    if (!validate_action_glossary(document, root, error)) return false;
+    bool prefer_present = action_value(document, root, "prefer_youtube_subtitles") != NULL;
+    bool mode_present = action_value(document, root, "youtube_subtitle_mode") != NULL;
+    *has_mode = prefer_present || mode_present;
+    if (*has_mode) {
+        bool prefer = true;
+        if (prefer_present && !vr_json_value_is_bool(document,
+                action_value(document, root, "prefer_youtube_subtitles"), &prefer)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "prefer_youtube_subtitles must be boolean");
+            return false;
+        }
+        const char *raw = "";
+        size_t raw_length = 0U;
+        if (mode_present && !vr_json_value_is_string(document,
+                action_value(document, root, "youtube_subtitle_mode"), &raw, &raw_length)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "youtube_subtitle_mode must be a string");
+            return false;
+        }
+        size_t start = 0U, end = 0U;
+        int32_t offset = 0;
+        size_t last_nonspace = 0U;
+        bool started = false;
+        while (offset < (int32_t)raw_length) {
+            int32_t beginning = offset;
+            UChar32 codepoint;
+            U8_NEXT((const uint8_t *)raw, offset, (int32_t)raw_length, codepoint);
+            if (codepoint < 0 || codepoint == 0) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "youtube_subtitle_mode must be off, target or auto_source");
+                return false;
+            }
+            if (!u_isUWhiteSpace(codepoint)) {
+                if (!started) {
+                    start = (size_t)beginning;
+                    started = true;
+                }
+                last_nonspace = (size_t)offset;
+            }
+        }
+        end = last_nonspace;
+        if (!started || end <= start) {
+            (void)snprintf(mode, 16U, "%s", prefer ? "target" : "off");
+        } else {
+            size_t trimmed = end - start;
+            if (trimmed >= 16U) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "youtube_subtitle_mode must be off, target or auto_source");
+                return false;
+            }
+            for (size_t i = 0U; i < trimmed; ++i) {
+                char c = raw[start + i];
+                mode[i] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+            }
+            mode[trimmed] = '\0';
+            if (strcmp(mode, "off") != 0 && strcmp(mode, "target") != 0 &&
+                strcmp(mode, "auto_source") != 0) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "youtube_subtitle_mode must be off, target or auto_source");
+                return false;
+            }
+        }
+    } else {
+        mode[0] = '\0';
+    }
+    return true;
+}
+
 static int subtitle_job_create(vr_db_pool *database, const char *root, const char *body,
-                               size_t length, bool selective_action,
+                               size_t length, int action_mode, const char *action_overrides,
                                char **response, vr_error *error) {
     static const char task_sql[] =
         "SELECT lower(t.status::text),t.runtime_owner,"
@@ -136,6 +494,11 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " '{\"auto_publish\":false,\"auto_publish_platforms\":[],\"auto_dub_p2\":false}'::jsonb ELSE '{}'::jsonb END"
         " || CASE WHEN $5::jsonb IS NOT NULL THEN jsonb_build_object('subtitle_resume_plan',$5::jsonb)"
         " ELSE '{}'::jsonb END)::text";
+    static const char resume_action_sql[] =
+        "SELECT (jsonb_build_object('auto_publish',false,'auto_publish_platforms','[]'::jsonb)||"
+        " CASE WHEN $1::jsonb IS NOT NULL THEN jsonb_build_object('subtitle_resume_plan',$1::jsonb,"
+        " 'auto_dub_p2',false,'standalone_subtitle_runtime_profile',false)"
+        " ELSE '{}'::jsonb END)::text";
     static const char latest_sql[] =
         "SELECT w.id::text,w.state,w.current_stage,NOT EXISTS(SELECT 1 FROM jsonb_each($2::jsonb) AS c(k,v)"
         " WHERE CASE WHEN c.k IN ('subtitle','render') THEN EXISTS(SELECT 1 FROM jsonb_each(c.v) AS p(k,v)"
@@ -143,8 +506,9 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " ELSE (w.configuration->c.k) IS DISTINCT FROM c.v END)"
         " FROM vr2_workflows w WHERE w.task_id=$1::uuid ORDER BY generation DESC LIMIT 1 FOR UPDATE OF w";
     static const char existing_job_sql[] =
-        "SELECT state,jsonb_build_object('job_id',id,'status',CASE WHEN state IN ('pending','awaiting')"
-        " THEN 'queued' ELSE state END)::text FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='subtitle'"
+        "SELECT state,jsonb_build_object('job_id',id,'status',CASE WHEN $2::integer IN (2,3) THEN state"
+        " WHEN state IN ('pending','awaiting') THEN 'queued' ELSE state END)::text"
+        " FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='subtitle'"
         " ORDER BY created_at DESC LIMIT 1";
     static const char insert_sql[] =
         "WITH previous AS (SELECT generation,configuration FROM vr2_workflows WHERE task_id=$1::uuid"
@@ -153,17 +517,25 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " COALESCE((SELECT configuration FROM previous),'{}'::jsonb) AS config),"
         " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
         " SELECT gen_random_uuid(),$1::uuid,generation,'running','subtitle',"
-        " ((config-(CASE WHEN $3::boolean THEN ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
+        " ((config-(CASE WHEN $3::integer=1 THEN ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
         " 'after_render_publish','after_render_input','legacy_auto_runtime_profile','selective_retranslate',"
         " 'subtitle_resume_plan','auto_publish','auto_publish_platforms','auto_dub_p2','dubbing','publish',"
         " 'auto_publish_dubbing_job_id','p1_first','parallel_echo','parallel_youdub','post_publish_p2',"
-        " 'post_publish_auto_append']::text[] ELSE ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
+        " 'post_publish_auto_append']::text[] WHEN $3::integer IN (2,3) THEN ARRAY['source_recovery','manual_download_only',"
+        " 'manual_download_enqueued','after_render_publish','after_render_input','subtitle_resume_plan',"
+        " 'p1_first','parallel_echo','parallel_youdub','post_publish_p2','post_publish_auto_append']::text[]"
+        " ELSE ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
         " 'after_render_publish','after_render_input','legacy_auto_runtime_profile','subtitle','render',"
         " 'selective_retranslate','subtitle_resume_plan','auto_publish','auto_publish_platforms','auto_dub_p2',"
         " 'dubbing','publish','auto_publish_dubbing_job_id','p1_first','parallel_echo','parallel_youdub',"
-        " 'post_publish_p2','post_publish_auto_append']::text[] END))||CASE WHEN $3::boolean THEN"
-        " (($2::jsonb-'subtitle')||jsonb_build_object('subtitle',"
-        " COALESCE(config->'subtitle','{}'::jsonb)||COALESCE(($2::jsonb)->'subtitle','{}'::jsonb)))"
+        " 'post_publish_p2','post_publish_auto_append']::text[] END))||CASE WHEN $3::integer IN (1,2,3) THEN"
+        " (($2::jsonb-ARRAY['subtitle','render']::text[])||jsonb_build_object('subtitle',"
+        " (CASE WHEN jsonb_typeof(config->'subtitle')='object' THEN config->'subtitle' ELSE '{}'::jsonb END)||"
+        " COALESCE(($2::jsonb)->'subtitle','{}'::jsonb))||"
+        " CASE WHEN ($2::jsonb) ? 'render' THEN jsonb_build_object('render',"
+        " (CASE WHEN jsonb_typeof(config->'render')='object' THEN config->'render' ELSE '{}'::jsonb END)||"
+        " COALESCE(($2::jsonb)->'render','{}'::jsonb))"
+        " ELSE '{}'::jsonb END)"
         " ELSE $2::jsonb END) FROM base RETURNING id,generation),"
         " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
         " request_json,max_attempts,runtime_engine) SELECT gen_random_uuid(),id,$1::uuid,'subtitle',"
@@ -174,7 +546,8 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',"
         " jsonb_build_object('generation',generation,'stage','subtitle') FROM workflow)"
-        " SELECT jsonb_build_object('job_id',id,'status','queued')::text FROM job";
+        " SELECT jsonb_build_object('job_id',id,'status',CASE WHEN $3::integer IN (2,3)"
+        " THEN 'pending' ELSE 'queued' END)::text FROM job";
 
     vr_subtitle_request request = {0};
     vr_db_transaction *tx = NULL;
@@ -203,22 +576,24 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     vr_db_result_free(row);
     row = NULL;
     if (!vr_db_transaction_query(tx, legacy_sql, 1, task, &row, error)) goto done;
-    if (vr_db_result_rows(row) == 1U && !selective_action) {
+    if (vr_db_result_rows(row) == 1U && action_mode == 0) {
         if (reply(row, 0U, response, error)) code = 200;
         goto done;
     }
     vr_db_result_free(row);
     row = NULL;
-    if (!selective_action) {
+    if (action_mode == 0 || action_mode == 3) {
         if (!vr_db_transaction_query(tx, raw_sql, 1, task, &row, error)) goto done;
         const char *latest = vr_db_result_value(row, 0U, 0U, NULL);
         if (latest == NULL || strcmp(latest, request.raw_key) != 0) {
-            vr_error_set(error, VR_ERROR_CONFLICT, "requested input.key is not the task's current raw video asset");
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         action_mode == 3 ? "stage subtitle requires an existing V2 video_raw asset" :
+                         "requested input.key is not the task's current raw video asset");
             goto done;
         }
         vr_db_result_free(row);
         row = NULL;
-        if (!verify_original(tx, root, &request, error)) goto done;
+        if (action_mode == 0 && !verify_original(tx, root, &request, error)) goto done;
     }
     if (request.selective &&
         !selective_indices_are_integers(request.document, request.selective_indices, error)) goto done;
@@ -233,9 +608,10 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "after_render runtime profile requires automatic subtitle execution");
         goto done;
     }
-    if ((!request.selective && !vr_subtitle_resume_prepare(tx, root, &request, &plan, error)) ||
+    if ((action_mode != 2 && !request.selective &&
+         !vr_subtitle_resume_prepare(tx, root, &request, &plan, error)) ||
         !vr_db_transaction_query(tx, guard_sql, 1, task, &row, error)) goto done;
-    if (!request.selective && plan == NULL &&
+    if (action_mode == 0 && !request.selective && plan == NULL &&
         strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") == 0) {
         vr_error_set(error, VR_ERROR_CONFLICT, "existing subtitles cannot be silently reused as a new V1 subtitle job");
         goto done;
@@ -254,6 +630,13 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     const char *overrides = NULL;
     if (request.selective) {
         overrides = selective_overrides;
+    } else if (action_mode == 2) {
+        overrides = action_overrides;
+    } else if (action_mode == 3) {
+        if (!vr_db_transaction_query(tx, resume_action_sql, 1,
+                (const char *const[]){plan}, &config, error)) goto done;
+        overrides = vr_db_result_value(config, 0U, 0U, NULL);
+        if (overrides == NULL) goto done;
     } else {
         if (!vr_db_transaction_query(tx, configuration_sql, 5, (const char *const[]){
                 request.automatic ? "true" : "false", request.resume ? "true" : "false",
@@ -303,7 +686,9 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     vr_db_result_free(row);
     row = NULL;
     if (existing) {
-        if (!vr_db_transaction_query(tx, existing_job_sql, 1, (const char *const[]){flow_id}, &row, error)) goto done;
+        if (!vr_db_transaction_query(tx, existing_job_sql, 2,
+                (const char *const[]){flow_id, action_mode == 2 ? "2" :
+                                      action_mode == 3 ? "3" : "0"}, &row, error)) goto done;
         const char *state = vr_db_result_value(row, 0U, 0U, NULL);
         if (state == NULL) {
             vr_error_set(error, VR_ERROR_UNAVAILABLE, "native subtitle stage not durably queued");
@@ -316,7 +701,7 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
             goto done;
         }
     } else {
-        if (selective_action) {
+        if (action_mode != 0) {
             if (!vr_db_transaction_query(tx, has_raw_sql, 1, task, &row, error)) goto done;
             if (strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") != 0) {
                 vr_error_set(error, VR_ERROR_CONFLICT,
@@ -328,7 +713,9 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         }
         if (!vr_db_transaction_query(tx, insert_sql, 3,
                 (const char *const[]){request.task_id, overrides,
-                                      request.selective ? "true" : "false"}, &row, error)) goto done;
+                                      request.selective ? "1" : action_mode == 2 ? "2" :
+                                      action_mode == 3 ? "3" : "0"},
+                &row, error)) goto done;
     }
     if (!reply(row, existing ? 1U : 0U, response, error)) goto done;
     bool committed = vr_db_transaction_commit(tx, error);
@@ -351,7 +738,7 @@ done:
 
 int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *body,
                            size_t length, char **response, vr_error *error) {
-    return subtitle_job_create(database, root, body, length, false, response, error);
+    return subtitle_job_create(database, root, body, length, 0, NULL, response, error);
 }
 
 int vr_subtitle_retranslate_action(vr_db_pool *database, const char *root,
@@ -395,12 +782,120 @@ int vr_subtitle_retranslate_action(vr_db_pool *database, const char *root,
         goto done;
     }
     memcpy(request_body, serialized, request_length + 1U);
-    status = subtitle_job_create(database, root, request_body, request_length, true,
+    status = subtitle_job_create(database, root, request_body, request_length, 1, NULL,
                                  response, error);
 done:
     vr_db_result_free(row);
     vr_json_document_free(document);
     free(indices);
+    free(request_body);
+    return status;
+}
+
+int vr_subtitle_manual_action(vr_db_pool *database, const char *root,
+                              const char *task_id, const char *body,
+                              size_t length, char **response, vr_error *error) {
+    static const char request_sql[] =
+        "SELECT jsonb_build_object('task_id',$1::uuid,'runtime_profile',false,"
+        "'input',jsonb_build_object('type','storage','key','v2/raw/'||$1::text||'/manual-action.mp4'))::text";
+    static const char overrides_sql[] =
+        "SELECT jsonb_build_object('subtitle',jsonb_strip_nulls(jsonb_build_object("
+        "'resume',CASE WHEN $1::jsonb->'resume'='true'::jsonb THEN true END,"
+        "'asr_engine',$1::jsonb->'asr_engine','asr_language',$1::jsonb->'asr_language',"
+        "'asr_model',$1::jsonb->'asr_model','translate_enabled',$1::jsonb->'translate_enabled',"
+        "'translate_provider',$1::jsonb->'translate_provider',"
+        "'translate_model_provider_id',$1::jsonb->'translate_model_provider_id',"
+        "'translate_model_id',$1::jsonb->'translate_model_id','target_lang',$1::jsonb->'target_lang',"
+        "'translate_style',$1::jsonb->'translate_style','bilingual',$1::jsonb->'bilingual',"
+        "'formats',$1::jsonb->'formats','translate_batch_size',$1::jsonb->'translate_batch_size',"
+        "'translate_parallelism',$1::jsonb->'translate_parallelism',"
+        "'translate_enable_summary',$1::jsonb->'translate_enable_summary',"
+        "'translate_glossary',$1::jsonb->'translate_glossary',"
+        "'prefer_youtube_subtitles',CASE WHEN $3::boolean THEN ($2::text<>'off') END,"
+        "'youtube_subtitle_mode',CASE WHEN $3::boolean THEN $2::text END)),"
+        "'render',jsonb_strip_nulls(jsonb_build_object('burn_in',$1::jsonb->'burn_in',"
+        "'soft_sub',$1::jsonb->'soft_sub','ass_style',$1::jsonb->'ass_style',"
+        "'video_codec',$1::jsonb->'video_codec','use_intel_gpu',$1::jsonb->'use_intel_gpu',"
+        "'video_crf',$1::jsonb->'video_crf','video_preset',$1::jsonb->'video_preset',"
+        "'primary_font_scale_percent',$1::jsonb->'primary_font_scale_percent',"
+        "'secondary_font_scale_percent',$1::jsonb->'secondary_font_scale_percent')),"
+        "'auto_publish',false,'auto_publish_platforms','[]'::jsonb)::text";
+    vr_json_document *document = NULL;
+    vr_db_result *row = NULL;
+    char mode[16];
+    bool has_mode = false;
+    char *body_json = NULL, *request_body = NULL, *overrides = NULL;
+    int status = 500;
+    *response = NULL;
+    if (!vr_json_parse(body, length, 2U * 1024U * 1024U, &document, error)) return 400;
+    if (!validate_manual_action(document, error, mode, &has_mode)) {
+        status = 400;
+        goto done;
+    }
+    size_t body_length = 0U;
+    if (!vr_json_value_write(document, vr_json_root_value(document),
+                             2U * 1024U * 1024U, &body_json, &body_length, error)) {
+        status = 400;
+        goto done;
+    }
+    (void)body_length;
+    if (!vr_db_query_params(database, overrides_sql, 3,
+            (const char *const[]){body_json, has_mode ? mode : NULL, has_mode ? "true" : "false"},
+            &row, error)) goto done;
+    size_t overrides_length;
+    const char *serialized_overrides = vr_db_result_value(row, 0U, 0U, &overrides_length);
+    if (serialized_overrides == NULL ||
+        (overrides = malloc(overrides_length + 1U)) == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to serialize subtitle action settings");
+        goto done;
+    }
+    memcpy(overrides, serialized_overrides, overrides_length + 1U);
+    vr_db_result_free(row);
+    row = NULL;
+    if (!vr_db_query_params(database, request_sql, 1,
+            (const char *const[]){task_id}, &row, error)) goto done;
+    size_t request_length;
+    const char *serialized_request = vr_db_result_value(row, 0U, 0U, &request_length);
+    if (serialized_request == NULL || (request_body = malloc(request_length + 1U)) == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to serialize subtitle action request");
+        goto done;
+    }
+    memcpy(request_body, serialized_request, request_length + 1U);
+    status = subtitle_job_create(database, root, request_body, request_length, 2,
+                                 overrides, response, error);
+done:
+    vr_db_result_free(row);
+    vr_json_document_free(document);
+    free(body_json);
+    free(request_body);
+    free(overrides);
+    return status;
+}
+
+int vr_subtitle_resume_action(vr_db_pool *database, const char *root,
+                              const char *task_id, char **response, vr_error *error) {
+    static const char request_sql[] =
+        "SELECT jsonb_build_object('task_id',$1::uuid,'runtime_profile',false,'resume',true,"
+        "'input',jsonb_build_object('type','storage','key',COALESCE((SELECT storage_key FROM assets"
+        " WHERE task_id=$1::uuid AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1),"
+        "'v2/raw/'||$1::text||'/resume-action.mp4')))::text";
+    vr_db_result *row = NULL;
+    char *request_body = NULL;
+    int status = 500;
+    *response = NULL;
+    if (!vr_db_query_params(database, request_sql, 1,
+            (const char *const[]){task_id}, &row, error)) goto done;
+    size_t request_length;
+    const char *serialized = vr_db_result_value(row, 0U, 0U, &request_length);
+    if (serialized == NULL || (request_body = malloc(request_length + 1U)) == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to serialize subtitle resume action");
+        goto done;
+    }
+    memcpy(request_body, serialized, request_length + 1U);
+    status = subtitle_job_create(database, root, request_body, request_length, 3,
+                                 NULL, response, error);
+done:
+    vr_db_result_free(row);
     free(request_body);
     return status;
 }

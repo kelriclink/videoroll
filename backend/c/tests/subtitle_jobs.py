@@ -48,10 +48,10 @@ def call(body=None, *, job=None, expected=200, service=False, auth=True):
         return value
 
 
-def call_action(task, body, *, expected=200):
+def call_task_action(task, action, body, *, expected=200):
     req = Request(
-        f"http://127.0.0.1:18080/api/v1/tasks/{task}/actions/subtitle_retranslate",
-        data=json.dumps(body).encode(), method="POST",
+        f"http://127.0.0.1:18080/api/v1/tasks/{task}/actions/{action}",
+        data=json.dumps(body).encode() if body is not None else None, method="POST",
         headers={"Content-Type": "application/json",
                  "x-videoroll-v2-internal-token": token},
     )
@@ -63,6 +63,10 @@ def call_action(task, body, *, expected=200):
         value = json.load(response)
         assert response.status == expected, (response.status, expected, value)
         return value
+
+
+def call_action(task, body, *, expected=200):
+    return call_task_action(task, "subtitle_retranslate", body, expected=expected)
 
 
 def asset(task, kind, key, content):
@@ -195,6 +199,45 @@ sql(f"update vr2_workflows set state='failed' where id='{old_flow}'")
 source_only = call({**legacy_request, "resume": True, "artifacts": {"source_segments_key": source}})
 assert source_only["job_id"] != resumed["job_id"]
 assert workflow(legacy)["config"]["subtitle_resume_plan"] == {**plan, "final_segments": None}
+sql(f"update vr2_workflows set state='failed' where task_id='{legacy}'")
+resume_action_receipt = call_task_action(legacy, "subtitle_resume", None)
+assert resume_action_receipt["status"] == "pending"
+resume_action_config = workflow(legacy)["config"]
+assert resume_action_config["subtitle_resume_plan"] == plan
+assert resume_action_config["auto_publish"] is False
+assert resume_action_config["auto_publish_platforms"] == []
+assert resume_action_config["auto_dub_p2"] is False
+assert resume_action_config["standalone_subtitle_runtime_profile"] is False
+assert call_task_action(legacy, "subtitle_resume", None) == resume_action_receipt
+
+resume_without_plan, _, _ = seed()
+resume_without_plan_previous = str(uuid.uuid4())
+resume_without_plan_config = {
+    "preserved": True,
+    "subtitle": {"asr_engine": "openvino", "retained": "subtitle"},
+    "render": {"video_codec": "h264", "retained": "render"},
+    "after_render_publish": {"stale": True},
+    "subtitle_resume_plan": {"stale": True},
+}
+resume_without_plan_sql = json.dumps(resume_without_plan_config).replace("'", "''")
+sql(f"""insert into vr2_workflows(id,task_id,generation,state,current_stage,configuration)
+  values('{resume_without_plan_previous}','{resume_without_plan}',1,'failed','subtitle',
+  '{resume_without_plan_sql}'::jsonb)""")
+resume_without_plan_receipt = call_task_action(resume_without_plan, "subtitle_resume", None)
+assert resume_without_plan_receipt["status"] == "pending"
+resume_without_plan_final = workflow(resume_without_plan)["config"]
+assert resume_without_plan_final["preserved"] is True
+assert resume_without_plan_final["subtitle"] == resume_without_plan_config["subtitle"]
+assert resume_without_plan_final["render"] == resume_without_plan_config["render"]
+assert resume_without_plan_final["auto_publish"] is False
+assert resume_without_plan_final["auto_publish_platforms"] == []
+assert "after_render_publish" not in resume_without_plan_final
+assert "subtitle_resume_plan" not in resume_without_plan_final
+assert call_task_action(resume_without_plan, "subtitle_resume", None) == resume_without_plan_receipt
+resume_without_raw = str(uuid.uuid4())
+sql(f"insert into tasks(id,source_type,source_license,runtime_owner,status) "
+    f"values('{resume_without_raw}','local','own','rust','downloaded')")
+call_task_action(resume_without_raw, "subtitle_resume", None, expected=409)
 
 protected, _, protected_request = seed()
 protect_flow = str(uuid.uuid4())
@@ -333,4 +376,60 @@ sql(f"""insert into assets(id,task_id,kind,storage_key,size_bytes)
   insert into vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state)
   values('{missing_job}','{missing_flow}','{missing_task}','subtitle',1,'fixture:{missing_job}','succeeded')""")
 call_action(missing_task, {"indices": [1]}, expected=500)
+
+manual_task, _, _ = seed()
+manual_previous = str(uuid.uuid4())
+manual_previous_config = {
+    "subtitle": {"asr_engine": "openvino", "asr_language": "en", "retained": "yes"},
+    "render": {"burn_in": False, "video_codec": "av1", "retained": "yes"},
+    "preserved": True, "after_render_publish": {"stale": True},
+    "subtitle_resume_plan": {"stale": True},
+}
+manual_config_sql = json.dumps(manual_previous_config).replace("'", "''")
+sql(f"""insert into vr2_workflows(id,task_id,generation,state,current_stage,configuration)
+  values('{manual_previous}','{manual_task}',1,'failed','render','{manual_config_sql}'::jsonb)""")
+manual_body = {
+    "resume": True, "asr_engine": "openvino", "asr_language": "zh",
+    "translate_enabled": True, "translate_provider": "openai",
+    "translate_batch_size": 5, "translate_parallelism": 4,
+    "formats": ["srt", "ass"], "burn_in": True, "video_codec": "h264",
+    "video_crf": 24, "prefer_youtube_subtitles": False,
+    "youtube_subtitle_mode": "\u00a0 AUTO_SOURCE \u00a0",
+    "translate_glossary": {"PCB-board": "电路板"},
+}
+manual_receipt = call_task_action(manual_task, "subtitle", manual_body)
+assert manual_receipt["status"] == "pending"
+manual_flow = workflow(manual_task)
+assert manual_flow["generation"] == 2
+manual_config = manual_flow["config"]
+assert manual_config["preserved"] is True
+assert manual_config["subtitle"] == {
+    "asr_engine": "openvino", "asr_language": "zh", "retained": "yes",
+    "resume": True, "translate_enabled": True, "translate_provider": "openai",
+    "translate_batch_size": 5, "translate_parallelism": 4,
+    "formats": ["srt", "ass"], "translate_glossary": {"PCB-board": "电路板"},
+    "prefer_youtube_subtitles": True, "youtube_subtitle_mode": "auto_source",
+}
+assert manual_config["render"] == {
+    "burn_in": True, "video_codec": "h264", "retained": "yes", "video_crf": 24,
+}
+assert manual_config["auto_publish"] is False
+assert manual_config["auto_publish_platforms"] == []
+assert "after_render_publish" not in manual_config
+assert "subtitle_resume_plan" not in manual_config
+with ThreadPoolExecutor(max_workers=4) as pool:
+    manual_replays = list(pool.map(
+        lambda _: call_task_action(manual_task, "subtitle", manual_body), range(4)
+    ))
+assert all(replay == manual_receipt for replay in manual_replays), manual_replays
+call_task_action(manual_task, "subtitle", {**manual_body, "video_codec": "h265"}, expected=400)
+call_task_action(manual_task, "subtitle", {**manual_body, "translate_batch_size": 51}, expected=400)
+call_task_action(manual_task, "subtitle", {
+    **manual_body, "translate_glossary": {"PCB-board": "甲", "pcb board": "乙"}
+}, expected=400)
+call_task_action(manual_task, "subtitle", {**manual_body, "auto_publish": True}, expected=400)
+manual_no_raw = str(uuid.uuid4())
+sql(f"insert into tasks(id,source_type,source_license,runtime_owner,status) "
+    f"values('{manual_no_raw}','local','own','rust','downloaded')")
+call_task_action(manual_no_raw, "subtitle", {}, expected=409)
 print("subtitle jobs PASS", flush=True)
