@@ -32,6 +32,8 @@
 #define VR_YOUTUBE_SOURCES_JSON_LIMIT (2U * 1024U * 1024U)
 #define VR_YOUTUBE_RESOLVER_OUTPUT_LIMIT (1024U * 1024U)
 #define VR_YOUTUBE_RESOLVER_TIMEOUT_SECONDS 45.0
+#define VR_YOUTUBE_METADATA_OUTPUT_LIMIT (64U * 1024U * 1024U)
+#define VR_YOUTUBE_METADATA_TIMEOUT_SECONDS 90.0
 #define VR_YOUTUBE_SCAN_OUTPUT_LIMIT (20U * 1024U * 1024U)
 #define VR_YOUTUBE_SCAN_TIMEOUT_SECONDS 240.0
 
@@ -339,8 +341,8 @@ static bool youtube_video_id_valid(const char *identifier, size_t length) {
     return true;
 }
 
-static bool youtube_video_id_from_url(const char *raw, char output[12],
-                                      vr_error *error) {
+bool vr_youtube_video_id_from_url(const char *raw, char output[12],
+                                  vr_error *error) {
     CURLU *url = NULL;
     char *scheme = NULL;
     char *host = NULL;
@@ -787,6 +789,7 @@ static bool add_transport_args(vr_source_args *arguments, vr_error *error) {
     const char *user_agent = getenv("YOUTUBE_USER_AGENT");
     const char *raw_timeout = getenv("YTDLP_SOCKET_TIMEOUT_SECONDS");
     double timeout_value = 20.0;
+    bool include_timeout = true;
     char timeout_text[64];
     char *end = NULL;
     if (user_agent == NULL) user_agent = default_user_agent;
@@ -796,12 +799,19 @@ static bool add_transport_args(vr_source_args *arguments, vr_error *error) {
         !source_args_add_cstr(arguments, "3", error) ||
         !source_args_add_cstr(arguments, "--user-agent", error) ||
         !source_args_add_cstr(arguments, user_agent, error)) return false;
-    if (raw_timeout != NULL) {
+    if (raw_timeout != NULL && raw_timeout[0] != '\0' &&
+        !isspace((unsigned char)raw_timeout[0])) {
+        errno = 0;
         const double parsed = strtod(raw_timeout, &end);
-        while (end != NULL && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) ++end;
-        if (end != raw_timeout && end != NULL && *end == '\0' &&
-            isfinite(parsed) && parsed > 0.0) timeout_value = parsed;
+        if (end != raw_timeout && end != NULL && *end == '\0') {
+            if (errno == 0 && isfinite(parsed) && parsed > 0.0) {
+                timeout_value = parsed;
+            } else {
+                include_timeout = false;
+            }
+        }
     }
+    if (!include_timeout) return true;
     (void)snprintf(timeout_text, sizeof(timeout_text), "%.15g", timeout_value);
     return source_args_add_cstr(arguments, "--socket-timeout", error) &&
            source_args_add_cstr(arguments, timeout_text, error);
@@ -1189,6 +1199,103 @@ done:
 static bool metadata_string(const vr_json_document *document, const char *key,
                             const char **value, size_t *length) {
     return vr_json_object_string(document, key, value, length);
+}
+
+bool vr_youtube_extract_metadata_json(vr_db_pool *database,
+                                      const vr_config *config,
+                                      const char *url, char **json,
+                                      size_t *json_length, vr_error *error) {
+    char expected_id[12];
+    char *cookies = NULL;
+    size_t cookies_length = 0U;
+    char *proxy = NULL;
+    size_t proxy_length = 0U;
+    char *cookie_path = NULL;
+    char *temporary_cookie_path = NULL;
+    char *output = NULL;
+    size_t output_length = 0U;
+    bool cookies_enabled = false;
+    bool compatibility = false;
+    bool succeeded = false;
+    int exit_code = -1;
+    vr_json_document *metadata = NULL;
+    const char *actual_id = NULL;
+    size_t actual_id_length = 0U;
+
+    if (json == NULL || json_length == NULL || database == NULL || config == NULL || url == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid YouTube metadata extraction arguments");
+        return false;
+    }
+    *json = NULL;
+    *json_length = 0U;
+    if (!vr_youtube_video_id_from_url(url, expected_id, error) ||
+        !vr_settings_youtube_runtime_input_json(config, database,
+                                                &cookies, &cookies_length,
+                                                &proxy, &proxy_length,
+                                                &cookies_enabled, &compatibility,
+                                                error)) goto done;
+    (void)proxy_length;
+    if (!resolver_cookie_path(config, cookies_enabled, cookies, cookies_length,
+                              &cookie_path, &temporary_cookie_path, error)) goto done;
+
+    vr_source_args arguments = {0};
+    const char *binary = config->download_binary == NULL
+        ? "yt-dlp" : config->download_binary;
+    bool args_ready = source_args_add_cstr(&arguments, binary, error) &&
+        source_args_add_cstr(&arguments, "--ignore-config", error) &&
+        source_args_add_cstr(&arguments, "--no-playlist", error) &&
+        source_args_add_cstr(&arguments, "--skip-download", error) &&
+        source_args_add_cstr(&arguments, "--dump-single-json", error) &&
+        source_args_add_cstr(&arguments, "--no-warnings", error);
+    if (args_ready && proxy != NULL && proxy[0] != '\0')
+        args_ready = source_args_add_cstr(&arguments, "--proxy", error) &&
+                     source_args_add_cstr(&arguments, proxy, error);
+    if (args_ready && cookie_path != NULL && cookie_path[0] != '\0')
+        args_ready = source_args_add_cstr(&arguments, "--cookies", error) &&
+                     source_args_add_cstr(&arguments, cookie_path, error);
+    if (args_ready)
+        args_ready = add_transport_args(&arguments, error) &&
+                     build_extractor_args(compatibility, &arguments, error) &&
+                     source_args_add_cstr(&arguments, "--", error) &&
+                     source_args_add_cstr(&arguments, url, error);
+    if (!args_ready ||
+        !run_source_process(&arguments, VR_YOUTUBE_METADATA_OUTPUT_LIMIT,
+                            VR_YOUTUBE_METADATA_TIMEOUT_SECONDS,
+                            "yt-dlp metadata extraction timed out",
+                            VR_ERROR_INVALID_ARGUMENT,
+                            "yt-dlp metadata is too large",
+                            &output, &output_length, &exit_code, error)) {
+        source_args_clear(&arguments);
+        goto done;
+    }
+    source_args_clear(&arguments);
+    if (exit_code != 0) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "yt-dlp failed to extract metadata");
+        goto done;
+    }
+    if (!vr_json_parse(output, output_length, VR_YOUTUBE_METADATA_OUTPUT_LIMIT,
+                       &metadata, error)) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "yt-dlp returned invalid JSON metadata");
+        goto done;
+    }
+    if (!vr_json_object_string(metadata, "id", &actual_id, &actual_id_length) ||
+        actual_id_length != 11U || memcmp(actual_id, expected_id, 11U) != 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "yt-dlp video ID mismatch");
+        goto done;
+    }
+    *json = output;
+    *json_length = output_length;
+    output = NULL;
+    succeeded = true;
+done:
+    if (temporary_cookie_path != NULL) (void)unlink(temporary_cookie_path);
+    free(temporary_cookie_path);
+    free(cookie_path);
+    vr_secret_compat_free(cookies, cookies_length);
+    free(proxy);
+    free(output);
+    vr_json_document_free(metadata);
+    return succeeded;
 }
 
 static bool resolve_alias(const vr_config *config, vr_db_pool *database,
@@ -3861,7 +3968,7 @@ bool vr_youtube_ingest_json(vr_db_pool *database, const char *body,
     }
     if (proof_text != NULL &&
         !verify_ingest_proof(proof_text, proof_length, &proof, error)) goto done;
-    if (!youtube_video_id_from_url(url, video_id, error)) goto done;
+    if (!vr_youtube_video_id_from_url(url, video_id, error)) goto done;
     if (!youtube_ingest_create_task(database, video_id, license,
                                     task_uuid, deduped, error)) goto done;
     if (*deduped) {

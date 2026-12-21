@@ -36,6 +36,22 @@ def call(task, *, expected=200):
         return value
 
 
+def call_fetch(task, *, expected=200):
+    request = Request(
+        f"http://127.0.0.1:18080/api/v1/tasks/{task}/actions/youtube_meta",
+        data=b"", method="POST",
+        headers={"x-videoroll-v2-internal-token": token},
+    )
+    try:
+        response = urlopen(request, timeout=20)
+    except HTTPError as error:
+        response = error
+    with response:
+        value = json.load(response)
+        assert response.status == expected, (response.status, expected, value)
+        return value
+
+
 def seed(source_type="youtube", info=None, source_url="https://youtu.be/abcdefghijk"):
     task = str(uuid.uuid4())
     sql(f"""insert into tasks(id,source_type,source_url,source_license,runtime_owner,status)
@@ -86,4 +102,43 @@ call(seed(info={"title": "  \u00a0 "}), expected=400)
 call(seed(info={"title": "x" * 1001}), expected=400)
 call(seed(info={"title": "Bad URL", "webpage_url": "https://example.com/video"}), expected=400)
 call(str(uuid.uuid4()), expected=404)
-print("youtube metadata PASS", flush=True)
+
+call_log = Path(os.environ["VIDEOROLL_YT_META_CALL_LOG"])
+call_log.parent.mkdir(parents=True, exist_ok=True)
+call_log.write_text("", encoding="utf-8")
+fetch_task = seed(info=None)
+fetched = call_fetch(fetch_task)
+assert fetched["metadata"] == {
+    "title": "Extracted 视频",
+    "description": "metadata from offline yt-dlp fixture",
+    "webpage_url": "https://youtu.be/abcdefghijk",
+    "uploader": "Fixture uploader",
+    "upload_date": "20250102",
+    "duration": 61,
+}, fetched
+asset = fetched["metadata_asset"]
+assert asset["task_id"] == fetch_task and asset["kind"] == "metadata_json", asset
+asset_path = root / asset["storage_key"]
+content = asset_path.read_bytes()
+assert asset_path.stat().st_mode & 0o777 == 0o600
+assert hashlib.sha256(content).hexdigest() == asset["sha256"]
+assert sql(f"select count(*) from storage_objects where storage_key='{asset['storage_key']}' and checksum_sha256='{asset['sha256']}' and size_bytes={len(content)}") == "1"
+assert sql(f"select count(*) from storage_object_refs where storage_key='{asset['storage_key']}' and owner_type='task' and owner_id='{fetch_task}' and role='metadata_json'") == "1"
+assert json.loads(content)["title"] == "\u00a0  Extracted 视频  \u3000"
+assert sql(f"select count(*) from assets where task_id='{fetch_task}' and kind='metadata_json'") == "1"
+assert sql(f"select value_json->>'source_title' from app_settings where key='task.title.{fetch_task}'") == "Extracted 视频"
+cached = call_fetch(fetch_task)
+assert cached == fetched, (cached, fetched)
+logged = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines() if line]
+assert len(logged) == 1, logged
+assert all(flag in logged[0] for flag in (
+    "--ignore-config", "--no-playlist", "--skip-download", "--dump-single-json", "--no-warnings", "--"
+)), logged
+wrong_id_task = seed(info=None, source_url="https://youtu.be/zyxwvutsrqp")
+call_fetch(wrong_id_task, expected=400)
+assert sql(f"select count(*) from assets where task_id='{wrong_id_task}' and kind='metadata_json'") == "0"
+call_fetch(seed(source_type="local", info=None), expected=400)
+missing_url = str(uuid.uuid4())
+sql(f"insert into tasks(id,source_type,source_license,runtime_owner,status) values('{missing_url}','youtube','own','rust','downloaded')")
+call_fetch(missing_url, expected=400)
+print("youtube metadata and fetch PASS", flush=True)

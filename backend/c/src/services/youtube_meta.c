@@ -2,16 +2,24 @@
 
 #include "videoroll/youtube_meta.h"
 
+#include "videoroll/crypto.h"
 #include "videoroll/curl_runtime.h"
 #include "videoroll/json.h"
+#include "videoroll/settings_youtube.h"
 #include "videoroll/storage.h"
+#include "videoroll/youtube_sources.h"
 
 #include <curl/curl.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <unicode/uchar.h>
@@ -35,6 +43,14 @@ static bool trim_title(const char *text, size_t length, const char **trimmed,
         if (!u_isUWhiteSpace(codepoint)) {
             if (first == length) first = (size_t)beginning;
             last = (size_t)offset;
+        }
+    }
+    if (first != length) {
+        offset = (int32_t)first;
+        while (offset < (int32_t)last) {
+            UChar32 codepoint;
+            U8_NEXT((const uint8_t *)text, offset, (int32_t)last, codepoint);
+            if (codepoint < 0) return false;
             ++count;
         }
     }
@@ -124,7 +140,580 @@ static bool set_optional_string(vr_json_document *output,
 static int error_status(const vr_error *error) {
     if (error->code == VR_ERROR_INVALID_ARGUMENT) return 400;
     if (error->code == VR_ERROR_NOT_FOUND) return 404;
+    if (error->code == VR_ERROR_UNAVAILABLE) return 502;
     return 500;
+}
+
+#define VR_STORAGE_KEY_LIMIT 1024U
+
+static void bytes_to_hex(const unsigned char *bytes, size_t byte_count,
+                         char *output) {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t index = 0U; index < byte_count; ++index) {
+        output[index * 2U] = digits[bytes[index] >> 4U];
+        output[index * 2U + 1U] = digits[bytes[index] & 0x0fU];
+    }
+    output[byte_count * 2U] = '\0';
+}
+
+static bool random_uuid_text(char output[37], vr_error *error) {
+    static const char digits[] = "0123456789abcdef";
+    unsigned char bytes[16];
+    size_t out = 0U;
+    if (!vr_crypto_random_bytes(bytes, sizeof(bytes))) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "secure random generation failed");
+        return false;
+    }
+    bytes[6] = (unsigned char)((bytes[6] & 0x0fU) | 0x40U);
+    bytes[8] = (unsigned char)((bytes[8] & 0x3fU) | 0x80U);
+    for (size_t index = 0U; index < sizeof(bytes); ++index) {
+        if (index == 4U || index == 6U || index == 8U || index == 10U)
+            output[out++] = '-';
+        output[out++] = digits[bytes[index] >> 4U];
+        output[out++] = digits[bytes[index] & 0x0fU];
+    }
+    output[out] = '\0';
+    vr_crypto_clear(bytes, sizeof(bytes));
+    return true;
+}
+
+static int open_metadata_parent(const char *storage_root, const char *storage_key,
+                                char leaf[256], vr_error *error) {
+    char path[VR_STORAGE_KEY_LIMIT + 1U];
+    size_t length;
+    size_t cursor = 0U;
+    int directory;
+    if (storage_root == NULL || storage_root[0] == '\0' || storage_key == NULL ||
+        (length = strlen(storage_key)) > VR_STORAGE_KEY_LIMIT ||
+        !vr_storage_key_valid(storage_key, length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
+        return -1;
+    }
+    memcpy(path, storage_key, length + 1U);
+    directory = open(storage_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "storage root is unavailable");
+        return -1;
+    }
+    while (cursor < length) {
+        size_t end = cursor;
+        int next;
+        while (end < length && path[end] != '/') ++end;
+        if (end == length) {
+            size_t leaf_length = end - cursor;
+            if (leaf_length >= 256U) {
+                close(directory);
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "metadata filename is too long");
+                return -1;
+            }
+            memcpy(leaf, path + cursor, leaf_length);
+            leaf[leaf_length] = '\0';
+            return directory;
+        }
+        path[end] = '\0';
+        next = openat(directory, path + cursor,
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (next < 0 && errno == ENOENT) {
+            if (mkdirat(directory, path + cursor, 0700) != 0 && errno != EEXIST) {
+                close(directory);
+                vr_error_set(error, VR_ERROR_INTERNAL, "unable to create metadata directory");
+                return -1;
+            }
+            next = openat(directory, path + cursor,
+                          O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        }
+        if (next < 0) {
+            bool symlink = errno == ELOOP;
+            if (!symlink && errno == ENOTDIR) {
+                struct stat status;
+                symlink = fstatat(directory, path + cursor, &status,
+                                  AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(status.st_mode);
+            }
+            close(directory);
+            vr_error_set(error, symlink ? VR_ERROR_INVALID_ARGUMENT : VR_ERROR_INTERNAL,
+                         symlink ? "symbolic link in storage path" :
+                                   "metadata directory is unavailable");
+            return -1;
+        }
+        close(directory);
+        directory = next;
+        cursor = end + 1U;
+    }
+    close(directory);
+    vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
+    return -1;
+}
+
+static bool write_metadata_file(int parent, const char *leaf,
+                                const char *bytes, size_t length,
+                                vr_error *error) {
+    int descriptor = openat(parent, leaf,
+                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                            S_IRUSR | S_IWUSR);
+    size_t written = 0U;
+    bool okay = false;
+    if (descriptor < 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to create metadata asset file");
+        return false;
+    }
+    while (written < length) {
+        ssize_t amount = write(descriptor, bytes + written, length - written);
+        if (amount > 0) {
+            written += (size_t)amount;
+        } else if (amount < 0 && errno == EINTR) {
+            continue;
+        } else {
+            vr_error_set(error, VR_ERROR_INTERNAL, "unable to write metadata asset file");
+            goto done;
+        }
+    }
+    if (fsync(descriptor) != 0 || fsync(parent) != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to sync metadata asset file");
+        goto done;
+    }
+    okay = true;
+done:
+    if (close(descriptor) != 0 && okay) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to close metadata asset file");
+        okay = false;
+    }
+    if (!okay) (void)unlinkat(parent, leaf, 0);
+    return okay;
+}
+
+static bool metadata_view(const vr_json_document *metadata,
+                          const char *fallback_url,
+                          vr_json_document **view, vr_error *error) {
+    const char *raw_title = NULL;
+    const char *title = NULL;
+    size_t raw_title_length = 0U;
+    size_t title_length = 0U;
+    size_t title_characters = 0U;
+    vr_json_value webpage_value;
+    const char *webpage_url;
+    size_t webpage_length;
+    const char *metadata_url = NULL;
+    size_t metadata_url_length = 0U;
+    char *url_copy = NULL;
+    const char *description = "";
+    size_t description_length = 0U;
+    const char *metadata_description = NULL;
+    size_t metadata_description_length = 0U;
+    size_t description_prefix = 0U;
+    bool succeeded = false;
+    *view = NULL;
+    if (metadata == NULL || !vr_json_root_is_object(metadata)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube metadata is not an object");
+        return false;
+    }
+    if (!vr_json_object_string(metadata, "title", &raw_title, &raw_title_length) ||
+        !trim_title(raw_title, raw_title_length, &title, &title_length, &title_characters) ||
+        title_characters == 0U || title_characters > 1000U) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "YouTube metadata title missing or too long");
+        return false;
+    }
+    webpage_url = fallback_url == NULL ? "" : fallback_url;
+    webpage_length = strlen(webpage_url);
+    webpage_value = vr_json_object_get_value(metadata, vr_json_root_value(metadata),
+                                             "webpage_url");
+    if (webpage_value != NULL &&
+        vr_json_value_is_string(metadata, webpage_value, &metadata_url,
+                                &metadata_url_length) && metadata_url_length != 0U) {
+        webpage_url = metadata_url;
+        webpage_length = metadata_url_length;
+    }
+    if (memchr(webpage_url, '\0', webpage_length) != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid URL");
+        return false;
+    }
+    url_copy = strndup(webpage_url, webpage_length);
+    if (url_copy == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy YouTube metadata URL");
+        return false;
+    }
+    if (!allowed_youtube_url(url_copy, error)) goto done;
+    *view = NULL;
+    vr_json_document *result = NULL;
+    if (!vr_json_parse("{}", 2U, 2U * 1024U * 1024U, &result, error) ||
+        !vr_json_object_set_string(result, "title", title, title_length, error)) {
+        vr_json_document_free(result);
+        goto done;
+    }
+    vr_json_value description_value = vr_json_object_get_value(
+        metadata, vr_json_root_value(metadata), "description");
+    if (description_value != NULL &&
+        vr_json_value_is_string(metadata, description_value,
+                                &metadata_description, &metadata_description_length)) {
+        description = metadata_description;
+        description_length = metadata_description_length;
+    }
+    if (!utf8_prefix(description, description_length, VR_YOUTUBE_DESCRIPTION_LIMIT,
+                     &description_prefix) ||
+        !vr_json_object_set_string(result, "description", description,
+                                   description_prefix, error) ||
+        !vr_json_object_set_string(result, "webpage_url", webpage_url,
+                                   webpage_length, error) ||
+        !set_optional_string(result, metadata, "uploader", error) ||
+        !set_optional_string(result, metadata, "upload_date", error)) {
+        vr_json_document_free(result);
+        goto done;
+    }
+    vr_json_value duration_value = vr_json_object_get_value(
+        metadata, vr_json_root_value(metadata), "duration");
+    double duration = 0.0;
+    if (duration_value != NULL && vr_json_value_number(metadata, duration_value, &duration) &&
+        isfinite(duration) && duration >= 0.0) {
+        uint64_t seconds = duration >= (double)UINT64_MAX
+            ? UINT64_MAX : (uint64_t)duration;
+        if (!vr_json_object_set_u64(result, "duration", seconds, error)) {
+            vr_json_document_free(result);
+            goto done;
+        }
+    } else if (!vr_json_object_set_null(result, "duration", error)) {
+        vr_json_document_free(result);
+        goto done;
+    }
+    *view = result;
+    succeeded = true;
+done:
+    free(url_copy);
+    return succeeded;
+}
+
+static bool latest_metadata(vr_db_pool *database, const char *storage_root,
+                            const char *task_id, vr_json_document **metadata,
+                            vr_json_document **asset, bool *found,
+                            vr_error *error) {
+    static const char query[] =
+        "SELECT json_build_object('id',id,'task_id',task_id,'kind',kind::text,"
+        "'storage_key',storage_key,'sha256',sha256,'size_bytes',size_bytes,"
+        "'duration_ms',duration_ms,'created_at',created_at)::text,storage_key"
+        " FROM assets WHERE task_id=$1::uuid AND kind='metadata_json'::asset_kind"
+        " ORDER BY created_at DESC,id DESC LIMIT 1";
+    vr_db_result *row = NULL;
+    char *bytes = NULL;
+    size_t bytes_length = 0U;
+    bool okay = false;
+    *metadata = NULL;
+    *asset = NULL;
+    *found = false;
+    if (!vr_db_query_params(database, query, 1, (const char *const[]){task_id},
+                            &row, error)) goto done;
+    if (vr_db_result_rows(row) == 0U) {
+        okay = true;
+        goto done;
+    }
+    const char *asset_json = vr_db_result_value(row, 0U, 0U, NULL);
+    const char *storage_key = vr_db_result_value(row, 0U, 1U, NULL);
+    if (asset_json == NULL || storage_key == NULL ||
+        !vr_json_parse(asset_json, strlen(asset_json), 2U * 1024U * 1024U,
+                       asset, error) || !vr_json_root_is_object(*asset)) goto done;
+    if (!vr_storage_read_file(storage_root, storage_key, VR_YOUTUBE_METADATA_LIMIT,
+                              &bytes, &bytes_length, error)) goto done;
+    if (!vr_json_parse(bytes, bytes_length, VR_YOUTUBE_METADATA_LIMIT, metadata, error) ||
+        !vr_json_root_is_object(*metadata)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "cached YouTube metadata corrupt");
+        goto done;
+    }
+    *found = true;
+    okay = true;
+done:
+    vr_db_result_free(row);
+    free(bytes);
+    if (!okay) {
+        vr_json_document_free(*metadata);
+        vr_json_document_free(*asset);
+        *metadata = NULL;
+        *asset = NULL;
+    }
+    return okay;
+}
+
+static bool metadata_action_response(const vr_json_document *view,
+                                     const vr_json_document *asset,
+                                     char **response, vr_error *error) {
+    char *view_json = NULL;
+    char *asset_json = NULL;
+    size_t view_length = 0U;
+    size_t asset_length = 0U;
+    size_t total;
+    bool okay = false;
+    *response = NULL;
+    if (!vr_json_write(view, &view_json, &view_length, error) ||
+        !vr_json_write(asset, &asset_json, &asset_length, error)) goto done;
+    static const char prefix[] = "{\"metadata\":";
+    static const char middle[] = ",\"metadata_asset\":";
+    static const char suffix[] = "}";
+    if (view_length > SIZE_MAX - sizeof(prefix) - sizeof(middle) - sizeof(suffix) ||
+        asset_length > SIZE_MAX - sizeof(prefix) - sizeof(middle) - sizeof(suffix) - view_length) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "YouTube metadata response is too large");
+        goto done;
+    }
+    total = (sizeof(prefix) - 1U) + view_length + (sizeof(middle) - 1U) +
+            asset_length + (sizeof(suffix) - 1U);
+    *response = malloc(total + 1U);
+    if (*response == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate YouTube metadata response");
+        goto done;
+    }
+    size_t cursor = 0U;
+    memcpy(*response + cursor, prefix, sizeof(prefix) - 1U);
+    cursor += sizeof(prefix) - 1U;
+    memcpy(*response + cursor, view_json, view_length);
+    cursor += view_length;
+    memcpy(*response + cursor, middle, sizeof(middle) - 1U);
+    cursor += sizeof(middle) - 1U;
+    memcpy(*response + cursor, asset_json, asset_length);
+    cursor += asset_length;
+    memcpy(*response + cursor, suffix, sizeof(suffix) - 1U);
+    cursor += sizeof(suffix) - 1U;
+    (*response)[cursor] = '\0';
+    vr_error_clear(error);
+    okay = true;
+done:
+    free(view_json);
+    free(asset_json);
+    if (!okay) {
+        free(*response);
+        *response = NULL;
+    }
+    return okay;
+}
+
+int vr_task_youtube_metadata_fetch(vr_db_pool *database, const vr_config *config,
+                                   const char *task_id, char **response,
+                                   vr_error *error) {
+    static const char task_sql[] =
+        "SELECT t.source_type::text,t.source_url FROM tasks t WHERE t.id=$1::uuid"
+        " AND (t.runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows v"
+        " WHERE v.task_id=t.id))";
+    static const char ownership_sql[] =
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1::uuid AND runtime_owner='rust')";
+    static const char object_sql[] =
+        "INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
+        " VALUES($1,$2,$3::bigint,'live',now()+interval '2 days')";
+    static const char reference_sql[] =
+        "INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role)"
+        " VALUES($1,'task',$2::uuid,'metadata_json')";
+    static const char title_sql[] =
+        "INSERT INTO app_settings(key,value_json,version)"
+        " VALUES('task.title.'||$1::text,jsonb_build_object('source_title',$2::text),1)"
+        " ON CONFLICT(key) DO UPDATE SET value_json=CASE"
+        " WHEN NULLIF(trim(app_settings.value_json->>'source_title'),'') IS NULL"
+        " THEN jsonb_set(app_settings.value_json,'{source_title}',to_jsonb($2::text),true)"
+        " ELSE app_settings.value_json END,version=CASE"
+        " WHEN NULLIF(trim(app_settings.value_json->>'source_title'),'') IS NULL"
+        " THEN app_settings.version+1 ELSE app_settings.version END,updated_at=now()";
+    static const char asset_sql[] =
+        "INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes)"
+        " VALUES($1::uuid,$2::uuid,'metadata_json'::asset_kind,$3,$4,$5::bigint)"
+        " RETURNING json_build_object('id',id,'task_id',task_id,'kind',kind::text,"
+        "'storage_key',storage_key,'sha256',sha256,'size_bytes',size_bytes,"
+        "'duration_ms',duration_ms,'created_at',created_at)::text";
+    vr_db_result *task = NULL;
+    vr_db_result *row = NULL;
+    vr_db_transaction *transaction = NULL;
+    vr_json_document *metadata = NULL;
+    vr_json_document *view = NULL;
+    vr_json_document *asset = NULL;
+    char *fetched = NULL;
+    char *serialized = NULL;
+    size_t fetched_length = 0U;
+    size_t serialized_length = 0U;
+    char task_id_lower[37];
+    char video_id[12];
+    char asset_id[37];
+    char storage_key[128];
+    char leaf[256];
+    char digest_hex[65];
+    unsigned char digest[32];
+    char size_text[32];
+    const char *source_url = NULL;
+    char *source_url_owned = NULL;
+    const char *title = NULL;
+    size_t title_length = 0U;
+    int parent = -1;
+    bool file_written = false;
+    bool committed = false;
+    bool found = false;
+    bool succeeded = false;
+    int status = 500;
+    vr_error_clear(error);
+    if (response == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid YouTube metadata action arguments");
+        return 400;
+    }
+    *response = NULL;
+    if (database == NULL || config == NULL || task_id == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid YouTube metadata action arguments");
+        return 400;
+    }
+    if (strlen(task_id) != 36U) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid task id for YouTube metadata");
+        return 400;
+    }
+    for (size_t index = 0U; index < 36U; ++index) {
+        char byte = task_id[index];
+        task_id_lower[index] = byte >= 'A' && byte <= 'F'
+            ? (char)(byte - 'A' + 'a') : byte;
+    }
+    task_id_lower[36] = '\0';
+    if (!vr_db_query_params(database, task_sql, 1,
+            (const char *const[]){task_id_lower}, &task, error)) goto done;
+    if (vr_db_result_rows(task) == 0U) {
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "V2 task not found");
+        status = 404;
+        goto done;
+    }
+    const char *source_type = vr_db_result_value(task, 0U, 0U, NULL);
+    if (source_type == NULL || strcmp(source_type, "youtube") != 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "not a YouTube task");
+        status = 400;
+        goto done;
+    }
+    source_url = vr_db_result_value(task, 0U, 1U, NULL);
+    if (source_url == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube source URL missing");
+        status = 400;
+        goto done;
+    }
+    source_url_owned = strdup(source_url);
+    if (source_url_owned == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy YouTube source URL");
+        goto done;
+    }
+    source_url = source_url_owned;
+    if (!vr_youtube_video_id_from_url(source_url, video_id, error)) {
+        status = 400;
+        goto done;
+    }
+    vr_db_result_free(task);
+    task = NULL;
+    if (!latest_metadata(database, config->storage_root, task_id_lower,
+                         &metadata, &asset, &found, error)) {
+        status = error_status(error);
+        goto done;
+    }
+    if (found) {
+        if (!metadata_view(metadata, source_url, &view, error) ||
+            !metadata_action_response(view, asset, response, error)) {
+            status = error_status(error);
+            goto done;
+        }
+        status = 200;
+        succeeded = true;
+        goto done;
+    }
+    if (!vr_youtube_extract_metadata_json(database, config, source_url,
+                                          &fetched, &fetched_length, error)) {
+        status = error_status(error);
+        goto done;
+    }
+    if (!vr_json_parse(fetched, fetched_length, VR_YOUTUBE_METADATA_LIMIT,
+                       &metadata, error) || !vr_json_root_is_object(metadata) ||
+        !metadata_view(metadata, source_url, &view, error)) {
+        if (error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube metadata is not an object");
+        status = error_status(error);
+        goto done;
+    }
+    if (!vr_json_write(metadata, &serialized, &serialized_length, error)) {
+        status = error_status(error);
+        goto done;
+    }
+    if (serialized_length > VR_YOUTUBE_METADATA_LIMIT) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube metadata too large");
+        status = 400;
+        goto done;
+    }
+    if (!vr_crypto_sha256((const unsigned char *)serialized, serialized_length, digest)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to hash YouTube metadata");
+        goto done;
+    }
+    bytes_to_hex(digest, sizeof(digest), digest_hex);
+    vr_crypto_clear(digest, sizeof(digest));
+    if (!random_uuid_text(asset_id, error)) goto done;
+    int key_length = snprintf(storage_key, sizeof(storage_key),
+                              "v2/youtube-meta/%s/%s.json", task_id_lower, asset_id);
+    if (key_length < 0 || (size_t)key_length >= sizeof(storage_key)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "metadata storage key is too long");
+        goto done;
+    }
+    parent = open_metadata_parent(config->storage_root, storage_key, leaf, error);
+    if (parent < 0) goto done;
+    if (!write_metadata_file(parent, leaf, serialized, serialized_length, error)) goto done;
+    file_written = true;
+    title = NULL;
+    if (!vr_json_object_string(metadata, "title", &title, &title_length) ||
+        !trim_title(title, title_length, &title, &title_length, &(size_t){0U}) ||
+        memchr(title, '\0', title_length) != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube metadata title missing or too long");
+        status = 400;
+        goto done;
+    }
+    (void)snprintf(size_text, sizeof(size_text), "%zu", serialized_length);
+    if (!vr_db_transaction_begin(database, &transaction, error) ||
+        !vr_db_transaction_query(transaction, ownership_sql, 1,
+            (const char *const[]){task_id_lower}, &row, error)) goto done;
+    if (vr_db_result_rows(row) != 1U ||
+        strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") != 0) {
+        vr_db_result_free(row);
+        row = NULL;
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "V2 task ownership lost");
+        status = 404;
+        goto done;
+    }
+    vr_db_result_free(row);
+    row = NULL;
+    if (!vr_db_transaction_query(transaction, object_sql, 3,
+            (const char *const[]){storage_key, digest_hex, size_text}, &row, error)) goto done;
+    vr_db_result_free(row);
+    row = NULL;
+    if (!vr_db_transaction_query(transaction, reference_sql, 2,
+            (const char *const[]){storage_key, task_id_lower}, &row, error)) goto done;
+    vr_db_result_free(row);
+    row = NULL;
+    if (!vr_db_transaction_query(transaction, title_sql, 2,
+            (const char *const[]){task_id_lower, title}, &row, error)) goto done;
+    vr_db_result_free(row);
+    row = NULL;
+    if (!vr_db_transaction_query(transaction, asset_sql, 5,
+            (const char *const[]){asset_id, task_id_lower, storage_key,
+                                  digest_hex, size_text}, &row, error) ||
+        vr_db_result_rows(row) != 1U) goto done;
+    const char *asset_json = vr_db_result_value(row, 0U, 0U, NULL);
+    if (asset_json == NULL || !vr_json_parse(asset_json, strlen(asset_json),
+            2U * 1024U * 1024U, &asset, error) || !vr_json_root_is_object(asset)) goto done;
+    vr_db_result_free(row);
+    row = NULL;
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    committed = true;
+    if (!metadata_action_response(view, asset, response, error)) goto done;
+    status = 200;
+    succeeded = true;
+done:
+    vr_db_result_free(task);
+    vr_db_result_free(row);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    if (file_written && !committed && parent >= 0) (void)unlinkat(parent, leaf, 0);
+    if (parent >= 0) close(parent);
+    vr_json_document_free(metadata);
+    vr_json_document_free(view);
+    vr_json_document_free(asset);
+    free(fetched);
+    free(serialized);
+    free(source_url_owned);
+    if (!succeeded) {
+        free(*response);
+        *response = NULL;
+        if (status == 500) status = error_status(error);
+    }
+    return status;
 }
 
 int vr_task_youtube_metadata(vr_db_pool *database, const char *storage_root,

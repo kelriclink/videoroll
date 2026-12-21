@@ -38,5 +38,11 @@ bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
 bool vr_youtube_sources_delete_json(vr_db_pool *database, const char *path,
                                     char **json, size_t *json_length,
                                     vr_error *error);
+bool vr_youtube_video_id_from_url(const char *raw, char output[12],
+                                  vr_error *error);
+bool vr_youtube_extract_metadata_json(vr_db_pool *database,
+                                      const vr_config *config,
+                                      const char *url, char **json,
+                                      size_t *json_length, vr_error *error);
 
 #endif

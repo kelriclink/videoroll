@@ -404,6 +404,28 @@ static int get_task_youtube_metadata(struct lws *wsi, vr_http_session *session,
     return queued;
 }
 
+static int post_task_youtube_metadata(struct lws *wsi, vr_http_session *session,
+                                      const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char *response = NULL;
+    vr_error error;
+    vr_error_clear(&error);
+    if (!task_uuid_from_path(path, "/actions/youtube_meta", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    int status = vr_task_youtube_metadata_fetch(context->database, context->config,
+                                                task_id, &response, &error);
+    if (status != 200) {
+        const char *message = status == 500 ? "internal server error" :
+                              status == 502 ? "upstream temporarily unavailable" : error.message;
+        return queue_render_management_detail(wsi, session, (unsigned int)status, message);
+    }
+    int queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return queued;
+}
+
 static int get_task_youtube_download_progress(struct lws *wsi,
                                               vr_http_session *session,
                                               const vr_http_context *context,
@@ -2747,6 +2769,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_cached_youtube_meta") == 0) {
         return get_task_youtube_metadata(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "fetch_youtube_meta") == 0) {
+        return post_task_youtube_metadata(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_youtube_download_progress") == 0) {
