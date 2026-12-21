@@ -135,7 +135,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "PUT", "/tasks/{task_id}/publish_meta", "put_task_publish_meta", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/publish_meta/draft", "get_task_publish_meta_draft", "PublishMetaDraftResponse", "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/publish_meta/draft", "generate_task_publish_meta_draft", "PublishMetaDraftResponse", "not_started", "inventory_only", false},
-    {"orchestrator_api", "GET", "/tasks/{task_id}/publish_review", "get_task_publish_review", "TaskPublishReviewRead", "not_started", "inventory_only", false},
+    {"orchestrator_api", "GET", "/tasks/{task_id}/publish_review", "get_task_publish_review", "TaskPublishReviewRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/subtitle_jobs", "list_task_subtitle_jobs", "list[SubtitleJobSummary]", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/upload/cover", "upload_task_cover", "AssetRead", "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/upload/video", "upload_task_video", "AssetRead", "not_started", "inventory_only", false},
