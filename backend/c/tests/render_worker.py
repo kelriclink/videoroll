@@ -763,6 +763,113 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         sql(
             f"update vr2_render_executions set state='canceled',lease_until=null where id='{bad_execution}'"
         )
+
+        explicit_task, explicit_flow, explicit_job, explicit_execution, explicit_subtitle_job = [
+            str(uuid.uuid4()) for _ in range(5)
+        ]
+        explicit_srt_key = (
+            f"v2/sub/{explicit_task}/{explicit_subtitle_job}/subtitle.srt"
+        )
+        explicit_srt_path = storage_root / explicit_srt_key
+        explicit_srt_path.parent.mkdir(parents=True, exist_ok=True)
+        explicit_srt_path.write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\nExplicit publication subtitle\n"
+        )
+        explicit_srt_digest = hashlib.sha256(explicit_srt_path.read_bytes()).hexdigest()
+        explicit_input_key = "claim-fixture/explicit-pinned.mp4"
+        explicit_input_path = storage_root / explicit_input_key
+        explicit_input_path.write_bytes(input_fixture)
+        explicit_input_digest = hashlib.sha256(explicit_input_path.read_bytes()).hexdigest()
+        explicit_config = {
+            "after_render_input": {
+                "key": explicit_input_key,
+                "sha256": explicit_input_digest,
+            },
+            "after_render_publish": {"platforms": ["bilibili"]},
+            "auto_publish": True,
+            "auto_publish_platforms": ["bilibili"],
+            "auto_dub_p2": False,
+            "render": {"burn_in": False, "soft_sub": True},
+        }
+        explicit_result = {"srt_key": explicit_srt_key, "ass_key": None}
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+            values('{explicit_task}','local','own','subtitle_ready','rust');
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes)
+            values
+                (gen_random_uuid(),'{explicit_task}','video_raw','{explicit_input_key}','{explicit_input_digest}',{len(input_fixture)}),
+                (gen_random_uuid(),'{explicit_task}','subtitle_srt','{explicit_srt_key}','{explicit_srt_digest}',{explicit_srt_path.stat().st_size});
+            insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+            values('{explicit_flow}','{explicit_task}',1,'render','running','{json.dumps(explicit_config)}');
+            insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket,result) values
+                ('{explicit_subtitle_job}','{explicit_task}','{explicit_flow}',1,'subtitle','{explicit_subtitle_job}','succeeded','{explicit_subtitle_job}','{json.dumps(explicit_result)}'),
+                ('{explicit_job}','{explicit_task}','{explicit_flow}',1,'render','{explicit_job}','awaiting','{explicit_execution}',null);
+            insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec)
+            values('{explicit_execution}','{explicit_job}','{explicit_flow}','{explicit_task}','queued',0,'noop','{{}}')"""
+        )
+        explicit_claim = call(claim, req, k)
+        assert explicit_claim["execution"]["id"] == explicit_execution
+        explicit_spec = explicit_claim["render_spec"]
+        assert explicit_spec["mode"] == "soft_sub"
+        assert explicit_spec["request"]["input_key"] == explicit_input_key
+        assert explicit_spec["request"]["srt_key"] == explicit_srt_key
+        assert [a["role"] for a in explicit_spec["artifacts"]] == ["input", "srt"]
+        assert explicit_spec["artifacts"][0]["sha256"] == explicit_input_digest
+        assert explicit_spec["artifacts"][1]["sha256"] == explicit_srt_digest
+        sql(
+            f"""update vr2_render_executions set state='canceled',lease_until=null
+            where id='{explicit_execution}';
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes,created_at)
+            values(gen_random_uuid(),'{explicit_task}','video_raw','claim-fixture/newer-input.mp4',
+                '{newer_input_digest}',{len(newer_input_fixture)},now()+interval '1 minute');
+            update vr2_render_executions set state='queued',attempt=0,worker_id=null,
+                fence_token=null,lease_until=null,render_spec='{{}}'::jsonb
+            where id='{explicit_execution}'"""
+        )
+        call(claim, req, k, 409)
+        assert sql(
+            f"select state from vr2_render_executions where id='{explicit_execution}'"
+        ) == "queued"
+        sql(
+            f"""delete from assets where task_id='{explicit_task}'
+            and storage_key='claim-fixture/newer-input.mp4';
+            update vr2_render_executions set state='queued',attempt=0,worker_id=null,
+                fence_token=null,lease_until=null,render_spec='{{}}'::jsonb
+            where id='{explicit_execution}'"""
+        )
+        explicit_input_path.write_bytes(newer_input_fixture)
+        call(claim, req, k, 409)
+        assert sql(
+            f"select state from vr2_render_executions where id='{explicit_execution}'"
+        ) == "queued"
+        sql(
+            f"update vr2_render_executions set state='canceled',lease_until=null where id='{explicit_execution}'"
+        )
+
+        no_receipt_task, no_receipt_flow, no_receipt_job, no_receipt_execution = [
+            str(uuid.uuid4()) for _ in range(4)
+        ]
+        no_receipt_config = dict(explicit_config)
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+            values('{no_receipt_task}','local','own','subtitle_ready','rust');
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes)
+            values(gen_random_uuid(),'{no_receipt_task}','video_raw','{explicit_input_key}','{explicit_input_digest}',{len(input_fixture)});
+            insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+            values('{no_receipt_flow}','{no_receipt_task}',1,'render','running','{json.dumps(no_receipt_config)}');
+            insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket)
+            values('{no_receipt_job}','{no_receipt_task}','{no_receipt_flow}',1,'render','{no_receipt_job}','awaiting','{no_receipt_execution}');
+            insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec)
+            values('{no_receipt_execution}','{no_receipt_job}','{no_receipt_flow}','{no_receipt_task}','queued',0,'noop','{{}}')"""
+        )
+        call(claim, req, k, 409)
+        assert sql(
+            f"select state from vr2_render_executions where id='{no_receipt_execution}'"
+        ) == "queued"
+        sql(
+            f"update vr2_render_executions set state='canceled',lease_until=null where id='{no_receipt_execution}'"
+        )
+
         t3, f3, j3, e3 = [str(uuid.uuid4()) for _ in range(4)]
         subtitle_key = "claim-fixture/subtitles.srt"
         subtitle_digest = hashlib.sha256((storage_root / subtitle_key).read_bytes()).hexdigest()
