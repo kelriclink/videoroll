@@ -82,7 +82,7 @@ static bool asset_digest_matches(vr_db_transaction *tx, const char *storage_root
                                  const char *storage_key, vr_error *error) {
     static const char query[] =
         "SELECT sha256,size_bytes::text FROM assets WHERE task_id=$1::uuid "
-        "AND kind::text=$2 AND storage_key=$3 ORDER BY created_at DESC LIMIT 1";
+        "AND kind::text=$2 AND storage_key=$3 ORDER BY created_at DESC,id DESC LIMIT 1";
     vr_db_result *row = NULL;
     const char *recorded_sha;
     const char *recorded_size;
@@ -724,7 +724,6 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "AND r.attempt<5 AND r.uploaded_asset_id IS NULL "
         "AND (r.state='queued' OR (r.state IN ('running','uploading') AND r.lease_until<now())) "
         "AND ((j.stage='render' AND r.mode<>'dub_burn_in' "
-        "AND NOT (w.configuration ? 'subtitle_resume_plan') "
         "AND NOT (w.configuration ? 'after_render_publish')) "
         "OR (j.stage='dubbing' AND r.mode='dub_burn_in' AND $1::bool)) "
         "ORDER BY t.priority DESC,r.created_at FOR UPDATE OF r SKIP LOCKED LIMIT 1";
@@ -770,29 +769,53 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "'video_preset',COALESCE(raw->'video_preset','null'::jsonb),'rate_control',COALESCE(raw->'rate_control','null'::jsonb),"
         "'bitrate_kbps',COALESCE(raw->'bitrate_kbps','null'::jsonb),'ass_style',COALESCE(raw->'ass_style','\"clean_white\"'::jsonb)) AS render_profile "
         "FROM p), subtitle AS (SELECT prof.*,s.id AS subtitle_job,s.result AS subtitle_result,"
-        "(SELECT storage_key FROM assets WHERE task_id=prof.task_id AND kind::text='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1) AS source_key,"
+        "CASE WHEN prof.cfg ? 'subtitle_resume_plan' THEN prof.cfg#>>'{subtitle_resume_plan,video,key}' "
+        "ELSE (SELECT storage_key FROM assets WHERE task_id=prof.task_id AND kind::text='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1) END AS source_key,"
         "(SELECT storage_key FROM assets WHERE task_id=prof.task_id AND kind::text='subtitle_ass' ORDER BY created_at DESC,id DESC LIMIT 1) AS latest_ass,"
         "(SELECT storage_key FROM assets WHERE task_id=prof.task_id AND kind::text='subtitle_srt' ORDER BY created_at DESC,id DESC LIMIT 1) AS latest_srt,"
         "(SELECT storage_key FROM assets WHERE task_id=prof.task_id AND kind::text='subtitle_ass' AND storage_key='v2/render/'||prof.task_id::text||'/'||prof.job_id::text||'/subtitle-layout-v2.ass' LIMIT 1) AS prepared_ass,"
         "(SELECT storage_key FROM assets WHERE task_id=prof.task_id AND kind::text='subtitle_ass' AND storage_key='v2/render/'||prof.task_id::text||'/'||prof.job_id::text||'/subtitle.ass' LIMIT 1) AS old_prepared_ass "
         "FROM prof LEFT JOIN LATERAL (SELECT id,result FROM vr2_jobs WHERE task_id=prof.task_id AND workflow_id=prof.workflow_id AND stage='subtitle' AND state='succeeded' LIMIT 1) s ON true), ";
+    static const char claim_normal_resume[] =
+        "resume AS (SELECT subtitle.*,CASE WHEN NOT (cfg ? 'subtitle_resume_plan') THEN true ELSE COALESCE("
+        "jsonb_typeof(cfg->'subtitle_resume_plan')='object' "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'original_job')='string' "
+        "AND (cfg->'subtitle_resume_plan'->>'original_job') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'video')='object' "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'video'->'key')='string' "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'video'->'sha256')='string' "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'source')='object' "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'source'->'key')='string' "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'source'->'sha256')='string' "
+        "AND (NOT ((cfg->'subtitle_resume_plan') ? 'final_segments') "
+        "OR jsonb_typeof(cfg->'subtitle_resume_plan'->'final_segments')='null' "
+        "OR (jsonb_typeof(cfg->'subtitle_resume_plan'->'final_segments')='object' "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'final_segments'->'key')='string' "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'final_segments'->'sha256')='string')) "
+        "AND jsonb_typeof(cfg->'subtitle_resume_plan'->'original_translated')='boolean' "
+        "AND subtitle_result->'subtitle_resume_plan'=cfg->'subtitle_resume_plan',false) END AS resume_plan_valid "
+        "FROM subtitle), ";
     static const char claim_normal_keys[] =
-        "keys AS (SELECT subtitle.*,CASE WHEN subtitle_job IS NULL THEN latest_ass WHEN subtitle_result->'no_speech'='true'::jsonb THEN NULL "
+        "keys AS (SELECT resume.*,CASE WHEN subtitle_job IS NULL THEN latest_ass WHEN subtitle_result->'no_speech'='true'::jsonb THEN NULL "
         "WHEN subtitle_result->>'srt_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.srt' "
         "AND subtitle_result->>'ass_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.ass' THEN subtitle_result->>'ass_key' "
         "WHEN subtitle_result->>'srt_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.srt' THEN NULL ELSE latest_ass END AS current_ass,"
         "CASE WHEN subtitle_job IS NULL THEN latest_srt WHEN subtitle_result->'no_speech'='true'::jsonb THEN NULL "
         "WHEN subtitle_result->>'srt_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.srt' THEN subtitle_result->>'srt_key' "
         "ELSE latest_srt END AS current_srt,"
-        "CASE WHEN subtitle_job IS NULL OR subtitle_result->'no_speech'='true'::jsonb OR "
+        "CASE WHEN cfg ? 'subtitle_resume_plan' THEN resume_plan_valid AND subtitle_job IS NOT NULL "
+        "AND subtitle_result->>'srt_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.srt' "
+        "AND (subtitle_result->'ass_key' IS NULL OR subtitle_result->'ass_key'='null'::jsonb OR "
+        "subtitle_result->>'ass_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.ass') "
+        "ELSE CASE WHEN subtitle_job IS NULL OR subtitle_result->'no_speech'='true'::jsonb OR "
         "subtitle_result->>'srt_key' IS DISTINCT FROM 'v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.srt' THEN true ELSE "
         "(subtitle_result->'ass_key' IS NULL OR subtitle_result->'ass_key'='null'::jsonb OR "
-        "subtitle_result->>'ass_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.ass') END AS receipt_valid,"
+        "subtitle_result->>'ass_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.ass') END END AS receipt_valid,"
         "CASE WHEN subtitle_job IS NOT NULL AND subtitle_result->'no_speech' IS DISTINCT FROM 'true'::jsonb "
         "AND subtitle_result->>'srt_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.srt' "
         "AND subtitle_result->>'ass_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.ass' THEN subtitle_result->>'ass_key' END AS receipt_ass,"
         "CASE WHEN subtitle_job IS NOT NULL AND subtitle_result->'no_speech' IS DISTINCT FROM 'true'::jsonb "
-        "AND subtitle_result->>'srt_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.srt' THEN subtitle_result->>'srt_key' END AS receipt_srt FROM subtitle), ";
+        "AND subtitle_result->>'srt_key'='v2/sub/'||task_id::text||'/'||subtitle_job::text||'/subtitle.srt' THEN subtitle_result->>'srt_key' END AS receipt_srt FROM resume), ";
     static const char claim_normal_suffix[] =
         "chosen AS (SELECT keys.*,COALESCE(prepared_ass,old_prepared_ass,current_ass) AS ass_key,current_srt AS srt_key,"
         "CASE WHEN render_profile->'burn_in'='true'::jsonb AND COALESCE(prepared_ass,old_prepared_ass,current_ass) IS NOT NULL THEN 'burn_in' "
@@ -819,9 +842,13 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "AND COALESCE(jsonb_typeof(specs.render_profile->'bitrate_kbps'),'null') IN ('number','null') "
         "AND NOT (specs.render_profile->'burn_in'='true'::jsonb AND specs.srt_key IS NOT NULL AND specs.ass_key IS NULL) "
         "AND EXISTS(SELECT 1 FROM assets WHERE task_id=specs.task_id AND storage_key=specs.source_key) "
+        "AND (NOT (specs.cfg ? 'subtitle_resume_plan') OR "
+        "(SELECT a.sha256 FROM assets a WHERE a.task_id=specs.task_id AND a.kind::text='video_raw' "
+        "AND a.storage_key=specs.source_key ORDER BY a.created_at DESC,a.id DESC LIMIT 1)="
+        "specs.cfg->'subtitle_resume_plan'->'video'->>'sha256') "
         "AND (specs.ass_key IS NULL OR EXISTS(SELECT 1 FROM assets WHERE task_id=specs.task_id AND storage_key=specs.ass_key)) "
         "AND (specs.srt_key IS NULL OR EXISTS(SELECT 1 FROM assets WHERE task_id=specs.task_id AND storage_key=specs.srt_key)) "
-        "RETURNING e.id::text,e.worker_id::text,e.job_id::text,e.attempt,e.fence_token,e.state,e.progress,e.lease_until::text,e.render_spec::text,specs.receipt_ass,specs.receipt_srt) "
+        "RETURNING e.id::text,e.worker_id::text,e.job_id::text,e.attempt,e.fence_token,e.state,e.progress,e.lease_until::text,e.render_spec::text,specs.receipt_ass,specs.receipt_srt,(specs.cfg ? 'subtitle_resume_plan')) "
         "SELECT * FROM leased";
     static const char update_spec[] =
         "UPDATE vr2_render_executions SET render_spec=$1::jsonb,updated_at=now() "
@@ -837,13 +864,17 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
     size_t response_length = 0U;
     int code = 500;
     char claim_normal[sizeof(claim_normal_prefix) + sizeof(claim_normal_profile) +
-                      sizeof(claim_normal_keys) + sizeof(claim_normal_suffix) - 3U];
+                      sizeof(claim_normal_resume) + sizeof(claim_normal_keys) +
+                      sizeof(claim_normal_suffix) - 4U];
     size_t claim_normal_offset = 0U;
     memcpy(claim_normal, claim_normal_prefix, sizeof(claim_normal_prefix) - 1U);
     claim_normal_offset = sizeof(claim_normal_prefix) - 1U;
     memcpy(claim_normal + claim_normal_offset, claim_normal_profile,
            sizeof(claim_normal_profile) - 1U);
     claim_normal_offset += sizeof(claim_normal_profile) - 1U;
+    memcpy(claim_normal + claim_normal_offset, claim_normal_resume,
+           sizeof(claim_normal_resume) - 1U);
+    claim_normal_offset += sizeof(claim_normal_resume) - 1U;
     memcpy(claim_normal + claim_normal_offset, claim_normal_keys,
            sizeof(claim_normal_keys) - 1U);
     claim_normal_offset += sizeof(claim_normal_keys) - 1U;
@@ -904,6 +935,7 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
     execution_id[36] = '\0';
     bool p2 = strcmp(mode, "dub_burn_in") == 0;
     vr_db_result_free(row); row = NULL;
+    code = 500;
     if (!make_fence(fence)) goto done;
     const char *parameters[] = {worker_id, fence, execution_id};
     if (!vr_db_transaction_query(tx, p2 ? claim_p2 : claim_normal, 3,
@@ -934,6 +966,8 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         code = 200;
         goto done;
     }
+    const char *resume_text = vr_db_result_value(row, 0U, 11U, NULL);
+    bool resume_plan_claim = resume_text != NULL && strcmp(resume_text, "t") == 0;
     size_t receipt_ass_length = 0U, receipt_srt_length = 0U;
     if (!copy_optional_column(row, 9U, &receipt_ass_key, &receipt_ass_length, &error) ||
         !copy_optional_column(row, 10U, &receipt_srt_key, &receipt_srt_length, &error)) {
@@ -951,11 +985,23 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         artifact_count > 3U) {
         free(spec_json); vr_json_document_free(spec_doc); code = 409; goto done;
     }
+    vr_json_value spec_root = vr_json_root_value(spec_doc);
+    vr_json_value spec_request = vr_json_object_get_value(spec_doc, spec_root, "request");
     const char *task_id_text, *job_id_text;
     size_t task_id_length, job_id_length;
+    const char *resume_input_key = NULL;
+    size_t resume_input_key_length = 0U;
     if (!vr_json_object_string(spec_doc, "task_id", &task_id_text, &task_id_length) ||
         !vr_json_object_string(spec_doc, "render_job_id", &job_id_text, &job_id_length) ||
         !uuid_text(task_id_text, task_id_length) || !uuid_text(job_id_text, job_id_length) ||
+        (resume_plan_claim &&
+         (!vr_json_value_is_string(spec_doc,
+                                   vr_json_object_get_value(spec_doc, spec_request, "input_key"),
+                                   &resume_input_key, &resume_input_key_length) ||
+          resume_input_key_length == 0U ||
+          memchr(resume_input_key, '\0', resume_input_key_length) != NULL ||
+          !asset_digest_matches(tx, storage_root, task_id_text, "video_raw",
+                                resume_input_key, &error))) ||
         (receipt_ass_key != NULL && !asset_digest_matches(
             tx, storage_root, task_id_text, "subtitle_ass", receipt_ass_key, &error)) ||
         (receipt_srt_key != NULL && !asset_digest_matches(
@@ -967,8 +1013,6 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "v2/render/%s/%s/subtitle-layout-v2.ass", task_id_text, job_id_text);
     int legacy_length = snprintf(legacy_ass_key, sizeof(legacy_ass_key),
         "v2/render/%s/%s/subtitle.ass", task_id_text, job_id_text);
-    vr_json_value spec_root = vr_json_root_value(spec_doc);
-    vr_json_value spec_request = vr_json_object_get_value(spec_doc, spec_root, "request");
     vr_json_value spec_ass = vr_json_object_get_value(spec_doc, spec_request, "ass_key");
     const char *spec_ass_text = NULL;
     size_t spec_ass_length = 0U;

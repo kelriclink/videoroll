@@ -12,6 +12,8 @@ storage_root.mkdir(parents=True, exist_ok=True)
 (storage_root / "claim-fixture").mkdir(parents=True, exist_ok=True)
 input_fixture = bytes(range(256)) * 1024
 (storage_root / "claim-fixture" / "input.mp4").write_bytes(input_fixture)
+newer_input_fixture = bytes(reversed(range(256))) * 1024
+(storage_root / "claim-fixture" / "newer-input.mp4").write_bytes(newer_input_fixture)
 (storage_root / "claim-fixture" / "empty.mp4").write_bytes(b"")
 linked_fixture = storage_root / "claim-fixture" / "linked.mp4"
 if linked_fixture.exists() or linked_fixture.is_symlink():
@@ -645,6 +647,121 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         )
         sql(
             f"update app_settings set value_json='{json.dumps(runtime_settings)}' where key='subtitle.auto_profile'"
+        )
+        resume_task, resume_flow, resume_job, resume_execution, resume_subtitle_job = [
+            str(uuid.uuid4()) for _ in range(5)
+        ]
+        resume_source_bytes = json.dumps(
+            [{"start": 0.0, "end": 1.0, "text": "Original subtitle cue"}]
+        ).encode()
+        resume_source_digest = hashlib.sha256(resume_source_bytes).hexdigest()
+        resume_source_key = (
+            f"sub/{resume_task}/segments_{resume_source_digest[:16]}_0123456789ab.json"
+        )
+        resume_source_path = storage_root / resume_source_key
+        resume_source_path.parent.mkdir(parents=True, exist_ok=True)
+        resume_source_path.write_bytes(resume_source_bytes)
+        resume_srt_key = f"v2/sub/{resume_task}/{resume_subtitle_job}/subtitle.srt"
+        resume_srt_path = storage_root / resume_srt_key
+        resume_srt_path.parent.mkdir(parents=True, exist_ok=True)
+        resume_srt_path.write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\nResumed subtitle\n"
+        )
+        resume_plan = {
+            "original_job": str(uuid.uuid4()),
+            "video": {"key": key, "sha256": digest},
+            "source": {"key": resume_source_key, "sha256": resume_source_digest},
+            "final_segments": None,
+            "original_translated": True,
+        }
+        resume_config = {
+            "subtitle_resume_plan": resume_plan,
+            "render": {"burn_in": False, "soft_sub": True},
+        }
+        resume_result = {
+            "subtitle_resume_plan": resume_plan,
+            "srt_key": resume_srt_key,
+            "ass_key": None,
+        }
+        resume_srt_digest = hashlib.sha256(resume_srt_path.read_bytes()).hexdigest()
+        resume_srt_size = resume_srt_path.stat().st_size
+        newer_input_digest = hashlib.sha256(newer_input_fixture).hexdigest()
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+            values('{resume_task}','local','own','subtitle_ready','rust');
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes,created_at) values
+                (gen_random_uuid(),'{resume_task}','video_raw','{key}','{digest}',{len(input_fixture)},now()-interval '1 minute'),
+                (gen_random_uuid(),'{resume_task}','video_raw','claim-fixture/newer-input.mp4','{newer_input_digest}',{len(newer_input_fixture)},now()),
+                (gen_random_uuid(),'{resume_task}','segments_json','{resume_source_key}','{resume_source_digest}',{len(resume_source_bytes)},now()),
+                (gen_random_uuid(),'{resume_task}','subtitle_srt','{resume_srt_key}','{resume_srt_digest}',{resume_srt_size},now());
+            insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+            values('{resume_flow}','{resume_task}',1,'render','running','{json.dumps(resume_config)}');
+            insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket,result) values
+                ('{resume_subtitle_job}','{resume_task}','{resume_flow}',1,'subtitle','{resume_subtitle_job}','succeeded','{resume_subtitle_job}','{json.dumps(resume_result)}'),
+                ('{resume_job}','{resume_task}','{resume_flow}',1,'render','{resume_job}','awaiting','{resume_execution}',null);
+            insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec)
+            values('{resume_execution}','{resume_job}','{resume_flow}','{resume_task}','queued',0,'noop','{{}}')"""
+        )
+        resume_claim = call(claim, req, k)
+        assert resume_claim["execution"]["id"] == resume_execution
+        resume_spec = resume_claim["render_spec"]
+        assert resume_spec["mode"] == "soft_sub"
+        assert resume_spec["request"]["input_key"] == key
+        assert [a["role"] for a in resume_spec["artifacts"]] == ["input", "srt"]
+        assert resume_spec["artifacts"][0]["sha256"] == digest
+        assert resume_spec["artifacts"][1]["sha256"] == resume_srt_digest
+        sql(
+            f"update vr2_render_executions set state='canceled',lease_until=null where id='{resume_execution}'"
+        )
+
+        bad_task, bad_flow, bad_job, bad_execution, bad_subtitle_job = [
+            str(uuid.uuid4()) for _ in range(5)
+        ]
+        bad_srt_key = f"v2/sub/{bad_task}/{bad_subtitle_job}/subtitle.srt"
+        bad_srt_path = storage_root / bad_srt_key
+        bad_srt_path.parent.mkdir(parents=True, exist_ok=True)
+        bad_srt_path.write_text("1\n00:00:00,000 --> 00:00:01,000\nBad resume\n")
+        bad_source_key = (
+            f"sub/{bad_task}/segments_{resume_source_digest[:16]}_0123456789ab.json"
+        )
+        bad_source_path = storage_root / bad_source_key
+        bad_source_path.parent.mkdir(parents=True, exist_ok=True)
+        bad_source_path.write_bytes(resume_source_bytes)
+        bad_plan = dict(resume_plan)
+        bad_plan["video"] = {"key": key, "sha256": "0" * 64}
+        bad_plan["source"] = {
+            "key": bad_source_key,
+            "sha256": resume_source_digest,
+        }
+        bad_config = {
+            "subtitle_resume_plan": bad_plan,
+            "render": {"burn_in": False, "soft_sub": True},
+        }
+        bad_result = {
+            "subtitle_resume_plan": bad_plan,
+            "srt_key": bad_srt_key,
+            "ass_key": None,
+        }
+        bad_srt_digest = hashlib.sha256(bad_srt_path.read_bytes()).hexdigest()
+        sql(
+            f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+            values('{bad_task}','local','own','subtitle_ready','rust');
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes) values
+                (gen_random_uuid(),'{bad_task}','video_raw','{key}','{digest}',{len(input_fixture)}),
+                (gen_random_uuid(),'{bad_task}','segments_json','{bad_source_key}','{resume_source_digest}',{len(resume_source_bytes)}),
+                (gen_random_uuid(),'{bad_task}','subtitle_srt','{bad_srt_key}','{bad_srt_digest}',{bad_srt_path.stat().st_size});
+            insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+            values('{bad_flow}','{bad_task}',1,'render','running','{json.dumps(bad_config)}');
+            insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket,result) values
+                ('{bad_subtitle_job}','{bad_task}','{bad_flow}',1,'subtitle','{bad_subtitle_job}','succeeded','{bad_subtitle_job}','{json.dumps(bad_result)}'),
+                ('{bad_job}','{bad_task}','{bad_flow}',1,'render','{bad_job}','awaiting','{bad_execution}',null);
+            insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec)
+            values('{bad_execution}','{bad_job}','{bad_flow}','{bad_task}','queued',0,'noop','{{}}')"""
+        )
+        call(claim, req, k, 409)
+        assert sql(f"select state from vr2_render_executions where id='{bad_execution}'") == "queued"
+        sql(
+            f"update vr2_render_executions set state='canceled',lease_until=null where id='{bad_execution}'"
         )
         t3, f3, j3, e3 = [str(uuid.uuid4()) for _ in range(4)]
         subtitle_key = "claim-fixture/subtitles.srt"
