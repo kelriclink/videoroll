@@ -35,10 +35,16 @@ def seed(source_type="youtube", source_url="https://youtu.be/abcdefghijk"):
     return task
 
 
-def call(task, expected=200):
+def call(task, expected=200, payload=None, method="GET"):
+    data = None if method == "GET" else json.dumps(payload, ensure_ascii=False).encode()
     request = Request(
         f"http://127.0.0.1:18080/api/v1/tasks/{task}/publish_meta/draft",
-        headers={"x-videoroll-v2-internal-token": token},
+        data=data,
+        headers={
+            "x-videoroll-v2-internal-token": token,
+            "content-type": "application/json",
+        },
+        method=method,
     )
     try:
         response = urlopen(request, timeout=15)
@@ -85,6 +91,18 @@ assert default["title"] == "示例标题"
 assert default["typeid"] == 17
 assert default["tags"] == ["视频分享"]
 assert default["desc"] == "示例简介（请包含来源/授权说明）"
+default_post = call(local, method="POST", payload={
+    "mode": "default",
+    "meta": {"title": "POST 默认草稿", "tags": [], "custom": {"kept": True}},
+})["meta"]
+assert default_post["title"] == "POST 默认草稿"
+assert default_post["typeid"] == 17
+assert default_post["tags"] == ["视频分享"]
+assert default_post["custom"] == {"kept": True}
+assert call(local, method="POST", payload={"mode": "bad"}, expected=400)["detail"].startswith("invalid input:")
+assert call(local, method="POST", payload={"meta": ["invalid"]}, expected=400)["detail"].startswith("invalid input:")
+assert call(local, method="POST", payload={"mode": 4}, expected=422)
+assert call(local, method="POST", payload=["invalid request"], expected=422)
 
 source_task = seed()
 info = {
@@ -123,6 +141,13 @@ assert source_result["desc"] == (
     "项目地址：https://github.com/kelriclink/videoroll\n\n"
     "原始视频简介"
 ), source_result["desc"]
+source_post = call(source_task, method="POST", payload={
+    "mode": "source",
+    "meta": {"title": "请求标题", "custom": {"source_mode": True}},
+})["meta"]
+assert source_post["title"] == source_result["title"], source_post
+assert source_post["custom"] == {"source_mode": True}
+assert source_post["tags"] == ["科技"]
 
 saved_task = seed()
 saved = {
@@ -142,6 +167,26 @@ saved_result = call(saved_task)["meta"]
 assert saved_result["title"] == saved["title"]
 assert saved_result["tags"] == ["视频分享"]
 assert saved_result["custom"] == {"kept": True}
+auto_post = call(saved_task, method="POST", payload={
+    "meta": {"title": "POST 覆盖标题", "custom": {"kept": False}},
+})["meta"]
+assert auto_post["title"] == "POST 覆盖标题"
+assert auto_post["desc"] == saved["desc"]
+assert auto_post["custom"] == {"kept": False}
+default_over_saved = call(saved_task, method="POST", payload={
+    "mode": "default",
+    "meta": {"title": "默认模式标题", "custom": {"mode": "default"}},
+})["meta"]
+assert default_over_saved["title"] == "默认模式标题"
+assert default_over_saved["desc"] == "示例简介（请包含来源/授权说明）"
+assert default_over_saved["custom"] == {"mode": "default"}
+source_over_saved = call(saved_task, method="POST", payload={
+    "mode": "source",
+    "meta": {"custom": {"mode": "source"}},
+})["meta"]
+assert source_over_saved["title"] == "【源】模板标题", source_over_saved
+assert source_over_saved["source"] == "https://youtu.be/abcdefghijk"
+assert source_over_saved["custom"] == {"mode": "source"}
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), MockTitleHandler)
 thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -26,6 +26,7 @@
 #define VR_DRAFT_INFO_MAX (64U * 1024U * 1024U)
 #define VR_DRAFT_RESPONSE_MAX (64U * 1024U)
 #define VR_DRAFT_REQUEST_MAX (64U * 1024U)
+#define VR_DRAFT_BODY_MAX (2U * 1024U * 1024U)
 #define VR_DRAFT_TEXT_MAX (64U * 1024U)
 #define VR_DRAFT_DESCRIPTION_UNITS 1800U
 #define VR_DRAFT_PROJECT "项目地址：https://github.com/kelriclink/videoroll"
@@ -218,12 +219,12 @@ static bool query_json(vr_db_pool *database, const char *query, int count,
     return okay;
 }
 
-static bool object_overlay(vr_json_document *target,
-                           const vr_json_document *source, vr_error *error) {
-    const vr_json_value source_root = vr_json_root_value(source);
-    const size_t count = vr_json_value_size(source, source_root);
+static bool object_overlay_value(vr_json_document *target,
+                                 const vr_json_document *source,
+                                 vr_json_value object, vr_error *error) {
+    const size_t count = vr_json_value_size(source, object);
     size_t index;
-    if (!vr_json_value_is_object(source, source_root)) {
+    if (!vr_json_value_is_object(source, object)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "publish metadata must be an object");
         return false;
     }
@@ -231,7 +232,7 @@ static bool object_overlay(vr_json_document *target,
         const char *key;
         size_t key_length;
         vr_json_value value;
-        if (!vr_json_object_entry_at(source, source_root, index,
+        if (!vr_json_object_entry_at(source, object, index,
                                      &key, &key_length, &value)) {
             vr_error_set(error, VR_ERROR_INTERNAL, "invalid publish metadata object");
             return false;
@@ -246,6 +247,11 @@ static bool object_overlay(vr_json_document *target,
         if (!okay) return false;
     }
     return true;
+}
+
+static bool object_overlay(vr_json_document *target,
+                           const vr_json_document *source, vr_error *error) {
+    return object_overlay_value(target, source, vr_json_root_value(source), error);
 }
 
 static bool freeze_json_document(vr_json_document **document, size_t maximum,
@@ -2285,17 +2291,26 @@ static int draft_error_status(const vr_error *error) {
     }
 }
 
-int vr_publish_meta_draft_read(vr_db_pool *database, const char *storage_root,
-                               const char *task_id, char **response,
-                               size_t *response_length, vr_error *error) {
+static bool mode_equal(const char *mode, size_t mode_length, const char *expected) {
+    const size_t expected_length = strlen(expected);
+    return mode != NULL && mode_length == expected_length &&
+           memcmp(mode, expected, expected_length) == 0;
+}
+
+static int publish_meta_draft_build(vr_db_pool *database, const char *storage_root,
+                                    const char *task_id, const char *mode,
+                                    size_t mode_length,
+                                    const vr_json_document *request_document,
+                                    vr_json_value request_meta, bool has_request_meta,
+                                    char **response, size_t *response_length,
+                                    vr_error *error) {
     char *source_type = NULL;
     char *source_url = NULL;
     vr_json_document *meta = NULL;
     vr_json_document *saved_doc = NULL;
-    vr_json_document *result = NULL;
-    vr_json_document *response_meta = NULL;
     char *meta_json = NULL;
     size_t meta_json_length = 0U;
+    draft_buffer response_body = {0};
     vr_json_payload saved = {0};
     vr_task_read_status saved_status;
     int status = 500;
@@ -2307,6 +2322,14 @@ int vr_publish_meta_draft_read(vr_db_pool *database, const char *storage_root,
         return 400;
     }
     vr_error_clear(error);
+    if (!mode_equal(mode, mode_length, "auto") &&
+        !mode_equal(mode, mode_length, "default") &&
+        !mode_equal(mode, mode_length, "source")) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "draft mode must be auto,default,source");
+        status = 400;
+        goto done;
+    }
     if (!load_task(database, task_id, &source_type, &source_url, error)) goto done;
     if (!load_default_meta(database, &meta, error)) goto done;
     saved_status = vr_task_publish_meta_json(database, storage_root, task_id, &saved, error);
@@ -2316,23 +2339,29 @@ int vr_publish_meta_draft_read(vr_db_pool *database, const char *storage_root,
         status = 404;
         goto done;
     }
-    if (saved_status == VR_TASK_READ_OK) {
+    if (saved_status == VR_TASK_READ_OK && mode_equal(mode, mode_length, "auto")) {
         if (!vr_json_parse(saved.data, saved.length, 64U * 1024U, &saved_doc, error) ||
             !object_overlay(meta, saved_doc, error)) goto done;
-    } else if (strcmp(source_type, "youtube") == 0 &&
+    }
+    if (has_request_meta &&
+        !object_overlay_value(meta, request_document, request_meta, error)) goto done;
+    const bool use_source = mode_equal(mode, mode_length, "source") ||
+        (mode_equal(mode, mode_length, "auto") &&
+         saved_status == VR_TASK_READ_ITEM_NOT_FOUND && !has_request_meta);
+    if (use_source && strcmp(source_type, "youtube") == 0 &&
         !apply_source(database, storage_root, task_id, source_url,
                       strlen(source_url), meta, error)) {
         goto done;
     }
     if (!apply_final_draft_fallbacks(meta, error) ||
         !vr_json_write(meta, &meta_json, &meta_json_length, error) ||
-        !vr_json_parse(meta_json, meta_json_length, VR_DRAFT_RESPONSE_MAX,
-                       &response_meta, error) ||
-        !vr_json_parse("{\"meta\":{}}", 11U, 32U * 1024U,
-                       &result, error) ||
-        !vr_json_object_copy_value(result, "meta", response_meta,
-                                   vr_json_root_value(response_meta), error) ||
-        !vr_json_write(result, response, response_length, error)) goto done;
+        !buffer_append_text(&response_body, "{\"meta\":", VR_DRAFT_INFO_MAX, error) ||
+        !buffer_append(&response_body, meta_json, meta_json_length,
+                       VR_DRAFT_INFO_MAX, error) ||
+        !buffer_append_text(&response_body, "}", VR_DRAFT_INFO_MAX, error)) goto done;
+    *response = response_body.data;
+    *response_length = response_body.length;
+    response_body.data = NULL;
     status = 200;
 done:
     free(source_type);
@@ -2340,14 +2369,71 @@ done:
     vr_json_payload_clear(&saved);
     vr_json_document_free(meta);
     vr_json_document_free(saved_doc);
-    vr_json_document_free(result);
-    vr_json_document_free(response_meta);
     free(meta_json);
+    free(response_body.data);
     if (status != 200) {
         free(*response);
         *response = NULL;
         *response_length = 0U;
         if (status == 500) status = draft_error_status(error);
     }
+    return status;
+}
+
+int vr_publish_meta_draft_read(vr_db_pool *database, const char *storage_root,
+                               const char *task_id, char **response,
+                               size_t *response_length, vr_error *error) {
+    return publish_meta_draft_build(database, storage_root, task_id,
+        "auto", 4U, NULL, NULL, false, response, response_length, error);
+}
+
+int vr_publish_meta_draft_generate(vr_db_pool *database, const char *storage_root,
+                                   const char *task_id, const char *request_body,
+                                   size_t request_body_length, char **response,
+                                   size_t *response_length, vr_error *error) {
+    vr_json_document *request = NULL;
+    vr_json_value root;
+    vr_json_value mode_value;
+    vr_json_value meta_value;
+    const char *mode = "auto";
+    size_t mode_length = 4U;
+    bool has_meta = false;
+    int status;
+    if (response != NULL) *response = NULL;
+    if (response_length != NULL) *response_length = 0U;
+    if (database == NULL || storage_root == NULL || task_id == NULL ||
+        response == NULL || response_length == NULL || error == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid publish metadata draft generation");
+        return 400;
+    }
+    vr_error_clear(error);
+    if (request_body_length > VR_DRAFT_BODY_MAX) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "request body exceeds 2 MiB");
+        return 413;
+    }
+    if (!vr_json_parse(request_body, request_body_length, VR_DRAFT_BODY_MAX,
+                       &request, error) || !vr_json_root_is_object(request)) {
+        if (error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "draft request must be an object");
+        vr_json_document_free(request);
+        return 422;
+    }
+    root = vr_json_root_value(request);
+    mode_value = vr_json_object_get_value(request, root, "mode");
+    if (mode_value != NULL &&
+        !vr_json_value_is_string(request, mode_value, &mode, &mode_length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "mode must be a string");
+        vr_json_document_free(request);
+        return 422;
+    }
+    meta_value = vr_json_object_get_value(request, root, "meta");
+    has_meta = meta_value != NULL && !vr_json_value_is_null(request, meta_value);
+    status = publish_meta_draft_build(database, storage_root, task_id,
+        mode, mode_length, request, meta_value, has_meta,
+        response, response_length, error);
+    vr_json_document_free(request);
     return status;
 }
