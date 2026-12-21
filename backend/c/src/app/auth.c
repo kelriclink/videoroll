@@ -284,3 +284,53 @@ bool vr_auth_internal_service_token(const vr_config *config, char *output,
     vr_error_clear(error);
     return true;
 }
+
+bool vr_auth_password_hash_verify(const char *password, size_t password_length,
+                                  const char *encoded_hash) {
+    static const char prefix[] = "pbkdf2_sha256$";
+    const char *separator_one;
+    const char *separator_two;
+    const char *salt_text;
+    const char *digest_text;
+    char iterations_text[24] = {0};
+    char *end = NULL;
+    unsigned long iterations;
+    unsigned char salt[128] = {0};
+    unsigned char expected[32] = {0};
+    unsigned char actual[32] = {0};
+    size_t salt_length = 0U;
+    size_t expected_length = 0U;
+    size_t iterations_length;
+    bool valid = false;
+
+    if (password == NULL || password_length == 0U || encoded_hash == NULL ||
+        strlen(encoded_hash) >= VR_AUTH_HASH_CAPACITY ||
+        strncmp(encoded_hash, prefix, sizeof(prefix) - 1U) != 0) return false;
+    separator_one = strchr(encoded_hash + sizeof(prefix) - 1U, '$');
+    if (separator_one == NULL) return false;
+    separator_two = strchr(separator_one + 1U, '$');
+    if (separator_two == NULL || strchr(separator_two + 1U, '$') != NULL) return false;
+    iterations_length = (size_t)(separator_one - (encoded_hash + sizeof(prefix) - 1U));
+    if (iterations_length == 0U || iterations_length >= sizeof(iterations_text)) return false;
+    memcpy(iterations_text, encoded_hash + sizeof(prefix) - 1U, iterations_length);
+    errno = 0;
+    iterations = strtoul(iterations_text, &end, 10);
+    if (errno != 0 || end == iterations_text || *end != '\0' ||
+        iterations < 1UL || iterations > 2000000UL) goto done;
+    salt_text = separator_one + 1U;
+    digest_text = separator_two + 1U;
+    if (!vr_crypto_base64url_decode(salt_text, (size_t)(separator_two - salt_text),
+                                    salt, sizeof(salt), &salt_length) || salt_length == 0U ||
+        !vr_crypto_base64url_decode(digest_text, strlen(digest_text), expected,
+                                    sizeof(expected), &expected_length) ||
+        expected_length != sizeof(expected) ||
+        !vr_crypto_pbkdf2_sha256(password, password_length, salt, salt_length,
+                                 (uint32_t)iterations, actual, sizeof(actual))) goto done;
+    valid = vr_crypto_constant_time_equal(actual, expected, sizeof(expected));
+done:
+    vr_crypto_clear(salt, sizeof(salt));
+    vr_crypto_clear(expected, sizeof(expected));
+    vr_crypto_clear(actual, sizeof(actual));
+    vr_crypto_clear(iterations_text, sizeof(iterations_text));
+    return valid;
+}

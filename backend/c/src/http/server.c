@@ -24,6 +24,7 @@
 #include "videoroll/trusted_proxy.h"
 #include "videoroll/youtube_home_scan.h"
 #include "videoroll/youtube_sources.h"
+#include "videoroll/remote_auto_youtube.h"
 
 #include <libwebsockets.h>
 
@@ -2737,6 +2738,44 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "POST") == 0 && strcmp(path, "/auth/setup") == 0) {
         return admin_auth_request(wsi, session, context, true);
     }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "remote_auto_youtube") == 0) {
+        const vr_http_context *request_context = context;
+        static const char idempotency_header[] = "idempotency-key:";
+        char idempotency_key[VR_HTTP_HEADER_CAPACITY];
+        char *response = NULL;
+        size_t response_length = 0U;
+        vr_error error;
+        int status;
+        if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization) ||
+            !copy_custom_header(wsi, idempotency_header, idempotency_key)) {
+            return queue_render_management_detail(wsi, session, 400U,
+                                                  "invalid request headers");
+        }
+        status = vr_remote_auto_youtube_post(
+            request_context->database, authorization, idempotency_key,
+            session->request_body, session->request_body_length,
+            &response, &response_length, &error);
+        vr_crypto_clear(authorization, sizeof(authorization));
+        vr_crypto_clear(idempotency_key, sizeof(idempotency_key));
+        if (status != HTTP_STATUS_OK) {
+            const char *detail = status >= 500 ? "internal server error" :
+                (error.message[0] == '\0' ? "remote YouTube request failed" : error.message);
+            return queue_render_management_detail(wsi, session,
+                                                  (unsigned int)status, detail);
+        }
+        if (response == NULL || response_length == 0U) {
+            free(response);
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        {
+            const int queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
+            vr_crypto_clear(response, response_length);
+            free(response);
+            return queued;
+        }
+    }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "remote_auto_youtube_legacy") == 0) {
         return queue_response(
@@ -3081,6 +3120,28 @@ static int append_request_body(struct lws *wsi, vr_http_session *session,
     return 0;
 }
 
+static int append_remote_auto_body(struct lws *wsi, vr_http_session *session,
+                                   const void *input, size_t length) {
+    static const size_t remote_limit = 32U * 1024U;
+    if (session->request_body_length > remote_limit) return 0;
+    if (length > remote_limit - session->request_body_length) {
+        vr_crypto_clear(session->request_body, session->request_body_length);
+        free(session->request_body);
+        session->request_body = NULL;
+        /* Preserve auth and Idempotency-Key precedence before returning 413. */
+        session->request_body_length = remote_limit + 1U;
+        return 0;
+    }
+    return append_request_body(wsi, session, input, length);
+}
+
+static bool remote_auto_post_path(const vr_http_session *session) {
+    const char *path;
+    if (session == NULL || strcmp(session->method, "POST") != 0) return false;
+    path = contract_path(session->path);
+    return path != NULL && strcmp(path, "/remote/auto/youtube") == 0;
+}
+
 static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                            void *user, void *input, size_t length) {
     vr_http_session *session = user;
@@ -3141,6 +3202,8 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             }
             return 0;
         }
+        if (remote_auto_post_path(session))
+            return append_remote_auto_body(wsi, session, input, length);
         return append_request_body(wsi, session, input, length);
     case LWS_CALLBACK_HTTP_BODY_COMPLETION:
         if (session == NULL || session->response_pending) {

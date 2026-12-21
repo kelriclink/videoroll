@@ -39,7 +39,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/operations/alerts/{alert_id}/ack", "acknowledge_alert", "AlertRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/operations/alerts/{alert_id}/resolve", "resolve_alert", "AlertRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/remote/auto/youtube", "remote_auto_youtube_legacy", NULL, "implemented", "inventory_only", false},
-    {"orchestrator_api", "POST", "/remote/auto/youtube", "remote_auto_youtube", "AutoYouTubeResponse", "not_started", "inventory_only", false},
+    {"orchestrator_api", "POST", "/remote/auto/youtube", "remote_auto_youtube", "AutoYouTubeResponse", "partial", "inventory_only", false},
     {"orchestrator_api", "GET", "/render-management/connection", "connection", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "PUT", "/render-management/connection", "update_connection", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/render-management/enrollments", "enrollments", "list[EnrollmentAdminRead]", "implemented", "inventory_only", false},

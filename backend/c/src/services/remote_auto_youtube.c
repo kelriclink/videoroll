@@ -1,0 +1,1046 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "videoroll/remote_auto_youtube.h"
+
+#include "videoroll/auth.h"
+#include "videoroll/crypto.h"
+#include "videoroll/curl_runtime.h"
+#include "videoroll/json.h"
+#include "videoroll/management.h"
+#include "videoroll/youtube_sources.h"
+
+#include <curl/curl.h>
+
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+#define VR_REMOTE_MAX_KEY 255U
+#define VR_REMOTE_MAX_BEARER 512U
+#define VR_REMOTE_MAX_BODY (32U * 1024U)
+#define VR_REMOTE_MAX_ACTIVE 4LL
+#define VR_REMOTE_MAX_PER_MINUTE 60LL
+#define VR_REMOTE_MAX_HASH_CHECKS 8U
+
+static atomic_uint hash_checks_active;
+
+typedef enum {
+    VR_REMOTE_RESERVE_NEW = 0,
+    VR_REMOTE_RESERVE_REPLAY,
+    VR_REMOTE_RESERVE_CONFLICT,
+    VR_REMOTE_RESERVE_RATE_LIMITED,
+    VR_REMOTE_RESERVE_ERROR
+} vr_remote_reserve_result;
+
+typedef struct {
+    char task_id[37];
+    char workflow_id[37];
+    bool deduped;
+} vr_remote_dispatch;
+
+static int error_status(const vr_error *error) {
+    if (error == NULL) return 500;
+    switch (error->code) {
+    case VR_ERROR_INVALID_ARGUMENT: return 400;
+    case VR_ERROR_NOT_FOUND: return 404;
+    case VR_ERROR_CONFLICT: return 409;
+    case VR_ERROR_LOCK_BUSY: return 429;
+    case VR_ERROR_UNAVAILABLE: return 503;
+    default: return 500;
+    }
+}
+
+static bool tx_query(vr_db_transaction *transaction, const char *sql,
+                     int parameter_count, const char *const parameters[],
+                     vr_db_result **result, vr_error *error) {
+    return vr_db_transaction_query(transaction, sql, parameter_count,
+                                   parameters, result, error);
+}
+
+static bool execute_tx(vr_db_transaction *transaction, const char *sql,
+                       int parameter_count, const char *const parameters[],
+                       vr_error *error) {
+    vr_db_result *result = NULL;
+    if (!tx_query(transaction, sql, parameter_count, parameters, &result, error)) {
+        return false;
+    }
+    vr_db_result_free(result);
+    return true;
+}
+
+static bool copy_db_text(vr_db_result *result, size_t row, size_t column,
+                         char **output, vr_error *error) {
+    const char *value;
+    size_t length = 0U;
+    char *copy;
+    *output = NULL;
+    if (vr_db_result_is_null(result, row, column)) return true;
+    value = vr_db_result_value(result, row, column, &length);
+    if (value == NULL || length == SIZE_MAX) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "database returned invalid text");
+        return false;
+    }
+    copy = malloc(length + 1U);
+    if (copy == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy database text");
+        return false;
+    }
+    memcpy(copy, value, length);
+    copy[length] = '\0';
+    *output = copy;
+    return true;
+}
+
+static bool hex_encode(const unsigned char *input, size_t input_length,
+                       char *output, size_t output_capacity) {
+    static const char digits[] = "0123456789abcdef";
+    size_t index;
+    if (input == NULL || output == NULL || input_length > (SIZE_MAX - 1U) / 2U ||
+        output_capacity < input_length * 2U + 1U) return false;
+    for (index = 0U; index < input_length; ++index) {
+        output[index * 2U] = digits[input[index] >> 4U];
+        output[index * 2U + 1U] = digits[input[index] & 0x0fU];
+    }
+    output[input_length * 2U] = '\0';
+    return true;
+}
+
+static bool load_remote_hash(vr_db_pool *database, char output[512],
+                             vr_error *error) {
+    vr_db_result *result = NULL;
+    const char *value;
+    size_t length = 0U;
+    output[0] = '\0';
+    if (!vr_db_query_params(database,
+                            "SELECT value_json->>'token_hash' FROM app_settings WHERE key='remote.api'",
+                            0, NULL, &result, error)) return false;
+    if (vr_db_result_rows(result) > 0U && !vr_db_result_is_null(result, 0U, 0U)) {
+        value = vr_db_result_value(result, 0U, 0U, &length);
+        if (value == NULL || length >= 512U) {
+            vr_db_result_free(result);
+            vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                         "stored remote API token hash exceeds its limit");
+            return false;
+        }
+        memcpy(output, value, length);
+        output[length] = '\0';
+    }
+    vr_db_result_free(result);
+    vr_error_clear(error);
+    return true;
+}
+
+static bool parse_bearer(const char *header, const char **token,
+                         size_t *token_length) {
+    const char *separator;
+    const unsigned char *cursor;
+    size_t length;
+    if (header == NULL || token == NULL || token_length == NULL) return false;
+    separator = strchr(header, ' ');
+    if (separator == NULL || (size_t)(separator - header) != 6U ||
+        strncasecmp(header, "Bearer", 6U) != 0) return false;
+    *token = separator + 1;
+    length = strlen(*token);
+    if (length == 0U || length > VR_REMOTE_MAX_BEARER) return false;
+    cursor = (const unsigned char *)*token;
+    if (cursor[0] <= 0x20U || cursor[length - 1U] <= 0x20U ||
+        cursor[0] == 0x7fU || cursor[length - 1U] == 0x7fU) return false;
+    while (*cursor != '\0') {
+        /* HeaderValue::to_str accepts visible ASCII only. */
+        if (*cursor < 0x20U || *cursor > 0x7eU) return false;
+        ++cursor;
+    }
+    *token_length = length;
+    return true;
+}
+
+static bool acquire_hash_slot(void) {
+    unsigned int active = atomic_load_explicit(&hash_checks_active, memory_order_relaxed);
+    for (;;) {
+        if (active >= VR_REMOTE_MAX_HASH_CHECKS) return false;
+        if (atomic_compare_exchange_weak_explicit(&hash_checks_active, &active,
+                                                  active + 1U,
+                                                  memory_order_acq_rel,
+                                                  memory_order_relaxed)) return true;
+    }
+}
+
+static bool authenticate(vr_db_pool *database, const char *authorization,
+                         char token_digest[65], int *status, vr_error *error) {
+    char stored[512] = {0};
+    const char *token = NULL;
+    size_t token_length = 0U;
+    unsigned char digest[32];
+    bool valid;
+    *status = 500;
+    if (!load_remote_hash(database, stored, error)) return false;
+    if (stored[0] == '\0') {
+        *status = 403;
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "remote api token is not set");
+        vr_crypto_clear(stored, sizeof(stored));
+        return false;
+    }
+    if (!parse_bearer(authorization, &token, &token_length)) {
+        *status = 401;
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "not authorized");
+        vr_crypto_clear(stored, sizeof(stored));
+        return false;
+    }
+    if (!acquire_hash_slot()) {
+        *status = 429;
+        vr_error_set(error, VR_ERROR_LOCK_BUSY, "too many remote authentication checks");
+        vr_crypto_clear(stored, sizeof(stored));
+        return false;
+    }
+    valid = vr_auth_password_hash_verify(token, token_length, stored);
+    (void)atomic_fetch_sub_explicit(&hash_checks_active, 1U, memory_order_acq_rel);
+    if (!valid) {
+        *status = 401;
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "not authorized");
+        vr_crypto_clear(stored, sizeof(stored));
+        return false;
+    }
+    if (!vr_crypto_sha256((const unsigned char *)token, token_length, digest) ||
+        !hex_encode(digest, sizeof(digest), token_digest, 65U)) {
+        vr_crypto_clear(digest, sizeof(digest));
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to derive remote token identity");
+        vr_crypto_clear(stored, sizeof(stored));
+        return false;
+    }
+    vr_crypto_clear(digest, sizeof(digest));
+    vr_crypto_clear(stored, sizeof(stored));
+    vr_error_clear(error);
+    *status = 200;
+    return true;
+}
+
+static bool has_header_control(const char *value, size_t length) {
+    size_t index;
+    for (index = 0U; index < length; ++index) {
+        const unsigned char byte = (unsigned char)value[index];
+        if (byte < 0x20U || byte > 0x7eU) return true;
+    }
+    return false;
+}
+
+static bool normalized_key(const char *raw, char output[VR_REMOTE_MAX_KEY + 1U],
+                           vr_error *error) {
+    size_t start;
+    size_t length;
+    size_t raw_length;
+    if (raw == NULL) raw = "";
+    raw_length = strlen(raw);
+    if (!vr_management_trim_unicode_space(raw, raw_length, &start, &length) ||
+        length == 0U || length > VR_REMOTE_MAX_KEY ||
+        has_header_control(raw + start, length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "Idempotency-Key header is required (1-255 bytes)");
+        return false;
+    }
+    memcpy(output, raw + start, length);
+    output[length] = '\0';
+    return true;
+}
+
+static bool random_uuid(char output[37], char compact[33], vr_error *error) {
+    static const char digits[] = "0123456789abcdef";
+    unsigned char bytes[16];
+    size_t index;
+    size_t output_index = 0U;
+    if (!vr_crypto_random_bytes(bytes, sizeof(bytes))) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to generate a remote request identifier");
+        return false;
+    }
+    bytes[6] = (unsigned char)((bytes[6] & 0x0fU) | 0x40U);
+    bytes[8] = (unsigned char)((bytes[8] & 0x3fU) | 0x80U);
+    for (index = 0U; index < sizeof(bytes); ++index) {
+        compact[index * 2U] = digits[bytes[index] >> 4U];
+        compact[index * 2U + 1U] = digits[bytes[index] & 0x0fU];
+    }
+    compact[32] = '\0';
+    for (index = 0U; index < 32U; ++index) {
+        if (index == 8U || index == 12U || index == 16U || index == 20U)
+            output[output_index++] = '-';
+        output[output_index++] = compact[index];
+    }
+    output[output_index] = '\0';
+    vr_crypto_clear(bytes, sizeof(bytes));
+    return true;
+}
+
+static bool proof_url(const char *value, size_t length, char **output,
+                      vr_error *error) {
+    size_t trim_start;
+    size_t trim_length;
+    char *copy = NULL;
+    CURLU *url = NULL;
+    char *scheme = NULL;
+    char *host = NULL;
+    char *username = NULL;
+    char *password = NULL;
+    CURLUcode code;
+    bool valid = false;
+    *output = NULL;
+    if (value == NULL) return true;
+    if (!vr_management_trim_unicode_space(value, length, &trim_start, &trim_length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        return false;
+    }
+    if (trim_length == 0U) return true;
+    if (length > 2048U) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "proof URL too long");
+        return false;
+    }
+    if (memchr(value, '\0', length) != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        return false;
+    }
+    copy = malloc(length + 1U);
+    if (copy == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy proof URL");
+        return false;
+    }
+    memcpy(copy, value, length);
+    copy[length] = '\0';
+    if (!vr_curl_runtime_init(error)) goto done;
+    url = curl_url();
+    if (url == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to parse proof URL");
+        goto done;
+    }
+    if (curl_url_set(url, CURLUPART_URL, copy, 0U) != CURLUE_OK ||
+        curl_url_get(url, CURLUPART_SCHEME, &scheme, 0U) != CURLUE_OK ||
+        curl_url_get(url, CURLUPART_HOST, &host, 0U) != CURLUE_OK || host[0] == '\0') {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        goto done;
+    }
+    if (strcasecmp(scheme, "http") != 0 && strcasecmp(scheme, "https") != 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        goto done;
+    }
+    code = curl_url_get(url, CURLUPART_USER, &username, 0U);
+    if (code == CURLUE_OK && username[0] != '\0') {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        goto done;
+    }
+    if (code != CURLUE_OK && code != CURLUE_NO_USER) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        goto done;
+    }
+    code = curl_url_get(url, CURLUPART_PASSWORD, &password, 0U);
+    if (code != CURLUE_NO_PASSWORD) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        goto done;
+    }
+    *output = copy;
+    copy = NULL;
+    valid = true;
+    vr_error_clear(error);
+done:
+    free(copy);
+    curl_free(scheme);
+    curl_free(host);
+    curl_free(username);
+    curl_free(password);
+    curl_url_cleanup(url);
+    return valid;
+}
+
+static bool parse_request(const char *body, size_t body_length,
+                          char **url, char **license, char **proof,
+                          bool *has_auto_publish, bool *auto_publish,
+                          char **canonical_json, char request_hash[65],
+                          vr_error *error) {
+    vr_json_document *document = NULL;
+    vr_json_document *normalized = NULL;
+    vr_json_document *canonical_document = NULL;
+    const char *raw_url = NULL;
+    const char *raw_license = NULL;
+    const char *raw_proof = NULL;
+    size_t url_length = 0U;
+    size_t license_length = 0U;
+    size_t proof_length = 0U;
+    bool proof_field_is_string = false;
+    vr_json_value auto_value;
+    unsigned char digest[32];
+    size_t canonical_length = 0U;
+    size_t normalized_length = 0U;
+    char *normalized_json = NULL;
+    bool succeeded = false;
+    *url = NULL;
+    *license = NULL;
+    *proof = NULL;
+    *canonical_json = NULL;
+    *has_auto_publish = false;
+    *auto_publish = false;
+    if (body == NULL) body = "";
+    if (!vr_json_parse(body, body_length, VR_REMOTE_MAX_BODY, &document, error)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "remote YouTube request must be valid JSON");
+        goto done;
+    }
+    if (!vr_json_root_is_object(document)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "remote YouTube request must be an object");
+        goto done;
+    }
+    if (!vr_json_object_string(document, "url", &raw_url, &url_length) ||
+        memchr(raw_url, '\0', url_length) != NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "url must be a string");
+        goto done;
+    }
+    if (vr_json_object_has(document, "license")) {
+        if (!vr_json_object_string(document, "license", &raw_license, &license_length) ||
+            memchr(raw_license, '\0', license_length) != NULL) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "license must be a string");
+            goto done;
+        }
+    } else {
+        raw_license = "authorized";
+        license_length = sizeof("authorized") - 1U;
+    }
+    if (!((license_length == 3U && memcmp(raw_license, "own", 3U) == 0) ||
+          (license_length == 10U && memcmp(raw_license, "authorized", 10U) == 0) ||
+          (license_length == 2U && memcmp(raw_license, "cc", 2U) == 0) ||
+          (license_length == 7U && memcmp(raw_license, "unknown", 7U) == 0))) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid YouTube license");
+        goto done;
+    }
+    if (vr_json_object_has(document, "proof_url") &&
+        !vr_json_object_is_null(document, "proof_url")) {
+        if (!vr_json_object_string(document, "proof_url", &raw_proof, &proof_length) ||
+            !proof_url(raw_proof, proof_length, proof, error)) {
+            if (error != NULL && error->code == VR_ERROR_NONE)
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "proof_url must be a string or null");
+            goto done;
+        }
+        proof_field_is_string = true;
+    }
+    if (vr_json_object_has(document, "auto_publish")) {
+        auto_value = vr_json_object_get_value(document, vr_json_root_value(document), "auto_publish");
+        if (!vr_json_value_is_null(document, auto_value)) {
+            if (!vr_json_value_is_bool(document, auto_value, auto_publish)) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "auto_publish must be a boolean or null");
+                goto done;
+            }
+            *has_auto_publish = true;
+        }
+    }
+    *url = malloc(url_length + 1U);
+    *license = malloc(license_length + 1U);
+    if (*url == NULL || *license == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                     "unable to allocate remote YouTube request");
+        goto done;
+    }
+    memcpy(*url, raw_url, url_length);
+    (*url)[url_length] = '\0';
+    memcpy(*license, raw_license, license_length);
+    (*license)[license_length] = '\0';
+    {
+        char video_id[12];
+        if (!vr_youtube_video_id_from_url(*url, video_id, error)) goto done;
+    }
+    if (!vr_json_parse("{}", 2U, 2U, &normalized, error) ||
+        !vr_json_object_set_string(normalized, "url", *url, url_length, error) ||
+        !vr_json_object_set_string(normalized, "license", *license, license_length, error)) goto done;
+    if (!proof_field_is_string) {
+        if (!vr_json_object_set_null(normalized, "proof_url", error)) goto done;
+    } else if (!vr_json_object_set_string(normalized, "proof_url", raw_proof,
+                                          proof_length, error)) goto done;
+    if (!*has_auto_publish) {
+        if (!vr_json_object_set_null(normalized, "auto_publish", error)) goto done;
+    } else if (!vr_json_object_set_bool(normalized, "auto_publish", *auto_publish, error)) goto done;
+    if (!vr_json_write(normalized, &normalized_json, &normalized_length, error) ||
+        !vr_json_parse(normalized_json, normalized_length, VR_REMOTE_MAX_BODY,
+                       &canonical_document, error) ||
+        !vr_json_write_canonical(canonical_document, VR_REMOTE_MAX_BODY,
+                                 canonical_json, &canonical_length, error) ||
+        !vr_crypto_sha256((const unsigned char *)*canonical_json,
+                          canonical_length, digest) ||
+        !hex_encode(digest, sizeof(digest), request_hash, 65U)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INTERNAL, "unable to hash remote YouTube request");
+        goto done;
+    }
+    succeeded = true;
+    vr_error_clear(error);
+done:
+    vr_crypto_clear(digest, sizeof(digest));
+    vr_json_document_free(document);
+    vr_json_document_free(normalized);
+    vr_json_document_free(canonical_document);
+    free(normalized_json);
+    if (!succeeded) {
+        free(*url); *url = NULL;
+        free(*license); *license = NULL;
+        free(*proof); *proof = NULL;
+        free(*canonical_json); *canonical_json = NULL;
+    }
+    return succeeded;
+}
+
+static bool valid_replay(const char *raw, vr_error *error) {
+    vr_json_document *document = NULL;
+    bool valid;
+    if (raw == NULL || !vr_json_parse(raw, strlen(raw), 64U * 1024U,
+                                      &document, error)) return false;
+    valid = vr_json_root_is_object(document) && vr_json_object_has(document, "task_id");
+    vr_json_document_free(document);
+    return valid;
+}
+
+static vr_remote_reserve_result replay_row(vr_db_result *result,
+                                           const char *request_hash,
+                                           char **response, size_t *response_length,
+                                           vr_error *error) {
+    char *old_hash = NULL;
+    char *state = NULL;
+    char *stored_response = NULL;
+    vr_remote_reserve_result outcome = VR_REMOTE_RESERVE_ERROR;
+    if (!copy_db_text(result, 0U, 0U, &old_hash, error) ||
+        !copy_db_text(result, 0U, 1U, &state, error) ||
+        !copy_db_text(result, 0U, 2U, &stored_response, error)) goto done;
+    if (old_hash == NULL || strlen(old_hash) != strlen(request_hash) ||
+        !vr_crypto_constant_time_equal((const unsigned char *)old_hash,
+                                       (const unsigned char *)request_hash,
+                                       strlen(request_hash))) {
+        outcome = VR_REMOTE_RESERVE_CONFLICT;
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "Idempotency-Key was already used with a different payload");
+        goto done;
+    }
+    if (state != NULL && strcmp(state, "failed") == 0) {
+        outcome = VR_REMOTE_RESERVE_CONFLICT;
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "remote request previously failed; use a new Idempotency-Key to retry");
+        goto done;
+    }
+    if (state == NULL || strcmp(state, "completed") != 0) {
+        outcome = VR_REMOTE_RESERVE_CONFLICT;
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "remote request is already being processed");
+        goto done;
+    }
+    if (!valid_replay(stored_response, error)) {
+        outcome = VR_REMOTE_RESERVE_ERROR;
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "remote request result is invalid");
+        goto done;
+    }
+    *response = stored_response;
+    *response_length = strlen(stored_response);
+    stored_response = NULL;
+    outcome = VR_REMOTE_RESERVE_REPLAY;
+    vr_error_clear(error);
+done:
+    free(old_hash);
+    free(state);
+    free(stored_response);
+    return outcome;
+}
+
+static vr_remote_reserve_result reserve_request(vr_db_pool *database,
+                                                const char *token_hash,
+                                                const char *idempotency_key,
+                                                const char *request_hash,
+                                                char **replay_response,
+                                                size_t *replay_length,
+                                                vr_error *error) {
+    static const char advisory_sql[] =
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
+    static const char existing_sql[] =
+        "SELECT request_hash,status,response_json::text FROM remote_api_requests "
+        "WHERE token_hash=$1 AND idempotency_key=$2 FOR UPDATE";
+    static const char count_recent_sql[] =
+        "SELECT count(*) FROM remote_api_requests "
+        "WHERE token_hash=$1 AND created_at>now()-interval '1 minute'";
+    static const char count_pending_sql[] =
+        "SELECT count(*) FROM remote_api_requests "
+        "WHERE token_hash=$1 AND status='pending' AND lease_until>now()";
+    static const char insert_sql[] =
+        "INSERT INTO remote_api_requests "
+        "(id,token_hash,idempotency_key,request_hash,request_json,status,lease_owner,lease_until) "
+        "VALUES($1::uuid,$2,$3,$4,'{}'::jsonb,'pending','remote-api:c',now()+interval '24 hours') "
+        "ON CONFLICT(token_hash,idempotency_key) DO NOTHING";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    char lock_key[384];
+    char quota_key[128];
+    char request_uuid[37];
+    char request_compact[33];
+    const char *parameters[4];
+    long long recent = 0LL;
+    long long pending = 0LL;
+    const char *count_text;
+    size_t count_length = 0U;
+    unsigned long inserted = 0UL;
+    vr_remote_reserve_result outcome = VR_REMOTE_RESERVE_ERROR;
+    int length;
+    *replay_response = NULL;
+    *replay_length = 0U;
+    length = snprintf(lock_key, sizeof(lock_key), "remote-api:%s:%s",
+                      token_hash, idempotency_key);
+    if (length < 0 || (size_t)length >= sizeof(lock_key)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "Idempotency-Key is too long");
+        return VR_REMOTE_RESERVE_ERROR;
+    }
+    length = snprintf(quota_key, sizeof(quota_key), "remote-api-quota:%s", token_hash);
+    if (length < 0 || (size_t)length >= sizeof(quota_key) ||
+        !random_uuid(request_uuid, request_compact, error)) return VR_REMOTE_RESERVE_ERROR;
+    (void)request_compact;
+    if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
+    parameters[0] = lock_key;
+    if (!execute_tx(transaction, advisory_sql, 1, parameters, error)) goto done;
+    parameters[0] = quota_key;
+    if (!execute_tx(transaction, advisory_sql, 1, parameters, error)) goto done;
+    parameters[0] = token_hash;
+    parameters[1] = idempotency_key;
+    if (!tx_query(transaction, existing_sql, 2, parameters, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 0U) {
+        outcome = replay_row(result, request_hash, replay_response, replay_length, error);
+        vr_db_result_free(result);
+        result = NULL;
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = token_hash;
+    if (!tx_query(transaction, count_recent_sql, 1, parameters, &result, error) ||
+        vr_db_result_rows(result) != 1U ||
+        (count_text = vr_db_result_value(result, 0U, 0U, &count_length)) == NULL) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INTERNAL, "remote quota query returned invalid state");
+        goto done;
+    }
+    {
+        char count_copy[32];
+        char *end = NULL;
+        if (count_length == 0U || count_length >= sizeof(count_copy)) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "remote quota count exceeds its limit");
+            goto done;
+        }
+        memcpy(count_copy, count_text, count_length);
+        count_copy[count_length] = '\0';
+        recent = strtoll(count_copy, &end, 10);
+        if (end == count_copy || *end != '\0' || recent < 0LL) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "remote quota count is invalid");
+            goto done;
+        }
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!tx_query(transaction, count_pending_sql, 1, parameters, &result, error) ||
+        vr_db_result_rows(result) != 1U ||
+        (count_text = vr_db_result_value(result, 0U, 0U, &count_length)) == NULL) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INTERNAL, "remote pending count returned invalid state");
+        goto done;
+    }
+    {
+        char count_copy[32];
+        char *end = NULL;
+        if (count_length == 0U || count_length >= sizeof(count_copy)) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "remote pending count exceeds its limit");
+            goto done;
+        }
+        memcpy(count_copy, count_text, count_length);
+        count_copy[count_length] = '\0';
+        pending = strtoll(count_copy, &end, 10);
+        if (end == count_copy || *end != '\0' || pending < 0LL) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "remote pending count is invalid");
+            goto done;
+        }
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (recent >= VR_REMOTE_MAX_PER_MINUTE || pending >= VR_REMOTE_MAX_ACTIVE) {
+        outcome = VR_REMOTE_RESERVE_RATE_LIMITED;
+        vr_error_set(error, VR_ERROR_LOCK_BUSY, "too many remote requests");
+        goto done;
+    }
+    parameters[0] = request_uuid;
+    parameters[1] = token_hash;
+    parameters[2] = idempotency_key;
+    parameters[3] = request_hash;
+    if (!tx_query(transaction, insert_sql, 4, parameters, &result, error) ||
+        !vr_db_result_affected_rows(result, &inserted)) {
+        if (error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INTERNAL, "remote request reservation failed");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (inserted == 0UL) {
+        parameters[0] = token_hash;
+        parameters[1] = idempotency_key;
+        if (!tx_query(transaction, existing_sql, 2, parameters, &result, error)) goto done;
+        outcome = vr_db_result_rows(result) == 0U
+            ? VR_REMOTE_RESERVE_ERROR
+            : replay_row(result, request_hash, replay_response, replay_length, error);
+        if (outcome == VR_REMOTE_RESERVE_ERROR && error != NULL && error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INTERNAL, "remote request reservation race could not be resolved");
+        goto done;
+    }
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    outcome = VR_REMOTE_RESERVE_NEW;
+    vr_error_clear(error);
+done:
+    if (result != NULL) vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_crypto_clear(request_compact, sizeof(request_compact));
+    vr_crypto_clear(lock_key, sizeof(lock_key));
+    vr_crypto_clear(quota_key, sizeof(quota_key));
+    return outcome;
+}
+
+static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
+                                const char *license, const char *proof,
+                                vr_remote_dispatch *dispatch, vr_error *error) {
+    static const char advisory_sql[] =
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
+    static const char duplicate_sql[] =
+        "SELECT task_id::text FROM ingested_videos WHERE platform='youtube' AND source_id=$1";
+    static const char task_sql[] =
+        "INSERT INTO tasks(id,source_type,source_url,source_license,status,priority,origin_kind,origin_run_id,restart_generation,created_by,source_proof_url,retry_count) "
+        "VALUES($1::uuid,'youtube'::source_type,$2,$3::source_license,'created'::task_status,0,'auto_youtube',$4,0,'auto_youtube',$5,0)";
+    static const char ingest_sql[] =
+        "INSERT INTO ingested_videos(id,platform,source_id,task_id,published_at) "
+        "VALUES($1::uuid,'youtube',$2,$3::uuid,NULL) ON CONFLICT(platform,source_id) DO NOTHING";
+    static const char owner_sql[] =
+        "UPDATE tasks SET runtime_owner='rust',runtime_origin='youtube_auto' WHERE id=$1::uuid";
+    static const char workflow_sql[] =
+        "INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration) "
+        "VALUES($1::uuid,$2::uuid,1,'running','download',$3::jsonb)";
+    static const char inbox_sql[] =
+        "INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine) "
+        "VALUES($1::uuid,$2::uuid,$3::uuid,'download',1,$4,'{}'::jsonb,4,'rust-v2') "
+        "ON CONFLICT(operation_key) DO NOTHING";
+    static const char event_sql[] =
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) "
+        "VALUES($1::uuid,$2::uuid,NULL,'workflow.started',$3::jsonb)";
+    static const char configuration[] = "{\"legacy_auto_runtime_profile\":true}";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    char task_compact[33];
+    char workflow_compact[33];
+    char run_compact[33];
+    char ingest_compact[33];
+    char job_compact[33];
+    char event_compact[33];
+    char unused_uuid[37];
+    char task_url[96];
+    char advisory_key[64];
+    char operation_key[128];
+    char event_details[96];
+    const char *parameters[5];
+    unsigned long inserted = 0UL;
+    bool success = false;
+    memset(dispatch, 0, sizeof(*dispatch));
+    if (!random_uuid(dispatch->task_id, task_compact, error) ||
+        !random_uuid(dispatch->workflow_id, workflow_compact, error) ||
+        !random_uuid(unused_uuid, run_compact, error) ||
+        !random_uuid(unused_uuid, ingest_compact, error) ||
+        !random_uuid(unused_uuid, job_compact, error) ||
+        !random_uuid(unused_uuid, event_compact, error)) goto done;
+    (void)snprintf(task_url, sizeof(task_url),
+                   "https://www.youtube.com/watch?v=%s", video_id);
+    (void)snprintf(advisory_key, sizeof(advisory_key), "youtube:%s", video_id);
+    if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
+    parameters[0] = advisory_key;
+    if (!execute_tx(transaction, advisory_sql, 1, parameters, error)) goto done;
+    parameters[0] = video_id;
+    if (!tx_query(transaction, duplicate_sql, 1, parameters, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 0U) {
+        char *winner = NULL;
+        if (!copy_db_text(result, 0U, 0U, &winner, error) || winner == NULL ||
+            strlen(winner) != 36U) {
+            free(winner);
+            if (error != NULL && error->code == VR_ERROR_NONE)
+                vr_error_set(error, VR_ERROR_INTERNAL, "YouTube dedupe returned an invalid task id");
+            goto done;
+        }
+        (void)snprintf(dispatch->task_id, sizeof(dispatch->task_id), "%s", winner);
+        free(winner);
+        vr_db_result_free(result);
+        result = NULL;
+        if (!vr_db_transaction_commit(transaction, error)) {
+            transaction = NULL;
+            goto done;
+        }
+        transaction = NULL;
+        dispatch->workflow_id[0] = '\0';
+        dispatch->deduped = true;
+        success = true;
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = dispatch->task_id;
+    parameters[1] = task_url;
+    parameters[2] = license;
+    parameters[3] = run_compact;
+    parameters[4] = proof;
+    if (!tx_query(transaction, task_sql, 5, parameters, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    parameters[0] = ingest_compact;
+    parameters[1] = video_id;
+    parameters[2] = dispatch->task_id;
+    if (!tx_query(transaction, ingest_sql, 3, parameters, &result, error) ||
+        !vr_db_result_affected_rows(result, &inserted)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (inserted != 1UL) {
+        vr_db_transaction_rollback(transaction);
+        transaction = NULL;
+        if (!vr_db_query_params(database, duplicate_sql, 1,
+                                (const char *const[]){video_id}, &result, error)) goto done;
+        if (vr_db_result_rows(result) != 1U) {
+            /* The advisory-lock owner should have made the winner visible. */
+            vr_db_result_free(result);
+            result = NULL;
+            if (error != NULL && error->code == VR_ERROR_NONE)
+                vr_error_set(error, VR_ERROR_INTERNAL, "YouTube dedupe winner could not be loaded");
+            goto done;
+        }
+        {
+            size_t winner_length = 0U;
+            const char *winner = vr_db_result_value(result, 0U, 0U, &winner_length);
+            if (winner == NULL || winner_length != 36U) {
+                vr_db_result_free(result);
+                result = NULL;
+                vr_error_set(error, VR_ERROR_INTERNAL, "YouTube dedupe returned an invalid task id");
+                goto done;
+            }
+            memcpy(dispatch->task_id, winner, 36U);
+            dispatch->task_id[36] = '\0';
+        }
+        vr_db_result_free(result);
+        result = NULL;
+        dispatch->workflow_id[0] = '\0';
+        dispatch->deduped = true;
+        success = true;
+        goto done;
+    }
+    parameters[0] = dispatch->task_id;
+    if (!execute_tx(transaction, owner_sql, 1, parameters, error)) goto done;
+    parameters[0] = dispatch->workflow_id;
+    parameters[1] = dispatch->task_id;
+    parameters[2] = configuration;
+    if (!execute_tx(transaction, workflow_sql, 3, parameters, error)) goto done;
+    (void)snprintf(operation_key, sizeof(operation_key),
+                   "vr2:%s:download:1", dispatch->workflow_id);
+    parameters[0] = job_compact;
+    parameters[1] = dispatch->workflow_id;
+    parameters[2] = dispatch->task_id;
+    parameters[3] = operation_key;
+    if (!execute_tx(transaction, inbox_sql, 4, parameters, error)) goto done;
+    (void)snprintf(event_details, sizeof(event_details),
+                   "{\"generation\":1,\"video_id\":\"%s\"}", video_id);
+    parameters[0] = event_compact;
+    parameters[1] = dispatch->workflow_id;
+    parameters[2] = event_details;
+    if (!execute_tx(transaction, event_sql, 3, parameters, error)) goto done;
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    success = true;
+    vr_error_clear(error);
+done:
+    if (result != NULL) vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_crypto_clear(task_compact, sizeof(task_compact));
+    vr_crypto_clear(workflow_compact, sizeof(workflow_compact));
+    vr_crypto_clear(run_compact, sizeof(run_compact));
+    vr_crypto_clear(ingest_compact, sizeof(ingest_compact));
+    vr_crypto_clear(job_compact, sizeof(job_compact));
+    vr_crypto_clear(event_compact, sizeof(event_compact));
+    vr_crypto_clear(unused_uuid, sizeof(unused_uuid));
+    return success;
+}
+
+static bool make_response(const vr_remote_dispatch *dispatch, const char *source_id,
+                          char **output, size_t *output_length, vr_error *error) {
+    vr_json_document *document = NULL;
+    bool succeeded = false;
+    *output = NULL;
+    *output_length = 0U;
+    if (!vr_json_parse("{}", 2U, 2U, &document, error) ||
+        !vr_json_object_set_string(document, "task_id", dispatch->task_id,
+                                   strlen(dispatch->task_id), error)) goto done;
+    if (dispatch->deduped) {
+        if (!vr_json_object_set_null(document, "pipeline_job_id", error)) goto done;
+    } else if (!vr_json_object_set_string(document, "pipeline_job_id",
+                                          dispatch->workflow_id,
+                                          strlen(dispatch->workflow_id), error)) goto done;
+    if (!vr_json_object_set_bool(document, "deduped", dispatch->deduped, error) ||
+        !vr_json_object_set_string(document, "source_id", source_id,
+                                   strlen(source_id), error) ||
+        !vr_json_write(document, output, output_length, error)) goto done;
+    succeeded = true;
+done:
+    vr_json_document_free(document);
+    if (!succeeded) {
+        free(*output);
+        *output = NULL;
+        *output_length = 0U;
+    }
+    return succeeded;
+}
+
+static bool settle_request(vr_db_pool *database, const char *token_hash,
+                           const char *idempotency_key, const char *response,
+                           bool completed, vr_error *error) {
+    static const char update_sql[] =
+        "UPDATE remote_api_requests SET status=$3,response_json=$4::jsonb,"
+        "lease_owner=NULL,completed_at=now(),updated_at=now() "
+        "WHERE token_hash=$1 AND idempotency_key=$2 AND status='pending' "
+        "AND lease_owner='remote-api:c'";
+    const char *parameters[4];
+    vr_db_result *result = NULL;
+    unsigned long changed = 0UL;
+    parameters[0] = token_hash;
+    parameters[1] = idempotency_key;
+    parameters[2] = completed ? "completed" : "failed";
+    parameters[3] = response;
+    if (!vr_db_query_params(database, update_sql, 4, parameters, &result, error) ||
+        !vr_db_result_affected_rows(result, &changed)) {
+        if (result != NULL) vr_db_result_free(result);
+        return false;
+    }
+    vr_db_result_free(result);
+    if (changed != 1UL) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                     "remote request result could not be persisted");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+int vr_remote_auto_youtube_post(vr_db_pool *database,
+                                const char *authorization_header,
+                                const char *idempotency_header,
+                                const char *body, size_t body_length,
+                                char **response_json, size_t *response_length,
+                                vr_error *error) {
+    char token_hash[65];
+    char idempotency_key[VR_REMOTE_MAX_KEY + 1U];
+    char request_hash[65];
+    char source_id[12];
+    char *url = NULL;
+    char *license = NULL;
+    char *proof = NULL;
+    char *canonical = NULL;
+    char *replay = NULL;
+    char *answer = NULL;
+    size_t replay_length = 0U;
+    size_t answer_length = 0U;
+    bool has_auto_publish = false;
+    bool auto_publish = false;
+    int status = 500;
+    int result_status = 500;
+    vr_error local_error;
+    vr_remote_dispatch dispatch;
+    vr_remote_reserve_result reserved;
+    static const char failed_response[] = "{\"detail\":\"pipeline dispatch failed\"}";
+    if (response_json != NULL) *response_json = NULL;
+    if (response_length != NULL) *response_length = 0U;
+    if (error == NULL) error = &local_error;
+    if (database == NULL || response_json == NULL || response_length == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid remote YouTube request arguments");
+        return 500;
+    }
+    vr_error_clear(error);
+    if (!authenticate(database, authorization_header, token_hash, &status, error)) {
+        if (status == 0) status = 500;
+        result_status = status;
+        goto done;
+    }
+    if (!normalized_key(idempotency_header, idempotency_key, error)) {
+        result_status = 400;
+        goto done;
+    }
+    if (body_length > VR_REMOTE_MAX_BODY) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "remote YouTube request body exceeds 32 KiB");
+        result_status = 413;
+        goto done;
+    }
+    if (!parse_request(body, body_length, &url, &license, &proof,
+                       &has_auto_publish, &auto_publish, &canonical,
+                       request_hash, error)) {
+        result_status = 400;
+        goto done;
+    }
+    if (!vr_youtube_video_id_from_url(url, source_id, error)) {
+        result_status = 400;
+        goto done;
+    }
+    reserved = reserve_request(database, token_hash, idempotency_key,
+                               request_hash, &replay, &replay_length, error);
+    if (reserved == VR_REMOTE_RESERVE_REPLAY) {
+        *response_json = replay;
+        *response_length = replay_length;
+        replay = NULL;
+        result_status = 200;
+        goto done;
+    }
+    if (reserved == VR_REMOTE_RESERVE_CONFLICT) {
+        result_status = 409;
+        goto done;
+    }
+    if (reserved == VR_REMOTE_RESERVE_RATE_LIMITED) {
+        result_status = 429;
+        goto done;
+    }
+    if (reserved != VR_REMOTE_RESERVE_NEW) {
+        result_status = error_status(error);
+        goto done;
+    }
+    if (!create_auto_youtube(database, source_id, license, proof,
+                             &dispatch, error)) {
+        vr_error dispatch_error = *error;
+        if (!settle_request(database, token_hash, idempotency_key,
+                            failed_response, false, error)) {
+            vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                         "remote request result could not be persisted");
+            result_status = 500;
+            goto done;
+        }
+        *error = dispatch_error;
+        result_status = error_status(&dispatch_error);
+        goto done;
+    }
+    if (!make_response(&dispatch, source_id, &answer, &answer_length, error) ||
+        !settle_request(database, token_hash, idempotency_key, answer, true, error)) {
+        result_status = error_status(error);
+        goto done;
+    }
+    *response_json = answer;
+    *response_length = answer_length;
+    answer = NULL;
+    result_status = 200;
+    vr_error_clear(error);
+done:
+    vr_crypto_clear(token_hash, sizeof(token_hash));
+    vr_crypto_clear(request_hash, sizeof(request_hash));
+    free(url);
+    free(license);
+    free(proof);
+    free(canonical);
+    free(replay);
+    free(answer);
+    return result_status;
+}

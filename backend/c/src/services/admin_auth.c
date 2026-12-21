@@ -378,75 +378,6 @@ static bool record_success(vr_db_transaction *transaction,
                        "success", "success", NULL, "{}", error);
 }
 
-static bool base64url_decode(const char *input, size_t input_length,
-                             unsigned char *output, size_t capacity,
-                             size_t *output_length) {
-    return vr_crypto_base64url_decode(input, input_length, output, capacity, output_length);
-}
-
-static bool verify_password(const char *password, size_t password_length,
-                            const char *encoded) {
-    static const char prefix[] = "pbkdf2_sha256$";
-    const char *separator_one;
-    const char *separator_two;
-    const char *salt_text;
-    const char *digest_text;
-    char iterations_text[24];
-    char *end = NULL;
-    unsigned long iterations;
-    unsigned char salt[128];
-    unsigned char expected[32];
-    unsigned char actual[32];
-    size_t salt_length = 0U;
-    size_t expected_length = 0U;
-    size_t iterations_length;
-    bool valid = false;
-    if (password == NULL || password_length == 0U || encoded == NULL ||
-        strlen(encoded) >= VR_ADMIN_HASH_CAPACITY || strncmp(encoded, prefix, sizeof(prefix) - 1U) != 0) {
-        return false;
-    }
-    separator_one = strchr(encoded + sizeof(prefix) - 1U, '$');
-    if (separator_one == NULL) {
-        return false;
-    }
-    separator_two = strchr(separator_one + 1U, '$');
-    if (separator_two == NULL || strchr(separator_two + 1U, '$') != NULL) {
-        return false;
-    }
-    iterations_length = (size_t)(separator_one - (encoded + sizeof(prefix) - 1U));
-    if (iterations_length == 0U || iterations_length >= sizeof(iterations_text)) {
-        return false;
-    }
-    memcpy(iterations_text, encoded + sizeof(prefix) - 1U, iterations_length);
-    iterations_text[iterations_length] = '\0';
-    errno = 0;
-    iterations = strtoul(iterations_text, &end, 10);
-    if (errno != 0 || end == iterations_text || *end != '\0' ||
-        iterations < 1UL || iterations > 2000000UL) {
-        return false;
-    }
-    salt_text = separator_one + 1U;
-    digest_text = separator_two + 1U;
-    if (!base64url_decode(salt_text, (size_t)(separator_two - salt_text),
-                          salt, sizeof(salt), &salt_length) || salt_length == 0U ||
-        !base64url_decode(digest_text, strlen(digest_text), expected,
-                          sizeof(expected), &expected_length) || expected_length != sizeof(expected)) {
-        goto cleanup;
-    }
-    if (!vr_crypto_pbkdf2_sha256(password, password_length, salt, salt_length,
-                                (uint32_t)iterations, actual, sizeof(actual))) {
-        goto cleanup;
-    }
-    valid = vr_crypto_constant_time_equal(actual, expected, sizeof(expected));
-
-cleanup:
-    vr_crypto_clear(salt, sizeof(salt));
-    vr_crypto_clear(expected, sizeof(expected));
-    vr_crypto_clear(actual, sizeof(actual));
-    vr_crypto_clear(iterations_text, sizeof(iterations_text));
-    return valid;
-}
-
 static size_t utf8_character_count(const char *value, size_t length, bool *valid) {
     size_t index = 0U;
     size_t count = 0U;
@@ -685,7 +616,7 @@ bool vr_admin_login(vr_db_pool *database, const vr_config *config,
         return true;
     }
     if (password_length <= VR_ADMIN_PASSWORD_MAX_BYTES &&
-        verify_password(password, password_length, stored)) {
+        vr_auth_password_hash_verify(password, password_length, stored)) {
         if (!vr_db_transaction_begin(database, &transaction, error)) {
             return false;
         }
