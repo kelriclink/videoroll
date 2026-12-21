@@ -82,6 +82,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/settings_youtube.c
         src/services/settings_write.c
         src/services/publish_meta.c
+        src/services/publish_draft.c
         src/services/publish_review.c
         src/services/task_read.c
         src/services/subtitle_jobs.c
@@ -100,7 +101,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/infra/net/curl_runtime.c
     )
     target_include_directories(vr_services PUBLIC include)
-    target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC)
+    target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC m)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )

@@ -16,6 +16,7 @@
 #include "videoroll/settings_youtube.h"
 #include "videoroll/settings_write.h"
 #include "videoroll/publish_meta.h"
+#include "videoroll/publish_draft.h"
 #include "videoroll/publish_review.h"
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/task_read.h"
@@ -657,6 +658,45 @@ static int put_task_publish_meta(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"internal server error\"}");
         return queue_render_management_detail(wsi, session, (unsigned int)status, detail);
     }
+    {
+        const int result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+        free(response);
+        return result;
+    }
+}
+
+static int get_task_publish_meta_draft(struct lws *wsi, vr_http_session *session,
+                                       const vr_http_context *context,
+                                       const char *path) {
+    char task_id[37];
+    char *response = NULL;
+    size_t response_length = 0U;
+    vr_error error;
+    int status;
+    vr_error_clear(&error);
+    if (!task_uuid_from_path(path, "/publish_meta/draft", task_id)) {
+        status = HTTP_STATUS_BAD_REQUEST;
+        vr_error_set(&error, VR_ERROR_INVALID_ARGUMENT, "invalid UUID");
+    } else {
+        status = vr_publish_meta_draft_read(context->database,
+            context->config->storage_root, task_id, &response, &response_length, &error);
+    }
+    if (status != HTTP_STATUS_OK) {
+        char detail[320];
+        const char *prefix = status == HTTP_STATUS_BAD_REQUEST ? "invalid input: " :
+                             status == HTTP_STATUS_NOT_FOUND ? "resource not found: " : "";
+        const char *message = status == HTTP_STATUS_BAD_REQUEST ||
+                              status == HTTP_STATUS_NOT_FOUND
+            ? error.message : status == HTTP_STATUS_BAD_GATEWAY
+                ? "upstream temporarily unavailable" : "internal server error";
+        const int length = snprintf(detail, sizeof(detail), "%s%s", prefix,
+                                     message == NULL ? "internal server error" : message);
+        if (length < 0 || (size_t)length >= sizeof(detail))
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        return queue_render_management_detail(wsi, session, (unsigned int)status, detail);
+    }
+    (void)response_length;
     {
         const int result = queue_response(wsi, session, HTTP_STATUS_OK, response);
         free(response);
@@ -2891,6 +2931,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_task_publish_review") == 0) {
         return get_task_publish_review(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_task_publish_meta_draft") == 0) {
+        return get_task_publish_meta_draft(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_storage_settings") == 0) {
