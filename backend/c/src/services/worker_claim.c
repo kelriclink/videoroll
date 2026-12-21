@@ -725,9 +725,7 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "AND (r.state='queued' OR (r.state IN ('running','uploading') AND r.lease_until<now())) "
         "AND ((j.stage='render' AND r.mode<>'dub_burn_in' "
         "AND NOT (w.configuration ? 'subtitle_resume_plan') "
-        "AND NOT (w.configuration ? 'after_render_publish') "
-        "AND NOT COALESCE((w.configuration->'standalone_subtitle_runtime_profile'='true'::jsonb "
-        "OR w.configuration->'legacy_auto_runtime_profile'='true'::jsonb),false)) "
+        "AND NOT (w.configuration ? 'after_render_publish')) "
         "OR (j.stage='dubbing' AND r.mode='dub_burn_in' AND $1::bool)) "
         "ORDER BY t.priority DESC,r.created_at FOR UPDATE OF r SKIP LOCKED LIMIT 1";
     static const char claim_p2[] =
@@ -737,14 +735,36 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "(state IN ('running','uploading') AND lease_until<now())) "
         "RETURNING id::text,worker_id::text,job_id::text,attempt,fence_token,state,progress,lease_until::text,render_spec::text,task_id::text";
     static const char claim_normal_prefix[] =
-        "WITH c AS (SELECT e.*,w.configuration AS cfg,COALESCE(a.value_json,'{}'::jsonb) AS saved "
+        "WITH c AS (SELECT e.*,w.configuration AS cfg,COALESCE(a.value_json,'{}'::jsonb) AS saved,"
+        "COALESCE((w.configuration->'standalone_subtitle_runtime_profile'='true'::jsonb "
+        "OR w.configuration->'legacy_auto_runtime_profile'='true'::jsonb),false) AS runtime_profile "
         "FROM vr2_render_executions e JOIN vr2_workflows w ON w.id=e.workflow_id "
         "LEFT JOIN app_settings a ON a.key='subtitle.auto_profile' WHERE e.id=$3::uuid), "
-        "p AS (SELECT c.*,CASE WHEN render_spec ? 'native_render_profile' THEN render_spec->'native_render_profile' "
+        "p0 AS (SELECT c.*,COALESCE((jsonb_typeof(saved->'video_crf')='number' AND "
+        "((saved->>'video_crf') !~ '^-?[0-9]+$' OR (saved->>'video_crf')::numeric < -9223372036854775808 "
+        "OR (saved->>'video_crf')::numeric > 9223372036854775807)) OR "
+        "(saved ? 'video_crf' AND jsonb_typeof(saved->'video_crf') NOT IN ('number','null')),false) AS runtime_profile_invalid "
+        "FROM c), ";
+    static const char claim_normal_profile[] =
+        "base AS (SELECT p0.*,CASE WHEN runtime_profile AND runtime_profile_invalid THEN "
+        "jsonb_build_object('burn_in',true,'soft_sub',false,'video_codec','h264','use_intel_gpu',false,"
+        "'video_crf',null,'video_preset',null,'rate_control',null,'bitrate_kbps',null,'ass_style','clean_white') "
+        "WHEN runtime_profile THEN jsonb_build_object("
+        "'burn_in',CASE WHEN jsonb_typeof(saved->'burn_in')='boolean' THEN saved->'burn_in' WHEN saved ? 'burn_in' THEN 'false'::jsonb ELSE 'true'::jsonb END,"
+        "'soft_sub',CASE WHEN jsonb_typeof(saved->'soft_sub')='boolean' THEN saved->'soft_sub' ELSE 'false'::jsonb END,"
+        "'video_codec',CASE WHEN jsonb_typeof(saved->'video_codec')='string' AND saved->>'video_codec' IN ('av1','h264') THEN saved->'video_codec' ELSE '\"av1\"'::jsonb END,"
+        "'use_intel_gpu',CASE WHEN jsonb_typeof(saved->'use_intel_gpu')='boolean' THEN saved->'use_intel_gpu' ELSE 'false'::jsonb END,"
+        "'video_crf',CASE WHEN jsonb_typeof(saved->'video_crf')='number' THEN to_jsonb(GREATEST(0,LEAST(63,(saved->>'video_crf')::numeric))) ELSE 'null'::jsonb END,"
+        "'video_preset',CASE WHEN jsonb_typeof(saved->'video_preset')='string' AND COALESCE(CASE WHEN saved->>'video_codec'='h264' "
+        "THEN lower(btrim(saved->>'video_preset')) IN ('ultrafast','superfast','veryfast','faster','fast','medium','slow','slower','veryslow','placebo') "
+        "ELSE btrim(saved->>'video_preset') ~ '^-?[0-9]+$' END,false) THEN CASE WHEN saved->>'video_codec'='h264' "
+        "THEN to_jsonb(lower(btrim(saved->>'video_preset'))) ELSE to_jsonb(GREATEST(0,LEAST(13,(btrim(saved->>'video_preset'))::numeric))::integer::text) END ELSE 'null'::jsonb END,"
+        "'rate_control',null,'bitrate_kbps',null,'ass_style','clean_white') "
+        "ELSE CASE WHEN jsonb_typeof(saved)='object' THEN saved ELSE '{}'::jsonb END END AS base_profile FROM p0), "
+        "p AS (SELECT base.*,CASE WHEN render_spec ? 'native_render_profile' THEN render_spec->'native_render_profile' "
         "WHEN render_spec#>>'{request,native_profile_frozen}'='true' THEN render_spec#>'{request,render}' "
-        "ELSE (CASE WHEN jsonb_typeof(saved)='object' THEN saved ELSE '{}'::jsonb END)||"
-        "(CASE WHEN jsonb_typeof(cfg->'render')='object' THEN cfg->'render' ELSE '{}'::jsonb END) END AS raw "
-        "FROM c), prof AS (SELECT p.*,jsonb_build_object('burn_in',COALESCE(raw->'burn_in','true'::jsonb),"
+        "ELSE base_profile||(CASE WHEN jsonb_typeof(cfg->'render')='object' THEN cfg->'render' ELSE '{}'::jsonb END) END AS raw "
+        "FROM base), prof AS (SELECT p.*,jsonb_build_object('burn_in',COALESCE(raw->'burn_in','true'::jsonb),"
         "'soft_sub',COALESCE(raw->'soft_sub','false'::jsonb),'video_codec',COALESCE(raw->'video_codec','\"h264\"'::jsonb),"
         "'use_intel_gpu',COALESCE(raw->'use_intel_gpu','false'::jsonb),'video_crf',COALESCE(raw->'video_crf','null'::jsonb),"
         "'video_preset',COALESCE(raw->'video_preset','null'::jsonb),'rate_control',COALESCE(raw->'rate_control','null'::jsonb),"
@@ -816,13 +836,19 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
     unsigned char digest[32] = {0};
     size_t response_length = 0U;
     int code = 500;
-    char claim_normal[sizeof(claim_normal_prefix) + sizeof(claim_normal_keys) +
-                      sizeof(claim_normal_suffix) - 2U];
+    char claim_normal[sizeof(claim_normal_prefix) + sizeof(claim_normal_profile) +
+                      sizeof(claim_normal_keys) + sizeof(claim_normal_suffix) - 3U];
+    size_t claim_normal_offset = 0U;
     memcpy(claim_normal, claim_normal_prefix, sizeof(claim_normal_prefix) - 1U);
-    memcpy(claim_normal + sizeof(claim_normal_prefix) - 1U,
-           claim_normal_keys, sizeof(claim_normal_keys) - 1U);
-    memcpy(claim_normal + sizeof(claim_normal_prefix) + sizeof(claim_normal_keys) - 2U,
-           claim_normal_suffix, sizeof(claim_normal_suffix));
+    claim_normal_offset = sizeof(claim_normal_prefix) - 1U;
+    memcpy(claim_normal + claim_normal_offset, claim_normal_profile,
+           sizeof(claim_normal_profile) - 1U);
+    claim_normal_offset += sizeof(claim_normal_profile) - 1U;
+    memcpy(claim_normal + claim_normal_offset, claim_normal_keys,
+           sizeof(claim_normal_keys) - 1U);
+    claim_normal_offset += sizeof(claim_normal_keys) - 1U;
+    memcpy(claim_normal + claim_normal_offset, claim_normal_suffix,
+           sizeof(claim_normal_suffix));
     vr_error_clear(&error);
     if (response == NULL) return 422;
     *response = NULL;

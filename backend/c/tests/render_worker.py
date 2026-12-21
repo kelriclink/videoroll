@@ -558,6 +558,94 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         sql(
             f"update vr2_render_executions set state='canceled',lease_until=null where id='{e2}'"
         )
+        runtime_task, runtime_flow, runtime_job, runtime_execution = [
+            str(uuid.uuid4()) for _ in range(4)
+        ]
+        runtime_settings = {
+            "burn_in": False,
+            "soft_sub": False,
+            "video_codec": "h264",
+            "video_crf": 58,
+            "video_preset": "FAST",
+            "use_intel_gpu": True,
+            "ass_style": "legacy profile value is ignored",
+            "rate_control": "cbr",
+            "bitrate_kbps": 8000,
+        }
+        sql(
+            f"""insert into app_settings(key,value_json,version)
+            values('subtitle.auto_profile','{json.dumps(runtime_settings)}',1)
+            on conflict(key) do update set value_json=excluded.value_json,version=app_settings.version+1,updated_at=now();
+            insert into tasks(id,source_type,source_license,status,runtime_owner)
+            values('{runtime_task}','local','own','subtitle_ready','rust');
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes)
+            values(gen_random_uuid(),'{runtime_task}','video_raw','{key}','{digest}',{len(input_fixture)});
+            insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+            values('{runtime_flow}','{runtime_task}',1,'render','running','{{"legacy_auto_runtime_profile":true}}');
+            insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket)
+            values('{runtime_job}','{runtime_task}','{runtime_flow}',1,'render','{runtime_job}','awaiting','{runtime_execution}');
+            insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec)
+            values('{runtime_execution}','{runtime_job}','{runtime_flow}','{runtime_task}','queued',0,'noop','{{}}')"""
+        )
+        runtime_claim = call(claim, req, k)["execution"]
+        assert runtime_claim["id"] == runtime_execution
+        assert runtime_claim["render_spec"]["request"]["native_profile_frozen"] is False
+        runtime_render = runtime_claim["render_spec"]["request"]["render"]
+        assert runtime_render["burn_in"] is False and runtime_render["soft_sub"] is False
+        assert runtime_render["video_codec"] == "h264"
+        assert runtime_render["video_crf"] == 58 and runtime_render["video_preset"] == "fast"
+        assert runtime_render["use_intel_gpu"] is True
+        assert runtime_render["ass_style"] == "clean_white"
+        assert runtime_render["rate_control"] is None and runtime_render["bitrate_kbps"] is None
+        sql(
+            f"update vr2_render_executions set state='canceled',lease_until=null where id='{runtime_execution}'"
+        )
+        standalone_task, standalone_flow, standalone_job, standalone_execution = [
+            str(uuid.uuid4()) for _ in range(4)
+        ]
+        invalid_runtime_settings = {
+            "burn_in": False,
+            "soft_sub": True,
+            "video_codec": "h264",
+            "video_crf": "not-an-integer",
+            "video_preset": "fast",
+            "use_intel_gpu": False,
+        }
+        standalone_config = json.dumps(
+            {
+                "standalone_subtitle_runtime_profile": True,
+                "render": {"video_codec": "av1", "video_crf": 40, "use_intel_gpu": True},
+            }
+        )
+        sql(
+            f"""insert into app_settings(key,value_json,version)
+            values('subtitle.auto_profile','{json.dumps(invalid_runtime_settings)}',1)
+            on conflict(key) do update set value_json=excluded.value_json,version=app_settings.version+1,updated_at=now();
+            insert into tasks(id,source_type,source_license,status,runtime_owner)
+            values('{standalone_task}','local','own','subtitle_ready','rust');
+            insert into assets(id,task_id,kind,storage_key,sha256,size_bytes)
+            values(gen_random_uuid(),'{standalone_task}','video_raw','{key}','{digest}',{len(input_fixture)});
+            insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+            values('{standalone_flow}','{standalone_task}',1,'render','running','{standalone_config}');
+            insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state,external_ticket)
+            values('{standalone_job}','{standalone_task}','{standalone_flow}',1,'render','{standalone_job}','awaiting','{standalone_execution}');
+            insert into vr2_render_executions(id,job_id,workflow_id,task_id,state,attempt,mode,render_spec)
+            values('{standalone_execution}','{standalone_job}','{standalone_flow}','{standalone_task}','queued',0,'noop','{{}}')"""
+        )
+        standalone_claim = call(claim, req, k)
+        assert standalone_claim["execution"]["id"] == standalone_execution
+        standalone_render = standalone_claim["render_spec"]["request"]["render"]
+        assert standalone_render["burn_in"] is True and standalone_render["soft_sub"] is False
+        assert standalone_render["video_codec"] == "av1"
+        assert standalone_render["video_crf"] == 40 and standalone_render["video_preset"] is None
+        assert standalone_render["use_intel_gpu"] is True
+        assert standalone_render["ass_style"] == "clean_white"
+        sql(
+            f"update vr2_render_executions set state='canceled',lease_until=null where id='{standalone_execution}'"
+        )
+        sql(
+            f"update app_settings set value_json='{json.dumps(runtime_settings)}' where key='subtitle.auto_profile'"
+        )
         t3, f3, j3, e3 = [str(uuid.uuid4()) for _ in range(4)]
         subtitle_key = "claim-fixture/subtitles.srt"
         subtitle_digest = hashlib.sha256((storage_root / subtitle_key).read_bytes()).hexdigest()
