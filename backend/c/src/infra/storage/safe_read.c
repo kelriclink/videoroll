@@ -73,28 +73,40 @@ static bool decode_utf8(const unsigned char *text, size_t remaining,
     return true;
 }
 
-static int open_storage_key(const char *storage_root, const char *key,
-                            size_t key_length, vr_error *error) {
-    char path[VR_STORAGE_KEY_LIMIT + 1U];
+bool vr_storage_key_valid(const char *key, size_t key_length) {
     size_t cursor = 0U;
-    int directory;
-
-    if (storage_root == NULL || storage_root[0] == '\0' || key == NULL ||
-        key_length == 0U || key_length > VR_STORAGE_KEY_LIMIT || strlen(key) != key_length ||
-        key[0] == '/' || memchr(key, '\\', key_length) != NULL) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
-        return -1;
-    }
+    if (key == NULL || key_length == 0U || key_length > VR_STORAGE_KEY_LIMIT ||
+        memchr(key, '\\', key_length) != NULL) return false;
     for (cursor = 0U; cursor < key_length;) {
         size_t width = 0U;
         uint32_t codepoint = 0U;
         if (!decode_utf8((const unsigned char *)key + cursor, key_length - cursor,
                          &width, &codepoint) || codepoint < 0x20U ||
             (codepoint >= 0x7FU && codepoint <= 0x9FU)) {
-            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
-            return -1;
+            return false;
         }
         cursor += width;
+    }
+    for (cursor = 0U; cursor <= key_length;) {
+        size_t end = cursor;
+        while (end < key_length && key[end] != '/') ++end;
+        if (end == cursor || (end - cursor == 1U && key[cursor] == '.') ||
+            (end - cursor == 2U && key[cursor] == '.' && key[cursor + 1U] == '.'))
+            return false;
+        cursor = end + 1U;
+    }
+    return true;
+}
+
+static int open_storage_key(const char *storage_root, const char *key,
+                            size_t key_length, vr_error *error) {
+    char path[VR_STORAGE_KEY_LIMIT + 1U];
+    size_t cursor = 0U;
+    int directory;
+    if (storage_root == NULL || storage_root[0] == '\0' ||
+        !vr_storage_key_valid(key, key_length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
+        return -1;
     }
     memcpy(path, key, key_length);
     path[key_length] = '\0';
@@ -108,12 +120,6 @@ static int open_storage_key(const char *storage_root, const char *key,
         size_t end = cursor;
         int next;
         while (end < key_length && path[end] != '/') ++end;
-        if (end == cursor || (end - cursor == 1U && path[cursor] == '.') ||
-            (end - cursor == 2U && path[cursor] == '.' && path[cursor + 1U] == '.')) {
-            (void)close(directory);
-            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
-            return -1;
-        }
         if (end == key_length) {
             next = openat(directory, path + cursor,
                           O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);

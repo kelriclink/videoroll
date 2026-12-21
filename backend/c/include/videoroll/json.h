@@ -52,6 +52,8 @@ bool vr_json_value_write(const vr_json_document *document, vr_json_value value,
                          vr_error *error);
 bool vr_json_value_i64(const vr_json_document *document, vr_json_value value,
                        int64_t *result);
+bool vr_json_value_number(const vr_json_document *document, vr_json_value value,
+                          double *result);
 bool vr_json_value_u64(const vr_json_document *document, vr_json_value value,
                        uint64_t *result);
 size_t vr_json_value_size(const vr_json_document *document, vr_json_value value);
@@ -84,6 +86,11 @@ bool vr_json_object_set_i64(vr_json_document *document, const char *key,
                             int64_t value, vr_error *error);
 bool vr_json_object_set_null(vr_json_document *document, const char *key,
                              vr_error *error);
+bool vr_json_object_copy_value(vr_json_document *document, const char *key,
+                               const vr_json_document *source, vr_json_value value,
+                               vr_error *error);
+bool vr_json_values_equal(const vr_json_document *document, vr_json_value left,
+                          vr_json_value right);
 bool vr_json_object_set_string_array(vr_json_document *document, const char *key,
                                      const char *const values[],
                                      const size_t value_lengths[], size_t count,

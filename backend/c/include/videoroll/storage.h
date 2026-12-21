@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+bool vr_storage_key_valid(const char *storage_key, size_t key_length);
+
 /* Reads a regular file below the configured root without following symlinks. */
 bool vr_storage_read_file(const char *storage_root, const char *storage_key,
                          size_t max_bytes, char **contents,

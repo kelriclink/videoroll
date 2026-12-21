@@ -2,7 +2,7 @@
 
 This is the new C implementation area for VideoRoll-owned backend code. It is intentionally separate from `rust/` while behavior is being ported. The React frontend and existing production deployment remain untouched.
 
-The C17 executable now has an HTTP listener, compatibility path normalization, `/health`, `/ready`, admin status/login/setup/logout, a bounded PostgreSQL connection pool, trusted proxy source-IP handling, and separate API/Bilibili/Subtitle/YouTube service roles. Internal service roles use the same derived HMAC credential and route boundary as Rust. The route ledger currently records 69 implemented handlers and 4 partial handlers out of 217; remaining unported API routes return `501` after their required auth check, and service-role business handlers are still being migrated. Render execution cancellation now preserves the Rust transaction and lease rules; requeue is ported for native executions and the legacy Python path, while native historical P2 recovery still needs its durable C recovery worker. The retired public GET `/remote/auto/youtube` keeps its `410` response. The registry is an inventory entry until a route's request, response, authorization, database writes, files, and external side effects have been implemented and accepted.
+The C17 executable now has an HTTP listener, compatibility path normalization, `/health`, `/ready`, admin status/login/setup/logout, a bounded PostgreSQL connection pool, trusted proxy source-IP handling, and separate API/Bilibili/Subtitle/YouTube service roles. Internal service roles use the same derived HMAC credential and route boundary as Rust. The route ledger currently records 70 implemented handlers and 5 partial handlers out of 217; remaining unported API routes return `501` after their required auth check, and service-role business handlers are still being migrated. Render execution cancellation now preserves the Rust transaction and lease rules; requeue is ported for native executions and the legacy Python path, while native historical P2 recovery still needs its durable C recovery worker. The retired public GET `/remote/auto/youtube` keeps its `410` response. The registry is an inventory entry until a route's request, response, authorization, database writes, files, and external side effects have been implemented and accepted.
 
 ## Native C design rules
 
@@ -46,6 +46,12 @@ The three internal service roles use a generated exact route allow-list derived 
 - `contracts/db_migrations.json` records the current Alembic/SQLx migration order and file hashes; it does not execute DDL.
 - `tools/freeze_backend_contracts.py` refreshes the config and migration inventories while preserving per-item C migration decisions.
 - `third_party/yyjson/` contains only the pinned upstream parser and license; project-owned JSON lifetime/limit rules stay in `src/infra/json.c`.
+
+## Subtitle jobs
+
+`POST /subtitle/jobs` accepts the original standalone manual and automatic profile requests and ordinary legacy resume. It returns the original active Python job when one exists. Otherwise it creates or reuses a native subtitle stage on the existing workflow and inbox tables. Resume verifies the prior request, exact asset digests and content-addressed cue snapshots before scheduling. `GET /subtitle/jobs/{job_id}` reads either job format and returns the task’s subtitle artifacts. Both endpoints are available on the compatibility API and authenticated subtitle service. Selective retranslation and explicit `after_render` publication requests still require the Rust admission path. C queues the native stage for the existing Rust subtitle executor, which performs subtitle processing and dispatches rendering.
+
+With the disposable database setup below, run `videoroll-c service subtitle-service` on `127.0.0.1:18081` alongside the API. Set `INTERNAL_API_SECRET` for the service, then run `python3 backend/c/tests/subtitle_jobs.py` with that secret, the test storage root and the API test token.
 
 ## Worker regression
 

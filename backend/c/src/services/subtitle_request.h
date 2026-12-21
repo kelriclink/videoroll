@@ -1,0 +1,35 @@
+#ifndef VIDEOROLL_SUBTITLE_REQUEST_H
+#define VIDEOROLL_SUBTITLE_REQUEST_H
+
+#include "videoroll/db.h"
+#include "videoroll/json.h"
+
+#define VR_SUBTITLE_OVERRIDES_LIMIT (64U * 1024U)
+
+typedef struct {
+    vr_json_document *document;
+    char task_id[37];
+    const char *raw_key;
+    const char *source_key;
+    const char *final_key;
+    char *subtitle;
+    char *render;
+    bool explicit_profile;
+    bool automatic;
+    bool resume;
+    bool after_render;
+    bool explicit_publish;
+    bool selective;
+} vr_subtitle_request;
+
+bool vr_subtitle_uuid(const char *input, size_t length, char output[37]);
+bool vr_subtitle_nonblank(const char *text, size_t length);
+bool vr_subtitle_read_request(const char *body, size_t length,
+                              vr_subtitle_request *request, vr_error *error);
+void vr_subtitle_request_free(vr_subtitle_request *request);
+
+bool vr_subtitle_resume_prepare(vr_db_transaction *tx, const char *root,
+                                const vr_subtitle_request *request, char **plan,
+                                vr_error *error);
+
+#endif

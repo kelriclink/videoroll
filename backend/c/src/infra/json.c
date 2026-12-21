@@ -462,6 +462,19 @@ bool vr_json_value_i64(const vr_json_document *document, vr_json_value value,
     return false;
 }
 
+bool vr_json_value_number(const vr_json_document *document, vr_json_value value,
+                          double *result) {
+    const yyjson_val *node = immutable_value(document, value);
+    if (result == NULL || !yyjson_is_num(node)) return false;
+    *result = yyjson_get_num(node);
+    return true;
+}
+
+bool vr_json_values_equal(const vr_json_document *document, vr_json_value left,
+                          vr_json_value right) {
+    return yyjson_equals(immutable_value(document, left), immutable_value(document, right));
+}
+
 bool vr_json_value_u64(const vr_json_document *document, vr_json_value value,
                        uint64_t *result) {
     const yyjson_val *node = immutable_value(document, value);
@@ -744,6 +757,25 @@ bool vr_json_object_set_null(vr_json_document *document, const char *key,
     if (key_value == NULL || null_value == NULL ||
         !yyjson_mut_obj_put(root, key_value, null_value)) {
         vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to update JSON object field");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_json_object_copy_value(vr_json_document *document, const char *key,
+                               const vr_json_document *source, vr_json_value value,
+                               vr_error *error) {
+    const yyjson_val *node = immutable_value(source, value);
+    yyjson_mut_val *root = mutable_root(document, error);
+    if (key == NULL || node == NULL || !yyjson_mut_is_obj(root)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON field to copy");
+        return false;
+    }
+    yyjson_mut_val *name = yyjson_mut_strcpy(document->mutable_document, key);
+    yyjson_mut_val *copy = yyjson_val_mut_copy(document->mutable_document, node);
+    if (name == NULL || copy == NULL || !yyjson_mut_obj_put(root, name, copy)) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy JSON field");
         return false;
     }
     vr_error_clear(error);
