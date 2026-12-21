@@ -1,0 +1,117 @@
+# C 后端迁移计划
+
+更新日期：2026-12-21  
+仓库基线：`eb61910` (`main`, 与当时的 `origin/main` 一致)  
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `510cf7d`
+
+## 当前扫描结果
+
+本计划只覆盖 `backend/c/` 的后端重构。前端和现有生产 Rust 部署不在本计划的变更范围内。C 后端是并行实现；在逐项契约验收完成前，不代表可以切换生产流量。
+
+| 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
+|---|---:|---:|---:|---:|
+| `orchestrator_api` | 132 | 65 | 7 | 60 |
+| `subtitle_service` | 55 | 2 | 1 | 52 |
+| `youtube_ingest` | 9 | 9 | 0 | 0 |
+| `bilibili_publisher` | 10 | 1 | 0 | 9 |
+| `social_publisher` | 9 | 0 | 0 | 9 |
+| `egress_gateway` | 2 | 0 | 0 | 2 |
+| **合计** | **217** | **77** | **8** | **132** |
+
+当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
+
+最近一次变更集中在 YouTube 元数据读取和投稿元数据、审核及草稿生成。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+## 迁移顺序
+
+### 0. 先收尾 8 条部分实现路由
+
+优先把已经开始的路径做完整，避免在不完整的任务/租约状态上继续叠加功能：
+
+- `GET /tasks` 和 `GET /tasks/{task_id}`：补齐读取时的独立投稿状态协调，保留 Rust 的筛选、分页顺序、字段及并发保护。
+- `POST /tasks/{task_id}/actions/subtitle`、`subtitle_resume`、`subtitle_retranslate` 以及 `POST /subtitle/jobs`：补完剩余 admission 分支和服务角色行为；明确现有 Rust 字幕执行器仍负责哪些执行阶段。
+- `POST /render-workers/v1/{worker_id}/claim`：完成 claim 的全部工作类型、租约/fence 与请求响应边界。
+- `POST /render-management/executions/{execution_id}/requeue`：补齐历史 P2 持久化恢复工作。
+
+这些路由目前分别标为 partial；完成代码后仍需逐项差分测试，才能更新为 `contract_verified`。
+
+### 1. 恢复任务创建、状态控制和动作 admission
+
+先移植任务生命周期基础，再移植依赖它的下载、字幕、配音和投稿入口：
+
+- `POST /tasks`、`POST /tasks/actions/stop_all`、`resume_stopped`、`resume_failed_recent`
+- `POST /tasks/{task_id}/actions/stop`、`resume`
+- 12 条未开始的任务动作，包括 YouTube 下载、dubbing、publish/publish-all、auto-publish、auto-dubbing、auto-subtitle-handoff 和 auto-YouTube 启动
+
+每个动作需保留原任务所有权、状态转换、幂等键、workflow/inbox 账本、锁顺序、租约以及已有副作用的重试保护。不能只返回成功或只创建一条队列记录。
+
+### 2. 补齐任务资产和媒体交付
+
+实现资产删除、下载、播放流、加入 playout，以及封面/视频上传：
+
+- `DELETE /tasks/{task_id}/assets/{asset_id}`
+- `GET /tasks/{task_id}/assets/{asset_id}/download`、`stream`
+- `POST /tasks/{task_id}/assets/{asset_id}/playout`
+- `POST /tasks/{task_id}/upload/cover`、`upload/video`
+
+沿用已有文件键、数据库资产记录、Range/流式响应和任务归属规则；通过目录描述符和安全路径检查保护存储根，失败时按 Rust 原有事务和清理顺序回收临时文件。
+
+### 3. 补齐 YouTube 下载及兼容代理
+
+已有 9 条 `youtube_ingest` 路由已登记为实现，但 orchestrator 的手动下载、下载入队、自动启动和 `/youtube/{service_path:path}` 代理仍未完成。迁移下载状态、设置/cookie读取、yt-dlp/aria2c 调用、元数据/封面资产、进度回退和失败恢复时，先对照 Rust 完整调用链与现有 Python行为说明，不能以 ingest 路由已完成代替完整下载能力。
+
+### 4. 补齐投稿链和平台服务
+
+依次移植 orchestrator 发布动作和底层服务：
+
+- `bilibili_publisher` 剩余 9 条：分区建议、分区列表、授权/设置、投稿、任务状态和发布设置。
+- orchestrator 发布动作、批量发布和 `append_p2`，连同 Bilibili/YouTube 兼容代理。
+- `social_publisher` 9 条账户、登录会话、检查和发布端点；保留 SAU/外部浏览器进程的原有执行边界。
+
+外部投稿必须保留原平台请求、回执、账户凭据版本、幂等和未知结果围栏。遇到网络超时等不确定结果时，不可假定投稿失败后自动重发。
+
+### 5. 迁移 Subtitle 服务 API
+
+除现有少数字幕任务路径外，52 条服务路由仍未开始，覆盖 ASR/自动 profile、词典、知识库、Embedding、模型文件、翻译 Provider、任务队列、质量与翻译上下文。按依赖分批迁移设置/Provider、数据目录管理、知识检索和模型服务端点；Whisper/OpenVINO、FFmpeg 等推理或媒体执行边界按原服务约定调用，不把模型本身塞入 C API 进程。
+
+同时补齐 `/subtitle/{service_path:path}` 兼容代理。每批需记录数据落在哪些既有 PostgreSQL 表、文件目录和外部运行时，不能私自用新格式替换历史配置或资产。
+
+### 6. 补齐剩余基础与运维端点
+
+处理 egress fetch、desktop grant、maintenance cleanup、system resources、WebSocket realtime，以及 Bilibili/Subtitle/YouTube 动态代理中尚未实现的路由。URL fetch、清理和授权端点需要分别保留原 SSRF、文件引用、身份和过期时间检查。
+
+### 7. 迁移 HTTP 路由以外的后台能力
+
+217 条 route inventory 只列 HTTP/WebSocket 接口，不含所有 worker、周期任务、命令行入口和内部执行逻辑。它们也属于后端迁移范围，不能因为 route audit 全绿就判定 Rust 后端已迁完。先从 `rust/src/main.rs`、两个独立二进制和部署角色脚本建立命令/进程对照，再迁移：
+
+- durable workflow 调度与 stage executor：领取、租约续期、attempt budget、恢复、fence、事件账本和 Worker Gateway 协议。
+- control-plane dispatcher/outbox：`outbox_dispatcher`、render receipt、publish batch event、SAU intent，以及每个发布/渲染子系统的 tick/reconcile 工作者。
+- 业务后台执行：YouTube Home/source scan、字幕同步、P2 append、历史 P2 render、发布超时、SAU browser worker、subtitle/ASR/translation/dubbing/RAG/agent 工具链。
+- 维护与存储：login-limit 清理、上传回收、workdir/终态资源清理、pending-delete、GC、storage integrity audit；保留原有 opt-in、分页、租约和引用保护。
+- 独立运行角色：API、内部 service、worker、egress、SAU、ASR broker 和 `native-inference`。逐个落实 C 的启动命令、配置、健康/就绪语义、退出处理和部署文件；当前 C 路由覆盖率不代表这些进程已迁移。
+
+Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX Runtime、tokenizer 等绑定。应先确认实际生产调用和模型/硬件矩阵，再决定用可兼容的 C/C++ 上游推理库替换，或为它定义受控的外部运行时接口；不能把它未经审查地算作已迁移依赖。
+
+### 8. 全量行为差分与完成门槛
+
+按路由清单逐一比较 Rust handler 和 C handler 的请求字段、默认值、校验、响应字段与状态码、认证/授权、数据库事务和 SQL 顺序、文件读写、外部副作用、错误分支及恢复行为。使用隔离 PostgreSQL、独立存储根和可控的外部服务替身验证；真实平台/GPU验证单独标记，不能用模拟测试冒充。
+
+完成标准同时包括：217 条 HTTP/WebSocket 路由逐项核验、所有 CLI/worker/周期任务/独立服务已盘点并迁移或有明确的外部运行时替代方案、配置与 PostgreSQL schema/数据格式兼容、关键恢复与并发路径已对照验证。仅在 C 行为完整后把 `c_migration_status` 从 `not_started`/`partial` 推进到 `implemented`；只有契约差分证据通过后才将 `contract_status` 推进到 `contract_verified`。没有证据的路径继续保留原状态，不根据编译通过、路由命中或覆盖率数字宣称兼容。
+
+## 每个迁移单元的必读与验收记录
+
+开始修改一个功能前，先完整读取该功能相关的 Rust 路由注册和 handler、所有直接调用的业务函数、数据库访问/迁移、配置与默认值、文件/外部进程边界、现有测试，以及调用该 API 的前端代码（若有）。记录实际读取的文件和函数，再对照目前 C 的路由注册、服务、基础设施接口和测试。只看函数名或单个 handler 不足以开始迁移。
+
+每个功能完成时记录：原行为来源、C 文件改动、使用的库/外部运行时、请求/响应差分、隔离数据库及文件测试结果、未覆盖场景，以及路由状态变更理由。
+
+## C 代码和依赖放置
+
+- 项目自有业务逻辑放在 `backend/c/src/services/`，公开模块接口放在 `backend/c/include/videoroll/`。
+- libpq、OpenSSL、libcurl、JSON 解析、存储和网络适配继续放在 `src/infra/{db,crypto,json,net,storage}/`；HTTP 与 libwebsockets 只留在 `src/http/`。
+- 当前构建声明系统依赖：PostgreSQL/libpq、libcurl、OpenSSL Crypto、libwebsockets、ICU4C 和 pthreads；JSON 使用已固定版本及许可证的 `backend/c/third_party/yyjson/`。
+- 其余上游代码不复制进 `src/`。yt-dlp、FFmpeg/ffprobe、SAU、YouDub、ffplayout 和 ASR/Embedding 模型按既有进程或服务协议接入；C 负责调用、数据校验、持久化和兼容边界。
+- 复用既有 PostgreSQL schema 和配置名，不在服务启动时自动执行迁移。Rust 与 C 不得同时消费同一持久队列。
+
+## 下一步
+
+从 `GET /tasks` 与 `GET /tasks/{task_id}` 的投稿状态协调开始，先完整阅读 Rust 读取函数、其调用的 publish reconciliation、相关 SQL/schema 和测试，再补 C 行为与隔离数据库差分。随后关闭其余 6 条 partial 路由，再进入任务创建及状态控制。
