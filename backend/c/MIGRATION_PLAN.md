@@ -1,8 +1,8 @@
 # C 后端迁移计划
 
 更新日期：2026-12-22
-仓库基线：`894d344` (`main`, 本次迁移的 Rust 源码基线)
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `894d344`
+仓库基线：`32e8854` (`main`, 本次迁移的 Rust 源码基线)
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `32e8854`
 
 ## 当前扫描结果
 
@@ -10,17 +10,24 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 73 | 4 | 55 |
+| `orchestrator_api` | 132 | 75 | 4 | 53 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **85** | **5** | **127** |
+| **合计** | **217** | **87** | **5** | **125** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
-最近一次变更迁移了任务视频加入 playout 的 API。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+最近一次变更迁移了任务封面与本地视频上传 API。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+### 本次迁移记录：任务封面与本地视频上传
+
+- 修改前完整对照 `rust/src/assets.rs::upload_video_form`、`rust/src/legacy_cover_v1.rs::{upload,detect,canonicalize}`、`rust/src/legacy_contracts.rs` 的任务所有权与路由注册、`rust/src/storage.rs` 的存储 key/对象引用规则、`rust/src/error.rs::AppError::into_response`、相关 PostgreSQL schema，以及 `src/web/src/api/tasks.ts` 的调用和响应 DTO。
+- C 在 `src/services/task_upload.c` 增加 multipart 分块解析和文件直写：视频保留 local V2 任务门槛、mp4/webm/mkv/mov 扩展名校验、80 GiB 限额、非空/ffprobe 视频与时长验证、CREATED→INGESTED 状态推进和 201 DTO；封面依据 JPEG/PNG/WebP 文件签名识别，保留 50 MiB 上传上限、ffprobe 尺寸/像素/codec 检查、FFmpeg 单帧规范化和 200 DTO。两者继续写入现有 `assets`、`storage_objects`、`storage_object_refs` 表，并沿用 2 天保留时间和 Rust-owned 任务边界。
+- HTTP 层使用 libwebsockets body callback 流式接收，不受一般 JSON 请求体 2 MiB 缓冲限制；临时文件在任务存储目录内通过 no-follow 打开、锁定并安全清理。ffmpeg/ffprobe 通过既有 `VIDEOROLL_V2_FFMPEG`、`VIDEOROLL_V2_FFPROBE` 配置调用；没有新增第三方源码、schema 或配置格式。
+- `cmake --build backend/c/.deps/cmake-build --target videoroll-c -j2` 通过。`backend/c/tests/task_upload.py` 对隔离 PostgreSQL 和真实 HTTP multipart 请求通过，覆盖视频落盘/hash/任务状态、封面规范化与 hash、非 local 任务、错误扩展名、multipart 字段名、无效图片和非 Rust 任务。没有做完整 Rust↔C 请求响应差分，两条上传路由标为 `implemented`，`contract_status` 仍为 `inventory_only`。
 
 ### 本次迁移记录：任务最终视频加入 playout
 
@@ -64,7 +71,7 @@
 - `POST /tasks/{task_id}/actions/subtitle`、`subtitle_resume`、`subtitle_retranslate` 以及 `POST /subtitle/jobs`：补完剩余 admission 分支和服务角色行为；明确现有 Rust 字幕执行器仍负责哪些执行阶段。
 - `POST /remote/auto/youtube`：入口鉴权、请求 ledger 和任务/workflow 创建已接通，媒体执行仍交给 `rust-v2`，保持 `partial` 直到 C 侧执行边界明确。
 
-任务列表和详情的读取时投稿状态协调已迁移并登记为 `implemented`。上面剩余路由完成代码后仍需逐项差分测试，才能更新为 `contract_verified`。
+任务列表和详情的读取时投稿状态协调、任务封面/本地视频上传已迁移并登记为 `implemented`。上面剩余路由完成代码后仍需逐项差分测试，才能更新为 `contract_verified`。
 
 ### 1. 恢复任务创建、状态控制和动作 admission
 
@@ -78,12 +85,7 @@
 
 ### 2. 补齐任务资产和媒体交付
 
-资产删除、下载、播放流和加入 playout 已实现；剩余封面/视频上传：
-
-- `DELETE /tasks/{task_id}/assets/{asset_id}`
-- `GET /tasks/{task_id}/assets/{asset_id}/download`、`stream`
-- `POST /tasks/{task_id}/assets/{asset_id}/playout`
-- `POST /tasks/{task_id}/upload/cover`、`upload/video`
+资产删除、下载、播放流、加入 playout、封面上传和本地视频上传已登记为 `implemented`。下一批可迁移任务创建/状态控制，重点保留生命周期写入与既有 action ledger 的事务顺序。
 
 沿用已有文件键、数据库资产记录、Range/流式响应和任务归属规则；通过目录描述符和安全路径检查保护存储根，失败时按 Rust 原有事务和清理顺序回收临时文件。
 
@@ -145,4 +147,4 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 ## 下一步
 
-先继续收尾字幕 admission/action 和 remote YouTube 的 C 执行边界，再迁移任务创建/状态控制及任务封面/视频上传 API。每项都按既定要求完整阅读 Rust 调用链后再迁移和隔离验证；route audit 计数不能替代行为差分验收。
+先继续收尾字幕 admission/action 和 remote YouTube 的 C 执行边界，再迁移任务创建/状态控制 API。任务上传两条路由已接通流式 C 处理器并通过隔离 HTTP/PostgreSQL 用例；每项仍需按既定要求完整阅读 Rust 调用链后再迁移和隔离验证，route audit 计数不能替代行为差分验收。

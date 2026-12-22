@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "source_path": "rust/docs/LEGACY_ROUTE_CATALOG.json",
-  "source_revision": "894d344",
+  "source_revision": "32e8854",
   "source_sha256": "17bbd921be3c22a756d1b96a55ecf91c8f9e757bca4fbac75c38d3d016d3f8a6",
   "note": "Route inventory only; service_native_adapter snapshots the Rust internal service allow-list and is not a C implementation or parity signoff.",
   "routes": [
@@ -1756,7 +1756,7 @@
       "handler": "upload_task_cover",
       "operation_id": null,
       "response_model": "AssetRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1769,7 +1769,7 @@
       "handler": "upload_task_video",
       "operation_id": null,
       "response_model": "AssetRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

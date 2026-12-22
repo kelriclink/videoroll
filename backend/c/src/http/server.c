@@ -21,6 +21,7 @@
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/task_read.h"
 #include "videoroll/task_playout.h"
+#include "videoroll/task_upload.h"
 #include "videoroll/task_asset_delete.h"
 #include "videoroll/youtube_meta.h"
 #include "videoroll/trusted_proxy.h"
@@ -63,12 +64,16 @@ typedef struct {
     uint64_t file_offset;
     uint64_t file_remaining;
     vr_worker_output_upload *worker_upload;
+    vr_task_upload *task_upload;
+    const char *task_upload_detail;
+    unsigned int task_upload_error;
     const char *worker_upload_detail;
     unsigned int worker_upload_error;
     bool wait_for_body;
     bool response_pending;
     bool streaming_file;
     bool worker_upload_request;
+    bool task_upload_request;
 } vr_http_session;
 
 typedef struct {
@@ -108,6 +113,10 @@ static void reset_session(vr_http_session *session) {
     if (session->worker_upload != NULL) {
         vr_worker_output_upload_abort(session->worker_upload);
         session->worker_upload = NULL;
+    }
+    if (session->task_upload != NULL) {
+        vr_task_upload_abort(session->task_upload);
+        session->task_upload = NULL;
     }
     if (session->streaming_file && session->file_descriptor >= 0) {
         (void)close(session->file_descriptor);
@@ -2791,6 +2800,87 @@ static int start_worker_output_upload(struct lws *wsi, vr_http_session *session,
     return finish_worker_output_upload(wsi, session);
 }
 
+static int finish_task_upload(struct lws *wsi, vr_http_session *session) {
+    char *response = NULL;
+    size_t response_length = 0U;
+    const char *detail = session->task_upload_detail;
+    unsigned int status = session->task_upload_error;
+    if (status == 0U && session->task_upload != NULL) {
+        status = (unsigned int)vr_task_upload_finish(session->task_upload,
+            &response, &response_length, &detail);
+    }
+    if (session->task_upload != NULL) {
+        vr_task_upload_abort(session->task_upload);
+        session->task_upload = NULL;
+    }
+    if (status == HTTP_STATUS_OK || status == 201U) {
+        if (response == NULL || response_length == 0U) {
+            free(response);
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        const int queued = queue_response(wsi, session, status, response);
+        free(response);
+        return queued;
+    }
+    free(response);
+    return queue_render_management_detail(wsi, session,
+        status == 0U ? HTTP_STATUS_INTERNAL_SERVER_ERROR : status,
+        detail == NULL ? "internal server error" : detail);
+}
+
+static int start_task_upload(struct lws *wsi, vr_http_session *session,
+                             const vr_http_context *context, const char *path,
+                             const char *handler) {
+    char task_id[37];
+    char authorization[VR_HTTP_HEADER_CAPACITY];
+    char internal_token[VR_HTTP_HEADER_CAPACITY];
+    char cookie[VR_HTTP_HEADER_CAPACITY];
+    char content_type[VR_HTTP_HEADER_CAPACITY];
+    const bool cover = strcmp(handler, "upload_task_cover") == 0;
+    const char *tail = cover ? "/upload/cover" : "/upload/video";
+    const char *kind = cover ? "cover" : "video";
+    const char *detail = NULL;
+    vr_error auth_error;
+    unsigned int status = 0U;
+    int content_length;
+    int transfer_encoding;
+    const bool headers_ok = copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization) &&
+                            copy_internal_token_header(wsi, internal_token) &&
+                            copy_header(wsi, WSI_TOKEN_HTTP_COOKIE, cookie);
+    const bool content_type_ok =
+        copy_header(wsi, WSI_TOKEN_HTTP_CONTENT_TYPE, content_type);
+    if (!task_uuid_from_path(path, tail, task_id)) {
+        status = HTTP_STATUS_BAD_REQUEST;
+        detail = "invalid UUID";
+    } else if (!headers_ok || !vr_auth_request_authorized(context->database,
+            context->config, authorization, internal_token, cookie, &auth_error)) {
+        status = HTTP_STATUS_UNAUTHORIZED;
+        detail = "not authorized";
+    } else if (!content_type_ok) {
+        status = HTTP_STATUS_BAD_REQUEST;
+        detail = "invalid Content-Type header";
+    } else {
+        const int begin = vr_task_upload_begin(context->database,
+            context->config->storage_root, context->config->ffmpeg_binary,
+            context->config->ffprobe_binary, task_id, kind,
+            content_type[0] == '\0' ? NULL : content_type,
+            &session->task_upload, &detail);
+        if (begin != HTTP_STATUS_OK) status = (unsigned int)begin;
+    }
+    vr_crypto_clear(authorization, sizeof(authorization));
+    vr_crypto_clear(internal_token, sizeof(internal_token));
+    vr_crypto_clear(cookie, sizeof(cookie));
+    content_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
+    transfer_encoding = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_TRANSFER_ENCODING);
+    session->task_upload_request = true;
+    session->task_upload_error = status;
+    session->task_upload_detail = detail;
+    session->wait_for_body = content_length > 0 || transfer_encoding > 0;
+    if (session->wait_for_body) return 0;
+    return finish_task_upload(wsi, session);
+}
+
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
                            const vr_http_context *context) {
     const bool internal_service = strcmp(context->service_role, "orchestrator_api") != 0;
@@ -3392,6 +3482,14 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             if (worker_output_route_execution_id(normalized, execution_id)) {
                 return start_worker_output_upload(wsi, session, context, normalized);
             }
+            const vr_route_contract *route = normalized == NULL ? NULL :
+                vr_legacy_route_find("POST", normalized);
+            if (route != NULL &&
+                (strcmp(route->handler, "upload_task_cover") == 0 ||
+                 strcmp(route->handler, "upload_task_video") == 0)) {
+                return start_task_upload(wsi, session, context,
+                                         normalized, route->handler);
+            }
         }
         content_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
         session->wait_for_body = content_length > 0;
@@ -3417,6 +3515,19 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             }
             return 0;
         }
+        if (session->task_upload_request) {
+            if (session->task_upload_error != 0U || session->task_upload == NULL) return 0;
+            const char *detail = NULL;
+            const int status = vr_task_upload_feed(session->task_upload,
+                                                    input, length, &detail);
+            if (status != HTTP_STATUS_OK) {
+                session->task_upload_error = (unsigned int)status;
+                session->task_upload_detail = detail;
+                vr_task_upload_abort(session->task_upload);
+                session->task_upload = NULL;
+            }
+            return 0;
+        }
         if (remote_auto_post_path(session))
             return append_remote_auto_body(wsi, session, input, length);
         return append_request_body(wsi, session, input, length);
@@ -3427,6 +3538,9 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         session->wait_for_body = false;
         if (session->worker_upload_request) {
             return finish_worker_output_upload(wsi, session);
+        }
+        if (session->task_upload_request) {
+            return finish_task_upload(wsi, session);
         }
         return dispatch_request(wsi, session, context);
     case LWS_CALLBACK_HTTP_WRITEABLE:
