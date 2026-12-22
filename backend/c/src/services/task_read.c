@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define VR_TASK_METADATA_LIMIT (64U * 1024U * 1024U)
 #define VR_TASK_METADATA_KEY "__metadata_storage_key"
@@ -568,6 +569,75 @@ vr_task_read_status vr_task_assets_json(vr_db_pool *database, const char *task_i
     return VR_TASK_READ_OK;
 }
 
+int vr_task_asset_open(vr_db_pool *database, const char *storage_root,
+                       const char *task_id, const char *asset_id,
+                       char **storage_key, uint64_t *file_size,
+                       vr_error *error) {
+    static const char query[] =
+        "SELECT storage_key FROM assets WHERE task_id=$1::uuid AND id=$2::uuid";
+    const char *parameters[2];
+    vr_db_result *result = NULL;
+    const char *key;
+    size_t key_length = 0U;
+    char *key_copy = NULL;
+    uint64_t opened_size = 0U;
+    int descriptor;
+
+    if (storage_key != NULL) *storage_key = NULL;
+    if (file_size != NULL) *file_size = 0U;
+    if (database == NULL || storage_root == NULL || task_id == NULL ||
+        asset_id == NULL || storage_key == NULL || file_size == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid task asset file lookup");
+        return -1;
+    }
+    parameters[0] = task_id;
+    parameters[1] = asset_id;
+    if (!vr_db_query_params(database, query, 2, parameters, &result, error)) {
+        return -1;
+    }
+    if (vr_db_result_rows(result) != 1U || vr_db_result_is_null(result, 0U, 0U)) {
+        vr_db_result_free(result);
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "asset not found");
+        return -1;
+    }
+    key = vr_db_result_value(result, 0U, 0U, &key_length);
+    if (key == NULL || !vr_storage_key_valid(key, key_length)) {
+        vr_db_result_free(result);
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
+        return -1;
+    }
+    key_copy = malloc(key_length + 1U);
+    if (key_copy == NULL) {
+        vr_db_result_free(result);
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy asset storage key");
+        return -1;
+    }
+    memcpy(key_copy, key, key_length);
+    key_copy[key_length] = '\0';
+    vr_db_result_free(result);
+
+    descriptor = vr_storage_open_file(storage_root, key_copy, &opened_size, error);
+    if (descriptor < 0) {
+        /* The Rust handler reports a registered row with a missing file as an
+         * I/O failure (500), while a missing asset row itself is a 404. */
+        if (error != NULL && error->code == VR_ERROR_NOT_FOUND) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "asset file is unavailable");
+        }
+        free(key_copy);
+        return -1;
+    }
+    if (opened_size == 0U) {
+        (void)close(descriptor);
+        free(key_copy);
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "asset file is empty");
+        return -1;
+    }
+    *storage_key = key_copy;
+    *file_size = opened_size;
+    vr_error_clear(error);
+    return descriptor;
+}
+
 vr_task_read_status vr_task_subtitle_jobs_json(vr_db_pool *database,
                                                const char *task_id, long long limit,
                                                vr_json_payload *payload,
@@ -764,7 +834,7 @@ vr_task_read_status vr_task_dubbing_jobs_json(vr_db_pool *database,
         " 'video_key',output_video_key,'subtitle_video_key',source_video_key,"
         " 'subtitle_srt_key',source_srt_key,'render_job_id',p2_execution_id,"
         " 'audio_key',p2_spec#>'{request,audio_key}','voice_key',p2_spec#>'{request,voice_key}',"
-        " 'aligned_srt_key',p2_spec#>'{request,srt_key}),'error_message',last_error,"
+        " 'aligned_srt_key',p2_spec#>'{request,srt_key}'),'error_message',last_error,"
         " 'created_at',created_at,'updated_at',updated_at) AS data,created_at,id,1 AS source_order"
         " FROM source ORDER BY created_at DESC LIMIT $2::bigint),";
     static const char query_suffix[] =

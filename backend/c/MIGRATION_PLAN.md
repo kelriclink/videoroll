@@ -1,8 +1,8 @@
 # C 后端迁移计划
 
-更新日期：2026-12-21  
-仓库基线：`eb61910` (`main`, 与当时的 `origin/main` 一致)  
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `510cf7d`
+更新日期：2026-12-22
+仓库基线：`081cbb6` (`main`, 与当时的 `origin/main` 一致)
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `081cbb6`
 
 ## 当前扫描结果
 
@@ -10,17 +10,30 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 67 | 5 | 60 |
+| `orchestrator_api` | 132 | 72 | 4 | 56 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **79** | **6** | **132** |
+| **合计** | **217** | **84** | **5** | **128** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近一次变更集中在 YouTube 元数据读取和投稿元数据、审核及草稿生成。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+### 本次迁移记录：任务资产下载/播放流和 dubbing history
+
+- 修改前完整对照 `rust/src/legacy_contracts.rs` 中 `task_assets`、`asset_for_task`、路由注册和可见任务校验；完整读取 `rust/src/assets.rs` 的 `parse_range` 与 `download`、`rust/src/storage.rs` 的 `checked_key`/`resolve_existing`、`rust/src/database.rs::asset`、`rust/src/error.rs::AppError::into_response`。Dubbing history 同时完整对照 `rust/src/legacy_contracts.rs::dubbing_jobs` 与 C 的 `vr_task_dubbing_jobs_json`。
+- C 的下载和播放流路由现在共享 task+asset 归属检查、no-follow 安全打开、单段和 suffix Range、MIME 映射及 `private, no-store` 响应头。修正 `dubbing_history` 路由名与 C 分发条件不一致的问题，并补上 C SQL 的 `aligned_srt_key` JSON 路径闭合引号；否则该 handler 会因 SQL 语法错误返回 500。
+- 没有新增第三方库、schema 或配置项。新增的 HTTP 行为复用了 `vr_storage_open_file` 和现有 libwebsockets 文件流；两条 asset 路由更新为 `implemented`，仍保留 `inventory_only` 契约状态。`POST /remote/auto/youtube` 的 C 状态同步为 `partial`，与生成的 C 路由表一致。
+- CMake 构建通过；隔离 PostgreSQL 下 `backend/c/tests/render_worker.py` 通过 native、Python 和 local worker 场景，并覆盖 task asset Range/MIME/cache、asset 不存在、未授权和 dubbing history 空列表。该测试没有做 Rust↔C 全量响应差分，所以没有把任何路由标为 `contract_verified`。
+
+### 本次迁移记录：原生视频资产删除
+
+- 修改前完整阅读 `rust/src/legacy_asset_delete_v1.rs` 的删除事务，并核对 `rust/src/storage.rs::AssetRegistry::checked_key`、原始路由注册、playout 表迁移、对象引用表和 C 的 PostgreSQL 事务接口。Rust 语义是元数据事务加延迟 GC 请求，不调用文件删除。
+- 新增 C 删除服务：先锁任务及资产行，只允许 `runtime_owner='rust'`、`kind='video_final'` 且 `storage_key` 位于 `v2/`；对活动工作流、未确定的平台发布、仍被旧 render execution 引用的资产 fail closed。事务内删除 playout links、对应 subtitles 和 asset；仅在没有其他 asset 共用 key 时释放 task/workflow/playout refs 并将对象 `retain_until` 设为当前时间。物理文件继续保留。
+- 没有改数据库 schema、配置或第三方依赖。隔离 PostgreSQL 的 worker 回归脚本覆盖删除成功、对象引用和 subtitles/playout 清理、物理文件保留、错误资产类型和活动工作流冲突。构建与完整 `render_worker.py` 均通过；route 仍为 `inventory_only`，未标记行为差分验证。
 
 ### 本次迁移记录：任务读取时投稿状态协调
 
@@ -38,13 +51,12 @@
 
 ## 迁移顺序
 
-### 0. 收尾剩余 6 条部分实现路由
+### 0. 收尾剩余 5 条部分实现路由
 
 优先把已经开始的路径做完整，避免在不完整的任务/租约状态上继续叠加功能：
 
 - `POST /tasks/{task_id}/actions/subtitle`、`subtitle_resume`、`subtitle_retranslate` 以及 `POST /subtitle/jobs`：补完剩余 admission 分支和服务角色行为；明确现有 Rust 字幕执行器仍负责哪些执行阶段。
-- `POST /render-workers/v1/{worker_id}/claim`：完成 claim 的全部工作类型、租约/fence 与请求响应边界。
-- `POST /render-management/executions/{execution_id}/requeue`：补齐历史 P2 持久化恢复工作。
+- `POST /remote/auto/youtube`：入口鉴权、请求 ledger 和任务/workflow 创建已接通，媒体执行仍交给 `rust-v2`，保持 `partial` 直到 C 侧执行边界明确。
 
 任务列表和详情的读取时投稿状态协调已迁移并登记为 `implemented`。上面剩余路由完成代码后仍需逐项差分测试，才能更新为 `contract_verified`。
 
@@ -127,4 +139,4 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 ## 下一步
 
-先收尾剩余 6 条 partial 路由：从字幕 admission/action 的剩余分支开始，对照 Rust handler、执行器边界和相关 PostgreSQL/文件行为；随后完成 Worker claim 与历史 P2 requeue。每项都按既定要求完整阅读相关 Rust 调用链后再迁移和隔离验证，然后进入任务创建及状态控制。
+先继续收尾字幕 admission/action 的 4 条 partial 路由，再明确 remote YouTube 的 C 执行边界。之后迁移任务创建/状态控制，并完成剩余的 playout admission 和上传 API。每项都按既定要求完整阅读 Rust 调用链后再迁移和隔离验证；route audit 计数不能替代行为差分验收。

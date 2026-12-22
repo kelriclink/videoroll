@@ -27,6 +27,12 @@ vr_task_read_status vr_task_get_json(vr_db_pool *database, const char *storage_r
                                      vr_json_payload *payload, vr_error *error);
 vr_task_read_status vr_task_assets_json(vr_db_pool *database, const char *task_id,
                                         vr_json_payload *payload, vr_error *error);
+/* Opens an asset only when its database row belongs to task_id. The caller
+ * owns the returned descriptor and storage_key allocation. */
+int vr_task_asset_open(vr_db_pool *database, const char *storage_root,
+                       const char *task_id, const char *asset_id,
+                       char **storage_key, uint64_t *file_size,
+                       vr_error *error);
 vr_task_read_status vr_task_subtitle_jobs_json(vr_db_pool *database,
                                                const char *task_id, long long limit,
                                                vr_json_payload *payload,

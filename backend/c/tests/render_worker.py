@@ -70,7 +70,7 @@ def sql(q):
     ).strip()
 
 
-def call(path, data=None, auth="", expected=200):
+def call(path, data=None, auth="", expected=200, method=None):
     req = u.Request(
         "http://127.0.0.1:18080" + path,
         None if data is None else json.dumps(data).encode(),
@@ -81,6 +81,7 @@ def call(path, data=None, auth="", expected=200):
                 auth if path.startswith("/api/v1/") else ""
             ),
         },
+        method=method,
     )
     try:
         r = u.urlopen(req, timeout=4)
@@ -179,6 +180,27 @@ def check_render_recovery(worker, credential, file_part, fence_part, boundary, u
         return task, flow, job, execution, fence, asset, endpoint
 
     task, flow, job, execution, fence, asset, endpoint = upload_case()
+    task_asset_path = f"/api/v1/tasks/{task}/assets/{asset['id']}"
+    headers, body = download(task_asset_path + "/download", admin, "bytes=0-2", 206)
+    assert body == uploaded_bytes[:3]
+    assert headers.get_content_type() == "video/mp4"
+    assert headers.get("Accept-Ranges") == "bytes"
+    assert headers.get("Content-Range") == f"bytes 0-2/{len(uploaded_bytes)}"
+    assert headers.get("Content-Length") == "3"
+    assert headers.get("Cache-Control") == "private, no-store"
+    headers, body = download(task_asset_path + "/stream", admin, "bytes=-4", 206)
+    assert body == uploaded_bytes[-4:]
+    assert headers.get_content_type() == "video/mp4"
+    assert headers.get("Content-Range") == f"bytes {len(uploaded_bytes) - 4}-{len(uploaded_bytes) - 1}/{len(uploaded_bytes)}"
+    _, body = download(task_asset_path + "/download", admin, "bytes=1-0", 400)
+    assert json.loads(body)["detail"] == "invalid input: invalid or unsupported Range header"
+    _, body = download(
+        f"/api/v1/tasks/{task}/assets/{uuid.uuid4()}/download", admin, expected=404
+    )
+    assert json.loads(body)["detail"] == "resource not found: asset not found"
+    _, body = download(task_asset_path + "/download", "0" * 64, expected=401)
+    assert json.loads(body)["detail"] == "not authorized"
+    assert call(f"/api/v1/tasks/{task}/dubbing_jobs", None, admin) == []
     _, _, corrupt_job, corrupt_execution, _, corrupt_asset, _ = upload_case()
     _, _, live_job, live_execution, _, _, _ = upload_case()
     _, orphan_flow, orphan_job, orphan_execution, _, orphan_asset, _ = upload_case()
@@ -268,6 +290,88 @@ def check_render_recovery(worker, credential, file_part, fence_part, boundary, u
         update operation_inbox set status='canceled' where id='{reset_job}'"""
     )
     print("render recovery PASS", flush=True)
+
+
+def check_task_asset_delete():
+    task, asset, link, flow = [str(uuid.uuid4()) for _ in range(4)]
+    key = f"v2/render/{task}/final-{asset}.mp4"
+    asset_file = storage_root / key
+    asset_file.parent.mkdir(parents=True, exist_ok=True)
+    asset_file.write_bytes(b"keep ffplayout destination")
+    sql(
+        f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+        values('{task}','local','own','rendered','rust');
+        insert into assets(id,task_id,kind,storage_key,sha256,size_bytes)
+        values('{asset}','{task}','video_final','{key}',repeat('a',64),{asset_file.stat().st_size});
+        insert into pipeline_runs(id,task_id,engine,workflow_name,state,generation,current_stage)
+        values('{flow}','{task}','rust-v2','asset-delete-fixture','succeeded',1,'render');
+        insert into storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)
+        values('{key}',repeat('a',64),{asset_file.stat().st_size},'live',now()+interval '2 days');
+        insert into storage_object_refs(storage_key,owner_type,owner_id,role) values
+            ('{key}','task','{task}','video_final'),
+            ('{key}','workflow','{flow}','video_final');
+        insert into playout_asset_links(id,task_id,asset_id,runtime_engine,status)
+        values('{link}','{task}','{asset}','rust-v2','ready');
+        insert into storage_object_refs(storage_key,owner_type,owner_id,role)
+        values('{key}','playout','{link}','video_final');
+        insert into subtitles(id,task_id,format,storage_key)
+        values(gen_random_uuid(),'{task}','srt','{key}')"""
+    )
+    path = f"/api/v1/tasks/{task}/assets/{asset}"
+    assert call(path, None, admin, method="DELETE") == {"deleted": True}
+    assert sql(f"select count(*) from assets where id='{asset}'") == "0"
+    assert sql(f"select count(*) from playout_asset_links where id='{link}'") == "0"
+    assert sql(f"select count(*) from subtitles where task_id='{task}' and storage_key='{key}'") == "0"
+    assert sql(f"select count(*) from storage_object_refs where storage_key='{key}'") == "0"
+    assert sql(
+        f"select state||':'||(retain_until<=now())::text from storage_objects where storage_key='{key}'"
+    ) == "live:true"
+    assert asset_file.read_bytes() == b"keep ffplayout destination"
+
+    wrong_kind_task, wrong_kind_asset = [str(uuid.uuid4()) for _ in range(2)]
+    wrong_kind_key = f"v2/raw/{wrong_kind_task}/source.mp4"
+    sql(
+        f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+        values('{wrong_kind_task}','local','own','downloaded','rust');
+        insert into assets(id,task_id,kind,storage_key)
+        values('{wrong_kind_asset}','{wrong_kind_task}','video_raw','{wrong_kind_key}')"""
+    )
+    error = call(
+        f"/api/v1/tasks/{wrong_kind_task}/assets/{wrong_kind_asset}",
+        None,
+        admin,
+        400,
+        method="DELETE",
+    )
+    assert error["detail"] == "invalid input: only video_final assets can be deleted"
+    assert sql(f"select count(*) from assets where id='{wrong_kind_asset}'") == "1"
+
+    protected_task, protected_asset, protected_flow, protected_job = [
+        str(uuid.uuid4()) for _ in range(4)
+    ]
+    protected_key = f"v2/render/{protected_task}/protected.mp4"
+    sql(
+        f"""insert into tasks(id,source_type,source_license,status,runtime_owner)
+        values('{protected_task}','local','own','rendered','rust');
+        insert into assets(id,task_id,kind,storage_key)
+        values('{protected_asset}','{protected_task}','video_final','{protected_key}');
+        insert into vr2_workflows(id,task_id,generation,current_stage,state,configuration)
+        values('{protected_flow}','{protected_task}',1,'render','running','{{}}');
+        insert into vr2_jobs(id,task_id,workflow_id,generation,stage,operation_key,state)
+        values('{protected_job}','{protected_task}','{protected_flow}',1,'render','{protected_job}','pending')"""
+    )
+    error = call(
+        f"/api/v1/tasks/{protected_task}/assets/{protected_asset}",
+        None,
+        admin,
+        409,
+        method="DELETE",
+    )
+    assert error["detail"] == (
+        "conflict: unfinished workflow or uncertain platform operation still needs this asset"
+    )
+    assert sql(f"select count(*) from assets where id='{protected_asset}'") == "1"
+    print("task asset deletion PASS", flush=True)
 
 
 for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
@@ -629,6 +733,7 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         assert call(p2_path, p2_body, k)["state"] == "completed"
 
         check_render_recovery(w, k, file_part, fence_part, boundary, upload_fence)
+        check_task_asset_delete()
 
         artifact_path = base + "executions/" + e2 + "/artifacts/input"
         headers, body = download(artifact_path, k)

@@ -20,6 +20,7 @@
 #include "videoroll/publish_review.h"
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/task_read.h"
+#include "videoroll/task_asset_delete.h"
 #include "videoroll/youtube_meta.h"
 #include "videoroll/trusted_proxy.h"
 #include "videoroll/youtube_home_scan.h"
@@ -371,6 +372,31 @@ static bool task_uuid_from_path(const char *path, const char *suffix, char outpu
     return segment[36] == '\0';
 }
 
+static bool task_asset_ids_from_path(const char *path, const char *tail,
+                                     char task_id[37], char asset_id[37]) {
+    static const char prefix[] = "/tasks/";
+    static const char assets_segment[] = "/assets/";
+    const char *task_segment;
+    const char *asset_segment;
+    if (path == NULL || task_id == NULL || asset_id == NULL ||
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+    task_segment = path + sizeof(prefix) - 1U;
+    if (strlen(task_segment) != 36U + sizeof(assets_segment) - 1U + 36U +
+                                (tail == NULL ? 0U : 1U + strlen(tail)) ||
+        task_segment[36] != '/' ||
+        memcmp(task_segment + 36U, assets_segment,
+               sizeof(assets_segment) - 1U) != 0) return false;
+    asset_segment = task_segment + 36U + sizeof(assets_segment) - 1U;
+    memcpy(task_id, task_segment, 36U);
+    task_id[36] = '\0';
+    if (!valid_uuid_text(task_id) ||
+        (tail == NULL ? asset_segment[36] != '\0' :
+         asset_segment[36] != '/' || strcmp(asset_segment + 37U, tail) != 0)) return false;
+    memcpy(asset_id, asset_segment, 36U);
+    asset_id[36] = '\0';
+    return valid_uuid_text(asset_id);
+}
+
 static int get_task(struct lws *wsi, vr_http_session *session,
                     const vr_http_context *context, const char *path) {
     char id[37];
@@ -466,6 +492,33 @@ static int list_task_assets(struct lws *wsi, vr_http_session *session,
     }
     result = vr_task_assets_json(context->database, task_id, &payload, &error);
     return respond_task_read(wsi, session, result, &payload);
+}
+
+static int delete_task_asset(struct lws *wsi, vr_http_session *session,
+                             const vr_http_context *context, const char *path) {
+    char task_id[37];
+    char asset_id[37];
+    vr_error error;
+    int status;
+    vr_error_clear(&error);
+    if (!task_asset_ids_from_path(path, NULL, task_id, asset_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    status = vr_task_asset_delete(context->database, task_id, asset_id, &error);
+    if (status != 200) {
+        char detail[384];
+        const char *prefix = status == 400 ? "invalid input: " :
+                             status == 404 ? "resource not found: " :
+                             status == 409 ? "conflict: " : "";
+        if (status >= 500) {
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        (void)snprintf(detail, sizeof(detail), "%s%s", prefix, error.message);
+        return queue_render_management_detail(wsi, session, (unsigned int)status, detail);
+    }
+    return queue_response(wsi, session, HTTP_STATUS_OK, "{\"deleted\":true}");
 }
 
 static int list_task_subtitle_jobs(struct lws *wsi, vr_http_session *session,
@@ -2161,12 +2214,17 @@ static int queue_response(struct lws *wsi, vr_http_session *session,
     return queue_response_with_set_cookie(wsi, session, status, json_body, NULL);
 }
 
-static int queue_file_response(struct lws *wsi, vr_http_session *session,
-                               unsigned int status, int descriptor,
-                               uint64_t start, uint64_t end, uint64_t file_size) {
+static int queue_file_response_with_headers(struct lws *wsi,
+                                            vr_http_session *session,
+                                            unsigned int status, int descriptor,
+                                            uint64_t start, uint64_t end,
+                                            uint64_t file_size,
+                                            const char *content_type,
+                                            bool private_no_store) {
     static const unsigned char accept_ranges_header[] = "accept-ranges:";
     static const unsigned char content_range_header[] = "content-range:";
     static const unsigned char nosniff_header[] = "x-content-type-options:";
+    static const unsigned char cache_control_header[] = "cache-control:";
     unsigned char header_buffer[LWS_PRE + 512U];
     unsigned char *position = &header_buffer[LWS_PRE];
     unsigned char *limit = &header_buffer[sizeof(header_buffer)];
@@ -2175,7 +2233,7 @@ static int queue_file_response(struct lws *wsi, vr_http_session *session,
     const uint64_t length = end - start + 1U;
     int written;
 
-    if (descriptor < 0 || start > end || end >= file_size ||
+    if (descriptor < 0 || content_type == NULL || start > end || end >= file_size ||
         length > (uint64_t)INT64_MAX) {
         if (descriptor >= 0) (void)close(descriptor);
         return -1;
@@ -2192,13 +2250,24 @@ static int queue_file_response(struct lws *wsi, vr_http_session *session,
     session->streaming_file = true;
     session->response_pending = true;
 
-    if (lws_add_http_common_headers(wsi, status, "application/octet-stream",
+    if (lws_add_http_common_headers(wsi, status, content_type,
                                     (lws_filepos_t)length, &position, limit) != 0 ||
         lws_add_http_header_by_name(wsi, accept_ranges_header,
                                     (const unsigned char *)"bytes", 5,
                                     &position, limit) != 0 ||
         lws_add_http_header_by_name(wsi, nosniff_header,
                                     (const unsigned char *)"nosniff", 7,
+                                    &position, limit) != 0) {
+        session->response_pending = false;
+        session->streaming_file = false;
+        session->file_descriptor = -1;
+        (void)close(descriptor);
+        return -1;
+    }
+    if (private_no_store &&
+        lws_add_http_header_by_name(wsi, cache_control_header,
+                                    (const unsigned char *)"private, no-store",
+                                    sizeof("private, no-store") - 1U,
                                     &position, limit) != 0) {
         session->response_pending = false;
         session->streaming_file = false;
@@ -2242,6 +2311,14 @@ static int queue_file_response(struct lws *wsi, vr_http_session *session,
         return -1;
     }
     return 0;
+}
+
+static int queue_file_response(struct lws *wsi, vr_http_session *session,
+                               unsigned int status, int descriptor,
+                               uint64_t start, uint64_t end, uint64_t file_size) {
+    return queue_file_response_with_headers(wsi, session, status, descriptor,
+                                            start, end, file_size,
+                                            "application/octet-stream", false);
 }
 
 static int admin_auth_request(struct lws *wsi, vr_http_session *session,
@@ -2384,6 +2461,88 @@ static bool parse_worker_range(const char *requested, uint64_t size,
     *start = parsed_start;
     *end = parsed_end;
     return true;
+}
+
+static const char *asset_content_type(const char *storage_key) {
+    const char *extension = storage_key == NULL ? NULL : strrchr(storage_key, '.');
+    if (extension == NULL || extension[1] == '\0') return "application/octet-stream";
+    ++extension;
+    if (strcasecmp(extension, "mp4") == 0 || strcasecmp(extension, "m4v") == 0)
+        return "video/mp4";
+    if (strcasecmp(extension, "webm") == 0) return "video/webm";
+    if (strcasecmp(extension, "mkv") == 0) return "video/x-matroska";
+    if (strcasecmp(extension, "mov") == 0) return "video/quicktime";
+    if (strcasecmp(extension, "mp3") == 0) return "audio/mpeg";
+    if (strcasecmp(extension, "wav") == 0) return "audio/wav";
+    if (strcasecmp(extension, "m4a") == 0) return "audio/mp4";
+    if (strcasecmp(extension, "flac") == 0) return "audio/flac";
+    if (strcasecmp(extension, "srt") == 0) return "application/x-subrip";
+    if (strcasecmp(extension, "ass") == 0) return "text/plain; charset=utf-8";
+    if (strcasecmp(extension, "json") == 0) return "application/json";
+    if (strcasecmp(extension, "png") == 0) return "image/png";
+    if (strcasecmp(extension, "webp") == 0) return "image/webp";
+    if (strcasecmp(extension, "jpg") == 0 || strcasecmp(extension, "jpeg") == 0)
+        return "image/jpeg";
+    return "application/octet-stream";
+}
+
+static int stream_task_asset(struct lws *wsi, vr_http_session *session,
+                             const vr_http_context *context, const char *path,
+                             const char *tail) {
+    char task_id[37];
+    char asset_id[37];
+    char range[VR_HTTP_HEADER_CAPACITY];
+    char *storage_key = NULL;
+    uint64_t file_size = 0U;
+    uint64_t start = 0U;
+    uint64_t end = 0U;
+    const char *content_type;
+    vr_error error;
+    const int range_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_RANGE);
+    int descriptor;
+
+    if (!task_asset_ids_from_path(path, tail, task_id, asset_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    descriptor = vr_task_asset_open(context->database, context->config->storage_root,
+                                    task_id, asset_id, &storage_key, &file_size, &error);
+    if (descriptor < 0) {
+        char detail[320];
+        unsigned int status;
+        if (error.code == VR_ERROR_NOT_FOUND) {
+            status = HTTP_STATUS_NOT_FOUND;
+            (void)snprintf(detail, sizeof(detail), "resource not found: %s", error.message);
+        } else if (error.code == VR_ERROR_INVALID_ARGUMENT) {
+            status = HTTP_STATUS_BAD_REQUEST;
+            (void)snprintf(detail, sizeof(detail), "invalid input: %s", error.message);
+        } else {
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        return queue_render_management_detail(wsi, session, status, detail);
+    }
+    content_type = asset_content_type(storage_key);
+    free(storage_key);
+    end = file_size - 1U;
+    if (range_length > 0) {
+        if (!copy_header(wsi, WSI_TOKEN_HTTP_RANGE, range)) {
+            (void)close(descriptor);
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        if (!parse_worker_range(range, file_size, &start, &end)) {
+            (void)close(descriptor);
+            return queue_render_management_detail(
+                wsi, session, HTTP_STATUS_BAD_REQUEST,
+                "invalid input: invalid or unsupported Range header");
+        }
+        return queue_file_response_with_headers(
+            wsi, session, 206U, descriptor, start, end, file_size, content_type, true);
+    }
+    return queue_file_response_with_headers(
+        wsi, session, HTTP_STATUS_OK, descriptor, start, end, file_size,
+        content_type, true);
 }
 
 static bool worker_artifact_route_parts(const char *path, char execution_id[37],
@@ -2955,6 +3114,17 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "list_task_assets") == 0) {
         return list_task_assets(wsi, session, context, path);
     }
+    if (strcmp(session->method, "DELETE") == 0 &&
+        strcmp(route->handler, "delete_task_asset") == 0) {
+        return delete_task_asset(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        (strcmp(route->handler, "download_task_asset") == 0 ||
+         strcmp(route->handler, "stream_task_asset") == 0)) {
+        const char *tail = strcmp(route->handler, "download_task_asset") == 0
+            ? "download" : "stream";
+        return stream_task_asset(wsi, session, context, path, tail);
+    }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "subtitle_jobs") == 0) {
         return list_task_subtitle_jobs(wsi, session, context, path);
@@ -2968,7 +3138,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return list_converted_videos(wsi, session, context);
     }
     if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "dubbing_jobs") == 0) {
+        strcmp(route->handler, "dubbing_history") == 0) {
         return list_task_dubbing_jobs(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
