@@ -22,6 +22,7 @@
 #include "videoroll/task_read.h"
 #include "videoroll/task_playout.h"
 #include "videoroll/task_create.h"
+#include "videoroll/task_resume_recent.h"
 #include "videoroll/task_upload.h"
 #include "videoroll/task_control.h"
 #include "videoroll/task_asset_delete.h"
@@ -1408,6 +1409,33 @@ static bool query_bounded_i64(struct lws *wsi, const char *name, int64_t fallbac
         parsed < (long long)minimum || parsed > (long long)maximum) return false;
     *output = (int64_t)parsed;
     return true;
+}
+
+static int resume_recent_failed_tasks(struct lws *wsi, vr_http_session *session,
+                                      const vr_http_context *context) {
+    int64_t window_hours;
+    int64_t limit;
+    char *response = NULL;
+    vr_error error;
+    int status;
+    if (!query_bounded_i64(wsi, "window_hours", 24, 1, 168, &window_hours) ||
+        !query_bounded_i64(wsi, "limit", 200, 1, 500, &limit)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+            "{\"detail\":\"window_hours must be 1..168 and limit 1..500\"}");
+    }
+    status = vr_task_resume_failed_recent_json(
+        context->database, context->config->storage_root,
+        window_hours, limit, &response, &error);
+    if (status != HTTP_STATUS_OK || response == NULL) {
+        free(response);
+        return queue_response(wsi, session, (unsigned int)status,
+            status == HTTP_STATUS_BAD_REQUEST
+                ? "{\"detail\":\"window_hours must be 1..168 and limit 1..500\"}"
+                : "{\"detail\":\"recovery admission failed\"}");
+    }
+    const int result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
 }
 
 static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
@@ -3347,6 +3375,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         (strcmp(route->handler, "stop_all_tasks") == 0 ||
          strcmp(route->handler, "resume_all_stopped_tasks") == 0)) {
         return control_tasks_bulk(wsi, session, context, route->handler);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "resume_recent_failed_tasks") == 0) {
+        return resume_recent_failed_tasks(wsi, session, context);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_cached_youtube_meta") == 0) {

@@ -1,8 +1,8 @@
 # C 后端迁移计划
 
 更新日期：2026-12-22
-仓库基线：`86dbe17` (`main`, 本次迁移的 Rust 源码基线)
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `86dbe17`
+仓库基线：`81949be` (`main`, 本次迁移的 Rust 源码基线)
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `81949be`
 
 ## 当前扫描结果
 
@@ -10,17 +10,23 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 80 | 4 | 48 |
+| `orchestrator_api` | 132 | 81 | 4 | 47 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **92** | **5** | **120** |
+| **合计** | **217** | **93** | **5** | **119** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近一次变更迁移了 `POST /tasks`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+### 本次迁移记录：近期失败任务恢复
+
+- 修改前完整对照 `rust/src/task_manual.rs` 的 `BulkQuery`、`resume_recent`、`resume_recent_one` 和路由；`rust/src/scheduler.rs` 的批量恢复 guard、`restart_recent`、`restart_at_inner`；`rust/src/domain.rs::Stage`、`rust/src/subtitle_resume_v1.rs::{asset_digest,prepare}`、`rust/src/subtitle_jobs_create_v1.rs::{config,create}`、`rust/src/media/ffmpeg.rs::latest_asset_key`、`rust/src/task_ownership.rs` blockers、`rust/src/storage.rs::publication_cleanup_blocked`、`rust/src/maintenance_publish_timeout_v1.rs::publication_fence`，以及相关 schema 和完整 `rust/tests/bulk_resume_v1_isolated.py`。同时核对 C 的 subtitle admission/resume、task ownership、publish reconciliation 和 task-control 锁实现。
+- C 新增 `services/task_resume_recent.c` 和 HTTP 入口，保留默认/最大窗口与批量上限、最近失败任务排序、Rust-owned 和未知许可证筛除、逐任务结果计数。原生 workflow 只允许 download/subtitle/render/dubbing 可恢复 stage，按任务快照和账本 `NOWAIT` 锁 fencing，拒绝活动租约、未结发布/清理等 blocker，并以新 generation、operation inbox key 和 workflow event 接续。旧任务路径复用 C subtitle resume admission，校验原始请求、raw asset 实际 SHA-256 和历史 checkpoint；YouTube 按 raw 文件是否存在选择 download/subtitle，local 缺少字幕历史时跳过。没有改 schema、配置格式或第三方依赖。
+- `backend/c/tests/task_resume_recent.py` 在隔离 PostgreSQL 和真实 HTTP 下通过，覆盖原生失败 stage、YouTube 下载/字幕分支、旧请求与 checkpoint 保留、未知许可证/local/publish 拒绝、窗口和上限、重复请求及并发 generation fence；同一隔离环境下 subtitle jobs 与 task create 回归通过。CMake 构建和 route audit 通过。该测试不是完整 Rust↔C 响应差分，因此路由标为 `implemented`、`contract_status=inventory_only`。
 
 ### 本次迁移记录：任务创建
 
@@ -98,9 +104,8 @@
 
 先移植任务生命周期基础，再移植依赖它的下载、字幕、配音和投稿入口：
 
-- `POST /tasks/actions/resume_failed_recent`
 - 其余未开始的任务动作，包括 YouTube 下载、dubbing、publish/publish-all、auto-publish、auto-dubbing、auto-subtitle-handoff 和 auto-YouTube 启动
-- 任务创建、单任务和批量 stop/resume 已实现；失败任务批量恢复及其 workflow/source evidence 仍需单独迁移
+- 任务创建、单任务和批量 stop/resume、近期失败任务恢复已实现；其余 workflow/source evidence 仍需按 route inventory 逐项迁移
 
 每个动作需保留原任务所有权、状态转换、幂等键、workflow/inbox 账本、锁顺序、租约以及已有副作用的重试保护。不能只返回成功或只创建一条队列记录。
 
@@ -168,4 +173,4 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 ## 下一步
 
-下一项迁移 `resume_failed_recent` API。每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。
+下一项优先评估手动 YouTube 下载入口 `POST /tasks/{task_id}/actions/youtube_download`，先完整读取 Rust handler、scheduler/ingest 调用链、配置与测试，再迁移其业务分支。每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。

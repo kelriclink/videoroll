@@ -2,6 +2,7 @@
 
 #include "subtitle_request.h"
 #include "videoroll/storage.h"
+#include "videoroll/task_publish_reconcile.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -14,6 +15,13 @@
 #include <unicode/ustring.h>
 #include <unicode/utf16.h>
 #include <unicode/utf8.h>
+
+typedef struct {
+    const char *updated_at;
+    const char *old_job_id;
+    const char *old_request_json;
+    const char *raw_key;
+} vr_subtitle_bulk_resume_guard;
 
 static bool native_mixed_publish_enabled(void) {
     const char *outbox = getenv("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY");
@@ -90,6 +98,103 @@ static int error_status(const vr_error *error) {
         case VR_ERROR_UNAVAILABLE: return 502;
         default: return 500;
     }
+}
+
+static bool bulk_resume_guard_check(vr_db_transaction *tx, const char *task_id,
+                                    const vr_subtitle_bulk_resume_guard *guard,
+                                    vr_error *error) {
+    static const char lock_sql[] =
+        "LOCK TABLE pipeline_runs,operation_inbox,assets,subtitles,subtitle_jobs,"
+        "render_jobs,render_executions,dubbing_jobs,publish_jobs,publish_batches,outbox_events "
+        "IN SHARE ROW EXCLUSIVE MODE NOWAIT";
+    static const char snapshot_sql[] =
+        "SELECT t.runtime_owner='rust' AND t.status='failed'::task_status"
+        " AND t.updated_at=$2::timestamptz AND t.source_license::text<>'unknown'"
+        " AND t.stopped_status IS NULL AND t.active_publish_batch_id IS NULL"
+        " AND to_jsonb(t)->>'lock_owner' IS NULL AND to_jsonb(t)->>'lock_until' IS NULL"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=t.id)"
+        " AND (SELECT id FROM subtitle_jobs WHERE task_id=t.id"
+        "      ORDER BY created_at DESC,id DESC LIMIT 1) IS NOT DISTINCT FROM $3::uuid"
+        " AND (SELECT request_json FROM subtitle_jobs WHERE task_id=t.id"
+        "      ORDER BY created_at DESC,id DESC LIMIT 1) IS NOT DISTINCT FROM $4::jsonb"
+        " AND (SELECT storage_key FROM assets WHERE task_id=t.id"
+        "      AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1)"
+        "      IS NOT DISTINCT FROM $5::text"
+        " AND NOT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=t.id)"
+        " AND NOT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=t.id)"
+        " AND NOT EXISTS(SELECT 1 FROM pipeline_runs WHERE task_id=t.id AND engine='rust-v2')"
+        " FROM tasks t WHERE t.id=$1::uuid";
+    static const char cleanup_blocked_sql[] =
+        "SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE task_id=$1::uuid"
+        "   AND state IN ('submitted','submitting','running','paused','unknown','cancel_requested'))"
+        " OR EXISTS(SELECT 1 FROM operation_inbox WHERE task_id=$1::uuid"
+        "   AND status IN ('pending','queued','awaiting','running','processing','dispatching','accepted','unknown'))"
+        " OR EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid AND"
+        "   (state::text IN ('draft','submitting','unknown') OR"
+        "    (state::text='submitted' AND response_json->>'runtime'='rust'"
+        "     AND response_json->>'receipt_verified'='false'"
+        "     AND NULLIF(external_id,'') IS NULL AND NULLIF(external_url,'') IS NULL)))"
+        " OR EXISTS(SELECT 1 FROM subtitle_jobs WHERE task_id=$1::uuid AND status::text IN ('queued','running'))"
+        " OR EXISTS(SELECT 1 FROM render_jobs WHERE task_id=$1::uuid AND status::text IN ('queued','running'))"
+        " OR EXISTS(SELECT 1 FROM render_executions WHERE task_id=$1::uuid AND runtime_engine='rust-v2'"
+        "   AND (state IN ('queued','running','uploading','paused','unknown') OR lease_until>now()))"
+        " OR EXISTS(SELECT 1 FROM dubbing_jobs WHERE task_id=$1::uuid AND"
+        "   (status IN ('queued','preparing','synthesizing','aligning','mixing','rendering','pause_requested','cancel_requested')"
+        "    OR (status IN ('paused','preview_ready','needs_review') AND updated_at>now()-interval '7 days')))"
+        " OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=$1::uuid"
+        "   AND w.generation=(SELECT MAX(generation) FROM vr2_workflows WHERE task_id=$1::uuid)"
+        "   AND w.state<>'canceled' AND jsonb_typeof(w.configuration->'post_publish_p2')='string'"
+        "   AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends p"
+        "     WHERE p.publish_job_id::text=w.configuration->>'post_publish_p2' AND p.state='published'))"
+        " OR EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE task_id=$1::uuid AND state<>'published')"
+        " OR EXISTS(SELECT 1 FROM vr2_social_publish_intents WHERE task_id=$1::uuid"
+        "   AND state NOT IN ('submitted','published','failed'))";
+    vr_db_result *result = NULL;
+    bool valid_snapshot = false;
+    bool blocked = false;
+    char blockers[2048];
+    if (guard == NULL || guard->updated_at == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid recent subtitle resume guard");
+        return false;
+    }
+    if (!vr_db_transaction_query(tx, lock_sql, 0, NULL, &result, error)) {
+        if (error->code == VR_ERROR_LOCK_BUSY)
+            vr_error_set(error, VR_ERROR_CONFLICT, "another worker is changing a recovery ledger");
+        return false;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(tx, snapshot_sql, 5,
+            (const char *const[]){task_id, guard->updated_at, guard->old_job_id,
+                                  guard->old_request_json, guard->raw_key},
+            &result, error)) return false;
+    const char *valid = vr_db_result_value(result, 0U, 0U, NULL);
+    valid_snapshot = valid != NULL && strcmp(valid, "t") == 0;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!valid_snapshot) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "task or recovery ledger changed or is unsettled");
+        return false;
+    }
+    if (!vr_task_ownership_blockers(tx, task_id, blockers,
+                                    sizeof(blockers), error)) return false;
+    if (blockers[0] != '\0') {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "task or recovery ledger changed or is unsettled");
+        return false;
+    }
+    if (!vr_db_transaction_query(tx, cleanup_blocked_sql, 1,
+            (const char *const[]){task_id}, &result, error)) return false;
+    const char *busy = vr_db_result_value(result, 0U, 0U, NULL);
+    blocked = busy != NULL && strcmp(busy, "t") == 0;
+    vr_db_result_free(result);
+    if (blocked) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "task or recovery ledger changed or is unsettled");
+        return false;
+    }
+    return true;
 }
 
 static bool selective_indices_are_integers(const vr_json_document *document,
@@ -470,6 +575,7 @@ static bool validate_manual_action(const vr_json_document *document, vr_error *e
 
 static int subtitle_job_create(vr_db_pool *database, const char *root, const char *body,
                                size_t length, int action_mode, const char *action_overrides,
+                               const vr_subtitle_bulk_resume_guard *bulk_guard,
                                char **response, vr_error *error) {
     static const char task_sql[] =
         "SELECT lower(t.status::text),t.runtime_owner,"
@@ -508,7 +614,10 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " || CASE WHEN NOT $1::boolean THEN"
         " '{\"auto_publish\":false,\"auto_publish_platforms\":[],\"auto_dub_p2\":false}'::jsonb ELSE '{}'::jsonb END"
         " || CASE WHEN $5::jsonb IS NOT NULL THEN jsonb_build_object('subtitle_resume_plan',$5::jsonb)"
-        " ELSE '{}'::jsonb END||COALESCE($6::jsonb,'{}'::jsonb))::text";
+        " ELSE '{}'::jsonb END||COALESCE($6::jsonb,'{}'::jsonb)"
+        " || CASE WHEN $7::boolean THEN"
+        " '{\"auto_publish\":false,\"auto_publish_platforms\":[],\"auto_dub_p2\":false,"
+        "\"historical_adoption\":true}'::jsonb ELSE '{}'::jsonb END)::text";
     static const char explicit_after_render_sql[] =
         "SELECT jsonb_build_object('after_render_publish',$1::jsonb,"
         " 'after_render_input',jsonb_build_object('key',$2::text,'sha256',$3::text),"
@@ -519,6 +628,8 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " CASE WHEN $1::jsonb IS NOT NULL THEN jsonb_build_object('subtitle_resume_plan',$1::jsonb,"
         " 'auto_dub_p2',false,'standalone_subtitle_runtime_profile',false)"
         " ELSE '{}'::jsonb END)::text";
+    static const char plan_owner_sql[] =
+        "SELECT ($1::jsonb->>'original_job')=$2::text";
     static const char latest_sql[] =
         "SELECT w.id::text,w.state,w.current_stage,NOT EXISTS(SELECT 1 FROM jsonb_each($2::jsonb) AS c(k,v)"
         " WHERE CASE WHEN c.k IN ('subtitle','render') THEN EXISTS(SELECT 1 FROM jsonb_each(c.v) AS p(k,v)"
@@ -596,6 +707,8 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         request.automatic = strcmp(vr_db_result_value(row, 0U, 2U, NULL), "t") == 0;
     vr_db_result_free(row);
     row = NULL;
+    if (action_mode == 4 &&
+        !bulk_resume_guard_check(tx, request.task_id, bulk_guard, error)) goto done;
     if (!vr_db_transaction_query(tx, legacy_sql, 1, task, &row, error)) goto done;
     if (vr_db_result_rows(row) == 1U && action_mode == 0) {
         if (reply(row, 0U, response, error)) code = 200;
@@ -603,7 +716,7 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     }
     vr_db_result_free(row);
     row = NULL;
-    if (action_mode == 0 || action_mode == 3) {
+    if (action_mode == 0 || action_mode == 3 || action_mode == 4) {
         if (!vr_db_transaction_query(tx, raw_sql, 1, task, &row, error)) goto done;
         const char *latest = vr_db_result_value(row, 0U, 0U, NULL);
         if (latest == NULL || strcmp(latest, request.raw_key) != 0) {
@@ -615,6 +728,16 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         vr_db_result_free(row);
         row = NULL;
         if (action_mode == 0 && !verify_original(tx, root, &request, error)) goto done;
+        if (action_mode == 4) {
+            char digest[65];
+            if (!vr_subtitle_asset_digest(tx, root, request.task_id, "video_raw",
+                                          request.raw_key, digest, error)) goto done;
+        }
+    }
+    if (action_mode == 4 && request.selective) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "selective historical retranslation needs explicit resume");
+        goto done;
     }
     if (request.selective &&
         !selective_indices_are_integers(request.document, request.selective_indices, error)) goto done;
@@ -658,9 +781,31 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     if ((action_mode != 2 && !request.selective &&
          !vr_subtitle_resume_prepare(tx, root, &request, &plan, error)) ||
         !vr_db_transaction_query(tx, guard_sql, 1, task, &row, error)) goto done;
-    if (action_mode == 0 && !request.selective && plan == NULL &&
+    if (action_mode == 4 && plan != NULL && bulk_guard != NULL &&
+        bulk_guard->old_job_id != NULL) {
+        vr_db_result_free(row);
+        row = NULL;
+        if (!vr_db_transaction_query(tx, plan_owner_sql, 2,
+                (const char *const[]){plan, bulk_guard->old_job_id},
+                &row, error)) goto done;
+        const char *matches = vr_db_result_value(row, 0U, 0U, NULL);
+        if (matches == NULL || strcmp(matches, "t") != 0) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "subtitle checkpoint belongs to an older request");
+            goto done;
+        }
+        vr_db_result_free(row);
+        row = NULL;
+        if (!vr_db_transaction_query(tx, guard_sql, 1, task, &row, error)) goto done;
+    }
+    if ((action_mode == 0 || action_mode == 4) && !request.selective && plan == NULL &&
         strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") == 0) {
-        vr_error_set(error, VR_ERROR_CONFLICT, "existing subtitles cannot be silently reused as a new V1 subtitle job");
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     action_mode == 4 && bulk_guard != NULL && bulk_guard->old_job_id != NULL
+                         ? "existing subtitle lacks a verified resume checkpoint"
+                         : action_mode == 4
+                             ? "subtitle history is missing; verify existing SRT before restarting"
+                             : "existing subtitles cannot be silently reused as a new V1 subtitle job");
         goto done;
     }
     if (!rust_owned) {
@@ -685,9 +830,10 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         overrides = vr_db_result_value(config, 0U, 0U, NULL);
         if (overrides == NULL) goto done;
     } else {
-        if (!vr_db_transaction_query(tx, configuration_sql, 6, (const char *const[]){
+        if (!vr_db_transaction_query(tx, configuration_sql, 7, (const char *const[]){
                 request.automatic ? "true" : "false", request.resume ? "true" : "false",
-                request.subtitle, request.render, plan, after_render_overrides}, &config, error)) goto done;
+                request.subtitle, request.render, plan, after_render_overrides,
+                action_mode == 4 ? "true" : "false"}, &config, error)) goto done;
         overrides = vr_db_result_value(config, 0U, 0U, NULL);
         if (overrides == NULL) goto done;
     }
@@ -786,7 +932,8 @@ done:
 
 int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *body,
                            size_t length, char **response, vr_error *error) {
-    return subtitle_job_create(database, root, body, length, 0, NULL, response, error);
+    return subtitle_job_create(database, root, body, length, 0, NULL, NULL,
+                               response, error);
 }
 
 int vr_subtitle_retranslate_action(vr_db_pool *database, const char *root,
@@ -831,7 +978,7 @@ int vr_subtitle_retranslate_action(vr_db_pool *database, const char *root,
     }
     memcpy(request_body, serialized, request_length + 1U);
     status = subtitle_job_create(database, root, request_body, request_length, 1, NULL,
-                                 response, error);
+                                 NULL, response, error);
 done:
     vr_db_result_free(row);
     vr_json_document_free(document);
@@ -910,7 +1057,7 @@ int vr_subtitle_manual_action(vr_db_pool *database, const char *root,
     }
     memcpy(request_body, serialized_request, request_length + 1U);
     status = subtitle_job_create(database, root, request_body, request_length, 2,
-                                 overrides, response, error);
+                                 overrides, NULL, response, error);
 done:
     vr_db_result_free(row);
     vr_json_document_free(document);
@@ -941,10 +1088,83 @@ int vr_subtitle_resume_action(vr_db_pool *database, const char *root,
     }
     memcpy(request_body, serialized, request_length + 1U);
     status = subtitle_job_create(database, root, request_body, request_length, 3,
-                                 NULL, response, error);
+                                 NULL, NULL, response, error);
 done:
     vr_db_result_free(row);
     free(request_body);
+    return status;
+}
+
+int vr_subtitle_resume_recent(vr_db_pool *database, const char *root,
+                              const char *task_id, const char *updated_at,
+                              const char *old_job_id,
+                              const char *old_request_json,
+                              const char *raw_key, char job_id[37],
+                              vr_error *error) {
+    static const char original_request_sql[] =
+        "SELECT (($2::jsonb-'after_render') || jsonb_build_object("
+        " 'task_id',$1::uuid,"
+        " 'runtime_profile',CASE WHEN jsonb_typeof($2::jsonb->'runtime_profile')='boolean'"
+        "   THEN $2::jsonb->'runtime_profile' ELSE 'false'::jsonb END,"
+        " 'resume',true))::text";
+    static const char generated_request_sql[] =
+        "SELECT jsonb_build_object('task_id',$1::uuid,'runtime_profile',true,"
+        " 'input',jsonb_build_object('type','storage','key',$2::text))::text";
+    vr_db_result *result = NULL;
+    vr_subtitle_bulk_resume_guard guard = {
+        .updated_at = updated_at,
+        .old_job_id = old_job_id,
+        .old_request_json = old_request_json,
+        .raw_key = raw_key
+    };
+    vr_json_document *document = NULL;
+    char *request_body = NULL;
+    char *response = NULL;
+    size_t request_length = 0U;
+    int status = 500;
+    if (database == NULL || root == NULL || task_id == NULL ||
+        updated_at == NULL || raw_key == NULL || job_id == NULL || error == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid recent subtitle resume request");
+        return 400;
+    }
+    job_id[0] = '\0';
+    vr_error_clear(error);
+    const char *statement = old_request_json != NULL
+        ? original_request_sql : generated_request_sql;
+    if (!vr_db_query_params(database, statement, 2,
+            (const char *const[]){task_id,
+                                  old_request_json != NULL ? old_request_json : raw_key},
+            &result, error)) goto done;
+    const char *serialized = vr_db_result_value(result, 0U, 0U, &request_length);
+    if (serialized == NULL || (request_body = malloc(request_length + 1U)) == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                     "unable to serialize recent subtitle resume request");
+        goto done;
+    }
+    memcpy(request_body, serialized, request_length + 1U);
+    vr_db_result_free(result);
+    result = NULL;
+    status = subtitle_job_create(database, root, request_body, request_length,
+                                 4, NULL, &guard, &response, error);
+    if (status != 200) goto done;
+    if (!vr_json_parse(response, strlen(response), 4096U, &document, error) ||
+        !vr_json_root_is_object(document) ||
+        !vr_json_object_string(document, "job_id", &serialized, &request_length) ||
+        request_length != 36U) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "recent subtitle resume returned an invalid job receipt");
+        status = 500;
+        goto done;
+    }
+    memcpy(job_id, serialized, 36U);
+    job_id[36] = '\0';
+    vr_error_clear(error);
+done:
+    vr_db_result_free(result);
+    vr_json_document_free(document);
+    free(request_body);
+    free(response);
     return status;
 }
 

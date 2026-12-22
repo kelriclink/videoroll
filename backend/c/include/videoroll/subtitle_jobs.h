@@ -13,6 +13,13 @@ int vr_subtitle_manual_action(vr_db_pool *database, const char *root,
                               size_t length, char **response, vr_error *error);
 int vr_subtitle_resume_action(vr_db_pool *database, const char *root,
                               const char *task_id, char **response, vr_error *error);
+/* Guarded historical subtitle resume used by the recent failed-task sweep. */
+int vr_subtitle_resume_recent(vr_db_pool *database, const char *root,
+                              const char *task_id, const char *updated_at,
+                              const char *old_job_id,
+                              const char *old_request_json,
+                              const char *raw_key, char job_id[37],
+                              vr_error *error);
 int vr_subtitle_job_get(vr_db_pool *database, const char *job_id,
                         char **response, vr_error *error);
 
