@@ -90,6 +90,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/task_playout.c
         src/services/task_upload.c
         src/services/task_control.c
+        src/services/task_create.c
         src/services/task_asset_delete.c
         src/services/subtitle_jobs.c
         src/services/subtitle_request.c

@@ -2514,11 +2514,11 @@ done:
     return succeeded;
 }
 
-static bool youtube_ingest_create_task(vr_db_pool *database,
-                                       const char *video_id,
-                                       const char *license,
-                                       char task_uuid[37], bool *deduped,
-                                       vr_error *error) {
+bool vr_youtube_ingest_create_task(vr_db_pool *database,
+                                   const char *video_id,
+                                   const char *license, int priority,
+                                   char task_uuid[37], bool *deduped,
+                                   vr_error *error) {
     static const char advisory_sql[] =
         "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
     static const char existing_sql[] =
@@ -2528,7 +2528,7 @@ static bool youtube_ingest_create_task(vr_db_pool *database,
         "INSERT INTO tasks(id,source_type,source_url,source_license,status,priority,"
         "origin_kind,origin_run_id,restart_generation,created_by,source_proof_url,retry_count) "
         "VALUES($1::uuid,'youtube'::source_type,$2,$3::source_license,'created'::task_status,"
-        "0,'source_scan',$4,0,'source_scan',NULL,0)";
+        "$4::integer,'source_scan',$5,0,'source_scan',NULL,0)";
     static const char ingested_sql[] =
         "INSERT INTO ingested_videos(id,platform,source_id,task_id,published_at) "
         "VALUES($1::uuid,'youtube',$2,$3::uuid,NULL) "
@@ -2542,7 +2542,8 @@ static bool youtube_ingest_create_task(vr_db_pool *database,
     char run_uuid[37];
     char run_compact[33];
     char source_url[96];
-    const char *parameters[4];
+    const char *parameters[5];
+    char priority_text[16];
     unsigned long inserted = 0UL;
     bool succeeded = false;
     *deduped = false;
@@ -2552,6 +2553,7 @@ static bool youtube_ingest_create_task(vr_db_pool *database,
     uuid_compact(run_uuid, run_compact);
     (void)snprintf(source_url, sizeof(source_url),
                    "https://www.youtube.com/watch?v=%s", video_id);
+    (void)snprintf(priority_text, sizeof(priority_text), "%d", priority);
     if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
     parameters[0] = video_id;
     if (!source_tx_query(transaction, advisory_sql, 1, parameters, &result, error)) goto done;
@@ -2583,8 +2585,9 @@ static bool youtube_ingest_create_task(vr_db_pool *database,
     parameters[0] = task_uuid;
     parameters[1] = source_url;
     parameters[2] = license;
-    parameters[3] = run_compact;
-    if (!source_tx_query(transaction, task_sql, 4, parameters, &result, error)) goto done;
+    parameters[3] = priority_text;
+    parameters[4] = run_compact;
+    if (!source_tx_query(transaction, task_sql, 5, parameters, &result, error)) goto done;
     vr_db_result_free(result);
     result = NULL;
     parameters[0] = insert_uuid;
@@ -3969,8 +3972,8 @@ bool vr_youtube_ingest_json(vr_db_pool *database, const char *body,
     if (proof_text != NULL &&
         !verify_ingest_proof(proof_text, proof_length, &proof, error)) goto done;
     if (!vr_youtube_video_id_from_url(url, video_id, error)) goto done;
-    if (!youtube_ingest_create_task(database, video_id, license,
-                                    task_uuid, deduped, error)) goto done;
+    if (!vr_youtube_ingest_create_task(database, video_id, license, 0,
+                                       task_uuid, deduped, error)) goto done;
     if (*deduped) {
         vr_error ownership_error;
         if (!youtube_ingest_owned(database, task_uuid, &owned, &ownership_error) ||

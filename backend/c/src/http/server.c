@@ -21,6 +21,7 @@
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/task_read.h"
 #include "videoroll/task_playout.h"
+#include "videoroll/task_create.h"
 #include "videoroll/task_upload.h"
 #include "videoroll/task_control.h"
 #include "videoroll/task_asset_delete.h"
@@ -491,6 +492,40 @@ static int control_tasks_bulk(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
     return queue_response(wsi, session, HTTP_STATUS_OK, response);
+}
+
+static int create_task(struct lws *wsi, vr_http_session *session,
+                       const vr_http_context *context) {
+    vr_json_payload payload = {0};
+    vr_error error;
+    const int status = vr_task_create_json(
+        context->database, context->config->storage_root,
+        session->request_body, session->request_body_length,
+        &payload, &error);
+    if (status != HTTP_STATUS_OK && status != 201U) {
+        char detail[384];
+        const char *prefix = status == HTTP_STATUS_BAD_REQUEST ? "invalid input: " :
+                             status == HTTP_STATUS_NOT_FOUND ? "resource not found: " :
+                             status == 409U ? "conflict: " : "";
+        const char *message = status == HTTP_STATUS_INTERNAL_SERVER_ERROR
+            ? "internal server error" : error.message;
+        const int length = snprintf(detail, sizeof(detail), "%s%s", prefix,
+                                    message == NULL ? "internal server error" : message);
+        if (length < 0 || (size_t)length >= sizeof(detail))
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        return queue_render_management_detail(wsi, session, (unsigned int)status,
+                                              detail);
+    }
+    if (payload.data == NULL || payload.length == 0U) {
+        vr_json_payload_clear(&payload);
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    const int response = queue_response(wsi, session, (unsigned int)status,
+                                        payload.data);
+    vr_json_payload_clear(&payload);
+    return response;
 }
 
 static int get_task_youtube_metadata(struct lws *wsi, vr_http_session *session,
@@ -3294,6 +3329,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "list_tasks") == 0) {
         return list_tasks(wsi, session, context);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "create_task") == 0) {
+        return create_task(wsi, session, context);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_task") == 0) {

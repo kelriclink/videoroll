@@ -40,6 +40,10 @@ bool vr_youtube_sources_delete_json(vr_db_pool *database, const char *path,
                                     vr_error *error);
 bool vr_youtube_video_id_from_url(const char *raw, char output[12],
                                   vr_error *error);
+bool vr_youtube_ingest_create_task(vr_db_pool *database, const char *video_id,
+                                   const char *license, int priority,
+                                   char task_uuid[37], bool *deduped,
+                                   vr_error *error);
 bool vr_youtube_extract_metadata_json(vr_db_pool *database,
                                       const vr_config *config,
                                       const char *url, char **json,

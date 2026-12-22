@@ -1,8 +1,8 @@
 # C 后端迁移计划
 
 更新日期：2026-12-22
-仓库基线：`497f497` (`main`, 本次迁移的 Rust 源码基线)
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `497f497`
+仓库基线：`86dbe17` (`main`, 本次迁移的 Rust 源码基线)
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `86dbe17`
 
 ## 当前扫描结果
 
@@ -10,17 +10,24 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 79 | 4 | 49 |
+| `orchestrator_api` | 132 | 80 | 4 | 48 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **91** | **5** | **121** |
+| **合计** | **217** | **92** | **5** | **120** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
-最近一次变更迁移了批量 stop/resume API。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+最近一次变更迁移了 `POST /tasks`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+### 本次迁移记录：任务创建
+
+- 修改前完整对照 `rust/src/legacy_contracts.rs::{CreateTask,create_task,read_task}`、`rust/src/scheduler.rs::{create_youtube_source_task,create_youtube_source_task_inner}`、`rust/src/ingest.rs::{validate_youtube_url,youtube_video_id}`、`rust/src/database.rs::task`、`rust/src/error.rs::AppError::into_response`、原 `tasks`/`ingested_videos` schema 和唯一键，以及 `rust/tests/{production_schema_rehearsal.py,canonical_tables_v1_focused.py}`、`src/web/src/pages/TaskNewPage.tsx` 的请求。
+- C 在 `services/task_create.c` 接受原 local/YouTube 请求字段，保留 license/proof 校验、priority clamp、Unicode `created_by` 长度、local 空 source URL 规则及 `TaskRead` DTO。local Task 与 runtime ownership 标记同一事务写入；YouTube 使用现有 `ingested_videos(platform,source_id)` 唯一键和 advisory lock，canonicalize URL，拒绝指向 Python 所有任务的重复 source，并且仅新任务写 proof。读取响应使用无读时补偿的可见任务 view。
+- C 将既有 YouTube ingest task 创建函数暴露为共享服务并补上 priority 参数；`/youtube/ingest` 仍传 0，`POST /tasks` 传入 clamp 后的值。复用 libcurl、ICU、libpq 和现有 schema，没有新增配置或依赖。
+- `cmake --build backend/c/.deps/cmake-build --target videoroll-c -j2` 和 route audit 通过。`backend/c/tests/task_create.py` 在隔离 PostgreSQL/真实 HTTP 上验证 local/YouTube DTO 与写入、边界 validation、source dedupe、并发创建、Python-owned duplicate conflict，并回归 `/youtube/ingest` priority 0 与 dedupe。没有做完整 Rust↔C 请求响应差分；该路由为 `implemented`、`contract_status=inventory_only`。
 
 ### 本次迁移记录：批量 stop/resume
 
@@ -91,15 +98,15 @@
 
 先移植任务生命周期基础，再移植依赖它的下载、字幕、配音和投稿入口：
 
-- `POST /tasks`、`POST /tasks/actions/resume_failed_recent`
+- `POST /tasks/actions/resume_failed_recent`
 - 其余未开始的任务动作，包括 YouTube 下载、dubbing、publish/publish-all、auto-publish、auto-dubbing、auto-subtitle-handoff 和 auto-YouTube 启动
-- 单任务和批量 stop/resume 已实现；任务创建仍需保留同一任务所有权、状态 fence、锁顺序、租约和既有 action ledger 事务顺序
+- 任务创建、单任务和批量 stop/resume 已实现；失败任务批量恢复及其 workflow/source evidence 仍需单独迁移
 
 每个动作需保留原任务所有权、状态转换、幂等键、workflow/inbox 账本、锁顺序、租约以及已有副作用的重试保护。不能只返回成功或只创建一条队列记录。
 
 ### 2. 补齐任务资产和媒体交付
 
-资产删除、下载、播放流、加入 playout、封面上传、本地视频上传、单任务和批量 stop/resume 已登记为 `implemented`。任务创建仍待迁移，重点保留生命周期写入与既有 action ledger 的事务顺序。
+资产删除、下载、播放流、加入 playout、封面上传、本地视频上传、任务创建、单任务和批量 stop/resume 已登记为 `implemented`。后续任务动作仍需保留生命周期写入与既有 action ledger 的事务顺序。
 
 沿用已有文件键、数据库资产记录、Range/流式响应和任务归属规则；通过目录描述符和安全路径检查保护存储根，失败时按 Rust 原有事务和清理顺序回收临时文件。
 
@@ -161,4 +168,4 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 ## 下一步
 
-下一项迁移任务创建 API。每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。
+下一项迁移 `resume_failed_recent` API。每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。
