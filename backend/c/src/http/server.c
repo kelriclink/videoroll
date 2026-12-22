@@ -458,6 +458,41 @@ static int control_task(struct lws *wsi, vr_http_session *session,
     return respond_task_read(wsi, session, read_status, &payload);
 }
 
+static int control_tasks_bulk(struct lws *wsi, vr_http_session *session,
+                              const vr_http_context *context,
+                              const char *handler) {
+    const bool stop = strcmp(handler, "stop_all_tasks") == 0;
+    size_t matched_count = 0U;
+    size_t changed_count = 0U;
+    vr_error error;
+    const int status = vr_task_control_bulk(context->database, stop,
+                                            &matched_count, &changed_count,
+                                            &error);
+    if (status != HTTP_STATUS_OK) {
+        char detail[384];
+        const char *prefix = status == HTTP_STATUS_BAD_REQUEST ? "invalid input: " :
+                             status == HTTP_STATUS_NOT_FOUND ? "resource not found: " :
+                             status == 409U ? "conflict: " : "";
+        const char *message = status == HTTP_STATUS_INTERNAL_SERVER_ERROR
+            ? "internal server error" : error.message;
+        const int length = snprintf(detail, sizeof(detail), "%s%s", prefix,
+                                    message == NULL ? "internal server error" : message);
+        if (length < 0 || (size_t)length >= sizeof(detail))
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        return queue_render_management_detail(wsi, session, (unsigned int)status,
+                                              detail);
+    }
+    char response[128];
+    const int length = snprintf(response, sizeof(response),
+        "{\"matched_count\":%zu,\"changed_count\":%zu}",
+        matched_count, changed_count);
+    if (length < 0 || (size_t)length >= sizeof(response))
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    return queue_response(wsi, session, HTTP_STATUS_OK, response);
+}
+
 static int get_task_youtube_metadata(struct lws *wsi, vr_http_session *session,
                                      const vr_http_context *context, const char *path) {
     char task_id[37];
@@ -3268,6 +3303,11 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         (strcmp(route->handler, "stop_task") == 0 ||
          strcmp(route->handler, "resume_stopped_task") == 0)) {
         return control_task(wsi, session, context, path, route->handler);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        (strcmp(route->handler, "stop_all_tasks") == 0 ||
+         strcmp(route->handler, "resume_all_stopped_tasks") == 0)) {
+        return control_tasks_bulk(wsi, session, context, route->handler);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_cached_youtube_meta") == 0) {

@@ -20,6 +20,17 @@ static const char lock_ledgers_sql[] =
 static const char task_state_sql[] =
     "SELECT upper(status::text),upper(stopped_status::text),runtime_owner "
     "FROM tasks WHERE id=$1::uuid";
+static const char failed_live_sql[] =
+    "SELECT EXISTS(SELECT 1 FROM subtitle_jobs j WHERE j.task_id=$1::uuid"
+    " AND j.status::text IN ('queued','running'))"
+    " OR EXISTS(SELECT 1 FROM render_jobs j WHERE j.task_id=$1::uuid"
+    " AND j.status::text IN ('queued','running'))"
+    " OR EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+    " WHERE j.task_id=$1::uuid AND w.task_id=$1::uuid"
+    " AND w.state IN ('running','paused') AND w.current_stage=j.stage"
+    " AND w.generation=j.generation"
+    " AND j.stage IN ('download','subtitle','render','dubbing')"
+    " AND j.state IN ('pending','running','awaiting'))";
 static const char task_fence_sql[] =
     "SELECT EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1::uuid"
     " AND stage IN ('publish','sau_publish')"
@@ -238,6 +249,23 @@ static bool task_stoppable(const char *status) {
     return false;
 }
 
+static bool task_has_live_failed_work(vr_db_transaction *transaction,
+                                      const char *task_id, bool *live,
+                                      vr_error *error) {
+    vr_db_result *result = NULL;
+    const char *parameters[1] = {task_id};
+    if (!query_one(transaction, failed_live_sql, 1, parameters, &result, error))
+        return false;
+    const bool valid = read_boolean(result, live);
+    vr_db_result_free(result);
+    if (!valid) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "failed task live-work query returned an invalid result");
+        return false;
+    }
+    return true;
+}
+
 static bool task_control_fence(vr_db_transaction *transaction,
                                const char *task_id, vr_error *error) {
     vr_db_result *result = NULL;
@@ -453,13 +481,20 @@ static bool stop_remote_render(vr_db_transaction *transaction,
 }
 
 static bool stop_task_locked(vr_db_transaction *transaction,
-                             const char *task_id, vr_error *error) {
+                             const char *task_id, bool bulk,
+                             bool *changed, vr_error *error) {
     char status[32];
     char stopped[32];
     char owner[32];
+    bool allowed;
+    *changed = false;
     if (!read_task_state(transaction, task_id, status, stopped, owner, error)) return false;
     if (strcmp(status, "CANCELED") == 0 && stopped[0] != '\0') return true;
-    if (!task_stoppable(status) || stopped[0] != '\0') {
+    allowed = task_stoppable(status);
+    if (!allowed && bulk && strcmp(status, "FAILED") == 0) {
+        if (!task_has_live_failed_work(transaction, task_id, &allowed, error)) return false;
+    }
+    if (!allowed || stopped[0] != '\0') {
         vr_error_set(error, VR_ERROR_CONFLICT,
                      "V2 task cannot be stopped in its current state");
         return false;
@@ -481,8 +516,10 @@ static bool stop_task_locked(vr_db_transaction *transaction,
             !insert_event(transaction, insert_event_from_status_sql,
                           workflow_id, status, error)) return false;
     }
-    return command(transaction, stop_task_sql, 2,
-                   (const char *const[]){status, task_id}, error);
+    if (!command(transaction, stop_task_sql, 2,
+                 (const char *const[]){status, task_id}, error)) return false;
+    *changed = true;
+    return true;
 }
 
 static bool resume_task_locked(vr_db_transaction *transaction,
@@ -542,6 +579,7 @@ int vr_task_control(vr_db_pool *database, const char *task_id, bool stop,
                     vr_error *error) {
     vr_db_transaction *transaction = NULL;
     bool okay;
+    bool changed = false;
     if (database == NULL || task_id == NULL || error == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
                      "task control requires a database and task ID");
@@ -561,7 +599,7 @@ int vr_task_control(vr_db_pool *database, const char *task_id, bool stop,
                          "another worker is updating task control ledgers; retry");
         goto rollback;
     }
-    okay = stop ? stop_task_locked(transaction, task_id, error)
+    okay = stop ? stop_task_locked(transaction, task_id, false, &changed, error)
                 : resume_task_locked(transaction, task_id, error);
     if (!okay) goto rollback;
     if (!vr_db_transaction_commit(transaction, error)) return error_status(error);
@@ -570,4 +608,118 @@ int vr_task_control(vr_db_pool *database, const char *task_id, bool stop,
 rollback:
     vr_db_transaction_rollback(transaction);
     return error_status(error);
+}
+
+int vr_task_control_bulk(vr_db_pool *database, bool stop,
+                         size_t *matched_count, size_t *changed_count,
+                         vr_error *error) {
+    static const char bulk_stop_sql[] =
+        "SELECT t.id::text FROM tasks t WHERE ("
+        "t.status::text IN ('created','ingested','downloaded','audio_extracted',"
+        "'asr_done','translated','subtitle_ready','rendered','ready_for_review','approved')"
+        " OR (t.status::text='failed' AND ("
+        "EXISTS(SELECT 1 FROM subtitle_jobs j WHERE j.task_id=t.id"
+        " AND j.status::text IN ('queued','running'))"
+        " OR EXISTS(SELECT 1 FROM render_jobs j WHERE j.task_id=t.id"
+        " AND j.status::text IN ('queued','running'))"
+        " OR EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " WHERE j.task_id=t.id AND w.task_id=t.id"
+        " AND w.state IN ('running','paused') AND w.current_stage=j.stage"
+        " AND w.generation=j.generation"
+        " AND j.stage IN ('download','subtitle','render','dubbing')"
+        " AND j.state IN ('pending','running','awaiting')))))"
+        " ORDER BY t.id LIMIT 1001 FOR UPDATE OF t";
+    static const char bulk_resume_sql[] =
+        "SELECT t.id::text FROM tasks t WHERE t.status::text='canceled'"
+        " AND t.stopped_status IS NOT NULL"
+        " ORDER BY t.id LIMIT 1001 FOR UPDATE OF t";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    char task_ids[1001][37];
+    size_t selected_count = 0U;
+    size_t completed_count = 0U;
+    const char *sql = stop ? bulk_stop_sql : bulk_resume_sql;
+    int status;
+
+    if (database == NULL || matched_count == NULL || changed_count == NULL ||
+        error == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "bulk task control requires a database and result counts");
+        return 400;
+    }
+    *matched_count = 0U;
+    *changed_count = 0U;
+    vr_error_clear(error);
+    if (!vr_db_transaction_begin(database, &transaction, error))
+        return error_status(error);
+    if (!vr_db_transaction_query(transaction, sql, 0, NULL, &result, error))
+        goto rollback;
+    if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
+        vr_db_result_columns(result) < 1U) {
+        vr_db_result_free(result);
+        result = NULL;
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "bulk task selection returned an unexpected result");
+        goto rollback;
+    }
+    selected_count = vr_db_result_rows(result);
+    if (selected_count > 1001U) {
+        vr_db_result_free(result);
+        result = NULL;
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "bulk task selection exceeded its SQL limit");
+        goto rollback;
+    }
+    for (size_t index = 0U; index < selected_count; ++index) {
+        if (!value_copy(result, index, 0U, task_ids[index], sizeof(task_ids[index])) ||
+            !uuid_valid(task_ids[index])) {
+            vr_db_result_free(result);
+            result = NULL;
+            vr_error_set(error, VR_ERROR_INTERNAL,
+                         "bulk task selection returned an invalid task ID");
+            goto rollback;
+        }
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (selected_count > 1000U) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "more than 1000 V2 tasks selected; split the operation");
+        goto rollback;
+    }
+    if (selected_count > 0U && !command(transaction, lock_ledgers_sql, 0,
+                                         NULL, error)) {
+        if (error->code == VR_ERROR_LOCK_BUSY)
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "another worker is updating task control ledgers; retry");
+        goto rollback;
+    }
+    for (size_t index = 0U; index < selected_count; ++index) {
+        bool task_changed = false;
+        vr_error_clear(error);
+        const bool okay = stop
+            ? stop_task_locked(transaction, task_ids[index], true,
+                               &task_changed, error)
+            : resume_task_locked(transaction, task_ids[index], error);
+        if (!okay) {
+            if (error->code == VR_ERROR_CONFLICT) {
+                vr_error_clear(error);
+                continue;
+            }
+            goto rollback;
+        }
+        if (!stop || task_changed) completed_count++;
+    }
+    if (!vr_db_transaction_commit(transaction, error))
+        return error_status(error);
+    *matched_count = selected_count;
+    *changed_count = completed_count;
+    vr_error_clear(error);
+    return 200;
+
+rollback:
+    if (result != NULL) vr_db_result_free(result);
+    status = error_status(error);
+    vr_db_transaction_rollback(transaction);
+    return status;
 }
