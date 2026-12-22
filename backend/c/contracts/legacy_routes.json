@@ -924,7 +924,7 @@
       "handler": "read_publish_platform_settings",
       "operation_id": null,
       "response_model": "PublishPlatformSettingsRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -937,7 +937,7 @@
       "handler": "put_publish_platform_setting",
       "operation_id": null,
       "response_model": "PublishPlatformSettingsRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

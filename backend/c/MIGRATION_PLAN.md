@@ -10,17 +10,25 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 81 | 6 | 45 |
+| `orchestrator_api` | 132 | 83 | 6 | 43 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **93** | **7** | **117** |
+| **合计** | **217** | **95** | **7** | **115** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：发布平台开关 GET/PUT
+
+- 迁移前完整读取 `rust/src/publish_platforms.rs` 的四平台校验、`normalized`、`sau_configured`、`social_enabled`、`enabled`、`read`、`update` 及注册路由；同时对照 `rust/src/settings.rs::effective`、`rust/src/config.rs` 的 SAU 四条件、`rust/src/error.rs::AppError::into_response`、原 `app_settings` schema、`rust/tests/{sau_publish_isolated.sh,contract_parity_64.py}` 与前端 `SettingsPublishPage.tsx`、`SettingsAutoPage.tsx`、`api/publish.ts` 调用。其余调用 `enabled/social_enabled` 的 Rust 投稿执行链仍未迁移，本次仅实现设置路由。
+- C 新增 `services/publish_platforms.c`，保留原 canonical `publish.platforms` 行、四平台默认值与布尔类型检查、隐藏未经 SAU opt-in 的社交平台、拒绝非法平台与未经许可启用、advisory transaction lock、version 与 updated_at；不新增 schema、配置或平台发布能力。
+- 完整 C Debug 构建通过。新增 `backend/c/tests/publish_platforms_differential.py`，用 Link 上独立运行的原 Rust API（a829cd4，确认当前 Rust 源树无差异）和 C API，共享一次性独立 pg18 容器并逐用例重置数据。测试通过：无行默认、非对象及异常类型旧值、SAU 开/关、业务错误 DTO、未认证请求、重复更新与版本、并发启用两平台、错误 payload 状态码。每个场景比较返回值及实际持久化状态，未使用生产数据库或发送投稿。无效 JSON 提取器的具体文本/通用 HTTP 边界尚未差分，因此两个路由为 implemented、contract_status 继续 inventory_only。
 
 ### 本次迁移记录：同步 YouTube 下载 action 的缓存响应
 

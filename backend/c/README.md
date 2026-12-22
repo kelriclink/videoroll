@@ -41,6 +41,8 @@ The three internal service roles use a generated exact route allow-list derived 
 
 `contract-audit` remains the progress ledger: C-implemented and contract-verified counts must be treated separately. The current route inventory is pinned to the Rust catalog snapshot and can be refreshed with the contract tools without losing per-route migration state.
 
+The publish platform settings GET/PUT routes now preserve the canonical `publish.platforms` settings entry and Rust's Bilibili default, social opt-in gate, advisory lock, versioned update and response DTO. This does not implement social publishing or account/session management. Run `VIDEOROLL_RUST_TEST_BINARY=/path/to/matching/rust/videoroll-v2 python3 backend/c/tests/publish_platforms_differential.py` with the local `pgvector/pgvector:pg18` image and a full C Debug build; the test creates and removes only its own disposable database container and compares both APIs and stored state. Generic malformed-request response formatting is not fully verified, so the route ledger remains `inventory_only`.
+
 ## Contract files
 
 - `contracts/legacy_routes.json` is the source-commit snapshot with per-route C migration state.

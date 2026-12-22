@@ -15,6 +15,7 @@
 #include "videoroll/settings_review.h"
 #include "videoroll/settings_youtube.h"
 #include "videoroll/settings_write.h"
+#include "videoroll/publish_platforms.h"
 #include "videoroll/publish_meta.h"
 #include "videoroll/publish_draft.h"
 #include "videoroll/publish_review.h"
@@ -1071,6 +1072,48 @@ static int get_remote_api_settings(struct lws *wsi, vr_http_session *session,
         free(response);
         return result;
     }
+}
+
+static int publish_platform_settings(struct lws *wsi, vr_http_session *session,
+                                    const vr_http_context *context, const char *path,
+                                    bool update) {
+    static const char prefix[] = "/settings/publish/platforms/";
+    const char *platform = NULL;
+    vr_json_document *document = NULL;
+    char *response = NULL;
+    bool enabled = false;
+    vr_error error;
+    int result;
+    if (update) {
+        if (strncmp(path, prefix, sizeof(prefix)-1U) != 0)
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                 "{\"detail\":\"invalid input: unsupported publishing platform\"}");
+        platform = path + sizeof(prefix)-1U;
+        if (!vr_json_parse(session->request_body, session->request_body_length,
+                           VR_HTTP_BODY_LIMIT, &document, &error))
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid JSON body\"}");
+        if (!vr_json_object_bool(document, "enabled", &enabled)) {
+            vr_json_document_free(document);
+            return queue_response(wsi, session, 422U,
+                                  "{\"detail\":\"enabled must be a boolean\"}");
+        }
+        vr_json_document_free(document);
+    }
+    if (!vr_publish_platforms_json(context->database, context->config,
+                                   platform, enabled, &response, &error)) {
+        if (error.code == VR_ERROR_CONFLICT)
+            return queue_response(wsi, session, HTTP_STATUS_CONFLICT,
+                 "{\"detail\":\"conflict: SAU publishing requires explicit opt-in, a sidecar, internal secret and shared media root\"}");
+        if (error.code == VR_ERROR_INVALID_ARGUMENT)
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                 "{\"detail\":\"invalid input: unsupported publishing platform\"}");
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return result;
 }
 
 static int get_publish_review_settings(struct lws *wsi, vr_http_session *session,
@@ -3527,6 +3570,14 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "generate_task_publish_meta_draft") == 0) {
         return post_task_publish_meta_draft(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "read_publish_platform_settings") == 0) {
+        return publish_platform_settings(wsi, session, context, path, false);
+    }
+    if (strcmp(session->method, "PUT") == 0 &&
+        strcmp(route->handler, "put_publish_platform_setting") == 0) {
+        return publish_platform_settings(wsi, session, context, path, true);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_storage_settings") == 0) {
