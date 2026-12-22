@@ -1,0 +1,151 @@
+#include "videoroll/download_runtime.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static vr_download_progress feed(vr_download_progress_reporter *reporter,
+                                 const char *line, bool *has_progress,
+                                 bool *finished) {
+    vr_download_progress progress;
+    vr_error error;
+    assert(vr_download_progress_reporter_feed(reporter, line, strlen(line),
+                                              &progress, has_progress, finished,
+                                              &error));
+    return progress;
+}
+
+static bool parse_i64(const char *text, int64_t *value) {
+    char *end = NULL;
+    errno = 0;
+    long long parsed = strtoll(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0') return false;
+    *value = (int64_t)parsed;
+    return true;
+}
+
+static int record_progress(int argc, char **argv) {
+    vr_db_pool *database = NULL;
+    vr_download_progress progress = {0};
+    vr_error error;
+    bool recorded = false;
+    int64_t parsed;
+    if (argc != 10 || !parse_i64(argv[5], &progress.downloaded_bytes) ||
+        !parse_i64(argv[9], &parsed) || parsed < 0 || parsed > 99) return 2;
+    progress.percent = (int16_t)parsed;
+    if (strcmp(argv[6], "-") != 0) {
+        if (!parse_i64(argv[6], &progress.total_bytes)) return 2;
+        progress.has_total_bytes = true;
+    }
+    if (strcmp(argv[7], "-") != 0) {
+        char *end = NULL;
+        errno = 0;
+        progress.speed_bytes_per_second = strtod(argv[7], &end);
+        if (errno != 0 || end == argv[7] || *end != '\0' ||
+            !isfinite(progress.speed_bytes_per_second)) return 2;
+        progress.has_speed_bytes_per_second = true;
+    }
+    if (strcmp(argv[8], "-") != 0) {
+        if (!parse_i64(argv[8], &parsed) || parsed < 0 || parsed > INT32_MAX) return 2;
+        progress.eta_seconds = (int32_t)parsed;
+        progress.has_eta_seconds = true;
+    }
+    if (!vr_db_pool_open(argv[2], 1U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "test DB setup failed: %s\n", error.message);
+        return 1;
+    }
+    bool okay = vr_download_progress_record(database, argv[3], argv[4],
+                                             &progress, &recorded, &error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr, "progress record failed: %s\n", error.message);
+        return 1;
+    }
+    (void)printf("recorded: %s\n", recorded ? "yes" : "no");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "record") == 0) return record_progress(argc, argv);
+    if (argc != 1) return 2;
+    vr_error error;
+    vr_download_progress_reporter *reporter = NULL;
+    bool has_progress, finished;
+    assert(vr_download_progress_reporter_create(&reporter, &error));
+
+    vr_download_progress progress = feed(reporter,
+        "[download] vr2|1200|6000|NA|2500.0|2| 20.0%", &has_progress, &finished);
+    assert(has_progress && !finished);
+    assert(progress.downloaded_bytes == 1200 && progress.total_bytes == 6000);
+    assert(progress.percent == 20 && progress.has_speed_bytes_per_second);
+    assert(progress.speed_bytes_per_second == 2500.0 && progress.eta_seconds == 2);
+    (void)feed(reporter, "debug logging nothing", &has_progress, &finished);
+    assert(!has_progress && !finished);
+    (void)feed(reporter, "vr2|nan|100|NA|NaN|10|10%", &has_progress, &finished);
+    assert(!has_progress);
+    progress = feed(reporter, "vr2|6000|6000|NA|NA|NA|100.0%", &has_progress, &finished);
+    assert(has_progress && progress.percent == 95);
+    progress = feed(reporter, "vr2|10|100|NA|NA|NA|10%", &has_progress, &finished);
+    assert(has_progress && progress.percent == 95);
+    progress = feed(reporter, "vr2| 4 | 0 | 50 | 1.5 | 3 | 5.0% ",
+                    &has_progress, &finished);
+    assert(has_progress && progress.downloaded_bytes == 4 && progress.has_total_bytes);
+    assert(progress.total_bytes == 0 && progress.speed_bytes_per_second == 1.5);
+    progress = feed(reporter, "vr2p\t{\"status\":\"retrying\"}\tNA\t[]",
+                    &has_progress, &finished);
+    assert(has_progress && finished && progress.percent == 0);
+
+    progress = feed(reporter,
+        "vr2p\t{\"status\":\"downloading\",\"downloaded_bytes\":50,\"total_bytes\":100}"
+        "\t\"video\"\t[{\"filesize\":100},{\"filesize_approx\":50}]",
+        &has_progress, &finished);
+    assert(has_progress && !finished && progress.downloaded_bytes == 50);
+    assert(progress.total_bytes == 150 && progress.percent == 31);
+    progress = feed(reporter,
+        "vr2p\t{\"status\":\"finished\",\"downloaded_bytes\":100,\"total_bytes\":100}"
+        "\t\"video\"\t[{\"filesize\":100},{\"filesize_approx\":50}]",
+        &has_progress, &finished);
+    assert(has_progress && finished && progress.downloaded_bytes == 100);
+    assert(progress.percent == 63);
+    progress = feed(reporter,
+        "vr2p\t{\"status\":\"downloading\",\"downloaded_bytes\":5,\"total_bytes\":50}"
+        "\t\"audio\"\t[{\"filesize\":100},{\"filesize_approx\":50}]",
+        &has_progress, &finished);
+    assert(has_progress && progress.downloaded_bytes == 105 && progress.percent == 66);
+    progress = feed(reporter,
+        "vr2p\t{\"status\":\"finished\",\"downloaded_bytes\":50,\"total_bytes\":50}"
+        "\t\"audio\"\t[{\"filesize\":100},{\"filesize_approx\":50}]",
+        &has_progress, &finished);
+    assert(has_progress && finished && progress.downloaded_bytes == 150);
+    assert(progress.percent == 95);
+
+    progress = feed(reporter, "vr2p\t{\"status\":\"retrying\"}\tNA\t[]",
+                    &has_progress, &finished);
+    assert(has_progress && finished && progress.downloaded_bytes == 0 && progress.percent == 0);
+
+    (void)feed(reporter,
+        "vr2total\t[{\"format_id\":\"audio\",\"filesize\":2500000},"
+        "{\"format_id\":\"video\",\"tbr\":3760.0}]\t161",
+        &has_progress, &finished);
+    progress = feed(reporter,
+        "vr2p\t{\"status\":\"finished\",\"downloaded_bytes\":2500000,\"total_bytes\":2500000}"
+        "\t\"audio\"\t[]", &has_progress, &finished);
+    assert(has_progress && progress.total_bytes > 75000000 && progress.percent < 10);
+    progress = feed(reporter,
+        "vr2p\t{\"status\":\"downloading\",\"downloaded_bytes\":10000000,\"total_bytes\":50000000}"
+        "\t\"video\"\t[]", &has_progress, &finished);
+    assert(has_progress && progress.downloaded_bytes == 12500000);
+    assert(progress.total_bytes == 52500000 && progress.percent >= 3 && progress.percent < 95);
+    progress = feed(reporter,
+        "vr2p\t{\"status\":\"finished\",\"downloaded_bytes\":50000000,\"total_bytes\":50000000}"
+        "\t\"video\"\t[]", &has_progress, &finished);
+    assert(has_progress && finished && progress.downloaded_bytes == 52500000);
+    assert(progress.percent == 95);
+
+    vr_download_progress_reporter_free(reporter);
+    puts("PASS: strict lines, split audio/video aggregation, HLS estimate and retry reset");
+    return 0;
+}

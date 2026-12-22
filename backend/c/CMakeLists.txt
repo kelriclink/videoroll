@@ -93,6 +93,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_retranslate.c
         src/services/remote_auto_youtube.c
         src/services/download_reuse.c
+        src/services/download_progress.c
         src/services/worker_claim.c
         src/services/worker_completion.c
         src/services/worker_failure.c
@@ -107,6 +108,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_services PUBLIC include)
     target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC m)
     target_compile_options(vr_services PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
+    )
+    add_executable(vr_download_progress_test tests/download_progress.c)
+    target_link_libraries(vr_download_progress_test PRIVATE vr_services)
+    target_compile_options(vr_download_progress_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
 endif()
