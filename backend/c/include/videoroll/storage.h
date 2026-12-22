@@ -17,6 +17,11 @@ bool vr_storage_read_file(const char *storage_root, const char *storage_key,
 /* Opens a regular file below the configured root without following symlinks. */
 int vr_storage_open_file(const char *storage_root, const char *storage_key,
                          uint64_t *file_size, vr_error *error);
+/* Safely attempts an atomic hard link into an already opened destination directory.
+ * Returns 0 when linked, 1 when the destination already exists, and -1 on error. */
+int vr_storage_link_file(const char *storage_root, const char *storage_key,
+                         int destination_directory, const char *destination_name,
+                         vr_error *error);
 bool vr_storage_file_sha256(const char *storage_root, const char *storage_key,
                             char hex_digest[65], uint64_t *file_size,
                             vr_error *error);

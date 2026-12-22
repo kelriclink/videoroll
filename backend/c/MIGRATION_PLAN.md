@@ -1,8 +1,8 @@
 # C 后端迁移计划
 
 更新日期：2026-12-22
-仓库基线：`081cbb6` (`main`, 与当时的 `origin/main` 一致)
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `081cbb6`
+仓库基线：`894d344` (`main`, 本次迁移的 Rust 源码基线)
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `894d344`
 
 ## 当前扫描结果
 
@@ -10,17 +10,23 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 72 | 4 | 56 |
+| `orchestrator_api` | 132 | 73 | 4 | 55 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **84** | **5** | **128** |
+| **合计** | **217** | **85** | **5** | **127** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
-最近一次变更集中在 YouTube 元数据读取和投稿元数据、审核及草稿生成。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+最近一次变更迁移了任务视频加入 playout 的 API。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+### 本次迁移记录：任务最终视频加入 playout
+
+- 修改前完整对照 `rust/src/legacy_missing_actions_v1.rs::add_asset_to_playout`、`rust/src/playout.rs` 的候选资产、文件名清理/冲突分配、历史 Python link 复用、文件传输、校验与登记流程；读取 `rust/src/storage.rs` 的 key/文件/对象引用逻辑、`rust/src/legacy_contracts.rs::read_task`、`rust/src/error.rs::AppError::into_response`、原表及引用表迁移、`VIDEOROLL_V2_PLAYOUT_ROOT` 配置和前端 `src/web/src/api/tasks.ts::addToPlayout` 调用。
+- C 在 `src/services/task_playout.c` 实现任务归属与 `video_final` 校验、Python 历史 link 兼容、稳定安全文件名和三阶段冲突分配、目录描述符 no-follow 校验、硬链接/原子复制、SHA-256 验证、原 `playout_asset_links` 写入、`storage_objects` 与 `storage_object_refs` 登记，并生成原 V1 DTO。HTTP POST 路由接入现有配置；没有改 schema、配置格式或引入新依赖。
+- 新增 `backend/c/tests/task_playout.py`，在隔离 PostgreSQL 和存储目录覆盖响应字段、同文件系统硬链接、跨文件系统原子复制、幂等重放、同名冲突、Python 历史记录兼容、资产归属/类型错误及对象引用。CMake 构建和该集成用例通过。没有做 Rust↔C 全量请求响应差分，契约状态仍为 `inventory_only`。
 
 ### 本次迁移记录：任务资产下载/播放流和 dubbing history
 
@@ -72,7 +78,7 @@
 
 ### 2. 补齐任务资产和媒体交付
 
-实现资产删除、下载、播放流、加入 playout，以及封面/视频上传：
+资产删除、下载、播放流和加入 playout 已实现；剩余封面/视频上传：
 
 - `DELETE /tasks/{task_id}/assets/{asset_id}`
 - `GET /tasks/{task_id}/assets/{asset_id}/download`、`stream`
@@ -139,4 +145,4 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 ## 下一步
 
-先继续收尾字幕 admission/action 的 4 条 partial 路由，再明确 remote YouTube 的 C 执行边界。之后迁移任务创建/状态控制，并完成剩余的 playout admission 和上传 API。每项都按既定要求完整阅读 Rust 调用链后再迁移和隔离验证；route audit 计数不能替代行为差分验收。
+先继续收尾字幕 admission/action 和 remote YouTube 的 C 执行边界，再迁移任务创建/状态控制及任务封面/视频上传 API。每项都按既定要求完整阅读 Rust 调用链后再迁移和隔离验证；route audit 计数不能替代行为差分验收。

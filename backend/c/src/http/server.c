@@ -20,6 +20,7 @@
 #include "videoroll/publish_review.h"
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/task_read.h"
+#include "videoroll/task_playout.h"
 #include "videoroll/task_asset_delete.h"
 #include "videoroll/youtube_meta.h"
 #include "videoroll/trusted_proxy.h"
@@ -519,6 +520,46 @@ static int delete_task_asset(struct lws *wsi, vr_http_session *session,
         return queue_render_management_detail(wsi, session, (unsigned int)status, detail);
     }
     return queue_response(wsi, session, HTTP_STATUS_OK, "{\"deleted\":true}");
+}
+
+static int add_task_asset_to_playout(struct lws *wsi, vr_http_session *session,
+                                     const vr_http_context *context,
+                                     const char *path) {
+    char task_id[37];
+    char asset_id[37];
+    char *response = NULL;
+    vr_error error;
+    int status;
+    vr_error_clear(&error);
+    if (!task_asset_ids_from_path(path, "playout", task_id, asset_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid UUID\"}");
+    }
+    status = vr_task_asset_add_playout(context->database,
+        context->config->storage_root, context->config->playout_root,
+        task_id, asset_id, &response, &error);
+    if (status != 200) {
+        char detail[384];
+        const char *prefix = status == 400 ? "invalid input: " :
+                             status == 404 ? "resource not found: " :
+                             status == 409 ? "conflict: " : "";
+        if (status >= 500) {
+            const char *message = status == 502 ? "upstream temporarily unavailable" :
+                                                   "internal server error";
+            const int queued = queue_render_management_detail(
+                wsi, session, (unsigned int)status, message);
+            free(response);
+            return queued;
+        }
+        (void)snprintf(detail, sizeof(detail), "%s%s", prefix, error.message);
+        const int queued = queue_render_management_detail(
+            wsi, session, (unsigned int)status, detail);
+        free(response);
+        return queued;
+    }
+    const int queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
+    free(response);
+    return queued;
 }
 
 static int list_task_subtitle_jobs(struct lws *wsi, vr_http_session *session,
@@ -3117,6 +3158,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "DELETE") == 0 &&
         strcmp(route->handler, "delete_task_asset") == 0) {
         return delete_task_asset(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "add_task_asset_to_playout") == 0) {
+        return add_task_asset_to_playout(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
         (strcmp(route->handler, "download_task_asset") == 0 ||

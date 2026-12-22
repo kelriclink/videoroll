@@ -176,6 +176,83 @@ int vr_storage_open_file(const char *storage_root, const char *storage_key,
     return descriptor;
 }
 
+int vr_storage_link_file(const char *storage_root, const char *storage_key,
+                         int destination_directory, const char *destination_name,
+                         vr_error *error) {
+    char path[VR_STORAGE_KEY_LIMIT + 1U];
+    size_t key_length;
+    size_t cursor = 0U;
+    int source_directory = -1;
+    int linked = -1;
+    struct stat status;
+    if (storage_root == NULL || storage_root[0] == '\0' || storage_key == NULL ||
+        destination_directory < 0 || destination_name == NULL ||
+        destination_name[0] == '\0' || strchr(destination_name, '/') != NULL ||
+        strchr(destination_name, '\\') != NULL || strcmp(destination_name, ".") == 0 ||
+        strcmp(destination_name, "..") == 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage link arguments");
+        return -1;
+    }
+    key_length = strlen(storage_key);
+    if (!vr_storage_key_valid(storage_key, key_length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
+        return -1;
+    }
+    memcpy(path, storage_key, key_length + 1U);
+    source_directory = open(storage_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (source_directory < 0) {
+        vr_error_set(error, errno == ELOOP ? VR_ERROR_INVALID_ARGUMENT : VR_ERROR_INTERNAL,
+                     errno == ELOOP ? "symbolic link in storage path" :
+                                      "storage root is unavailable");
+        return -1;
+    }
+    while (cursor < key_length) {
+        size_t end = cursor;
+        int next;
+        while (end < key_length && path[end] != '/') ++end;
+        if (end == key_length) {
+            if (fstatat(source_directory, path + cursor, &status,
+                        AT_SYMLINK_NOFOLLOW) != 0) {
+                const int cause = errno;
+                set_storage_open_error(error, source_directory, path + cursor, cause,
+                                       "storage file is unavailable");
+                goto done;
+            }
+            if (!S_ISREG(status.st_mode)) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "storage file is not regular");
+                goto done;
+            }
+            if (linkat(source_directory, path + cursor,
+                       destination_directory, destination_name, 0) == 0) {
+                linked = 0;
+            } else if (errno == EEXIST) {
+                linked = 1;
+            } else {
+                vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                             "storage file could not be hardlinked");
+            }
+            goto done;
+        }
+        path[end] = '\0';
+        next = openat(source_directory, path + cursor,
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (next < 0) {
+            const int cause = errno;
+            set_storage_open_error(error, source_directory, path + cursor, cause,
+                                   "storage path is unavailable");
+            goto done;
+        }
+        (void)close(source_directory);
+        source_directory = next;
+        cursor = end + 1U;
+    }
+done:
+    if (source_directory >= 0) (void)close(source_directory);
+    if (linked >= 0) vr_error_clear(error);
+    return linked;
+}
+
 bool vr_storage_fd_sha256(int descriptor, char hex_digest[65], uint64_t *file_size,
                          vr_error *error) {
     static const char digits[] = "0123456789abcdef";
