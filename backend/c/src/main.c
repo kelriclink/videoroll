@@ -2,6 +2,7 @@
 #include "videoroll/config.h"
 #ifdef VR_HAVE_BACKEND_LIBRARIES
 #include "videoroll/db.h"
+#include "videoroll/download_reuse.h"
 #include "videoroll/http_server.h"
 #include "videoroll/historical_p2_render.h"
 #include "videoroll/render_recovery.h"
@@ -26,6 +27,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s api\n", program);
     (void)printf("  %s render-tick\n", program);
     (void)printf("  %s historical-p2-tick\n", program);
+    (void)printf("  %s download-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest\n", program);
 }
 
@@ -176,6 +178,33 @@ static int historical_p2_tick(void) {
 #endif
 }
 
+static int download_reuse(const char *task_id, const char *workflow_id) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error;
+    vr_db_pool *database = NULL;
+    bool settled;
+    if (!vr_config_load(&config, &error) ||
+        !vr_db_pool_open(config.database_url, 1U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "download reuse setup: %s\n", error.message);
+        return 1;
+    }
+    bool okay = vr_download_reuse(database, &config, task_id, workflow_id, &settled, &error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr, "download reuse: %s\n", error.message);
+        return 1;
+    }
+    (void)printf("manual download settled: %s\n", settled ? "yes" : "no");
+    return 0;
+#else
+    (void)task_id;
+    (void)workflow_id;
+    (void)fprintf(stderr, "download-reuse requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
@@ -199,6 +228,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "historical-p2-tick") == 0 && argc == 2) {
         return historical_p2_tick();
+    }
+    if (strcmp(argv[1], "download-reuse") == 0 && argc == 4) {
+        return download_reuse(argv[2], argv[3]);
     }
     if (strcmp(argv[1], "service") == 0 && argc == 3) {
         const char *role = service_name(argv[2]);

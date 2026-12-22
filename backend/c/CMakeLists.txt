@@ -92,6 +92,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_resume.c
         src/services/subtitle_retranslate.c
         src/services/remote_auto_youtube.c
+        src/services/download_reuse.c
         src/services/worker_claim.c
         src/services/worker_completion.c
         src/services/worker_failure.c
