@@ -27,6 +27,64 @@ static bool parse_i64(const char *text, int64_t *value) {
     return true;
 }
 
+static bool parse_u32(const char *text, unsigned int *value) {
+    int64_t parsed;
+    if (!parse_i64(text, &parsed) || parsed < 0 || parsed > UINT32_MAX) return false;
+    *value = (unsigned int)parsed;
+    return true;
+}
+
+static int claim_manual_download(int argc, char **argv) {
+    vr_db_pool *database = NULL;
+    vr_download_job_lease lease;
+    vr_error error;
+    bool claimed = false;
+    unsigned int seconds;
+    if (argc != 6 || !parse_u32(argv[5], &seconds)) return 2;
+    if (!vr_db_pool_open(argv[2], 1U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "test DB setup failed: %s\n", error.message);
+        return 1;
+    }
+    bool okay = vr_download_claim_manual(database, argv[3], argv[4], seconds,
+                                         &lease, &claimed, &error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr, "download claim failed: %s\n", error.message);
+        return 1;
+    }
+    if (!claimed) {
+        puts("{\"claimed\":false}");
+        return 0;
+    }
+    (void)printf("{\"claimed\":true,\"job_id\":\"%s\",\"workflow_id\":\"%s\","
+                 "\"task_id\":\"%s\",\"lease_token\":\"%s\","
+                 "\"attempts\":%d,\"max_attempts\":%d}\n",
+                 lease.job_id, lease.workflow_id, lease.task_id, lease.lease_token,
+                 lease.attempts, lease.max_attempts);
+    return 0;
+}
+
+static int heartbeat_download(int argc, char **argv) {
+    vr_db_pool *database = NULL;
+    vr_error error;
+    bool held = false;
+    unsigned int seconds;
+    if (argc != 6 || !parse_u32(argv[5], &seconds)) return 2;
+    if (!vr_db_pool_open(argv[2], 1U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "test DB setup failed: %s\n", error.message);
+        return 1;
+    }
+    bool okay = vr_download_lease_heartbeat(database, argv[3], argv[4], seconds,
+                                            &held, &error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr, "download heartbeat failed: %s\n", error.message);
+        return 1;
+    }
+    puts(held ? "{\"held\":true}" : "{\"held\":false}");
+    return 0;
+}
+
 static int record_progress(int argc, char **argv) {
     vr_db_pool *database = NULL;
     vr_download_progress progress = {0};
@@ -70,6 +128,8 @@ static int record_progress(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "record") == 0) return record_progress(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "claim") == 0) return claim_manual_download(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "heartbeat") == 0) return heartbeat_download(argc, argv);
     if (argc != 1) return 2;
     vr_error error;
     vr_download_progress_reporter *reporter = NULL;

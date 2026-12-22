@@ -10,6 +10,15 @@
 typedef struct vr_download_progress_reporter vr_download_progress_reporter;
 
 typedef struct {
+    char job_id[37];
+    char workflow_id[37];
+    char task_id[37];
+    char lease_token[37];
+    int32_t attempts;
+    int32_t max_attempts;
+} vr_download_job_lease;
+
+typedef struct {
     int64_t downloaded_bytes;
     bool has_total_bytes;
     int64_t total_bytes;
@@ -34,5 +43,15 @@ bool vr_download_progress_record(vr_db_pool *database, const char *job_id,
                                  const char *lease_token,
                                  const vr_download_progress *progress,
                                  bool *recorded, vr_error *error);
+/* Atomically claim one queued manual-download stage under the scheduler fence. */
+bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
+                              const char *workflow_id, unsigned int lease_seconds,
+                              vr_download_job_lease *lease, bool *claimed,
+                              vr_error *error);
+/* Renew only a live, current-generation YouTube download lease. */
+bool vr_download_lease_heartbeat(vr_db_pool *database, const char *job_id,
+                                 const char *lease_token,
+                                 unsigned int lease_seconds, bool *held,
+                                 vr_error *error);
 
 #endif

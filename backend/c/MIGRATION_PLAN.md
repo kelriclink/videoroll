@@ -1,8 +1,8 @@
 # C 后端迁移计划
 
 更新日期：2026-12-22
-仓库基线：`0ca0b05` (`main`, 本次迁移的 Rust 源码基线)
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `0ca0b05`
+仓库基线：`6f8b836` (`main`, 本次迁移的 Rust 源码基线)
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `6f8b836`
 
 ## 当前扫描结果
 
@@ -26,8 +26,9 @@
 
 - 开始改动前复核了 `rust/src/legacy_missing_actions_v1.rs::native_youtube_download` 与 router、`rust/src/ingest.rs::download_youtube`、`rust/src/executor.rs::manual_download`、`rust/src/download_runtime.rs` 下载执行与资产恢复逻辑、`rust/src/youtube_meta.rs::{fetch_metadata,meta_view}`、`rust/src/youtube_settings_v1.rs` runtime 配置和旧 Python ledger fence；同时对照相关 Rust 隔离测试与 `src/web/src/api/tasks.ts` DTO。完整调用链在上一条 YouTube 下载迁移记录中列出。
 - C 现在接通原 `POST /tasks/{task_id}/actions/youtube_download` 路由。有效 `video_raw` 已存在时，先沿用原 metadata 校验/缓存/yt-dlp metadata-only 提取，再验证原片与可选 cover 文件，并返回 `metadata`、`metadata_asset`、`video_asset`、`cover_asset` DTO；asset 字段逐项匹配 Rust 的 `legacy_asset`。保留历史 Python 操作 lease、活动下载和终态任务的冲突边界。成功回执但文件缺失时 C 目前只返回 recovery conflict，尚未移植 Rust `recover_missing_download` 的 source-recovery proof 调度。
+- `download_progress.c` 现在提供与 Rust scoped claim 对应的 C 手动下载 job claim 和 lease heartbeat：共享 claim advisory lock、全局暂停、设置的下载并发上限、当前 workflow generation/stage、attempt budget、Rust task ownership 和 canceled fence；claim 事务写入 `job.claimed` event 的 lease token、host 与 boot id。进度 reporter 继续只接受 bounded protocol lines，DB 写回仍按 job lease token fencing。尚未接上 yt-dlp 视频传输或 route handler。
 - C 单线程 HTTP action 目前不启动视频下载。没有有效 raw 文件且没有已有下载回执时明确返回 501；yt-dlp 视频传输、进度 heartbeat、重试与 workflow settle 尚未迁移，因此该同步路由只标为 `partial`。没有新增 schema、第三方源码或配置格式。
-- `backend/c/tests/task_youtube_download.py` 在独立 PostgreSQL 克隆、真实 C HTTP 与离线 fake yt-dlp 下通过，验证 DTO、metadata 持久化/复用、cover 有效与缺失、Python lease、运行中/丢失回执、终态、错误 URL 和 Python-owned task；CMake 构建通过。此用例不代替完整 Rust↔C 响应差分，也不覆盖真实视频传输。
+- `backend/c/tests/task_youtube_download.py` 在独立 PostgreSQL 克隆、真实 C HTTP 与离线 fake yt-dlp 下通过，验证 DTO、metadata 持久化/复用、cover 有效与缺失、Python lease、运行中/丢失回执、终态、错误 URL 和 Python-owned task。`backend/c/tests/download_lease.py` 在隔离 PostgreSQL 下验证 claim、attempt/event、global pause、并发上限、lease expiry 与 canceled fence；`vr_download_progress_test` 的 progress parser 用例通过。此用例不代替完整 Rust↔C 响应差分，也不覆盖真实视频传输。
 
 ### 本次迁移记录：YouTube 手动下载入队 admission
 

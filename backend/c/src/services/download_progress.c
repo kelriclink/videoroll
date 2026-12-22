@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 #define VR_DOWNLOAD_LINE_LIMIT 8192U
 #define VR_DOWNLOAD_FORMAT_LIMIT 128U
@@ -577,6 +578,326 @@ bool vr_download_progress_record(vr_db_pool *database, const char *job_id,
         return false;
     }
     *recorded = changed == 1UL;
+    vr_error_clear(error);
+    return true;
+}
+
+static bool parse_i64_text(const char *text, int64_t *value) {
+    char *end = NULL;
+    long long parsed;
+    if (text == NULL || value == NULL || text[0] == '\0') return false;
+    errno = 0;
+    parsed = strtoll(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0') return false;
+    *value = (int64_t)parsed;
+    return true;
+}
+
+static int64_t youtube_download_limit(vr_db_transaction *transaction,
+                                      vr_error *error) {
+    static const char sql[] =
+        "SELECT value_json::text FROM app_settings"
+        " WHERE key='workflow.youtube_download_concurrency'";
+    vr_db_result *result = NULL;
+    int64_t limit = 2;
+    if (!vr_db_transaction_query(transaction, sql, 0, NULL, &result, error))
+        return -1;
+    if (vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 1U) {
+        vr_db_result_free(result);
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "YouTube download concurrency setting lookup is invalid");
+        return -1;
+    }
+    if (vr_db_result_rows(result) == 1U) {
+        const char *text = vr_db_result_value(result, 0U, 0U, NULL);
+        vr_json_document *document = NULL;
+        if (text == NULL || !vr_json_parse(text, strlen(text), 4096U,
+                                           &document, error)) {
+            vr_db_result_free(result);
+            return -1;
+        }
+        vr_json_value value = vr_json_object_get_value(
+            document, vr_json_root_value(document), "max_concurrent");
+        int64_t requested;
+        if (vr_json_value_i64(document, value, &requested)) {
+            limit = requested;
+        } else {
+            const char *string_value;
+            size_t string_length;
+            if (vr_json_value_is_string(document, value, &string_value,
+                                        &string_length) &&
+                string_length < 64U) {
+                char copy[64];
+                memcpy(copy, string_value, string_length);
+                copy[string_length] = '\0';
+                if (parse_i64_text(copy, &requested)) limit = requested;
+            }
+        }
+        vr_json_document_free(document);
+    }
+    vr_db_result_free(result);
+    if (limit < 1) limit = 1;
+    if (limit > 16) limit = 16;
+    return limit;
+}
+
+static bool runtime_identity(char *host, size_t host_capacity,
+                             char *boot_id, size_t boot_capacity,
+                             bool *has_boot_id, vr_error *error) {
+    FILE *stream;
+    size_t length;
+    if (host == NULL || host_capacity < 2U || boot_id == NULL ||
+        boot_capacity < 2U || has_boot_id == NULL ||
+        gethostname(host, host_capacity) != 0) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                     "unable to read worker host identity");
+        return false;
+    }
+    host[host_capacity - 1U] = '\0';
+    *has_boot_id = false;
+    stream = fopen("/proc/sys/kernel/random/boot_id", "r");
+    if (stream == NULL) return true;
+    if (fgets(boot_id, (int)boot_capacity, stream) != NULL) {
+        length = strlen(boot_id);
+        while (length > 0U && (boot_id[length - 1U] == '\n' ||
+                               boot_id[length - 1U] == '\r'))
+            boot_id[--length] = '\0';
+        *has_boot_id = length > 0U;
+    }
+    (void)fclose(stream);
+    return true;
+}
+
+bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
+                              const char *workflow_id, unsigned int lease_seconds,
+                              vr_download_job_lease *lease, bool *claimed,
+                              vr_error *error) {
+    static const char admission_lock_sql[] =
+        "SELECT pg_try_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))";
+    static const char pause_sql[] =
+        "SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb"
+        " FROM app_settings WHERE key='workflow.global_pause'),false)";
+    static const char active_sql[] =
+        "SELECT (SELECT count(*) FROM vr2_jobs j"
+        " JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " JOIN tasks t ON t.id=j.task_id"
+        " WHERE t.runtime_owner='rust' AND t.status<>'canceled'::task_status"
+        " AND w.current_stage=j.stage AND w.generation=j.generation"
+        " AND j.stage='download' AND j.state='running'"
+        " AND j.lease_until>clock_timestamp() AND w.state='running')"
+        " + (SELECT count(*) FROM operation_inbox op"
+        " WHERE op.operation_key LIKE 'youtube-download:%'"
+        " AND op.status='processing' AND op.lease_until>clock_timestamp())";
+    static const char claim_sql[] =
+        "WITH next AS ("
+        " SELECT j.id,j.state AS prior_state,j.lease_until AS prior_lease_until"
+        " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " JOIN tasks t ON t.id=j.task_id"
+        " WHERE j.task_id=$1::uuid AND j.workflow_id=$2::uuid"
+        " AND j.stage='download' AND j.attempts<j.max_attempts"
+        " AND w.state='running' AND w.current_stage=j.stage"
+        " AND w.generation=j.generation AND t.runtime_owner='rust'"
+        " AND t.status<>'canceled'::task_status"
+        " AND w.configuration->'manual_download_only'='true'::jsonb"
+        " AND NOT (w.configuration ? 'source_recovery')"
+        " AND ((j.state='pending' AND j.available_at<=now()) OR"
+        "      (j.state='running' AND (j.lease_until IS NULL OR"
+        "                              j.lease_until<=clock_timestamp())))"
+        " ORDER BY j.available_at,j.created_at,j.id"
+        " FOR UPDATE OF j SKIP LOCKED LIMIT 1),"
+        " claimed AS (UPDATE vr2_jobs j SET state='running',"
+        " lease_token=gen_random_uuid(),"
+        " lease_until=clock_timestamp()+($3::bigint*interval '1 second'),"
+        " attempts=j.attempts+1,started_at=COALESCE(j.started_at,now()),"
+        " updated_at=now() FROM next WHERE j.id=next.id"
+        " RETURNING j.id,j.workflow_id,j.task_id,j.lease_token,j.attempts,"
+        " j.max_attempts,next.prior_state,next.prior_lease_until),"
+        " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),c.workflow_id,c.id,'job.claimed',"
+        " jsonb_build_object('stage','download','attempts',c.attempts,"
+        " 'previous_state',c.prior_state,'previous_lease_until',c.prior_lease_until,"
+        " 'lease_token',c.lease_token,'boot_id',$4::text,'host',$5::text)"
+        " FROM claimed c RETURNING job_id)"
+        " SELECT id::text,workflow_id::text,task_id::text,lease_token::text,"
+        " attempts::text,max_attempts::text FROM claimed";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    char host[256];
+    char boot_id[64];
+    bool has_boot_id;
+    bool allowed;
+    int64_t active;
+    char lease_seconds_text[16];
+    bool okay = false;
+
+    if (claimed != NULL) *claimed = false;
+    if (lease != NULL) memset(lease, 0, sizeof(*lease));
+    if (database == NULL || !uuid_text(task_id) || !uuid_text(workflow_id) ||
+        lease_seconds < 30U || lease_seconds > 3600U || lease == NULL ||
+        claimed == NULL || error == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid manual download claim arguments");
+        return false;
+    }
+    vr_error_clear(error);
+    if (!runtime_identity(host, sizeof(host), boot_id, sizeof(boot_id),
+                          &has_boot_id, error) ||
+        !vr_db_transaction_begin(database, &transaction, error)) goto done;
+    if (!vr_db_transaction_query(transaction, admission_lock_sql, 0, NULL,
+                                 &result, error)) goto done;
+    const char *value = vr_db_result_value(result, 0U, 0U, NULL);
+    if (value == NULL || (strcmp(value, "t") != 0 && strcmp(value, "f") != 0)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "download admission lock is invalid");
+        goto done;
+    }
+    allowed = strcmp(value, "t") == 0;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!allowed) {
+        if (!vr_db_transaction_commit(transaction, error)) {
+            transaction = NULL;
+            goto done;
+        }
+        transaction = NULL;
+        okay = true;
+        goto done;
+    }
+    if (!vr_db_transaction_query(transaction, pause_sql, 0, NULL, &result, error))
+        goto done;
+    value = vr_db_result_value(result, 0U, 0U, NULL);
+    if (value == NULL || (strcmp(value, "t") != 0 && strcmp(value, "f") != 0)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "workflow pause state is invalid");
+        goto done;
+    }
+    allowed = strcmp(value, "t") != 0;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!allowed) {
+        if (!vr_db_transaction_commit(transaction, error)) {
+            transaction = NULL;
+            goto done;
+        }
+        transaction = NULL;
+        okay = true;
+        goto done;
+    }
+    int64_t limit = youtube_download_limit(transaction, error);
+    if (limit < 1) goto done;
+    if (!vr_db_transaction_query(transaction, active_sql, 0, NULL, &result, error))
+        goto done;
+    value = vr_db_result_value(result, 0U, 0U, NULL);
+    if (value == NULL || !parse_i64_text(value, &active) || active < 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "active download count is invalid");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (active >= limit) {
+        if (!vr_db_transaction_commit(transaction, error)) {
+            transaction = NULL;
+            goto done;
+        }
+        transaction = NULL;
+        okay = true;
+        goto done;
+    }
+    (void)snprintf(lease_seconds_text, sizeof(lease_seconds_text), "%u",
+                   lease_seconds);
+    const char *boot_value = has_boot_id ? boot_id : NULL;
+    if (!vr_db_transaction_query(transaction, claim_sql, 5,
+            (const char *const[]){task_id, workflow_id, lease_seconds_text,
+                                  boot_value, host}, &result, error)) goto done;
+    if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
+        vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 6U) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "manual download claim returned invalid rows");
+        goto done;
+    }
+    if (vr_db_result_rows(result) == 1U) {
+        char *fields[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+        for (size_t index = 0U; index < 6U; ++index) {
+            value = vr_db_result_value(result, 0U, index, NULL);
+            fields[index] = value == NULL ? NULL : strdup(value);
+            if (value != NULL && fields[index] == NULL) {
+                vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                             "unable to copy claimed download lease");
+                for (size_t cleanup = 0U; cleanup < 6U; ++cleanup) free(fields[cleanup]);
+                goto done;
+            }
+        }
+        if (fields[0] == NULL || !uuid_text(fields[0]) ||
+            fields[1] == NULL || !uuid_text(fields[1]) ||
+            fields[2] == NULL || !uuid_text(fields[2]) ||
+            fields[3] == NULL || !uuid_text(fields[3]) ||
+            !parse_i64_text(fields[4], &active) || active < 1 || active > INT32_MAX ||
+            !parse_i64_text(fields[5], &limit) || limit < 1 || limit > INT32_MAX) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "claimed download lease fields are invalid");
+            for (size_t index = 0U; index < 6U; ++index) free(fields[index]);
+            goto done;
+        }
+        (void)snprintf(lease->job_id, sizeof(lease->job_id), "%s", fields[0]);
+        (void)snprintf(lease->workflow_id, sizeof(lease->workflow_id), "%s", fields[1]);
+        (void)snprintf(lease->task_id, sizeof(lease->task_id), "%s", fields[2]);
+        (void)snprintf(lease->lease_token, sizeof(lease->lease_token), "%s", fields[3]);
+        lease->attempts = (int32_t)active;
+        lease->max_attempts = (int32_t)limit;
+        *claimed = true;
+        for (size_t index = 0U; index < 6U; ++index) free(fields[index]);
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    okay = true;
+done:
+    vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    if (!okay) {
+        if (lease != NULL) memset(lease, 0, sizeof(*lease));
+        if (claimed != NULL) *claimed = false;
+    }
+    return okay;
+}
+
+bool vr_download_lease_heartbeat(vr_db_pool *database, const char *job_id,
+                                 const char *lease_token,
+                                 unsigned int lease_seconds, bool *held,
+                                 vr_error *error) {
+    static const char sql[] =
+        "UPDATE vr2_jobs j SET lease_until=clock_timestamp()+($3::bigint*interval '1 second'),"
+        "updated_at=now() WHERE j.id=$1::uuid AND j.lease_token=$2::uuid"
+        " AND j.lease_until>clock_timestamp() AND j.state='running' AND j.stage='download'"
+        " AND EXISTS(SELECT 1 FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id"
+        " WHERE w.id=j.workflow_id AND w.state='running' AND w.current_stage=j.stage"
+        " AND w.generation=j.generation AND t.runtime_owner='rust'"
+        " AND t.status<>'canceled'::task_status)";
+    char lease_seconds_text[16];
+    vr_db_result *result = NULL;
+    unsigned long changed = 0UL;
+    if (held != NULL) *held = false;
+    if (database == NULL || !uuid_text(job_id) || !uuid_text(lease_token) ||
+        lease_seconds < 30U || lease_seconds > 3600U || held == NULL ||
+        error == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid download heartbeat arguments");
+        return false;
+    }
+    (void)snprintf(lease_seconds_text, sizeof(lease_seconds_text), "%u",
+                   lease_seconds);
+    if (!vr_db_query_params(database, sql, 3,
+            (const char *const[]){job_id, lease_token, lease_seconds_text},
+            &result, error)) return false;
+    bool okay = vr_db_result_affected_rows(result, &changed);
+    vr_db_result_free(result);
+    if (!okay) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "unable to inspect download heartbeat update");
+        return false;
+    }
+    *held = changed == 1UL;
     vr_error_clear(error);
     return true;
 }
