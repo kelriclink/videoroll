@@ -25,6 +25,11 @@ vr_task_read_status vr_task_list_json(vr_db_pool *database, const char *storage_
 vr_task_read_status vr_task_get_json(vr_db_pool *database, const char *storage_root,
                                      const char *task_id,
                                      vr_json_payload *payload, vr_error *error);
+/* Returns the compatibility POST-response view without read-time repair. */
+vr_task_read_status vr_task_get_visible_json(vr_db_pool *database,
+                                             const char *task_id,
+                                             vr_json_payload *payload,
+                                             vr_error *error);
 vr_task_read_status vr_task_assets_json(vr_db_pool *database, const char *task_id,
                                         vr_json_payload *payload, vr_error *error);
 /* Opens an asset only when its database row belongs to task_id. The caller

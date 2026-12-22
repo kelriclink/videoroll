@@ -219,12 +219,80 @@ static bool run_query(vr_db_transaction *transaction, const char *sql,
     return true;
 }
 
+bool vr_task_ownership_blockers(vr_db_transaction *transaction,
+                                const char *task_id,
+                                char *output, size_t output_capacity,
+                                vr_error *error) {
+    char sql[8192];
+    const char *parameters[4];
+    vr_db_result *result = NULL;
+    const char *value;
+    size_t value_length;
+    size_t cursor = 0U;
+    int sql_length;
+    if (transaction == NULL || task_id == NULL || output == NULL ||
+        output_capacity == 0U) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid task blocker lookup");
+        return false;
+    }
+    output[0] = '\0';
+    sql_length = snprintf(sql, sizeof(sql), "%s%s",
+                          blockers_sql_prefix, blockers_sql_suffix);
+    if (sql_length < 0 || (size_t)sql_length >= sizeof(sql)) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "task blocker query exceeds its limit");
+        return false;
+    }
+    parameters[0] = task_id;
+    parameters[1] = NULL;
+    parameters[2] = NULL;
+    parameters[3] = NULL;
+    if (!run_query(transaction, sql, 4, parameters, &result, error)) return false;
+    value = vr_db_result_value(result, 0U, 0U, &value_length);
+    if (value == NULL || value_length < 2U || value[0] != '{' ||
+        value[value_length - 1U] != '}') {
+        vr_db_result_free(result);
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "task blocker query returned an invalid array");
+        return false;
+    }
+    if (value_length == 2U) {
+        vr_db_result_free(result);
+        vr_error_clear(error);
+        return true;
+    }
+    for (size_t index = 1U; index + 1U < value_length; ++index) {
+        if (value[index] == ',') {
+            if (cursor + 2U >= output_capacity) {
+                vr_db_result_free(result);
+                vr_error_set(error, VR_ERROR_INTERNAL,
+                             "task blocker list exceeds its limit");
+                return false;
+            }
+            output[cursor++] = ',';
+            output[cursor++] = ' ';
+        } else {
+            if (cursor + 1U >= output_capacity) {
+                vr_db_result_free(result);
+                vr_error_set(error, VR_ERROR_INTERNAL,
+                             "task blocker list exceeds its limit");
+                return false;
+            }
+            output[cursor++] = value[index];
+        }
+    }
+    output[cursor] = '\0';
+    vr_db_result_free(result);
+    vr_error_clear(error);
+    return true;
+}
+
 bool vr_task_publish_reconcile(vr_db_pool *database,
                                const char *const task_ids[], size_t task_count,
                                bool repaired[], size_t repaired_capacity,
                                vr_error *error) {
     char id_array[VR_TASK_PUBLISH_RECONCILE_LIMIT * 37U + 2U];
-    char blockers_sql[8192];
     const char *candidate_parameters[1];
     vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
@@ -232,7 +300,6 @@ bool vr_task_publish_reconcile(vr_db_pool *database,
     size_t candidate_index;
     bool changed[VR_TASK_PUBLISH_RECONCILE_LIMIT] = {false};
     bool any_candidate;
-    int blockers_sql_length;
 
     if (database == NULL || (task_count > 0U && task_ids == NULL) ||
         (task_count > 0U && repaired == NULL) ||
@@ -249,12 +316,6 @@ bool vr_task_publish_reconcile(vr_db_pool *database,
     }
     if (!format_uuid_array(task_ids, task_count, id_array, sizeof(id_array))) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid task identifier in publish reconciliation");
-        return false;
-    }
-    blockers_sql_length = snprintf(blockers_sql, sizeof(blockers_sql), "%s%s",
-                                   blockers_sql_prefix, blockers_sql_suffix);
-    if (blockers_sql_length < 0 || (size_t)blockers_sql_length >= sizeof(blockers_sql)) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "publish blocker query exceeds its limit");
         return false;
     }
     if (!vr_db_transaction_begin(database, &transaction, error)) return false;
@@ -323,10 +384,7 @@ bool vr_task_publish_reconcile(vr_db_pool *database,
         result = NULL;
 
         for (candidate_index = 0U; candidate_index < candidate_count; ++candidate_index) {
-            const char *blocker_parameters[4] = {
-                candidate_ids[candidate_index], NULL, NULL, NULL
-            };
-            const char *blockers;
+            char blockers[512];
             const char *receipt_parameters[1] = {candidate_ids[candidate_index]};
             char receipt_time[128];
             const char *busy_parameters[2];
@@ -336,20 +394,15 @@ bool vr_task_publish_reconcile(vr_db_pool *database,
             size_t input_index;
 
             receipt_time[0] = '\0';
-            if (!run_query(transaction, blockers_sql, 4, blocker_parameters,
-                           &result, error)) {
+            if (!vr_task_ownership_blockers(transaction,
+                    candidate_ids[candidate_index], blockers,
+                    sizeof(blockers), error)) {
                 vr_db_transaction_rollback(transaction);
                 return false;
             }
-            blockers = vr_db_result_value(result, 0U, 0U, NULL);
-            if (blockers == NULL ||
-                (strcmp(blockers, "{}") != 0 && strcmp(blockers, "{task_publishing}") != 0)) {
-                vr_db_result_free(result);
-                result = NULL;
+            if (blockers[0] != '\0' && strcmp(blockers, "task_publishing") != 0) {
                 continue;
             }
-            vr_db_result_free(result);
-            result = NULL;
 
             if (!run_query(transaction, confirmed_receipts_sql, 1, receipt_parameters,
                            &result, error)) {

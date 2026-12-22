@@ -1,8 +1,8 @@
 # C 后端迁移计划
 
 更新日期：2026-12-22
-仓库基线：`32e8854` (`main`, 本次迁移的 Rust 源码基线)
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `32e8854`
+仓库基线：`8f0909d` (`main`, 本次迁移的 Rust 源码基线)
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `8f0909d`
 
 ## 当前扫描结果
 
@@ -10,17 +10,24 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 75 | 4 | 53 |
+| `orchestrator_api` | 132 | 77 | 4 | 51 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **87** | **5** | **125** |
+| **合计** | **217** | **89** | **5** | **123** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
-最近一次变更迁移了任务封面与本地视频上传 API。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+最近一次变更迁移了单任务 stop/resume API。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+### 本次迁移记录：单任务 stop/resume
+
+- 修改前完整对照 `rust/src/legacy_contracts.rs::{stop_task,resume_task,read_visible_task}`、`rust/src/scheduler.rs::{stop_task_compat,resume_task_compat,stop_task_locked,resume_task_locked,task_control_fence,control_flow,stop_remote_render,stop_historical_runs}`，以及 `rust/src/task_ownership.rs::BLOCKERS`、`rust/src/error.rs::AppError::into_response`、`rust/tests/task_controls_v1_isolated.py` 和 `src/web/src/api/tasks.ts`、`src/web/src/pages/TasksPage.tsx` 的调用。
+- C 在 `src/services/task_control.c` 复现 task 行锁与账本 `NOWAIT` 锁、未结投稿/external workflow fence、Python 历史 Hatchet cancel intent/outbox、native current-generation job 验证、远程 render 暂停、subtitle lease 清理、workflow event 以及 FAILED 阶段恢复映射。任务响应通过无读时补偿的 compatibility view 返回，避免改变 Rust `read_visible_task` 的 side effect 边界。
+- `task_publish_reconcile.c` 现在通过共享 helper 读取同一份 Rust BLOCKERS predicate，保留其 `task_publishing` 特例。没有新增 schema、配置或第三方依赖。
+- `cmake --build backend/c/.deps/cmake-build --target videoroll-c -j2` 通过。隔离 PostgreSQL/真实 HTTP 用例 `backend/c/tests/task_control.py` 通过，覆盖 Python 静止任务停止/恢复、native workflow 同代暂停恢复、FAILED checkpoint 映射、未结发布拦截、404、历史 Hatchet outbox，以及既有 GET task 发布状态协调回归。没有做完整 Rust↔C 请求响应差分，两条路由标为 `implemented`，`contract_status` 仍为 `inventory_only`。
 
 ### 本次迁移记录：任务封面与本地视频上传
 
@@ -71,21 +78,21 @@
 - `POST /tasks/{task_id}/actions/subtitle`、`subtitle_resume`、`subtitle_retranslate` 以及 `POST /subtitle/jobs`：补完剩余 admission 分支和服务角色行为；明确现有 Rust 字幕执行器仍负责哪些执行阶段。
 - `POST /remote/auto/youtube`：入口鉴权、请求 ledger 和任务/workflow 创建已接通，媒体执行仍交给 `rust-v2`，保持 `partial` 直到 C 侧执行边界明确。
 
-任务列表和详情的读取时投稿状态协调、任务封面/本地视频上传已迁移并登记为 `implemented`。上面剩余路由完成代码后仍需逐项差分测试，才能更新为 `contract_verified`。
+任务列表和详情的读取时投稿状态协调、任务封面/本地视频上传、单任务 stop/resume 已迁移并登记为 `implemented`。上面剩余路由完成代码后仍需逐项差分测试，才能更新为 `contract_verified`。
 
 ### 1. 恢复任务创建、状态控制和动作 admission
 
 先移植任务生命周期基础，再移植依赖它的下载、字幕、配音和投稿入口：
 
 - `POST /tasks`、`POST /tasks/actions/stop_all`、`resume_stopped`、`resume_failed_recent`
-- `POST /tasks/{task_id}/actions/stop`、`resume`
-- 12 条未开始的任务动作，包括 YouTube 下载、dubbing、publish/publish-all、auto-publish、auto-dubbing、auto-subtitle-handoff 和 auto-YouTube 启动
+- 其余未开始的任务动作，包括 YouTube 下载、dubbing、publish/publish-all、auto-publish、auto-dubbing、auto-subtitle-handoff 和 auto-YouTube 启动
+- 单任务 stop/resume 已实现；批量 stop/resume 仍需复用相同的状态 fence，同时保留单事务、冲突跳过和 1000 task 上限
 
 每个动作需保留原任务所有权、状态转换、幂等键、workflow/inbox 账本、锁顺序、租约以及已有副作用的重试保护。不能只返回成功或只创建一条队列记录。
 
 ### 2. 补齐任务资产和媒体交付
 
-资产删除、下载、播放流、加入 playout、封面上传和本地视频上传已登记为 `implemented`。下一批可迁移任务创建/状态控制，重点保留生命周期写入与既有 action ledger 的事务顺序。
+资产删除、下载、播放流、加入 playout、封面上传、本地视频上传和单任务 stop/resume 已登记为 `implemented`。批量 stop/resume 与任务创建仍待迁移，重点保留生命周期写入与既有 action ledger 的事务顺序。
 
 沿用已有文件键、数据库资产记录、Range/流式响应和任务归属规则；通过目录描述符和安全路径检查保护存储根，失败时按 Rust 原有事务和清理顺序回收临时文件。
 
@@ -147,4 +154,4 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 ## 下一步
 
-先继续收尾字幕 admission/action 和 remote YouTube 的 C 执行边界，再迁移任务创建/状态控制 API。任务上传两条路由已接通流式 C 处理器并通过隔离 HTTP/PostgreSQL 用例；每项仍需按既定要求完整阅读 Rust 调用链后再迁移和隔离验证，route audit 计数不能替代行为差分验收。
+先继续收尾字幕 admission/action 和 remote YouTube 的 C 执行边界，然后迁移批量 stop/resume 与任务创建 API。单任务 controls 已通过隔离 HTTP/PostgreSQL 用例；每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。

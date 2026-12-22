@@ -540,6 +540,36 @@ vr_task_read_status vr_task_get_json(vr_db_pool *database, const char *storage_r
     return VR_TASK_READ_OK;
 }
 
+vr_task_read_status vr_task_get_visible_json(vr_db_pool *database,
+                                             const char *task_id,
+                                             vr_json_payload *payload,
+                                             vr_error *error) {
+    char sql[4096];
+    const char *parameters[1] = {task_id};
+    bool not_found = false;
+    int length;
+    if (database == NULL || task_id == NULL || payload == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid task lookup");
+        return VR_TASK_READ_ERROR;
+    }
+    memset(payload, 0, sizeof(*payload));
+    length = snprintf(sql, sizeof(sql),
+        "SELECT (row_to_json(task)::jsonb-'__metadata_storage_key')::text FROM (%s"
+        " WHERE t.id=$1::uuid) AS task", task_view);
+    if (length < 0 || (size_t)length >= sizeof(sql)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "task lookup SQL exceeds its limit");
+        return VR_TASK_READ_ERROR;
+    }
+    if (!query_one_json(database, sql, 1, parameters, true,
+                        payload, &not_found, error)) return VR_TASK_READ_ERROR;
+    if (not_found) {
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "task not found");
+        return VR_TASK_READ_NOT_FOUND;
+    }
+    vr_error_clear(error);
+    return VR_TASK_READ_OK;
+}
+
 vr_task_read_status vr_task_assets_json(vr_db_pool *database, const char *task_id,
                                         vr_json_payload *payload, vr_error *error) {
     static const char query[] =

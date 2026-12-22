@@ -18,4 +18,10 @@ bool vr_task_publish_reconcile(vr_db_pool *database,
                                bool repaired[], size_t repaired_capacity,
                                vr_error *error);
 
+/* Return the exact Rust task_ownership::BLOCKERS reasons for one task. */
+bool vr_task_ownership_blockers(vr_db_transaction *transaction,
+                                const char *task_id,
+                                char *output, size_t output_capacity,
+                                vr_error *error);
+
 #endif
