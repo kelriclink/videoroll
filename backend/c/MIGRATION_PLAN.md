@@ -24,6 +24,13 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：原片缺失恢复 admission（C 入口 / Rust 执行）
+
+- 改动前逐项对照 `rust/src/legacy_missing_actions_v1.rs::{enqueue_youtube_download,native_youtube_download,valid_media,latest_asset}`、`rust/src/scheduler.rs::{recover_missing_download,insert_job,event}` 及 Download 成功分支、`rust/src/ingest.rs::{SourceRecovery::from_asset,download_youtube}` 的 proof 重读、校验、独立恢复目录与原片硬链接恢复、`rust/src/task_ownership.rs::BLOCKERS`、`rust/src/storage.rs::{checked_key,resolve_existing,publication_cleanup_blocked}`、原 `pipeline_runs` / `operation_inbox` 兼容视图、`storage_objects` / `storage_workdirs` / reference schema、`rust/tests/source_recovery_v1_isolated.py` 及前端原下载动作/进度 DTO。C 原 `task_youtube_download.c` 同步/异步入口、现有 ownership guard 和 recent recovery cleanup guard 也逐项复核。
+- 新增 `services/download_recovery.c`，复用同一任务行锁和完整 ownership/publication/cleanup guard，只在历史成功 receipt、task-owned v2/raw asset、原 key、SHA256、size 与确实缺失的安全存储路径形成证明且无活动 GC 时，写恢复专用 generation、4 次限额、原 proof、禁止发布/配音的配置、live object pin、task 状态及 workflow event。同步入口返回原 409 结构化 in-progress，异步返回原 queued DTO；重复/并发不创建额外代次。不重放历史成功回执，不修改原 asset，仍由已有 Rust Worker 执行真实恢复。
+- 完整 Debug CMake 和断言进度单测通过。新增 `backend/c/tests/source_recovery_differential.py`，独立 pg18 应用原 bootstrap 与全部 43 个迁移，启动相同 Rust 基线与 C API，核对 13 个拒绝恢复边界、两个入口的 DTO、proof/4 次限额、live pin、历史数据、并发只入队一次；实际 Rust Worker 消费 C proof，正确字节恢复到原 key、错误 hash 拒绝、原有成功 receipt 和 asset 保留且无生产投稿。现有 recent resume、enqueue 和 sync download 三项回归均通过。临时容器已移除，生产数据库和服务未使用/修改。
+- 此次补足 admission 缺口，不把 Rust 执行当作 C 迁移完成。C 原生异步 Worker 与恢复执行/lease/settlement 仍待迁移；两条下载 route 保持 partial、inventory_only。
+
 ### 本次迁移记录：发布平台开关 GET/PUT
 
 - 迁移前完整读取 `rust/src/publish_platforms.rs` 的四平台校验、`normalized`、`sau_configured`、`social_enabled`、`enabled`、`read`、`update` 及注册路由；同时对照 `rust/src/settings.rs::effective`、`rust/src/config.rs` 的 SAU 四条件、`rust/src/error.rs::AppError::into_response`、原 `app_settings` schema、`rust/tests/{sau_publish_isolated.sh,contract_parity_64.py}` 与前端 `SettingsPublishPage.tsx`、`SettingsAutoPage.tsx`、`api/publish.ts` 调用。其余调用 `enabled/social_enabled` 的 Rust 投稿执行链仍未迁移，本次仅实现设置路由。
@@ -33,7 +40,7 @@
 ### 本次迁移记录：同步 YouTube 下载 action 的缓存响应
 
 - 开始改动前复核了 `rust/src/legacy_missing_actions_v1.rs::native_youtube_download` 与 router、`rust/src/ingest.rs::download_youtube`、`rust/src/executor.rs::manual_download`、`rust/src/download_runtime.rs` 下载执行与资产恢复逻辑、`rust/src/youtube_meta.rs::{fetch_metadata,meta_view}`、`rust/src/youtube_settings_v1.rs` runtime 配置和旧 Python ledger fence；同时对照相关 Rust 隔离测试与 `src/web/src/api/tasks.ts` DTO。完整调用链在上一条 YouTube 下载迁移记录中列出。
-- C 现在接通原 `POST /tasks/{task_id}/actions/youtube_download` 路由。有效 `video_raw` 已存在时，先沿用原 metadata 校验/缓存/yt-dlp metadata-only 提取，再验证原片与可选 cover 文件，并返回 `metadata`、`metadata_asset`、`video_asset`、`cover_asset` DTO；asset 字段逐项匹配 Rust 的 `legacy_asset`。保留历史 Python 操作 lease、活动下载和终态任务的冲突边界。成功回执但文件缺失时 C 目前只返回 recovery conflict，尚未移植 Rust `recover_missing_download` 的 source-recovery proof 调度。
+- C 现在接通原 `POST /tasks/{task_id}/actions/youtube_download` 路由。有效 `video_raw` 已存在时，先沿用原 metadata 校验/缓存/yt-dlp metadata-only 提取，再验证原片与可选 cover 文件，并返回 `metadata`、`metadata_asset`、`video_asset`、`cover_asset` DTO；asset 字段逐项匹配 Rust 的 `legacy_asset`。保留历史 Python 操作 lease、活动下载和终态任务的冲突边界。该历史检查点成功回执但文件缺失时仅返回 recovery conflict；最新记录已补 C source-recovery proof admission，执行仍由 Rust Worker 负责。
 - `download_progress.c` 提供与 Rust scoped claim 对应的 C 手动下载 job claim 和 lease heartbeat：共享 claim advisory lock、全局暂停、设置的下载并发上限、当前 workflow generation/stage、attempt budget、Rust task ownership 和 canceled fence；claim 事务写入 `job.claimed` event 的 lease token、host 与 boot id。进度 reporter 继续只接受 bounded protocol lines，DB 写回仍按 job lease token fencing。
 - `youtube_sources.c` 新增 yt-dlp 单次视频传输执行器：沿用 Rust 的 transport/extractor/cookie/proxy 和 progress-template 参数，隔离子进程组，限制输出行与诊断缓存，周期续租并按 stalled/slow 阈值终止，错误只写固定分类。真实 C 子进程和隔离 PostgreSQL 集成用例验证 claim、progress protocol、lease-fenced DB telemetry 与落盘。
 - 在该检查点，下载执行器还只是单次 attempt 原语；当时尚未接入 HTTP action，fallback、输出文件校验、资产登记和 workflow settle 也未迁移，因此 raw 缺失时返回 501。该阶段状态已由下方“同步 YouTube 下载执行与结算”记录推进。

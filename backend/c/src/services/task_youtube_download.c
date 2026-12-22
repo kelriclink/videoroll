@@ -4,6 +4,7 @@
 
 #include "videoroll/json.h"
 #include "videoroll/download_runtime.h"
+#include "videoroll/download_recovery.h"
 #include "videoroll/storage.h"
 #include "videoroll/youtube_meta.h"
 #include "videoroll/youtube_sources.h"
@@ -600,6 +601,21 @@ done:
     return okay;
 }
 
+static bool recover_missing_source(vr_db_pool *database, const char *storage_root,
+                                   const char *task_id, bool *queued, vr_error *error) {
+    vr_db_transaction *transaction = NULL;
+    if (!vr_db_transaction_begin(database, &transaction, error)) return false;
+    if (!vr_download_recover_missing(transaction, storage_root, task_id, queued, error)) {
+        vr_db_transaction_rollback(transaction);
+        return false;
+    }
+    if (!*queued) {
+        vr_db_transaction_rollback(transaction);
+        return true;
+    }
+    return vr_db_transaction_commit(transaction, error);
+}
+
 int vr_task_youtube_download_json(vr_db_pool *database,
                                   const vr_config *config,
                                   const char *task_id,
@@ -809,9 +825,16 @@ int vr_task_youtube_download_json(vr_db_pool *database,
             bool succeeded = strcmp(value, "succeeded") == 0;
             vr_db_result_free(row);
             row = NULL;
+            bool queued = false;
+            if (succeeded && !recover_missing_source(database, config->storage_root,
+                                                     task_id, &queued, error)) {
+                status = error->code == VR_ERROR_INVALID_ARGUMENT ? 400 : 500;
+                goto done;
+            }
             status = direct_download_conflict(database,
-                "YOUTUBE_DOWNLOAD_RESULT_RECOVERING",
-                succeeded
+                queued ? "YOUTUBE_DOWNLOAD_IN_PROGRESS" : "YOUTUBE_DOWNLOAD_RESULT_RECOVERING",
+                queued ? "verified missing source recovery queued; poll download progress"
+                    : succeeded
                     ? "download succeeded but media object is unavailable; reconcile storage before retry"
                     : "download result uncertain; reconcile before retry",
                 json, error);
@@ -1131,6 +1154,14 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
             if (media < 0) goto done;
             if (media == 1) {
                 if (!task_status_json(transaction, task_id, "completed", json, error)) goto done;
+                status = 200;
+                goto done;
+            }
+            bool queued = false;
+            if (!vr_download_recover_missing(transaction, storage_root, task_id, &queued, error))
+                goto done;
+            if (queued) {
+                if (!task_status_json(transaction, task_id, "queued", json, error)) goto done;
                 status = 200;
                 goto done;
             }

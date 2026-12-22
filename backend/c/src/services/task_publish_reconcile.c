@@ -219,6 +219,56 @@ static bool run_query(vr_db_transaction *transaction, const char *sql,
     return true;
 }
 
+/* Original Rust storage::publication_cleanup_blocked, under the caller's task lock. */
+static const char cleanup_blocked_sql[] =
+    "SELECT"
+    " EXISTS(SELECT 1 FROM pipeline_runs WHERE task_id=$1::uuid"
+    "   AND state IN ('submitted','submitting','running','paused','unknown','cancel_requested'))"
+    " OR EXISTS(SELECT 1 FROM operation_inbox WHERE task_id=$1::uuid"
+    "   AND status IN ('pending','queued','awaiting','running','processing','dispatching','accepted','unknown'))"
+    " OR EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid AND"
+    "   (state::text IN ('draft','submitting','unknown') OR"
+    "    (state::text='submitted' AND response_json->>'runtime'='rust'"
+    "     AND response_json->>'receipt_verified'='false'"
+    "     AND NULLIF(external_id,'') IS NULL AND NULLIF(external_url,'') IS NULL)))"
+    " OR EXISTS(SELECT 1 FROM subtitle_jobs WHERE task_id=$1::uuid AND status::text IN ('queued','running'))"
+    " OR EXISTS(SELECT 1 FROM render_jobs WHERE task_id=$1::uuid AND status::text IN ('queued','running'))"
+    " OR EXISTS(SELECT 1 FROM render_executions WHERE task_id=$1::uuid AND runtime_engine='rust-v2'"
+    "   AND (state IN ('queued','running','uploading','paused','unknown') OR lease_until>now()))"
+    " OR EXISTS(SELECT 1 FROM dubbing_jobs WHERE task_id=$1::uuid AND"
+    "   (status IN ('queued','preparing','synthesizing','aligning','mixing','rendering','pause_requested','cancel_requested')"
+    "    OR (status IN ('paused','preview_ready','needs_review') AND updated_at>now()-interval '7 days')))"
+    " OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=$1::uuid"
+    "   AND w.generation=(SELECT MAX(generation) FROM vr2_workflows WHERE task_id=$1::uuid)"
+    "   AND w.state<>'canceled' AND jsonb_typeof(w.configuration->'post_publish_p2')='string'"
+    "   AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends p"
+    "     WHERE p.publish_job_id::text=w.configuration->>'post_publish_p2' AND p.state='published'))"
+    " OR EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE task_id=$1::uuid AND state<>'published')"
+    " OR EXISTS(SELECT 1 FROM vr2_social_publish_intents WHERE task_id=$1::uuid"
+    "   AND state NOT IN ('submitted','published','failed'))";
+
+bool vr_task_publication_cleanup_blocked(vr_db_transaction *transaction,
+                                         const char *task_id, bool *blocked,
+                                         vr_error *error) {
+    vr_db_result *result = NULL;
+    const char *value;
+    if (transaction == NULL || task_id == NULL || blocked == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid publication cleanup guard");
+        return false;
+    }
+    if (!run_query(transaction, cleanup_blocked_sql, 1,
+                   (const char *const[]){task_id}, &result, error)) return false;
+    value = vr_db_result_value(result, 0U, 0U, NULL);
+    if (value == NULL || (strcmp(value, "t") != 0 && strcmp(value, "f") != 0)) {
+        vr_db_result_free(result);
+        vr_error_set(error, VR_ERROR_INTERNAL, "invalid publication cleanup guard result");
+        return false;
+    }
+    *blocked = strcmp(value, "t") == 0;
+    vr_db_result_free(result);
+    return true;
+}
+
 bool vr_task_ownership_blockers(vr_db_transaction *transaction,
                                 const char *task_id,
                                 char *output, size_t output_capacity,

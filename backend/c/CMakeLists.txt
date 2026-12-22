@@ -100,6 +100,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_resume.c
         src/services/subtitle_retranslate.c
         src/services/remote_auto_youtube.c
+        src/services/download_recovery.c
         src/services/download_reuse.c
         src/services/download_progress.c
         src/services/worker_claim.c
