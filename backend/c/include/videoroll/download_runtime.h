@@ -18,6 +18,18 @@ typedef struct {
     int32_t max_attempts;
 } vr_download_job_lease;
 
+typedef enum {
+    VR_DOWNLOAD_FAILURE_NONE = 0,
+    VR_DOWNLOAD_FAILURE_FORMAT_UNAVAILABLE,
+    VR_DOWNLOAD_FAILURE_MEMBERS_ONLY,
+    VR_DOWNLOAD_FAILURE_VERIFICATION,
+    VR_DOWNLOAD_FAILURE_RATE_LIMITED,
+    VR_DOWNLOAD_FAILURE_NETWORK,
+    VR_DOWNLOAD_FAILURE_STALLED,
+    VR_DOWNLOAD_FAILURE_DISK,
+    VR_DOWNLOAD_FAILURE_OTHER
+} vr_download_failure_kind;
+
 typedef struct {
     int64_t downloaded_bytes;
     bool has_total_bytes;

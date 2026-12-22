@@ -1,4 +1,5 @@
 #include "videoroll/download_runtime.h"
+#include "videoroll/youtube_sources.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -85,6 +86,40 @@ static int heartbeat_download(int argc, char **argv) {
     return 0;
 }
 
+static int run_youtube_attempt(int argc, char **argv) {
+    vr_db_pool *database = NULL;
+    vr_download_job_lease lease;
+    vr_download_failure_kind failure = VR_DOWNLOAD_FAILURE_NONE;
+    vr_config config = {0};
+    vr_error error;
+    bool claimed = false;
+    if (argc != 7) return 2;
+    config.download_binary = getenv("VIDEOROLL_V2_YT_DLP");
+    config.storage_root = getenv("VIDEOROLL_V2_STORAGE_ROOT");
+    config.youtube_cookie_file = getenv("YOUTUBE_COOKIE_FILE");
+    config.youtube_proxy = getenv("YOUTUBE_PROXY");
+    config.job_lease_seconds = 180U;
+    if (config.download_binary == NULL || config.storage_root == NULL) return 2;
+    if (!vr_db_pool_open(argv[2], 1U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "test DB setup failed: %s\n", error.message);
+        return 1;
+    }
+    bool okay = vr_download_claim_manual(database, argv[3], argv[4], 180U,
+                                         &lease, &claimed, &error);
+    if (okay && claimed) {
+        okay = vr_youtube_download_attempt(database, &config, &lease,
+                                            argv[5], argv[6], &failure, &error);
+    }
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr, "download attempt failed: %s\n", error.message);
+        return 1;
+    }
+    (void)printf("{\"claimed\":%s,\"failure\":%d}\n",
+                 claimed ? "true" : "false", (int)failure);
+    return 0;
+}
+
 static int record_progress(int argc, char **argv) {
     vr_db_pool *database = NULL;
     vr_download_progress progress = {0};
@@ -130,6 +165,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "record") == 0) return record_progress(argc, argv);
     if (argc > 1 && strcmp(argv[1], "claim") == 0) return claim_manual_download(argc, argv);
     if (argc > 1 && strcmp(argv[1], "heartbeat") == 0) return heartbeat_download(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "attempt") == 0) return run_youtube_attempt(argc, argv);
     if (argc != 1) return 2;
     vr_error error;
     vr_download_progress_reporter *reporter = NULL;

@@ -1149,6 +1149,517 @@ static bool resolver_cookie_path(const vr_config *config, bool cookies_enabled,
     return true;
 }
 
+typedef struct {
+    char tail[16385];
+    size_t length;
+} vr_download_diagnostic_tail;
+
+typedef struct {
+    double last_record;
+    double last_useful;
+    double throughput_start;
+    int64_t useful_bytes;
+    int64_t throughput_bytes;
+    bool saw_progress;
+    bool transfer_finished;
+    bool has_last_progress;
+    vr_download_progress last_progress;
+} vr_download_attempt_progress;
+
+static void download_diagnostic_append(vr_download_diagnostic_tail *tail,
+                                       const char *bytes, size_t length) {
+    const size_t capacity = sizeof(tail->tail) - 1U;
+    if (length >= capacity) {
+        memcpy(tail->tail, bytes + length - capacity, capacity);
+        tail->length = capacity;
+    } else {
+        if (tail->length + length > capacity) {
+            size_t remove = tail->length + length - capacity;
+            memmove(tail->tail, tail->tail + remove, tail->length - remove);
+            tail->length -= remove;
+        }
+        memcpy(tail->tail + tail->length, bytes, length);
+        tail->length += length;
+    }
+    tail->tail[tail->length] = '\0';
+}
+
+static vr_download_failure_kind download_diagnostic_classify(
+    const vr_download_diagnostic_tail *tail) {
+    const char *text = tail->tail;
+    if (strcasestr(text, "no space left") != NULL ||
+        strcasestr(text, "read-only file system") != NULL ||
+        strcasestr(text, "disk quota exceeded") != NULL ||
+        strcasestr(text, "permission denied") != NULL)
+        return VR_DOWNLOAD_FAILURE_DISK;
+    if (strcasestr(text, "members-only content") != NULL ||
+        strcasestr(text, "members-only video") != NULL ||
+        strcasestr(text, "join this channel to get access") != NULL)
+        return VR_DOWNLOAD_FAILURE_MEMBERS_ONLY;
+    if (strcasestr(text, "sign in") != NULL ||
+        strcasestr(text, "confirm you") != NULL ||
+        strcasestr(text, "login required") != NULL ||
+        strcasestr(text, "cookies are required") != NULL ||
+        strcasestr(text, "http error 401") != NULL)
+        return VR_DOWNLOAD_FAILURE_VERIFICATION;
+    if (strcasestr(text, "http error 429") != NULL ||
+        strcasestr(text, "too many requests") != NULL)
+        return VR_DOWNLOAD_FAILURE_RATE_LIMITED;
+    if (strcasestr(text, "requested format is not available") != NULL)
+        return VR_DOWNLOAD_FAILURE_FORMAT_UNAVAILABLE;
+    if (strcasestr(text, "timed out") != NULL ||
+        strcasestr(text, "connection reset") != NULL ||
+        strcasestr(text, "incomplete read") != NULL ||
+        strcasestr(text, "network is unreachable") != NULL ||
+        strcasestr(text, "unable to download") != NULL ||
+        strcasestr(text, "temporary failure in name resolution") != NULL)
+        return VR_DOWNLOAD_FAILURE_NETWORK;
+    return VR_DOWNLOAD_FAILURE_OTHER;
+}
+
+static bool download_attempt_record_line(
+    vr_db_pool *database, const vr_download_job_lease *lease,
+    vr_download_progress_reporter *reporter, const char *line, size_t length,
+    vr_download_attempt_progress *state, vr_error *error) {
+    vr_download_progress progress;
+    bool has_progress = false;
+    bool finished = false;
+    if (length > 0U && line[length - 1U] == '\r') --length;
+    if (!vr_download_progress_reporter_feed(reporter, line, length,
+            &progress, &has_progress, &finished, error)) return false;
+    if (!has_progress) return true;
+    double now = monotonic_seconds();
+    if (!state->saw_progress) {
+        state->saw_progress = true;
+        state->throughput_start = now;
+        state->throughput_bytes = progress.downloaded_bytes;
+        state->last_useful = now;
+    }
+    if (progress.downloaded_bytes < state->useful_bytes && progress.percent == 0) {
+        state->useful_bytes = 0;
+        state->last_useful = now;
+        state->throughput_start = now;
+        state->throughput_bytes = progress.downloaded_bytes;
+    }
+    if (progress.downloaded_bytes - state->useful_bytes >= 65536 || finished) {
+        state->useful_bytes = progress.downloaded_bytes;
+        state->last_useful = now;
+    }
+    state->transfer_finished = finished && progress.percent >= 95;
+    bool record = finished || now - state->last_record >= 0.5 ||
+        !state->has_last_progress ||
+        abs((int)progress.percent - (int)state->last_progress.percent) >= 5;
+    if (record) {
+        bool recorded = false;
+        if (!vr_download_progress_record(database, lease->job_id,
+                lease->lease_token, &progress, &recorded, error)) return false;
+        if (!recorded) {
+            vr_error_set(error, VR_ERROR_CONFLICT, "download lease lost");
+            return false;
+        }
+        state->last_record = now;
+    }
+    state->last_progress = progress;
+    state->has_last_progress = true;
+    return true;
+}
+
+static bool download_attempt_settings(vr_db_pool *database, bool *parallel,
+                                      uint64_t *connections, vr_error *error) {
+    static const char sql[] =
+        "SELECT value_json::text FROM app_settings WHERE key='youtube.settings'";
+    vr_db_result *result = NULL;
+    *parallel = true;
+    *connections = 8U;
+    if (!vr_db_query_params(database, sql, 0, NULL, &result, error)) return false;
+    if (vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 1U) {
+        vr_db_result_free(result);
+        vr_error_set(error, VR_ERROR_INTERNAL, "YouTube download settings are invalid");
+        return false;
+    }
+    if (vr_db_result_rows(result) == 1U) {
+        const char *json = vr_db_result_value(result, 0U, 0U, NULL);
+        vr_json_document *document = NULL;
+        if (json == NULL || !vr_json_parse(json, strlen(json),
+                VR_YOUTUBE_SOURCES_JSON_LIMIT, &document, error)) {
+            vr_db_result_free(result);
+            return false;
+        }
+        bool setting_parallel;
+        if (vr_json_object_bool(document, "parallel_download_enabled",
+                                &setting_parallel)) *parallel = setting_parallel;
+        uint64_t setting_connections;
+        if (vr_json_object_u64(document, "parallel_download_connections",
+                               &setting_connections)) {
+            *connections = setting_connections;
+            if (*connections < 1U || *connections > 16U) {
+                vr_json_document_free(document);
+                vr_db_result_free(result);
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "parallel download connections must be 1-16");
+                return false;
+            }
+        }
+        vr_json_document_free(document);
+    }
+    vr_db_result_free(result);
+    vr_error_clear(error);
+    return true;
+}
+
+static bool download_attempt_build_args(
+    vr_db_pool *database, const vr_config *config, const char *url,
+    const char *output_template, const char *proxy, const char *cookie_path,
+    bool compatibility, vr_source_args *arguments, vr_error *error) {
+    static const char progress_template[] =
+        "download:vr2p\t%(progress.{downloaded_bytes,total_bytes,total_bytes_estimate,speed,eta,status,filename,tmpfilename})j\t%(info.format_id)j\t%(info.requested_downloads.:.{filesize,filesize_approx})j";
+    static const char before_template[] =
+        "before_dl:vr2total\t%(requested_formats.:.{format_id,filesize,filesize_approx,tbr})j\t%(duration)j";
+    static const char default_user_agent[] =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+    const char *user_agent = getenv("YOUTUBE_USER_AGENT");
+    bool parallel;
+    uint64_t connections;
+    char connection_text[16];
+    const char *binary = config->download_binary == NULL
+        ? "yt-dlp" : config->download_binary;
+    if (user_agent == NULL || user_agent[0] == '\0') user_agent = default_user_agent;
+    if (!download_attempt_settings(database, &parallel, &connections, error)) return false;
+    if (!source_args_add_cstr(arguments, binary, error) ||
+        !source_args_add_cstr(arguments, "--ignore-config", error) ||
+        !source_args_add_cstr(arguments, "--no-playlist", error) ||
+        !source_args_add_cstr(arguments, "--continue", error) ||
+        !source_args_add_cstr(arguments, "--no-overwrites", error) ||
+        !source_args_add_cstr(arguments, "--newline", error) ||
+        !source_args_add_cstr(arguments, "--progress", error) ||
+        !source_args_add_cstr(arguments, "--progress-delta", error) ||
+        !source_args_add_cstr(arguments, "1", error) ||
+        !source_args_add_cstr(arguments, "--progress-template", error) ||
+        !source_args_add_cstr(arguments, progress_template, error) ||
+        !source_args_add_cstr(arguments, "--no-simulate", error) ||
+        !source_args_add_cstr(arguments, "--print", error) ||
+        !source_args_add_cstr(arguments, before_template, error) ||
+        !add_transport_args(arguments, error)) return false;
+    if (parallel) {
+        (void)snprintf(connection_text, sizeof(connection_text), "%llu",
+                       (unsigned long long)connections);
+        if (!source_args_add_cstr(arguments, "--concurrent-fragments", error) ||
+            !source_args_add_cstr(arguments, connection_text, error)) return false;
+    }
+    if (!build_extractor_args(compatibility, arguments, error)) return false;
+    if (proxy != NULL && proxy[0] != '\0' &&
+        (!source_args_add_cstr(arguments, "--proxy", error) ||
+         !source_args_add_cstr(arguments, proxy, error))) return false;
+    if (cookie_path != NULL && cookie_path[0] != '\0' &&
+        (!source_args_add_cstr(arguments, "--cookies", error) ||
+         !source_args_add_cstr(arguments, cookie_path, error))) return false;
+    return source_args_add_cstr(arguments, "--write-info-json", error) &&
+           source_args_add_cstr(arguments, "--merge-output-format", error) &&
+           source_args_add_cstr(arguments, "mp4", error) &&
+           source_args_add_cstr(arguments, "-o", error) &&
+           source_args_add_cstr(arguments, output_template, error) &&
+           source_args_add_cstr(arguments, "--", error) &&
+           source_args_add_cstr(arguments, url, error);
+}
+
+bool vr_youtube_download_attempt(vr_db_pool *database, const vr_config *config,
+                                 const vr_download_job_lease *lease,
+                                 const char *url, const char *output_template,
+                                 vr_download_failure_kind *failure,
+                                 vr_error *error) {
+    int stdout_pipe[2] = {-1, -1};
+    int stderr_pipe[2] = {-1, -1};
+    pid_t child = -1;
+    int child_status = 0;
+    bool child_done = false;
+    bool stdout_open = false;
+    bool stderr_open = false;
+    bool actions_ready = false;
+    bool attributes_ready = false;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    vr_source_args arguments = {0};
+    vr_download_progress_reporter *reporter = NULL;
+    vr_download_attempt_progress progress_state = {0};
+    vr_download_diagnostic_tail diagnostic = {0};
+    char *cookies = NULL;
+    size_t cookies_length = 0U;
+    char *proxy = NULL;
+    size_t proxy_length = 0U;
+    char *cookie_path = NULL;
+    char *temporary_cookie_path = NULL;
+    bool cookies_enabled = false;
+    bool compatibility = false;
+    bool succeeded = false;
+    bool force_stop = false;
+    char line[8193];
+    size_t line_length = 0U;
+    double next_heartbeat;
+    double drain_deadline = 0.0;
+
+    if (failure != NULL) *failure = VR_DOWNLOAD_FAILURE_NONE;
+    if (database == NULL || config == NULL || lease == NULL || url == NULL ||
+        output_template == NULL || failure == NULL || error == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "YouTube download attempt arguments are incomplete");
+        return false;
+    }
+    vr_error_clear(error);
+    if (!vr_youtube_video_id_from_url(url, (char[12]){0}, error) ||
+        !vr_settings_youtube_runtime_input_json(config, database,
+            &cookies, &cookies_length, &proxy, &proxy_length,
+            &cookies_enabled, &compatibility, error) ||
+        !resolver_cookie_path(config, cookies_enabled, cookies, cookies_length,
+            &cookie_path, &temporary_cookie_path, error) ||
+        !download_attempt_build_args(database, config, url, output_template,
+            proxy, cookie_path, compatibility, &arguments, error) ||
+        !vr_download_progress_reporter_create(&reporter, error)) goto done;
+    (void)proxy_length;
+    if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                     "unable to start yt-dlp download process");
+        goto done;
+    }
+    int out_flags = fcntl(stdout_pipe[0], F_GETFL, 0);
+    int err_flags = fcntl(stderr_pipe[0], F_GETFL, 0);
+    int out_fd_flags = fcntl(stdout_pipe[0], F_GETFD, 0);
+    int out_write_fd_flags = fcntl(stdout_pipe[1], F_GETFD, 0);
+    int err_fd_flags = fcntl(stderr_pipe[0], F_GETFD, 0);
+    int err_write_fd_flags = fcntl(stderr_pipe[1], F_GETFD, 0);
+    if (out_flags < 0 || err_flags < 0 ||
+        out_fd_flags < 0 || out_write_fd_flags < 0 ||
+        err_fd_flags < 0 || err_write_fd_flags < 0 ||
+        fcntl(stdout_pipe[0], F_SETFL, out_flags | O_NONBLOCK) < 0 ||
+        fcntl(stderr_pipe[0], F_SETFL, err_flags | O_NONBLOCK) < 0 ||
+        fcntl(stdout_pipe[0], F_SETFD, out_fd_flags | FD_CLOEXEC) < 0 ||
+        fcntl(stdout_pipe[1], F_SETFD, out_write_fd_flags | FD_CLOEXEC) < 0 ||
+        fcntl(stderr_pipe[0], F_SETFD, err_fd_flags | FD_CLOEXEC) < 0 ||
+        fcntl(stderr_pipe[1], F_SETFD, err_write_fd_flags | FD_CLOEXEC) < 0 ||
+        posix_spawn_file_actions_init(&actions) != 0) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                     "unable to configure yt-dlp process pipes");
+        goto done;
+    }
+    actions_ready = true;
+    int spawn_error = posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
+    if (spawn_error == 0) spawn_error = posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
+    if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
+    if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
+    if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
+    if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
+    if (spawn_error != 0 || posix_spawnattr_init(&attributes) != 0) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                     "unable to configure yt-dlp process isolation");
+        goto done;
+    }
+    attributes_ready = true;
+    if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) != 0 ||
+        posix_spawnattr_setpgroup(&attributes, 0) != 0) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                     "unable to isolate yt-dlp process group");
+        goto done;
+    }
+    spawn_error = posix_spawnp(&child, arguments.items[0], &actions, &attributes,
+                               arguments.items, environ);
+    if (spawn_error != 0) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to start yt-dlp download process");
+        goto done;
+    }
+    close(stdout_pipe[1]);
+    stdout_pipe[1] = -1;
+    close(stderr_pipe[1]);
+    stderr_pipe[1] = -1;
+    stdout_open = true;
+    stderr_open = true;
+    next_heartbeat = monotonic_seconds() + 30.0;
+
+    while (!(child_done && !stdout_open && !stderr_open)) {
+        struct pollfd descriptors[2];
+        nfds_t descriptor_count = 0U;
+        if (stdout_open) {
+            descriptors[descriptor_count].fd = stdout_pipe[0];
+            descriptors[descriptor_count].events = POLLIN | POLLHUP;
+            descriptors[descriptor_count].revents = 0;
+            ++descriptor_count;
+        }
+        if (stderr_open) {
+            descriptors[descriptor_count].fd = stderr_pipe[0];
+            descriptors[descriptor_count].events = POLLIN | POLLHUP;
+            descriptors[descriptor_count].revents = 0;
+            ++descriptor_count;
+        }
+        int poll_status = poll(descriptors, descriptor_count, 500);
+        if (poll_status < 0 && errno != EINTR) {
+            vr_error_set(error, VR_ERROR_UNAVAILABLE, "yt-dlp output polling failed");
+            force_stop = true;
+            break;
+        }
+        for (nfds_t index = 0U; index < descriptor_count; ++index) {
+            if ((descriptors[index].revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
+            bool is_stdout = descriptors[index].fd == stdout_pipe[0];
+            for (;;) {
+                char bytes[4096];
+                ssize_t count = read(descriptors[index].fd, bytes, sizeof(bytes));
+                if (count < 0 && errno == EINTR) continue;
+                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                if (count < 0) {
+                    vr_error_set(error, VR_ERROR_UNAVAILABLE, "yt-dlp output read failed");
+                    force_stop = true;
+                    break;
+                }
+                if (count == 0) {
+                    if (is_stdout) {
+                        stdout_open = false;
+                        close(stdout_pipe[0]);
+                        stdout_pipe[0] = -1;
+                    } else {
+                        stderr_open = false;
+                        close(stderr_pipe[0]);
+                        stderr_pipe[0] = -1;
+                    }
+                    break;
+                }
+                if (!is_stdout) {
+                    download_diagnostic_append(&diagnostic, bytes, (size_t)count);
+                    continue;
+                }
+                for (ssize_t offset = 0; offset < count; ++offset) {
+                    if (bytes[offset] == '\n') {
+                        if (!download_attempt_record_line(database, lease, reporter,
+                                line, line_length, &progress_state, error)) {
+                            force_stop = true;
+                            break;
+                        }
+                        line_length = 0U;
+                    } else if (line_length < sizeof(line) - 1U) {
+                        line[line_length++] = bytes[offset];
+                    } else {
+                        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                                     "yt-dlp progress output line exceeds 8 KiB");
+                        force_stop = true;
+                        break;
+                    }
+                }
+                if (force_stop) break;
+            }
+            if (force_stop) break;
+        }
+        if (force_stop) break;
+        double now = monotonic_seconds();
+        if (now >= next_heartbeat) {
+            bool held = false;
+            unsigned int lease_seconds = config->job_lease_seconds;
+            if (lease_seconds < 30U) lease_seconds = 30U;
+            if (lease_seconds > 3600U) lease_seconds = 3600U;
+            if (!vr_download_lease_heartbeat(database, lease->job_id,
+                    lease->lease_token, lease_seconds, &held, error) || !held) {
+                if (error->code == VR_ERROR_NONE)
+                    vr_error_set(error, VR_ERROR_CONFLICT, "download lease lost");
+                force_stop = true;
+                break;
+            }
+            next_heartbeat = now + 30.0;
+        }
+        if (progress_state.saw_progress && !progress_state.transfer_finished) {
+            bool stalled = now - progress_state.last_useful >= 120.0;
+            bool slow = false;
+            if (progress_state.has_last_progress &&
+                progress_state.last_progress.has_total_bytes &&
+                now - progress_state.throughput_start >= 180.0) {
+                int64_t remaining = progress_state.last_progress.total_bytes -
+                                    progress_state.last_progress.downloaded_bytes;
+                double elapsed = now - progress_state.throughput_start;
+                double throughput = elapsed > 0.0
+                    ? (double)(progress_state.last_progress.downloaded_bytes -
+                               progress_state.throughput_bytes) / elapsed : 0.0;
+                slow = remaining > 1048576 && throughput < 32768.0;
+                progress_state.throughput_start = now;
+                progress_state.throughput_bytes =
+                    progress_state.last_progress.downloaded_bytes;
+            }
+            if (stalled || slow) {
+                *failure = VR_DOWNLOAD_FAILURE_STALLED;
+                force_stop = true;
+                break;
+            }
+        }
+        if (!child_done) {
+            pid_t waited = waitpid(child, &child_status, WNOHANG);
+            if (waited == child) {
+                child_done = true;
+                drain_deadline = monotonic_seconds() + 2.0;
+            }
+            else if (waited < 0 && errno != EINTR) {
+                vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to wait for yt-dlp");
+                force_stop = true;
+                break;
+            }
+        } else if (monotonic_seconds() >= drain_deadline) {
+            if (stdout_open) {
+                stdout_open = false;
+                close(stdout_pipe[0]);
+                stdout_pipe[0] = -1;
+            }
+            if (stderr_open) {
+                stderr_open = false;
+                close(stderr_pipe[0]);
+                stderr_pipe[0] = -1;
+            }
+        }
+    }
+    if (force_stop) {
+        if (child > 0) {
+            (void)kill(-child, SIGKILL);
+            (void)kill(child, SIGKILL);
+            while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+        }
+        goto done;
+    }
+    if (line_length > 0U && !download_attempt_record_line(database, lease,
+            reporter, line, line_length, &progress_state, error)) goto done;
+    if (child_status != 0 && !WIFEXITED(child_status)) {
+        *failure = VR_DOWNLOAD_FAILURE_OTHER;
+    } else if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        *failure = download_diagnostic_classify(&diagnostic);
+    } else {
+        if (progress_state.has_last_progress) {
+            bool recorded = false;
+            if (!vr_download_progress_record(database, lease->job_id,
+                    lease->lease_token, &progress_state.last_progress,
+                    &recorded, error)) goto done;
+            if (!recorded) {
+                vr_error_set(error, VR_ERROR_CONFLICT, "download lease lost");
+                goto done;
+            }
+        }
+        *failure = VR_DOWNLOAD_FAILURE_NONE;
+    }
+    succeeded = true;
+done:
+    if (child > 0 && !child_done && force_stop) {
+        (void)kill(-child, SIGKILL);
+        (void)kill(child, SIGKILL);
+        while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+    }
+    if (stdout_pipe[0] >= 0) close(stdout_pipe[0]);
+    if (stdout_pipe[1] >= 0) close(stdout_pipe[1]);
+    if (stderr_pipe[0] >= 0) close(stderr_pipe[0]);
+    if (stderr_pipe[1] >= 0) close(stderr_pipe[1]);
+    if (attributes_ready) posix_spawnattr_destroy(&attributes);
+    if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+    vr_download_progress_reporter_free(reporter);
+    source_args_clear(&arguments);
+    if (temporary_cookie_path != NULL) (void)unlink(temporary_cookie_path);
+    free(temporary_cookie_path);
+    free(cookie_path);
+    vr_secret_compat_free(cookies, cookies_length);
+    free(proxy);
+    if (succeeded) vr_error_clear(error);
+    return succeeded;
+}
+
 static bool run_ytdlp_resolver(const vr_config *config, const char *url,
                                const char *proxy, const char *cookie_path,
                                bool compatibility, char **output,

@@ -3,6 +3,7 @@
 
 #include "videoroll/config.h"
 #include "videoroll/db.h"
+#include "videoroll/download_runtime.h"
 
 #include <stddef.h>
 
@@ -48,5 +49,10 @@ bool vr_youtube_extract_metadata_json(vr_db_pool *database,
                                       const vr_config *config,
                                       const char *url, char **json,
                                       size_t *json_length, vr_error *error);
+bool vr_youtube_download_attempt(vr_db_pool *database, const vr_config *config,
+                                 const vr_download_job_lease *lease,
+                                 const char *url, const char *output_template,
+                                 vr_download_failure_kind *failure,
+                                 vr_error *error);
 
 #endif
