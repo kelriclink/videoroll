@@ -100,6 +100,15 @@ def post(base, task):
         return response.status, json.load(response)
 
 
+sql(
+    "INSERT INTO app_settings(key,value_json,version) VALUES"
+    "('workflow.global_pause','{\"paused\":false}'::jsonb,1),"
+    "('workflow.youtube_download_concurrency','{\"max_concurrent\":2}'::jsonb,1)"
+    " ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,"
+    "version=app_settings.version+1"
+)
+
+
 with socket.socket() as probe:
     probe.bind(("127.0.0.1", 0))
     port = probe.getsockname()[1]
@@ -111,6 +120,7 @@ environment.update({
     "VIDEOROLL_V2_BIND": f"127.0.0.1:{port}",
     "VIDEOROLL_V2_STORAGE_ROOT": str(storage_root),
     "VIDEOROLL_V2_YT_DLP": str(ROOT / "backend/c/tests/fake_yt_dlp.py"),
+    "VIDEOROLL_V2_FFPROBE": str(ROOT / "backend/c/tests/fake_ffprobe.py"),
     "VIDEOROLL_YT_META_CALL_LOG": str(log_path),
 })
 
@@ -140,6 +150,7 @@ executor_missing = seed()
 terminal = seed(status="published")
 python_owned = seed(owner="python")
 invalid_url = seed(url="https://example.com/not-a-youtube-video")
+download_failure = seed(url="https://www.youtube.com/watch?v=failfail001")
 
 api_log = storage_root / "api.log"
 api_log_stream = api_log.open("w", encoding="utf-8")
@@ -201,9 +212,39 @@ try:
     status, body = post(base, active)
     assert status == 409 and body["detail"]["code"] == \
         "YOUTUBE_DOWNLOAD_IN_PROGRESS", (status, body)
-    assert post(base, executor_missing) == (501, {
-        "detail": "C YouTube download executor is not migrated yet"
-    })
+    status, downloaded = post(base, executor_missing)
+    assert status == 200 and set(downloaded) == {
+        "metadata", "metadata_asset", "video_asset", "cover_asset"
+    }, (status, downloaded)
+    assert downloaded["cover_asset"] is None and downloaded["metadata"]["title"] == \
+        "Extracted 视频", downloaded
+    raw_key = downloaded["video_asset"]["storage_key"]
+    assert raw_key.startswith(f"v2/raw/{executor_missing}/") and \
+        (storage_root / raw_key).read_bytes() == b"downloaded-video-fixture", downloaded
+    settled = json.loads(sql(
+        "SELECT jsonb_build_object('task',t.status::text,'workflow',w.state,"
+        "'job',j.state,'attempts',j.attempts,'result',j.result)"
+        " FROM tasks t JOIN vr2_workflows w ON w.task_id=t.id"
+        " JOIN vr2_jobs j ON j.workflow_id=w.id WHERE t.id=" + lit(executor_missing)
+    ))
+    assert settled["task"] == "downloaded" and settled["workflow"] == "succeeded" \
+        and settled["job"] == "succeeded" and settled["attempts"] == 1, settled
+    assert settled["result"]["storage_key"] == raw_key, settled
+    status, downloaded_again = post(base, executor_missing)
+    assert status == 200 and downloaded_again["metadata_asset"]["id"] == \
+        downloaded["metadata_asset"]["id"], downloaded_again
+    status, failure = post(base, download_failure)
+    assert status == 502 and failure["detail"].startswith("youtube download failed: "), \
+        (status, failure)
+    failed_state = json.loads(sql(
+        "SELECT jsonb_build_object('task',t.status::text,'workflow',w.state,"
+        "'job',j.state,'has_lease',j.lease_token IS NOT NULL)"
+        " FROM tasks t JOIN vr2_workflows w ON w.task_id=t.id"
+        " JOIN vr2_jobs j ON j.workflow_id=w.id WHERE t.id=" + lit(download_failure)
+    ))
+    assert failed_state == {
+        "task": "failed", "workflow": "failed", "job": "failed", "has_lease": False
+    }, failed_state
     assert post(base, terminal)[0] == 409
     assert post(base, python_owned)[0] == 404
     assert post(base, str(uuid.uuid4())) == (404, {
@@ -213,9 +254,9 @@ try:
     assert status == 400 and body["detail"].startswith("invalid input: ") \
         and len(body["detail"]) > len("invalid input: "), (status, body)
 
-    # Two tasks each run metadata extraction once; repeat calls are cache hits.
-    assert len(log_path.read_text(encoding="utf-8").splitlines()) == 2
-    print("YouTube direct download cached response PASS")
+    # Two successful tasks each run metadata extraction once; repeat calls are cache hits.
+    assert len(log_path.read_text(encoding="utf-8").splitlines()) == 3
+    print("YouTube synchronous download and cached response PASS")
 except BaseException:
     api_log_stream.flush()
     print(api_log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
@@ -232,6 +273,9 @@ finally:
         sql(
             "DELETE FROM workflow_events WHERE workflow_id IN "
             "(SELECT id FROM vr2_workflows WHERE task_id=" + lit(task) + ");"
+            "UPDATE tasks SET download_stage_job_id=NULL WHERE id=" + lit(task) + "::uuid;"
+            "DELETE FROM storage_object_refs WHERE owner_type='workflow' AND owner_id IN "
+            "(SELECT id FROM vr2_workflows WHERE task_id=" + lit(task) + ");"
             "DELETE FROM storage_object_refs WHERE owner_type='task' AND owner_id=" + lit(task) + "::uuid;"
             "DELETE FROM operation_inbox WHERE task_id=" + lit(task) + ";"
             "DELETE FROM pipeline_runs WHERE task_id=" + lit(task) + ";"
@@ -240,4 +284,6 @@ finally:
         )
         sql("DELETE FROM storage_objects WHERE storage_key LIKE "
             + lit(f"v2/youtube-meta/{task}/%"))
+        sql("DELETE FROM storage_objects WHERE storage_key LIKE "
+            + lit(f"v2/raw/{task}/%"))
     shutil.rmtree(storage_root, ignore_errors=True)

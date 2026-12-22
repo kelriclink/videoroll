@@ -54,5 +54,10 @@ bool vr_youtube_download_attempt(vr_db_pool *database, const vr_config *config,
                                  const char *url, const char *output_template,
                                  vr_download_failure_kind *failure,
                                  vr_error *error);
+bool vr_youtube_download_run(vr_db_pool *database, const vr_config *config,
+                             const vr_download_job_lease *lease,
+                             const char *url, const char *directory_key,
+                             char **storage_key, uint64_t *size_bytes,
+                             int64_t *duration_ms, vr_error *error);
 
 #endif

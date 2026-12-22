@@ -3,6 +3,7 @@
 #include "videoroll/task_youtube_download.h"
 
 #include "videoroll/json.h"
+#include "videoroll/download_runtime.h"
 #include "videoroll/storage.h"
 #include "videoroll/youtube_meta.h"
 #include "videoroll/youtube_sources.h"
@@ -176,6 +177,427 @@ static int latest_asset_json(vr_db_pool *database, const char *task_id,
     (*asset_json)[length] = '\0';
     vr_db_result_free(result);
     return 1;
+}
+
+static bool transaction_changed_one(vr_db_transaction *transaction,
+                                    const char *statement, int count,
+                                    const char *const parameters[],
+                                    vr_error *error) {
+    vr_db_result *result = NULL;
+    unsigned long changed = 0UL;
+    if (!vr_db_transaction_query(transaction, statement, count, parameters,
+                                 &result, error)) return false;
+    bool okay = vr_db_result_affected_rows(result, &changed) && changed == 1UL;
+    vr_db_result_free(result);
+    if (!okay && error->code == VR_ERROR_NONE)
+        vr_error_set(error, VR_ERROR_CONFLICT, "download evidence changed");
+    return okay;
+}
+
+static bool manual_download_start(vr_db_pool *database, const char *task_id,
+                                  const char *source_url, char workflow_id[37],
+                                  char job_id[37], vr_error *error) {
+    static const char task_lock_sql[] =
+        "SELECT source_type::text,source_url,upper(status::text),COALESCE(runtime_owner,'')"
+        " FROM tasks WHERE id=$1::uuid FOR UPDATE";
+    static const char legacy_sql[] =
+        "SELECT status FROM operation_inbox WHERE operation_key=$1::text LIMIT 1";
+    static const char latest_job_sql[] =
+        "SELECT state FROM vr2_jobs WHERE task_id=$1::uuid AND stage='download'"
+        " ORDER BY generation DESC,created_at DESC LIMIT 1 FOR UPDATE";
+    static const char latest_workflow_sql[] =
+        "SELECT state FROM vr2_workflows WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1 FOR UPDATE";
+    static const char overrides[] =
+        "{\"manual_download_only\":true,\"legacy_auto_runtime_profile\":false,"
+        "\"auto_publish\":false,\"auto_publish_platforms\":[],\"auto_dub_p2\":false}";
+    static const char insert_sql[] =
+        "WITH previous AS (SELECT generation,configuration FROM vr2_workflows"
+        " WHERE task_id=$1::uuid ORDER BY generation DESC LIMIT 1),"
+        " base AS (SELECT COALESCE((SELECT generation FROM previous),0)+1 AS generation,"
+        " COALESCE((SELECT configuration FROM previous),'{}'::jsonb) AS configuration),"
+        " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+        " SELECT gen_random_uuid(),$1::uuid,generation,'running','download',"
+        " (configuration-ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
+        " 'p1_first','parallel_echo','parallel_youdub','post_publish_p2',"
+        " 'post_publish_auto_append']::text[])||$2::jsonb FROM base"
+        " RETURNING id,generation),"
+        " job AS (INSERT INTO operation_inbox(id,operation_key,status,request_json,workflow_id,"
+        " task_id,stage,generation,max_attempts,runtime_engine)"
+        " SELECT gen_random_uuid(),'vr2:'||id::text||':download:'||generation::text,"
+        " 'pending','{}'::jsonb,id,$1::uuid,'download',generation,1,'rust-v2' FROM workflow"
+        " RETURNING id,workflow_id),"
+        " task AS (UPDATE tasks SET status='created'::task_status,error_code=NULL,"
+        " error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
+        " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',"
+        " jsonb_build_object('generation',generation,'stage','download') FROM workflow)"
+        " SELECT w.id::text,j.id::text FROM workflow w JOIN job j ON j.workflow_id=w.id";
+    char operation_key[64];
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    bool okay = false;
+    if (database == NULL || task_id == NULL || source_url == NULL ||
+        workflow_id == NULL || job_id == NULL || error == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid manual download start");
+        return false;
+    }
+    if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
+    if (!vr_db_transaction_query(transaction, task_lock_sql, 1,
+            (const char *const[]){task_id}, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U || vr_db_result_columns(result) != 4U ||
+        vr_db_result_value(result, 0U, 0U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 0U, NULL), "youtube") != 0 ||
+        vr_db_result_value(result, 0U, 1U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 1U, NULL), source_url) != 0 ||
+        vr_db_result_value(result, 0U, 2U, NULL) == NULL ||
+        vr_db_result_value(result, 0U, 3U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 3U, NULL), "rust") != 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "YouTube task changed before download start");
+        goto done;
+    }
+    const char *task_status = vr_db_result_value(result, 0U, 2U, NULL);
+    if (strcmp(task_status, "PUBLISHED") == 0 ||
+        strcmp(task_status, "PUBLISHING") == 0 ||
+        strcmp(task_status, "CANCELED") == 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "terminal task cannot download media");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    (void)snprintf(operation_key, sizeof(operation_key), "youtube-download:%s", task_id);
+    if (!vr_db_transaction_query(transaction, legacy_sql, 1,
+            (const char *const[]){operation_key}, &result, error)) goto done;
+    if (vr_db_result_rows(result) == 1U) {
+        const char *legacy_status = vr_db_result_value(result, 0U, 0U, NULL);
+        if (legacy_status != NULL &&
+            (strcmp(legacy_status, "unknown") == 0 ||
+             strcmp(legacy_status, "pending") == 0 ||
+             strcmp(legacy_status, "processing") == 0)) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "legacy Python YouTube download still owns this operation");
+            goto done;
+        }
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, latest_job_sql, 1,
+            (const char *const[]){task_id}, &result, error)) goto done;
+    if (vr_db_result_rows(result) == 1U) {
+        const char *state = vr_db_result_value(result, 0U, 0U, NULL);
+        if (state == NULL || strcmp(state, "succeeded") == 0 ||
+            strcmp(state, "unknown") == 0 || strcmp(state, "pending") == 0 ||
+            strcmp(state, "running") == 0 || strcmp(state, "awaiting") == 0) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "YouTube download is already active or requires reconciliation");
+            goto done;
+        }
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, latest_workflow_sql, 1,
+            (const char *const[]){task_id}, &result, error)) goto done;
+    if (vr_db_result_rows(result) == 1U) {
+        const char *state = vr_db_result_value(result, 0U, 0U, NULL);
+        if (state == NULL || strcmp(state, "unknown") == 0 ||
+            strcmp(state, "running") == 0 || strcmp(state, "paused") == 0) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "another workflow is active or needs reconciliation");
+            goto done;
+        }
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, publication_fence_sql, 1,
+            (const char *const[]){task_id}, &result, error)) goto done;
+    const char *publication_blocked = vr_db_result_value(result, 0U, 0U, NULL);
+    if (publication_blocked == NULL ||
+        (strcmp(publication_blocked, "t") != 0 &&
+         strcmp(publication_blocked, "f") != 0)) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "publication fence lookup failed");
+        goto done;
+    }
+    if (strcmp(publication_blocked, "t") == 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "publication history blocks download restart");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, insert_sql, 2,
+            (const char *const[]){task_id, overrides}, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U || vr_db_result_columns(result) != 2U ||
+        vr_db_result_value(result, 0U, 0U, NULL) == NULL ||
+        vr_db_result_value(result, 0U, 1U, NULL) == NULL ||
+        strlen(vr_db_result_value(result, 0U, 0U, NULL)) != 36U ||
+        strlen(vr_db_result_value(result, 0U, 1U, NULL)) != 36U) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "manual download workflow was not persisted");
+        goto done;
+    }
+    (void)snprintf(workflow_id, 37U, "%s",
+                   vr_db_result_value(result, 0U, 0U, NULL));
+    (void)snprintf(job_id, 37U, "%s",
+                   vr_db_result_value(result, 0U, 1U, NULL));
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    okay = true;
+done:
+    vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    return okay;
+}
+
+static bool manual_download_settle(vr_db_pool *database,
+                                   const vr_download_job_lease *lease,
+                                   const char *storage_key, const char *sha256,
+                                   uint64_t size_bytes, int64_t duration_ms,
+                                   vr_error *error) {
+    static const char task_lock_sql[] =
+        "SELECT runtime_owner,status::text FROM tasks WHERE id=$1::uuid FOR UPDATE";
+    static const char workflow_lock_sql[] =
+        "SELECT state,current_stage,generation FROM vr2_workflows"
+        " WHERE id=$1::uuid AND task_id=$2::uuid FOR UPDATE";
+    static const char job_lock_sql[] =
+        "SELECT state,lease_token::text,COALESCE(lease_until>clock_timestamp(),false)"
+        " FROM vr2_jobs WHERE id=$1::uuid AND workflow_id=$2::uuid AND task_id=$3::uuid"
+        " AND stage='download' FOR UPDATE";
+    static const char object_sql[] =
+        "INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
+        " VALUES($1,$2,$3::bigint,'live',now()+interval '2 days')"
+        " ON CONFLICT(storage_key) DO UPDATE SET checksum_sha256=excluded.checksum_sha256,"
+        " size_bytes=excluded.size_bytes,state='live',updated_at=now(),"
+        " retain_until=GREATEST(storage_objects.retain_until,excluded.retain_until)"
+        " WHERE storage_objects.state<>'deleting'";
+    static const char ref_sql[] =
+        "INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role)"
+        " VALUES($1,'workflow',$2::uuid,'video_raw') ON CONFLICT DO NOTHING";
+    static const char asset_insert_sql[] =
+        "INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes,duration_ms)"
+        " SELECT gen_random_uuid(),$1::uuid,'video_raw'::asset_kind,$2,$3,$4::bigint,$5::bigint"
+        " WHERE NOT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid"
+        " AND kind='video_raw'::asset_kind AND storage_key=$2)";
+    static const char asset_update_sql[] =
+        "UPDATE assets SET duration_ms=$4::bigint WHERE task_id=$1::uuid"
+        " AND kind='video_raw'::asset_kind AND storage_key=$2"
+        " AND (sha256 IS NULL OR lower(sha256)=lower($3))"
+        " AND (size_bytes IS NULL OR size_bytes=$5::bigint)";
+    static const char task_update_sql[] =
+        "UPDATE tasks SET status='downloaded'::task_status,error_code=NULL,error_message=NULL,"
+        " updated_at=now() WHERE id=$1::uuid AND runtime_owner='rust'"
+        " AND status NOT IN ('canceled'::task_status,'published'::task_status,'publishing'::task_status)";
+    static const char job_update_sql[] =
+        "UPDATE vr2_jobs SET state='succeeded',result=$2::jsonb,last_error=NULL,"
+        " lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()"
+        " WHERE id=$1::uuid AND workflow_id=$3::uuid AND task_id=$4::uuid"
+        " AND state='running' AND lease_token=$5::uuid AND lease_until>clock_timestamp()";
+    static const char workflow_update_sql[] =
+        "UPDATE vr2_workflows SET state='succeeded',updated_at=now()"
+        " WHERE id=$1::uuid AND task_id=$2::uuid AND state='running'"
+        " AND current_stage='download' AND generation=(SELECT generation FROM vr2_jobs WHERE id=$3::uuid)";
+    static const char job_event_sql[] =
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.succeeded',"
+        " jsonb_build_object('stage','download','result',$3::jsonb))";
+    static const char workflow_event_sql[] =
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'workflow.succeeded','{}'::jsonb)";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    char size_text[32];
+    char duration_text[32];
+    char result_json[2048];
+    bool okay = false;
+    if (database == NULL || lease == NULL || storage_key == NULL || sha256 == NULL ||
+        error == NULL || size_bytes == 0U || size_bytes > (uint64_t)INT64_MAX ||
+        duration_ms <= 0) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid download settlement evidence");
+        return false;
+    }
+    (void)snprintf(size_text, sizeof(size_text), "%llu", (unsigned long long)size_bytes);
+    (void)snprintf(duration_text, sizeof(duration_text), "%lld", (long long)duration_ms);
+    (void)snprintf(result_json, sizeof(result_json),
+                   "{\"storage_key\":\"%s\",\"sha256\":\"%s\",\"size_bytes\":%s}",
+                   storage_key, sha256, size_text);
+    if (!vr_db_transaction_begin(database, &transaction, error) ||
+        !vr_db_transaction_query(transaction, task_lock_sql, 1,
+            (const char *const[]){lease->task_id}, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U ||
+        vr_db_result_value(result, 0U, 0U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 0U, NULL), "rust") != 0 ||
+        vr_db_result_value(result, 0U, 1U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 1U, NULL), "canceled") == 0 ||
+        strcmp(vr_db_result_value(result, 0U, 1U, NULL), "published") == 0 ||
+        strcmp(vr_db_result_value(result, 0U, 1U, NULL), "publishing") == 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "download task changed before settlement");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, workflow_lock_sql, 2,
+            (const char *const[]){lease->workflow_id, lease->task_id},
+            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U ||
+        vr_db_result_value(result, 0U, 0U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 0U, NULL), "running") != 0 ||
+        vr_db_result_value(result, 0U, 1U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 1U, NULL), "download") != 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "download workflow changed before settlement");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, job_lock_sql, 3,
+            (const char *const[]){lease->job_id, lease->workflow_id, lease->task_id},
+            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U ||
+        vr_db_result_value(result, 0U, 0U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 0U, NULL), "running") != 0 ||
+        vr_db_result_value(result, 0U, 1U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 1U, NULL), lease->lease_token) != 0 ||
+        vr_db_result_value(result, 0U, 2U, NULL) == NULL ||
+        (strcmp(vr_db_result_value(result, 0U, 2U, NULL), "t") != 0 &&
+         strcmp(vr_db_result_value(result, 0U, 2U, NULL), "true") != 0)) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "download lease lost before settlement");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!transaction_changed_one(transaction, object_sql, 3,
+            (const char *const[]){storage_key, sha256, size_text}, error) ||
+        !vr_db_transaction_query(transaction, ref_sql, 2,
+            (const char *const[]){storage_key, lease->workflow_id}, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, asset_insert_sql, 5,
+            (const char *const[]){lease->task_id, storage_key, sha256,
+                                  size_text, duration_text}, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!transaction_changed_one(transaction, asset_update_sql, 5,
+            (const char *const[]){lease->task_id, storage_key, sha256,
+                                  duration_text, size_text}, error) ||
+        !transaction_changed_one(transaction, task_update_sql, 1,
+            (const char *const[]){lease->task_id}, error) ||
+        !transaction_changed_one(transaction, job_update_sql, 5,
+            (const char *const[]){lease->job_id, result_json, lease->workflow_id,
+                                  lease->task_id, lease->lease_token}, error) ||
+        !transaction_changed_one(transaction, workflow_update_sql, 3,
+            (const char *const[]){lease->workflow_id, lease->task_id, lease->job_id}, error) ||
+        !transaction_changed_one(transaction, job_event_sql, 3,
+            (const char *const[]){lease->workflow_id, lease->job_id, result_json}, error) ||
+        !transaction_changed_one(transaction, workflow_event_sql, 2,
+            (const char *const[]){lease->workflow_id, lease->job_id}, error)) goto done;
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    okay = true;
+done:
+    vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    return okay;
+}
+
+static bool manual_download_fail(vr_db_pool *database,
+                                 const vr_download_job_lease *lease,
+                                 const char *message, vr_error *error) {
+    static const char lock_sql[] =
+        "SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))";
+    static const char task_lock_sql[] =
+        "SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust'"
+        " AND status<>'canceled'::task_status FOR UPDATE";
+    static const char workflow_lock_sql[] =
+        "SELECT id FROM vr2_workflows WHERE id=$1::uuid AND task_id=$2::uuid"
+        " AND state='running' AND current_stage='download' FOR UPDATE";
+    static const char job_lock_sql[] =
+        "SELECT state,lease_token::text,COALESCE(lease_until>clock_timestamp(),false)"
+        " FROM vr2_jobs WHERE id=$1::uuid AND workflow_id=$2::uuid AND task_id=$3::uuid"
+        " FOR UPDATE";
+    static const char job_update_sql[] =
+        "UPDATE vr2_jobs SET state='failed',last_error=left($1::text,2000),"
+        " lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()"
+        " WHERE id=$2::uuid AND state='running' AND lease_token=$3::uuid"
+        " AND lease_until>clock_timestamp()";
+    static const char workflow_update_sql[] =
+        "UPDATE vr2_workflows SET state='failed',last_error=left($1::text,2000),updated_at=now()"
+        " WHERE id=$2::uuid AND state='running' AND current_stage='download'";
+    static const char task_update_sql[] =
+        "UPDATE tasks SET status='failed'::task_status,error_code='V2_WORKFLOW_FAILED',"
+        " error_message=left($1::text,1000),updated_at=now() WHERE id=$2::uuid"
+        " AND status NOT IN ('published'::task_status,'canceled'::task_status)";
+    static const char event_sql[] =
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),workflow_id,id,'job.failed_attempt',"
+        " jsonb_build_object('stage','download','attempts',attempts,'state','failed',"
+        " 'auto_paused',false,'error',left($2::text,800)) FROM vr2_jobs WHERE id=$1::uuid";
+    vr_db_transaction *transaction = NULL;
+    vr_db_result *result = NULL;
+    bool okay = false;
+    if (database == NULL || lease == NULL || message == NULL || error == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid download failure evidence");
+        return false;
+    }
+    if (!vr_db_transaction_begin(database, &transaction, error) ||
+        !vr_db_transaction_query(transaction, lock_sql, 0, NULL, &result, error)) goto done;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, task_lock_sql, 1,
+            (const char *const[]){lease->task_id}, &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "stale download failure ignored");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, workflow_lock_sql, 2,
+            (const char *const[]){lease->workflow_id, lease->task_id},
+            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "stale download failure ignored");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, job_lock_sql, 3,
+            (const char *const[]){lease->job_id, lease->workflow_id, lease->task_id},
+            &result, error)) goto done;
+    if (vr_db_result_rows(result) != 1U ||
+        vr_db_result_value(result, 0U, 0U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 0U, NULL), "running") != 0 ||
+        vr_db_result_value(result, 0U, 1U, NULL) == NULL ||
+        strcmp(vr_db_result_value(result, 0U, 1U, NULL), lease->lease_token) != 0 ||
+        vr_db_result_value(result, 0U, 2U, NULL) == NULL ||
+        (strcmp(vr_db_result_value(result, 0U, 2U, NULL), "t") != 0 &&
+         strcmp(vr_db_result_value(result, 0U, 2U, NULL), "true") != 0)) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "stale download failure ignored");
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!transaction_changed_one(transaction, job_update_sql, 3,
+            (const char *const[]){message, lease->job_id, lease->lease_token}, error) ||
+        !transaction_changed_one(transaction, workflow_update_sql, 2,
+            (const char *const[]){message, lease->workflow_id}, error) ||
+        !transaction_changed_one(transaction, task_update_sql, 2,
+            (const char *const[]){message, lease->task_id}, error) ||
+        !transaction_changed_one(transaction, event_sql, 2,
+            (const char *const[]){lease->job_id, message}, error)) goto done;
+    if (!vr_db_transaction_commit(transaction, error)) {
+        transaction = NULL;
+        goto done;
+    }
+    transaction = NULL;
+    okay = true;
+done:
+    vr_db_result_free(result);
+    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    return okay;
 }
 
 int vr_task_youtube_download_json(vr_db_pool *database,
@@ -412,8 +834,136 @@ int vr_task_youtube_download_json(vr_db_pool *database,
                               "V2-owned task not found", json, error);
         goto done;
     }
-    status = direct_error(database, 501, "", "C YouTube download executor is not migrated yet",
-                          json, error);
+    char workflow_id[37];
+    char job_id[37];
+    if (!manual_download_start(database, task_id, source_url,
+                               workflow_id, job_id, error)) {
+        if (error->code == VR_ERROR_CONFLICT) {
+            status = direct_download_conflict(database,
+                "YOUTUBE_DOWNLOAD_IN_PROGRESS", error->message, json, error);
+        } else {
+            status = direct_error(database, 500, "", "internal server error",
+                                  json, error);
+        }
+        goto done;
+    }
+    vr_download_job_lease lease;
+    bool claimed = false;
+    unsigned int lease_seconds = config->job_lease_seconds;
+    if (lease_seconds < 30U) lease_seconds = 30U;
+    if (lease_seconds > 3600U) lease_seconds = 3600U;
+    if (!vr_download_claim_manual(database, task_id, workflow_id, lease_seconds,
+                                  &lease, &claimed, error)) {
+        status = direct_error(database, 500, "", "internal server error", json, error);
+        goto done;
+    }
+    if (!claimed) {
+        status = direct_download_conflict(database,
+            "YOUTUBE_DOWNLOAD_IN_PROGRESS",
+            "download admission is paused or concurrency is full", json, error);
+        goto done;
+    }
+    (void)job_id;
+    char directory_key[128];
+    int directory_length = snprintf(directory_key, sizeof(directory_key),
+                                    "v2/raw/%s/%s", task_id, workflow_id);
+    if (directory_length < 0 || (size_t)directory_length >= sizeof(directory_key)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "download storage path is too long");
+        status = direct_error(database, 502, "youtube download failed: ",
+                              error->message, json, error);
+        goto done;
+    }
+    char *download_key = NULL;
+    uint64_t download_size = 0U;
+    int64_t duration_ms = 0;
+    if (!vr_youtube_download_run(database, config, &lease, source_url,
+            directory_key, &download_key, &download_size, &duration_ms, error)) {
+        char failure_message[sizeof(error->message)];
+        (void)snprintf(failure_message, sizeof(failure_message), "%s",
+                       error->message[0] == '\0' ? "download did not complete" : error->message);
+        if (!manual_download_fail(database, &lease, failure_message, error) &&
+            error->code == VR_ERROR_CONFLICT) {
+            status = direct_download_conflict(database,
+                "YOUTUBE_DOWNLOAD_IN_PROGRESS", error->message, json, error);
+        } else {
+            status = direct_error(database, 502, "youtube download failed: ",
+                                  failure_message, json, error);
+        }
+        free(download_key);
+        goto done;
+    }
+    char download_sha[65];
+    uint64_t actual_size = 0U;
+    if (!vr_storage_file_sha256(config->storage_root, download_key,
+                                download_sha, &actual_size, error) ||
+        actual_size != download_size) {
+        if (error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_CONFLICT, "downloaded file size changed");
+        char failure_message[sizeof(error->message)];
+        (void)snprintf(failure_message, sizeof(failure_message), "%s", error->message);
+        if (!manual_download_fail(database, &lease, failure_message, error) &&
+            error->code == VR_ERROR_CONFLICT) {
+            status = direct_download_conflict(database,
+                "YOUTUBE_DOWNLOAD_IN_PROGRESS", error->message, json, error);
+        } else {
+            status = direct_error(database, 502, "youtube download failed: ",
+                                  failure_message, json, error);
+        }
+        free(download_key);
+        goto done;
+    }
+    vr_download_progress completed_progress = {0};
+    completed_progress.downloaded_bytes = (int64_t)actual_size;
+    completed_progress.total_bytes = (int64_t)actual_size;
+    completed_progress.has_total_bytes = true;
+    completed_progress.percent = 99;
+    bool progress_recorded = false;
+    bool lease_held = false;
+    if (!vr_download_progress_record(database, lease.job_id, lease.lease_token,
+            &completed_progress, &progress_recorded, error)) {
+        status = direct_error(database, 500, "", "internal server error", json, error);
+        free(download_key);
+        goto done;
+    }
+    if (!progress_recorded) {
+        vr_error_set(error, VR_ERROR_CONFLICT,
+                     "download lease lost while recording completion progress");
+        status = direct_download_conflict(database,
+            "YOUTUBE_DOWNLOAD_IN_PROGRESS", error->message, json, error);
+        free(download_key);
+        goto done;
+    }
+    bool heartbeat_ok = vr_download_lease_heartbeat(database, lease.job_id,
+        lease.lease_token, lease_seconds, &lease_held, error);
+    if (!heartbeat_ok) {
+        status = direct_error(database, 500, "", "internal server error", json, error);
+        free(download_key);
+        goto done;
+    }
+    if (!lease_held) {
+        if (error->code == VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_CONFLICT, "download lease lost before settlement");
+        status = direct_download_conflict(database,
+            "YOUTUBE_DOWNLOAD_IN_PROGRESS", error->message, json, error);
+        free(download_key);
+        goto done;
+    }
+    if (!manual_download_settle(database, &lease, download_key, download_sha,
+                                actual_size, duration_ms, error)) {
+        char failure_message[sizeof(error->message)];
+        (void)snprintf(failure_message, sizeof(failure_message), "%s", error->message);
+        if (error->code != VR_ERROR_CONFLICT)
+            (void)manual_download_fail(database, &lease, failure_message, error);
+        status = error->code == VR_ERROR_CONFLICT
+            ? direct_download_conflict(database, "YOUTUBE_DOWNLOAD_IN_PROGRESS",
+                                       failure_message, json, error)
+            : direct_error(database, 502, "youtube download failed: ",
+                           failure_message, json, error);
+        free(download_key);
+        goto done;
+    }
+    free(download_key);
+    status = vr_task_youtube_download_json(database, config, task_id, json, error);
 done:
     vr_db_result_free(row);
     free(source_url);

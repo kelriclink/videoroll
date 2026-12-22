@@ -51,8 +51,8 @@ static bool task_raw_key(const char *key, const char *task_id) {
 }
 
 /* The probe opens the same regular file descriptor instead of resolving the key again. */
-static bool probe_duration(const char *binary, int file, int64_t *milliseconds,
-                           vr_error *error) {
+bool vr_download_probe_duration(const char *binary, int file,
+                                int64_t *milliseconds, vr_error *error) {
     int output[2];
     if (pipe(output) != 0) goto unavailable;
 
@@ -236,7 +236,8 @@ bool vr_download_reuse(vr_db_pool *database, const vr_config *config,
         vr_error_set(error, VR_ERROR_CONFLICT, "registered source checksum or size mismatch");
         goto done;
     }
-    if (!probe_duration(config->ffprobe_binary, descriptor, &milliseconds, error)) goto done;
+    if (!vr_download_probe_duration(config->ffprobe_binary, descriptor,
+                                    &milliseconds, error)) goto done;
     (void)snprintf(duration_text, sizeof(duration_text), "%" PRId64, milliseconds);
 
     if (!vr_db_transaction_begin(database, &transaction, error)) goto done;

@@ -4,9 +4,11 @@
 
 #include "videoroll/crypto.h"
 #include "videoroll/curl_runtime.h"
+#include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
 #include "videoroll/secret_compat.h"
 #include "videoroll/settings_youtube.h"
+#include "videoroll/storage.h"
 
 #include <curl/curl.h>
 
@@ -653,7 +655,8 @@ fail:
 static bool append_extractor_group(const vr_json_document *document,
                                    const char *extractor, size_t extractor_length,
                                    vr_json_value options, bool has_options,
-                                   bool compatibility, vr_source_args *arguments,
+                                   bool compatibility, const char *fallback_clients,
+                                   vr_source_args *arguments,
                                    vr_error *error) {
     vr_source_buffer fields = {0};
     vr_source_buffer argument = {0};
@@ -663,7 +666,7 @@ static bool append_extractor_group(const vr_json_document *document,
                       memcmp(extractor, "youtube", strlen("youtube")) == 0;
     bool succeeded = false;
     if (!has_options || !vr_json_value_is_object(document, options)) {
-        if (!(compatibility && is_youtube)) {
+        if (!((compatibility || fallback_clients != NULL) && is_youtube)) {
             vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
                          "extractor arguments must be objects");
             goto done;
@@ -682,7 +685,8 @@ static bool append_extractor_group(const vr_json_document *document,
                              "extractor arguments must be objects");
                 goto done;
             }
-            if (compatibility && is_youtube && key_length == strlen("player_client") &&
+            if ((compatibility || fallback_clients != NULL) && is_youtube &&
+                key_length == strlen("player_client") &&
                 memcmp(key, "player_client", key_length) == 0) continue;
             if (!vr_json_value_is_array(document, list)) {
                 vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
@@ -713,6 +717,10 @@ static bool append_extractor_group(const vr_json_document *document,
         if (fields.length != 0U && !source_buffer_append_cstr(&fields, ";", error)) goto done;
         if (!source_buffer_append_cstr(&fields,
                                        "player_client=default,web_embedded", error)) goto done;
+    } else if (fallback_clients != NULL && is_youtube) {
+        if (fields.length != 0U && !source_buffer_append_cstr(&fields, ";", error)) goto done;
+        if (!source_buffer_append_cstr(&fields, "player_client=", error) ||
+            !source_buffer_append_cstr(&fields, fallback_clients, error)) goto done;
     }
     if (fields.length == 0U) {
         succeeded = true;
@@ -730,7 +738,8 @@ done:
     return succeeded;
 }
 
-static bool build_extractor_args(bool compatibility, vr_source_args *arguments,
+static bool build_extractor_args(bool compatibility, const char *fallback_clients,
+                                 vr_source_args *arguments,
                                  vr_error *error) {
     const char *raw = getenv("YOUTUBE_EXTRACTOR_ARGS_JSON");
     vr_json_document *document = NULL;
@@ -741,9 +750,10 @@ static bool build_extractor_args(bool compatibility, vr_source_args *arguments,
     bool youtube_found = false;
     bool succeeded = false;
     if (length == 0U) {
-        if (compatibility)
+        if (compatibility || fallback_clients != NULL)
             return append_extractor_group(NULL, "youtube", strlen("youtube"),
-                                          NULL, false, true, arguments, error);
+                                          NULL, false, compatibility, fallback_clients,
+                                          arguments, error);
         return true;
     }
     if (!vr_json_parse(raw, length, VR_YOUTUBE_SOURCES_JSON_LIMIT,
@@ -771,11 +781,14 @@ static bool build_extractor_args(bool compatibility, vr_source_args *arguments,
         if (is_youtube) youtube_found = true;
         if (!append_extractor_group(document, extractor, extractor_length,
                                     options, true, compatibility && is_youtube,
+                                    fallback_clients != NULL && is_youtube
+                                        ? fallback_clients : NULL,
                                     arguments, error)) goto done;
     }
-    if (compatibility && !youtube_found &&
+    if ((compatibility || fallback_clients != NULL) && !youtube_found &&
         !append_extractor_group(document, "youtube", strlen("youtube"),
-                                NULL, false, true, arguments, error)) goto done;
+                                NULL, false, compatibility, fallback_clients,
+                                arguments, error)) goto done;
     succeeded = true;
 done:
     vr_json_document_free(document);
@@ -1310,21 +1323,17 @@ static bool download_attempt_settings(vr_db_pool *database, bool *parallel,
 static bool download_attempt_build_args(
     vr_db_pool *database, const vr_config *config, const char *url,
     const char *output_template, const char *proxy, const char *cookie_path,
-    bool compatibility, vr_source_args *arguments, vr_error *error) {
+    bool compatibility, const char *fallback_clients, bool use_aria2,
+    vr_source_args *arguments, vr_error *error) {
     static const char progress_template[] =
         "download:vr2p\t%(progress.{downloaded_bytes,total_bytes,total_bytes_estimate,speed,eta,status,filename,tmpfilename})j\t%(info.format_id)j\t%(info.requested_downloads.:.{filesize,filesize_approx})j";
     static const char before_template[] =
         "before_dl:vr2total\t%(requested_formats.:.{format_id,filesize,filesize_approx,tbr})j\t%(duration)j";
-    static const char default_user_agent[] =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
-    const char *user_agent = getenv("YOUTUBE_USER_AGENT");
     bool parallel;
     uint64_t connections;
     char connection_text[16];
     const char *binary = config->download_binary == NULL
         ? "yt-dlp" : config->download_binary;
-    if (user_agent == NULL || user_agent[0] == '\0') user_agent = default_user_agent;
     if (!download_attempt_settings(database, &parallel, &connections, error)) return false;
     if (!source_args_add_cstr(arguments, binary, error) ||
         !source_args_add_cstr(arguments, "--ignore-config", error) ||
@@ -1346,8 +1355,19 @@ static bool download_attempt_build_args(
                        (unsigned long long)connections);
         if (!source_args_add_cstr(arguments, "--concurrent-fragments", error) ||
             !source_args_add_cstr(arguments, connection_text, error)) return false;
+        if (use_aria2) {
+            char downloader_args[96];
+            (void)snprintf(downloader_args, sizeof(downloader_args),
+                           "aria2c:-c -x %llu -s %llu -k 8M",
+                           (unsigned long long)connections,
+                           (unsigned long long)connections);
+            if (!source_args_add_cstr(arguments, "--downloader", error) ||
+                !source_args_add_cstr(arguments, "http,https:aria2c", error) ||
+                !source_args_add_cstr(arguments, "--downloader-args", error) ||
+                !source_args_add_cstr(arguments, downloader_args, error)) return false;
+        }
     }
-    if (!build_extractor_args(compatibility, arguments, error)) return false;
+    if (!build_extractor_args(compatibility, fallback_clients, arguments, error)) return false;
     if (proxy != NULL && proxy[0] != '\0' &&
         (!source_args_add_cstr(arguments, "--proxy", error) ||
          !source_args_add_cstr(arguments, proxy, error))) return false;
@@ -1363,11 +1383,11 @@ static bool download_attempt_build_args(
            source_args_add_cstr(arguments, url, error);
 }
 
-bool vr_youtube_download_attempt(vr_db_pool *database, const vr_config *config,
-                                 const vr_download_job_lease *lease,
-                                 const char *url, const char *output_template,
-                                 vr_download_failure_kind *failure,
-                                 vr_error *error) {
+static bool youtube_download_attempt_internal(
+    vr_db_pool *database, const vr_config *config,
+    const vr_download_job_lease *lease, const char *url,
+    const char *output_template, const char *fallback_clients,
+    bool use_aria2, vr_download_failure_kind *failure, vr_error *error) {
     int stdout_pipe[2] = {-1, -1};
     int stderr_pipe[2] = {-1, -1};
     pid_t child = -1;
@@ -1413,7 +1433,8 @@ bool vr_youtube_download_attempt(vr_db_pool *database, const vr_config *config,
         !resolver_cookie_path(config, cookies_enabled, cookies, cookies_length,
             &cookie_path, &temporary_cookie_path, error) ||
         !download_attempt_build_args(database, config, url, output_template,
-            proxy, cookie_path, compatibility, &arguments, error) ||
+            proxy, cookie_path, compatibility, fallback_clients, use_aria2,
+            &arguments, error) ||
         !vr_download_progress_reporter_create(&reporter, error)) goto done;
     (void)proxy_length;
     if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0) {
@@ -1660,6 +1681,378 @@ done:
     return succeeded;
 }
 
+bool vr_youtube_download_attempt(vr_db_pool *database, const vr_config *config,
+                                 const vr_download_job_lease *lease,
+                                 const char *url, const char *output_template,
+                                 vr_download_failure_kind *failure,
+                                 vr_error *error) {
+    return youtube_download_attempt_internal(database, config, lease, url,
+        output_template, NULL, false, failure, error);
+}
+
+typedef enum {
+    DOWNLOAD_BACKEND_PARALLEL,
+    DOWNLOAD_BACKEND_NATIVE,
+    DOWNLOAD_BACKEND_TV_ANDROID_WEB,
+    DOWNLOAD_BACKEND_ANDROID_WEB
+} vr_download_backend;
+
+static const char *download_backend_directory(vr_download_backend backend) {
+    switch (backend) {
+        case DOWNLOAD_BACKEND_PARALLEL: return "parallel";
+        case DOWNLOAD_BACKEND_NATIVE: return "native";
+        case DOWNLOAD_BACKEND_TV_ANDROID_WEB: return "native-tv-android-web";
+        case DOWNLOAD_BACKEND_ANDROID_WEB: return "native-android-web";
+    }
+    return "native";
+}
+
+static const char *download_failure_label(vr_download_failure_kind failure) {
+    switch (failure) {
+        case VR_DOWNLOAD_FAILURE_FORMAT_UNAVAILABLE: return "requested format is not available";
+        case VR_DOWNLOAD_FAILURE_MEMBERS_ONLY: return "YouTube members-only content requires channel membership";
+        case VR_DOWNLOAD_FAILURE_VERIFICATION: return "authentication or bot verification required";
+        case VR_DOWNLOAD_FAILURE_RATE_LIMITED: return "upstream rate limited";
+        case VR_DOWNLOAD_FAILURE_NETWORK: return "network or incomplete transfer";
+        case VR_DOWNLOAD_FAILURE_STALLED: return "download transfer stalled or persistently slow";
+        case VR_DOWNLOAD_FAILURE_DISK: return "local storage write failed";
+        case VR_DOWNLOAD_FAILURE_OTHER: return "unclassified extractor failure";
+        case VR_DOWNLOAD_FAILURE_NONE: return "download completed";
+    }
+    return "unclassified extractor failure";
+}
+
+static bool downloader_command_succeeds(const char *binary, double timeout_seconds) {
+    vr_source_args arguments = {0};
+    vr_error local_error;
+    char *output = NULL;
+    size_t output_length = 0U;
+    int exit_code = -1;
+    bool succeeded = false;
+    if (binary == NULL || binary[0] == '\0') return false;
+    if (!source_args_add_cstr(&arguments, binary, &local_error) ||
+        !source_args_add_cstr(&arguments, "--version", &local_error)) goto done;
+    if (run_source_process(&arguments, 4096U, timeout_seconds,
+            "downloader version check timed out", VR_ERROR_UNAVAILABLE,
+            "downloader version check failed", &output, &output_length,
+            &exit_code, &local_error)) succeeded = exit_code == 0;
+done:
+    free(output);
+    source_args_clear(&arguments);
+    return succeeded;
+}
+
+static bool yt_dlp_supports_aria2(const char *binary) {
+    vr_source_args arguments = {0};
+    vr_error local_error;
+    char *output = NULL;
+    size_t output_length = 0U;
+    int exit_code = -1;
+    unsigned int year = 0U;
+    unsigned int month = 0U;
+    unsigned int day = 0U;
+    char extra = '\0';
+    bool supported = false;
+    if (binary == NULL || binary[0] == '\0' ||
+        !source_args_add_cstr(&arguments, binary, &local_error) ||
+        !source_args_add_cstr(&arguments, "--version", &local_error)) goto done;
+    if (!run_source_process(&arguments, 4096U, 6.0,
+            "yt-dlp version check timed out", VR_ERROR_UNAVAILABLE,
+            "yt-dlp version check failed", &output, &output_length,
+            &exit_code, &local_error) || exit_code != 0 || output_length == 0U) goto done;
+    if (sscanf(output, "%u.%u.%u%c", &year, &month, &day, &extra) >= 3 &&
+        year <= UINT16_MAX && month <= UINT16_MAX && day <= UINT16_MAX &&
+        (extra == '\0' || extra == '.' || extra == '\n' || extra == '\r' ||
+         extra == ' ' || extra == '\t')) {
+        supported = year > 2026U ||
+            (year == 2026U && (month > 6U || (month == 6U && day >= 9U)));
+    }
+done:
+    free(output);
+    source_args_clear(&arguments);
+    return supported;
+}
+
+static bool proxy_is_socks(const char *proxy) {
+    if (proxy == NULL) return false;
+    return strncasecmp(proxy, "socks5:", 7U) == 0 ||
+        strncasecmp(proxy, "socks5h:", 8U) == 0 ||
+        strncasecmp(proxy, "socks4:", 7U) == 0 ||
+        strncasecmp(proxy, "socks4a:", 8U) == 0;
+}
+
+static bool completed_source_find(const vr_config *config,
+                                  const char *backend_key, bool *found,
+                                  char **storage_key, uint64_t *size_bytes,
+                                  int64_t *duration_ms, vr_error *error) {
+    static const char *const extensions[] = {"mp4", "mkv", "webm", "mov"};
+    bool okay = false;
+    *found = false;
+    *storage_key = NULL;
+    *size_bytes = 0U;
+    *duration_ms = 0;
+    for (size_t index = 0U; index < sizeof(extensions) / sizeof(extensions[0]); ++index) {
+        char candidate[1025];
+        int written = snprintf(candidate, sizeof(candidate), "%s/source.%s",
+                               backend_key, extensions[index]);
+        uint64_t opened_size = 0U;
+        int descriptor;
+        int64_t probed_duration = 0;
+        if (written < 0 || (size_t)written >= sizeof(candidate)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "download storage path is too long");
+            goto done;
+        }
+        descriptor = vr_storage_open_file(config->storage_root, candidate,
+                                          &opened_size, error);
+        if (descriptor < 0) {
+            if (error->code == VR_ERROR_NOT_FOUND) {
+                vr_error_clear(error);
+                continue;
+            }
+            goto done;
+        }
+        if (opened_size == 0U) {
+            (void)close(descriptor);
+            continue;
+        }
+        if (!vr_download_probe_duration(config->ffprobe_binary, descriptor,
+                                        &probed_duration, error)) {
+            (void)close(descriptor);
+            /* Rust treats unprobeable/partial files as unfinished candidates. */
+            vr_error_clear(error);
+            continue;
+        }
+        (void)close(descriptor);
+        if (*found) {
+            vr_error_set(error, VR_ERROR_CONFLICT,
+                         "multiple completed source formats require reconciliation");
+            goto done;
+        }
+        *storage_key = strdup(candidate);
+        if (*storage_key == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "unable to copy completed download path");
+            goto done;
+        }
+        *found = true;
+        *size_bytes = opened_size;
+        *duration_ms = probed_duration;
+    }
+    okay = true;
+done:
+    if (!okay) {
+        free(*storage_key);
+        *storage_key = NULL;
+        *found = false;
+        *size_bytes = 0U;
+        *duration_ms = 0;
+    }
+    return okay;
+}
+
+static bool download_backend_fallback(vr_download_backend current,
+                                      vr_download_failure_kind failure,
+                                      bool compatibility,
+                                      vr_download_backend *next) {
+    if (current == DOWNLOAD_BACKEND_PARALLEL &&
+        failure != VR_DOWNLOAD_FAILURE_DISK &&
+        failure != VR_DOWNLOAD_FAILURE_MEMBERS_ONLY &&
+        failure != VR_DOWNLOAD_FAILURE_VERIFICATION &&
+        failure != VR_DOWNLOAD_FAILURE_RATE_LIMITED) {
+        *next = DOWNLOAD_BACKEND_NATIVE;
+        return true;
+    }
+    if (!compatibility && failure == VR_DOWNLOAD_FAILURE_FORMAT_UNAVAILABLE &&
+        current == DOWNLOAD_BACKEND_NATIVE) {
+        *next = DOWNLOAD_BACKEND_TV_ANDROID_WEB;
+        return true;
+    }
+    if (!compatibility && failure == VR_DOWNLOAD_FAILURE_FORMAT_UNAVAILABLE &&
+        current == DOWNLOAD_BACKEND_TV_ANDROID_WEB) {
+        *next = DOWNLOAD_BACKEND_ANDROID_WEB;
+        return true;
+    }
+    return false;
+}
+
+bool vr_youtube_download_run(vr_db_pool *database, const vr_config *config,
+                             const vr_download_job_lease *lease,
+                             const char *url, const char *directory_key,
+                             char **storage_key, uint64_t *size_bytes,
+                             int64_t *duration_ms, vr_error *error) {
+    static const char *const backend_names[] = {
+        "parallel", "native", "native-tv-android-web", "native-android-web"
+    };
+    char *cookies = NULL;
+    size_t cookies_length = 0U;
+    char *proxy = NULL;
+    size_t proxy_length = 0U;
+    bool cookies_enabled = false;
+    bool compatibility = false;
+    bool parallel_enabled = true;
+    uint64_t connections = 8U;
+    bool use_aria2 = false;
+    char *recovered_key = NULL;
+    uint64_t recovered_size = 0U;
+    int64_t recovered_duration = 0;
+    bool recovered = false;
+    bool succeeded = false;
+    vr_download_backend backend = DOWNLOAD_BACKEND_NATIVE;
+    bool retried_stall = false;
+
+    if (storage_key != NULL) *storage_key = NULL;
+    if (size_bytes != NULL) *size_bytes = 0U;
+    if (duration_ms != NULL) *duration_ms = 0;
+    if (database == NULL || config == NULL || lease == NULL || url == NULL ||
+        directory_key == NULL || storage_key == NULL || size_bytes == NULL ||
+        duration_ms == NULL || error == NULL ||
+        !vr_storage_key_valid(directory_key, strlen(directory_key))) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "YouTube download run arguments are incomplete");
+        return false;
+    }
+    vr_error_clear(error);
+    if (!download_attempt_settings(database, &parallel_enabled,
+                                   &connections, error) ||
+        !vr_settings_youtube_runtime_input_json(config, database,
+            &cookies, &cookies_length, &proxy, &proxy_length,
+            &cookies_enabled, &compatibility, error)) goto done;
+    vr_secret_compat_free(cookies, cookies_length);
+    cookies = NULL;
+    cookies_length = 0U;
+    (void)proxy_length;
+    if (parallel_enabled && !proxy_is_socks(proxy) &&
+        yt_dlp_supports_aria2(config->download_binary) &&
+        downloader_command_succeeds("aria2c", 4.0)) {
+        use_aria2 = true;
+        backend = DOWNLOAD_BACKEND_PARALLEL;
+    }
+    for (size_t index = 0U;
+         index < sizeof(backend_names) / sizeof(backend_names[0]); ++index) {
+        char backend_key[1025];
+        int written = snprintf(backend_key, sizeof(backend_key), "%s/%s",
+                               directory_key, backend_names[index]);
+        bool found = false;
+        char *candidate_key = NULL;
+        uint64_t candidate_size = 0U;
+        int64_t candidate_duration = 0;
+        if (written < 0 || (size_t)written >= sizeof(backend_key)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "download storage path is too long");
+            goto done;
+        }
+        if (!completed_source_find(config, backend_key, &found, &candidate_key,
+                &candidate_size, &candidate_duration, error)) goto done;
+        if (found) {
+            if (recovered) {
+                free(candidate_key);
+                vr_error_set(error, VR_ERROR_CONFLICT,
+                             "multiple completed backend outputs require reconciliation");
+                goto done;
+            }
+            recovered = true;
+            recovered_key = candidate_key;
+            recovered_size = candidate_size;
+            recovered_duration = candidate_duration;
+        }
+    }
+    if (recovered) {
+        *storage_key = recovered_key;
+        recovered_key = NULL;
+        *size_bytes = recovered_size;
+        *duration_ms = recovered_duration;
+        succeeded = true;
+        goto done;
+    }
+
+    for (;;) {
+        const char *backend_name = download_backend_directory(backend);
+        char backend_key[1025];
+        char *output_template = NULL;
+        int written = snprintf(backend_key, sizeof(backend_key), "%s/%s",
+                               directory_key, backend_name);
+        if (written < 0 || (size_t)written >= sizeof(backend_key)) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "download storage path is too long");
+            goto done;
+        }
+        if (!vr_storage_create_directories(config->storage_root, backend_key,
+                                           0700U, error)) goto done;
+        bool found = false;
+        if (!completed_source_find(config, backend_key, &found, storage_key,
+                size_bytes, duration_ms, error)) goto done;
+        if (found) {
+            succeeded = true;
+            goto done;
+        }
+        size_t template_length = strlen(config->storage_root) + strlen(backend_key) + 32U;
+        output_template = malloc(template_length);
+        if (output_template == NULL) {
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                         "unable to allocate download output path");
+            goto done;
+        }
+        written = snprintf(output_template, template_length,
+                           "%s/%s/source.%%(ext)s", config->storage_root,
+                           backend_key);
+        if (written < 0 || (size_t)written >= template_length) {
+            free(output_template);
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                         "download output path is too long");
+            goto done;
+        }
+        const char *fallback_clients = backend == DOWNLOAD_BACKEND_TV_ANDROID_WEB
+            ? "tv,android_sdkless,web"
+            : backend == DOWNLOAD_BACKEND_ANDROID_WEB ? "android,web" : NULL;
+        vr_download_failure_kind failure = VR_DOWNLOAD_FAILURE_NONE;
+        bool attempted = youtube_download_attempt_internal(database, config, lease,
+            url, output_template, fallback_clients,
+            use_aria2 && backend == DOWNLOAD_BACKEND_PARALLEL,
+            &failure, error);
+        free(output_template);
+        if (!attempted) goto done;
+        if (failure == VR_DOWNLOAD_FAILURE_NONE) {
+            if (!completed_source_find(config, backend_key, &found, storage_key,
+                    size_bytes, duration_ms, error)) goto done;
+            if (!found) {
+                vr_error_set(error, VR_ERROR_UNAVAILABLE,
+                             "yt-dlp returned no valid completed media");
+                goto done;
+            }
+            succeeded = true;
+            goto done;
+        }
+        if (failure == VR_DOWNLOAD_FAILURE_STALLED && !retried_stall) {
+            retried_stall = true;
+            continue;
+        }
+        vr_download_backend next;
+        if (download_backend_fallback(backend, failure, compatibility, &next)) {
+            vr_download_progress reset = {0};
+            bool recorded = false;
+            if (!vr_download_progress_record(database, lease->job_id,
+                    lease->lease_token, &reset, &recorded, error)) goto done;
+            if (!recorded) {
+                vr_error_set(error, VR_ERROR_CONFLICT, "download lease lost");
+                goto done;
+            }
+            backend = next;
+            retried_stall = false;
+            continue;
+        }
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "yt-dlp %s: %s",
+                     backend_name, download_failure_label(failure));
+        goto done;
+    }
+done:
+    free(recovered_key);
+    vr_secret_compat_free(cookies, cookies_length);
+    free(proxy);
+    if (succeeded) vr_error_clear(error);
+    return succeeded;
+}
+
 static bool run_ytdlp_resolver(const vr_config *config, const char *url,
                                const char *proxy, const char *cookie_path,
                                bool compatibility, char **output,
@@ -1684,7 +2077,7 @@ static bool run_ytdlp_resolver(const vr_config *config, const char *url,
         (!source_args_add_cstr(&arguments, "--cookies", error) ||
          !source_args_add_cstr(&arguments, cookie_path, error))) goto done;
     if (!add_transport_args(&arguments, error) ||
-        !build_extractor_args(compatibility, &arguments, error) ||
+        !build_extractor_args(compatibility, NULL, &arguments, error) ||
         !source_args_add_cstr(&arguments, "--", error) ||
         !source_args_add_cstr(&arguments, url, error)) goto done;
     if (!run_source_process(&arguments, VR_YOUTUBE_RESOLVER_OUTPUT_LIMIT,
@@ -1766,7 +2159,7 @@ bool vr_youtube_extract_metadata_json(vr_db_pool *database,
                      source_args_add_cstr(&arguments, cookie_path, error);
     if (args_ready)
         args_ready = add_transport_args(&arguments, error) &&
-                     build_extractor_args(compatibility, &arguments, error) &&
+                     build_extractor_args(compatibility, NULL, &arguments, error) &&
                      source_args_add_cstr(&arguments, "--", error) &&
                      source_args_add_cstr(&arguments, url, error);
     if (!args_ready ||
@@ -2177,7 +2570,7 @@ static bool scan_run_flat_feed(const vr_config *config, const char *url,
         (!source_args_add_cstr(&arguments, "--cookies", error) ||
          !source_args_add_cstr(&arguments, cookie_path, error))) goto done;
     if (!add_transport_args(&arguments, error) ||
-        !build_extractor_args(compatibility, &arguments, error) ||
+        !build_extractor_args(compatibility, NULL, &arguments, error) ||
         !source_args_add_cstr(&arguments, "--", error) ||
         !source_args_add_cstr(&arguments, url, error) ||
         !run_source_process(&arguments, VR_YOUTUBE_SCAN_OUTPUT_LIMIT,

@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Offline yt-dlp stand-in for the C streaming attempt test."""
 
-import pathlib
-import os
 import json
+import os
+import pathlib
 import sys
 
 
 args = sys.argv[1:]
 log = os.environ.get("VIDEOROLL_FAKE_YTDLP_ARGS")
 if log:
-    pathlib.Path(log).write_text(json.dumps(args), encoding="utf-8")
+    with pathlib.Path(log).open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(args) + "\n")
+if args == ["--version"]:
+    print("2025.06.09")
+    raise SystemExit(0)
 required = ("--ignore-config", "--no-playlist", "--continue", "--no-overwrites",
             "--newline", "--progress-template", "--concurrent-fragments",
             "--write-info-json", "--merge-output-format")
@@ -28,6 +32,17 @@ if args[args.index("--concurrent-fragments") + 1] != "8":
 output = args[args.index("-o") + 1].replace("%(ext)s", "mp4")
 path = pathlib.Path(output)
 path.parent.mkdir(parents=True, exist_ok=True)
+if "/native/source.mp4" in output and "--extractor-args" not in args:
+    path.with_name("source.mp4.part").write_bytes(b"resumable-native-partial")
+    print("ERROR: requested format is not available", file=sys.stderr)
+    raise SystemExit(1)
+if "/native-tv-android-web/source.mp4" in output and "--extractor-args" not in args:
+    print("missing player-client fallback", file=sys.stderr)
+    raise SystemExit(2)
+if "--extractor-args" in args and args[args.index("--extractor-args") + 1] != \
+        "youtube:player_client=tv,android_sdkless,web":
+    print("unexpected player-client fallback", file=sys.stderr)
+    raise SystemExit(2)
 path.write_bytes(b"offline-video-fixture")
 print('vr2total\t[{"format_id":"18","filesize":4096}]\t60')
 print('[download] vr2p\t{"status":"downloading","downloaded_bytes":2048,'

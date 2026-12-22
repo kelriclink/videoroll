@@ -18,10 +18,13 @@ DATABASE_URL = os.environ.get(
     "DATABASE_URL", "postgresql://postgres@127.0.0.1:55432/postgres"
 )
 FAKE = ROOT / "backend/c/tests/fake_download_ytdlp.py"
+FAKE_FFPROBE = ROOT / "backend/c/tests/fake_ffprobe.py"
 parsed = urlparse(DATABASE_URL)
 database = parsed.path.lstrip("/")
 assert parsed.hostname in ("127.0.0.1", "localhost") and parsed.port == 55432
-assert database and BINARY.is_file() and FAKE.is_file(), (DATABASE_URL, BINARY, FAKE)
+assert database and BINARY.is_file() and FAKE.is_file() and FAKE_FFPROBE.is_file(), (
+    DATABASE_URL, BINARY, FAKE, FAKE_FFPROBE
+)
 
 
 def sql(statement):
@@ -39,9 +42,8 @@ task, workflow, job = (str(uuid.uuid4()) for _ in range(3))
 with tempfile.TemporaryDirectory(prefix="videoroll-download-attempt-") as temp:
     root = Path(temp)
     storage = root / "storage"
-    output_dir = storage / "v2" / "raw" / task / "native"
-    output_dir.mkdir(parents=True)
-    output_template = str(output_dir / "source.%(ext)s")
+    storage.mkdir()
+    directory_key = f"v2/raw/{task}/{workflow}"
     try:
         sql(
             "INSERT INTO app_settings(key,value_json,version) VALUES"
@@ -62,24 +64,34 @@ with tempfile.TemporaryDirectory(prefix="videoroll-download-attempt-") as temp:
             "workflow_id,task_id,stage,generation,attempt_count,max_attempts) VALUES("
             + lit(job) + "," + lit("download-attempt-test:" + job)
             + ",'rust-v2','pending','{}'::jsonb," + lit(workflow) + "," + lit(task)
-            + ",'download',1,0,4)"
+            + ",'download',1,0,1)"
         )
         env = os.environ.copy()
         env["VIDEOROLL_V2_YT_DLP"] = str(FAKE)
         env["VIDEOROLL_V2_STORAGE_ROOT"] = str(storage)
-        args_log = root / "yt-dlp-args.json"
+        env["VIDEOROLL_V2_FFPROBE"] = str(FAKE_FFPROBE)
+        args_log = root / "yt-dlp-args.jsonl"
         env["VIDEOROLL_FAKE_YTDLP_ARGS"] = str(args_log)
         result = subprocess.run([
-            str(BINARY), "attempt", DATABASE_URL, task, workflow,
-            "https://youtu.be/0123456789A", output_template,
+            str(BINARY), "run", DATABASE_URL, task, workflow,
+            "https://youtu.be/0123456789A", directory_key,
         ], env=env, capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stderr
         receipt = json.loads(result.stdout)
-        assert receipt == {"claimed": True, "failure": 0}, (
-            receipt, args_log.read_text() if args_log.exists() else "yt-dlp was not started"
-        )
-        output = output_dir / "source.mp4"
+        expected_key = f"{directory_key}/native-tv-android-web/source.mp4"
+        assert receipt == {
+            "claimed": True, "storage_key": expected_key,
+            "size_bytes": len(b"offline-video-fixture"), "duration_ms": 61500,
+        }, receipt
+        output = storage / expected_key
         assert output.read_bytes() == b"offline-video-fixture"
+        logged_args = [json.loads(line) for line in args_log.read_text().splitlines()]
+        attempts = [args for args in logged_args if "-o" in args]
+        assert len(attempts) == 2, logged_args
+        assert "/native/source.%(ext)s" in attempts[0][attempts[0].index("-o") + 1]
+        assert "/native-tv-android-web/source.%(ext)s" in attempts[1][attempts[1].index("-o") + 1]
+        assert attempts[1][attempts[1].index("--extractor-args") + 1] == \
+            "youtube:player_client=tv,android_sdkless,web"
         progress = json.loads(sql(
             "SELECT jsonb_build_object('job',download_stage_job_id::text,"
             "'bytes',download_stage_bytes,'total',download_stage_total_bytes,"
@@ -91,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix="videoroll-download-attempt-") as temp:
             "'has_lease',lease_token IS NOT NULL) FROM operation_inbox WHERE id=" + lit(job)
         ))
         assert state == {"status": "running", "attempts": 1, "has_lease": True}, state
-        print("C yt-dlp streaming attempt and progress lease PASS")
+        print("C yt-dlp fallback, completed-file probe and progress lease PASS")
     finally:
         sql(
             "DELETE FROM workflow_events WHERE workflow_id IN "

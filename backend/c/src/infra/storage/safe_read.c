@@ -176,6 +176,63 @@ int vr_storage_open_file(const char *storage_root, const char *storage_key,
     return descriptor;
 }
 
+bool vr_storage_create_directories(const char *storage_root, const char *storage_key,
+                                   unsigned int mode, vr_error *error) {
+    char path[VR_STORAGE_KEY_LIMIT + 1U];
+    size_t key_length;
+    size_t cursor = 0U;
+    int directory;
+    if (storage_root == NULL || storage_root[0] == '\0' || storage_key == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid storage directory arguments");
+        return false;
+    }
+    key_length = strlen(storage_key);
+    if (!vr_storage_key_valid(storage_key, key_length)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
+        return false;
+    }
+    memcpy(path, storage_key, key_length + 1U);
+    directory = open(storage_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "storage root is unavailable");
+        return false;
+    }
+    while (cursor < key_length) {
+        size_t end = cursor;
+        int next;
+        while (end < key_length && path[end] != '/') ++end;
+        path[end] = '\0';
+        if (mkdirat(directory, path + cursor, (mode_t)(mode & 0777U)) != 0 &&
+            errno != EEXIST) {
+            const int cause = errno;
+            (void)close(directory);
+            vr_error_set(error, cause == EACCES || cause == EROFS
+                         ? VR_ERROR_UNAVAILABLE : VR_ERROR_INTERNAL,
+                         "storage directory could not be created");
+            return false;
+        }
+        next = openat(directory, path + cursor,
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (next < 0) {
+            const int cause = errno;
+            const bool symlink = (cause == ELOOP || cause == ENOTDIR) &&
+                storage_component_is_symlink(directory, path + cursor);
+            (void)close(directory);
+            vr_error_set(error, symlink ? VR_ERROR_INVALID_ARGUMENT : VR_ERROR_INTERNAL,
+                         symlink ? "symbolic link in storage path" :
+                                   "storage directory is unavailable");
+            return false;
+        }
+        (void)close(directory);
+        directory = next;
+        cursor = end + 1U;
+    }
+    (void)close(directory);
+    vr_error_clear(error);
+    return true;
+}
+
 int vr_storage_link_file(const char *storage_root, const char *storage_key,
                          int destination_directory, const char *destination_name,
                          vr_error *error) {
