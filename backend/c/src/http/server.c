@@ -23,6 +23,7 @@
 #include "videoroll/task_playout.h"
 #include "videoroll/task_create.h"
 #include "videoroll/task_resume_recent.h"
+#include "videoroll/task_youtube_download.h"
 #include "videoroll/task_upload.h"
 #include "videoroll/task_control.h"
 #include "videoroll/task_asset_delete.h"
@@ -1436,6 +1437,36 @@ static int resume_recent_failed_tasks(struct lws *wsi, vr_http_session *session,
     const int result = queue_response(wsi, session, HTTP_STATUS_OK, response);
     free(response);
     return result;
+}
+
+static int enqueue_youtube_download(struct lws *wsi, vr_http_session *session,
+                                    const vr_http_context *context,
+                                    const char *path) {
+    char task_id[37];
+    char *response = NULL;
+    vr_error error;
+    int status;
+    if (!task_uuid_from_path(path, "/actions/youtube_download_enqueue", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid task_id\"}");
+    }
+    status = vr_task_youtube_download_enqueue_json(context->database,
+        context->config->storage_root, task_id, &response, &error);
+    if (response == NULL) {
+        free(response);
+        return queue_response(wsi, session,
+            status == HTTP_STATUS_BAD_REQUEST ? HTTP_STATUS_BAD_REQUEST :
+                status == HTTP_STATUS_NOT_FOUND ? HTTP_STATUS_NOT_FOUND :
+                HTTP_STATUS_INTERNAL_SERVER_ERROR,
+            status == HTTP_STATUS_BAD_REQUEST
+                ? "{\"detail\":\"invalid download enqueue request\"}"
+                : status == HTTP_STATUS_NOT_FOUND
+                    ? "{\"detail\":\"resource not found: V2-owned task not found\"}"
+                    : "{\"detail\":\"internal server error\"}");
+    }
+    const int queued = queue_response(wsi, session, (unsigned int)status, response);
+    free(response);
+    return queued;
 }
 
 static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
@@ -3379,6 +3410,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "resume_recent_failed_tasks") == 0) {
         return resume_recent_failed_tasks(wsi, session, context);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "enqueue_youtube_download") == 0) {
+        return enqueue_youtube_download(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_cached_youtube_meta") == 0) {

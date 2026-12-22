@@ -1,8 +1,8 @@
 # C 后端迁移计划
 
 更新日期：2026-12-22
-仓库基线：`81949be` (`main`, 本次迁移的 Rust 源码基线)
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `81949be`
+仓库基线：`e9aa57b` (`main`, 本次迁移的 Rust 源码基线)
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `e9aa57b`
 
 ## 当前扫描结果
 
@@ -10,17 +10,24 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 81 | 4 | 47 |
+| `orchestrator_api` | 132 | 81 | 5 | 46 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **93** | **5** | **119** |
+| **合计** | **217** | **93** | **6** | **118** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
-最近一次变更迁移了 `POST /tasks`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+最近一次完整迁移了 `POST /tasks/actions/resume_failed_recent`；YouTube 手动下载入队入口已由 C 接管 admission，但仍由 Rust Worker 执行下载，因此登记为 `partial`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+### 本次迁移记录：YouTube 手动下载入队 admission
+
+- 修改前完整阅读 `rust/src/legacy_missing_actions_v1.rs::{enqueue_youtube_download,native_youtube_download,router}`、`rust/src/scheduler.rs::{restart_at,restart_at_inner,insert_job}`、`rust/src/ingest.rs::{youtube_video_id,download_youtube}`、`rust/src/executor.rs::manual_download`、`rust/src/youtube_meta.rs::{fetch_metadata,meta_view}` 和 `rust/src/error.rs::AppError::into_response`；对照 `rust/tests/{source_recovery_v1_isolated.py,legacy_missing_actions_v1_isolated.py}` 中入队、重放、旧 Python lease、文件缺失、失败/未知回执和原 DTO 断言，以及前端 `src/web/src/api/tasks.ts` / `TasksPage.tsx` 调用。
+- C 新增 `services/task_youtube_download.c` 与 HTTP handler。它保留 YouTube/终态筛选、原 `youtube-download:{task_id}` Python ledger fence、pending/running/awaiting 的幂等 queued、成功 raw 文件存在时的 completed、unknown/失败回执冲突、workflow 状态 fencing、publication fence，以及新 generation 的原配置合并、download-only flags、4 次 bounded retry、operation key、任务 error 清理与 workflow event。
+- 目前 C 只接管 admission 和已存在 raw 文件的检查；yt-dlp 下载进程、进度与失败重试仍由 Rust Worker 执行。C 还没有实现 Rust `recover_missing_download` 的 source-recovery proof 流程，因此“已有 succeeded receipt 但文件丢失”继续 fail closed 并要求 reconcile。没有新增 schema 或第三方依赖；该 API 路由标为 `partial`，不能把 durable enqueue 当作完整媒体下载迁移。
+- `backend/c/tests/task_youtube_download_enqueue.py` 在隔离 PostgreSQL 与真实 C HTTP 下通过，覆盖六路并发仅创建一个 generation、配置与 4 次 retry、重复请求、非 YouTube/FAILED/Python-owned task、历史 Python lease、existing active job、verified cached raw、缺失 raw、unknown 和 failed receipt。CMake 构建通过。未启动 Rust Worker，也未做完整 Rust↔C 响应差分；后续要迁移 C 下载执行器和文件/metadata/cover settlement 后才能移除该 partial 状态。
 
 ### 本次迁移记录：近期失败任务恢复
 
@@ -173,4 +180,4 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 ## 下一步
 
-下一项优先评估手动 YouTube 下载入口 `POST /tasks/{task_id}/actions/youtube_download`，先完整读取 Rust handler、scheduler/ingest 调用链、配置与测试，再迁移其业务分支。每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。
+下一项继续迁移同步下载入口 `POST /tasks/{task_id}/actions/youtube_download`，重点补齐 C 的 yt-dlp 下载、进度、metadata/cover 资产登记和 workflow settle；前述 Rust handler、ingest/executor、scheduler 与测试已完整读取。每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。
