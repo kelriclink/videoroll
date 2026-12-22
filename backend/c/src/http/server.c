@@ -1469,6 +1469,40 @@ static int enqueue_youtube_download(struct lws *wsi, vr_http_session *session,
     return queued;
 }
 
+static int download_youtube_action(struct lws *wsi, vr_http_session *session,
+                                   const vr_http_context *context,
+                                   const char *path) {
+    char task_id[37];
+    char *response = NULL;
+    vr_error error;
+    int status;
+    if (!task_uuid_from_path(path, "/actions/youtube_download", task_id)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid task_id\"}");
+    }
+    vr_error_clear(&error);
+    status = vr_task_youtube_download_json(context->database, context->config,
+                                           task_id, &response, &error);
+    if (response == NULL) {
+        unsigned int response_status = status >= 400 && status <= 599
+            ? (unsigned int)status : HTTP_STATUS_INTERNAL_SERVER_ERROR;
+        const char *detail = status == HTTP_STATUS_BAD_REQUEST
+            ? "{\"detail\":\"invalid YouTube download request\"}"
+            : status == HTTP_STATUS_NOT_FOUND
+                ? "{\"detail\":\"resource not found\"}"
+                : status == HTTP_STATUS_CONFLICT
+                    ? "{\"detail\":\"conflict\"}"
+                    : status == HTTP_STATUS_BAD_GATEWAY
+                        ? "{\"detail\":\"upstream temporarily unavailable\"}"
+                        : "{\"detail\":\"internal server error\"}";
+        free(response);
+        return queue_response(wsi, session, response_status, detail);
+    }
+    const int queued = queue_response(wsi, session, (unsigned int)status, response);
+    free(response);
+    return queued;
+}
+
 static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
                             const vr_http_context *context, const char *handler) {
     char *response = NULL;
@@ -3414,6 +3448,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "enqueue_youtube_download") == 0) {
         return enqueue_youtube_download(wsi, session, context, path);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "download_youtube") == 0) {
+        return download_youtube_action(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_cached_youtube_meta") == 0) {

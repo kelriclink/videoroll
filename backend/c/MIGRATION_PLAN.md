@@ -1,8 +1,8 @@
 # C 后端迁移计划
 
 更新日期：2026-12-22
-仓库基线：`e9aa57b` (`main`, 本次迁移的 Rust 源码基线)
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `e9aa57b`
+仓库基线：`0ca0b05` (`main`, 本次迁移的 Rust 源码基线)
+路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `0ca0b05`
 
 ## 当前扫描结果
 
@@ -10,17 +10,24 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 81 | 5 | 46 |
+| `orchestrator_api` | 132 | 81 | 6 | 45 |
 | `subtitle_service` | 55 | 2 | 1 | 52 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **93** | **6** | **118** |
+| **合计** | **217** | **93** | **7** | **117** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
-最近一次完整迁移了 `POST /tasks/actions/resume_failed_recent`；YouTube 手动下载入队入口已由 C 接管 admission，但仍由 Rust Worker 执行下载，因此登记为 `partial`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的缓存原片响应分支。后两条 YouTube 下载路由仍由 Rust Worker 执行真正的视频传输，因此都登记为 `partial`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
+
+### 本次迁移记录：同步 YouTube 下载 action 的缓存响应
+
+- 开始改动前复核了 `rust/src/legacy_missing_actions_v1.rs::native_youtube_download` 与 router、`rust/src/ingest.rs::download_youtube`、`rust/src/executor.rs::manual_download`、`rust/src/download_runtime.rs` 下载执行与资产恢复逻辑、`rust/src/youtube_meta.rs::{fetch_metadata,meta_view}`、`rust/src/youtube_settings_v1.rs` runtime 配置和旧 Python ledger fence；同时对照相关 Rust 隔离测试与 `src/web/src/api/tasks.ts` DTO。完整调用链在上一条 YouTube 下载迁移记录中列出。
+- C 现在接通原 `POST /tasks/{task_id}/actions/youtube_download` 路由。有效 `video_raw` 已存在时，先沿用原 metadata 校验/缓存/yt-dlp metadata-only 提取，再验证原片与可选 cover 文件，并返回 `metadata`、`metadata_asset`、`video_asset`、`cover_asset` DTO；asset 字段逐项匹配 Rust 的 `legacy_asset`。保留历史 Python 操作 lease、活动下载和终态任务的冲突边界。成功回执但文件缺失时 C 目前只返回 recovery conflict，尚未移植 Rust `recover_missing_download` 的 source-recovery proof 调度。
+- C 单线程 HTTP action 目前不启动视频下载。没有有效 raw 文件且没有已有下载回执时明确返回 501；yt-dlp 视频传输、进度 heartbeat、重试与 workflow settle 尚未迁移，因此该同步路由只标为 `partial`。没有新增 schema、第三方源码或配置格式。
+- `backend/c/tests/task_youtube_download.py` 在独立 PostgreSQL 克隆、真实 C HTTP 与离线 fake yt-dlp 下通过，验证 DTO、metadata 持久化/复用、cover 有效与缺失、Python lease、运行中/丢失回执、终态、错误 URL 和 Python-owned task；CMake 构建通过。此用例不代替完整 Rust↔C 响应差分，也不覆盖真实视频传输。
 
 ### 本次迁移记录：YouTube 手动下载入队 admission
 
@@ -98,12 +105,13 @@
 
 ## 迁移顺序
 
-### 0. 收尾剩余 5 条部分实现路由
+### 0. 收尾剩余 7 条部分实现路由
 
 优先把已经开始的路径做完整，避免在不完整的任务/租约状态上继续叠加功能：
 
 - `POST /tasks/{task_id}/actions/subtitle`、`subtitle_resume`、`subtitle_retranslate` 以及 `POST /subtitle/jobs`：补完剩余 admission 分支和服务角色行为；明确现有 Rust 字幕执行器仍负责哪些执行阶段。
 - `POST /remote/auto/youtube`：入口鉴权、请求 ledger 和任务/workflow 创建已接通，媒体执行仍交给 `rust-v2`，保持 `partial` 直到 C 侧执行边界明确。
+- `POST /tasks/{task_id}/actions/youtube_download` 和 `/actions/youtube_download_enqueue`：缓存响应与 admission 已接通；继续迁移 C 下载执行、租约进度和 workflow settle 后再更新状态。
 
 任务列表和详情的读取时投稿状态协调、任务封面/本地视频上传、单任务 stop/resume 已迁移并登记为 `implemented`。上面剩余路由完成代码后仍需逐项差分测试，才能更新为 `contract_verified`。
 
@@ -111,7 +119,7 @@
 
 先移植任务生命周期基础，再移植依赖它的下载、字幕、配音和投稿入口：
 
-- 其余未开始的任务动作，包括 YouTube 下载、dubbing、publish/publish-all、auto-publish、auto-dubbing、auto-subtitle-handoff 和 auto-YouTube 启动
+- 其余任务动作，包括 YouTube 下载的传输/执行闭环、dubbing、publish/publish-all、auto-publish、auto-dubbing、auto-subtitle-handoff 和 auto-YouTube 启动
 - 任务创建、单任务和批量 stop/resume、近期失败任务恢复已实现；其余 workflow/source evidence 仍需按 route inventory 逐项迁移
 
 每个动作需保留原任务所有权、状态转换、幂等键、workflow/inbox 账本、锁顺序、租约以及已有副作用的重试保护。不能只返回成功或只创建一条队列记录。
@@ -180,4 +188,4 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 ## 下一步
 
-下一项继续迁移同步下载入口 `POST /tasks/{task_id}/actions/youtube_download`，重点补齐 C 的 yt-dlp 下载、进度、metadata/cover 资产登记和 workflow settle；前述 Rust handler、ingest/executor、scheduler 与测试已完整读取。每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。
+下一项继续补齐同步下载入口的 C 执行器：迁移 yt-dlp 视频传输、进度 lease/heartbeat、metadata/cover 资产登记、失败重试和 workflow settle；相关 Rust handler、ingest/executor、download runtime、scheduler、设置和测试已完整读取。每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。
