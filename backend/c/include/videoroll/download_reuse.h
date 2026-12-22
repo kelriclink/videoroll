@@ -15,4 +15,9 @@ bool vr_download_reuse(vr_db_pool *database, const vr_config *config,
                        const char *task_id, const char *workflow_id,
                        bool *settled, vr_error *error);
 
+/* Verify/restore a completed recovery checkpoint under a native download lease. */
+bool vr_download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
+                                     const char *task_id, const char *workflow_id,
+                                     bool *settled, vr_error *error);
+
 #endif

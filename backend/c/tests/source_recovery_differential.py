@@ -44,7 +44,7 @@ def initialize():
        "pgvector/pgvector:pg18")
     created = True
     for _ in range(120):
-        if subprocess.run(["docker", "exec", CONTAINER, "pg_isready", "-U", "postgres"],
+        if subprocess.run(["docker", "exec", CONTAINER, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             break
         time.sleep(.25)
@@ -286,6 +286,80 @@ def worker_test(root, db, cases, good_fixture, wrong_fixture, sha):
     print("PASS Rust Worker consumes C proof: exact-byte restoration and mismatched-byte rejection",flush=True)
 
 
+def c_checkpoint_test(root, db, port, sample, wrong, sha, rust_case):
+    size = sample.stat().st_size
+    def make(label, staged=True):
+        case=seed(root,sha,size,label,object_state="live")
+        assert post(port,case,"youtube_download_enqueue")[0]==200
+        flow=sql(f"SELECT id FROM vr2_workflows WHERE task_id='{case['task']}' ORDER BY generation DESC LIMIT 1")
+        stage=root/f"v2/raw/{case['task']}/recovery-{flow}/source.mp4"
+        if staged:
+            stage.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(sample,stage)
+        return case,flow,stage
+    def run(case,flow):
+        return subprocess.run([str(C),"download-recovery-checkpoint",case["task"],flow],
+                              env=env_for(root,db),capture_output=True,text=True,timeout=20)
+    good,flow,stage=make("C staged recovery")
+    result=run(good,flow)
+    assert result.returncode==0 and "settled: yes" in result.stdout,(result.stdout,result.stderr)
+    assert (root/good["key"]).read_bytes()==sample.read_bytes()
+    assert snapshot(good)==snapshot(rust_case),(snapshot(good),snapshot(rust_case))
+    for case in (good,rust_case):
+        assert sql(f"SELECT download_stage_bytes||':'||download_stage_total_bytes||':'||download_stage_percent FROM tasks WHERE id='{case['task']}'")==f"{size}:{size}:99"
+        assert sql(f"SELECT duration_ms FROM assets WHERE id='{case['asset']}'")=="1000"
+    assert "no" in run(good,flow).stdout
+    assert post(port,good,"youtube_download_enqueue")== (200,{"task_id":good["task"],"status":"completed"})
+    assert sql(f"SELECT count(*) FROM workflow_events WHERE workflow_id='{flow}' AND kind='workflow.source_recovered'")== "1"
+    print("PASS C checkpoint exact-byte restoration, Rust receipt/state differential and repeat",flush=True)
+    existing,flow,stage=make("already restored",False)
+    path=root/existing["key"]
+    path.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copyfile(sample,path)
+    result=run(existing,flow)
+    assert result.returncode==0 and "settled: yes" in result.stdout,(result.stdout,result.stderr)
+    assert snapshot(existing)["jobs"][1]["result"]["source"]=="existing_asset"
+    for label in ("missing","wrong checksum","multiple formats","changed proof","symlink"):
+        case,flow,stage=make(label,label!="missing")
+        if label=="wrong checksum": shutil.copyfile(wrong,stage)
+        if label=="multiple formats": shutil.copyfile(sample,stage.with_suffix(".mov"))
+        if label=="changed proof":
+            sql(f"UPDATE assets SET sha256='{'f'*64}' WHERE id='{case['asset']}'")
+        if label=="symlink":
+            stage.unlink()
+            stage.symlink_to(sample)
+        old=snapshot(case)
+        result=run(case,flow)
+        assert (result.returncode==0 and "settled: no" in result.stdout) if label in ("missing","changed proof") else result.returncode!=0,(label,result.stdout,result.stderr)
+        assert not (root/case["key"]).exists() and snapshot(case)==old,label
+    case,flow,stage=make("pause")
+    sql("INSERT INTO app_settings(key,value_json) VALUES('workflow.global_pause','{\"paused\":true}') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json")
+    result=run(case,flow)
+    assert result.returncode==0 and "settled: no" in result.stdout and not (root/case["key"]).exists()
+    sql("DELETE FROM app_settings WHERE key='workflow.global_pause'")
+    case,flow,stage=make("active Rust worker")
+    sql(f"UPDATE vr2_jobs SET state='running',lease_token=gen_random_uuid(),lease_until=now()+interval '1 minute' WHERE workflow_id='{flow}'")
+    result=run(case,flow)
+    assert result.returncode==0 and "settled: no" in result.stdout and not (root/case["key"]).exists()
+    sql(f"UPDATE vr2_jobs SET lease_until=now()-interval '1 second' WHERE workflow_id='{flow}'")
+    result=run(case,flow)
+    assert result.returncode==0 and "settled: yes" in result.stdout,(result.stdout,result.stderr)
+    assert snapshot(case)["task_status"]=="downloaded"
+    case,flow,stage=make("competing C workers")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results=list(pool.map(lambda _:run(case,flow),range(4)))
+    assert sum("settled: yes" in r.stdout for r in results)==1,[(r.stdout,r.stderr) for r in results]
+    assert snapshot(case)["task_status"]=="downloaded"
+    assert sql(f"SELECT count(*) FROM workflow_events WHERE workflow_id='{flow}' AND kind='workflow.source_recovered'")=="1"
+    case,flow,stage=make("gc after admission")
+    sql(f"UPDATE storage_objects SET state='deleting' WHERE storage_key={literal(case['key'])}")
+    result=run(case,flow)
+    assert result.returncode!=0 and not (root/case["key"]).exists(),(result.stdout,result.stderr)
+    assert snapshot(case)["jobs"][0]["state"]=="succeeded"
+    assert snapshot(case)["jobs"][1]["state"]=="running"
+    print("PASS checkpoint reuse, missing/mismatch/ambiguity/proof/symlink/pause/lease and GC guards",flush=True)
+
+
 try:
     db=initialize()
     with tempfile.TemporaryDirectory(prefix="videoroll-source-recovery-") as tmp:
@@ -302,6 +376,7 @@ try:
             sha=hashlib.sha256(fixtures[0].read_bytes()).hexdigest()
             admitted=compare(instances[1][2],instances[0][2],root,sha,fixtures[0].stat().st_size)
             worker_test(root,db,admitted,*fixtures,sha)
+            c_checkpoint_test(root,db,instances[1][2],*fixtures,sha,admitted[0])
         finally:
             for instance in reversed(instances):
                 stop(instance)

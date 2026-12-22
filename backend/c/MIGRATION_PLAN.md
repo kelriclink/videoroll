@@ -24,6 +24,13 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：C 原片恢复检查点（限定 Worker 执行入口）
+
+- 原 Rust 逐项复核：`main.rs::Command::Worker`、`executor.rs::{execute,worker_loop_inner}`、`scheduler.rs::{claim_scoped,heartbeat,transition,settle_locked,fail}`、`ingest.rs::{SourceRecovery,find_finished_video,download_youtube}`、`download_runtime.rs::record`、`storage.rs::collect_workdirs`、原 source_recovery_v1_isolated.py。对照 C 原 `download_progress.c`、`download_reuse.c`、`download_recovery.c`、`task_youtube_download.c`、`safe_read.c` 以及上一节恢复 admission 的旧路径、前端下载 DTO 和数据库兼容视图。
+- 新增 `download-recovery-checkpoint TASK_ID WORKFLOW_ID`：针对明确选定的恢复 generation，重读原 asset proof、URL 视频 ID、SHA256/大小与 ffprobe，复用原手动下载 claim 的全局暂停、并发限制、admission advisory lock、真实 lease token 与 attempt；只处理已恢复原片或恢复目录内唯一规范 source.mp4/mkv/webm/mov 检查点。发生竞争、proof 变化、GC、发布历史或 lease 丢失时拒绝覆盖；持任务/工作流/job/object 锁，通过已校验文件描述符原子硬链接、保留旧 asset ID，更新 duration、进度、storage reference、job/workflow/task、原 `workflow.source_recovered` event，绝不进入字幕/配音/投稿。原 staged link 保留以便崩溃后复核。
+- 验证：全量 Debug CMake、下载进度断言单测、隔离 pg18 的 `source_recovery_differential.py`（13 个 admission 拦截、跨语言 concurrent admission、实际 Rust Worker 与 C 检查点的 receipt/状态/进度/时长差分、正确与错误哈希、原片已恢复、缺失/多格式/符号链接、proof 改变、全局暂停、活跃/过期 lease、4 个 C Worker 并发、GC 删除中拒绝恢复）通过；原 `download_reuse.py`、`download_lease.py`、`task_youtube_download.py` 回归通过，测试容器清除。
+- 作用域边界：本入口不扫描全队列，不启动 yt-dlp，不尝试迁移 metadata/cover、副作用、格式搜索完整语义、原 Worker 失败重试/熔断/暂停中断；未领取的无效检查点交原 Rust 工作流处理，领取后失败的 lease 由原超时回收路径处理。尚不可替换 Rust Worker。下载 API 路由保持 partial、inventory_only。
+
 ### 本次迁移记录：原片缺失恢复 admission（C 入口 / Rust 执行）
 
 - 改动前逐项对照 `rust/src/legacy_missing_actions_v1.rs::{enqueue_youtube_download,native_youtube_download,valid_media,latest_asset}`、`rust/src/scheduler.rs::{recover_missing_download,insert_job,event}` 及 Download 成功分支、`rust/src/ingest.rs::{SourceRecovery::from_asset,download_youtube}` 的 proof 重读、校验、独立恢复目录与原片硬链接恢复、`rust/src/task_ownership.rs::BLOCKERS`、`rust/src/storage.rs::{checked_key,resolve_existing,publication_cleanup_blocked}`、原 `pipeline_runs` / `operation_inbox` 兼容视图、`storage_objects` / `storage_workdirs` / reference schema、`rust/tests/source_recovery_v1_isolated.py` 及前端原下载动作/进度 DTO。C 原 `task_youtube_download.c` 同步/异步入口、现有 ownership guard 和 recent recovery cleanup guard 也逐项复核。

@@ -668,8 +668,8 @@ static bool runtime_identity(char *host, size_t host_capacity,
     return true;
 }
 
-bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
-                              const char *workflow_id, unsigned int lease_seconds,
+static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
+                              const char *workflow_id, unsigned int lease_seconds, bool recovery,
                               vr_download_job_lease *lease, bool *claimed,
                               vr_error *error) {
     static const char admission_lock_sql[] =
@@ -698,8 +698,11 @@ bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
         " AND w.state='running' AND w.current_stage=j.stage"
         " AND w.generation=j.generation AND t.runtime_owner='rust'"
         " AND t.status<>'canceled'::task_status"
-        " AND w.configuration->'manual_download_only'='true'::jsonb"
-        " AND NOT (w.configuration ? 'source_recovery')"
+        " AND (($6::boolean AND jsonb_typeof(w.configuration->'source_recovery')='object'"
+        " AND t.source_type::text='youtube' AND t.source_license::text<>'unknown'"
+        " AND t.status::text NOT IN ('published','publishing') AND t.stopped_status IS NULL)"
+        " OR (NOT $6::boolean AND w.configuration->'manual_download_only'='true'::jsonb"
+        " AND NOT (w.configuration ? 'source_recovery')))"
         " AND ((j.state='pending' AND j.available_at<=now()) OR"
         "      (j.state='running' AND (j.lease_until IS NULL OR"
         "                              j.lease_until<=clock_timestamp())))"
@@ -805,9 +808,9 @@ bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
     (void)snprintf(lease_seconds_text, sizeof(lease_seconds_text), "%u",
                    lease_seconds);
     const char *boot_value = has_boot_id ? boot_id : NULL;
-    if (!vr_db_transaction_query(transaction, claim_sql, 5,
+    if (!vr_db_transaction_query(transaction, claim_sql, 6,
             (const char *const[]){task_id, workflow_id, lease_seconds_text,
-                                  boot_value, host}, &result, error)) goto done;
+                                  boot_value, host, recovery ? "true" : "false"}, &result, error)) goto done;
     if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
         vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 6U) {
         vr_error_set(error, VR_ERROR_INTERNAL, "manual download claim returned invalid rows");
@@ -860,6 +863,22 @@ done:
         if (claimed != NULL) *claimed = false;
     }
     return okay;
+}
+
+bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
+                              const char *workflow_id, unsigned int lease_seconds,
+                              vr_download_job_lease *lease, bool *claimed,
+                              vr_error *error) {
+    return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
+                                 false, lease, claimed, error);
+}
+
+bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
+                                const char *workflow_id, unsigned int lease_seconds,
+                                vr_download_job_lease *lease, bool *claimed,
+                                vr_error *error) {
+    return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
+                                 true, lease, claimed, error);
 }
 
 bool vr_download_lease_heartbeat(vr_db_pool *database, const char *job_id,
