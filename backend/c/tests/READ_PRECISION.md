@@ -629,3 +629,37 @@ and max-attempt terminal failure had the same stored semantic state.
 Both legacy fail/complete routes rejected native-only auth even with
 legacy write opt-in enabled, unchanged job/execution rows. Debug C17
 build, download progress unit and route audit passed.
+
+## Canonical render completion receipt and post-commit recovery matrix
+
+`worker_completion_receipt_differential.py` qualifies the *completion*
+callback after already committed upload evidence, not the upload/ffprobe
+path. Using disposable full-schema PG18, synthetic binary bytes with SHA,
+asset, storage object and workflow storage ref as the original upload
+transaction would commit, no actual media/external publication, four modes
+(noop, burn_in, historical soft_sub `.mp4`, P2 dub_burn_in) on each of the
+native and legacy-named worker URL roots. Starts native-auth actual Rust
+and C APIs on random loopback ports. All eight canonical combinations
+passed identical normalized response/ledger projections; independent
+fixture UUIDs/storage keys alone normalized. Wrong/no owner 401,
+wrong/expired fence/lease or wrong asset/task status/ticket 409, full
+execution/job/workflow/task/events/assets/ledger snapshots unchanged.
+P2 changed file bytes rejected by SHA256 before commit; restored bytes
+accepted.
+
+Injected a scoped PostgreSQL trigger in each fixture that rejects only
+that job's transition to succeeded, after the initial execution receipt
+transaction. Actual both500 after immutable completion receipt persisted,
+execution completed/progress100/no lease, with original job awaiting and
+no P2 model state, event or next-stage write committed. Remove trigger,
+retry same completion: both200, exact task/job/workflow/receipt/property,
+P2 source/model/output columns and next stage, one event and storage ref;
+noop one final asset. A duplicate callback leaves full database snapshot
+unchanged. For uploaded modes, manually create the valid historical
+post-GC receipt state (settled terminal workflow, clear uploaded asset
+id, resource_retired marker, delete only fixture asset/storage ledger/ref
+and synthetic file). Both accept matching explicit/omitted asset callback
+without bytes, reject wrong asset and unequal stored job receipt unchanged.
+This tests callback against simulated retired evidence, not physical GC
+itself. HTTP malformed-body status/ordering and unknown role/raw ingress
+blockers remain separate and production cutover remains unapproved.
