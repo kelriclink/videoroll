@@ -334,3 +334,31 @@ for original asynchronous 5s pause / 30s heartbeat, remote orchestration,
 physical file registration or fresh model/media stage. Paired guarded Rust
 and C test fixtures compare prior receipts, failure, pause, trace interruption,
 no-claim and one-shot contention without real media or publish/render claims.
+
+`vr_native_subtitle_refresh_fixture_start` migrates only the existing-row
+conflict UPDATE of original `asr::start_original_subtitle_job`, not the entire
+startup sequence. Original `executor::execute` first checks explicit input,
+selective/resume, preferred captions and runtime ASR; `asr::settings` merges
+effective auto profile/translate settings and workflow overrides and validates
+types/formats/glossary, then `ffmpeg::profile` merges render settings.
+`start_original_subtitle_job` resolves latest raw, constructs the request,
+resolves or creates the canonical log via fenced atomic write, then inserts
+the mirror or on exact task/operation conflict refreshes only running status,
+error, lease owner/until, heartbeat/updated timestamp. This helper requires
+an explicitly marked local synthetic ordinary fixture configuration (captions
+off, no special branch), exact synthetic saved auto profile and empty
+ASR/translate settings, existing original mirror/request/raw key pin, and
+canonical existing immutable log asset with bounded checked SHA256+size.
+Any existing registry object must be live with matching proof. Locks original
+Task→Workflow→Job, then settings, mirror/raw/log/object, verifies post-lock
+and post-proof clock, performs exact conflict UPDATE and rechecks log bytes
+and lease before commit. No log creation/append, new mirror/request creation, route/profile
+execution, ASR/decoder, worker dispatch or production activation. Extra
+synthetic marker/profile, same raw key, immutable log proof, local source,
+storage object and published-task constraints intentionally narrower.
+`native_subtitle_start_differential.py` captures actual guarded Rust
+existing-mirror startup transition before historical SRT reuse and compares
+C exact transition and later handoff, unchanged log and preserved original
+request/progress/created; refuses missing/mismatched evidence, profile and
+ownership, tests actual lock crossing expiry, same-size log alteration after
+initial proof and transactional trigger rollback.

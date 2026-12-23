@@ -74,9 +74,11 @@ static int complete_snapshot(int argc,char **argv) {
     memcpy(lease.lease_token,argv[6],37U);lease.generation=(int32_t)gen;strcpy(lease.operation_key,argv[8]);
     vr_db_pool *db=NULL;vr_error e;
     if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
-    bool okay=vr_native_subtitle_complete_snapshot(db,argv[9],&lease,&e);vr_db_pool_close(db);
+    bool startup=!strcmp(argv[1],"fixture-start");
+    bool okay=startup?vr_native_subtitle_refresh_fixture_start(db,argv[9],&lease,&e)
+        :vr_native_subtitle_complete_snapshot(db,argv[9],&lease,&e);vr_db_pool_close(db);
     if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
-    puts("{\"completed\":true}");return 0;
+    puts(startup?"{\"started\":true}":"{\"completed\":true}");return 0;
 }
 /* Test-only one-shot composition. Explicit synthetic DB marker is required;
  * a fixture trigger supplies the already-started mirror and arm trace token.
@@ -139,7 +141,7 @@ done:
 }
 int main(int argc,char **argv) {
     if(argc>1&&!strcmp(argv[1],"fixture-tick"))return fixture_tick(argc,argv);
-    if(argc>1&&!strcmp(argv[1],"complete-snapshot"))return complete_snapshot(argc,argv);
+    if(argc>1&&(!strcmp(argv[1],"complete-snapshot")||!strcmp(argv[1],"fixture-start")))return complete_snapshot(argc,argv);
     if(argc>1&&!strcmp(argv[1],"register-srt"))return register_srt(argc,argv);
     if(argc>1&&!strcmp(argv[1],"complete-srt"))return complete_srt(argc,argv);
     if(argc>1&&!strcmp(argv[1],"interrupt-trace"))return interrupt_trace(argc,argv);
