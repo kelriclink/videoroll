@@ -130,7 +130,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "GET", "/tasks/{task_id}/playout-assets", "list_task_playout_assets", "list[PlayoutAssetLinkRead]", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/publish_batches", "list_task_publish_batches", "list[PublishBatchSummary]", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/publish_jobs", "list_task_publish_jobs", "list[PublishJobSummary]", "implemented", "inventory_only", false},
-    {"orchestrator_api", "POST", "/tasks/{task_id}/publish_jobs/{publish_job_id}/append_p2", "append_bilibili_p2", NULL, "not_started", "inventory_only", false},
+    {"orchestrator_api", "POST", "/tasks/{task_id}/publish_jobs/{publish_job_id}/append_p2", "append_bilibili_p2", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/publish_meta", "get_task_publish_meta", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "PUT", "/tasks/{task_id}/publish_meta", "put_task_publish_meta", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/publish_meta/draft", "get_task_publish_meta_draft", "PublishMetaDraftResponse", "implemented", "inventory_only", false},

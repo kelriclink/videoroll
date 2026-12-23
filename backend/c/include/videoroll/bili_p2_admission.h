@@ -1,0 +1,11 @@
+#ifndef VIDEOROLL_BILI_P2_ADMISSION_H
+#define VIDEOROLL_BILI_P2_ADMISSION_H
+#include "videoroll/config.h"
+#include "videoroll/db.h"
+#include <stdatomic.h>
+/* Native v2 P2 append admission only. No worker, credential or platform call.
+ * Historical/original-layout asset proof is a deliberately held boundary. */
+int vr_bili_p2_admit(vr_db_pool *db,const vr_config *config,const char *task_id,
+                     const char *publish_id,const char *body,size_t length,
+                     const atomic_bool *cancel,char **response,bool *plain_error,vr_error *error);
+#endif
