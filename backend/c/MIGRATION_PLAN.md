@@ -702,6 +702,12 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 - 先对照 `rust/src/subtitle_dictionary_import_v1.rs::{safe_filename,slug,get,parse_bool,parse_i64,ImportConfig::from_fields,receive,persist,import_dictionary}`、原 schema/前端和 focused import integration。C `vr_dictionary_import_config_core` 原始字段/defaults、Linux Path stem/extension 与独立 Windows basename 安全清理、Unicode whitespace/name/slug ASCII 映射、随机 12 hex fallback、preset 优先级/max_entries/full_import、i64 溢出/priority clamp、bool/error 顺序；URL 仅元数据不请求。输出原 config 的 JSON 加 safe_filename，仅供后续内部导入调用。受限 string-valued JSON 表单容器 2MiB/128 fields/8KiB 各字段和 filename，显式拒绝 NUL（避免后续 libpq C-string 截断）、非 UTF8、非字符串；未接通 multipart/实际存储/SQL/API。
 - 实际 Rust 原配置源码 oracle 保留函数体，序列化仅增加测试 wrapper，uuid=1.29.3 随机 slug 比 shape；284 组配置、文件名、preset、边界、非法值、duplicate last、随机组合差分完全一致（另 C-only 资源/NUL 拒绝），1001 组旧 parser、完整 Debug -j1、下载单测、217 route audit、diff check 通过。下一阶段需实际隔离 PG 事务差分与文件持久化边界再启用 HTTP。
 
+### 字典导入事务 core（partial，HTTP 未激活）
+
+- 重新对照 `rust/src/subtitle_dictionary_import_v1.rs::receive/persist/import_dictionary`, `subtitle_dictionary_parse_v1.rs::{normalize,compact}`, `rust/tests/dictionary_import_v1_focused_diff.py`、`bootstrap_legacy_for_integration.sql` 三张原表及唯一索引，`src/web/src/pages/DictionaryPage.tsx::importDictionary` FormData/返回计数。原 receive 先持久原始文件（非 zip 解包）再 config/SQL，后续失败仍保留 archive；C 内部 helper 仅接受已经由可信调用方持久归档的原 bytes/path，计算 SHA256/bytes，**不**访问/创建/删除路径，不把该参数作为公开请求字段。HTTP upload/归档权限和路径完整性尚未接通，路由清单仍未开始；事务 core 是 partial 实现，不准用于生产。
+- 与 Rust 保持同一原表、写 gate、单事务 source slug upsert / batch running / replace delete / 每 Draft upsert 原唯一键 / source entry_count / batch succeeded stats / commit 后才返回 receipt；原 parsed-before-max、二次 compact/normalize/trim、usage/id/created_at 保留与 replace 重建、未提交失败全回滚，文件留存（含不确定 COMMIT）。C 在事务前完成有界解析，保持最终结果而非事务等待时间等价。受限输入/输出和 draft 上限沿用；新增事务 3s 单语句 timeout、30s monotonic deadline（语句检查，不能保证网络黑洞下 libpq 即时返回）；NUL PostgreSQL 文本显式拒绝而非截断。无 HTTP reactor 调度/取消，下一步必须经离线 multipart/安全 archive 与 off-loop 独立受限 lane 评审。
+- 实际 Rust API multipart 与 C 测试专用事务入口使用同一独立 PG18 fixture 和原 migrations；C CLI 需独立 DB 随机 marker，仅处置测试预归档原始文件，未声称双 API 上传或 C HMAC 验证。测试真实数据库完整 source/entry/batch/state 和 archive checksum、gate、SQL trigger + deferred COMMIT rollback、跨 runtime 同 slug 并发等。22 组实际 Rust API/C 事务差分及混合并发/禁用 gate 通过；另有所有 10 格式的 1001 源码 parser 和 284 配置差分单独回归。
+
 ## C 代码和依赖放置
 
 - 项目自有业务逻辑放在 `backend/c/src/services/`，公开模块接口放在 `backend/c/include/videoroll/`。

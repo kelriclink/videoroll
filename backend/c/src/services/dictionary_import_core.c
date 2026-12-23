@@ -11,6 +11,8 @@
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <time.h>
 #include <string.h>
 
 #define CORE_OUTPUT_MAX (8U*1024U*1024U)
@@ -860,6 +862,219 @@ done:
     if(*config_json)return true;
     if(error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary config allocation failed");
     return false;
+}
+
+
+typedef struct {
+    parser p;vr_db_transaction *tx;char source_id[37],batch_id[37];
+    size_t parsed,upserted,skipped;int64_t max_entries;
+    double deadline;bool failed;
+} persist_state;
+static double monotonic_now(void) {
+    struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return -1.;
+    return (double)t.tv_sec+(double)t.tv_nsec/1000000000.;
+}
+static bool persist_time(persist_state *s){
+    double now=monotonic_now();
+    if(now<0.||now>=s->deadline){
+        vr_error_set(s->p.error,VR_ERROR_UNAVAILABLE,"dictionary import transaction exceeded time budget");return false;
+    }
+    return true;
+}
+static bool command(vr_db_transaction *tx,const char *sql,int count,const char *const *params,vr_error *error){
+    vr_db_result *result=NULL;
+    bool okay=vr_db_transaction_query(tx,sql,count,params,&result,error);
+    vr_db_result_free(result);return okay;
+}
+static bool returning_id(vr_db_transaction *tx,const char *sql,int count,const char *const *params,char id[37],vr_error *error){
+    vr_db_result *result=NULL;bool okay=false;
+    if(vr_db_transaction_query(tx,sql,count,params,&result,error)){
+        size_t n=0;const char *value=vr_db_result_rows(result)==1?vr_db_result_value(result,0,0,&n):NULL;
+        if(value&&n==36){memcpy(id,value,n);id[n]=0;okay=true;}
+        else vr_error_set(error,VR_ERROR_INTERNAL,"dictionary import missing durable identifier");
+    }
+    vr_db_result_free(result);return okay;
+}
+static char *text_param(piece text,vr_error *error){
+    if(memchr(text.s,0,text.n)){
+        vr_error_set(error,VR_ERROR_INTERNAL,"dictionary import contains NUL in PostgreSQL text");return NULL;
+    }
+    return strndup(text.s,text.n);
+}
+static bool compact_draft_array(const vr_json_document *doc,vr_json_value value,compact_list *list){
+    if(!vr_json_value_is_array(doc,value))return false;
+    (void)vr_json_array_visit(doc,value,split_visit,list);return !list->failed;
+}
+static char *compact_to_json(const compact_list *list){
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);
+    if(!doc)return NULL;
+    yyjson_mut_val *arr=yyjson_mut_arr(doc);char *result=NULL;
+    if(!arr)goto done;
+    yyjson_mut_doc_set_root(doc,arr);
+    for(size_t i=0;i<list->count;++i){
+        yyjson_mut_val *v=yyjson_mut_strncpy(doc,list->items[i].text,list->items[i].n);
+        if(!v||!yyjson_mut_arr_append(arr,v))goto done;
+    }
+    result=yyjson_mut_write(doc,0,NULL);
+done:
+    yyjson_mut_doc_free(doc);return result;
+}
+static char *compact_join(const compact_list *list,vr_error *error){
+    size_t n=0;
+    for(size_t i=0;i<list->count;++i){
+        if(memchr(list->items[i].text,0,list->items[i].n)){
+            vr_error_set(error,VR_ERROR_INTERNAL,"dictionary import contains NUL in PostgreSQL translation_text");return NULL;
+        }
+        n+=list->items[i].n+(i?3U:0U);
+    }
+    char *out=malloc(n+1U);if(!out)return NULL;
+    size_t pos=0;
+    for(size_t i=0;i<list->count;++i){
+        if(i){memcpy(out+pos," | ",3);pos+=3;}
+        memcpy(out+pos,list->items[i].text,list->items[i].n);pos+=list->items[i].n;
+    }
+    out[pos]=0;return out;
+}
+static bool persist_draft(const vr_json_document *doc,vr_json_value row,size_t index,void *ctx){
+    (void)index;persist_state *s=ctx;vr_error *error=s->p.error;bool okay=false;
+    ++s->parsed;
+    if(!persist_time(s))goto fail;
+    if(s->max_entries>0&&(int64_t)s->parsed>s->max_entries){++s->skipped;return true;}
+    compact_list tr={.cm=s->p.cm,.limit=24U},tags={.cm=s->p.cm,.limit=24U},aliases={.cm=s->p.cm,.limit=24U};
+    char *param[14]={0},*lc=NULL;
+    piece term=field_text(doc,row,"term");size_t lowered_n=0,norm_n=0,length=0;
+    if(!compact_draft_array(doc,field(doc,row,"translations"),&tr))goto done;
+    lc=lower(s->p.cm,term,&lowered_n);if(!lc)goto done;
+    for(size_t i=0;i<lowered_n;++i)
+        if(lc[i]=='_'||lc[i]=='-'||lc[i]==':'||lc[i]=='/'||lc[i]=='|')lc[i]=' ';
+    param[3]=collapse((piece){lc,lowered_n},&norm_n);if(!param[3])goto done;
+    if(!term.n||!norm_n||!tr.count){++s->skipped;okay=true;goto done;}
+    param[0]=text_param(field_text(doc,row,"source_lang"),error);
+    param[1]=text_param(nonempty(field_text(doc,row,"target_lang"),literal("zh")),error);
+    param[2]=text_param(term,error);
+    if(memchr(param[3],0,norm_n)){
+        vr_error_set(error,VR_ERROR_INTERNAL,"dictionary import contains NUL in normalized term");goto done;
+    }
+    param[4]=compact_to_json(&tr);
+    param[5]=compact_join(&tr,error);
+    param[6]=text_param(field_text(doc,row,"pos"),error);
+    param[7]=text_param(field_text(doc,row,"definition"),error);
+    param[8]=text_param(field_text(doc,row,"domain"),error);
+    if(!compact_draft_array(doc,field(doc,row,"tags"),&tags)||!compact_draft_array(doc,field(doc,row,"aliases"),&aliases))goto done;
+    param[9]=compact_to_json(&tags);param[10]=compact_to_json(&aliases);
+    /* Existing ten parsers emit examples=[], so no external examples may
+     * enter this internal path; enforce the original <=12 integrator bound. */
+    vr_json_value examples=field(doc,row,"examples");
+    if(!vr_json_value_is_array(doc,examples)||vr_json_value_size(doc,examples)>12U)goto done;
+    if(!vr_json_value_write(doc,examples,CORE_OUTPUT_MAX,&param[11],&length,error)||
+       !vr_json_value_write(doc,field(doc,row,"metadata"),CORE_OUTPUT_MAX,&param[12],&length,error))goto done;
+    double q;
+    if(!vr_json_value_number(doc,field(doc,row,"quality"),&q)||q<0.||q>1.)goto done;
+    if(!vr_json_value_write(doc,field(doc,row,"quality"),64U,&param[13],&length,error))goto done;
+    const char *values[16]={s->source_id,s->batch_id};
+    for(size_t i=0;i<14;++i){if(!param[i])goto done;values[i+2]=param[i];}
+    okay=command(s->tx,
+        "INSERT INTO translation_dictionary_entries "
+        "(id,source_id,batch_id,source_lang,target_lang,term,normalized_term,translations,translation_text,pos,definition,domain,tags,aliases,examples,metadata,quality,enabled,updated_at) "
+        "VALUES(gen_random_uuid(),$1::uuid,$2::uuid,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16::double precision,TRUE,now()) "
+        "ON CONFLICT(source_id,source_lang,target_lang,normalized_term,domain) DO UPDATE SET "
+        "term=EXCLUDED.term,batch_id=EXCLUDED.batch_id,translations=EXCLUDED.translations,translation_text=EXCLUDED.translation_text,"
+        "pos=EXCLUDED.pos,definition=EXCLUDED.definition,tags=EXCLUDED.tags,aliases=EXCLUDED.aliases,examples=EXCLUDED.examples,"
+        "metadata=EXCLUDED.metadata,quality=EXCLUDED.quality,enabled=TRUE,updated_at=now()",16,values,error);
+    if(okay)++s->upserted;
+done:
+    free(lc);for(size_t i=0;i<14;++i)free(param[i]);
+    compact_free(&tr);compact_free(&tags);compact_free(&aliases);
+    if(okay)return true;
+fail:
+    if(error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary import row preparation failed");
+    s->failed=true;return false;
+}
+static const char *cfg_text(const vr_json_document *cfg,const char *key){
+    const char *value;size_t length;
+    if(!vr_json_object_string(cfg,key,&value,&length)||memchr(value,0,length))return NULL;
+    return value;
+}
+bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t fields_length,
+                      const char *filename,const char *trusted_archive_path,const unsigned char *bytes,size_t length,
+                      char **response,vr_error *error){
+    vr_error_clear(error);
+    if(response)*response=NULL;
+    if(!db||!response||!trusted_archive_path||!trusted_archive_path[0]||
+       strlen(trusted_archive_path)>CORE_FORM_MAX||!utf8(literal(trusted_archive_path))||!bytes){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid internal dictionary import arguments");return false;
+    }
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){
+        vr_error_set(error,VR_ERROR_CONFLICT,"V1 dictionary writes disabled");return false;
+    }
+    char *config=NULL,*drafts=NULL,*payload=NULL;vr_json_document *cfg=NULL,*draft_doc=NULL;
+    vr_db_result *result=NULL;persist_state s={.p={.error=error}};
+    bool okay=false,enabled=false;int64_t priority=0;char priority_buf[32],size_buf[32],hash[65];
+    char parsed[32],upserted[32],skipped[32],max_entries[32];unsigned char digest[32];
+    if(!vr_dictionary_import_config_core(fields,fields_length,filename,&config,error)||
+       !vr_json_parse(config,strlen(config),CORE_OUTPUT_MAX,&cfg,error))goto done;
+    const char *const cfg_keys[]={"name","slug","description","source_lang","target_lang","format_name","license",
+       "license_url","source_url","version","attribution","domain"};
+    const char *source_params[15];
+    for(size_t i=0;i<12U;++i){source_params[i]=cfg_text(cfg,cfg_keys[i]);if(!source_params[i])goto done;}
+    const char *format=cfg_text(cfg,"parsed_format"),*mode=cfg_text(cfg,"mode");
+    if(!format||!mode||!vr_json_object_i64(cfg,"max_entries",&s.max_entries)||
+       !vr_json_object_i64(cfg,"priority",&priority)||!vr_json_object_bool(cfg,"enabled",&enabled))goto done;
+    /* The caller must already have durably archived these exact bytes at
+     * the internally chosen path. This function never opens, deletes,
+     * renames, or archives a path and never repairs uncertain COMMIT. */
+    if(!vr_dictionary_import_parse_core(format,bytes,length,source_params[3],source_params[4],source_params[11],&drafts,error)||
+       !vr_json_parse(drafts,strlen(drafts),CORE_OUTPUT_MAX,&draft_doc,error)||
+       !vr_json_value_is_array(draft_doc,vr_json_root_value(draft_doc)))goto done;
+    if(!vr_crypto_sha256(bytes,length,digest))goto done;
+    static const char hex[]="0123456789abcdef";
+    for(size_t i=0;i<32;++i){hash[i*2]=hex[digest[i]>>4];hash[i*2+1]=hex[digest[i]&15U];}hash[64]=0;
+    (void)snprintf(priority_buf,sizeof(priority_buf),"%lld",(long long)priority);
+    (void)snprintf(size_buf,sizeof(size_buf),"%zu",length);
+    source_params[12]=priority_buf;source_params[13]=enabled?"true":"false";source_params[14]=hash;
+    UErrorCode e=U_ZERO_ERROR;s.p.cm=ucasemap_open("",0,&e);if(!s.p.cm||U_FAILURE(e))goto done;
+    double now=monotonic_now();if(now<0.)goto done;s.deadline=now+30.;
+    if(!vr_db_transaction_begin(db,&s.tx,error)||
+       !command(s.tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,error)||!persist_time(&s))goto done;
+    if(!returning_id(s.tx,
+       "INSERT INTO translation_dictionary_sources "
+       "(id,name,slug,description,source_lang,target_lang,format,license,license_url,source_url,version,attribution,domain,priority,enabled,metadata,updated_at) "
+       "VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::integer,$14::boolean,jsonb_build_object('last_import_sha256',$15::text),now()) "
+       "ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,source_lang=EXCLUDED.source_lang,"
+       "target_lang=EXCLUDED.target_lang,format=EXCLUDED.format,license=EXCLUDED.license,license_url=EXCLUDED.license_url,"
+       "source_url=EXCLUDED.source_url,version=EXCLUDED.version,attribution=EXCLUDED.attribution,domain=EXCLUDED.domain,"
+       "priority=EXCLUDED.priority,enabled=EXCLUDED.enabled,metadata=EXCLUDED.metadata,updated_at=now() RETURNING id::text",
+       15,source_params,s.source_id,error))goto done;
+    if(!returning_id(s.tx,
+       "INSERT INTO translation_dictionary_import_batches "
+       "(id,source_id,status,filename,archive_path,file_sha256,file_size_bytes,format,import_mode,requested_by,started_at,updated_at) "
+       "VALUES(gen_random_uuid(),$1::uuid,'running',$2,$3,$4,$5::bigint,$6,$7,'manual',now(),now()) RETURNING id::text",
+       7,(const char*const[]){s.source_id,filename,trusted_archive_path,hash,size_buf,source_params[5],mode},s.batch_id,error))goto done;
+    if(strcmp(mode,"replace")==0&&!command(s.tx,"DELETE FROM translation_dictionary_entries WHERE source_id=$1::uuid",
+                                           1,(const char*const[]){s.source_id},error))goto done;
+    (void)vr_json_array_visit(draft_doc,vr_json_root_value(draft_doc),persist_draft,&s);
+    if(s.failed||!persist_time(&s))goto done;
+    if(!command(s.tx,"UPDATE translation_dictionary_sources SET entry_count=(SELECT LEAST(COUNT(*),2147483647)::integer FROM translation_dictionary_entries WHERE source_id=$1::uuid),updated_at=now() WHERE id=$1::uuid",
+                1,(const char*const[]){s.source_id},error))goto done;
+    (void)snprintf(parsed,sizeof(parsed),"%zu",s.parsed);(void)snprintf(upserted,sizeof(upserted),"%zu",s.upserted);
+    (void)snprintf(skipped,sizeof(skipped),"%zu",s.skipped);(void)snprintf(max_entries,sizeof(max_entries),"%lld",(long long)s.max_entries);
+    if(!vr_db_transaction_query(s.tx,
+        "UPDATE translation_dictionary_import_batches SET status='succeeded',"
+        "stats=jsonb_build_object('parsed',$2::bigint,'upserted',$3::bigint,'skipped',$4::bigint,'max_entries',$5::bigint,'full_import',$5::bigint=0),"
+        "error='',finished_at=now(),updated_at=now() WHERE id=$1::uuid "
+        "RETURNING (stats||jsonb_build_object('source_id',source_id,'batch_id',id,'status',status,'sha256',file_sha256))::text",
+        5,(const char*const[]){s.batch_id,parsed,upserted,skipped,max_entries},&result,error))goto done;
+    size_t n=0;const char *json=vr_db_result_rows(result)==1?vr_db_result_value(result,0,0,&n):NULL;
+    if(!json||!(payload=strndup(json,n))||!persist_time(&s))goto done;
+    okay=vr_db_transaction_commit(s.tx,error);s.tx=NULL;
+    if(okay){*response=payload;payload=NULL;}
+done:
+    if(s.tx)vr_db_transaction_rollback(s.tx);
+    vr_db_result_free(result);free(config);free(drafts);free(payload);
+    vr_json_document_free(cfg);vr_json_document_free(draft_doc);if(s.p.cm)ucasemap_close(s.p.cm);
+    if(!okay&&error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary import persistence failed");
+    return okay;
 }
 
 bool vr_dictionary_import_parse_core(const char *format,const unsigned char *bytes,size_t length,
