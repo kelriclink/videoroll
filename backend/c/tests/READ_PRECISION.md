@@ -563,3 +563,69 @@ opt-in disabled check passed all 12 alternate/canonical report routes,
 409 and no row changes (`--disabled-gate`). Existing protected read,
 worker protocol/cancel and binary Range regressions, Debug C17 build,
 download progress unit and route audit passed.
+
+## Native worker failure: reject invalid empty fencing token
+
+Original `remote_render/routes.rs::execution_failed` authenticates native
+worker, validates failure detail, locks assigned execution, and fences
+stopped acknowledgement and active failure. `service.rs::is_fence`
+requires nonempty saved token before constant-time equality. Active
+failure additionally requires running/uploading and live lease, refuses
+an already committed uploaded asset; retry below five attempts commits
+queued with cleared owner/fence/lease. Terminal failure commits execution
+then `Scheduler::fail_external` verifies exact ticket, awaiting job and
+running workflow, writes failure to job/workflow/task and durable event.
+Both worker roots mount the same handler. `vrw_` legacy completion and
+failure are not supported by original Rust native auth, irrespective of
+legacy heartbeat write opt-in. The Windows caller posts failure with its
+current committed fence; fencing status is consumed as worker stop.
+
+C `worker_failure.c::vr_worker_execution_fail` implements the equivalent
+assigned native worker join and locks but omitted the original nonempty
+saved fence check. `vr_crypto_constant_time_equal` explicitly returns
+true for length zero (valid general crypto equality behavior). Actual
+pre-edit disposable canonical request with an owned active running row,
+stored fence `''`, request fence `''`, Rust 409 unchanged versus C 200
+requeued, cleared worker/fence/lease and wrote a failure message. Fix the
+call-site guard only (`saved_fence_length != 0U`); do not change general
+crypto comparator, auth, lease, SQL settlement or receipt. Both active
+failure and stopped acknowledgment now require a genuine nonempty saved
+fence.
+
+Other observed canonical-path differences are **not** silently fixed or
+claimed equivalent here. Rust valid retry committed queued state with
+NULL worker/fence, then `ExecutionInfo.worker_id: Uuid` deserialization
+returned 500; C acknowledged 200 with `worker_id:null`, empty fence and
+no lease. Durable execution/job/workflow/task states matched. Keep C's
+successful acknowledgment intentionally rather than reproducing the
+post-commit reporting defect. Blank failure detail Rust400 vs C422; stale
+fence both409 but different detail. Valid terminal failure gave both200
+and same failed execution/job/workflow/task. Completion `{output:[]}` or
+missing output Rust400 before authentication, C422 with valid credential
+or401 without; failed/complete UUID alternative forms still differ.
+
+Completion acceptance remains separate: `execution_completed` original
+checks object/size, enrolled owner, fence/lease, exact uploaded asset or
+pinned noop source, file presence/P2 SHA256 and storage ownership;
+transaction locks task/workflow/job then execution, commits immutable
+receipt, noop asset+storage refs where needed, then scheduler settlement
+with exact external ticket and idempotent equal prior receipt. Completed
+replay uses `render_events::completed_receipt` and retired historical
+receipt checks; P2 settlement validates immutable spec and dubbing model
+job state, workflow cursor/parallel policy. C `worker_completion.c`
+contains corresponding ownership/transaction/replay/retirement/P2 logic,
+but full paired canonical+alternate UUID receipt matrix, failure after
+partial commit, invalid body and semantic error envelopes still need
+qualification. No completion/failure route UUID extraction change or raw
+path widening in this patch.
+
+Actual `worker_failure_fence_differential.py` passed 72 paired cases on
+both roots, empty fence for running/uploading/paused/canceled rows with
+matching/wrong/no credential and retryable/terminal variants; rejects
+left full execution/job/workflow/task/events/assets snapshot unchanged.
+Wrong or expired nonempty fence still rejected. Valid stopped acknowledgment,
+retry (intentional C200 vs Rust committed500), explicit terminal failure
+and max-attempt terminal failure had the same stored semantic state.
+Both legacy fail/complete routes rejected native-only auth even with
+legacy write opt-in enabled, unchanged job/execution rows. Debug C17
+build, download progress unit and route audit passed.

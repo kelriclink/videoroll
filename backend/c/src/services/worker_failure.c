@@ -659,7 +659,10 @@ int vr_worker_execution_fail(vr_db_pool *database, const char *execution_id,
         goto done;
     }
     (void)saved_state;
-    bool fence_matches = saved_fence != NULL &&
+    /* Rust is_fence requires a nonempty stored fence. Constant-time equality
+     * alone treats two zero-length values as equal; such a row must never
+     * authorize a retry, terminal failure, or stop acknowledgment. */
+    bool fence_matches = saved_fence != NULL && saved_fence_length != 0U &&
         saved_fence_length == fence_length &&
         vr_crypto_constant_time_equal((const unsigned char *)saved_fence,
                                       (const unsigned char *)fence,
