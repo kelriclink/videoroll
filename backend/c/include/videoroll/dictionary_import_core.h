@@ -57,4 +57,22 @@ bool vr_dictionary_import_stream_delimited_fd(int fd,const char *format,const ch
 bool vr_dictionary_import_persist_stream_fd(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,
                       const char *fields,size_t fields_length,const char *filename,const char *trusted_archive_path,
                       int archive_fd,uint64_t expected_size,const char *expected_sha,char **response,vr_error *error);
+/* Dormant incremental multipart receive. Feed only on worker/caller thread,
+ * never HTTP reactor. Root is trusted configuration; cancellation pointer
+ * must outlive stream finish/abort; canonical framing,
+ * 512MiB file/513MiB body, <=128 fields, 8KiB field/header bounds. */
+#define VR_DICTIONARY_STREAM_MULTIPART_MAX (VR_DICTIONARY_STREAM_FILE_MAX+1024ULL*1024ULL)
+typedef struct vr_dictionary_upload_stream vr_dictionary_upload_stream;
+typedef struct {
+    int fd;char *filename,*fields_json,*archive_path;uint64_t size;char sha256[65];
+} vr_dictionary_stream_receipt;
+int vr_dictionary_upload_stream_begin(const char *media,const char *configured_root,const atomic_bool *cancelled,
+                                       vr_dictionary_upload_stream **stream,vr_error *error);
+int vr_dictionary_upload_stream_feed(vr_dictionary_upload_stream *stream,const void *data,size_t length,vr_error *error);
+/* finish consumes stream, publishes only valid complete receive, returns
+ * owned readonly pinned fd and generated path/receipt. Free closes fd and
+ * memory, never deletes the valid archive even after later config/SQL error. */
+int vr_dictionary_upload_stream_finish(vr_dictionary_upload_stream **stream,vr_dictionary_stream_receipt **receipt,vr_error *error);
+bool vr_dictionary_upload_stream_abort(vr_dictionary_upload_stream **stream,vr_error *error);
+void vr_dictionary_stream_receipt_free(vr_dictionary_stream_receipt *receipt);
 #endif

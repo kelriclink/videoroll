@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/dictionary_import_core.h"
+#include "videoroll/storage.h"
+#include "yyjson.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <inttypes.h>
@@ -82,7 +84,87 @@ static int persist_stream_main(char **argv){
     return 0;
 }
 
+
+static int receipt_output(vr_dictionary_stream_receipt *receipt){
+    vr_error e;char hash[65];uint64_t size=0;
+    if(!receipt||receipt->fd<0||(fcntl(receipt->fd,F_GETFL)&O_ACCMODE)!=O_RDONLY||
+       lseek(receipt->fd,3,SEEK_SET)!=3||
+       !vr_storage_fd_sha256(receipt->fd,hash,&size,&e)||size!=receipt->size||strcmp(hash,receipt->sha256)!=0||
+       lseek(receipt->fd,0,SEEK_CUR)!=3)return 2;
+    yyjson_doc *fields=yyjson_read(receipt->fields_json,strlen(receipt->fields_json),0U);
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *obj=doc?yyjson_mut_obj(doc):NULL;char *text=NULL;
+    if(obj&&fields&&yyjson_mut_obj_add_strcpy(doc,obj,"filename",receipt->filename)&&
+       yyjson_mut_obj_add_strcpy(doc,obj,"archive_path",receipt->archive_path)&&
+       yyjson_mut_obj_add_strcpy(doc,obj,"sha256",receipt->sha256)&&
+       yyjson_mut_obj_add_uint(doc,obj,"bytes",receipt->size)&&
+       yyjson_mut_obj_add_val(doc,obj,"fields",yyjson_val_mut_copy(doc,yyjson_doc_get_root(fields)))){
+        yyjson_mut_doc_set_root(doc,obj);text=yyjson_mut_write(doc,0U,NULL);
+    }
+    yyjson_doc_free(fields);yyjson_mut_doc_free(doc);
+    if(!text)return 2;
+    puts(text);free(text);return 0;
+}
+static int receive_result(vr_dictionary_upload_stream **stream,int status,vr_error *e){
+    vr_dictionary_stream_receipt *receipt=NULL;
+    if(*stream){
+        int finished=vr_dictionary_upload_stream_finish(stream,&receipt,e);
+        if(status!=200&&finished!=status){vr_dictionary_stream_receipt_free(receipt);return 2;}
+        status=finished;
+    }
+    if(status!=200){
+        if(receipt)return 2;
+        printf("ERR:%d:%s\n",status,e->message);return 0;
+    }
+    int rc=receipt_output(receipt);vr_dictionary_stream_receipt_free(receipt);return rc;
+}
+static int receive_stream_main(char **argv){
+    atomic_bool cancelled=ATOMIC_VAR_INIT(false);vr_error e;vr_dictionary_upload_stream *stream=NULL;
+    size_t chunk=strtoull(argv[4],NULL,10);
+    if(chunk==0||chunk>65536U)return 2;
+    const char *mode=argv[5];uint64_t stop=0,seen=0;bool aborting=false;
+    if(strcmp(mode,"pre_cancel")==0)atomic_store(&cancelled,true);
+    else if(strncmp(mode,"cancel:",7U)==0)stop=strtoull(mode+7,NULL,10);
+    else if(strncmp(mode,"abort:",6U)==0){stop=strtoull(mode+6,NULL,10);aborting=true;}
+    unsigned char *buffer=malloc(chunk);if(!buffer)return 2;
+    int status=vr_dictionary_upload_stream_begin(argv[3],argv[2],&cancelled,&stream,&e);
+    while(status==200){
+        size_t n=fread(buffer,1U,chunk,stdin);
+        if(!n){if(ferror(stdin))status=500;break;}
+        status=vr_dictionary_upload_stream_feed(stream,buffer,n,&e);seen+=(uint64_t)n;
+        if(status==200&&stop&&seen>=stop){
+            if(aborting){
+                bool okay=vr_dictionary_upload_stream_abort(&stream,&e);free(buffer);
+                if(!okay)return 2;
+                puts("ERR:503:dictionary upload aborted");return 0;
+            }
+            atomic_store(&cancelled,true);
+            status=vr_dictionary_upload_stream_feed(stream,NULL,0U,&e);break;
+        }
+    }
+    free(buffer);
+    return receive_result(&stream,status,&e);
+}
+static int receive_limit_main(char **argv){
+    atomic_bool cancelled=ATOMIC_VAR_INIT(false);vr_error e;vr_dictionary_upload_stream *stream=NULL;
+    static char chunk[65536];memset(chunk,'x',sizeof(chunk));
+    uint64_t remain=strtoull(argv[3],NULL,10);
+    if(remain>VR_DICTIONARY_STREAM_FILE_MAX+1U)return 2;
+    int status=vr_dictionary_upload_stream_begin("multipart/form-data; boundary=limit",argv[2],&cancelled,&stream,&e);
+    static const char head[]="--limit\r\nContent-Disposition: form-data; name=\"file\"; filename=\"limit.dat\"\r\n\r\n";
+    if(status==200)status=vr_dictionary_upload_stream_feed(stream,head,sizeof(head)-1U,&e);
+    while(status==200&&remain){
+        size_t n=remain<sizeof(chunk)?(size_t)remain:sizeof(chunk);
+        status=vr_dictionary_upload_stream_feed(stream,chunk,n,&e);remain-=(uint64_t)n;
+    }
+    static const char end[]="\r\n--limit--\r\n";
+    if(status==200)status=vr_dictionary_upload_stream_feed(stream,end,sizeof(end)-1U,&e);
+    return receive_result(&stream,status,&e);
+}
+
 int main(int argc,char **argv) {
+    if(argc==6&&strcmp(argv[1],"receive-stream")==0)return receive_stream_main(argv);
+    if(argc==4&&strcmp(argv[1],"receive-limit")==0)return receive_limit_main(argv);
     if(argc==10&&strcmp(argv[1],"persist-stream")==0)return persist_stream_main(argv);
     if(argc==8&&(strcmp(argv[1],"stream")==0||strcmp(argv[1],"stream-delimited")==0))return stream_main(argv);
     bool config=argc==3&&strcmp(argv[1],"config")==0;

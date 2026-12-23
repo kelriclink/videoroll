@@ -3,6 +3,7 @@
 #include <locale.h>
 #include <strings.h>
 #include <expat.h>
+#include <openssl/evp.h>
 #include "videoroll/json.h"
 #include "videoroll/crypto.h"
 #include "videoroll/storage.h"
@@ -1464,6 +1465,275 @@ static int import_detail(int status,const vr_error *error,char **response){
     }
     yyjson_mut_doc_free(doc);return status;
 }
+
+/* Dormant incremental receive. This is a synchronous worker-side parser,
+ * never called on the HTTP reactor. Canonical browser multipart framing
+ * matches the existing strict bounded adapter; no preamble/extra epilogue. */
+typedef enum {MP_STREAM_INITIAL,MP_STREAM_SUFFIX,MP_STREAM_HEADERS,MP_STREAM_DATA,MP_STREAM_FINAL,MP_STREAM_BAD} mp_stream_phase;
+struct vr_dictionary_upload_stream {
+    mp_stream_phase phase;
+    const atomic_bool *cancelled;
+    char *root,*filename;
+    char archive_path[1026];
+    unsigned char delimiter[74],pending[74];
+    size_t delimiter_n,prefix[74],pending_n,initial_at;
+    unsigned char suffix_first;size_t suffix_n,final_n;
+    char headers[MP_HEADERS_MAX+4U];size_t headers_n;
+    char field_name[MP_FIELD_MAX+1U],field[MP_FIELD_MAX];size_t field_n,field_count;
+    bool file_part,file_seen,file_complete,in_part;
+    char sink[64U*1024U];size_t sink_n;
+    uint64_t body_bytes,file_bytes;
+    yyjson_mut_doc *fields;yyjson_mut_val *obj;
+    vr_storage_new_stream *writer;
+    EVP_MD_CTX *digest;
+    int status;vr_error failure;
+};
+static bool mp_stream_cancelled(const vr_dictionary_upload_stream *s){
+    return s->cancelled&&atomic_load(s->cancelled);
+}
+static int mp_stream_fail(vr_dictionary_upload_stream *s,int status,vr_error *error,const char *message){
+    if(message)vr_error_set(&s->failure,status==413?VR_ERROR_UNAVAILABLE:status==400?VR_ERROR_INVALID_ARGUMENT:
+                            status==503?VR_ERROR_UNAVAILABLE:VR_ERROR_INTERNAL,"%s",message);
+    else if(error&&error->code!=VR_ERROR_NONE)s->failure=*error;
+    else vr_error_set(&s->failure,VR_ERROR_INTERNAL,"dictionary multipart stream failed");
+    s->phase=MP_STREAM_BAD;s->status=status;
+    vr_error cleanup;
+    if(!vr_storage_new_stream_abort(&s->writer,&cleanup)){
+        s->failure=cleanup;s->status=500;
+    }
+    if(error)*error=s->failure;
+    return s->status;
+}
+bool vr_dictionary_upload_stream_abort(vr_dictionary_upload_stream **stream,vr_error *error){
+    vr_error_clear(error);if(!stream||!*stream)return true;
+    vr_dictionary_upload_stream *s=*stream;*stream=NULL;
+    bool okay=vr_storage_new_stream_abort(&s->writer,error);
+    EVP_MD_CTX_free(s->digest);yyjson_mut_doc_free(s->fields);
+    free(s->root);free(s->filename);free(s);return okay;
+}
+void vr_dictionary_stream_receipt_free(vr_dictionary_stream_receipt *receipt){
+    if(!receipt)return;
+    if(receipt->fd>=0)(void)close(receipt->fd);
+    free(receipt->filename);free(receipt->fields_json);free(receipt->archive_path);free(receipt);
+}
+int vr_dictionary_upload_stream_begin(const char *media,const char *configured_root,const atomic_bool *cancelled,
+                                       vr_dictionary_upload_stream **stream,vr_error *error){
+    vr_error_clear(error);if(!stream)return 500;*stream=NULL;
+    char boundary[71];
+    if(!vr_dictionary_import_boundary(media,boundary)){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Invalid boundary for multipart/form-data request");return 400;
+    }
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){
+        vr_error_set(error,VR_ERROR_CONFLICT,"V1 dictionary writes disabled");return 409;
+    }
+    if(cancelled&&atomic_load(cancelled)){
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary upload cancelled");return 503;
+    }
+    const char *root=configured_root?configured_root:"data/dictionaries";
+    if(strlen(root)>700U||!utf8(literal(root))){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"dictionary archive root exceeds bound");return 500;
+    }
+    vr_dictionary_upload_stream *s=calloc(1,sizeof(*s));
+    if(!s)goto oom;
+    s->root=strdup(root);s->fields=yyjson_mut_doc_new(NULL);s->obj=s->fields?yyjson_mut_obj(s->fields):NULL;
+    if(!s->root||!s->obj){(void)vr_dictionary_upload_stream_abort(&s,NULL);goto oom;}
+    yyjson_mut_doc_set_root(s->fields,s->obj);
+    s->phase=MP_STREAM_INITIAL;s->cancelled=cancelled;
+    size_t n=strlen(boundary);s->delimiter_n=n+4U;
+    memcpy(s->delimiter,"\r\n--",4U);memcpy(s->delimiter+4U,boundary,n);
+    for(size_t i=1,matched=0;i<s->delimiter_n;++i){
+        while(matched&&s->delimiter[i]!=s->delimiter[matched])matched=s->prefix[matched-1U];
+        if(s->delimiter[i]==s->delimiter[matched])++matched;
+        s->prefix[i]=matched;
+    }
+    *stream=s;return 200;
+oom:
+    vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary multipart stream allocation failed");return 500;
+}
+static int mp_stream_flush(vr_dictionary_upload_stream *s,vr_error *error){
+    if(mp_stream_cancelled(s))return mp_stream_fail(s,503,error,"dictionary upload cancelled");
+    if(s->sink_n){
+        if(!vr_storage_new_stream_write(s->writer,s->sink,s->sink_n,error))return mp_stream_fail(s,500,error,NULL);
+        if(EVP_DigestUpdate(s->digest,s->sink,s->sink_n)!=1)return mp_stream_fail(s,500,error,"dictionary upload hash failed");
+        s->sink_n=0;
+    }
+    return 200;
+}
+static int mp_stream_emit(vr_dictionary_upload_stream *s,const unsigned char *data,size_t n,vr_error *error){
+    if(s->file_part){
+        if((uint64_t)n>VR_DICTIONARY_STREAM_FILE_MAX-s->file_bytes)
+            return mp_stream_fail(s,413,error,"dictionary upload exceeds 512 MiB");
+        s->file_bytes+=(uint64_t)n;
+        for(size_t at=0;at<n;){
+            size_t take=n-at,room=sizeof(s->sink)-s->sink_n;if(take>room)take=room;
+            memcpy(s->sink+s->sink_n,data+at,take);s->sink_n+=take;at+=take;
+            if(s->sink_n==sizeof(s->sink)){
+                int status=mp_stream_flush(s,error);if(status!=200)return status;
+            }
+        }
+    }else{
+        if(n>MP_FIELD_MAX-s->field_n)return mp_stream_fail(s,413,error,"dictionary form field exceeds 8 KiB");
+        memcpy(s->field+s->field_n,data,n);s->field_n+=n;
+    }
+    return 200;
+}
+static int mp_stream_headers(vr_dictionary_upload_stream *s,vr_error *error){
+    char filename[MP_FIELD_MAX+1U];bool has_filename=false;
+    if(!mp_headers((piece){s->headers,s->headers_n-4U},s->field_name,filename,&has_filename))
+        return mp_stream_fail(s,400,error,"malformed dictionary multipart upload");
+    s->file_part=strcmp(s->field_name,"file")==0;s->field_n=0;
+    if(s->file_part){
+        if(s->file_seen)return mp_stream_fail(s,400,error,"only one dictionary file may be uploaded");
+        s->file_seen=true;s->filename=strdup(has_filename?filename:"dictionary.dat");
+        if(!s->filename)return mp_stream_fail(s,500,error,"dictionary multipart stream allocation failed");
+        char key[1025];const char *anchor=NULL;
+        if(!archive_key(s->root,s->filename,key,s->archive_path,&anchor,error)||
+           !vr_storage_new_stream_begin(anchor,key,&s->writer,error))return mp_stream_fail(s,500,error,NULL);
+        s->digest=EVP_MD_CTX_new();
+        if(!s->digest||EVP_DigestInit_ex(s->digest,EVP_sha256(),NULL)!=1)
+            return mp_stream_fail(s,500,error,"dictionary upload hash failed");
+    }else if(++s->field_count>MP_FIELDS_MAX)
+        return mp_stream_fail(s,413,error,"dictionary upload exceeds field count budget");
+    s->in_part=true;s->phase=MP_STREAM_DATA;s->pending_n=0;return 200;
+}
+static int mp_stream_end_part(vr_dictionary_upload_stream *s,vr_error *error){
+    if(!s->in_part)return 200;
+    if(s->file_part){
+        int status=mp_stream_flush(s,error);if(status!=200)return status;
+        s->file_complete=true;
+    }else{
+        if(!utf8((piece){s->field,s->field_n}))
+            return mp_stream_fail(s,400,error,"dictionary form field must be UTF-8");
+        yyjson_mut_val *k=yyjson_mut_strcpy(s->fields,s->field_name),
+                       *v=yyjson_mut_strncpy(s->fields,s->field,s->field_n);
+        if(!k||!v||!yyjson_mut_obj_add(s->obj,k,v))
+            return mp_stream_fail(s,500,error,"dictionary multipart stream allocation failed");
+    }
+    s->in_part=false;return 200;
+}
+/* Existing upload KMP prefix logic, but writes are batched and multi-part
+ * field values stay bounded. No complete delimiter may enter file payload. */
+static int mp_stream_data_byte(vr_dictionary_upload_stream *s,unsigned char byte,vr_error *error){
+    while(s->pending_n&&byte!=s->delimiter[s->pending_n]){
+        size_t fallback=s->prefix[s->pending_n-1U],emit=s->pending_n-fallback;
+        int status=mp_stream_emit(s,s->pending,emit,error);if(status!=200)return status;
+        if(fallback)memmove(s->pending,s->pending+emit,fallback);
+        s->pending_n=fallback;
+    }
+    if(byte==s->delimiter[s->pending_n]){
+        s->pending[s->pending_n++]=byte;
+        if(s->pending_n==s->delimiter_n){s->pending_n=0;s->phase=MP_STREAM_SUFFIX;s->suffix_n=0;}
+        return 200;
+    }
+    return mp_stream_emit(s,&byte,1U,error);
+}
+int vr_dictionary_upload_stream_feed(vr_dictionary_upload_stream *s,const void *data,size_t length,vr_error *error){
+    vr_error_clear(error);
+    if(!s){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid dictionary upload stream");return 400;}
+    if(s->phase==MP_STREAM_BAD){if(error)*error=s->failure;return s->status;}
+    if(!data&&length)return mp_stream_fail(s,400,error,"malformed dictionary multipart upload");
+    if(mp_stream_cancelled(s))return mp_stream_fail(s,503,error,"dictionary upload cancelled");
+    if((uint64_t)length>VR_DICTIONARY_STREAM_MULTIPART_MAX-s->body_bytes)
+        return mp_stream_fail(s,413,error,"dictionary multipart upload exceeds 513 MiB");
+    s->body_bytes+=(uint64_t)length;
+    const unsigned char *b=data;
+    for(size_t i=0;i<length;){
+        if((i%16384U)==0U&&mp_stream_cancelled(s))return mp_stream_fail(s,503,error,"dictionary upload cancelled");
+        /* Fast path copies entire spans that cannot start a delimiter. */
+        if(s->phase==MP_STREAM_DATA&&!s->pending_n&&b[i]!=s->delimiter[0]){
+            size_t scan=length-i;if(scan>sizeof(s->sink))scan=sizeof(s->sink);
+            const unsigned char *start=memchr(b+i,s->delimiter[0],scan);
+            size_t n=start?(size_t)(start-(b+i)):scan;
+            int status=mp_stream_emit(s,b+i,n,error);if(status!=200)return status;
+            i+=n;continue;
+        }
+        unsigned char ch=b[i++];
+        switch(s->phase){
+            case MP_STREAM_INITIAL:
+                if(ch!=s->delimiter[s->initial_at+2U])
+                    return mp_stream_fail(s,400,error,"malformed dictionary multipart upload");
+                if(++s->initial_at==s->delimiter_n-2U){s->phase=MP_STREAM_SUFFIX;s->suffix_n=0;}
+                break;
+            case MP_STREAM_SUFFIX:
+                if(!s->suffix_n){s->suffix_first=ch;s->suffix_n=1U;break;}
+                else{
+                    bool more=s->suffix_first=='\r'&&ch=='\n',final=s->suffix_first=='-'&&ch=='-';
+                    if(!more&&!final)return mp_stream_fail(s,400,error,"malformed dictionary multipart upload");
+                    int status=mp_stream_end_part(s,error);if(status!=200)return status;
+                    s->phase=final?MP_STREAM_FINAL:MP_STREAM_HEADERS;
+                    s->headers_n=0U;s->final_n=0U;
+                }
+                break;
+            case MP_STREAM_HEADERS:
+                if(s->headers_n==sizeof(s->headers))
+                    return mp_stream_fail(s,413,error,"dictionary multipart headers exceed 8 KiB");
+                s->headers[s->headers_n++]=(char)ch;
+                if(s->headers_n>=4U&&memcmp(s->headers+s->headers_n-4U,"\r\n\r\n",4U)==0){
+                    int status=mp_stream_headers(s,error);if(status!=200)return status;
+                }
+                break;
+            case MP_STREAM_DATA:{
+                int status=mp_stream_data_byte(s,ch,error);if(status!=200)return status;break;
+            }
+            case MP_STREAM_FINAL:
+                if(s->final_n>=2U||ch!=(s->final_n==0U?'\r':'\n'))
+                    return mp_stream_fail(s,400,error,"malformed dictionary multipart upload");
+                ++s->final_n;break;
+            case MP_STREAM_BAD:
+                if(error)*error=s->failure;
+                return s->status;
+        }
+    }
+    return 200;
+}
+int vr_dictionary_upload_stream_finish(vr_dictionary_upload_stream **stream,vr_dictionary_stream_receipt **receipt,vr_error *error){
+    vr_error_clear(error);if(receipt)*receipt=NULL;
+    if(!stream||!*stream||!receipt){
+        (void)vr_dictionary_upload_stream_abort(stream,NULL);
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid dictionary upload stream finish");return 400;
+    }
+    vr_dictionary_upload_stream *s=*stream;int status=500;
+    vr_dictionary_stream_receipt *out=NULL;vr_storage_new_file *file=NULL;
+    if(s->phase==MP_STREAM_BAD){if(error)*error=s->failure;status=s->status;goto done;}
+    if(mp_stream_cancelled(s)){status=mp_stream_fail(s,503,error,"dictionary upload cancelled");goto done;}
+    if(s->phase!=MP_STREAM_FINAL||s->final_n==1U){status=mp_stream_fail(s,400,error,"malformed dictionary multipart upload");goto done;}
+    if(!s->file_complete){status=mp_stream_fail(s,400,error,"dictionary upload file is required");goto done;}
+    out=calloc(1,sizeof(*out));if(!out)goto oom;out->fd=-1;
+    out->filename=strdup(s->filename);out->archive_path=strdup(s->archive_path);
+    out->fields_json=yyjson_mut_write(s->fields,0,NULL);out->size=s->file_bytes;
+    if(!out->filename||!out->archive_path||!out->fields_json)goto oom;
+    unsigned char digest[EVP_MAX_MD_SIZE];unsigned int n=0;
+    if(EVP_DigestFinal_ex(s->digest,digest,&n)!=1||n!=32U){
+        status=mp_stream_fail(s,500,error,"dictionary upload hash failed");goto done;
+    }
+    static const char hex[]="0123456789abcdef";
+    for(size_t i=0;i<32;++i){out->sha256[i*2U]=hex[digest[i]>>4];out->sha256[i*2U+1U]=hex[digest[i]&15U];}
+    out->sha256[64]=0;
+    if(mp_stream_cancelled(s)){status=mp_stream_fail(s,503,error,"dictionary upload cancelled");goto done;}
+    if(!vr_storage_new_stream_publish(&s->writer,&file,&out->fd,error)){status=500;goto done;}
+    struct stat info;
+    if(fstat(out->fd,&info)!=0||!S_ISREG(info.st_mode)||info.st_size<0||(uint64_t)info.st_size!=out->size){
+        vr_error_set(error,VR_ERROR_INTERNAL,"dictionary archive size mismatch");goto done;
+    }
+    /* Receive is now complete: no rollback handle after success, even if
+     * caller later rejects config/parser/SQL or closes the receipt fd. */
+    if(!vr_storage_new_file_finish(file,true,error)){file=NULL;goto done;}
+    file=NULL;
+    *receipt=out;out=NULL;status=200;goto done;
+oom:
+    vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary multipart stream allocation failed");
+done:
+    if(file)(void)vr_storage_new_file_finish(file,false,NULL);
+    vr_dictionary_stream_receipt_free(out);
+    vr_error cleanup;
+    if(!vr_dictionary_upload_stream_abort(stream,&cleanup)&&status!=200){
+        if(error)*error=cleanup;
+        status=500;
+    }
+    return status;
+}
+
 int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const char *boundary,
                                    const char *body,size_t length,const atomic_bool *cancelled,char **response,vr_error *error){
     if(!response)return 500;

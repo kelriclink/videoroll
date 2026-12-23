@@ -770,6 +770,11 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 - 先对照原字典 Rust receive 的 create_new / chunk write / sync_all / malformed cleanup，以及已经审查的 C `vr_storage_install_new`、`vr_storage_new_file_finish` parent fd/inode/no-replace helper。提取相同锚定目录/openat nofollow/unique temp/atomic linkat/fsync 成 begin/write/publish/abort，既有 memory install 利用同一实现。publish 可交付 **只读** pinned archive fd 与原 rollback handle，abort 消耗 writer、按 inode 只删除自己的临时/已链接文件；空生成目录可能留存，绝不递归删除；可信目录同 UID/admin 恶意 rename/unlink 不在保证内。无 active 流式 HTTP 调用。原 no-replace、并发 collision、替换身份、symlink 拒绝，以及新 incremental binary chunks/read-only fd/abort/conflict/latched invalid write 单测与完整 Debug -j1 全通过（wc_job_Pp2PaTU5HyIYc4IG）。
 
+### Dormant 增量 multipart raw archive receive（非 HTTP reactor）
+
+- 原 Rust `subtitle_dictionary_import_v1::{receive,safe_filename,Upload,router}` 和 multer3.1.0 源行为对照，沿用原 C 严格 MIME/header/name/filename tokenizer 与已审查增量 no-replace storage writer。KMP delimiter pending prefix 跨任意 feed chunk，64KiB buffered file sink（避免逐字节磁盘写）、SHA256 EVP increment、512MiB raw file、513MiB whole multipart、128 字段/8KiB 各字段与 header 额外安全边界；重复普通字段原 last-wins、UTF8 field/NUL raw bytes、filename missing/empty/Windows/path traversal safety，重复 file 明确拒绝。完整末界面前仅拥有 private temporary fd；malformed/late invalid field/cancel/abort 删除自己 inode 的 temp，无 final archive，空生成目录可留存（不递归删除）。成功 finish 原子不覆盖+file/parent fsync，移交只读 pinned fd、raw SHA256/bytes、生成安全 archive path、filename/fields JSON；receipt free 仅关闭 fd/释放内存，原文件永远保留给后续 config/parser/SQL（含失败/未知 commit）。取消 cooperative，阻塞内核写/fsync 不保证及时；caller 必须在后台 worker，未接 HTTP callback/队列/真实 DB。Rust 接受 preamble/epilogue/最终 CRLF 部分；C 延续已有 canonical framing stricter 拒绝且无残留文件，明确 partial。
+- 实际原 Rust `receive()` 函数体直接提取、multer3.1.0/Tokio pinned oracle synthetic chunks：29 组原始 filename/fields/file bytes/checksum/status/错误 cleanup 一致，1-byte 到64KiB 及 >2MiB binary；另三组 Rust 接受而 C strict preamble/epilogue/partial CRLF 拒绝，config-invalid 成功 receive 保留、8KiB/128 fields/header、取消/abort/符号链接/gate 拒绝。C-only 64KiB 重复块生成真实 512MiB 文件、read-only fd 重新 hash 验证成功，+1 byte 拒绝且 temp 清理（单次最大一个 synthetic 512MiB archive，project temp 目录已清理），wc_job_zO0BNQSxkxNzxPgi 全通过。未声称 513MiB 整 body 极值实际 HTTP 或 512MiB streaming API 完成；原 3MiB/2MiB Content-Length HTTP partial 路由保持不变。
+
 ## C 代码和依赖放置
 
 - 项目自有业务逻辑放在 `backend/c/src/services/`，公开模块接口放在 `backend/c/include/videoroll/`。
