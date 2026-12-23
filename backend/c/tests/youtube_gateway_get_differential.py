@@ -5,7 +5,6 @@ Actual paired Rust/C API + standalone youtube-ingest roles, isolated PG18,
 synthetic source rows, no network/platform/yt-dlp. Direct LWS raw alias
 mismatches are a known cutover blocker, not accepted contract parity.
 """
-from datetime import datetime
 import hashlib
 import hmac
 import http.client
@@ -23,7 +22,6 @@ SECRET='isolated-youtube-gateway-service-secret'
 HMAC='v1.'+hmac.new(SECRET.encode(),b'videoroll-internal-service:v1',hashlib.sha256).hexdigest()
 BROWSER={'x-videoroll-v2-internal-token':f.TOKEN}
 INTERNAL={'x-videoroll-internal-token':HMAC}
-DATE_FIELDS=('created_at','updated_at','last_scan_started_at','last_scan_finished_at','last_nonempty_scan_finished_at')
 DENIED=(404,'application/json',{'detail':'youtube browser operation not found'})
 NOT_FOUND=(404,'application/json',{'detail':'Not Found'})
 UNAUTHORIZED=(401,'application/json',{'detail':'not authorized'})
@@ -69,12 +67,6 @@ def snapshot():
     return f.sql("SELECT jsonb_build_array((SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM youtube_sources s),(SELECT count(*) FROM tasks),(SELECT count(*) FROM ingested_videos))::text")
 
 
-def temporal_projection(rows):
-    # Temporary explicit normalization of the known typed timestamp gap.
-    # Source DTO UTC exactness is a separate narrowly qualified follow-up.
-    return [{k:datetime.fromisoformat(v) if k in DATE_FIELDS and v is not None else v for k,v in row.items()} for row in rows]
-
-
 def run(api,service,ids):
     before=snapshot(); count=0
     def exact(ports,path,headers,expected):
@@ -85,7 +77,7 @@ def run(api,service,ids):
     for ports,path,auth in ((api,'/api/v1/youtube/sources',BROWSER),(api,'/api/v1/youtube/sources',{'Authorization':'Bearer '+f.TOKEN}),(service,'/youtube/sources',INTERNAL)):
         for suffix in ('','?limit=1','?ignored=%2F..%2F%3F&limit=-1'):
             a,b=[request(p,path+suffix,auth) for p in ports]
-            assert a[:2]==b[:2]==(200,'application/json') and temporal_projection(a[2])==temporal_projection(b[2]),(path,a,b)
+            assert a==b and a[:2]==(200,'application/json'),(path,a,b)
             assert [r['id'] for r in a[2]]==[ids[1],ids[0],ids[2]]
             assert [r['scan_running'] for r in a[2]]==[False,True,False]
             assert a[2][0]['source_url']=='https://www.youtube.com/playlist?list=PL12345678901234567890' and a[2][1]['source_url']=='https://www.youtube.com/channel/UC12345678901234567890' and a[2][2]['source_url']=='https://example.invalid/fixture'
@@ -117,7 +109,14 @@ def run(api,service,ids):
     print('RAW PATH BLOCKERS (Rust status, C status):',blockers,flush=True)
     if '--require-raw-path-fidelity' in sys.argv and blockers:
         raise AssertionError('raw path admission is still not qualified')
-    print('Canonical list datetime spellings normalized explicitly in this test; typed UTC projection is separate.',flush=True)
+    print('Canonical list SourceRead timestamps, nullable precision and original UTC order match exactly.',flush=True)
+    # Remove only isolated seeded rows, then qualify empty-list projection.
+    f.sql("DELETE FROM youtube_sources WHERE id IN ("+','.join(f.literal(value)+'::uuid' for value in ids)+")")
+    empty=snapshot()
+    exact(api,'/api/v1/youtube/sources',BROWSER,(200,'application/json',[]))
+    exact(service,'/youtube/sources',INTERNAL,(200,'application/json',[]))
+    assert snapshot()==empty
+    print('PASS empty browser/internal source list exact and unchanged',flush=True)
 
 
 def main():

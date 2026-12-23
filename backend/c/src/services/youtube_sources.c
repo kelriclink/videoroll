@@ -5246,11 +5246,27 @@ done:
     return succeeded;
 }
 
+/* Rust SourceRead uses Chrono DateTime<Utc> serde (Z, 0/3/6 fractional
+ * digits for PostgreSQL microseconds). Format only the list DTO's typed
+ * date fields; retain source_fields_sql for create/patch receipts and
+ * order by the original timestamptz rather than serialized text. */
+#define VR_SOURCE_READ_US(expr) "to_char((" expr ") AT TIME ZONE 'UTC','US')"
+#define VR_SOURCE_READ_UTC(expr) \
+    "(to_char((" expr ") AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') ||" \
+    " CASE WHEN " VR_SOURCE_READ_US(expr) "='000000' THEN ''" \
+    " WHEN right(" VR_SOURCE_READ_US(expr) ",3)='000' THEN '.'||left(" \
+    VR_SOURCE_READ_US(expr) ",3) ELSE '.'||" VR_SOURCE_READ_US(expr) " END ||'Z')"
+
 bool vr_youtube_sources_list_json(vr_db_pool *database, char **json,
                                   size_t *json_length, vr_error *error) {
     static const char sql[] =
-        "SELECT COALESCE(json_agg(to_json(source_row) ORDER BY created_at DESC)::text,'[]') "
-        "FROM (";
+        "SELECT COALESCE(jsonb_agg(to_jsonb(source_row)||jsonb_build_object("
+        "'created_at'," VR_SOURCE_READ_UTC("source_row.created_at") ","
+        "'updated_at'," VR_SOURCE_READ_UTC("source_row.updated_at") ","
+        "'last_scan_started_at'," VR_SOURCE_READ_UTC("source_row.last_scan_started_at") ","
+        "'last_scan_finished_at'," VR_SOURCE_READ_UTC("source_row.last_scan_finished_at") ","
+        "'last_nonempty_scan_finished_at'," VR_SOURCE_READ_UTC("source_row.last_nonempty_scan_finished_at")
+        ") ORDER BY source_row.created_at DESC)::text,'[]') FROM (";
     static const char tail[] = ") source_row";
     const size_t source_length = sizeof(source_fields_sql) - 1U;
     const size_t sql_length = sizeof(sql) - 1U;
@@ -5278,6 +5294,9 @@ bool vr_youtube_sources_list_json(vr_db_pool *database, char **json,
     vr_db_result_free(result);
     return succeeded;
 }
+
+#undef VR_SOURCE_READ_UTC
+#undef VR_SOURCE_READ_US
 
 bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
                                    const char *body, size_t body_length,

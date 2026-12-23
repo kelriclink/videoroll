@@ -936,3 +936,28 @@ Do not reconstruct raw target from decoded path; tested first-ingress
 raw policy/direct bypass still required. No production config or new
 external network access, root bare `/youtube` fallback discrepancy not
 in wildcard scope. Typed list UTC projection separate follow-up.
+
+### YouTube source list typed UTC dates (separate read-only DTO fix)
+
+Original `youtube_sources_v1.rs::SourceRead` declares five Chrono
+`DateTime<Utc>` date fields (last scan started/finished, last nonempty
+scan finished optional; created/updated required) and `list` serializes
+rows directly in descending actual created timestamp. Pre-edit actual
+browser and standalone HMAC list output was identical except JSON
+PostgreSQL `+00:00` vs Chrono `Z`. C `vr_youtube_sources_list_json` now
+projects only these five fields in the list wrapper using UTC and 0/3/6
+fractional digits, preserving nulls, SQL ownership/scan state, and raw
+timestamptz ordering. Shared `source_fields_sql` used by create/patch
+receipts remains unchanged; no mutation, DB schema, auth, route count
+or external action changed.
+
+Actual four-process `youtube_gateway_get_differential.py` rerun passed
+46 cases with **no timestamp normalization**, 3 populated fixture rows
+(0/3/6 fractional precision, nonzero timezone offsets, optional null,
+source fallback/custom URL, active/expired/absent scan lock, query
+ignored, descending actual UTC order) and two empty-list exact cases
+browser/internal after deleting only synthetic rows. All read snapshots
+unchanged, normal wildcard refusals and HMAC isolation exact. Eight raw
+static/dot/slash alias blockers deliberately still reported. Debug C17,
+download progress unit and 217 route audit passed. GET wildcard remains
+partial, contract inventory_only; concrete GET list already implemented.
