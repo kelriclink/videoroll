@@ -107,7 +107,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_youtube_start", "start_auto_youtube_for_existing_task", "AutoYouTubeTaskStartResponse", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/dubbing", "create", "RemoteJobResponse", "partial", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/publish", "enqueue_publish_job", "RemotePublishResponse", "partial", "inventory_only", false},
-    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/publish_all", "publish_all_platforms", "PublishAllResultResponse", "not_started", "inventory_only", false},
+    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/publish_all", "publish_all_platforms", "PublishAllResultResponse", "partial", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/publish_review", "run_task_publish_review", "TaskPublishReviewRead", "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/resume", "resume_stopped_task", "TaskRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/stop", "stop_task", "TaskRead", "implemented", "inventory_only", false},
