@@ -11,18 +11,22 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 83 | 6 | 43 |
-| `subtitle_service` | 55 | 2 | 1 | 52 |
+| `subtitle_service` | 55 | 5 | 1 | 49 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 1 | 0 | 9 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **95** | **7** | **115** |
+| **合计** | **217** | **98** | **7** | **112** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：字幕词典只读管理
+- 编码前对照 Rust `subtitle_dictionary_v1.rs::{Source,Entry,Entry::value,source_value,sources,entries,presets,router}`、原 bootstrap SQL 的 `translation_dictionary_sources/entries`、`legacy_contracts.rs::service_router`、`legacy_service_v1.rs::{Boundary,guard}`、`parity.rs::V1_ADAPTERS`、原 `python_rust_subtitle_render_diff.py` dictionary fixture、`contract_orchestrator_v6.py` gateway 及 `src/web/src/pages/DictionaryPage.tsx` 的请求。GET 不触发写权限 gate、不更新使用量，复用原参数绑定查询、优先级/更新时间、source_id、语言、enabled、domain、关键词、limit/offset，保留 arbitrary JSON metadata/tags/aliases/examples 及翻译字符串原值；剔除 Unicode 空白和非字符串翻译，与 Rust 相同。
+- C 新增 `subtitle_dictionary.c`，在 public API auth 及原 standalone HMAC guard 后同一 handler 分派三条 GET：sources、entries、import-presets。隔离 PG18 全 schema，真实 Rust/C 各启动随机本机 API/standalone，23 种正常请求两种入口均同响应（时间格式按同一 instant 比较）、四种非法查询状态码、无认证/错误 HMAC、查询前后 entries 行完全一致；Debug 构建通过。未迁移写入、导入、lookup、promote；保留 inventory_only，尚未精确匹配 Axum query error 的 text/plain，未覆盖全部重复/超长 query 与 UUID 非 canonical 形式。
 
 ### 本次迁移记录：原片摘要与媒体 probe 租约控制
 

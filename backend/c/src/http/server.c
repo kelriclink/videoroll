@@ -20,6 +20,7 @@
 #include "videoroll/publish_draft.h"
 #include "videoroll/publish_review.h"
 #include "videoroll/subtitle_jobs.h"
+#include "videoroll/subtitle_dictionary.h"
 #include "videoroll/task_read.h"
 #include "videoroll/task_playout.h"
 #include "videoroll/task_create.h"
@@ -1764,6 +1765,70 @@ static bool query_execution_limit(struct lws *wsi, int64_t *limit) {
     return true;
 }
 
+static bool dictionary_query_text(struct lws *wsi, const char *name,
+                                  char output[2048], const char **value) {
+    int len=lws_get_urlarg_by_name_safe(wsi,name,output,2048);
+    *value=NULL;
+    if (len<=0) return true;
+    if (len>=2047) return false;
+    size_t start=0, trimmed=0;
+    if (!vr_management_trim_unicode_space(output,(size_t)len,&start,&trimmed)) return false;
+    memmove(output,output+start,trimmed);
+    output[trimmed]='\0';
+    *value=output;
+    return true;
+}
+
+static int subtitle_dictionary_handler(struct lws *wsi, vr_http_session *session,
+                                       const vr_http_context *context,const char *handler) {
+    if (strcmp(handler,"list_dictionary_import_presets_view")==0)
+        return queue_response(wsi,session,200,vr_dictionary_presets());
+    const bool entries=strcmp(handler,"list_dictionary_entries_view")==0;
+    char enabled_raw[16], query[2048], source_lang[2048], target_lang[2048], domain[2048],
+         source_id[64], limit_buf[32], offset_buf[32];
+    const char *filters[8]={NULL};
+    int64_t limit=100,offset=0;
+    int len=lws_get_urlarg_by_name_safe(wsi,"enabled",enabled_raw,sizeof(enabled_raw));
+    const char *enabled=NULL;
+    if (len>=0) {
+        if (strcmp(enabled_raw,"true")==0) enabled="true";
+        else if (strcmp(enabled_raw,"false")==0) enabled="false";
+        else goto invalid;
+    }
+    if (!query_execution_limit(wsi,&limit) ||
+        !dictionary_query_text(wsi,"q",query,&filters[1])) goto invalid;
+    (void)snprintf(limit_buf,sizeof(limit_buf),"%lld",(long long)limit);
+    char *payload=NULL;
+    vr_error error;
+    bool okay;
+    if (entries) {
+        if (!query_optional_uuid(wsi,"source_id",source_id,&filters[0]) ||
+            !dictionary_query_text(wsi,"source_lang",source_lang,&filters[2]) ||
+            !dictionary_query_text(wsi,"target_lang",target_lang,&filters[3]) ||
+            !dictionary_query_text(wsi,"domain",domain,&filters[4]) ||
+            !query_bounded_i64(wsi,"offset",0,INT64_MIN,INT64_MAX,&offset)) goto invalid;
+        if (offset<0) offset=0;
+        (void)snprintf(offset_buf,sizeof(offset_buf),"%lld",(long long)offset);
+        filters[5]=enabled; filters[6]=limit_buf; filters[7]=offset_buf;
+        okay=vr_dictionary_entries(context->database,filters,&payload,&error);
+    } else {
+        okay=vr_dictionary_sources(context->database,enabled,filters[1],limit_buf,&payload,&error);
+    }
+    if (!okay) return queue_response(wsi,session,500,"{\"detail\":\"internal server error\"}");
+    int result=queue_response(wsi,session,200,payload);
+    free(payload);
+    return result;
+invalid:
+    return queue_response(wsi,session,400,"{\"detail\":\"invalid dictionary query\"}");
+}
+
+static bool subtitle_dictionary_read_route(const vr_route_contract *route) {
+    return strcmp(route->service,"subtitle_service")==0 &&
+        (strcmp(route->handler,"list_dictionary_import_presets_view")==0 ||
+         strcmp(route->handler,"list_dictionary_sources_view")==0 ||
+         strcmp(route->handler,"list_dictionary_entries_view")==0);
+}
+
 static bool execution_uuid_from_path(const char *path, char output[37]) {
     static const char prefix[] = "/render-management/executions/";
     const char *segment;
@@ -3199,6 +3264,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
                                   "{\"detail\":\"Not Found\"}");
         }
+        if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
         if (strcmp(route->service, "subtitle_service") == 0 &&
             (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
             return subtitle_job_handler(wsi, session, context, path);
@@ -3388,6 +3454,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
     if (strcmp(route->service, "subtitle_service") == 0 &&
         (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
         return subtitle_job_handler(wsi, session, context, path);
