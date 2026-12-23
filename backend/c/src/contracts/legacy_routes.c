@@ -28,7 +28,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/desktop/grants", "create_grant", "DesktopGrantRead", "not_started", "inventory_only", false},
     {"orchestrator_api", "GET", "/health", "health", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/maintenance/storage/cleanup-terminal", "cleanup_terminal_storage_resources", "StorageResourceCleanupRead", "not_started", "inventory_only", false},
-    {"orchestrator_api", "GET", "/maintenance/workdir", "get_workdir_maintenance", "WorkdirMaintenanceRead", "not_started", "inventory_only", false},
+    {"orchestrator_api", "GET", "/maintenance/workdir", "get_workdir_maintenance", "WorkdirMaintenanceRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/maintenance/workdir/cleanup", "cleanup_workdir_maintenance", "WorkdirMaintenanceRead", "not_started", "inventory_only", false},
     {"orchestrator_api", "GET", "/operations/ai-usage", "get_ai_usage", "AIUsageSummaryRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/operations/ai-usage/pricing", "get_ai_usage_pricing", "AIUsagePricingRead", "implemented", "inventory_only", false},

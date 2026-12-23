@@ -339,7 +339,7 @@
       "handler": "get_workdir_maintenance",
       "operation_id": null,
       "response_model": "WorkdirMaintenanceRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

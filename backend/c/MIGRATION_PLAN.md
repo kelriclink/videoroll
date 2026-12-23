@@ -10,19 +10,24 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 85 | 6 | 41 |
+| `orchestrator_api` | 132 | 86 | 6 | 40 |
 | `subtitle_service` | 55 | 13 | 1 | 41 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 6 | 0 | 4 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **113** | **7** | **97** |
+| **合计** | **217** | **114** | **7** | **96** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：只读工作目录报告与异步扫描
+
+- 对照 Rust maintenance_workdir_v1 的 root_path/disk_entries/scan_tree/classify_found/classify/to_response、原 route/鉴权、原 schema/env 与 isolated test；C 可读工作目录分类/聚合但不删除或改状态。fd-relative O_NOFOLLOW 阻止 symlink 遍历；独立 19 目录 Rust/C bytes/order/UTC/归属/租约分类匹配。
+- 审查发现同步递归会阻塞 HTTP event loop，修复为独立后台两扫描任务、原 event loop timer 收结果、取消/引用计数/关机等待；访问信号及权限保持原边界。1M visited/128 depth/15s cooperative scan/20k owner/64MiB input 及局部 SQL 10s timeout，不返回部分结果；第三并发请求 503。实测两组 20k 文件扫描、health、取消复用、深度/截止时间/关机测试，原 HTTP/Render Worker 回归通过；独立复审批准，不宣称阻塞内核 I/O 或网络必然在截止时间内退出。只读 GET，清理未迁移。
 
 ### 本次迁移记录：B 站投稿回执查询
 

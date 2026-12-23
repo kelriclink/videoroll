@@ -39,10 +39,14 @@
 #include "videoroll/youtube_home_scan.h"
 #include "videoroll/youtube_sources.h"
 #include "videoroll/remote_auto_youtube.h"
+#include "videoroll/workdir_maintenance.h"
 
 #include <libwebsockets.h>
 
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <strings.h>
@@ -62,6 +66,10 @@
 #define VR_HTTP_WRITE_CHUNK 384U
 #define VR_HTTP_FILE_WRITE_CHUNK (64U * 1024U)
 #define VR_HTTP_HEADER_CAPACITY 4096U
+#define VR_WORKDIR_INFLIGHT_LIMIT 2U
+#define VR_WORKDIR_POLL_USECS 20000U
+
+typedef struct vr_http_workdir_job vr_http_workdir_job;
 
 typedef struct {
     char path[VR_HTTP_PATH_CAPACITY];
@@ -86,13 +94,54 @@ typedef struct {
     bool streaming_file;
     bool worker_upload_request;
     bool task_upload_request;
+    vr_http_workdir_job *workdir_job;
 } vr_http_session;
 
 typedef struct {
     const vr_config *config;
     vr_db_pool *database;
     const char *service_role;
+    atomic_uint workdir_inflight;
 } vr_http_context;
+
+struct vr_http_workdir_job {
+    atomic_uint references;
+    atomic_bool cancelled;
+    atomic_bool done;
+    vr_http_context *context;
+    bool okay;
+    char *body;
+};
+
+static void workdir_job_unref(vr_http_workdir_job *job) {
+    if (job != NULL && atomic_fetch_sub(&job->references, 1U) == 1U) {
+        free(job->body);
+        free(job);
+    }
+}
+
+/* Only the HTTP event loop ever sees the wsi or its session. Closing a
+ * socket releases its reference and signals cancellation; the worker keeps
+ * an independent reference until filesystem and SQL work is finished. */
+static void workdir_job_cancel(vr_http_session *session) {
+    if (session->workdir_job != NULL) {
+        atomic_store(&session->workdir_job->cancelled, true);
+        workdir_job_unref(session->workdir_job);
+        session->workdir_job = NULL;
+    }
+}
+
+static void *workdir_job_run(void *argument) {
+    vr_http_workdir_job *job = argument;
+    vr_http_context *context = job->context;
+    vr_error error;
+    job->okay = vr_workdir_maintenance_json(context->database, &job->cancelled,
+                                             &job->body, &error);
+    atomic_store(&job->done, true);
+    workdir_job_unref(job);
+    atomic_fetch_sub(&context->workdir_inflight, 1U);
+    return NULL;
+}
 
 static int queue_response(struct lws *wsi, vr_http_session *session,
                           unsigned int status, const char *json_body);
@@ -127,6 +176,7 @@ static const char *http_method_name(int method) {
 }
 
 static void reset_session(vr_http_session *session) {
+    workdir_job_cancel(session);
     if (session->worker_upload != NULL) {
         vr_worker_output_upload_abort(session->worker_upload);
         session->worker_upload = NULL;
@@ -3702,8 +3752,63 @@ static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
         "{\"detail\":\"Legacy previews and sentence rewriting have been removed. Create a new native YouDub job.\"}");
 }
 
+static int start_workdir_job(struct lws *wsi, vr_http_session *session,
+                             vr_http_context *context) {
+    if (atomic_fetch_add(&context->workdir_inflight, 1U) >= VR_WORKDIR_INFLIGHT_LIMIT) {
+        atomic_fetch_sub(&context->workdir_inflight, 1U);
+        return queue_response(wsi, session, 503U, "{\"detail\":\"workdir scanner busy\"}");
+    }
+    vr_http_workdir_job *job = calloc(1U, sizeof(*job));
+    if (job == NULL) {
+        atomic_fetch_sub(&context->workdir_inflight, 1U);
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    atomic_init(&job->references, 2U);
+    atomic_init(&job->cancelled, false);
+    atomic_init(&job->done, false);
+    job->context = context;
+    pthread_attr_t attributes;
+    pthread_t thread;
+    int rc = pthread_attr_init(&attributes);
+    if (rc == 0) {
+        rc = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        if (rc == 0) rc = pthread_create(&thread, &attributes, workdir_job_run, job);
+        (void)pthread_attr_destroy(&attributes);
+    }
+    if (rc != 0) {
+        free(job); /* no thread was started */
+        atomic_fetch_sub(&context->workdir_inflight, 1U);
+        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                              "{\"detail\":\"internal server error\"}");
+    }
+    session->workdir_job = job;
+    /* Keep the HTTP transaction alive through the bounded scanner, pool
+     * acquisition and SQL deadlines. Never remove the connection timeout. */
+    lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, 40);
+    lws_set_timer_usecs(wsi, VR_WORKDIR_POLL_USECS);
+    return 0;
+}
+
+static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
+    vr_http_workdir_job *job = session->workdir_job;
+    if (job == NULL) return 0;
+    if (!atomic_load(&job->done)) {
+        lws_set_timer_usecs(wsi, VR_WORKDIR_POLL_USECS);
+        return 0;
+    }
+    session->workdir_job = NULL;
+    lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
+    const int queued = job->okay
+        ? queue_response(wsi, session, HTTP_STATUS_OK, job->body)
+        : queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                         "{\"detail\":\"internal server error\"}");
+    workdir_job_unref(job);
+    return queued;
+}
+
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
-                           const vr_http_context *context) {
+                           vr_http_context *context) {
     const bool internal_service = strcmp(context->service_role, "orchestrator_api") != 0;
     const char *path = internal_service ? session->path : contract_path(session->path);
     const vr_route_contract *route = path == NULL ? NULL :
@@ -3981,6 +4086,11 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
     if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
     if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_workdir_maintenance") == 0) {
+        return start_workdir_job(wsi, session, context);
+    }
     if (strcmp(route->service, "subtitle_service") == 0 &&
         (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
         return subtitle_job_handler(wsi, session, context, path);
@@ -4328,7 +4438,7 @@ static bool remote_auto_post_path(const vr_http_session *session) {
 static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                            void *user, void *input, size_t length) {
     vr_http_session *session = user;
-    const vr_http_context *context = lws_context_user(lws_get_context(wsi));
+    vr_http_context *context = lws_context_user(lws_get_context(wsi));
 
     switch (reason) {
     case LWS_CALLBACK_HTTP: {
@@ -4423,6 +4533,9 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         return dispatch_request(wsi, session, context);
     case LWS_CALLBACK_HTTP_WRITEABLE:
         return session == NULL ? -1 : write_response(wsi, session);
+    case LWS_CALLBACK_TIMER:
+        return session == NULL ? 0 : poll_workdir_job(wsi, session);
+    case LWS_CALLBACK_HTTP_DROP_PROTOCOL:
     case LWS_CALLBACK_CLOSED_HTTP:
         if (session != NULL) {
             reset_session(session);
@@ -4460,6 +4573,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     http_context.config = config;
     http_context.database = database;
     http_context.service_role = service_role;
+    atomic_init(&http_context.workdir_inflight, 0U);
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -4492,5 +4606,11 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         }
     }
     lws_context_destroy(context);
+    /* Context destruction closes sessions and cancels their work. Do not
+     * release the database pool/context stack while a worker may use it. */
+    while (atomic_load(&http_context.workdir_inflight) != 0U) {
+        const struct timespec delay = {.tv_nsec = 20000000L};
+        (void)nanosleep(&delay, NULL);
+    }
     return service_result < 0 ? -1 : 0;
 }
