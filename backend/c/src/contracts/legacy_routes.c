@@ -209,7 +209,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"subtitle_service", "PUT", "/subtitle/translate/model-providers/{provider_id}", "update_model_provider", NULL, "not_started", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/translate/model-providers/{provider_id}/remote-models", "remote_model_provider_models", NULL, "not_started", "inventory_only", false},
     {"subtitle_service", "GET", "/subtitle/translate/settings", "get_translate_settings_view", "TranslateSettingsRead", "implemented", "inventory_only", true},
-    {"subtitle_service", "PUT", "/subtitle/translate/settings", "put_translate_settings_view", "TranslateSettingsRead", "not_started", "inventory_only", true},
+    {"subtitle_service", "PUT", "/subtitle/translate/settings", "put_translate_settings_view", "TranslateSettingsRead", "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/translate/test", "translate_test", "TranslateTestResponse", "not_started", "inventory_only", true},
     {"youtube_ingest", "GET", "/health", "health", NULL, "implemented", "inventory_only", true},
     {"youtube_ingest", "POST", "/youtube/ingest", "ingest_single", "YouTubeIngestResponse", "implemented", "inventory_only", true},

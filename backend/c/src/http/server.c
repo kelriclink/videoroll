@@ -2826,12 +2826,17 @@ static int subtitle_auto_profile_handler(struct lws *wsi,vr_http_session *sessio
 
 static bool subtitle_translate_settings_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
-        strcmp(route->handler,"get_translate_settings_view")==0;
+        (strcmp(route->handler,"get_translate_settings_view")==0||strcmp(route->handler,"put_translate_settings_view")==0);
 }
 static int subtitle_translate_settings_handler(struct lws *wsi,vr_http_session *session,
                                                 const vr_http_context *context) {
     char *payload=NULL;const char *detail=NULL;vr_error error;
-    int status=vr_subtitle_translate_settings_read(context->database,&payload,&detail,&error);
+    int status;
+    if(strcmp(session->method,"PUT")==0){
+        if(!dictionary_json_media(wsi))
+            return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
+        status=vr_subtitle_translate_settings_write(context->database,session->request_body,session->request_body_length,&payload,&detail,&error);
+    }else status=vr_subtitle_translate_settings_read(context->database,&payload,&detail,&error);
     if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
     int result=queue_response(wsi,session,200,payload);
     free(payload);return result;
