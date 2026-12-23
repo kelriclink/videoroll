@@ -4,6 +4,7 @@
 #include "render_receipt.h"
 
 #include "videoroll/download_runtime.h"
+#include "videoroll/native_subtitle_lease.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
@@ -357,6 +358,94 @@ stale:
 done:
     vr_db_result_free(row);
     if (tx!=NULL) vr_db_transaction_rollback(tx);
+    return okay;
+}
+
+/* Rust Scheduler::fail for a claimed native subtitle operation. No media,
+ * trace, IO, worker dispatch, infrastructure classification or suspension. */
+bool vr_native_subtitle_fail(vr_db_pool *database,const vr_native_subtitle_lease *lease,
+                             const char *message,vr_error *error) {
+    vr_db_transaction *tx=NULL;
+    vr_db_result *row=NULL;
+    bool okay=false,triggered=false;
+    char gen[16],attempt[16],delay[16],task_id[37];
+    if (!database||!lease||!error||!message||lease->generation<1||
+        !memchr(lease->job_id,'\0',sizeof(lease->job_id))||
+        !memchr(lease->workflow_id,'\0',sizeof(lease->workflow_id))||
+        !memchr(lease->task_id,'\0',sizeof(lease->task_id))||
+        !memchr(lease->lease_token,'\0',sizeof(lease->lease_token))||
+        !memchr(lease->operation_key,'\0',sizeof(lease->operation_key))) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native subtitle failure");return false;
+    }
+    (void)snprintf(gen,sizeof(gen),"%d",lease->generation);
+    const char *p[]={lease->task_id,lease->workflow_id,lease->job_id,lease->lease_token,gen,
+                      lease->operation_key};
+    if (!vr_db_transaction_begin(database,&tx,error)||
+        !vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",0,NULL,&row,error))
+        goto done;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id::text FROM tasks WHERE id=$1::uuid"
+        " AND runtime_owner='rust' AND status<>'canceled'::task_status FOR UPDATE",1,p,&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U)goto stale;
+    const char *canonical=vr_db_result_value(row,0,0,NULL);
+    if (!canonical||strlen(canonical)!=36U)goto stale;
+    memcpy(task_id,canonical,37U);
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_workflows WHERE id=$2::uuid"
+        " AND task_id=$1::uuid AND state='running' AND generation=$3::integer AND current_stage='subtitle' FOR UPDATE",
+        3,(const char *const[]){task_id,lease->workflow_id,gen},&row,error))goto done;
+    if (vr_db_result_rows(row)!=1U)goto stale;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT attempts::text,max_attempts::text FROM vr2_jobs WHERE"
+        " task_id=$1::uuid AND workflow_id=$2::uuid AND id=$3::uuid AND lease_token=$4::uuid"
+        " AND generation=$5::integer AND stage='subtitle' AND operation_key=$6 AND state='running'"
+        " AND lease_until>clock_timestamp() FOR UPDATE",6,p,&row,error))goto done;
+    if (vr_db_result_rows(row)!=1U)goto stale;
+    const char *a=vr_db_result_value(row,0,0,NULL),*m=vr_db_result_value(row,0,1,NULL);
+    if (!a||!m)goto stale;
+    char *ae,*me;
+    long attempts=strtol(a,&ae,10),max=strtol(m,&me,10);
+    if (ae==a||me==m||*ae||*me||attempts<1||attempts>INT32_MAX||max<1||max>INT32_MAX)goto stale;
+    snprintf(attempt,sizeof(attempt),"%ld",attempts);
+    vr_db_result_free(row);row=NULL;
+    if (!failure_record_queue_error(tx,task_id,"subtitle",message,strlen(message),&triggered)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to record subtitle queue failure");goto done;
+    }
+    const bool terminal=attempts>=max&&!triggered;
+    const char *target=terminal?"failed":"pending";
+    const long seconds=triggered?0L:15L*(1L<<(attempts>5?5:attempts));
+    snprintf(delay,sizeof(delay),"%ld",seconds);
+    if (!download_settlement_command(tx,
+        "UPDATE vr2_jobs SET state=$1,last_error=left($2::text,2000),lease_token=NULL,lease_until=NULL,"
+        " available_at=now()+($3::bigint*interval '1 second'),updated_at=now(),"
+        " finished_at=CASE WHEN $4::boolean THEN now() ELSE NULL END,"
+        " attempts=CASE WHEN $6::boolean THEN GREATEST(0,attempts-1) ELSE attempts END WHERE id=$5::uuid",
+        6,(const char *const[]){target,message,delay,terminal?"true":"false",lease->job_id,triggered?"true":"false"},true,error))goto done;
+    /* Rust matches operation key, not the possibly stale mirror lease owner
+     * or previous status. Also require the mirror's task to match safely. */
+    if (!download_settlement_command(tx,
+        "UPDATE subtitle_jobs SET status=$1,error_message=left($2::text,2000),lease_owner=NULL,"
+        " lease_until=NULL,updated_at=now() WHERE id=$3::uuid AND operation_key=$4 AND task_id=$5::uuid",
+        5,(const char *const[]){terminal?"failed":"queued",message,lease->job_id,lease->operation_key,task_id},false,error))goto done;
+    if (terminal&&
+        (!download_settlement_command(tx,"UPDATE vr2_workflows SET state='failed',last_error=left($1::text,2000),"
+          " updated_at=now() WHERE id=$2::uuid AND state='running'",2,
+          (const char *const[]){message,lease->workflow_id},true,error)||
+         !download_settlement_command(tx,"UPDATE tasks SET status='failed'::task_status,error_code='V2_WORKFLOW_FAILED',"
+          " error_message=left($1::text,1000),updated_at=now() WHERE id=$2::uuid"
+          " AND status NOT IN ('published'::task_status,'canceled'::task_status)",2,
+          (const char *const[]){message,task_id},false,error)))goto done;
+    if (!download_settlement_command(tx,
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES(gen_random_uuid(),"
+        " $1::uuid,$2::uuid,'job.failed_attempt',jsonb_build_object('stage','subtitle','attempts',$3::integer,"
+        " 'state',$4::text,'auto_paused',$5::boolean,'error',left($6::text,800)))",
+        6,(const char *const[]){lease->workflow_id,lease->job_id,attempt,target,triggered?"true":"false",message},true,error))goto done;
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
+stale:
+    vr_error_set(error,VR_ERROR_CONFLICT,"stale stage failure ignored");
+done:
+    vr_db_result_free(row);
+    if(tx)vr_db_transaction_rollback(tx);
     return okay;
 }
 

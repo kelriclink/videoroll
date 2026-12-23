@@ -2,7 +2,34 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+static int fail(int argc,char **argv) {
+    if(argc!=10)return 2;
+    vr_native_subtitle_lease lease={0};
+    char *end=NULL;
+    long gen=strtol(argv[7],&end,10);
+    if(!end||*end||gen<1||gen>INT32_MAX||strlen(argv[3])!=36U||strlen(argv[4])!=36U||
+       strlen(argv[5])!=36U||strlen(argv[6])!=36U||strlen(argv[8])>=sizeof(lease.operation_key))return 2;
+    memcpy(lease.task_id,argv[3],37U);memcpy(lease.workflow_id,argv[4],37U);
+    memcpy(lease.job_id,argv[5],37U);memcpy(lease.lease_token,argv[6],37U);
+    lease.generation=(int32_t)gen;strcpy(lease.operation_key,argv[8]);
+    vr_db_pool *db=NULL;vr_error e;
+    if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
+    bool okay=vr_native_subtitle_fail(db,&lease,argv[9],&e);vr_db_pool_close(db);
+    if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
+    puts("{\"failed_attempt_settled\":true}");return 0;
+}
 int main(int argc,char **argv) {
+    if(argc>1&&!strcmp(argv[1],"fail"))return fail(argc,argv);
+    if(argc==6&&!strcmp(argv[1],"claim-fail")) {
+        vr_db_pool *db=NULL;vr_error e;vr_native_subtitle_lease lease;bool claimed=false;
+        if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
+        bool okay=vr_native_subtitle_claim(db,argv[3],argv[4],180U,&lease,&claimed,&e);
+        if(okay&&claimed)okay=vr_native_subtitle_fail(db,&lease,argv[5],&e);
+        vr_db_pool_close(db);
+        if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
+        if(!claimed)return 3;
+        puts("{\"claimed_and_failed\":true}");return 0;
+    }
     if(argc!=6)return 2;
     bool claim=!strcmp(argv[1],"claim"),holding=false;
     if(!claim&&strcmp(argv[1],"heartbeat"))return 2;

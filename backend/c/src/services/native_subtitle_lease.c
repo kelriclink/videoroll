@@ -76,14 +76,14 @@ bool vr_native_subtitle_claim(vr_db_pool *db,const char *task,const char *workfl
         " claimed AS (UPDATE vr2_jobs j SET state='running',lease_token=gen_random_uuid(),"
         " lease_until=clock_timestamp()+($3::bigint*interval '1 second'),attempts=j.attempts+1,"
         " started_at=COALESCE(j.started_at,now()),updated_at=now() FROM next WHERE j.id=next.id"
-        " RETURNING j.id,j.workflow_id,j.task_id,j.lease_token,j.attempts,j.max_attempts,j.generation,"
+        " RETURNING j.id,j.workflow_id,j.task_id,j.lease_token,j.attempts,j.max_attempts,j.generation,j.operation_key,"
         " next.prior_state,next.prior_lease_until),"
         " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " SELECT gen_random_uuid(),workflow_id,id,'job.claimed',jsonb_build_object('stage','subtitle',"
         " 'attempts',attempts,'previous_state',prior_state,'previous_lease_until',prior_lease_until,"
         " 'lease_token',lease_token,'boot_id',$5::text,'host',$6::text) FROM claimed RETURNING job_id)"
         " SELECT id::text,workflow_id::text,task_id::text,lease_token::text,attempts::text,"
-        " max_attempts::text,generation::text FROM claimed";
+        " max_attempts::text,generation::text,operation_key FROM claimed";
     if (lease) memset(lease,0,sizeof(*lease));
     if (claimed) *claimed=false;
     if (!db||!uuid_text(task)||!uuid_text(workflow)||seconds<30U||seconds>3600U||!lease||!claimed||!error) {
@@ -105,7 +105,7 @@ bool vr_native_subtitle_claim(vr_db_pool *db,const char *task,const char *workfl
     if (!vr_db_transaction_query(tx,sql,6,(const char *const[]){task,workflow,interval,slots,
         read_identity("/proc/sys/kernel/random/boot_id",boot,sizeof(boot)),
         read_identity("/etc/hostname",host,sizeof(host))},&r,error)) goto done;
-    if (vr_db_result_type(r)!=VR_DB_RESULT_ROWS||vr_db_result_rows(r)>1U||vr_db_result_columns(r)!=7U) goto invalid;
+    if (vr_db_result_type(r)!=VR_DB_RESULT_ROWS||vr_db_result_rows(r)>1U||vr_db_result_columns(r)!=8U) goto invalid;
     if (vr_db_result_rows(r)==1U) {
         char *ids[]={lease->job_id,lease->workflow_id,lease->task_id,lease->lease_token};
         int32_t *nums[]={&lease->attempts,&lease->max_attempts,&lease->generation};
@@ -119,6 +119,11 @@ bool vr_native_subtitle_claim(vr_db_pool *db,const char *task,const char *workfl
             if (!parse_integer(vr_db_result_value(r,0,i+4U,NULL),&n)||n<1||n>INT32_MAX) goto invalid;
             *nums[i]=(int32_t)n;
         }
+        size_t key_length=0;
+        const char *key=vr_db_result_value(r,0,7U,&key_length);
+        if (!key||key_length>=sizeof(lease->operation_key)) goto invalid;
+        memcpy(lease->operation_key,key,key_length);
+        lease->operation_key[key_length]='\0';
         *claimed=true;
     }
     vr_db_result_free(r);r=NULL;

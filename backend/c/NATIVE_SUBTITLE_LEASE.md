@@ -4,9 +4,9 @@ This unit migrates the DB-only **explicit task/workflow scoped subtitle** lease
 claim and heartbeat, without starting the worker or claiming any other stage.
 No HTTP route, native ASR/media/translation, publication, scheduler loop or
 automatic production activation is added. A future executor needs original
-subtitle admission/start, cancellation/suspend/fail/settlement and output
+subtitle admission/start, cancellation/suspend, success settlement and output
 proof/trace lifecycle before calling this service. Its only current caller is
-the isolated test executable.
+the isolated test executable. Ordinary failure settlement is documented below.
 
 Original source read before implementation:
 
@@ -55,3 +55,34 @@ access and gives the Rust heartbeat time to renew a synthetic exact mirror.
 No actual ASR/model, child process or publishing. C-only tests cover
 unsupported boundaries and durable lease/claim safety; no production
 credentials or services are used. No native stage completion claimed.
+
+## Ordinary failure settlement (partial)
+
+`vr_native_subtitle_fail` implements the original `Scheduler::fail` after
+the caller has already classified a normal subtitle stage failure. The claim
+now captures the immutable operation key with space for all 255 UTF-8
+characters. Failure revalidates the exact Task/Workflow/Job/current stage,
+generation, lease token and operation key under original lock order (blocking
+advisory first, then Task → Workflow → Job), reads actual attempt budget,
+and uses the existing stage-specific repeated-error circuit breaker under the
+same transaction. Preserves checkpoint payload/result, clears native lease,
+records bounded retry delay or terminal failure, protects published Task
+status, updates matching original subtitle mirror (including previous
+non-running status, as Rust does) while retaining progress/artifacts/heartbeat,
+and atomically records job.failed_attempt. Repeated third distinct task
+failure refunds only the triggering attempt and pauses the queue. Retains Rust
+Unicode character limits (2000 job/flow/mirror, 1000 task, 800 audit). An
+inconsistent cross-task legacy mirror or mutated operation key is refused or
+left untouched rather than affecting another task. No separate translation
+trace interruption is attempted here: `Executor::worker_loop_inner` runs it
+before scheduler.fail. Infrastructure reason classification, suspend/defer,
+actual subtitle stage start/success and cancellation handling remain outside
+this primitive. No model, media, provider or publication.
+
+Test `native_subtitle_failure_differential.py` uses real guarded Rust scope
+with selective path and missing raw asset, terminal and retry comparison,
+actual three distinct-task circuit-breaker series and matching legacy
+checkpoint/receipt. C-only safety tests include exact rollback on audit
+failure, stale/canceled/foreign/generation/identity, concurrent once-only and
+Unicode truncation plus a max-size captured operation key. No production
+worker enabled.

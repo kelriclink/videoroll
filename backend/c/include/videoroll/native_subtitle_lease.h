@@ -3,6 +3,7 @@
 #include "videoroll/db.h"
 typedef struct {
     char job_id[37], workflow_id[37], task_id[37], lease_token[37];
+    char operation_key[1021]; /* VARCHAR(255), UTF-8 up to four bytes per character */
     int32_t attempts, max_attempts, generation;
 } vr_native_subtitle_lease;
 /* Explicit single-stage scope only. No dispatch, media or auto-start. */
@@ -10,4 +11,7 @@ bool vr_native_subtitle_claim(vr_db_pool *db,const char *task,const char *workfl
     unsigned seconds,vr_native_subtitle_lease *lease,bool *claimed,vr_error *error);
 bool vr_native_subtitle_heartbeat(vr_db_pool *db,const char *job,const char *token,
     unsigned seconds,bool *held,vr_error *error);
+/* Called only for ordinary classified failure; not suspend or infrastructure deferral. */
+bool vr_native_subtitle_fail(vr_db_pool *db,const vr_native_subtitle_lease *lease,
+    const char *message,vr_error *error);
 #endif
