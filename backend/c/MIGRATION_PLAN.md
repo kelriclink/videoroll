@@ -24,6 +24,13 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：字幕子批次上下文投影与 checkpoint 恢复 admission（纯核心）
+
+- 对照原 Rust `media/asr.rs::{sub_batch_context,PartialTranslation,TranslationCheckpoint,translate_batch_adaptive,atomic_write,fingerprint,selective_lease}` 及最终 checkpoint caller (revision 8/9、provider/scene/source/context/RAG/model 参数 identity)，`translation_context.rs::batch_context/merge_context/fit_batch_context`、质量 glossary fence 和原 `translation_partial_preserves_good_rows_and_rebases_constraints`、`translation_recovery_real_postgres_http`。读完原 Task→Workflow→Job 事务锁、lease clock recheck 和临时文件原子替换；本单元明确不写文件/DB、不生成 identity。
+- `translation_checkpoint.c`：纯 sub-batch context clone，0-based [start,end) 子片段内 hard constraints 的 1-based ID 筛选/重定位；绝对 ID 的 translation examples 过滤不重定位，global batch 起止、scene offset/count，cross-scene boundaries 按实际交集截断、首有效 scene 替换、running summary 非空更新；其余 JSON 原样。对照 Rust 可变 Value 索引缺失 scene 会写 null 的细节，保持 DTO；malformed coordinate/overflow fail closed，不复现 Rust panic。
+- 纯 checkpoint 解析：partial revision=2 + identity/count/每行 Unicode≤6000，保留原空行和 update/summary；final revision=8（单并发）/9（多并发）+ identity/count/全部 trim 非空，原 memory/summary defaults。严格原 serde known duplicate rejection、unknown field 忽略、nested Value last-key、positional sequence 支持/长度与默认值。过期/关闭 resume/坏 JSON/超大输入均视为正常 cache miss；防御性 8MiB 和 1024 行上限，final 原本未设读取限额。新 partial DTO 默认空行、null update、空 summary。无 checkpoint 原子写、lease、glossary merge 或真实 worker。
+- `translation_checkpoint_core_differential.py` 实际从当前 Rust 源提取 `sub_batch_context`、serde 两 structs 与原 restore filters，锁定 serde/serde_json 缓存编译临时 offline -j1 小 oracle（非整个 Rust 后端），对照 C 共 175 个真实 Rust 函数输入；还验证 malformed coordinates/overflow C-only fail closed。和上一批纯 parser/adaptive regression 同跑。路由清单无变化；生产启用仍需原模型/租约/文件 fence/质量与上下文 merge 端到端验收。
+
 ### 本次迁移记录：字幕回复解析、局部修复校验与 adaptive 队列核心（暂不启用入口）
 
 - 完整对照原 Rust `media/asr.rs::{translation_json,parse_translation_value,missing_runs,repair_translation,translate_batch_once,translate_batch_adaptive,can_shrink_translation,sub_batch_context,persist_partial_translation,selective_lease}`、`PartialTranslation` revision/fingerprint/schema、`translation_context` summary/update gate 与原 `translation_json_wrappers_are_strict`、`translation_partial_preserves_good_rows_and_rebases_constraints`、`rejects_duplicate_or_missing_translation_indices`、`translation_recovery_real_postgres_http`。前端/API config 的默认 batch 上限 50/选择性重译 500；C 核心防御性上限 1024 rows、16MiB reply，不接受任意大数组。
