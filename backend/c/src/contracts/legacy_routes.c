@@ -177,7 +177,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"subtitle_service", "GET", "/subtitle/dictionaries/sources", "list_dictionary_sources_view", "list[DictionarySourceRead]", "implemented", "inventory_only", true},
     {"subtitle_service", "DELETE", "/subtitle/dictionaries/sources/{source_id}", "delete_dictionary_source_view", NULL, "implemented", "inventory_only", true},
     {"subtitle_service", "PUT", "/subtitle/dictionaries/sources/{source_id}", "update_dictionary_source_view", "DictionarySourceRead", "implemented", "inventory_only", true},
-    {"subtitle_service", "GET", "/subtitle/embedding/models", "list_embedding_models", "list[EmbeddingModelInfo]", "not_started", "inventory_only", true},
+    {"subtitle_service", "GET", "/subtitle/embedding/models", "list_embedding_models", "list[EmbeddingModelInfo]", "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/embedding/models/download", "download_embedding_model", "EmbeddingModelInfo", "not_started", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/embedding/models/list", "list_embedding_models_for_dir", "list[EmbeddingModelInfo]", "not_started", "inventory_only", true},
     {"subtitle_service", "DELETE", "/subtitle/embedding/models/{name}", "delete_embedding_model", NULL, "not_started", "inventory_only", true},

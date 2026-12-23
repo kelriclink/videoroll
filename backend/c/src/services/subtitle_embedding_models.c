@@ -1,0 +1,212 @@
+#define _POSIX_C_SOURCE 200809L
+#include "videoroll/subtitle_embedding_models.h"
+#include "videoroll/subtitle_translate_settings.h"
+#include "videoroll/json.h"
+#include "videoroll/management.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <time.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unicode/utf8.h>
+#include <unicode/ucasemap.h>
+
+#define MODEL_JSON_MAX (4U*1024U*1024U)
+#define MODEL_MAX_ENTRIES 100000U
+#define MODEL_MAX_DEPTH 64U
+#define MODEL_MAX_ROWS 4096U
+typedef struct {
+    const atomic_bool *cancelled;
+    struct timespec deadline;
+    size_t visited;
+} scan;
+typedef struct {char *name,*path,*key;uint64_t bytes;size_t order;} model;
+typedef struct {char *data;size_t length,capacity;} buffer;
+
+static bool active(const scan *s) {
+    struct timespec now;
+    return (!s->cancelled || !atomic_load(s->cancelled)) &&
+        clock_gettime(CLOCK_MONOTONIC,&now)==0 &&
+        (now.tv_sec<s->deadline.tv_sec ||
+         (now.tv_sec==s->deadline.tv_sec && now.tv_nsec<=s->deadline.tv_nsec));
+}
+static bool visit(scan *s) {
+    return ++s->visited<=MODEL_MAX_ENTRIES && active(s);
+}
+static bool dot(const char *s) {return !strcmp(s,".") || !strcmp(s,"..");}
+static void add_bytes(uint64_t *total,uint64_t n) {
+    *total=UINT64_MAX-*total<n?UINT64_MAX:*total+n;
+}
+/* Original Rust DirEntry.metadata uses symlink metadata on Unix.
+ * Preserve nested directory/read errors as zero or skip, but never follow
+ * a replaced symlink. Safety budget/cancellation must not look like a
+ * successful partial inventory. The fd is owned by this function. */
+static bool dir_bytes(scan *s,int fd,unsigned depth,uint64_t *total) {
+    if (depth>MODEL_MAX_DEPTH || !active(s)) {close(fd);return false;}
+    DIR *dir=fdopendir(fd);
+    if (!dir) {close(fd);return true;}
+    bool okay=true;
+    while (okay) {
+        errno=0;
+        struct dirent *entry=readdir(dir);
+        if (!entry) {okay=active(s);break;}
+        if (dot(entry->d_name)) continue;
+        if (!visit(s)) {okay=false;break;}
+        struct stat st;
+        if (fstatat(dirfd(dir),entry->d_name,&st,AT_SYMLINK_NOFOLLOW)!=0) continue;
+        if (S_ISREG(st.st_mode) && st.st_size>=0) add_bytes(total,(uint64_t)st.st_size);
+        else if (S_ISDIR(st.st_mode)) {
+            int child=openat(dirfd(dir),entry->d_name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            if (child>=0) okay=dir_bytes(s,child,depth+1,total);
+        }
+    }
+    closedir(dir);return okay;
+}
+/* Kernel filenames may contain invalid UTF-8. Output lossy display text,
+ * but perform every access using the original raw name and held directory. */
+static char *lossy(const char *raw) {
+    size_t n=strlen(raw);
+    if (n>INT32_MAX || n>(SIZE_MAX-1U)/3U) return NULL;
+    char *out=malloc(n*3+1);
+    if (!out) return NULL;
+    size_t len=0;
+    for (int32_t i=0;i<(int32_t)n;) {
+        int32_t start=i;UChar32 cp;
+        U8_NEXT((const uint8_t *)raw,i,(int32_t)n,cp);
+        if (cp<0) {memcpy(out+len,"\xef\xbf\xbd",3);len+=3;}
+        else {size_t bytes=(size_t)(i-start);memcpy(out+len,raw+start,bytes);len+=bytes;}
+    }
+    out[len]='\0';return out;
+}
+static char *lower(UCaseMap *cm,const char *name) {
+    int32_t n=(int32_t)strlen(name);
+    UErrorCode status=U_ZERO_ERROR;
+    int32_t len=ucasemap_utf8ToLower(cm,NULL,0,name,n,&status);
+    if (status!=U_BUFFER_OVERFLOW_ERROR && U_FAILURE(status)) return NULL;
+    char *out=malloc((size_t)len+1);
+    if (!out) return NULL;
+    status=U_ZERO_ERROR;
+    len=ucasemap_utf8ToLower(cm,out,len+1,name,n,&status);
+    if (U_FAILURE(status)) {free(out);return NULL;}
+    out[len]='\0';return out;
+}
+static char *display_path(const char *root,const char *child) {
+    size_t rn=strlen(root),cn=strlen(child);
+    if (rn>SIZE_MAX-cn-2) return NULL;
+    char *raw=malloc(rn+cn+2);
+    if (!raw) return NULL;
+    memcpy(raw,root,rn);
+    if (rn && root[rn-1]!='/') raw[rn++]='/';
+    memcpy(raw+rn,child,cn+1);
+    char *out=lossy(raw);free(raw);return out;
+}
+static int compare_models(const void *a,const void *b) {
+    const model *x=a,*y=b;
+    int cmp=strcmp(x->key,y->key);
+    if (cmp) return cmp;
+    /* Rust stable sort preserves enumeration for equal lowercase keys. */
+    return x->order<y->order?-1:x->order>y->order?1:0;
+}
+static bool append(buffer *b,const char *s,size_t n) {
+    if (n>MODEL_JSON_MAX-b->length) return false;
+    size_t need=b->length+n+1;
+    if (need>b->capacity) {
+        size_t cap=b->capacity?b->capacity:256;
+        while (cap<need) {
+            if (cap>MODEL_JSON_MAX/2U) {cap=MODEL_JSON_MAX+1U;break;}
+            cap*=2;
+        }
+        char *next=realloc(b->data,cap);
+        if (!next) return false;
+        b->data=next;b->capacity=cap;
+    }
+    memcpy(b->data+b->length,s,n);b->length+=n;b->data[b->length]='\0';return true;
+}
+static bool encode_models(model *rows,size_t count,char **response,vr_error *e) {
+    qsort(rows,count,sizeof(*rows),compare_models);
+    buffer out={0};
+    bool okay=append(&out,"[",1);
+    for (size_t i=0;okay && i<count;i++) {
+        vr_json_document *d=NULL;char *json=NULL;size_t n;
+        okay=(!i || append(&out,",",1)) && vr_json_parse("{}",2,MODEL_JSON_MAX,&d,e) &&
+            vr_json_object_set_string(d,"name",rows[i].name,strlen(rows[i].name),e) &&
+            vr_json_object_set_string(d,"path",rows[i].path,strlen(rows[i].path),e) &&
+            vr_json_object_set_u64(d,"size_bytes",rows[i].bytes,e) &&
+            vr_json_write(d,&json,&n,e) && append(&out,json,n);
+        free(json);vr_json_document_free(d);
+    }
+    if (okay) okay=append(&out,"]",1);
+    if (okay) *response=out.data; else free(out.data);
+    return okay;
+}
+static int inventory(const char *root,const atomic_bool *cancelled,char **response,vr_error *e) {
+    scan s={.cancelled=cancelled};
+    if (clock_gettime(CLOCK_MONOTONIC,&s.deadline)!=0) return 500;
+    s.deadline.tv_sec+=10;
+    if (!active(&s)) return 503;
+    struct stat st;
+    /* Rust root.exists() returns false for failed metadata. Reading an
+     * existing non-directory root is an error, not an empty inventory. */
+    if (stat(root,&st)!=0) {*response=strdup("[]");return *response?200:500;}
+    int fd=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if (fd<0) return 500;
+    DIR *dir=fdopendir(fd);
+    if (!dir) {close(fd);return 500;}
+    UErrorCode icu_status=U_ZERO_ERROR;
+    UCaseMap *cm=ucasemap_open("root",0,&icu_status);
+    model *rows=calloc(MODEL_MAX_ROWS,sizeof(*rows));
+    size_t count=0;
+    int status=500;
+    if (!rows || U_FAILURE(icu_status)) goto done;
+    for (;;) {
+        errno=0;struct dirent *entry=readdir(dir);
+        if (!entry) {
+            if (errno || !active(&s)) {status=errno?500:503;break;}
+            status=encode_models(rows,count,response,e)?200:503;break;
+        }
+        if (dot(entry->d_name)) continue;
+        if (!visit(&s)) {status=503;break;}
+        if (fstatat(dirfd(dir),entry->d_name,&st,AT_SYMLINK_NOFOLLOW)!=0) break;
+        if (!S_ISDIR(st.st_mode)) continue;
+        if (count>=MODEL_MAX_ROWS) {status=503;break;}
+        model *m=&rows[count];m->order=count++;
+        m->name=lossy(entry->d_name);
+        m->path=display_path(root,entry->d_name);
+        m->key=m->name?lower(cm,m->name):NULL;
+        if (!m->name || !m->path || !m->key) break;
+        int child=openat(dirfd(dir),entry->d_name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (child>=0 && !dir_bytes(&s,child,1,&m->bytes)) {status=503;break;}
+    }
+done:
+    for (size_t i=0;i<count;i++) {free(rows[i].name);free(rows[i].path);free(rows[i].key);}
+    free(rows);if (cm) ucasemap_close(cm);closedir(dir);return status;
+}
+int vr_subtitle_embedding_models_read(vr_db_pool *db,const atomic_bool *cancelled,
+                                       char **response,vr_error *e) {
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    vr_json_document *cfg=NULL;char *base=NULL,*root=NULL;
+    *response=NULL;int status=500;size_t n;
+    if (cancelled && atomic_load(cancelled)) return 503;
+    if (!vr_db_transaction_begin(db,&tx,e) ||
+        !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&r,e)) goto done;
+    vr_db_result_free(r);r=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.translate'),'null'::jsonb)::text",
+                                 0,NULL,&r,e)) goto done;
+    const char *raw=vr_db_result_value(r,0,0,&n);
+    if (!raw || !vr_subtitle_translate_base_view_json(raw,n,&base,e) ||
+        !vr_json_parse(base,strlen(base),MODEL_JSON_MAX,&cfg,e)) goto done;
+    vr_db_result_free(r);r=NULL;
+    vr_db_transaction_rollback(tx);tx=NULL;
+    const char *s;size_t len,start,trimmed;
+    if (!vr_json_object_string(cfg,"rag_embedding_model_dir",&s,&len) ||
+        !vr_management_trim_unicode_space(s,len,&start,&trimmed) || !trimmed)
+        root=strdup("/models/embeddings");
+    else root=strndup(s,len); /* Trim is presence test only; preserve path bytes. */
+    if (root) status=inventory(root,cancelled,response,e);
+done:
+    vr_db_result_free(r);if (tx) vr_db_transaction_rollback(tx);
+    vr_json_document_free(cfg);free(base);free(root);return status;
+}

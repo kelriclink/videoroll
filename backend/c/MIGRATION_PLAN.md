@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 92 | 6 | 34 |
-| `subtitle_service` | 55 | 23 | 1 | 31 |
+| `subtitle_service` | 55 | 24 | 1 | 30 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **133** | **9** | **75** |
+| **合计** | **217** | **134** | **9** | **74** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -174,6 +174,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕 embedding 本地模型只读清单
+- 编码前核对 Rust `subtitle_embedding_v1.rs::{config,directory,list_dir,list_models,router}`、`subtitle_translate_settings_v1.rs::view/defaults`、共享 `subtitle_models_v1.rs::dir_bytes`、原 `embedding_v1_focused_diff.py`/inventory unit、前端 api/translate.ts typed 模型清单及 browser/service auth。仅 GET configured root，绝不实现 POST caller supplied 路径/下载/删除、无 mkdir，使用的 fixture root 均为独立临时目录（不读取实际默认 /models/embeddings）。
+- C 复用 base view，Unicode trim 只判断路径有无而保留原字节路径，configured root 的正常 symlink 可读；POSIX stat/fdopendir/fstatat(AT_SYMLINK_NOFOLLOW)/openat(O_NOFOLLOW) 防止嵌套 symlink 逃逸，逻辑 regular file size 饱和累加（硬链每个目录项、稀疏 logical size、隐藏模型和嵌套内容与原契约一致）、不访问文件内容、lossy UTF8 名称路径/ICU root lowercase 排序且 tie 保留枚举次序。missing root 空清单、不创建，现有非目录 500；nested metadata/dir 错误沿用原 skip/zero。off-loop 复用现有 cancellable FS worker lane，配置 SQL scope timeout 3s 后释放 DB 再扫描；最多 100000 目录项/64 层/4096 models/10秒，超界 503 不返回部分清单。特殊 mount/挂死文件系统 syscall 无法硬取消、ICU Unicode 版本、并发外部文件变化和极端响应边界保留 inventory_only。
+- `subtitle_embedding_models_differential.py` 实际隔离 PG18 Rust/C API/standalone 双入口、absolute/relative/trailing slash/root symlink/空缺失/非目录、隐藏/大小写/Unicode/非法 UTF8、嵌套/稀疏/硬链/FIFO/子 symlink 和循环、精确排序/路径/逻辑 size；C over-depth 503（Rust 原可成功，明确安全界限）、锁住 app_settings 的 actual SQL timeout + health<1s 后恢复、认证、DB/文件无修改。既有 workdir scanner 回归独立核验。
 
 ### 本次迁移记录：字幕 embedding PostgreSQL runtime 诊断
 - 编码前核对 Rust `subtitle_embedding_v1.rs::{config,runtime,router}`、`subtitle_translate_settings_v1.rs::view/defaults/pick`、`settings.rs::effective` 原调用、pgvector 原 `translation_knowledge_items` bootstrap 与 unify/RAG migration、`embedding_v1_focused_diff.py`、`src/web/src/api/translate.ts::EmbeddingRuntimeStatus` 与 browser/standalone auth。仅 GET runtime，非模型目录/下载、重建、向量推理或真实服务调用。

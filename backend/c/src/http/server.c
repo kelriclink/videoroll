@@ -32,6 +32,7 @@
 #include "videoroll/subtitle_asr_settings.h"
 #include "videoroll/subtitle_queue.h"
 #include "videoroll/subtitle_embedding_runtime.h"
+#include "videoroll/subtitle_embedding_models.h"
 #include "videoroll/subtitle_agents.h"
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
@@ -143,6 +144,7 @@ struct vr_http_workdir_job {
     atomic_bool done;
     vr_http_context *context;
     bool social_accounts;
+    bool embedding_models;
     bool social_health;
     bool dubbing_status;
     bool dubbing_summary;
@@ -197,6 +199,9 @@ static void *workdir_job_run(void *argument) {
         else
             job->status = vr_social_accounts_get(context->config, job->platform,
                                                  &job->cancelled, &job->body);
+    } else if (job->embedding_models) {
+        vr_error error;
+        job->status = (unsigned int)vr_subtitle_embedding_models_read(context->database, &job->cancelled, &job->body, &error);
     } else {
         vr_error error;
         job->status = vr_workdir_maintenance_json(context->database, &job->cancelled,
@@ -4137,11 +4142,11 @@ static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
 
 /* Shared deferred GET lifecycle; operation-specific quotas prevent one
  * slow SAU origin starving workdir reports (or the reverse). */
-static int start_deferred_job(struct lws *wsi, vr_http_session *session,
+static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id,
                           bool dubbing_status, bool dubbing_summary,
-                          bool discovery, bool discovery_refresh, bool social_health) {
+                          bool discovery, bool discovery_refresh, bool social_health, bool embedding_models) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
         : discovery ? &context->discovery_inflight : &context->workdir_inflight;
@@ -4166,6 +4171,7 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
     atomic_init(&job->done, false);
     job->context = context;
     job->social_accounts = social_accounts;
+    job->embedding_models = embedding_models;
     job->social_health = social_health;
     job->dubbing_status = dubbing_status;
     job->dubbing_summary = dubbing_summary;
@@ -4198,6 +4204,21 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
     return 0;
 }
 
+static int start_deferred_job(struct lws *wsi, vr_http_session *session,
+                          vr_http_context *context, bool social_accounts,
+                          const char *platform, const char *session_id,
+                          bool dubbing_status, bool dubbing_summary,
+                          bool discovery, bool discovery_refresh, bool social_health) {
+    return start_deferred_job_impl(wsi, session, context, social_accounts, platform,
+        session_id, dubbing_status, dubbing_summary, discovery, discovery_refresh, social_health, false);
+}
+
+static int start_workdir_job(struct lws *wsi, vr_http_session *session,
+                             vr_http_context *context, bool embedding_models) {
+    return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
+                                  false, false, false, false, false, embedding_models);
+}
+
 static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     vr_http_workdir_job *job = session->workdir_job;
     if (job == NULL) return 0;
@@ -4209,7 +4230,9 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
     const int queued = job->body != NULL
         ? queue_response(wsi, session, job->status, job->body)
-        : queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+        : job->embedding_models && job->status == 503U
+          ? queue_response(wsi,session,503U,"{\"detail\":\"embedding model listing interrupted or exceeds bounds\"}")
+          : queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                          "{\"detail\":\"internal server error\"}");
     workdir_job_unref(job);
     return queued;
@@ -4437,6 +4460,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"Not Found\"}");
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
+        if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
+            return start_workdir_job(wsi,session,context,true);
         if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
         if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
@@ -4644,6 +4669,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
     }
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
+    if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
+        return start_workdir_job(wsi,session,context,true);
     if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
