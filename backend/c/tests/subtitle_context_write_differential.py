@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real isolated Rust/C manual context PUT, file/DB rollback and serialization."""
+import http.client
 import json
 import pathlib
 import re
@@ -53,6 +54,21 @@ def seed(root,owner="rust",missing=False,old=OLD,request_object=True):
     return dict(task=task,job=job,earlier=earlier,prior=prior,directory=directory,latest=latest,request=req)
 def payload_fields(v):
     return {k:v[k] for k in ("available","summary","memory","changed_terms","affected_indices")}
+
+def raw_fields(port,request_path,body,fields,headers):
+    raw=json.dumps(body).encode()
+    request=(f"PUT {request_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {len(raw)}\r\n".encode()+
+             b"".join(f"{k}: {v}\r\n".encode() for k,v in headers.items())+
+             b"".join(b"Content-Type: "+value+b"\r\n" for value in fields)+b"\r\n"+raw)
+    with socket.create_connection(("127.0.0.1",port),timeout=10) as sock:
+        sock.sendall(request)
+        try:
+            response=http.client.HTTPResponse(sock);response.begin()
+            status=response.status;value=response.read()
+            try:value=json.loads(value)
+            except ValueError:value=value.decode(errors="replace")
+            return status,value
+        except (OSError,http.client.HTTPException):return None,None
 def main():
     instances=[]
     try:
@@ -63,7 +79,7 @@ def main():
             for binary in (fixture.RUST,fixture.C):instances.append(read.service(binary,root,db))
             endpoints=[(i[2],p,h) for i,p,h in zip(instances,("/api/v1","/api/v1","",""),
                                     (read.API,read.API,read.HEADER,read.HEADER))]
-            count=0
+            count=0;wire_count=0
             def put(i,c,body,headers=True,media="application/json"):
                 port,p,h=endpoints[i]
                 return write.call(port,p+path(c["task"]),"PUT",body,h if headers else {},media)
@@ -110,6 +126,43 @@ def main():
                     assert state(c)==before and files(root,c)==prior
                 count+=1
             for base in (0,2):
+                # Raw header admission: a valid body + authorized existing job
+                # would mutate if MIME gate were bypassed. Check pointer and
+                # actual file bytes for every denial, both entry points.
+                rejected=[seed(root) for _ in range(2)]
+                for fields in ((b"application/json\x00junk",),
+                    (b"application/json; charset=utf-8\x00junk",),
+                    (b"application/json",b"text/plain\x00junk"),
+                    (b"application/json\x00junk",b"application/json")):
+                    for offset,c in enumerate(rejected):
+                        port,p,h=endpoints[base+offset];before=state(c);prior=files(root,c)
+                        got=raw_fields(port,p+path(c["task"]),NEW,fields,h)
+                        assert got[0] in ((None,400) if offset==0 else (415,)),(fields,offset,got)
+                        assert state(c)==before and files(root,c)==prior
+                    wire_count+=1
+                for fields in ((b"application/json ; x=y",),(b"application/json; x =y",),
+                    (b"application/json; x= y",),(b"application/json; x=y ;z=v",),
+                    (b"text/plain",b"application/json"),(b"application/json; x",b"application/json")):
+                    for offset,c in enumerate(rejected):
+                        port,p,h=endpoints[base+offset];before=state(c);prior=files(root,c)
+                        got=raw_fields(port,p+path(c["task"]),NEW,fields,h)
+                        assert got[0]==415,(fields,offset,got)
+                        assert state(c)==before and files(root,c)==prior
+                    wire_count+=1
+                for fields in ((b"application/vnd.video+json",),
+                    (b"application/json+vnd",),
+                    (b"application/json; charset=utf-8",),
+                    (b"application/json",b"text/plain"),
+                    (b"application/json",b"application/json; x"),
+                    (b"application/json",b"")):
+                    values=[]
+                    for offset in range(2):
+                        c=seed(root);prior=files(root,c);port,p,h=endpoints[base+offset]
+                        got=checked(base+offset,c,raw_fields(port,p+path(c["task"]),NEW,fields,h),c["prior"])
+                        after=files(root,c);assert len(after)==len(prior)+1 and all(after[k]==v for k,v in prior.items())
+                        values.append(got)
+                    assert payload_fields(values[0])==payload_fields(values[1])
+                    wire_count+=1
                 cs,v=paired_success(base,NEW,owner="rust" if base==0 else "python")
                 assert v["changed_terms"]==["Ally","Alice","PCB"] and v["affected_indices"]==[1,4,5,7],v
                 assert v["summary"]=="New \u3000 title"
@@ -210,7 +263,7 @@ def main():
                 async_test.wait_for(lambda:not async_test.waiting("SELECT id::text,CASE WHEN octet_length(request_json::text)<=4194304"))
                 time.sleep(.3)
                 assert state(c)==prior and files(root,c)==before
-            print(f"PASS {count} paired Rust/C context PUT cases on API and standalone, exact DTO/DB pointer/file, rollback+uncertain COMMIT safety and real row-lock serialization")
+            print(f"PASS {count} paired Rust/C context PUT cases on API and standalone, {wire_count} raw MIME cases; exact DTO/DB pointer/file, rollback+uncertain COMMIT safety and real row-lock serialization")
     finally:
         for inst in reversed(instances):fixture.stop(inst)
         if fixture.created:

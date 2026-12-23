@@ -4501,7 +4501,7 @@ static int subtitle_report_handler(struct lws *wsi,vr_http_session *session,
     }
     canonical[at]='\0';
     bool write=context_mode&&strcmp(session->method,"PUT")==0;
-    if (write&&!bilibili_auth_json_content_type(wsi))
+    if (write&&!worker_json_content_type(wsi))
         return queue_response(wsi,session,415U,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
     return start_workdir_job_with_task(wsi,session,context,write?VR_FS_SUBTITLE_CONTEXT_WRITE:
         context_mode?VR_FS_SUBTITLE_CONTEXT:VR_FS_SUBTITLE_QUALITY,canonical);
