@@ -102,6 +102,11 @@ def main():
     issue([],["extra"],[hard])
     issue(["ABC"],["test"],None)
     issue(["abc"],["zero"],[dict(hard,source={"a":1},applies_to_blocks=[2])])
+    issue(["abc"],["none"],[dict(hard,source={"a":[{"nested":"small"}]},applies_to_blocks=[1]*64)])
+    issue(["abc"],["abababababac"],[dict(hard,target="abababac",applies_to_blocks=[1,1,1])])
+    issue(["abc"],["a"*600+"b"],[dict(hard,target="a"*239+"b",applies_to_blocks=[1,1,1])])
+    issue(["abc"],["a"*600+"b"],[dict(hard,target="a"*239+"z",applies_to_blocks=[1,1,1])])
+
     issue(["A"*4000+"B","A"*4000+"C"],["重复","重复"],[])
     issue(["ABCD","EFGH"],["a"*4000+"X","a"*4000+"Y"],[])
     for _ in range(100):
@@ -123,8 +128,32 @@ def main():
         for i,(a,b) in enumerate(zip(rust,c)):
             assert a==b,("source quality differential",i,cases[i],a,b)
         print(f"PASS {len(cases)} actual original Rust numeric/quality/blocking source cases vs C",flush=True)
-    guards=[dict(mode="numbers",source="x"*65537,target=""),dict(mode="issues",source=["a"],target=["b"],constraints=[hard]*161)]
-    assert all(not v["ok"] for v in run([str(CORE)],guards))
-    print("PASS quality resource bounds")
+    def guard(source,target,constraints):
+        return dict(mode="issues",source=source,target=target,constraints=constraints)
+    deep="x"
+    for _ in range(18):deep=[deep]
+    guards=[
+      (dict(mode="numbers",source="x"*65537,target=""),"quality budget"),
+      (guard(["a"],["b"],[hard]*161),"invalid subtitle quality rows or constraints"),
+      (guard(["a"],["b"],[dict(hard,source="x"*8193)]),"source span exceeds shape or byte budget"),
+      (guard(["a"],["b"],[dict(hard,source=deep)]),"source span exceeds shape or byte budget"),
+      (guard(["a"],["b"],[dict(hard,source=[None]*256)]),"source span exceeds shape or byte budget"),
+      (guard(["a"],["b"],[dict(hard,source="x"*5000,applies_to_blocks=[1]*1024)]),"issue output exceeds aggregate budget"),
+      (guard(["a"],["b"],[dict(hard,source=[None]*200,applies_to_blocks=[1]*512)]),"issue output exceeds aggregate budget"),
+      (guard(["a"],["电阻"],[dict(hard,applies_to_blocks=[1]*1024)]*9),"constraint exceeds aggregate scope budget"),
+      (guard(["a"],[],[dict(hard,applies_to_blocks=[1]*1024)]*8),"issue output exceeds aggregate budget"),
+      (guard(["a"],[],[dict(hard,target="\0"*960,applies_to_blocks=[1]*1024)]*3),"issue output exceeds aggregate budget"),
+      (guard(["a"],["a"*65530+"b"]*64,[dict(hard,target="a"*239+"z",applies_to_blocks=list(range(1,65)))]*32),"search exceeds aggregate work budget"),
+    ]
+    # Run separate requests so the harness's input cap isn't a confounder.
+    for item,message in guards:
+        result=run([str(CORE)],[item],timeout=15)[0]
+        assert not result["ok"] and "value" not in result and message in result["error"],result
+    # Duplicate matching scope IDs must not rescan the same target; no output,
+    # even a source span that would be oversized if emitted is never copied.
+    cached=guard(["a"],["a"*65530+"b"],[dict(hard,source="x"*9000,target="a"*239+"b",applies_to_blocks=[1]*1024)]*8)
+    result=run([str(CORE)],[cached],timeout=15)[0]
+    assert result=={"ok":True,"blocking":False,"value":[]},result
+    print("PASS aggregate issue/output/span bytes+nodes/scope/search guards, cached duplicate search, no partial output")
 
 if __name__=="__main__":main()

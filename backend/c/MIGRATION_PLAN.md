@@ -24,6 +24,12 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次复审修复：字幕质量 issue aggregate 资源隔离
+
+- 独立复审发现原 160 constraints × 1024 scope ID 在每个 missing issue 复制 opaque source_span，及逐位置 memcmp 可重复拓展内存/CPU；原正常生成 constraints 最多 64、普通 batch 最大 50。C 改为先计费再复制：最多 8192 aggregate scope IDs、8192 issues、16MiB 保守 JSON serialized output estimate、单 opaque span 8KiB/256 nodes/深度16、累计重复 span 4MiB/65536 nodes。先按形状/字符串转义上界扫描（不先序列化大对象），只在确实缺词且需复制时测量，每次重复仍计费，不隐藏合法重复 issue。
+- 线性 KMP 预计算一次 prefix table（needle normalized ≤16KiB），每个 constraint 对目标 row 的命中/失败结果缓存，重复 IDs 不重复扫描但保留原 issue 顺序/次数；累计预估比较工作 ≤128MiB byte steps，超限按错误失败并释放全部临时结果，不返回部分 warnings。非输出 opaque source 无需深拷贝/测量。
+- 同一个实际原 Rust 离线函数 oracle 扩展至 325 个正常输入差分全部通过（包括重复 IDs、小 opaque Value、长重复前缀匹配/不匹配）；另 hostile guards 验证 oversized/deep/many-node span、重复 span bytes/nodes、scope/issue/output/search aggregate 超限、同一目标重复匹配缓存及 no-partial-output。Debug/hash/progress/route audit 通过；仍然 dormant，不启用 worker 或修改生产数据。
+
 ### 本次迁移记录：字幕数字语义与质量 issue 分类（纯核心）
 
 - 完整对照 Rust `media/translation_quality.rs::{norm,canonical,numbers,missing_numbers,issues,blocking}`、`translation_context.rs::{clean,take,norm,quality}`、glossary constraint generation/保护与 `asr.rs` quality→repair→blocking→checkpoint caller。原 `semantic_numbers`、`hard_vs_preferred` tests 保持数值告警非阻塞，hard term/空译文为 error，preferred/adjacent duplicate 为 warning；本单元不生成/变更 glossary 或执行 repair。

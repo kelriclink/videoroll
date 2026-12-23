@@ -13,6 +13,18 @@
 #define QUALITY_NORM_MAX (1024U*1024U)
 #define QUALITY_ROWS_MAX 1024U
 #define NUMBER_BYTES 128U
+/* All generated constraints are <=64, with ordinary batches <=50. These
+ * larger defensive aggregate bounds protect malformed future callers. */
+#define QUALITY_ISSUE_MAX 8192U
+#define QUALITY_OUTPUT_MAX (16U*1024U*1024U)
+#define QUALITY_SPAN_MAX 8192U
+#define QUALITY_SPAN_TOTAL_MAX (4U*1024U*1024U)
+#define QUALITY_SPAN_NODES_MAX 256U
+#define QUALITY_SPAN_NODES_TOTAL_MAX 65536U
+#define QUALITY_SPAN_DEPTH_MAX 16U
+#define QUALITY_SCOPE_TOTAL_MAX 8192U
+#define QUALITY_SEARCH_MAX (128U*1024U*1024U)
+#define QUALITY_NEEDLE_MAX (16U*1024U)
 typedef struct {char *text;size_t length,cap,chars;} normalized;
 typedef struct {char (*items)[NUMBER_BYTES];size_t count,cap;} numbers;
 static bool fail(vr_error *e,vr_error_code code,const char *message){
@@ -249,9 +261,82 @@ static bool valid_rows(const vr_translation_rows *r){
 static bool norm_equal(const normalized *a,const normalized *b){
     return a->length==b->length&&!memcmp(a->text,b->text,a->length);
 }
-static bool norm_contains(const normalized *hay,const normalized *needle){
+typedef struct {
+    size_t issues,output,spans,span_nodes,scopes,search;
+} quality_budget;
+static bool charge(size_t *used,size_t amount,size_t maximum){
+    if(amount>maximum-*used)return false;
+    *used+=amount;return true;
+}
+/* Conservative standard JSON string serialized byte bound, including quotes.
+ * Escaping control characters costs up to six bytes; UTF-8 stays as bytes. */
+static bool json_string_cost(const char *s,size_t n,size_t *used,size_t limit){
+    if(!charge(used,2U,limit)||n>limit-*used)return false;
+    for(size_t i=0;i<n;i++){
+        unsigned char c=(unsigned char)s[i];
+        size_t size=c<0x20U?6U:c=='"'||c=='\\'?2U:1U;
+        if(!charge(used,size,limit))return false;
+    }
+    return true;
+}
+/* Check opaque source_span before any deep copy. Visit only bounded nodes
+ * and depth; never serialize arbitrary huge input to measure it. */
+static bool span_measure(yyjson_val *v,unsigned depth,size_t *nodes,size_t *used){
+    if(depth>QUALITY_SPAN_DEPTH_MAX||!charge(nodes,1U,QUALITY_SPAN_NODES_MAX))return false;
+    if(!v||yyjson_is_null(v)||yyjson_is_bool(v))return charge(used,5U,QUALITY_SPAN_MAX);
+    if(yyjson_is_num(v))return charge(used,32U,QUALITY_SPAN_MAX);
+    if(yyjson_is_str(v))return json_string_cost(yyjson_get_str(v),yyjson_get_len(v),used,QUALITY_SPAN_MAX);
+    if(yyjson_is_arr(v)){
+        if(yyjson_arr_size(v)>QUALITY_SPAN_NODES_MAX-*nodes||!charge(used,2U,QUALITY_SPAN_MAX))return false;
+        size_t i,n;yyjson_val *item;
+        yyjson_arr_foreach(v,i,n,item){
+            if(!charge(used,1U,QUALITY_SPAN_MAX)||!span_measure(item,depth+1U,nodes,used))return false;
+        }
+        return true;
+    }
+    if(yyjson_is_obj(v)){
+        if(yyjson_obj_size(v)>(QUALITY_SPAN_NODES_MAX-*nodes)/2U||!charge(used,2U,QUALITY_SPAN_MAX))return false;
+        size_t i,n;yyjson_val *key,*item;
+        yyjson_obj_foreach(v,i,n,key,item){
+            if(!charge(nodes,1U,QUALITY_SPAN_NODES_MAX)||!charge(used,2U,QUALITY_SPAN_MAX)||
+               !json_string_cost(yyjson_get_str(key),yyjson_get_len(key),used,QUALITY_SPAN_MAX)||
+               !span_measure(item,depth+1U,nodes,used))return false;
+        }
+        return true;
+    }
+    return false;
+}
+static bool issue_budget(quality_budget *budget,size_t payload,size_t span,size_t span_nodes,vr_error *e){
+    /* 256 includes key names, idx and optional neighbor up to uint64,
+     * type/severity and all separators. Payload counts actual variable data. */
+    if(!charge(&budget->issues,1U,QUALITY_ISSUE_MAX)||
+       !charge(&budget->output,256U,QUALITY_OUTPUT_MAX)||
+       !charge(&budget->output,payload,QUALITY_OUTPUT_MAX)||
+       !charge(&budget->output,span,QUALITY_OUTPUT_MAX)||
+       !charge(&budget->spans,span,QUALITY_SPAN_TOTAL_MAX)||
+       !charge(&budget->span_nodes,span_nodes,QUALITY_SPAN_NODES_TOTAL_MAX))
+        return fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality issue output exceeds aggregate budget");
+    return true;
+}
+/* Knuth-Morris-Pratt, byte lengths remain authoritative including NUL.
+ * Build the prefix table once per constraint. Search cost is bounded by
+ * 2*haystack+2*needle comparisons; caller precharges aggregate byte work. */
+static void build_prefix(const normalized *needle,size_t *prefix){
+    prefix[0]=0;
+    for(size_t i=1,j=0;i<needle->length;i++){
+        while(j&&needle->text[i]!=needle->text[j])j=prefix[j-1U];
+        if(needle->text[i]==needle->text[j])j++;
+        prefix[i]=j;
+    }
+}
+static bool norm_contains(const normalized *hay,const normalized *needle,const size_t *prefix){
+    if(!needle->length)return true;
     if(needle->length>hay->length)return false;
-    for(size_t i=0;i<=hay->length-needle->length;i++)if(!memcmp(hay->text+i,needle->text,needle->length))return true;
+    for(size_t i=0,j=0;i<hay->length;i++){
+        while(j&&hay->text[i]!=needle->text[j])j=prefix[j-1U];
+        if(hay->text[i]==needle->text[j])j++;
+        if(j==needle->length)return true;
+    }
     return false;
 }
 static bool same_string(yyjson_val *v,const char *s){
@@ -273,6 +358,7 @@ bool vr_translation_quality_issues(const vr_translation_rows *source,const vr_tr
     if(!array){yyjson_mut_doc_free(d);return fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate subtitle quality issues");}
     yyjson_mut_doc_set_root(d,array);
     normalized prev_s={0},prev_t={0};
+    quality_budget budget={.output=2U};
     normalized *targets=calloc(target->count?target->count:1U,sizeof(*targets));bool ok=false;
     if(!targets)goto oom;
     size_t count=source->count<target->count?source->count:target->count;
@@ -297,10 +383,15 @@ bool vr_translation_quality_issues(const vr_translation_rows *source,const vr_tr
         }
         clear_norm(&full_s);
         if(yyjson_mut_arr_size(expected)){
+            size_t payload=2U+yyjson_mut_arr_size(expected)*(NUMBER_BYTES+4U);
+            if(!issue_budget(&budget,payload,0U,0U,e)){clear_norm(&ctx_s);clear_norm(&ctx_t);goto done;}
             yyjson_mut_val *o=issue(d,array,i+1U,"number_mismatch","warning");
             if(!o||!yyjson_mut_obj_add_val(d,o,"expected",expected)){clear_norm(&ctx_s);clear_norm(&ctx_t);goto oom;}
         }
         if(i&&!norm_equal(&prev_s,&ctx_s)&&norm_equal(&prev_t,&ctx_t)&&ctx_t.chars>=2U&&ctx_s.chars>=3U&&prev_s.chars>=3U){
+            if(!issue_budget(&budget,0U,0U,0U,e)||!issue_budget(&budget,0U,0U,0U,e)){
+                clear_norm(&ctx_s);clear_norm(&ctx_t);goto done;
+            }
             yyjson_mut_val *a=issue(d,array,i,"adjacent_duplicate_translation","warning");
             yyjson_mut_val *b=issue(d,array,i+1U,"adjacent_duplicate_translation","warning");
             if(!a||!b||!yyjson_mut_obj_add_uint(d,a,"neighbor_idx",i+1U)||!yyjson_mut_obj_add_uint(d,b,"neighbor_idx",i)){
@@ -315,7 +406,10 @@ bool vr_translation_quality_issues(const vr_translation_rows *source,const vr_tr
             const vr_translation_row *r=&target->rows[i];
             if(!vr_management_trim_unicode_space(r->text?r->text:"",r->length,&start,&trimmed))goto done;
         }
-        if(!trimmed&&!issue(d,array,i+1U,"empty_translation","error"))goto oom;
+        if(!trimmed){
+            if(!issue_budget(&budget,0U,0U,0U,e))goto done;
+            if(!issue(d,array,i+1U,"empty_translation","error"))goto oom;
+        }
     }
     size_t i,n;yyjson_val *c;
     yyjson_arr_foreach(constraints,i,n,c){
@@ -323,23 +417,56 @@ bool vr_translation_quality_issues(const vr_translation_rows *source,const vr_tr
         size_t en=expected?yyjson_get_len(value):0;expected=expected?expected:"";
         bool hard=same_string(yyjson_obj_get(c,"mode"),"hard");
         yyjson_val *ids=yyjson_obj_get(c,"applies_to_blocks");
-        if(en>240U*4U||(yyjson_is_arr(ids)&&yyjson_arr_size(ids)>QUALITY_ROWS_MAX)){
-            fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality constraint exceeds budget");goto done;
+        size_t scope=yyjson_is_arr(ids)?yyjson_arr_size(ids):0U;
+        if(en>240U*4U||scope>QUALITY_ROWS_MAX||!charge(&budget.scopes,scope,QUALITY_SCOPE_TOTAL_MAX)){
+            fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality constraint exceeds aggregate scope budget");goto done;
         }
+        if(!scope)continue;
         normalized needle={0};
         if(!normalize(expected,en,false,&needle,e))goto done;
+        if(needle.length>QUALITY_NEEDLE_MAX||!charge(&budget.search,needle.length*2U,QUALITY_SEARCH_MAX)){
+            clear_norm(&needle);fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality search exceeds aggregate work budget");goto done;
+        }
+        size_t *prefix=needle.length?malloc(needle.length*sizeof(*prefix)):NULL;
+        if(needle.length&&!prefix){clear_norm(&needle);goto oom;}
+        if(prefix)build_prefix(&needle,prefix);
+        unsigned char cache[QUALITY_ROWS_MAX]={0}; /* unknown, match, miss */
+        yyjson_val *sv=yyjson_obj_get(c,"source");
+        size_t span_cost=0,span_nodes=0,expected_cost=0;bool measured=false;
         size_t j,m;yyjson_val *id;
         yyjson_arr_foreach(ids,j,m,id){
             if(!yyjson_is_uint(id))continue;
             uint64_t value_id=yyjson_get_uint(id),index=value_id?value_id-1U:0U;
-            if(index<target->count&&norm_contains(&targets[(size_t)index],&needle))continue;
+            if(index<target->count){
+                size_t x=(size_t)index;
+                if(!cache[x]){
+                    const normalized *hay=&targets[x];
+                    if(needle.length&&needle.length<=hay->length&&
+                       !charge(&budget.search,hay->length*2U+needle.length*2U,QUALITY_SEARCH_MAX)){
+                        free(prefix);clear_norm(&needle);
+                        fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality search exceeds aggregate work budget");goto done;
+                    }
+                    cache[x]=norm_contains(hay,&needle,prefix)?1U:2U;
+                }
+                if(cache[x]==1U)continue;
+            }
+            /* Only measure if an issue needs the span. Bounded first measure,
+             * then charge each retained duplicate exactly, before copying. */
+            if(!measured){
+                if(!span_measure(sv,0U,&span_nodes,&span_cost)||
+                   !json_string_cost(expected,en,&expected_cost,QUALITY_SPAN_MAX)){
+                    free(prefix);clear_norm(&needle);
+                    fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality source span exceeds shape or byte budget");goto done;
+                }
+                measured=true;
+            }
+            if(!issue_budget(&budget,expected_cost,span_cost,span_nodes,e)){free(prefix);clear_norm(&needle);goto done;}
             yyjson_mut_val *o=issue(d,array,value_id,hard?"hard_term_missing":"preferred_term_missing",hard?"error":"warning");
-            yyjson_val *sv=yyjson_obj_get(c,"source");
             yyjson_mut_val *span=sv?yyjson_val_mut_copy(d,sv):yyjson_mut_null(d);
             if(!o||!span||!yyjson_mut_obj_add_val(d,o,"source_span",span)||
-               !yyjson_mut_obj_add_val(d,o,"expected",yyjson_mut_strncpy(d,expected,en))){clear_norm(&needle);goto oom;}
+               !yyjson_mut_obj_add_val(d,o,"expected",yyjson_mut_strncpy(d,expected,en))){free(prefix);clear_norm(&needle);goto oom;}
         }
-        clear_norm(&needle);
+        free(prefix);clear_norm(&needle);
     }
     *out=d;ok=true;goto done;
 oom:
