@@ -4,4 +4,5 @@
 #include <stdatomic.h>
 /* Standalone native SAU account DTO read only; never select storage secrets. */
 unsigned int vr_sau_native_accounts(vr_db_pool *,const char *platform,const atomic_bool *,char **body);
+unsigned int vr_sau_native_session(vr_db_pool *,const char *id,const atomic_bool *,char **body);
 #endif

@@ -14,9 +14,9 @@
 | `subtitle_service` | 55 | 26 | 1 | 28 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
-| `social_publisher` | 9 | 2 | 0 | 7 |
+| `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **138** | **9** | **70** |
+| **合计** | **217** | **139** | **9** | **69** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -112,6 +112,12 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### Native SAU 独立登录会话状态只读
+
+- 复读 `rust/src/bin/videoroll-sau.rs`、`sau_account_native_v1.rs::router/authentication/SauState`、`sau_login_native_v1.rs::get/dto`、`error.rs`、operation_inbox schema/active unique index、`sau_login_native_v1_isolated.py`、`sau_login_realtime_isolated.py` 和 `contract_parity_64.py`。GET 不依赖 login enable 开关，固定按 UUID + rust-sau-login engine 查 durable state；原 Start/Cancel/worker 并未迁移。前端经 orchestrator proxy，不直接访问 standalone sidecar。
+- C 扩展独立 SAU 两 slot DB read worker：仅 SELECT 公共 DTO 八字段，SQL JSON projection 不读账号表凭据、不回传 request snapshot/result private 字段，默认 state starting、缺值 null、chrono UTC 格式；原 HMAC 鉴权先于 UUID extractor，不调用浏览器或上游，不修改 DB。相同 3s SQL deadline，4MiB response cap；共享 account/session quota，HEAD 无 body。
+- 实际 standalone Rust/C 隔离 PG18 synthetic pending/completed/wrong-engine 行，精确 JSON/status/Content-Type、UUID 常规/大写/紧凑/braced/URN、非法 UUID、404、鉴权、query 忽略、编码 %3F/%00suffix 拒绝、账号与 Operation Inbox 并发锁定仍可 health/503；保留 DB 原样，synthetic 私有字段不外泄，无外部进程/真实账号。POST/DELETE 仍 501。LWS 在 callback 前 slash/dot canonicalization 的全局已知 cutover blocker 未解决；不宣称 raw wire 完整契约，仍 inventory_only，不部署。
+
 ### Native SAU 审查修复：HMAC 字节边界与 HEAD
 
 - 审查要求 `lws_hdr_custom_length` / `lws_hdr_custom_copy` 精确长度一致且拒绝 embedded NUL；使用原 Rust missing/empty →401、present invalid →403（LWS parser 前置拒绝/断开安全），避免 `strlen` 截断正确 HMAC prefix。实际 raw wire synthetic token+NUL/suffix、prefix NUL 和超大 header 均未授权，并确认普通 token 成功。

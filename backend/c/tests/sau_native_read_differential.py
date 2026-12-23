@@ -120,6 +120,15 @@ def main():
                 ("测试状态",None,"synthetic error","pending","Bili")):
                 values.append(f"('{id}','{platform}',{f.literal(name)},{f.literal(SECRET_SENTINEL)},{active},'{state}',{a},{b},{f.literal(message) if message else 'NULL'})")
             f.sql("INSERT INTO accounts(id,platform,name,secrets_encrypted,is_active,check_state,last_checked_at,rotated_at,last_check_message) VALUES"+",".join(values))
+            session_ids=[str(uuid4()) for _ in range(5)]
+            for i,sid in enumerate(session_ids):
+                req={"platform":"douyin","account_name":"合成账户","browser_url":"/social-login/synthetic?v=1","snapshot":SECRET_SENTINEL} if i!=3 else {}
+                result=[{"state":"starting","message":None,"private":SECRET_SENTINEL},
+                        {"state":"succeeded","message":"合成完成"},None,
+                        {"state":12,"message":{"synthetic":True}},{}][i]
+                engine="rust-sau-check" if i==4 else "rust-sau-login"
+                completed="NULL" if i==0 else "TIMESTAMPTZ '2026-01-02 03:04:05.123456+00'"
+                f.sql(f"INSERT INTO operation_inbox(id,operation_key,runtime_engine,status,request_json,result_json,created_at,completed_at) VALUES ('{sid}','synthetic-login:{sid}','{engine}','{('pending' if i==0 else 'completed')}',{f.literal(json.dumps(req))}::jsonb,{f.literal(json.dumps(result)) if result is not None else 'NULL'}::jsonb,TIMESTAMPTZ '2026-01-01 03:04:05.123+08',{completed})")
             before=snapshot()
             pairs=[]
             try:
@@ -170,10 +179,32 @@ def main():
                     except RemoteDisconnected:assert index==1
                     else:assert response.status==400,response
                 for base in bases:assert call(base,"/accounts","HEAD",AUTH)==Response(200,"application/json",b"",())
+                # Native session GET reads durable status even with login runtime disabled.
+                # No snapshot, private result, or synthetic credential may escape.
+                for sid in session_ids[:4]:
+                    path="/login-sessions/"+sid
+                    a,b=compare(ports,path,AUTH);assert a==b and a.status==200,(path,a,b)
+                    assert set(a.body)=={"id","platform","account_name","state","message","browser_url","created_at","finished_at"}
+                    assert SECRET_SENTINEL not in str(a.body) and "FAKE-CREDENTIAL-MUST-NOT-LEAK" not in str(b.body)
+                    assert compare(ports,path+"?unknown=1",AUTH)==(a,b)
+                    for base in bases:assert call(base,path,"HEAD",AUTH)==Response(200,"application/json",b"",())
+                for suffix in (session_ids[0].upper(),session_ids[0].replace("-",""),"%7B"+session_ids[0]+"%7D","urn:uuid:"+session_ids[0]):
+                    a,b=compare(ports,"/login-sessions/"+suffix,AUTH)
+                    assert a==b and a.status==200,(suffix,a,b)
+                for suffix in (session_ids[4],str(uuid4()),"bogus",session_ids[0]+"%3Fsuffix"):
+                    a,b=compare(ports,"/login-sessions/"+suffix,AUTH)
+                    assert a==b and a.status in (400,404),(suffix,a,b)
+                for header,status in (({},401),({"x-videoroll-internal-token":"wrong"},403)):
+                    a,b=compare(ports,"/login-sessions/bogus",header);assert a==b and a.status==status
+                for p in ports:
+                    status,_,_=raw_http(p,"/login-sessions/"+session_ids[0]+"%00suffix",token=TOKEN.encode())
+                    assert status!=200,(p,status)
+                assert snapshot()==before
+                print("PASS native read-only login session DTO, filter, UUID, HMAC, no mutation",flush=True)
                 # Other routes remain unavailable in C. DO NOT call Rust mutators.
                 for method,path in (("POST","/accounts/douyin"),("POST",f"/accounts/{ids[0]}/check"),
                                     ("DELETE",f"/accounts/{ids[0]}"),("POST","/login-sessions/douyin"),
-                                    ("POST","/sau/douyin/publish"),("GET",f"/login-sessions/{ids[0]}")):
+                                    ("POST","/sau/douyin/publish"),("DELETE",f"/login-sessions/{session_ids[0]}")):
                     assert call(bases[1],path,method,AUTH).status==501
                     assert call(bases[1],path,method).status==401
                 for base in bases:
@@ -205,7 +236,32 @@ def main():
                 finally:
                     p.stdin.close();p.wait(timeout=5)
                 assert snapshot()==before
-                print("PASS bounded standalone account reads while locked PG remains responsive; no DB change",flush=True)
+                # The native session uses the same bounded read pool. One
+                # locked session and one account read must saturate, not
+                # block health or spawn a third worker.
+                p=subprocess.Popen(["docker","exec","-i",f.CONTAINER,"psql","-U","postgres","-Atq","-v","ON_ERROR_STOP=1"],
+                                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                try:
+                    p.stdin.write("BEGIN; LOCK TABLE accounts,operation_inbox IN ACCESS EXCLUSIVE MODE; SELECT 'held';\n");p.stdin.flush()
+                    assert p.stdout.readline().strip()=="held"
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        path="/login-sessions/"+session_ids[0]
+                        jobs=[pool.submit(request,ports[1],"/accounts",AUTH),pool.submit(request,ports[1],path,AUTH)]
+                        deadline=time.monotonic()+2;count=None
+                        while time.monotonic()<deadline:
+                            count=f.sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query LIKE 'SELECT COALESCE(jsonb_agg(jsonb_build_object%' OR query LIKE 'SELECT jsonb_build_object(%')")
+                            if count=="2":break
+                            time.sleep(.02)
+                        assert count=="2" and not any(j.done() for j in jobs)
+                        assert request(ports[1],"/health")==json_response(200,HEALTH)
+                        assert request(ports[1],path,AUTH)==json_response(503,{"detail":"social account service busy"})
+                        p.stdin.write("ROLLBACK;\n");p.stdin.flush()
+                        assert jobs[0].result(timeout=5)==c
+                        assert jobs[1].result(timeout=5)==request(ports[0],path,AUTH)
+                finally:
+                    p.stdin.close();p.wait(timeout=5)
+                assert snapshot()==before
+                print("PASS bounded standalone account/session reads while locked PG remains responsive; no DB change",flush=True)
             finally:
                 for item in reversed(pairs):stop(item)
             pairs=[]

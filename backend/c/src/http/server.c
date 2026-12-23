@@ -193,7 +193,9 @@ static void *workdir_job_run(void *argument) {
         job->status = vr_dubbing_status(context->config, context->database, job->dubbing_summary,
                                         &job->cancelled, &job->body);
     } else if (job->social_accounts) {
-        if (job->native_sau_list)
+        if (job->native_sau_list && job->session_id[0])
+            job->status = vr_sau_native_session(context->database, job->session_id, &job->cancelled, &job->body);
+        else if (job->native_sau_list)
             job->status = vr_sau_native_accounts(context->database, job->platform, &job->cancelled, &job->body);
         else if (job->social_health)
             job->status = vr_social_health_get(context->config, &job->cancelled, &job->body);
@@ -4462,6 +4464,19 @@ static int sau_native_accounts_handler(struct lws *wsi,vr_http_session *session,
     }
     return start_deferred_job(wsi,session,context,true,platform,NULL,false,false,false,false,false,true);
 }
+static int sau_native_session_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context) {
+    static const char prefix[]="/login-sessions/";
+    const char *raw=session->path+sizeof(prefix)-1U;
+    char id[37],reason[128],message[VR_HTTP_PATH_CAPACITY+256U];
+    if(!read_task_uuid(raw,strlen(raw),id,reason)){
+        if(!strcmp(reason,"non-UTF8 input"))
+            (void)snprintf(message,sizeof(message),"Invalid URL: Invalid UTF-8 in `session_id`");
+        else
+            (void)snprintf(message,sizeof(message),"Invalid URL: Cannot parse `session_id` with value `%s`: UUID parsing failed: %s",raw,reason);
+        return sau_native_reply(wsi,session,400U,message,"text/plain; charset=utf-8");
+    }
+    return start_deferred_job(wsi,session,context,true,NULL,id,false,false,false,false,false,true);
+}
 static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_context *context) {
     if(!strcmp(session->path,"/health")){
         if(!strcmp(session->method,"GET"))return queue_response(wsi,session,200U,"{\"status\":\"ok\",\"driver\":\"sau\"}");
@@ -4469,9 +4484,10 @@ static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_
         return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
     }
     bool accounts=!strcmp(session->path,"/accounts");
+    bool login_session=vr_route_path_matches("/login-sessions/{session_id}",session->path);
     bool supported_path=accounts||vr_route_path_matches("/accounts/{account_id}",session->path)||
         vr_route_path_matches("/accounts/{account_id}/check",session->path)||
-        vr_route_path_matches("/login-sessions/{session_id}",session->path)||
+        login_session||
         vr_route_path_matches("/sau/{platform}/publish",session->path);
     if(!supported_path)return queue_header_only(wsi,404U,0U,NULL,NULL);
     unsigned int auth=sau_native_auth(wsi,context);
@@ -4479,6 +4495,8 @@ static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_
     if(auth!=200U)return sau_native_reply(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}","application/json");
     if(accounts&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
         return sau_native_accounts_handler(wsi,session,context);
+    if(login_session&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
+        return sau_native_session_handler(wsi,session,context);
     if(accounts)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
     return sau_native_reply(wsi,session,501U,"{\"detail\":\"C native SAU operation is not migrated yet\"}","application/json");
 }
