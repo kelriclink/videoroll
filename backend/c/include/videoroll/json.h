@@ -87,6 +87,10 @@ bool vr_json_object_array_object_set_i64(vr_json_document *document,
                                          const char *array_key, size_t index,
                                          const char *key, int64_t value,
                                          vr_error *error);
+/* Copy an immutable source value into a named array row; missing source is JSON null. */
+bool vr_json_object_array_object_copy_value(vr_json_document *document,
+                                           const char *array_key,size_t index,const char *key,
+                                           const vr_json_document *source,vr_json_value value,vr_error *error);
 bool vr_json_array_object_remove(vr_json_document *document, size_t index,
                                  const char *key, vr_error *error);
 bool vr_json_object_set_string(vr_json_document *document, const char *key,

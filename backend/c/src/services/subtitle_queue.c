@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "videoroll/subtitle_queue.h"
 #include "videoroll/json.h"
 #include <errno.h>
@@ -6,6 +6,11 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <stdatomic.h>
 
 /* Limit queue-owned SQL only, not the shared pool or other services.
  * SQL timeout bounds DB locks/slow statements, not a broken transport;
@@ -233,11 +238,178 @@ int vr_subtitle_queue_settings_write(vr_db_pool *db,uint32_t worker_count,
     return vr_subtitle_queue_settings_snapshot(db,worker_count,response,e)?200:500;
 }
 
+/* Local status-only IPC. This never spawns the broker, acquires accelerator
+ * resources, or sends an invoke request. A single 2s monotonic budget covers
+ * connect + complete big-endian frame write/read, including fragmented I/O. */
+#define ASR_STATUS_MAX (12U*1024U*1024U)
+static int64_t asr_status_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC,&ts)!=0) return -1;
+    return (int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
+}
+static bool asr_status_wait(int fd,short events,int64_t deadline,const atomic_bool *cancel) {
+    for (;;) {
+        int64_t now=asr_status_ms();
+        if (now<0 || now>=deadline || (cancel && atomic_load(cancel))) return false;
+        int timeout=(int)(deadline-now);
+        if (timeout>100) timeout=100;
+        struct pollfd p={.fd=fd,.events=events};
+        int got=poll(&p,1,timeout);
+        if (got>0) return (p.revents&events)!=0;
+        if (got<0 && errno!=EINTR) return false;
+    }
+}
+static bool asr_status_io(int fd,void *data,size_t len,bool send_bytes,int64_t deadline,
+                          const atomic_bool *cancel) {
+    unsigned char *p=data;
+    while (len) {
+        if (!asr_status_wait(fd,send_bytes?POLLOUT:POLLIN,deadline,cancel)) return false;
+        ssize_t n=send_bytes?send(fd,p,len,MSG_NOSIGNAL):recv(fd,p,len,0);
+        if (n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) continue;
+        if (n<=0) return false;
+        p+=(size_t)n;len-=(size_t)n;
+    }
+    return true;
+}
+static vr_json_document *asr_status_fetch(const char *root,const atomic_bool *cancel) {
+    struct sockaddr_un addr={.sun_family=AF_UNIX};
+    if (!root || !*root || (cancel && atomic_load(cancel))) return NULL;
+    size_t len=strlen(root);
+    int n=snprintf(addr.sun_path,sizeof(addr.sun_path),"%s%s.asr-broker-v1/ipc.sock",root,
+                   root[len-1]=='/'?"":"/");
+    if (n<0 || (size_t)n>=sizeof(addr.sun_path)) return NULL;
+    int64_t now=asr_status_ms();
+    if (now<0) return NULL;
+    const int64_t deadline=now+2000;
+    int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+    if (fd<0) return NULL;
+    vr_json_document *doc=NULL;
+    char *body=NULL;
+    int rc=connect(fd,(struct sockaddr *)&addr,sizeof(addr));
+    if (rc!=0) {
+        if (errno!=EINPROGRESS) goto done;
+        if (!asr_status_wait(fd,POLLOUT,deadline,cancel)) goto done;
+        int status=0;socklen_t size=sizeof(status);
+        if (getsockopt(fd,SOL_SOCKET,SO_ERROR,&status,&size)!=0 || status!=0) goto done;
+    }
+    unsigned char request[]={0,0,0,15,'{','"','o','p','"',':','"','s','t','a','t','u','s','"','}'};
+    unsigned char header[4];
+    if (!asr_status_io(fd,request,sizeof(request),true,deadline,cancel) ||
+        !asr_status_io(fd,header,sizeof(header),false,deadline,cancel)) goto done;
+    uint32_t bytes=((uint32_t)header[0]<<24)|((uint32_t)header[1]<<16)|((uint32_t)header[2]<<8)|header[3];
+    if (!bytes || bytes>ASR_STATUS_MAX) goto done;
+    body=malloc(bytes);
+    if (!body || !asr_status_io(fd,body,bytes,false,deadline,cancel)) goto done;
+    vr_error ignored;
+    (void)vr_json_parse(body,bytes,ASR_STATUS_MAX,&doc,&ignored);
+done:
+    free(body);close(fd);return doc;
+}
+typedef struct {
+    char id[37]; /* empty represents JSON null, otherwise canonical UUID */
+    size_t index;
+    bool matched;
+    vr_json_value wait;
+} asr_wait_row;
+typedef struct {
+    asr_wait_row *rows;
+    size_t count;
+} asr_wait_rows;
+static bool asr_text_equal(const vr_json_document *doc,vr_json_value value,const char *word) {
+    const char *text=NULL;size_t n=0;
+    return vr_json_value_is_string(doc,value,&text,&n) && strlen(word)==n && memcmp(text,word,n)==0;
+}
+static bool asr_collect_rows(const vr_json_document *doc,vr_json_value row,size_t i,void *opaque) {
+    asr_wait_rows *rows=opaque;
+    if (!asr_text_equal(doc,vr_json_object_get_value(doc,row,"state"),"running") ||
+        !asr_text_equal(doc,vr_json_object_get_value(doc,row,"stage"),"subtitle")) return true;
+    const char *id=NULL;size_t len=0;
+    vr_json_value v=vr_json_object_get_value(doc,row,"native_job_id");
+    asr_wait_row *out=&rows->rows[rows->count];
+    if (vr_json_value_is_string(doc,v,&id,&len) && len==36U && !memchr(id,0,len)) {
+        memcpy(out->id,id,len);out->id[36]=0;
+    } else if (v && !vr_json_value_is_null(doc,v)) return true;
+    out->index=i;rows->count++;return true;
+}
+static int asr_row_cmp(const void *a,const void *b) {
+    const asr_wait_row *x=a,*y=b;
+    int c=strcmp(x->id,y->id);
+    return c?c:x->index<y->index?-1:x->index>y->index?1:0;
+}
+static bool asr_collect_wait(const vr_json_document *doc,vr_json_value wait,size_t index,void *opaque) {
+    (void)index;
+    asr_wait_rows *map=opaque;
+    vr_json_value job=vr_json_object_get_last_value(doc,wait,"job_id");
+    char key[37]={0};
+    const char *text=NULL;size_t n=0;
+    if (vr_json_value_is_string(doc,job,&text,&n) && n==36U && !memchr(text,0,n)) memcpy(key,text,n);
+    else if (job && !vr_json_value_is_null(doc,job)) return true;
+    /* Rust finds the first task in display order for a matching value;
+     * later wait entries overwrite earlier entries for that same task. */
+    size_t low=0,high=map->count;
+    while (low<high) {
+        size_t mid=low+(high-low)/2;
+        if(strcmp(map->rows[mid].id,key)<0) low=mid+1;else high=mid;
+    }
+    if(low<map->count && strcmp(map->rows[low].id,key)==0) {
+        map->rows[low].matched=true;
+        map->rows[low].wait=vr_json_object_get_last_value(doc,wait,"wait_ms");
+    }
+    return true;
+}
+static bool asr_collect_backend(const vr_json_document *doc,vr_json_value backend,size_t index,void *opaque) {
+    (void)index;
+    vr_json_value waits=vr_json_object_get_last_value(doc,backend,"admission_waits");
+    if (vr_json_value_is_array(doc,waits)) return vr_json_array_visit(doc,waits,asr_collect_wait,opaque);
+    return true;
+}
+static bool asr_overlay(const char *root,const atomic_bool *cancel,char **queue,vr_error *error) {
+    vr_json_document *projection=NULL,*status=NULL;
+    bool ok=vr_json_parse(*queue,strlen(*queue),QUEUE_JSON_MAX,&projection,error);
+    if (!ok) return false;
+    vr_json_value tasks=vr_json_object_get_value(projection,vr_json_root_value(projection),"tasks");
+    size_t count=vr_json_value_size(projection,tasks);
+    asr_wait_rows map={0};
+    if (count) {
+        map.rows=calloc(count,sizeof(*map.rows));
+        if (!map.rows) {ok=false;goto done;}
+        if (!vr_json_array_visit(projection,tasks,asr_collect_rows,&map)) {ok=false;goto done;}
+    }
+    if (!map.count) goto done;
+    status=asr_status_fetch(root,cancel);
+    if (!status) goto done; /* original offline fallback */
+    vr_json_value value=vr_json_root_value(status);
+    bool accepted=false;
+    if (!vr_json_value_is_bool(status,vr_json_object_get_last_value(status,value,"ok"),&accepted) || !accepted) goto done;
+    vr_json_value result=vr_json_object_get_last_value(status,value,"result");
+    vr_json_value backends=vr_json_object_get_last_value(status,result,"backends");
+    if (!vr_json_value_is_array(status,backends)) goto done;
+    qsort(map.rows,map.count,sizeof(*map.rows),asr_row_cmp);
+    if(!vr_json_array_visit(status,backends,asr_collect_backend,&map)) {ok=false;goto done;}
+    bool changed=false;
+    for(size_t i=0;i<map.count;i++) if(map.rows[i].matched) {
+        ok=vr_json_object_array_object_copy_value(projection,"tasks",map.rows[i].index,
+                "gpu_admission_wait_ms",status,map.rows[i].wait,error) &&
+           vr_json_object_array_object_set_string(projection,"tasks",map.rows[i].index,
+                "waiting_reason","等待 ASR 推理资源",strlen("等待 ASR 推理资源"),error);
+        if(!ok) goto done;
+        changed=true;
+    }
+    if (changed) {
+        char *merged=NULL;size_t size=0;
+        ok=vr_json_write(projection,&merged,&size,error);
+        if (ok && size<=QUEUE_JSON_MAX) {free(*queue);*queue=merged;}
+        else {free(merged);ok=false;}
+    }
+done:
+    free(map.rows);vr_json_document_free(status);vr_json_document_free(projection);
+    return ok;
+}
+
 /* Read-only task queue: original SQL candidate selection and event history.
- * Native vs legacy precedence is projected explicitly. ASR live-broker waits
- * are not synthesized; until the local framed-status adapter is migrated,
- * this route is partial. */
-bool vr_subtitle_task_queue_read(vr_db_pool *db,uint32_t worker_count,int64_t limit,char **response,vr_error *e) {
+ * Native vs legacy precedence is projected explicitly. ASR wait overlay
+ * is sourced only from the local framed status request. */
+bool vr_subtitle_task_queue_read(vr_db_pool *db,uint32_t worker_count,int64_t limit,const char *storage_root,const atomic_bool *cancel,char **response,vr_error *e) {
     static const char *const sql_parts[]={
         "WITH selected AS (WITH candidates AS ( "
         "        SELECT j.task_id FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id "
@@ -456,7 +628,7 @@ bool vr_subtitle_task_queue_read(vr_db_pool *db,uint32_t worker_count,int64_t li
     if (value && invalid && strcmp(invalid,"false")==0 && length<=QUEUE_JSON_MAX) queue=strdup(value);
     vr_db_result_free(result);
     if (!queue) {vr_error_set(e,VR_ERROR_INTERNAL,"task queue projection unavailable");return false;}
-    if (!vr_subtitle_queue_settings_snapshot(db,worker_count,&settings,e)) {free(queue);return false;}
+    if (!asr_overlay(storage_root,cancel,&queue,e) || !vr_subtitle_queue_settings_snapshot(db,worker_count,&settings,e)) {free(queue);return false;}
     size_t n=strlen(queue)+strlen(settings)+16U;
     if (n<=QUEUE_JSON_MAX) {
         *response=malloc(n);

@@ -2536,7 +2536,7 @@
       "handler": "get_task_queue",
       "operation_id": null,
       "response_model": "TaskQueueRead",
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },

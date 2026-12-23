@@ -1,6 +1,7 @@
 #ifndef VIDEOROLL_SUBTITLE_QUEUE_H
 #define VIDEOROLL_SUBTITLE_QUEUE_H
 #include "videoroll/db.h"
+#include <stdatomic.h>
 /* Read-only native broker snapshot. No job claims or concurrency changes. */
 bool vr_subtitle_broker_snapshot(vr_db_pool *db,char **response,vr_error *error);
 bool vr_subtitle_queue_settings_snapshot(vr_db_pool *db,uint32_t worker_count,
@@ -9,5 +10,5 @@ int vr_subtitle_queue_settings_write(vr_db_pool *db,uint32_t worker_count,
                                      const char *body,size_t length,char **response,
                                      const char **detail,vr_error *error);
 bool vr_subtitle_task_queue_read(vr_db_pool *db,uint32_t worker_count,int64_t limit,
-                                  char **response,vr_error *error);
+                                  const char *storage_root,const atomic_bool *cancel,char **response,vr_error *error);
 #endif

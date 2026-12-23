@@ -699,6 +699,22 @@ bool vr_json_object_array_object_set_i64(vr_json_document *document,
     return true;
 }
 
+bool vr_json_object_array_object_copy_value(vr_json_document *document,
+                                           const char *array_key,size_t index,const char *key,
+                                           const vr_json_document *source,vr_json_value value,vr_error *error) {
+    const yyjson_val *node=immutable_value(source,value);
+    yyjson_mut_val *object=key?object_array_item(document,array_key,index,error):NULL;
+    if (!object || (value && !node)) return false;
+    yyjson_mut_val *name=yyjson_mut_strcpy(document->mutable_document,key);
+    yyjson_mut_val *copy=node?yyjson_val_mut_copy(document->mutable_document,node):
+                             yyjson_mut_null(document->mutable_document);
+    if (!name || !copy || !yyjson_mut_obj_put(object,name,copy)) {
+        vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to copy JSON array object field");
+        return false;
+    }
+    vr_error_clear(error);return true;
+}
+
 bool vr_json_array_object_remove(vr_json_document *document, size_t index,
                                  const char *key, vr_error *error) {
     yyjson_mut_val *root;

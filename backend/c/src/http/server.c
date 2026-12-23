@@ -289,6 +289,7 @@ struct vr_http_queue_job {
     uint32_t worker_count;
     bool write,embedding,task_queue;
     int64_t task_queue_limit;
+    const char *storage_root;
     char *request;
     size_t length;
     int status;
@@ -321,7 +322,7 @@ static void *queue_job_run(void *argument) {
             } else {
                 job->status=(job->embedding?
                     vr_subtitle_embedding_runtime_read(job->database,&job->response,&error):
-                    (job->task_queue?vr_subtitle_task_queue_read(job->database,job->worker_count,job->task_queue_limit,&job->response,&error):
+                    (job->task_queue?vr_subtitle_task_queue_read(job->database,job->worker_count,job->task_queue_limit,job->storage_root,&job->cancelled,&job->response,&error):
                      vr_subtitle_broker_snapshot(job->database,&job->response,&error)))?200:500;
                 job->detail="internal server error";
             }
@@ -2745,7 +2746,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     atomic_init(&job->references,2U);atomic_init(&job->cancelled,false);atomic_init(&job->done,false);
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
-    job->task_queue=task_queue;job->task_queue_limit=limit;
+    job->task_queue=task_queue;job->task_queue_limit=limit;job->storage_root=context->config->storage_root;
     job->worker_count=context->config->worker_count;
     if (write && session->request_body_length) {
         job->length=session->request_body_length;
