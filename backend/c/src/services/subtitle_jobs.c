@@ -987,6 +987,191 @@ done:
     return status;
 }
 
+/* The V1 automatic handoff is an admission action, not subtitle execution.
+ * It selects an existing stage before calling the ordinary restart fence
+ * and inherits only the original allowed configuration fields. */
+static bool handoff_complete(const char *detail,char **response,vr_error *error) {
+    char text[192];
+    int length=snprintf(text,sizeof(text),
+        "{\"status\":\"complete\",\"job_id\":null,\"job_kind\":null,\"detail\":\"%s\"}",detail);
+    if (length<0 || (size_t)length>=sizeof(text) ||
+        !(*response=malloc((size_t)length+1U))) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to serialize stage handoff");return false;
+    }
+    memcpy(*response,text,(size_t)length+1U);return true;
+}
+
+static bool handoff_bool(vr_db_pool *database,vr_db_transaction *tx,const char *sql,
+                         int count,const char *const params[],bool *yes,vr_error *error) {
+    vr_db_result *row=NULL;
+    bool okay=tx?vr_db_transaction_query(tx,sql,count,params,&row,error)
+                :vr_db_query_params(database,sql,count,params,&row,error);
+    if (okay) {
+        const char *value=vr_db_result_value(row,0U,0U,NULL);
+        okay=value && (!strcmp(value,"t") || !strcmp(value,"f"));
+        if (okay) *yes=!strcmp(value,"t");
+        else vr_error_set(error,VR_ERROR_INTERNAL,"invalid stage handoff predicate");
+    }
+    vr_db_result_free(row);return okay;
+}
+
+int vr_auto_subtitle_handoff(vr_db_pool *database,const char *task_id,
+                             char **response,vr_error *error) {
+    static const char assets_sql[]="SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind::text=$2)";
+    static const char publish_fence[]=
+        "SELECT EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1::uuid AND ("
+        " (stage='publish' AND (state IN ('pending','running','awaiting','unknown')"
+        " OR (state='succeeded' AND COALESCE(result->>'skipped','')='')))"
+        " OR (stage='sau_publish' AND state IN ('queued','dispatching','accepted','submitted','published','unknown'))))"
+        " OR (EXISTS(SELECT 1 FROM operation_inbox i WHERE i.task_id=$1::uuid"
+        " AND i.runtime_engine='rust-task-cutover' AND i.status='completed')"
+        " AND EXISTS(SELECT 1 FROM publish_jobs j WHERE j.task_id=$1::uuid))"
+        " OR EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid AND"
+        " (state::text IN ('draft','submitting','submitted','published','unknown')"
+        " OR NULLIF(external_id,'') IS NOT NULL OR NULLIF(external_url,'') IS NOT NULL"
+        " OR NULLIF(bvid,'') IS NOT NULL OR NULLIF(aid,'') IS NOT NULL))";
+    /* Rust only removes names from an object; legacy scalar/array/null
+     * configuration values remain unchanged (no object coercion). */
+    static const char insert_sql[]=
+        "WITH prev AS (SELECT generation,configuration FROM vr2_workflows"
+        " WHERE task_id=$1::uuid ORDER BY generation DESC LIMIT 1),"
+        " base AS (SELECT COALESCE((SELECT generation FROM prev),0)+1 AS generation,"
+        " COALESCE((SELECT configuration FROM prev),'{}'::jsonb) AS config),"
+        " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+        " SELECT gen_random_uuid(),$1::uuid,generation,'running',$2,"
+        " CASE WHEN jsonb_typeof(config)='object' THEN config -"
+        " (ARRAY['source_recovery','manual_download_only','manual_download_enqueued','p1_first',"
+        " 'parallel_echo','parallel_youdub','post_publish_p2','post_publish_auto_append']::text[]"
+        " || CASE WHEN $2='subtitle' THEN ARRAY['after_render_publish','after_render_input','subtitle_resume_plan']::text[]"
+        " ELSE ARRAY[]::text[] END) ELSE config END FROM base RETURNING id,generation),"
+        " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+        " SELECT gen_random_uuid(),id,$1::uuid,$2,generation,'vr2:'||id::text||':'||$2||':'||generation::text,'{}'::jsonb,5,'rust-v2'"
+        " FROM workflow ON CONFLICT(operation_key) DO NOTHING RETURNING id),"
+        " task AS (UPDATE tasks SET status=(CASE WHEN $2='subtitle' THEN 'downloaded' ELSE 'subtitle_ready' END)::task_status,"
+        " error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
+        " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',jsonb_build_object('generation',generation,'stage',$2::text)"
+        " FROM workflow) SELECT id::text FROM workflow";
+    vr_db_transaction *tx=NULL;
+    vr_db_result *row=NULL;
+    const char *value,*stage;
+    char workflow[37];
+    bool yes=false,has_srt=false,create=true;
+    int status=500;
+    if (!database || !task_id || !response || !error) return 500;
+    *response=NULL;vr_error_clear(error);
+    if (!vr_db_query_params(database,
+        "SELECT upper(status::text) FROM tasks t WHERE id=$1::uuid"
+        " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
+    }
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value) goto done;
+    if (!strcmp(value,"PUBLISHED")) {
+        if (handoff_complete("task already published",response,error)) status=200;
+        goto done;
+    }
+    if (!strcmp(value,"CANCELED")) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"task is stopped; resume it before continuing");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,NULL,assets_sql,2,(const char *const[]){task_id,"video_final"},&yes,error)) goto done;
+    if (yes) {
+        if (handoff_complete("final video already exists",response,error)) status=200;
+        goto done;
+    }
+    if (!vr_db_query_params(database,
+        "SELECT jsonb_build_object('status',CASE WHEN j.state='pending' THEN 'queued' ELSE 'running' END,"
+        " 'job_id',j.id,'job_kind',j.stage,'detail','reused active V2 stage job')::text"
+        " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " WHERE j.task_id=$1::uuid AND j.stage IN ('subtitle','render')"
+        " AND j.state IN ('pending','running','awaiting') AND w.state='running'"
+        " ORDER BY w.generation DESC,j.created_at DESC LIMIT 1",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        if (reply(row,0U,response,error)) status=200;
+        goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,NULL,assets_sql,2,(const char *const[]){task_id,"subtitle_srt"},&has_srt,error)) goto done;
+    stage=has_srt?"render":"subtitle";
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,"SELECT upper(status::text) FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2-owned task not found");goto done;
+    }
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value) goto done;
+    if (!strcmp(value,"PUBLISHED") || !strcmp(value,"CANCELED") || !strcmp(value,"PUBLISHING")) {
+        char message[96];
+        (void)snprintf(message,sizeof(message),"task status %s forbids stage restart",value);
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,message);goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,tx,publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"a queued, successful or uncertain publication blocks restart; verify external outcome first");goto done;
+    }
+    if (!vr_db_transaction_query(tx,
+        "SELECT id::text,state,current_stage FROM vr2_workflows WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1 FOR UPDATE",1,(const char *const[]){task_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        const char *state=vr_db_result_value(row,0U,1U,NULL);
+        const char *current=vr_db_result_value(row,0U,2U,NULL);
+        if (!state || !current) goto done;
+        if (!strcmp(state,"unknown")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"uncertain external workflow must be reconciled first");goto done;
+        }
+        if (!strcmp(state,"running") && !strcmp(current,stage)) {
+            value=vr_db_result_value(row,0U,0U,NULL);
+            if (!value || strlen(value)!=36U) goto done;
+            memcpy(workflow,value,37U);create=false;
+        } else if (!strcmp(state,"running") || !strcmp(state,"paused")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"another workflow is active or paused; stop or resume it before restarting");goto done;
+        }
+    }
+    vr_db_result_free(row);row=NULL;
+    if (create) {
+        if (!handoff_bool(database,tx,assets_sql,2,(const char *const[]){task_id,"video_raw"},&yes,error)) goto done;
+        if (!yes) {
+            char message[96];
+            (void)snprintf(message,sizeof(message),"stage %s requires an existing V2 video_raw asset",stage);
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,message);goto done;
+        }
+        if (has_srt) {
+            if (!handoff_bool(database,tx,assets_sql,2,(const char *const[]){task_id,"subtitle_srt"},&yes,error)) goto done;
+            if (!yes) {
+                status=409;vr_error_set(error,VR_ERROR_CONFLICT,"requested stage needs a translated SRT");goto done;
+            }
+        }
+        if (!vr_db_transaction_query(tx,insert_sql,2,(const char *const[]){task_id,stage},&row,error)) goto done;
+        value=vr_db_result_value(row,0U,0U,NULL);
+        if (!value || strlen(value)!=36U) goto done;
+        memcpy(workflow,value,37U);
+        vr_db_result_free(row);row=NULL;
+    }
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;
+    /* Original response reads the real stage job after commit, not a
+     * synthetic success; it may already have changed state. */
+    if (!vr_db_query_params(database,
+        "SELECT jsonb_build_object('status',CASE WHEN state='pending' THEN 'queued' ELSE state END,"
+        " 'job_id',id,'job_kind',stage,'detail','native V2 stage handoff scheduled')::text"
+        " FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage=$2 ORDER BY created_at DESC LIMIT 1",
+        2,(const char *const[]){workflow,stage},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"new V2 workflow has no stage job");goto done;
+    }
+    if (reply(row,0U,response,error)) status=200;
+done:
+    vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    return status;
+}
+
 int vr_subtitle_manual_action(vr_db_pool *database, const char *root,
                               const char *task_id, const char *body,
                               size_t length, char **response, vr_error *error) {

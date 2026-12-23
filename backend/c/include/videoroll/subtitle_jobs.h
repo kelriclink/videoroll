@@ -23,4 +23,8 @@ int vr_subtitle_resume_recent(vr_db_pool *database, const char *root,
 int vr_subtitle_job_get(vr_db_pool *database, const char *job_id,
                         char **response, vr_error *error);
 
+/* Automatic handoff admission only; does not run the selected stage. */
+int vr_auto_subtitle_handoff(vr_db_pool *database,const char *task_id,
+                             char **response,vr_error *error);
+
 #endif
