@@ -48,7 +48,7 @@ def caddyfile(socket_path, upstream_port):
     # Forbid dot-only raw path segments separately. Repeated slashes and
     # percent encoded non-UUID structural bytes cannot satisfy allowlist.
     policy="!{http.request.orig_uri}.matches(r'"+raw_path_pattern()+"') || {http.request.orig_uri}.matches(r'^[^?]*/\\.+(?:/|\\?|$)')"
-    return f"""{{ 
+    return f"""{{
  admin off
  auto_https off
  servers {{
