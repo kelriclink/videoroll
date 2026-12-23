@@ -4,9 +4,10 @@ This unit migrates the DB-only **explicit task/workflow scoped subtitle** lease
 claim and heartbeat, without starting the worker or claiming any other stage.
 No HTTP route, native ASR/media/translation, publication, scheduler loop or
 automatic production activation is added. A future executor needs original
-subtitle admission/start, cancellation/suspend, success settlement and output
+subtitle admission/start, cancellation, success settlement and output
 proof/trace lifecycle before calling this service. Its only current caller is
-the isolated test executable. Ordinary failure settlement is documented below.
+the isolated test executable. Ordinary failure, suspend and typed infrastructure
+deferral settlement are documented below.
 
 Original source read before implementation:
 
@@ -78,9 +79,9 @@ Unicode character limits (2000 job/flow/mirror, 1000 task, 800 audit). An
 inconsistent cross-task legacy mirror or mutated operation key is refused or
 left untouched rather than affecting another task. No separate translation
 trace interruption is attempted here: `Executor::worker_loop_inner` runs it
-before scheduler.fail. Infrastructure reason classification, suspend/defer,
+before scheduler.fail. Infrastructure reason classification,
 actual subtitle stage start/success and cancellation handling remain outside
-this primitive. No model, media, provider or publication.
+this primitive; suspend/defer are distinct typed operations below. No model, media, provider or publication.
 
 Test `native_subtitle_failure_differential.py` uses real guarded Rust scope
 with selective path and missing raw asset, terminal and retry comparison,
@@ -89,3 +90,38 @@ checkpoint/receipt. C-only safety tests include exact rollback on audit
 failure, stale/canceled/foreign/generation/identity, concurrent once-only and
 Unicode truncation plus a max-size captured operation key. No production
 worker enabled.
+
+## Cooperative suspend and typed infrastructure defer (partial)
+
+`vr_native_subtitle_defer` implements `Scheduler::defer_claim` after the
+caller has already classified the typed error or observed global pause in the
+original interruptible local-worker heartbeat loop. The typed enum admits
+only the original five subtitle infrastructure reasons from
+`Executor::infrastructure_reason`: ASR GPU admission waiting, GPU not ready,
+upstream connection unavailable, subtitle provider temporarily unavailable,
+and disk space unavailable, plus cooperative suspend. It never accepts an
+arbitrary error string that refunds an attempt. It does not classify errors,
+query a model, invoke a process, or observe pause itself.
+
+Infrastructure uses the blocking admission/circuit advisory before Task →
+Workflow → Job (cooperative pause, like Rust, does not acquire it). Exact
+task, workflow, stage, generation, immutable operation key and live lease
+are fenced; the UPDATE re-evaluates wall-clock expiry after the Job row lock
+has been acquired, deliberately stricter than the original transaction
+`now()`. Sets pending, clears lease owner/token/until, refunds one attempt
+without negative counts, preserves result/payload/checkpoint/finished time,
+sets 0s immediate retry and retains last_error on pause, or 60s and exact
+reason on infrastructure. Only an exact running original subtitle mirror
+has status queued and lease/heartbeat cleared; progress, artifacts and
+prior error remain. Atomic event and samples; GPU not ready does not record
+a circuit sample. No work executes and no trace rows are interrupted here
+(the existing original executor interrupts traces before calling settlement).
+
+`native_subtitle_defer_differential.py` uses guarded scoped original worker,
+synthetic DB-only pause trigger and delayed raw-key SQL, injected ENOSPC only
+on the synthetic startup log directory mkdir (before any media/provider),
+paired full refund/mirror/checkpoint/event/circuit behavior. All other typed
+reasons are C settlement-boundary fixtures only, no actual GPU or network
+provider invocation. Includes both old lease and post-lock expiry, operation/
+generation/owner fences, atomic failure rollback and competing settlement
+tests. No production activation.

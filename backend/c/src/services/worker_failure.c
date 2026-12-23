@@ -458,6 +458,92 @@ done:
     return okay;
 }
 
+/* Rust Scheduler::defer_claim for local subtitle: no arbitrary error may
+ * refund an attempt. The caller owns typed classification and must release
+ * any process/HTTP/trace guard before invoking this dormant primitive. */
+bool vr_native_subtitle_defer(vr_db_pool *database,const vr_native_subtitle_lease *lease,
+                              vr_native_subtitle_defer_reason reason,vr_error *error) {
+    const char *message=NULL;
+    switch(reason) {
+        case VR_SUBTITLE_DEFER_GLOBAL_PAUSE: break;
+        case VR_SUBTITLE_DEFER_ASR_ADMISSION: message="ASR GPU admission waiting"; break;
+        case VR_SUBTITLE_DEFER_GPU: message="GPU not ready"; break;
+        case VR_SUBTITLE_DEFER_CONNECTION: message="upstream connection unavailable"; break;
+        case VR_SUBTITLE_DEFER_PROVIDER: message="subtitle provider temporarily unavailable"; break;
+        case VR_SUBTITLE_DEFER_DISK: message="disk space unavailable"; break;
+        default: vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid subtitle deferral reason");return false;
+    }
+    vr_db_transaction *tx=NULL;vr_db_result *row=NULL;
+    bool okay=false,triggered=false;
+    char gen[16],task_id[37];
+    if (!database||!lease||!error||lease->generation<1||
+        !memchr(lease->job_id,'\0',sizeof(lease->job_id))||
+        !memchr(lease->workflow_id,'\0',sizeof(lease->workflow_id))||
+        !memchr(lease->task_id,'\0',sizeof(lease->task_id))||
+        !memchr(lease->lease_token,'\0',sizeof(lease->lease_token))||
+        !memchr(lease->operation_key,'\0',sizeof(lease->operation_key))) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native subtitle deferral");return false;
+    }
+    snprintf(gen,sizeof(gen),"%d",lease->generation);
+    const char *p[]={lease->task_id,lease->workflow_id,lease->job_id,lease->lease_token,gen,
+                      lease->operation_key};
+    if (!vr_db_transaction_begin(database,&tx,error))goto done;
+    /* Cooperative pause does not acquire this gate in Rust; only a typed
+     * infrastructure deferral needs to serialize the circuit sample. */
+    if (message) {
+        if (!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",
+                                     0,NULL,&row,error))goto done;
+        vr_db_result_free(row);row=NULL;
+    }
+    if (!vr_db_transaction_query(tx,"SELECT id::text FROM tasks WHERE id=$1::uuid"
+        " AND runtime_owner='rust' AND status<>'canceled'::task_status FOR UPDATE",1,p,&row,error))goto done;
+    if (vr_db_result_rows(row)!=1U)goto stale;
+    const char *canonical=vr_db_result_value(row,0,0,NULL);
+    if (!canonical||strlen(canonical)!=36U)goto stale;
+    memcpy(task_id,canonical,37U);vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_workflows WHERE id=$2::uuid"
+        " AND task_id=$1::uuid AND state='running' AND generation=$3::integer AND current_stage='subtitle' FOR UPDATE",
+        3,(const char *const[]){task_id,lease->workflow_id,gen},&row,error))goto done;
+    if (vr_db_result_rows(row)!=1U)goto stale;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_jobs WHERE"
+        " task_id=$1::uuid AND workflow_id=$2::uuid AND id=$3::uuid AND lease_token=$4::uuid"
+        " AND generation=$5::integer AND stage='subtitle' AND operation_key=$6 AND state='running'"
+        " AND lease_until>clock_timestamp() FOR UPDATE",6,p,&row,error))goto done;
+    if (vr_db_result_rows(row)!=1U)goto stale;
+    vr_db_result_free(row);row=NULL;
+    /* Same durable identity and wall clock rechecked after lock acquisition.
+     * UPDATE predicate is not evaluated before waiting on an unrelated Job lock. */
+    if (!vr_db_transaction_query(tx,
+        "UPDATE operation_inbox SET status='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL,"
+        " attempt_count=GREATEST(0,attempt_count-1),available_at=now()+CASE WHEN $7::text IS NULL"
+        " THEN interval '0 seconds' ELSE interval '60 seconds' END,last_error=COALESCE($7,last_error),updated_at=now()"
+        " WHERE task_id=$1::uuid AND workflow_id=$2::uuid AND id=$3::uuid AND lease_token=$4::uuid"
+        " AND generation=$5::integer AND stage='subtitle' AND operation_key=$6 AND status='running'"
+        " AND runtime_engine='rust-v2' AND lease_until>clock_timestamp()",
+        7,(const char *const[]){p[0],p[1],p[2],p[3],p[4],p[5],message},&row,error))goto done;
+    unsigned long count=0;
+    if (!vr_db_result_affected_rows(row,&count)||count!=1UL)goto stale;
+    vr_db_result_free(row);row=NULL;
+    if (!download_settlement_command(tx,"UPDATE subtitle_jobs SET status='queued',lease_owner=NULL,"
+        " lease_until=NULL,heartbeat_at=NULL,updated_at=now() WHERE id=$1::uuid AND operation_key=$2"
+        " AND task_id=$3::uuid AND status::text='running'",3,
+        (const char *const[]){lease->job_id,lease->operation_key,task_id},false,error))goto done;
+    if (!download_settlement_command(tx,
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES(gen_random_uuid(),"
+        " $1::uuid,$2::uuid,$3::text,jsonb_build_object('stage','subtitle','reason',$4::text))",4,
+        (const char *const[]){lease->workflow_id,lease->job_id,message?"job.infrastructure_deferred":"job.global_paused",message},true,error))goto done;
+    if(message&&reason!=VR_SUBTITLE_DEFER_GPU&&
+       !failure_record_queue_error(tx,task_id,"subtitle",message,strlen(message),&triggered)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to record subtitle infrastructure deferral");goto done;
+    }
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
+stale:
+    vr_error_set(error,VR_ERROR_CONFLICT,"pause lease no longer owned");
+done:
+    vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);return okay;
+}
+
 bool vr_download_worker_fail(vr_db_pool *database, const vr_download_job_lease *lease,
                              const char *message, vr_error *error) {
     return download_worker_settle(database,lease,true,false,message,error);

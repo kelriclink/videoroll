@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-static int fail(int argc,char **argv) {
+static int settle(int argc,char **argv) {
     if(argc!=10)return 2;
     vr_native_subtitle_lease lease={0};
     char *end=NULL;
@@ -14,12 +14,19 @@ static int fail(int argc,char **argv) {
     lease.generation=(int32_t)gen;strcpy(lease.operation_key,argv[8]);
     vr_db_pool *db=NULL;vr_error e;
     if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
-    bool okay=vr_native_subtitle_fail(db,&lease,argv[9],&e);vr_db_pool_close(db);
+    bool deferring=!strcmp(argv[1],"defer");
+    bool okay;
+    if(deferring) {
+        char *reason_end=NULL;long reason=strtol(argv[9],&reason_end,10);
+        if(!reason_end||reason_end==argv[9]||*reason_end||reason<0||reason>INT32_MAX) {vr_db_pool_close(db);return 2;}
+        okay=vr_native_subtitle_defer(db,&lease,(vr_native_subtitle_defer_reason)reason,&e);
+    } else okay=vr_native_subtitle_fail(db,&lease,argv[9],&e);
+    vr_db_pool_close(db);
     if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
-    puts("{\"failed_attempt_settled\":true}");return 0;
+    puts(deferring?"{\"deferred\":true}":"{\"failed_attempt_settled\":true}");return 0;
 }
 int main(int argc,char **argv) {
-    if(argc>1&&!strcmp(argv[1],"fail"))return fail(argc,argv);
+    if(argc>1&&(!strcmp(argv[1],"fail")||!strcmp(argv[1],"defer")))return settle(argc,argv);
     if(argc==6&&!strcmp(argv[1],"claim-fail")) {
         vr_db_pool *db=NULL;vr_error e;vr_native_subtitle_lease lease;bool claimed=false;
         if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
