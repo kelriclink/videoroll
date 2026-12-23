@@ -5282,6 +5282,22 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             "{\"detail\":\"bilibili browser operation not found\"}");
     }
 
+    /* Legacy gateway permits only these POST/PUT paths. No proxying:
+     * concrete routes and genuine native account extensions keep their
+     * existing status. Deny wrong-method paths before path-only handlers
+     * can incorrectly expose a settings read. */
+    if ((!strcmp(session->method,"POST") || !strcmp(session->method,"PUT")) &&
+        !strcmp(route->service,"orchestrator_api") &&
+        !strcmp(route->handler,"proxy_bilibili_browser_operation")) {
+        const bool allowed=!strcmp(session->method,"POST") ?
+            (!strcmp(path,"/bilibili/archive/type/recommend") || !strcmp(path,"/bilibili/publish") ||
+             !strcmp(path,"/bilibili/accounts") ||
+             vr_route_path_matches("/bilibili/accounts/{account_id}/check",path)) :
+            (!strcmp(path,"/bilibili/auth/settings") || !strcmp(path,"/bilibili/publish/settings"));
+        if (!allowed) return queue_response(wsi,session,404U,
+            "{\"detail\":\"bilibili browser operation not found\"}");
+    }
+
     if (strcmp(session->method,"POST")==0 && strcmp(route->handler,"create")==0 &&
         strcmp(route->service,"orchestrator_api")==0 && strstr(path,"/actions/dubbing")!=NULL) {
         char task_id[37],invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
