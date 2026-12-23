@@ -391,3 +391,11 @@ created/lease/state, rejects marker/config/evidence/conflicting mirror/
 stopped/owner/lease/generation, tests concurrent same-token exactly one
 insert, real unchanged raw asset lock crossing expiry and deferred commit
 rollback/recovery. No actual inference/network/render.
+Shared startup settings lock returns only setting keys; exact JSONB equality
+predicates remain in PostgreSQL, no raw provider configuration is transferred.
+The new CLI command refuses before libpq unless the exact disposable loopback
+PG URI shape, explicit dummy environment and literal existing fixture temp
+root match. Rejects URI connection options, inherited libpq address/service/
+options overrides, alternate root or missing markers; this is defense in
+depth, not DB identity attestation. Existing CLI modes
+are unchanged.

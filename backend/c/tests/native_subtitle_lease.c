@@ -1,7 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include "videoroll/native_subtitle_lease.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 static int settle(int argc,char **argv) {
     if(argc!=10)return 2;
     vr_native_subtitle_lease lease={0};
@@ -65,6 +67,35 @@ static int register_srt(int argc,char **argv) {
     if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
     puts("{\"registered\":true}");return 0;
 }
+/* fixture-start-new is strictly test-driver-only. Refuse before libpq
+ * connection unless the literal disposable PG fixture shape and temp root
+ * match the local synthetic harness. No URI options, DNS, socket or secrets
+ * logging; this is defense in depth, not DB identity attestation. */
+static bool new_start_fixture_boundary(const char *dsn,const char *root) {
+    static const char prefix[]="postgresql://postgres:",host[]="@127.0.0.1:",
+        suffix[]="/postgres",path[]="/tmp/vr-native-subtitle-start-new-";
+    const char *endpoint=getenv("VIDEOROLL_V2_ASR_ENDPOINT"),*model=getenv("VIDEOROLL_V2_ASR_MODEL");
+    if(!endpoint||strcmp(endpoint,"http://127.0.0.1:1/audio/transcriptions")||
+       !model||strcmp(model,"synthetic-subtitle-start-v1")||
+       /* An inherited libpq hostaddr/service can redirect missing URI
+        * options despite the explicit host. Never consult these values. */
+       getenv("PGHOSTADDR")||getenv("PGSERVICE")||getenv("PGSERVICEFILE")||getenv("PGOPTIONS")||
+       strncmp(dsn,prefix,sizeof(prefix)-1U))return false;
+    const char *p=dsn+sizeof(prefix)-1U;
+    if(strlen(p)<32U||strspn(p,"0123456789abcdef")!=32U)return false;
+    p+=32U;
+    if(strncmp(p,host,sizeof(host)-1U))return false;
+    p+=sizeof(host)-1U;
+    size_t digits=strspn(p,"0123456789");
+    if(digits<4U||digits>5U||p[0]=='0'||strcmp(p+digits,suffix))return false;
+    unsigned long port=strtoul(p,NULL,10);
+    if(port<=1024UL||port>65535UL)return false;
+    if(strncmp(root,path,sizeof(path)-1U))return false;
+    const char *name=root+sizeof(path)-1U;
+    if(!*name||strspn(name,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")!=strlen(name))return false;
+    struct stat st;
+    return lstat(root,&st)==0&&S_ISDIR(st.st_mode);
+}
 static int complete_snapshot(int argc,char **argv) {
     if(argc!=10||strlen(argv[3])!=36U||strlen(argv[4])!=36U||strlen(argv[5])!=36U||strlen(argv[6])!=36U||
        strlen(argv[8])>=sizeof(((vr_native_subtitle_lease*)0)->operation_key))return 2;
@@ -72,9 +103,12 @@ static int complete_snapshot(int argc,char **argv) {
     if(!end||*end||gen<1||gen>INT32_MAX)return 2;
     memcpy(lease.task_id,argv[3],37U);memcpy(lease.workflow_id,argv[4],37U);memcpy(lease.job_id,argv[5],37U);
     memcpy(lease.lease_token,argv[6],37U);lease.generation=(int32_t)gen;strcpy(lease.operation_key,argv[8]);
+    bool startup=!strcmp(argv[1],"fixture-start"),fresh=!strcmp(argv[1],"fixture-start-new");
+    if(fresh&&!new_start_fixture_boundary(argv[2],argv[9])) {
+        fprintf(stderr,"synthetic startup fixture connection/root marker required\n");return 2;
+    }
     vr_db_pool *db=NULL;vr_error e;
     if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
-    bool startup=!strcmp(argv[1],"fixture-start"),fresh=!strcmp(argv[1],"fixture-start-new");
     bool okay=startup?vr_native_subtitle_refresh_fixture_start(db,argv[9],&lease,&e)
         :fresh?vr_native_subtitle_insert_fixture_start(db,argv[9],&lease,&e)
         :vr_native_subtitle_complete_snapshot(db,argv[9],&lease,&e);vr_db_pool_close(db);

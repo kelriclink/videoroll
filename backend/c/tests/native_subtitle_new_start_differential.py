@@ -32,7 +32,7 @@ def capture(x):
     return reuse.normalize(x,row)
 def main():
     db=f.initialize()
-    with tempfile.TemporaryDirectory(prefix="vr-native-subtitle-start-new-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vr-native-subtitle-start-new-",dir="/tmp") as tmp:
         root=Path(tmp);src=root/"guard.c";so=root/"guard.so";glog=root/"guard.log"
         src.write_text(GUARD);subprocess.run(["cc","-shared","-fPIC","-O2","-Wall","-Wextra",str(src),"-o",str(so)],check=True)
         env=dict(env_for(root,db),LD_PRELOAD=str(so),GUARD_PG_PORT=str(urlparse(db).port),GUARD_LOG=str(glog))
@@ -55,6 +55,17 @@ def main():
         rr=reuse.rust_run(env,r)
         setting("workflow.global_pause",{"paused":False})
         token=claim(db,c["ids"])["lease_token"]
+        # Same authorized disposable DB, malformed DSN options/root or
+        # missing synthetic environment must be refused before libpq. Use
+        # only the local fixture address in negatives, no external probes.
+        before=old.frozen(c)
+        bad_root=root/"child";bad_root.mkdir()
+        for reject in (start(db+"?connect_timeout=1",c,token),
+                       start(db,dict(c,root=bad_root),token),
+                       start(db,c,token,env=dict(env_for(root,db),PGHOSTADDR="127.0.0.1")),
+                       start(db,c,token,env=f.env_for(root,db))):
+            assert reject.returncode==2 and "fixture connection/root marker" in reject.stderr,reject.stderr
+            assert old.frozen(c)==before
         p=start(db,c,token);assert p.returncode==0,p.stderr
         a,b=capture(r),capture(c)
         assert a==b,(a,b)

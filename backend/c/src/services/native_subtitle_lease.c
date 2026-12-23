@@ -591,7 +591,9 @@ static bool fixture_start(vr_db_pool *db,const char *root,
        " AND stage='subtitle' AND state='running' FOR UPDATE",6,p,&row,error))goto done;
     vr_db_result_free(row);row=NULL;
     if(!snapshot_live(tx,p,error))goto done;
-    if(!vr_db_transaction_query(tx,"SELECT key,value_json::text FROM app_settings WHERE key IN"
+    /* Lock settings identities, not raw provider configuration. Only the
+     * exact boolean comparisons below inspect values on the DB side. */
+    if(!vr_db_transaction_query(tx,"SELECT key FROM app_settings WHERE key IN"
        " ('subtitle.auto_profile','subtitle.asr','subtitle.translate') ORDER BY key FOR SHARE",0,NULL,&row,error))goto done;
     if(vr_db_result_rows(row)!=3U)goto conflict;
     vr_db_result_free(row);row=NULL;
