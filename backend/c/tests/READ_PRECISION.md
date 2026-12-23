@@ -514,3 +514,52 @@ Rust/C responses on both worker roots (nine UUID forms, authenticated full
 and Range transfer, MIME/headers/bytes, absent/wrong owner, malformed
 UUID and tuple UTF-8 errors, missing role, expired lease and unknown
 execution). Full fixture execution row unchanged by reads/rejections.
+
+## Worker execution heartbeat/progress and cancel UUID extraction
+
+Original `rust/src/remote_render/routes.rs::execution_heartbeat` handles
+both POST `/executions/{id}/heartbeat` and `/progress`, with `Path<Uuid>`
+before `Json<ExecutionHeartbeat>` and credential checks. Native owner
+lookup uses enrolled enabled worker hash, then checks bounded progress,
+stage/control characters, locks assigned execution, validates fence,
+running/uploading state and active lease. It renews 240 seconds and
+updates progress/metrics in the transaction. Legacy `vrw_` credential
+branch in `render_worker_wire_v1.rs` requires V1 control opt-in, exact
+assigned owner, active state/fence/lease plus render job lease owner;
+execution commit precedes related job progress/lease update, 180 seconds.
+GET `execution_cancel` is read-only: native uses assigned owner, canceled
+or paused execution/error, then task/workflow state (not lease expiry);
+legacy uses assigned owner, active state, expired lease, canceled job,
+terminal task except dubbed publish continuation. Windows loop posts
+heartbeat then polls cancellation with same typed UUID; wire path aliases
+are `/render-workers/v1` and `/api/render-workers/v1`.
+
+Pre-edit real native tests reproduced valid simple/braced UUID paths
+Rust success and updated progress vs C 400 with no progress update;
+invalid UUID and UTF-8 gave Rust exact Path text error vs C generic JSON.
+Completion unauthorized/invalid UUID had analogous mismatch, but changing
+its path would enable receipt/settlement callbacks for new syntax, so it
+is deliberately excluded until complete independent receipt/side-effect
+qualification. This patch changes only three exact execution route
+extractors before worker wire dispatch, reusing `read_uuid_from_path`.
+Neither report SQL, credential/fence checks, business state, output,
+body parser, worker action routing nor raw ingress policy is changed.
+Existing C business-error detail and dynamically generated timestamp
+spellings (`+00:00` vs Rust `Z`) are not claimed exact here; dedicated
+fixture checks equal returned semantic lease instant to stored timestamp,
+180/240-second renewal duration, exact other DTO fields and rejected
+state/no mutation. All direct LWS raw-path normalization blockers remain.
+
+Actual `worker_report_uuid_differential.py` passed 286 paired native and
+286 legacy opt-in cases (572 total), on both worker aliases and seven UUID
+forms. Successful heartbeat/progress returned equal non-clock DTO fields
+and exactly stored renewal instant; native 240 seconds, legacy 180 seconds
+with related job lease/progress update preserved. Malformed UUID with bad
+JSON/absent bearer exact plain text before other extraction. No-owner and
+wrong-owner 401 exact, stale fence/expired lease 409 status and full
+execution/job snapshot unchanged. Cancel poll exact native and legacy
+including differing lease-expired semantics. Separate isolated legacy
+opt-in disabled check passed all 12 alternate/canonical report routes,
+409 and no row changes (`--disabled-gate`). Existing protected read,
+worker protocol/cancel and binary Range regressions, Debug C17 build,
+download progress unit and route audit passed.

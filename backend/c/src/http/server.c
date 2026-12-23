@@ -4616,7 +4616,19 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         !strncmp(path, "/render-workers/v1/", 19)) {
         char id[37] = {0};
         char *response = NULL;
-        if (strcmp(route->handler, "enroll") && strcmp(route->handler, "local_enroll")) {
+        const char *report_suffix = !strcmp(route->handler, "execution_heartbeat") ? "/heartbeat" :
+                                    !strcmp(route->handler, "execution_progress") ? "/progress" :
+                                    !strcmp(route->handler, "execution_cancel") ? "/cancel" : NULL;
+        if (report_suffix) {
+            /* Path<Uuid> runs before Json and bearer checks in the original
+             * execution reporting/cancel routes. Do not widen other worker
+             * writes (claim, complete, fail, logs, worker heartbeat). */
+            char invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
+            if (!read_uuid_from_path(path, "/render-workers/v1/executions/", "id",
+                                    report_suffix, id, invalid_uuid))
+                return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                        invalid_uuid, "text/plain; charset=utf-8", NULL, NULL);
+        } else if (strcmp(route->handler, "enroll") && strcmp(route->handler, "local_enroll")) {
             const char *end = strrchr(path, '/');
             if (!end || end - path < 37 || end[-37] != '/')
                 return queue_response(wsi, session, 400, "{}");
