@@ -59,6 +59,45 @@ static bool read_secret(vr_json_document *record,const char *key,char **plain,si
     }
     return true;
 }
+bool vr_bilibili_cookie_header(vr_db_pool *db,char **header,size_t *length,vr_error *e){
+    vr_db_result *row=NULL;vr_json_document *record=NULL;vr_db_transaction *tx=NULL;
+    char *cookie=NULL,*sess=NULL,*jct=NULL;size_t n=0,sn=0,jn=0,dbn=0;
+    bool ok=false;*header=NULL;*length=0;
+    if(!vr_db_transaction_begin(db,&tx,e))goto done;
+    if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&row,e))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='bilibili.auth'),'{}'::jsonb)::text",0,NULL,&row,e))goto done;
+    const char *value=vr_db_result_value(row,0,0,&dbn);
+    if(!value||!vr_json_parse(value,dbn,JSON_LIMIT,&record,e))goto done;
+    vr_db_result_free(row);row=NULL;
+    vr_db_transaction_rollback(tx);tx=NULL;
+    if(!read_secret(record,keys[0],&cookie,&n,e))goto done;
+    if(!n){
+        vr_secret_compat_free(cookie,n);cookie=NULL;
+        if(!read_secret(record,keys[1],&sess,&sn,e)||!read_secret(record,keys[2],&jct,&jn,e))goto done;
+        n=(sn?9U+sn:0U)+(sn&&jn?2U:0U)+(jn?9U+jn:0U);
+        cookie=malloc(n+1U);
+        if(!cookie){vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"allocation failed");goto done;}
+        size_t off=0;
+        if(sn){memcpy(cookie+off,"SESSDATA=",9U);off+=9U;memcpy(cookie+off,sess,sn);off+=sn;}
+        if(sn&&jn){memcpy(cookie+off,"; ",2U);off+=2U;}
+        if(jn){memcpy(cookie+off,"bili_jct=",9U);off+=9U;memcpy(cookie+off,jct,jn);}
+        cookie[n]=0;
+    }
+    span v={cookie,n};
+    if(!trim(&v)){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid Bilibili Cookie header");goto done;}
+    if(v.n>=7U&&!strncasecmp(v.s,"cookie:",7U)){v.s+=7U;v.n-=7U;if(!trim(&v))goto invalid;}
+    if(!valid(v))goto invalid;
+    *header=malloc(v.n+1U);
+    if(!*header){vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"allocation failed");goto done;}
+    memcpy(*header,v.s,v.n);(*header)[v.n]=0;*length=v.n;ok=true;goto done;
+invalid:
+    vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid Bilibili Cookie header");
+done:
+    vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);vr_json_document_free(record);
+    vr_secret_compat_free(cookie,n);vr_secret_compat_free(sess,sn);vr_secret_compat_free(jct,jn);return ok;
+}
+
 static bool flags(vr_json_document *record,char **response,vr_error *e){
     char *cookie=NULL,*token=NULL;size_t n=0,m=0;
     bool sess=false,jct=false,ok=false;

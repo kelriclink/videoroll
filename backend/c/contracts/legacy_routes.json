@@ -27,7 +27,7 @@
       "handler": "get_archive_types",
       "operation_id": null,
       "response_model": "BilibiliArchiveTypesRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -40,7 +40,7 @@
       "handler": "get_auth_me",
       "operation_id": null,
       "response_model": "BilibiliMeRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },

@@ -13,10 +13,10 @@
 | `orchestrator_api` | 132 | 86 | 6 | 40 |
 | `subtitle_service` | 55 | 13 | 1 | 41 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
-| `bilibili_publisher` | 10 | 6 | 0 | 4 |
+| `bilibili_publisher` | 10 | 8 | 0 | 2 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **114** | **7** | **96** |
+| **合计** | **217** | **116** | **7** | **94** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -28,6 +28,18 @@
 
 - 对照 Rust maintenance_workdir_v1 的 root_path/disk_entries/scan_tree/classify_found/classify/to_response、原 route/鉴权、原 schema/env 与 isolated test；C 可读工作目录分类/聚合但不删除或改状态。fd-relative O_NOFOLLOW 阻止 symlink 遍历；独立 19 目录 Rust/C bytes/order/UTC/归属/租约分类匹配。
 - 审查发现同步递归会阻塞 HTTP event loop，修复为独立后台两扫描任务、原 event loop timer 收结果、取消/引用计数/关机等待；访问信号及权限保持原边界。1M visited/128 depth/15s cooperative scan/20k owner/64MiB input 及局部 SQL 10s timeout，不返回部分结果；第三并发请求 503。实测两组 20k 文件扫描、health、取消复用、深度/截止时间/关机测试，原 HTTP/Render Worker 回归通过；独立复审批准，不宣称阻塞内核 I/O 或网络必然在截止时间内退出。只读 GET，清理未迁移。
+
+### 本次迁移记录：B 站元数据网络执行异步化
+
+- 独立审查发现 Rust reqwest async 请求不会阻塞 HTTP reactor，首版 C `curl_easy_perform` 在 libwebsockets 事件循环执行可能让健康和所有 API 等待 15 秒。改为每进程最多 1 个 detached metadata worker（standalone DB pool 2 connections），超过返回明确 503。事件循环与 worker 各持有引用，原子完成/取消；worker 只持 DB/state，不持 wsi/session，事件循环以 timer 取回结果并发送，连接关闭/协议释放/reset 取消并安全释放引用，关机标停止、销毁 context 后等候 in-flight 清零再释放 DB/state。
+- worker cookie 读取使用短事务和本地 SQL statement_timeout=3s，在 curl 之前释放 DB connection；原 15s 上限、20s monotonic overall deadline、curl progress cancellation、短路清理 credential。无代理、无重定向、固定 host 与仅 loopback mock gate 不变。底层 libpq 若网络本身长期黑洞仍是原 DB 基础设施的阻塞读限制（SQL/池等待已有界限），不虚报无条件有界关机。
+- `bilibili_read_async.py` 固定阻塞本机 mock，两入口验证请求在途 health <1.5s、并发饱和 503 无额外 upstream、断开 socket 后未释放旧 mock gate 即回收 worker slot、15s 超时 502、SIGTERM <5s 回收、DB 未变。真实 Rust/C 旧行为差分仍作为单独回归；并发 cap 是明确的 C 安全边界，不将全契约标 verified。
+
+### 本次迁移记录：B 站账号信息与官方旧分区树读取
+
+- 对照 Rust `bilibili_account_v1.rs::{stored,secret,cookie_header,normalize_cookie,api_url,bili_get,bili_get_from,bili_get_cookie,auth_me,node,archive_types,router}`、`providers.rs::decode_secret`、`secret_compat.rs`、`error.rs`、`legacy_service_v1.rs::{Boundary,guard,router}`、`VIDEOROLL_V2_ALLOW_TEST_BILIBILI_LOOPBACK`/`VIDEOROLL_V2_TEST_BILIBILI_BASE` 原环境 gate、`rust/tests/bilibili_account_v1_isolated.py`、`src/web/src/pages/SettingsPublishPage.tsx` 和 `api/publish.ts`。不迁移 AI 推荐或投稿操作，不使用新的分区体系：遵循被迁移 Rust 的真实旧接口。
+- `bilibili_auth.c` 原 Cookie 优先/分离 SESSDATA 与 bili_jct fallback、normalization 和兼容解密；`bilibili_read.c` 固定原官方域/path，仅明确 opt-in 下允许裸 loopback HTTP test base（拒绝 userinfo/path/query/fragment），libcurl 默认 TLS 验证、不代理、不重定向、15 秒/2 MiB 上限，Cookie 临时缓冲清理；JSON duplicate-last，账号 mid/名称/可空字段、分区递归深度 8、保留未知字段并补默认 children，响应映射遵循 Rust。
+- `bilibili_read_differential.py` 实际双运行时随机本地 PG18/HTTP mock 仅本地，验证两入口的缺失凭证、fallback、Cookie/UA、账号/分区 DTO、重复字段、深度/错误/超大/重定向不跟随、授权与 DB 不变、错误 origin 拒绝。无真实平台流量、未部署；不声称全契约验收（极端 JSON numeric/Unicode URL 和 MIME/error 等边界仍可补差分），inventory_only。剩余 AI 分区推荐与实际投稿待各自迁移。
 
 ### 本次迁移记录：B 站投稿回执查询
 

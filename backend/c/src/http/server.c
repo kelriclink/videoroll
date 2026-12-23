@@ -19,6 +19,7 @@
 #include "videoroll/bilibili_settings.h"
 #include "videoroll/bilibili_auth.h"
 #include "videoroll/bilibili_job.h"
+#include "videoroll/bilibili_read.h"
 #include "videoroll/publish_meta.h"
 #include "videoroll/publish_draft.h"
 #include "videoroll/publish_review.h"
@@ -70,6 +71,11 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
+#define VR_BILI_INFLIGHT_LIMIT 1U
+#define VR_BILI_DEADLINE_MS 20000
+
+typedef struct vr_http_bili_job vr_http_bili_job;
+typedef struct {atomic_uint inflight;atomic_bool stopping;} vr_http_bili_state;
 
 typedef struct {
     char path[VR_HTTP_PATH_CAPACITY];
@@ -95,6 +101,7 @@ typedef struct {
     bool worker_upload_request;
     bool task_upload_request;
     vr_http_workdir_job *workdir_job;
+    vr_http_bili_job *bili_job;
 } vr_http_session;
 
 typedef struct {
@@ -102,6 +109,7 @@ typedef struct {
     vr_db_pool *database;
     const char *service_role;
     atomic_uint workdir_inflight;
+    vr_http_bili_state *bili_state;
 } vr_http_context;
 
 struct vr_http_workdir_job {
@@ -143,6 +151,47 @@ static void *workdir_job_run(void *argument) {
     return NULL;
 }
 
+
+struct vr_http_bili_job {
+    atomic_uint references;
+    atomic_bool cancelled,done;
+    vr_http_bili_state *state;
+    vr_db_pool *database;
+    bool categories;
+    int64_t deadline_ms;
+    int status;
+    char *response;
+    vr_error error;
+};
+
+static int64_t bili_http_now_ms(void){
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return -1;
+    return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
+}
+static void bili_job_unref(vr_http_bili_job *job){
+    if(job&&atomic_fetch_sub(&job->references,1U)==1U){
+        if(job->response){vr_crypto_clear(job->response,strlen(job->response));free(job->response);}
+        vr_crypto_clear(job,sizeof(*job));free(job);
+    }
+}
+static void bili_job_cancel(vr_http_session *session){
+    if(session->bili_job){
+        atomic_store(&session->bili_job->cancelled,true);
+        bili_job_unref(session->bili_job);session->bili_job=NULL;
+    }
+}
+static void *bili_job_run(void *argument){
+    vr_http_bili_job *job=argument;
+    vr_http_bili_state *state=job->state;
+    job->status=vr_bilibili_metadata_read(job->database,job->categories,&job->cancelled,
+                           &state->stopping,job->deadline_ms,&job->response,&job->error);
+    atomic_store(&job->done,true);
+    bili_job_unref(job);
+    atomic_fetch_sub(&state->inflight,1U);
+    return NULL;
+}
+
 static int queue_response(struct lws *wsi, vr_http_session *session,
                           unsigned int status, const char *json_body);
 static int queue_response_with_type(struct lws *wsi, vr_http_session *session,
@@ -177,6 +226,7 @@ static const char *http_method_name(int method) {
 
 static void reset_session(vr_http_session *session) {
     workdir_job_cancel(session);
+    bili_job_cancel(session);
     if (session->worker_upload != NULL) {
         vr_worker_output_upload_abort(session->worker_upload);
         session->worker_upload = NULL;
@@ -1343,6 +1393,67 @@ static bool bilibili_auth_json_content_type(struct lws *wsi) {
         }
     }
     return true;
+}
+
+static int bilibili_metadata_handler(struct lws *wsi,vr_http_session *session,
+                                     const vr_http_context *context,bool categories){
+    vr_http_bili_state *state=context->bili_state;
+    int64_t now=bili_http_now_ms();
+    if(now<0||atomic_load(&state->stopping)||session->bili_job)
+        return queue_response(wsi,session,503U,"{\"detail\":\"metadata worker unavailable\"}");
+    if(atomic_fetch_add(&state->inflight,1U)>=VR_BILI_INFLIGHT_LIMIT){
+        atomic_fetch_sub(&state->inflight,1U);
+        return queue_response(wsi,session,503U,"{\"detail\":\"metadata worker busy\"}");
+    }
+    vr_http_bili_job *job=calloc(1U,sizeof(*job));
+    if(!job){
+        atomic_fetch_sub(&state->inflight,1U);
+        return queue_response(wsi,session,503U,"{\"detail\":\"metadata worker unavailable\"}");
+    }
+    atomic_init(&job->references,2U);atomic_init(&job->cancelled,false);atomic_init(&job->done,false);
+    job->state=state;job->database=context->database;job->categories=categories;
+    job->deadline_ms=now+VR_BILI_DEADLINE_MS;
+    pthread_attr_t attrs;int rc=pthread_attr_init(&attrs);pthread_t thread;
+    if(rc==0){
+        rc=pthread_attr_setdetachstate(&attrs,PTHREAD_CREATE_DETACHED);
+        if(rc==0)rc=pthread_create(&thread,&attrs,bili_job_run,job);
+        (void)pthread_attr_destroy(&attrs);
+    }
+    if(rc!=0){
+        bili_job_unref(job);bili_job_unref(job);
+        atomic_fetch_sub(&state->inflight,1U);
+        return queue_response(wsi,session,503U,"{\"detail\":\"metadata worker unavailable\"}");
+    }
+    session->bili_job=job;
+    lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,25);
+    lws_set_timer_usecs(wsi,20000);
+    return 0;
+}
+
+static int poll_bili_job(struct lws *wsi,vr_http_session *session){
+    vr_http_bili_job *job=session->bili_job;
+    if(!job)return 0;
+    int64_t now=bili_http_now_ms();
+    if(!atomic_load(&job->done)){
+        if(now>=0&&now<job->deadline_ms){lws_set_timer_usecs(wsi,20000);return 0;}
+        bili_job_cancel(session);
+        lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,10);
+        return queue_response(wsi,session,502U,"{\"detail\":\"upstream temporarily unavailable\"}");
+    }
+    session->bili_job=NULL;
+    lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,10);
+    unsigned int status=(unsigned int)job->status;char body[384];
+    const char *payload=job->response;
+    if(status==400){
+        (void)snprintf(body,sizeof(body),"{\"detail\":\"invalid input: %s\"}",job->error.message);payload=body;
+    }else if(status!=200||!payload){
+        payload=status==401?"{\"detail\":\"not authorized\"}":status==502?
+            "{\"detail\":\"upstream temporarily unavailable\"}":
+            "{\"detail\":\"internal server error\"}";
+        if(status==200)status=500;
+    }
+    int result=queue_response(wsi,session,status,payload);
+    bili_job_unref(job);return result;
 }
 
 static int bilibili_job_handler(struct lws *wsi,vr_http_session *session,
@@ -3889,6 +4000,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
         if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
             return bilibili_job_handler(wsi,session,context,path);
+        if(strcmp(route->service,"bilibili_publisher")==0&&
+            (strcmp(route->handler,"get_auth_me")==0||strcmp(route->handler,"get_archive_types")==0))
+            return bilibili_metadata_handler(wsi,session,context,strcmp(route->handler,"get_archive_types")==0);
         if (strcmp(route->service, "bilibili_publisher") == 0 &&
             (strcmp(path,"/bilibili/publish/settings")==0||strcmp(path,"/bilibili/auth/settings")==0))
             return bilibili_settings_handler(wsi,session,context,path);
@@ -4282,6 +4396,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     }
     if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
         return bilibili_job_handler(wsi,session,context,path);
+    if(strcmp(route->service,"bilibili_publisher")==0&&
+        (strcmp(route->handler,"get_auth_me")==0||strcmp(route->handler,"get_archive_types")==0))
+        return bilibili_metadata_handler(wsi,session,context,strcmp(route->handler,"get_archive_types")==0);
     if (strcmp(path,"/bilibili/publish/settings")==0||strcmp(path,"/bilibili/auth/settings")==0)
         return bilibili_settings_handler(wsi,session,context,path);
     if (strcmp(session->method, "GET") == 0 &&
@@ -4534,7 +4651,9 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     case LWS_CALLBACK_HTTP_WRITEABLE:
         return session == NULL ? -1 : write_response(wsi, session);
     case LWS_CALLBACK_TIMER:
-        return session == NULL ? 0 : poll_workdir_job(wsi, session);
+        if (session == NULL) return 0;
+        if (session->bili_job != NULL) return poll_bili_job(wsi, session);
+        return poll_workdir_job(wsi, session);
     case LWS_CALLBACK_HTTP_DROP_PROTOCOL:
     case LWS_CALLBACK_CLOSED_HTTP:
         if (session != NULL) {
@@ -4556,6 +4675,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     struct lws_context *context;
     struct sigaction action;
     vr_http_context http_context;
+    vr_http_bili_state bili_state;
     char service_token[68];
     int service_result = 0;
 
@@ -4574,6 +4694,8 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     http_context.database = database;
     http_context.service_role = service_role;
     atomic_init(&http_context.workdir_inflight, 0U);
+    atomic_init(&bili_state.inflight,0U);atomic_init(&bili_state.stopping,false);
+    http_context.bili_state=&bili_state;
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -4605,10 +4727,11 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
             break;
         }
     }
+    atomic_store(&bili_state.stopping,true);
     lws_context_destroy(context);
-    /* Context destruction closes sessions and cancels their work. Do not
-     * release the database pool/context stack while a worker may use it. */
-    while (atomic_load(&http_context.workdir_inflight) != 0U) {
+    /* Context destruction cancels both job types. Keep DB and stack alive until both drain. */
+    while (atomic_load(&http_context.workdir_inflight) != 0U ||
+           atomic_load(&bili_state.inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }
