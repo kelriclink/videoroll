@@ -252,3 +252,54 @@ keys/stale preservation and bool/whitespace/invalid UTF8/untrimmed env.
 Explicit oversized late-invalid-UTF8 difference asserted, not hidden.
 ASan/UBSan/leak passed. No real readiness/device/probe process or service,
 no route, no DB, no actual cache; test target not linked to server.
+
+## Fifth stage: dormant bounded snapshot/cache coordination
+
+Original `system_resources.rs::sample` looks up effective settings before
+taking one shared HTTP/WebSocket mutex; cache entry keyed by Option<String>
+device, fresh <3s from completed sample. Key mismatch replaces the one
+entry, not multi-key LRU. Original `nvidia_sample` independently holds a
+mutex, caches its Value (including null on command failure) for <10s from
+completion; a full cache hit does not refresh NVIDIA even when NVIDIA TTL
+has elapsed. Original `realtime.rs` sends `system.resources.sample` from
+the same sampler. No runtime HTTP/WS or actual resource snapshot here.
+
+`system_resource_cache.c` is a test-only one-worker coordinator, using
+opaque synthetic numeric tokens instead of fabricated resource JSON.
+FIFO bounded 1..8 total queued+active handles. At queue head rechecks
+latest full key/TTL; same-key waiters reuse only if no earlier distinct
+key has replaced it. Clock callback and fixture callbacks supplied by
+tests; clock must be thread-safe/nonblocking. Monotonic fake ms stamps
+on completion; backward fake clock invalidates conservatively. Independent
+NVIDIA token/null cache retained if its callback completed before later
+full sample fails/cancels; abandoned NVIDIA callback result not cached.
+Full failed/canceled/timed-out callback cannot publish cache; successful
+completion CAS linearizes against caller cancel. Job handles hold refs,
+poll is nonblocking, optional 1ms..10s absolute deadline (0 rejected); queued canceled/expired waiters pruned, active
+callback retains capacity until actual return even if public state
+canceled. Poll receives caller time in same monotonic domain; worker
+checks injected time at callback boundaries. No preemption of blocked
+callback: future actual probe must observe cancel and have own bounded
+deadlines. Conservative BUSY/timeout/rollback policies differ from
+original unbounded Tokio mutex waiter behavior. Stop marks handles and
+notifies worker, bounded real monotonic wait max10s; destroy refuses
+until actual worker exits, join then free; caller handles remain valid
+after manager free. Caller must serialize destroy against new API calls,
+and retain callback arg until drain. All callbacks outside manager mutex
+except cheap clock; no server/event-loop pointers.
+
+Source-derived exact original TTL/key condition expressions compared
+15 fake-time synthetic sequence tokens against Rust oracle, injecting
+only elapsed time/token fixture. Real C tests: eight concurrent callers
+share one sample, distinct FIFO keys force separate samples, strict 2999/
+3000/9999/10000 boundaries, full-hit independent NVIDIA expiry/null,
+completion stamp, callback failure/no stale fallback, rollback/cancel/
+timeout, queued prune/saturation, late abandoned result not cached,
+shutdown while noncooperative fixture blocked and surviving handles.
+Five repeated suites, ASan/UBSan/leak and TSan all pass. Test target only;
+no host sampler, no DB/GPU, no HTTP/WS route. Current synthetic nv then
+full callback sequence is cache policy, not original concurrent
+CPU/Intel/NVIDIA/disks execution scheduling. Live integration must run
+bounded probes concurrently, respect shared sample/cache ownership,
+settings before lock, clock/cancellation semantics and frontend 10s
+budget, plus previous trusted diagnostic and PMU streaming gates.

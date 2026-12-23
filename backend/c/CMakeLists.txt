@@ -279,6 +279,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_system_resource_readiness_test PRIVATE include)
     target_link_libraries(vr_system_resource_readiness_test PRIVATE vr_yyjson PkgConfig::ICU_UC)
     target_compile_options(vr_system_resource_readiness_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+    # Synthetic-only cache coordinator; no host probe or HTTP/WS.
+    add_executable(vr_system_resource_cache_test tests/system_resource_cache.c src/services/system_resource_cache.c)
+    target_include_directories(vr_system_resource_cache_test PRIVATE include)
+    target_link_libraries(vr_system_resource_cache_test PRIVATE Threads::Threads)
+    target_compile_options(vr_system_resource_cache_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     add_executable(vr_download_progress_test tests/download_progress.c)
     target_link_libraries(vr_download_progress_test PRIVATE vr_services)
     target_compile_options(vr_download_progress_test PRIVATE

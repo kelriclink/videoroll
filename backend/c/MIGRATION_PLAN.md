@@ -117,6 +117,9 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### System resources test-only 有界共享 cache 协调器
+- 原 `sample/nvidia_sample` 3s shared device-key mutex、10s independent NVIDIA null cache、`realtime.rs` 同源采样，C synthetic-only 单 worker FIFO（≤8 total）、completion timestamp/strict TTL、cancel/timeout/queued prune/active 实际占用、stop/drain/handle refs。原 TTL/key condition 15 exact Rust token oracle，8 并发 caller 共用、distinct FIFO/错误/null/deadline/late result、非配合 callback 关闭生命周期；5 次真实线程回归、ASan/UBSan/leak/TSan 均通过。C BUSY/timeout 更保守，不虚构 runtime full snapshot；无 DB/GPU/HTTP/WS/实际采样，完整并行 sampler/cache integration/PMU streaming 等待后续，见 SYSTEM_RESOURCES_PLAN。
+
 ### System resources 纯 CUDA readiness 与 Intel cache key
 - 原 `cuda_readiness` 与 `sample` setting/device key 原 Rust 提取函数（注入 synthetic file/time/env）对 C 51 exact readiness、76 exact key vectors，age 0..300/future/extreme int、UTF8/size/duplicate-last/原 fresh fields/stale override、bool/Unicode whitespace/invalid env/untrimmed。唯一显式 oversized late-invalid UTF8 差异：两者 ready null，C bounded cutoff invalid_probe vs Rust whole-read probe_not_available。test-only marker/nofollow file 拒绝 symlink/unmarked，ASan/UBSan 通过；不读真实 /run 或 GPU、不运行 repair、不接入 DB/cache/HTTP/WS。全部 acceptance 见 SYSTEM_RESOURCES_PLAN。
 
