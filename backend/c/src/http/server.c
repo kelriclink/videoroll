@@ -1547,6 +1547,59 @@ static bool bilibili_auth_json_content_type(struct lws *wsi) {
     return true;
 }
 
+/* Worker complete/fail match Axum 0.8 Json content-type admission, which
+ * uses mime::Mime 0.3 rather than a permissive prefix test. In particular
+ * subtype() can be json before a structured suffix, and parameter spaces
+ * around '=' or before an unquoted ';' are invalid. Keep the older Bili
+ * helper unchanged: its distinct adapter error behavior is not this scope. */
+static bool worker_json_content_type(struct lws *wsi) {
+    char content_type[VR_HTTP_HEADER_CAPACITY];
+    if (!copy_header(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,content_type) ||
+        strncasecmp(content_type,"application/",12U)!=0) return false;
+    const char *subtype=content_type+12U;
+    const char *p=subtype;
+    const char *plus=NULL;
+    while (*p && *p!=';') {
+        if (!bili_mime_token((unsigned char)*p)) return false;
+        if (*p=='+' && p>subtype) plus=p;
+        ++p;
+    }
+    if (p==subtype) return false;
+    const char *base_end=plus?plus:p;
+    if (!((base_end-subtype==4 && strncasecmp(subtype,"json",4U)==0) ||
+          (plus && p-plus==5 && strncasecmp(plus+1,"json",4U)==0))) return false;
+    if (*p==';') ++p;
+    while (*p) {
+        while (*p==' ') ++p;
+        if (!*p) break; /* mime accepts a trailing empty parameter list. */
+        const char *name=p;
+        while (bili_mime_token((unsigned char)*p)) ++p;
+        if (p==name || *p!='=') return false;
+        ++p;
+        if (*p=='"') {
+            ++p;
+            const char *value=p;
+            /* mime's restricted quoted grammar does not unescape backslash.
+             * A closing quote requires at least one preceding value byte. */
+            while (*p && (*p!='"' || p==value)) {
+                const unsigned char c=(unsigned char)*p;
+                if (c<=31U || c>=127U) return false;
+                ++p;
+            }
+            if (*p!='"') return false;
+            ++p;
+            while (*p==' ') ++p;
+        } else {
+            const char *value=p;
+            while (bili_mime_token((unsigned char)*p)) ++p;
+            if (*p==';' && p==value) return false;
+        }
+        if (*p==';') ++p;
+        else if (*p) return false;
+    }
+    return true;
+}
+
 static int bilibili_metadata_handler(struct lws *wsi,vr_http_session *session,
                                      const vr_http_context *context,bool categories){
     vr_http_bili_state *state=context->bili_state;
@@ -4768,6 +4821,13 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             if (!valid_uuid_text(id))
                 return queue_response(wsi, session, 400, "{\"detail\":\"invalid UUID\"}");
         }
+        /* Original Path<Uuid> precedes Json<T>; Json validates MIME before
+         * deserialization and before the handler's bearer/owner checks. */
+        if ((!strcmp(route->handler,"complete") || !strcmp(route->handler,"fail")) &&
+            !worker_json_content_type(wsi))
+            return queue_response_with_type(wsi,session,415U,
+                "Expected request with `Content-Type: application/json`",
+                "text/plain; charset=utf-8",NULL,NULL);
         if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization))
             return queue_response(wsi, session, 401, "{\"detail\":\"not authorized\"}");
         if (!strcmp(route->handler, "local_enroll")) {

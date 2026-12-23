@@ -716,3 +716,40 @@ wrong/no owner, empty/nonmatching/expired fence and immutable uploaded
 asset refusal. Legacy credential native fail/complete refusal under
 explicit legacy write opt-in remains. Debug C17, unit and contract audit
 passed; no migration count change.
+
+## Worker complete/fail JSON MIME admission before bearer/body
+
+Original `remote_render/routes.rs::{execution_completed,execution_failed}`
+extract `Path<Uuid>` then `Json<ExecutionComplete/ExecutionFail>` before
+handler auth. Axum 0.8.9 `json.rs` checks Content-Type via `mime::Mime`
+before Bytes/Serde; Rust `mime-0.3.18` distinguishes application subtype
+`json` or suffix `json` and parses parameter grammar. Actual pre-edit raw
+requests missing Content-Type, text/plain or malformed `application/json; x`
+with valid owner/body got Rust415 exact text/plain unchanged versus C200
+clearing stopped lease or committing noop completion receipt. Wrong MIME,
+absent auth and malformed body Rust415 vs C401/422. Valid vendor `+json`
+worked in both. Existing Bilibili-specific helper itself had 12 additional
+classifier discrepancies against worker Rust (e.g. `application/json+foo`,
+trailing empty parameter list accepted, whitespace around `=` or before
+unquoted semicolon rejected, empty quoted value rejected). Do not change
+that other adapter behavior or propagate its permissive MIME grammar.
+
+The new scoped `worker_json_content_type` reuses the existing token byte
+predicate, checks the original MIME subtype/suffix and parameter grammar;
+only complete/fail invoke it after exact Path parse and before body/bearer
+handler. Exact 415 plain text `Expected request with Content-Type:
+application/json` (backticks in actual wire text). Body size/error and
+other worker routes unchanged. No new general MIME policy; transport
+header limits and raw path blockers remain.
+
+`worker_body_mime_differential.py` actual 244 paired raw HTTP cases passed
+on both aliases and both callbacks: 15 invalid MIME forms with valid
+owner/body, absent auth/bad body and wrong owner/body; 14 accepted MIME
+forms passed through to 401 on unknown execution/no bearer; Path<Uuid>
+400 before wrong MIME; real valid vendor +json owner calls completed or
+acknowledged stopped lease. Full execution/job/workflow/task/events/
+assets/ledger snapshot unchanged on rejected requests. Debug C17 build,
+unit and 217-route audit passed. Duplicate known struct field admission
+was separately observed Rust422 vs C200 mutation and is explicitly a
+separate guard/follow-up; malformed JSON detail/body status outside MIME
+not claimed exact.
