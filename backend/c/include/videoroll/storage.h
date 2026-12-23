@@ -47,4 +47,16 @@ bool vr_storage_install_new(const char *storage_root,const char *storage_key,
                             vr_storage_new_file **installed,vr_error *error);
 bool vr_storage_new_file_finish(vr_storage_new_file *installed,bool keep,vr_error *error);
 
+/* Incremental no-replace writer under the same trusted-directory invariant.
+ * begin pins parent/inode, write is synchronous (worker-only), publish or
+ * abort consumes writer. publish returns installed handle plus optional
+ * read-only archive fd. Abort only unlinks the owned temporary/final inode;
+ * empty generated directories may remain, never recursively delete. */
+typedef struct vr_storage_new_stream vr_storage_new_stream;
+bool vr_storage_new_stream_begin(const char *storage_root,const char *storage_key,
+                                  vr_storage_new_stream **out,vr_error *error);
+bool vr_storage_new_stream_write(vr_storage_new_stream *writer,const char *data,size_t length,vr_error *error);
+bool vr_storage_new_stream_abort(vr_storage_new_stream **writer,vr_error *error);
+bool vr_storage_new_stream_publish(vr_storage_new_stream **writer,vr_storage_new_file **installed,
+                                   int *archive_fd,vr_error *error);
 #endif

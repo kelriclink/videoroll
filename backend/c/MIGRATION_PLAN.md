@@ -756,6 +756,10 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 - Caller 必须已完成可信生成路径 raw archive、持有 regular fd 和可信 receive checksum/size。C pread 原受控 SHA256（复用 guard）验证整个 fd 的原 size/hash；fstat dev/inode/mtime/ctime/size 在 hash 每块、tx 开始、stream 结束和 commit 前核验，防止普通并发变更；不打开/删除/重命名 path，错误/取消/不确定 commit 仍保留 archive。512MiB 原 file cap、现有 4MiB line/record、4096 columns、per-Draft 8MiB charged/output bound；30s 整体 hash/transaction deadline 在 hash/Draft/commit 检查及 3s SQL/lane，不能宣称大 ECDICT 百万行 CPU/DB 完整时限验收，也非 libpq/内核 I/O 绝对可中断。单条 SQL 保留原 duplicate/upsert 计数和触发器顺序，不合并可能导致同 unique key 多次更新失败的批次。
 - 测试专用 fd CLI 需独立隔离 PG 随机 marker，实际 Rust API vs C fd 19 组事务/原 state/DTO/档案差分（wc_job_cxs1ARbX_bZfvdFe）：synthetic >2MiB/20,005 Draft（max4=>3 upsert/20,002 skip）、>2MiB full ECDICT 1000 writes、八种 formats、stable IDs/usage、replace、skip NUL、max 后 CEDICT/JSONL late parse、SQL NUL/trigger/deferred COMMIT 全回滚；C-only receipt hash/size mismatch/4MiB record/missing streaming XML/gate/pre-cancel refusal、实际第二条 SQL advisory lock 时 cancellation 或同一 fd archive 变更均全回滚且留原档、mixed Rust/C 同 slug 并发稳定 source_id。Debug -j1 通过；无实际 HTTP stream 接线、真实归档/数据库或生产操作。
 
+### Dormant 增量 no-replace storage writer
+
+- 先对照原字典 Rust receive 的 create_new / chunk write / sync_all / malformed cleanup，以及已经审查的 C `vr_storage_install_new`、`vr_storage_new_file_finish` parent fd/inode/no-replace helper。提取相同锚定目录/openat nofollow/unique temp/atomic linkat/fsync 成 begin/write/publish/abort，既有 memory install 利用同一实现。publish 可交付 **只读** pinned archive fd 与原 rollback handle，abort 消耗 writer、按 inode 只删除自己的临时/已链接文件；空生成目录可能留存，绝不递归删除；可信目录同 UID/admin 恶意 rename/unlink 不在保证内。无 active 流式 HTTP 调用。原 no-replace、并发 collision、替换身份、symlink 拒绝，以及新 incremental binary chunks/read-only fd/abort/conflict/latched invalid write 单测与完整 Debug -j1 全通过（wc_job_Pp2PaTU5HyIYc4IG）。
+
 ## C 代码和依赖放置
 
 - 项目自有业务逻辑放在 `backend/c/src/services/`，公开模块接口放在 `backend/c/include/videoroll/`。
