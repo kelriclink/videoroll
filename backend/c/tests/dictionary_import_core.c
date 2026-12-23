@@ -37,7 +37,53 @@ static int stream_main(char **argv){
     else printf("ERR:%s\n",e.message);
     return 0;
 }
+
+static vr_db_pool *test_database(const char *url,const char *token,vr_error *e){
+    /* Only the disposable database has a fresh random marker. */
+    if(!strstr(url,"@127.0.0.1:")||!getenv("VR_DICTIONARY_TEST_ONLY"))return NULL;
+    vr_db_pool *db=NULL;vr_db_result *marker=NULL;
+    if(!vr_db_pool_open(url,1U,3U,&db,e))return NULL;
+    bool owned=vr_db_query_params(db,"SELECT 1 FROM vr_dictionary_import_test_marker WHERE token=$1",1,
+                   (const char *const[]){token},&marker,e)&&vr_db_result_rows(marker)==1;
+    vr_db_result_free(marker);
+    if(!owned){vr_db_pool_close(db);return NULL;}
+    return db;
+}
+static void *test_cancel_reader(void *ctx){
+    atomic_bool *cancelled=ctx;char ch;
+    if(read(STDIN_FILENO,&ch,1)==1)atomic_store(cancelled,true);
+    return NULL;
+}
+static int persist_stream_main(char **argv){
+    vr_error e;vr_db_pool *db=test_database(argv[2],argv[3],&e);
+    if(!db)return 2;
+    int fd=open(argv[5],O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0){vr_db_pool_close(db);return 2;}
+    off_t position=lseek(fd,3,SEEK_SET);
+    atomic_bool cancelled=ATOMIC_VAR_INIT(false);pthread_t thread;bool wait=false;
+    if(strcmp(argv[9],"pre_cancel")==0)atomic_store(&cancelled,true);
+    if(strcmp(argv[9],"wait_cancel")==0){
+        if(pthread_create(&thread,NULL,test_cancel_reader,&cancelled)!=0){close(fd);vr_db_pool_close(db);return 2;}
+        wait=true;
+    }
+    char *json=NULL;uint64_t size=strtoull(argv[7],NULL,10);
+    bool okay=vr_dictionary_import_persist_stream_fd(db,NULL,&cancelled,argv[6],strlen(argv[6]),argv[4],argv[5],
+                                                    fd,size,argv[8],&json,&e);
+    if(wait){
+        /* Test harness writes one byte or closes its pipe; a canceled
+         * import never requires a detached test thread to finish. */
+        (void)pthread_cancel(thread);(void)pthread_join(thread,NULL);
+    }
+    bool offset_ok=position<0||lseek(fd,0,SEEK_CUR)==position;
+    close(fd);vr_db_pool_close(db);
+    if(!offset_ok){free(json);return 2;}
+    if(okay){puts(json);free(json);}
+    else{if(json)return 2;printf("ERR:%d:%s\n",(int)e.code,e.message);}
+    return 0;
+}
+
 int main(int argc,char **argv) {
+    if(argc==10&&strcmp(argv[1],"persist-stream")==0)return persist_stream_main(argv);
     if(argc==8&&(strcmp(argv[1],"stream")==0||strcmp(argv[1],"stream-delimited")==0))return stream_main(argv);
     bool config=argc==3&&strcmp(argv[1],"config")==0;
     bool persist=argc==7&&strcmp(argv[1],"persist")==0;
@@ -47,14 +93,8 @@ int main(int argc,char **argv) {
     if (ferror(stdin)) return 2;
     char *json=NULL;vr_error e;
     if(persist){
-        /* Only the disposable test database has the fresh random marker. */
-        if(!strstr(argv[2],"@127.0.0.1:")||!getenv("VR_DICTIONARY_TEST_ONLY"))return 2;
-        vr_db_pool *db=NULL;vr_db_result *marker=NULL;
-        if(!vr_db_pool_open(argv[2],1U,3U,&db,&e))return 2;
-        bool owned=vr_db_query_params(db,"SELECT 1 FROM vr_dictionary_import_test_marker WHERE token=$1",1,
-                   (const char *const[]){argv[3]},&marker,&e)&&vr_db_result_rows(marker)==1;
-        vr_db_result_free(marker);
-        if(!owned){vr_db_pool_close(db);return 2;}
+        vr_db_pool *db=test_database(argv[2],argv[3],&e);
+        if(!db)return 2;
         bool okay=vr_dictionary_import_persist_core(db,argv[6],strlen(argv[6]),argv[4],argv[5],raw,length,&json,&e);
         vr_db_pool_close(db);
         if(!okay){printf("ERR:%d:%s\n",(int)e.code,e.message);return 0;}

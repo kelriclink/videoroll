@@ -1063,13 +1063,47 @@ static const char *cfg_text(const vr_json_document *cfg,const char *key){
     if(!vr_json_object_string(cfg,key,&value,&length)||memchr(value,0,length))return NULL;
     return value;
 }
+
+static bool stream_identity(const struct stat *a,const struct stat *b);
+typedef struct {persist_state *state;int fd;const struct stat *identity;} archive_guard;
+static bool archive_unchanged(archive_guard *guard,vr_error *error){
+    struct stat current;
+    if(fstat(guard->fd,&current)!=0||!stream_identity(guard->identity,&current)){
+        vr_error_set(error,VR_ERROR_CONFLICT,"dictionary archive changed after receipt");return false;
+    }
+    return true;
+}
+static bool archive_hash_guard(void *context,vr_error *error){
+    archive_guard *guard=context;
+    return persist_time(guard->state)&&archive_unchanged(guard,error);
+}
+static bool receipt_sha_valid(const char *hash){
+    if(!hash||strlen(hash)!=64U)return false;
+    for(size_t i=0;i<64U;++i)
+        if(!((hash[i]>='0'&&hash[i]<='9')||(hash[i]>='a'&&hash[i]<='f')))return false;
+    return true;
+}
+static bool persist_stream_visit(const char *json,size_t length,void *context,vr_error *error){
+    persist_state *s=context;
+    if(!persist_time(s))return false;
+    vr_json_document *doc=NULL;
+    if(!vr_json_parse(json,length,CORE_OUTPUT_MAX,&doc,error))return false;
+    bool okay=vr_json_root_is_object(doc)&&persist_draft(doc,vr_json_root_value(doc),0,s);
+    vr_json_document_free(doc);
+    if(!okay&&error&&error->code==VR_ERROR_NONE)
+        vr_error_set(error,VR_ERROR_INTERNAL,"invalid dictionary streamed draft");
+    return okay;
+}
+
 static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,const char *fields,size_t fields_length,
                       const char *filename,const char *trusted_archive_path,const unsigned char *bytes,size_t length,
-                      char **response,vr_error *error){
+                      int archive_fd,uint64_t expected_size,const char *expected_sha,char **response,vr_error *error){
     vr_error_clear(error);
+    bool streaming=archive_fd>=0;
     if(response)*response=NULL;
     if(!db||!response||!trusted_archive_path||!trusted_archive_path[0]||
-       strlen(trusted_archive_path)>CORE_FORM_MAX||!utf8(literal(trusted_archive_path))||!bytes){
+       strlen(trusted_archive_path)>CORE_FORM_MAX||!utf8(literal(trusted_archive_path))||(!streaming&&!bytes)||
+       (streaming&&!receipt_sha_valid(expected_sha))){
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid internal dictionary import arguments");return false;
     }
     const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
@@ -1081,6 +1115,8 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
     s.cancelled=cancelled;
     bool okay=false,enabled=false,locked=false;int64_t priority=0;char priority_buf[32],size_buf[32],hash[65];
     char parsed[32],upserted[32],skipped[32],max_entries[32];unsigned char digest[32];
+    struct stat archive_identity;
+    archive_guard guard={.state=&s,.fd=archive_fd,.identity=&archive_identity};
     if(!vr_dictionary_import_config_core(fields,fields_length,filename,&config,error)||
        !vr_json_parse(config,strlen(config),CORE_OUTPUT_MAX,&cfg,error))goto done;
     const char *const cfg_keys[]={"name","slug","description","source_lang","target_lang","format_name","license",
@@ -1093,17 +1129,42 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
     /* The caller must already have durably archived these exact bytes at
      * the internally chosen path. This function never opens, deletes,
      * renames, or archives a path and never repairs uncertain COMMIT. */
-    if(!vr_dictionary_import_parse_core(format,bytes,length,source_params[3],source_params[4],source_params[11],&drafts,error)||
-       !vr_json_parse(drafts,strlen(drafts),CORE_OUTPUT_MAX,&draft_doc,error)||
-       !vr_json_value_is_array(draft_doc,vr_json_root_value(draft_doc)))goto done;
-    if(!vr_crypto_sha256(bytes,length,digest))goto done;
-    static const char hex[]="0123456789abcdef";
-    for(size_t i=0;i<32;++i){hash[i*2]=hex[digest[i]>>4];hash[i*2+1]=hex[digest[i]&15U];}hash[64]=0;
+    bool delimited_stream=streaming&&keys_has(literal(format),(const char*const[]){"csv","ecdict","tsv","tab",NULL});
+    if(streaming){
+        if(!delimited_stream&&!keys_has(literal(format),(const char*const[]){"cedict","cc-cedict","jsonl","wiktextract",NULL})){
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unsupported dictionary streaming format");goto done;
+        }
+        if(fstat(archive_fd,&archive_identity)!=0||!S_ISREG(archive_identity.st_mode)||archive_identity.st_size<0){
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream requires regular archive fd");goto done;
+        }
+        if(expected_size>VR_DICTIONARY_STREAM_FILE_MAX||(uint64_t)archive_identity.st_size>VR_DICTIONARY_STREAM_FILE_MAX){
+            vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary upload exceeds 512 MiB");goto done;
+        }
+        if((uint64_t)archive_identity.st_size!=expected_size){
+            vr_error_set(error,VR_ERROR_CONFLICT,"dictionary archive size does not match receipt");goto done;
+        }
+        double start=monotonic_now();if(start<0.)goto done;s.deadline=start+30.;
+        uint64_t actual=0;
+        if(!vr_storage_fd_sha256_controlled(archive_fd,hash,&actual,archive_hash_guard,&guard,error)||
+           !archive_hash_guard(&guard,error))goto done;
+        if(actual!=expected_size||strcmp(hash,expected_sha)!=0){
+            vr_error_set(error,VR_ERROR_CONFLICT,"dictionary archive hash does not match receipt");goto done;
+        }
+        length=(size_t)actual;
+    }else{
+        if(!vr_dictionary_import_parse_core(format,bytes,length,source_params[3],source_params[4],source_params[11],&drafts,error)||
+           !vr_json_parse(drafts,strlen(drafts),CORE_OUTPUT_MAX,&draft_doc,error)||
+           !vr_json_value_is_array(draft_doc,vr_json_root_value(draft_doc)))goto done;
+        if(!vr_crypto_sha256(bytes,length,digest))goto done;
+        static const char hex[]="0123456789abcdef";
+        for(size_t i=0;i<32;++i){hash[i*2]=hex[digest[i]>>4];hash[i*2+1]=hex[digest[i]&15U];}hash[64]=0;
+    }
     (void)snprintf(priority_buf,sizeof(priority_buf),"%lld",(long long)priority);
     (void)snprintf(size_buf,sizeof(size_buf),"%zu",length);
     source_params[12]=priority_buf;source_params[13]=enabled?"true":"false";source_params[14]=hash;
     UErrorCode e=U_ZERO_ERROR;s.p.cm=ucasemap_open("",0,&e);if(!s.p.cm||U_FAILURE(e))goto done;
-    double now=monotonic_now();if(now<0.)goto done;s.deadline=now+30.;
+    double now=monotonic_now();if(now<0.)goto done;
+    if(!streaming)s.deadline=now+30.;
     if(lane){
         double wait_until=now+3.;
         for(;;){
@@ -1116,7 +1177,7 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
             const struct timespec pause={.tv_nsec=10000000L};(void)nanosleep(&pause,NULL);
         }
     }
-    if(!persist_time(&s)||!vr_db_transaction_begin(db,&s.tx,error)||
+    if(!persist_time(&s)||(streaming&&!archive_unchanged(&guard,error))||!vr_db_transaction_begin(db,&s.tx,error)||
        !command(s.tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,error)||!persist_time(&s))goto done;
     if(!returning_id(s.tx,
        "INSERT INTO translation_dictionary_sources "
@@ -1134,7 +1195,18 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
        7,(const char*const[]){s.source_id,filename,trusted_archive_path,hash,size_buf,source_params[5],mode},s.batch_id,error))goto done;
     if(strcmp(mode,"replace")==0&&!command(s.tx,"DELETE FROM translation_dictionary_entries WHERE source_id=$1::uuid",
                                            1,(const char*const[]){s.source_id},error))goto done;
-    (void)vr_json_array_visit(draft_doc,vr_json_root_value(draft_doc),persist_draft,&s);
+    if(streaming){
+        uint64_t emitted=0;
+        bool received=delimited_stream?
+            vr_dictionary_import_stream_delimited_fd(archive_fd,format,source_params[3],source_params[4],source_params[11],
+                                                    persist_stream_visit,&s,cancelled,&emitted,error):
+            vr_dictionary_import_stream_lines_fd(archive_fd,format,source_params[3],source_params[4],source_params[11],
+                                               persist_stream_visit,&s,cancelled,&emitted,error);
+        if(!received||!archive_unchanged(&guard,error))goto done;
+        if(emitted!=(uint64_t)s.parsed){
+            vr_error_set(error,VR_ERROR_INTERNAL,"dictionary streamed receipt count mismatch");goto done;
+        }
+    }else (void)vr_json_array_visit(draft_doc,vr_json_root_value(draft_doc),persist_draft,&s);
     if(s.failed||!persist_time(&s))goto done;
     if(!command(s.tx,"UPDATE translation_dictionary_sources SET entry_count=(SELECT LEAST(COUNT(*),2147483647)::integer FROM translation_dictionary_entries WHERE source_id=$1::uuid),updated_at=now() WHERE id=$1::uuid",
                 1,(const char*const[]){s.source_id},error))goto done;
@@ -1147,7 +1219,7 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
         "RETURNING (stats||jsonb_build_object('source_id',source_id,'batch_id',id,'status',status,'sha256',file_sha256))::text",
         5,(const char*const[]){s.batch_id,parsed,upserted,skipped,max_entries},&result,error))goto done;
     size_t n=0;const char *json=vr_db_result_rows(result)==1?vr_db_result_value(result,0,0,&n):NULL;
-    if(!json||!(payload=strndup(json,n))||!persist_time(&s))goto done;
+    if(!json||!(payload=strndup(json,n))||!persist_time(&s)||(streaming&&!archive_unchanged(&guard,error)))goto done;
     okay=vr_db_transaction_commit(s.tx,error);s.tx=NULL;
     if(okay){*response=payload;payload=NULL;}
 done:
@@ -1162,7 +1234,13 @@ done:
 bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t fields_length,
                       const char *filename,const char *trusted_archive_path,const unsigned char *bytes,size_t length,
                       char **response,vr_error *error){
-    return persist_impl(db,NULL,NULL,fields,fields_length,filename,trusted_archive_path,bytes,length,response,error);
+    return persist_impl(db,NULL,NULL,fields,fields_length,filename,trusted_archive_path,bytes,length,-1,0,NULL,response,error);
+}
+bool vr_dictionary_import_persist_stream_fd(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,
+                      const char *fields,size_t fields_length,const char *filename,const char *trusted_archive_path,
+                      int archive_fd,uint64_t expected_size,const char *expected_sha,char **response,vr_error *error){
+    return persist_impl(db,lane,cancelled,fields,fields_length,filename,trusted_archive_path,NULL,0,
+                        archive_fd,expected_size,expected_sha,response,error);
 }
 
 #define MP_FIELD_MAX 8192U
@@ -1408,7 +1486,7 @@ int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const ch
      * is the same as reviewed no-replace storage helper. */
     if(!vr_storage_new_file_finish(file,true,error)){status=500;goto done;}
     if(!persist_impl(db,lane,cancelled,upload.fields,strlen(upload.fields),upload.filename,path,
-                     (const unsigned char*)upload.file.s,upload.file.n,response,error)){
+                     (const unsigned char*)upload.file.s,upload.file.n,-1,0,NULL,response,error)){
         status=error&&error->code==VR_ERROR_INVALID_ARGUMENT?400:error&&error->code==VR_ERROR_CONFLICT?409:
                error&&error->code==VR_ERROR_UNAVAILABLE?503:500;goto done;
     }

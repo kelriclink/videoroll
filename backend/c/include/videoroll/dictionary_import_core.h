@@ -50,4 +50,11 @@ bool vr_dictionary_import_stream_lines_fd(int fd,const char *format,const char *
 bool vr_dictionary_import_stream_delimited_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
                          const char *domain,vr_dictionary_draft_visitor visitor,void *context,
                          const atomic_bool *cancelled,uint64_t *emitted,vr_error *error);
+/* Dormant transaction receiver for the eight streaming formats. Caller
+ * owns durable archive fd/path and trusted receipt SHA256+size from receive;
+ * verifies fd identity/hash, does not open/delete any path. One transaction,
+ * no aggregate, no route activation; rollback all on late parse/cancel. */
+bool vr_dictionary_import_persist_stream_fd(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,
+                      const char *fields,size_t fields_length,const char *filename,const char *trusted_archive_path,
+                      int archive_fd,uint64_t expected_size,const char *expected_sha,char **response,vr_error *error);
 #endif
