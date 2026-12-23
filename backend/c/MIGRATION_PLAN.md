@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 87 | 6 | 39 |
-| `subtitle_service` | 55 | 16 | 1 | 38 |
+| `subtitle_service` | 55 | 17 | 1 | 37 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 0 | 2 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **120** | **7** | **90** |
+| **合计** | **217** | **121** | **7** | **89** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -62,6 +62,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕自动任务配置读取
+- 编码前逐项核对 Rust `subtitle_management_v1.rs::{default_profile,shared_dub_prefix,normalized_profile,normalized_preset,profile_get,router}`、`settings.rs::effective`、`legacy_contracts.rs`、`legacy_service_v1.rs`、`browser_gateway_v1.rs`、原 app_settings schema、`auto_runtime_profile_v1_isolated.py` 与 `python_rust_subtitle_render_diff.py`、前端 SettingsAutoPage 与 api/subtitle.ts。仅 GET；PUT 的 provider validation 等行为独立待迁移。
+- C 精确默认及白名单 DTO、原 opaque JSON 保留、formats 顺序及重复值语义、无效 codec/ASR/provider fallback、YouTube 旧 bool/mode 优先级、字体和 CRF clamp、codec preset 规则（严格 i32 十进制/超界/前导零）、platforms Unicode trim/ASCII lowercase 稳定去重、配音旧前缀兼容及 28 Unicode 字符规则、错误类型 bool false；无额外 DB 写或 provider 解析。
+- `subtitle_auto_profile_differential.py` 实际 Rust/C 隔离 PG18 两入口 41 个 cases status/json 对比、auth/DB 未改变。Debug -j1 通过。既有 4MiB 请求/响应边界、极端 JSON/Unicode 及 PUT 未验收，inventory_only。
 
 ### 本次迁移记录：字幕翻译高级设置读取
 - 编码前逐项核对 Rust `subtitle_translate_settings_v1.rs::{defaults,present,pick,n,i,b,csv,view,selected_view,read,router}`、`translate_defaults_v1.json`、`providers.rs::{read_catalog,selected_model}`、`subtitle_providers_v1.rs::normalize_openai_url`、`settings.rs::effective`、`legacy_contracts.rs::service_router`、`legacy_service_v1.rs::Boundary/guard`、`browser_gateway_v1.rs`、原 app_settings schema、`python_rust_subtitle_render_diff.py` 与 Rust unit normalizes、`src/web/src/api/translate.ts`/SettingsReviewPage。仅 GET；不迁移 PUT、密钥解密或 provider 调用。

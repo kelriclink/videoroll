@@ -165,7 +165,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"subtitle_service", "POST", "/subtitle/asr/groq/test", "test_groq_whisper", "GroqWhisperTestResponse", "not_started", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/asr/settings", "get_asr_settings_view", "ASRDefaultsRead", "not_started", "inventory_only", true},
     {"subtitle_service", "PUT", "/subtitle/asr/settings", "put_asr_settings_view", "ASRDefaultsRead", "not_started", "inventory_only", true},
-    {"subtitle_service", "GET", "/subtitle/auto/profile", "get_subtitle_auto_profile", "SubtitleAutoProfileRead", "not_started", "inventory_only", true},
+    {"subtitle_service", "GET", "/subtitle/auto/profile", "get_subtitle_auto_profile", "SubtitleAutoProfileRead", "implemented", "inventory_only", true},
     {"subtitle_service", "PUT", "/subtitle/auto/profile", "put_subtitle_auto_profile", "SubtitleAutoProfileRead", "not_started", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/dictionaries/entries", "list_dictionary_entries_view", "list[DictionaryEntryRead]", "implemented", "inventory_only", true},
     {"subtitle_service", "DELETE", "/subtitle/dictionaries/entries/{entry_id}", "delete_dictionary_entry_view", NULL, "implemented", "inventory_only", true},
