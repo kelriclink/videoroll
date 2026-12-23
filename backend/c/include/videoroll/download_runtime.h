@@ -16,6 +16,7 @@ typedef struct {
     char lease_token[37];
     int32_t attempts;
     int32_t max_attempts;
+    int32_t generation;
 } vr_download_job_lease;
 
 typedef enum {
@@ -65,6 +66,14 @@ bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
                                 const char *workflow_id, unsigned int lease_seconds,
                                 vr_download_job_lease *lease, bool *claimed,
                                 vr_error *error);
+/* Native Worker settlement, not the synchronous HTTP one-shot failure policy.
+ * A failure uses the Rust retry budget/circuit breaker. The two known download
+ * infrastructure reasons defer without a retry; NULL suspend refunds the attempt.
+ * The caller must have observed a cooperative pause before selecting suspend. */
+bool vr_download_worker_fail(vr_db_pool *database, const vr_download_job_lease *lease,
+                             const char *message, vr_error *error);
+bool vr_download_worker_defer(vr_db_pool *database, const vr_download_job_lease *lease,
+                              const char *infrastructure, vr_error *error);
 /* Renew only a live, current-generation YouTube download lease. */
 bool vr_download_lease_heartbeat(vr_db_pool *database, const char *job_id,
                                  const char *lease_token,

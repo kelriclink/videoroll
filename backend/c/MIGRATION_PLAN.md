@@ -1,6 +1,6 @@
 # C 后端迁移计划
 
-更新日期：2026-12-22
+更新日期：2026-12-23
 仓库基线：`f74484f` (`main`, 本次迁移的 Rust 源码基线)
 路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `f74484f`
 
@@ -23,6 +23,13 @@
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：下载 Worker 失败重试、暂停和熔断
+
+- 开始前逐项核对 `rust/src/main.rs::Command::{Worker,TrialWorker}`、`executor.rs::{worker_loop_inner,manual_download,trial_worker,infrastructure_reason}`、`scheduler.rs::{queue_paused_tx,record_queue_failure,repeated_error_state,fail,suspend_claim,defer_claim,claim_scoped,heartbeat,event}`、`domain.rs::{WorkItem,Stage,StageOutcome}`、`error.rs::AppError`、`ingest.rs::download_youtube` 的既有/恢复 checkpoint 分支、`download_runtime.rs::record`、`rust/tests/{queue_claim_limits.rs,source_recovery_v1_isolated.py}`；对应 C `worker_failure.c` 已有远程 render 的错误指纹记录、`download_progress.c` claim/heartbeat、`download_reuse.c` 原片恢复、`task_youtube_download.c` 同步请求结算、`pipeline_runs` / `operation_inbox` 兼容视图及前端 `RenderQueuePage.tsx` 自动暂停提示。
+- C 共享原有错误指纹规范化（Unicode 空白、SHA256）和 300 秒窗口、不同 task 去重、256 条样本上限；在原 admission advisory lock、task/workflow/job 行锁、generation 与活跃 token 下实现 `vr_download_worker_fail/defer`，与 Rust 对齐重试间隔、耗尽 attempt 的 workflow/task 失败码、第三个不同 task 同错自动暂停并返还当次 attempt、手动全局暂停立即返还、两种已知 download infrastructure reason 退避 60 秒。旧同步 HTTP terminal failure 没有切到此策略，远程 Render failure 仍保持原行为。
+- 新增明确指定 task/workflow 的 `download-recovery-tick`，仅在已有恢复检查点时领取一次真正 Worker attempt；成功仍走原片无覆盖恢复结算，错误哈希以原 Rust 错误文本/99 进度/事件和指数退避处理；在检查点处理边界观察全局暂停，保留文件和历史回执。尚不在此入口启动新网络下载、全局循环、完整 metadata/cover、任意错误类型归类或连续 heartbeat/即时中断（耗时验证仍严格校验 lease 后才写入）；未取得 proof 或没有可识别的 checkpoint 不领取。基础设施 defer primitive 已验证，实际下载运行时对 typed error 的接入仍待完成。
+- 隔离 PostgreSQL 18 载入原 bootstrap 和全部迁移：真实 Rust `trial-worker` 与 C tick 对比任务/工作流/job、事件、进度、30/60/240 秒退避、retry exhaustion、同 task 去重、三个不同 task 同错熔断及返还 attempt；真实 probe 中途暂停（Rust 可中断，C 在 probe 边界停止）均返还且不写原片；直接 C lease 测试覆盖旧 token/generation、60 秒 infrastructure defer 与无效 reason。原全部恢复 admission/checkpoint 差分、Debug CMake/断言、`download_reuse.py`、`download_lease.py`、`task_youtube_download.py` 和完整隔离 `render_worker.py`（原远程失败、熔断、Rust/legacy worker）回归通过。无 schema/config 变更、无生产 DB 操作、无部署。两条下载 API 仍 partial/inventory_only。
 
 ### 本次迁移记录：C 原片恢复检查点（限定 Worker 执行入口）
 

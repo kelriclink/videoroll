@@ -209,7 +209,34 @@ static int record_progress(int argc, char **argv) {
     return 0;
 }
 
+/* Test-only entry for the durable scheduler's already claimed lease. */
+static int settle_download(int argc, char **argv) {
+    vr_db_pool *database = NULL;
+    vr_download_job_lease lease = {0};
+    vr_error error;
+    int64_t generation;
+    if (argc != 9 || !parse_i64(argv[7],&generation) || generation<1 || generation>INT32_MAX ||
+        strlen(argv[3])!=36U || strlen(argv[4])!=36U || strlen(argv[5])!=36U ||
+        strlen(argv[6])!=36U) return 2;
+    (void)snprintf(lease.task_id,sizeof(lease.task_id),"%s",argv[3]);
+    (void)snprintf(lease.workflow_id,sizeof(lease.workflow_id),"%s",argv[4]);
+    (void)snprintf(lease.job_id,sizeof(lease.job_id),"%s",argv[5]);
+    (void)snprintf(lease.lease_token,sizeof(lease.lease_token),"%s",argv[6]);
+    lease.generation=(int32_t)generation;
+    if (!vr_db_pool_open(argv[2],1U,10U,&database,&error)) return 1;
+    bool okay = strcmp(argv[1],"fail")==0 ? vr_download_worker_fail(database,&lease,argv[8],&error)
+        : vr_download_worker_defer(database,&lease,strcmp(argv[8],"-")==0?NULL:argv[8],&error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr,"download settlement failed: %s\n",error.message);
+        return 1;
+    }
+    puts("settled: yes");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && (strcmp(argv[1],"fail")==0 || strcmp(argv[1],"defer")==0)) return settle_download(argc,argv);
     if (argc > 1 && strcmp(argv[1], "record") == 0) return record_progress(argc, argv);
     if (argc > 1 && strcmp(argv[1], "claim") == 0) return claim_manual_download(argc, argv);
     if (argc > 1 && strcmp(argv[1], "heartbeat") == 0) return heartbeat_download(argc, argv);

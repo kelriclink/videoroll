@@ -360,6 +360,167 @@ def c_checkpoint_test(root, db, port, sample, wrong, sha, rust_case):
     print("PASS checkpoint reuse, missing/mismatch/ambiguity/proof/symlink/pause/lease and GC guards",flush=True)
 
 
+def worker_settlement_test(root,db,port,sample,wrong,sha):
+    size=sample.stat().st_size
+    def make(label,fixture=wrong,attempts=0):
+        case=seed(root,sha,size,label,object_state="live")
+        assert post(port,case,"youtube_download_enqueue")[0]==200
+        flow=sql(f"SELECT id FROM vr2_workflows WHERE task_id='{case['task']}' AND generation=2")
+        job=sql(f"SELECT id FROM vr2_jobs WHERE workflow_id='{flow}'")
+        stage=root/f"v2/raw/{case['task']}/recovery-{flow}/source.mp4"
+        stage.parent.mkdir(parents=True,exist_ok=True)
+        if fixture is not None: shutil.copyfile(fixture,stage)
+        sql(f"UPDATE vr2_jobs SET attempts={attempts} WHERE id='{job}'")
+        return case,flow,job
+    def tick(case,flow):
+        return subprocess.run([str(C),"download-recovery-tick",case["task"],flow],
+                              env=env_for(root,db),capture_output=True,text=True,timeout=25)
+    def row(case,flow,job):
+        raw=sql(f"""SELECT jsonb_build_object(
+            'attempts',j.attempts,'state',j.state,'last_error',j.last_error,
+            'released',j.lease_token IS NULL AND j.lease_until IS NULL,
+            'retry_seconds',extract(epoch FROM j.available_at-j.updated_at)::int,
+            'finished',j.finished_at IS NOT NULL,'workflow',w.state,'workflow_error',w.last_error,
+            'task',t.status::text,'error_code',t.error_code,'task_error',t.error_message,
+            'progress',jsonb_build_array(t.download_stage_bytes,t.download_stage_total_bytes,t.download_stage_percent),
+            'events',(SELECT jsonb_agg(details ORDER BY created_at,id) FROM workflow_events
+                       WHERE job_id=j.id AND kind='job.failed_attempt'))
+            FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
+            WHERE j.id='{job}'""")
+        return json.loads(raw)
+    def pause_signature(cases):
+        raw=sql("SELECT value_json FROM app_settings WHERE key='workflow.global_pause'")
+        data=json.loads(raw)
+        data.pop("triggered_at",None)
+        for s in data.get("samples",[]):
+            s.pop("at",None)
+            s["task"]=next(i for i,c in enumerate(cases) if c[0]["task"]==s["task"])
+        return data
+    def rust_once(case,flow,job):
+        count=int(sql(f"SELECT count(*) FROM workflow_events WHERE job_id='{job}' AND kind='job.failed_attempt'"))
+        log=(root/"scoped-rust-worker.log").open("wb")
+        proc=subprocess.Popen([str(RUST),"trial-worker","--task",case["task"],"--workflow",flow],
+                               env=env_for(root,db),stdout=log,stderr=log)
+        try:
+            for _ in range(120):
+                if int(sql(f"SELECT count(*) FROM workflow_events WHERE job_id='{job}' AND kind='job.failed_attempt'"))>count:
+                    break
+                if proc.poll() is not None:
+                    raise AssertionError((root/"scoped-rust-worker.log").read_text()[-3000:])
+                time.sleep(.1)
+            else:
+                raise AssertionError((root/"scoped-rust-worker.log").read_text()[-3000:])
+        finally:
+            stop((proc,log,None))
+    # Clear isolated fixture leases and old failure samples, never production.
+    sql("UPDATE vr2_jobs SET lease_until=now()-interval '1 second' WHERE state='running';"
+        "DELETE FROM app_settings WHERE key='workflow.global_pause'")
+    records=[]
+    for backend in ("rust","c"):
+        sql("DELETE FROM app_settings WHERE key='workflow.global_pause'")
+        cases=[make(backend+" failed attempt"),make(backend+" exhaust",attempts=3),
+               make(backend+" repeated error",attempts=3)]
+        results=[]
+        for i,entry in enumerate((cases[0],cases[0],cases[1],cases[2])):
+            case,flow,job=entry
+            if i==1: sql(f"UPDATE vr2_jobs SET available_at=now() WHERE id='{job}'")
+            if backend=="rust": rust_once(*entry)
+            else:
+                run=tick(case,flow)
+                assert run.returncode==0 and "settled: no" in run.stdout,(run.stdout,run.stderr)
+            state=row(*entry)
+            assert state["released"] and not (root/case["key"]).exists(),state
+            assert len(snapshot(case)["assets"])==1 and snapshot(case)["jobs"][0]["state"]=="succeeded"
+            assert snapshot(case)["publications"]==0
+            results.append((state,pause_signature(cases)))
+        assert [s[0]["attempts"] for s in results]==[1,2,4,3],results
+        assert [s[0]["retry_seconds"] for s in results]==[30,60,240,0],results
+        assert [s[0]["state"] for s in results]==["pending","pending","failed","pending"],results
+        assert results[2][0]["task"]=="failed" and results[2][0]["error_code"]=="V2_WORKFLOW_FAILED"
+        assert results[3][1]=={"paused":True,"source":"repeated_error","stage":"download","count":3,"window_seconds":300},results
+        records.append(results)
+    assert records[0]==records[1],records
+    print("PASS actual Rust/C recovery worker retry delays, exhaustion, deduplication, auto-pause and refunded attempt",flush=True)
+
+    sql("DELETE FROM app_settings WHERE key='workflow.global_pause'")
+    case,flow,job=make("missing checkpoint",fixture=None)
+    assert "settled: no" in tick(case,flow).stdout
+    assert sql(f"SELECT attempts FROM vr2_jobs WHERE id='{job}'")=="0"
+    case,flow,job=make("good tick",fixture=sample)
+    assert "settled: yes" in tick(case,flow).stdout
+    assert (root/case["key"]).read_bytes()==sample.read_bytes()
+    helper=C.with_name("vr_download_progress_test")
+    def direct(kind,case,flow,job,token,generation,reason):
+        return subprocess.run([str(helper),kind,db,case["task"],flow,job,token,str(generation),reason],
+                              env=env_for(root,db),capture_output=True,text=True,timeout=15)
+    case,flow,job=make("suspend and defer")
+    token=str(uuid4())
+    def lease(token):
+        sql(f"UPDATE operation_inbox SET status='running',lease_token='{token}',lease_owner='fixture',"
+            f" lease_until=now()+interval '2 minutes',attempt_count=1,last_error='retained error' WHERE id='{job}'")
+    lease(token)
+    sql("INSERT INTO app_settings(key,value_json) VALUES('workflow.global_pause','{\"paused\":true}')")
+    assert direct("defer",case,flow,job,token,2,"-").returncode==0
+    assert sql(f"SELECT state||':'||attempts||':'||last_error FROM vr2_jobs WHERE id='{job}'")=="pending:0:retained error"
+    assert sql(f"SELECT lease_owner IS NULL FROM operation_inbox WHERE id='{job}'")=="t"
+    assert direct("defer",case,flow,job,token,2,"-").returncode!=0
+    assert sql(f"SELECT count(*) FROM workflow_events WHERE job_id='{job}' AND kind='job.global_paused'")=="1"
+    sql("DELETE FROM app_settings WHERE key='workflow.global_pause'")
+    token=str(uuid4());lease(token)
+    assert direct("defer",case,flow,job,token,1,"disk space unavailable").returncode!=0
+    assert direct("defer",case,flow,job,str(uuid4()),2,"disk space unavailable").returncode!=0
+    assert direct("defer",case,flow,job,token,2,"unclassified error").returncode!=0
+    assert direct("defer",case,flow,job,token,2,"disk space unavailable").returncode==0
+    assert sql(f"SELECT state||':'||attempts||':'||last_error||':'||extract(epoch FROM available_at-updated_at)::int FROM vr2_jobs WHERE id='{job}'")=="pending:0:disk space unavailable:60"
+    assert sql(f"SELECT count(*) FROM workflow_events WHERE job_id='{job}' AND kind='job.infrastructure_deferred'")=="1"
+    info=json.loads(sql("SELECT value_json FROM app_settings WHERE key='workflow.global_pause'"))
+    assert len(info["samples"])==1 and info["samples"][0]["fingerprint"]==hashlib.sha256(b"disk space unavailable").hexdigest()
+    print("PASS C live-token and generation fences, cooperative pause and typed infrastructure deferral",flush=True)
+
+    # Exercise a real Worker pause after admission, not just a synthetic
+    # settlement. Rust's supervisor interrupts a running probe; C currently
+    # observes at the probe boundary and must refund the same attempt.
+    for backend in ("rust","c"):
+        sql("DELETE FROM app_settings WHERE key='workflow.global_pause'")
+        case,flow,job=make(backend+" in-flight pause",fixture=sample)
+        ready=root/(backend+"-probe-ready")
+        release=root/(backend+"-probe-release")
+        probe=root/(backend+"-probe.sh")
+        probe.write_text("#!/bin/sh\n: > \"$PAUSE_READY\"\n"
+                         "i=0; while [ ! -e \"$PAUSE_RELEASE\" ] && [ \"$i\" -lt 100 ]; do sleep .1; i=$((i+1)); done\n"
+                         "exec ffprobe \"$@\"\n")
+        probe.chmod(0o700)
+        env=dict(env_for(root,db),VIDEOROLL_V2_FFPROBE=str(probe),PAUSE_READY=str(ready),PAUSE_RELEASE=str(release))
+        args=[str(RUST),"trial-worker","--task",case["task"],"--workflow",flow] if backend=="rust" else [
+            str(C),"download-recovery-tick",case["task"],flow]
+        proc=subprocess.Popen(args,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            for _ in range(80):
+                if ready.exists(): break
+                assert proc.poll() is None,proc.communicate()
+                time.sleep(.1)
+            else: raise AssertionError("probe did not start")
+            assert sql(f"SELECT state||':'||attempts FROM vr2_jobs WHERE id='{job}'")=="running:1"
+            sql("INSERT INTO app_settings(key,value_json) VALUES('workflow.global_pause','{\"paused\":true}')")
+            if backend=="c": release.touch()
+            for _ in range(100):
+                if sql(f"SELECT count(*) FROM workflow_events WHERE job_id='{job}' AND kind='job.global_paused'")=="1": break
+                if proc.poll() is not None: raise AssertionError(proc.communicate())
+                time.sleep(.1)
+            else: raise AssertionError("Worker did not suspend")
+            assert sql(f"SELECT state||':'||attempts||':'||(lease_token IS NULL)::text FROM vr2_jobs WHERE id='{job}'")=="pending:0:true"
+            assert not (root/case["key"]).exists()
+            assert sql(f"SELECT state FROM vr2_workflows WHERE id='{flow}'")=="running"
+            assert json.loads(sql(f"SELECT details FROM workflow_events WHERE job_id='{job}' AND kind='job.global_paused'"))=={"stage":"download","reason":None}
+        finally:
+            release.touch()
+            if proc.poll() is None: proc.terminate()
+            try: proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired: proc.kill();proc.communicate()
+    print("PASS real Rust/C in-flight cooperative pause refunds attempt without source mutation",flush=True)
+
+
+
 try:
     db=initialize()
     with tempfile.TemporaryDirectory(prefix="videoroll-source-recovery-") as tmp:
@@ -377,6 +538,7 @@ try:
             admitted=compare(instances[1][2],instances[0][2],root,sha,fixtures[0].stat().st_size)
             worker_test(root,db,admitted,*fixtures,sha)
             c_checkpoint_test(root,db,instances[1][2],*fixtures,sha,admitted[0])
+            worker_settlement_test(root,db,instances[1][2],*fixtures,sha)
         finally:
             for instance in reversed(instances):
                 stop(instance)

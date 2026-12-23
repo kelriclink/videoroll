@@ -714,7 +714,7 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         " attempts=j.attempts+1,started_at=COALESCE(j.started_at,now()),"
         " updated_at=now() FROM next WHERE j.id=next.id"
         " RETURNING j.id,j.workflow_id,j.task_id,j.lease_token,j.attempts,"
-        " j.max_attempts,next.prior_state,next.prior_lease_until),"
+        " j.max_attempts,j.generation,next.prior_state,next.prior_lease_until),"
         " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " SELECT gen_random_uuid(),c.workflow_id,c.id,'job.claimed',"
         " jsonb_build_object('stage','download','attempts',c.attempts,"
@@ -722,7 +722,7 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         " 'lease_token',c.lease_token,'boot_id',$4::text,'host',$5::text)"
         " FROM claimed c RETURNING job_id)"
         " SELECT id::text,workflow_id::text,task_id::text,lease_token::text,"
-        " attempts::text,max_attempts::text FROM claimed";
+        " attempts::text,max_attempts::text,generation::text FROM claimed";
     vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
     char host[256];
@@ -812,19 +812,20 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
             (const char *const[]){task_id, workflow_id, lease_seconds_text,
                                   boot_value, host, recovery ? "true" : "false"}, &result, error)) goto done;
     if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
-        vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 6U) {
+        vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 7U) {
         vr_error_set(error, VR_ERROR_INTERNAL, "manual download claim returned invalid rows");
         goto done;
     }
     if (vr_db_result_rows(result) == 1U) {
-        char *fields[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
-        for (size_t index = 0U; index < 6U; ++index) {
+        char *fields[7] = {0};
+        int64_t generation;
+        for (size_t index = 0U; index < 7U; ++index) {
             value = vr_db_result_value(result, 0U, index, NULL);
             fields[index] = value == NULL ? NULL : strdup(value);
             if (value != NULL && fields[index] == NULL) {
                 vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
                              "unable to copy claimed download lease");
-                for (size_t cleanup = 0U; cleanup < 6U; ++cleanup) free(fields[cleanup]);
+                for (size_t cleanup = 0U; cleanup < 7U; ++cleanup) free(fields[cleanup]);
                 goto done;
             }
         }
@@ -833,9 +834,10 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
             fields[2] == NULL || !uuid_text(fields[2]) ||
             fields[3] == NULL || !uuid_text(fields[3]) ||
             !parse_i64_text(fields[4], &active) || active < 1 || active > INT32_MAX ||
-            !parse_i64_text(fields[5], &limit) || limit < 1 || limit > INT32_MAX) {
+            !parse_i64_text(fields[5], &limit) || limit < 1 || limit > INT32_MAX ||
+            !parse_i64_text(fields[6], &generation) || generation < 1 || generation > INT32_MAX) {
             vr_error_set(error, VR_ERROR_INTERNAL, "claimed download lease fields are invalid");
-            for (size_t index = 0U; index < 6U; ++index) free(fields[index]);
+            for (size_t index = 0U; index < 7U; ++index) free(fields[index]);
             goto done;
         }
         (void)snprintf(lease->job_id, sizeof(lease->job_id), "%s", fields[0]);
@@ -844,8 +846,9 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         (void)snprintf(lease->lease_token, sizeof(lease->lease_token), "%s", fields[3]);
         lease->attempts = (int32_t)active;
         lease->max_attempts = (int32_t)limit;
+        lease->generation = (int32_t)generation;
         *claimed = true;
-        for (size_t index = 0U; index < 6U; ++index) free(fields[index]);
+        for (size_t index = 0U; index < 7U; ++index) free(fields[index]);
     }
     vr_db_result_free(result);
     result = NULL;

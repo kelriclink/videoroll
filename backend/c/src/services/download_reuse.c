@@ -378,15 +378,27 @@ static const char recovery_evidence[] =
     "'video_id',w.configuration->'source_recovery'->>'video_id') "
     "AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)";
 
-bool vr_download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
+static bool recovery_queue_paused(vr_db_pool *database, bool *paused, vr_error *error) {
+    vr_db_result *row = NULL;
+    if (!vr_db_query_params(database,"SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb"
+        " FROM app_settings WHERE key='workflow.global_pause'),false)",0,NULL,&row,error)) return false;
+    const char *value = vr_db_result_value(row,0,0,NULL);
+    const bool valid = value != NULL && (strcmp(value,"t")==0 || strcmp(value,"f")==0);
+    if (valid) *paused = strcmp(value,"t")==0;
+    vr_db_result_free(row);
+    if (!valid) vr_error_set(error,VR_ERROR_INTERNAL,"invalid queue pause state");
+    return valid;
+}
+
+static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
                                      const char *task_id, const char *workflow_id,
-                                     bool *settled, vr_error *error) {
+                                     bool worker, bool *settled, vr_error *error) {
     enum {RID, KEY, HASH, SIZE, URL, VIDEO, N};
     char *fields[N] = {0};
     vr_db_result *row = NULL;
     vr_db_transaction *tx = NULL;
     vr_download_job_lease lease;
-    bool claimed = false, okay = false, staged = false;
+    bool claimed = false, okay = false, staged = false, suspended = false;
     int fd = -1, dir = -1;
     uint64_t opened_size = 0, size = 0;
     int64_t duration;
@@ -442,22 +454,55 @@ bool vr_download_recovery_checkpoint(vr_db_pool *database, const vr_config *conf
         if (fd < 0) { vr_error_clear(error); okay = true; goto done; }
         staged = true;
     }
+    /* The scoped worker may consume a failed attempt only after it found a
+     * completed checkpoint; a missing checkpoint still belongs to the downloader. */
+    if (worker) {
+        if (!vr_download_claim_recovery(database, task_id, workflow_id, config->job_lease_seconds, &lease, &claimed, error)) goto done;
+        if (!claimed) { okay = true; goto done; }
+        if (!recovery_queue_paused(database,&suspended,error) || suspended) goto done;
+    }
     if (fstat(fd, &before) != 0) {
         vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to inspect recovery checkpoint"); goto done;
     }
     if (!vr_storage_fd_sha256(fd, sha, &size, error)) goto done;
     (void)snprintf(bytes, sizeof(bytes), "%" PRIu64, size);
-    if (size == 0U || size != opened_size || strcmp(fields[HASH], sha) != 0 ||
-        strcmp(fields[SIZE], bytes) != 0) {
+    const bool mismatch = size == 0U || size != opened_size || strcmp(fields[HASH], sha) != 0 ||
+        strcmp(fields[SIZE], bytes) != 0;
+    if (worker && !staged && mismatch) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "registered source checksum/size mismatch; reconcile source before retry");
+        goto done;
+    }
+    /* Rust's staged path probes and reports 99 before comparing the historical
+     * digest. The conservative manual checkpoint still checks the hash first. */
+    if ((!worker || !staged) && mismatch) {
         vr_error_set(error, VR_ERROR_CONFLICT, "redownloaded source differs from historical asset");
         goto done;
     }
+    if (worker) {
+        if (!recovery_queue_paused(database,&suspended,error) || suspended) goto done;
+        bool held = false;
+        if (!vr_download_lease_heartbeat(database,lease.job_id,lease.lease_token,config->job_lease_seconds,&held,error)) goto done;
+        if (!held) { vr_error_set(error,VR_ERROR_CONFLICT,"worker lease lost during stage"); goto done; }
+    }
     if (!vr_download_probe_duration(config->ffprobe_binary, fd, &duration, error)) goto done;
     (void)snprintf(ms, sizeof(ms), "%" PRId64, duration);
+    if (worker && (!recovery_queue_paused(database,&suspended,error) || suspended)) goto done;
+    if (worker && staged) {
+        if (size>INT64_MAX) { vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"media size out of range"); goto done; }
+        bool recorded = false;
+        vr_download_progress progress = {.downloaded_bytes=(int64_t)size,.has_total_bytes=true,
+            .total_bytes=(int64_t)size,.percent=99};
+        if (!vr_download_progress_record(database,lease.job_id,lease.lease_token,&progress,&recorded,error)) goto done;
+        if (!recorded) { vr_error_set(error,VR_ERROR_CONFLICT,"worker lease lost during stage"); goto done; }
+        if (mismatch) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"redownloaded source differs from historical asset; reconcile before using derived media");
+            goto done;
+        }
+    }
 
-    /* Claim AFTER expensive checkpoint verification. Rust and C use the same
-     * global admission, concurrency, generation and lease-token fence. */
-    if (!vr_download_claim_recovery(database, task_id, workflow_id, config->job_lease_seconds, &lease, &claimed, error)) goto done;
+    /* The conservative manual checkpoint claims after verification; the Worker
+     * tick already owns its attempt. Both use the same native admission fence. */
+    if (!worker && !vr_download_claim_recovery(database, task_id, workflow_id, config->job_lease_seconds, &lease, &claimed, error)) goto done;
     if (!claimed) { okay = true; goto done; }
     if (!vr_db_transaction_begin(database, &tx, error) ||
         !lock_row(tx, "SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE", 1, params, error) ||
@@ -578,5 +623,34 @@ done:
     if (tx != NULL) vr_db_transaction_rollback(tx);
     vr_db_result_free(row);
     for (size_t i = 0; i < N; ++i) free(fields[i]);
+    if (worker && claimed && !okay) {
+        /* Release all file/transaction guards before durable settlement. A
+         * stale lease cannot change the task, retry budget or pause samples. */
+        vr_error original = *error;
+        if (!suspended && !recovery_queue_paused(database,&suspended,error)) return false;
+        if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
+        /* C errors for unmigrated database/IO conditions are not equivalent
+         * to Rust's typed errors. Leave those to the expiry/recovery path. */
+        if (original.code != VR_ERROR_CONFLICT && original.code != VR_ERROR_UNAVAILABLE) {
+            *error = original;
+            return false;
+        }
+        char message[384];
+        (void)snprintf(message,sizeof(message),"%s: %s",
+            original.code==VR_ERROR_CONFLICT?"conflict":"stage is not available",original.message);
+        return vr_download_worker_fail(database,&lease,message,error);
+    }
     return okay;
+}
+
+bool vr_download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
+                                     const char *task_id, const char *workflow_id,
+                                     bool *settled, vr_error *error) {
+    return download_recovery_checkpoint(database,config,task_id,workflow_id,false,settled,error);
+}
+
+bool vr_download_recovery_tick(vr_db_pool *database, const vr_config *config,
+                               const char *task_id, const char *workflow_id,
+                               bool *settled, vr_error *error) {
+    return download_recovery_checkpoint(database,config,task_id,workflow_id,true,settled,error);
 }

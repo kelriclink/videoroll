@@ -3,6 +3,7 @@
 #include "videoroll/render_management.h"
 #include "render_receipt.h"
 
+#include "videoroll/download_runtime.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
@@ -167,7 +168,7 @@ static bool failure_record_queue_error(vr_db_transaction *transaction,
                                        const char *task_id,
                                        const char *stage,
                                        const char *error,
-                                       size_t error_length) {
+                                       size_t error_length, bool *triggered) {
     static const char record_sql[] =
         "WITH clock AS (SELECT extract(epoch FROM clock_timestamp())::bigint AS now),"
         " current AS (SELECT COALESCE((SELECT value_json FROM app_settings"
@@ -183,13 +184,13 @@ static bool failure_record_queue_error(vr_db_transaction *transaction,
         "                   AND (sample.value->>'at') ~ '^-?[0-9]+$'"
         "              THEN (sample.value->>'at')::numeric ELSE NULL::numeric END)"
         "              BETWEEN active.now-300 AND active.now"
-        "    AND NOT (sample.value->>'stage'=$2 AND"
-        "             sample.value->>'fingerprint'=$3 AND"
-        "             sample.value->>'task'=$1)"
+        "    AND NOT COALESCE((sample.value->'stage'=to_jsonb($2::text) AND"
+        "             sample.value->'fingerprint'=to_jsonb($3::text) AND"
+        "             sample.value->'task'=to_jsonb($1::text)),false)"
         " ),'[]'::jsonb) AS samples FROM active),"
         " counted AS (SELECT filtered.value,filtered.now,filtered.samples,"
         "   (SELECT count(*) FROM jsonb_array_elements(filtered.samples) AS item(value)"
-        "    WHERE item.value->>'stage'=$2 AND item.value->>'fingerprint'=$3)+1 AS count,"
+        "    WHERE item.value->'stage'=to_jsonb($2::text) AND item.value->'fingerprint'=to_jsonb($3::text))+1 AS count,"
         "   filtered.samples || jsonb_build_array(jsonb_build_object('stage',$2::text,"
         "      'fingerprint',$3::text,'task',$1::text,'at',filtered.now)) AS all_samples"
         " FROM filtered),"
@@ -215,6 +216,7 @@ static bool failure_record_queue_error(vr_db_transaction *transaction,
     vr_error db_error;
     bool succeeded = false;
     const char *parameters[3];
+    if (triggered != NULL) *triggered = false;
     if (!failure_normalize(error, error_length, &normalized, &normalized_length)) {
         goto done;
     }
@@ -234,11 +236,137 @@ static bool failure_record_queue_error(vr_db_transaction *transaction,
     }
     /* A pre-existing pause intentionally suppresses new samples. */
     succeeded = vr_db_result_rows(result) <= 1U;
+    if (succeeded && triggered != NULL && vr_db_result_rows(result) == 1U) {
+        const char *value = vr_db_result_value(result,0,0,NULL);
+        succeeded = value != NULL && (strcmp(value,"t")==0 || strcmp(value,"f")==0);
+        if (succeeded) *triggered = strcmp(value,"t")==0;
+    }
 done:
     vr_crypto_clear(digest, sizeof(digest));
     free(normalized);
     vr_db_result_free(result);
     return succeeded;
+}
+
+
+/* Scoped native download settlement. The retry decision belongs to the durable
+ * scheduler, not to the synchronous API's terminal error receipt. */
+static bool download_settlement_command(vr_db_transaction *tx, const char *sql,
+                                        int count, const char *const params[],
+                                        bool require_one, vr_error *error) {
+    vr_db_result *result = NULL;
+    unsigned long affected = 0;
+    if (!vr_db_transaction_query(tx, sql, count, params, &result, error)) return false;
+    bool okay = vr_db_result_affected_rows(result, &affected) &&
+        (!require_one || affected == 1UL);
+    vr_db_result_free(result);
+    if (!okay) vr_error_set(error, VR_ERROR_CONFLICT, "stale stage failure ignored");
+    return okay;
+}
+
+static bool download_worker_settle(vr_db_pool *database, const vr_download_job_lease *lease,
+                                   bool failure, const char *message, vr_error *error) {
+    vr_db_transaction *tx = NULL;
+    vr_db_result *row = NULL;
+    bool okay = false, triggered = false;
+    char gen[16], attempt[16], delay[16];
+    if (database == NULL || lease == NULL || error == NULL || lease->generation < 1 ||
+        (failure && message == NULL) ||
+        (!failure && message != NULL && strcmp(message,"upstream connection unavailable") != 0 &&
+                                        strcmp(message,"disk space unavailable") != 0)) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid download worker settlement");
+        return false;
+    }
+    (void)snprintf(gen,sizeof(gen),"%d",lease->generation);
+    const char *p[] = {lease->task_id,lease->workflow_id,lease->job_id,lease->lease_token,gen};
+    /* Same admission fence as Rust's fail/record_queue_failure/defer_claim. */
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",0,NULL,&row,error))
+        goto done;
+    vr_db_result_free(row); row = NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM tasks WHERE id=$1::uuid"
+        " AND runtime_owner='rust' AND status<>'canceled'::task_status FOR UPDATE",1,p,&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto stale;
+    vr_db_result_free(row); row = NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_workflows WHERE id=$2::uuid"
+        " AND task_id=$1::uuid AND state='running' AND current_stage='download' AND generation=$3::integer FOR UPDATE",
+        3,(const char *const[]){lease->task_id,lease->workflow_id,gen},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto stale;
+    vr_db_result_free(row); row = NULL;
+    if (!vr_db_transaction_query(tx,"SELECT attempts::text,max_attempts::text FROM vr2_jobs"
+        " WHERE task_id=$1::uuid AND workflow_id=$2::uuid AND id=$3::uuid AND lease_token=$4::uuid"
+        " AND generation=$5::integer AND stage='download' AND state='running' AND lease_until>clock_timestamp() FOR UPDATE",
+        5,p,&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto stale;
+    const char *a=vr_db_result_value(row,0,0,NULL), *m=vr_db_result_value(row,0,1,NULL);
+    if (a==NULL || m==NULL) goto stale;
+    char *end_a, *end_m;
+    long attempts=strtol(a,&end_a,10), max=strtol(m,&end_m,10);
+    if (*end_a!='\0' || *end_m!='\0' || attempts<1 || attempts>INT32_MAX || max<1 || max>INT32_MAX) goto stale;
+    (void)snprintf(attempt,sizeof(attempt),"%ld",attempts);
+    vr_db_result_free(row); row=NULL;
+    if (failure) {
+        if (!failure_record_queue_error(tx,lease->task_id,"download",message,strlen(message),&triggered)) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"unable to record download queue failure"); goto done;
+        }
+        const bool terminal=attempts>=max && !triggered;
+        const char *target=terminal?"failed":"pending";
+        const long seconds=triggered?0L:15L*(1L<<(attempts>5?5:attempts));
+        (void)snprintf(delay,sizeof(delay),"%ld",seconds);
+        if (!download_settlement_command(tx,
+            "UPDATE vr2_jobs SET state=$1,last_error=left($2::text,2000),lease_token=NULL,lease_until=NULL,"
+            " available_at=now()+($3::bigint*interval '1 second'),updated_at=now(),"
+            " finished_at=CASE WHEN $4::boolean THEN now() ELSE NULL END,"
+            " attempts=CASE WHEN $6::boolean THEN GREATEST(0,attempts-1) ELSE attempts END"
+            " WHERE id=$5::uuid",6,(const char *const[]){target,message,delay,terminal?"true":"false",lease->job_id,triggered?"true":"false"},true,error)) goto done;
+        if (terminal &&
+            (!download_settlement_command(tx,
+                "UPDATE vr2_workflows SET state='failed',last_error=left($1::text,2000),updated_at=now() WHERE id=$2::uuid AND state='running'",
+                2,(const char *const[]){message,lease->workflow_id},true,error) ||
+             !download_settlement_command(tx,
+                "UPDATE tasks SET status='failed'::task_status,error_code='V2_WORKFLOW_FAILED',"
+                " error_message=left($1::text,1000),updated_at=now() WHERE id=$2::uuid"
+                " AND status NOT IN ('published'::task_status,'canceled'::task_status)",
+                2,(const char *const[]){message,lease->task_id},false,error))) goto done;
+        if (!download_settlement_command(tx,
+            "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+            " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.failed_attempt',jsonb_build_object("
+            " 'stage','download','attempts',$3::integer,'state',$4::text,'auto_paused',$5::boolean,'error',left($6::text,800)))",
+            6,(const char *const[]){lease->workflow_id,lease->job_id,attempt,target,triggered?"true":"false",message},true,error)) goto done;
+    } else {
+        if (!download_settlement_command(tx,
+            "UPDATE operation_inbox SET status='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL,"
+            " attempt_count=GREATEST(0,attempt_count-1),available_at=now()+CASE WHEN $2::text IS NULL"
+            " THEN interval '0 seconds' ELSE interval '60 seconds' END,"
+            " last_error=COALESCE($2,last_error),updated_at=now() WHERE id=$1::uuid AND runtime_engine='rust-v2'",
+            2,(const char *const[]){lease->job_id,message},true,error) ||
+            !download_settlement_command(tx,
+            "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+            " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,$3::text,jsonb_build_object('stage','download','reason',$4::text))",
+            4,(const char *const[]){lease->workflow_id,lease->job_id,message?"job.infrastructure_deferred":"job.global_paused",message},true,error)) goto done;
+        if (message && !failure_record_queue_error(tx,lease->task_id,"download",message,strlen(message),&triggered)) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"unable to record infrastructure deferral"); goto done;
+        }
+    }
+    okay=vr_db_transaction_commit(tx,error);
+    tx=NULL;
+    goto done;
+stale:
+    vr_error_set(error,VR_ERROR_CONFLICT,failure?"stale stage failure ignored":"pause lease no longer owned");
+done:
+    vr_db_result_free(row);
+    if (tx!=NULL) vr_db_transaction_rollback(tx);
+    return okay;
+}
+
+bool vr_download_worker_fail(vr_db_pool *database, const vr_download_job_lease *lease,
+                             const char *message, vr_error *error) {
+    return download_worker_settle(database,lease,true,message,error);
+}
+
+bool vr_download_worker_defer(vr_db_pool *database, const vr_download_job_lease *lease,
+                              const char *infrastructure, vr_error *error) {
+    return download_worker_settle(database,lease,false,infrastructure,error);
 }
 
 bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,
@@ -398,7 +526,7 @@ bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,
         !failure_tx_command(transaction, task_update_sql, 2,
                             (const char *const[]){error, task_id}, false) ||
         !failure_record_queue_error(transaction, task_id, peek_stage,
-                                    error, error_length) ||
+                                    error, error_length, NULL) ||
         !failure_tx_command(transaction, event_sql, 3,
                             (const char *const[]){error, workflow_id, job_id}, true)) {
         goto done;

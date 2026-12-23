@@ -20,4 +20,10 @@ bool vr_download_recovery_checkpoint(vr_db_pool *database, const vr_config *conf
                                      const char *task_id, const char *workflow_id,
                                      bool *settled, vr_error *error);
 
+/* One explicitly scoped Worker attempt for a completed recovery checkpoint.
+ * A handled failure may return true with settled=false (no success receipt). */
+bool vr_download_recovery_tick(vr_db_pool *database, const vr_config *config,
+                               const char *task_id, const char *workflow_id,
+                               bool *settled, vr_error *error);
+
 #endif
