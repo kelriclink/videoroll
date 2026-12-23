@@ -90,4 +90,11 @@ typedef int (*vr_multipart_field_visitor)(void *context,const char *name,const c
                                           bool filename_present,const char *bytes,size_t length);
 int vr_multipart_visit_fields(const char *boundary,const char *body,size_t length,size_t max_body,
                               const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context);
+
+/* Shared csv-core-compatible bounded memory reader, UTF-8 input already
+ * validated by caller. Borrowed fields valid only during callback. */
+typedef struct {const char *data;size_t length;} vr_csv_field_view;
+typedef int (*vr_csv_record_visitor)(void *context,const vr_csv_field_view *fields,size_t count,size_t record_index);
+int vr_csv_visit_records(const char *bytes,size_t length,const atomic_bool *cancelled,
+                         vr_csv_record_visitor visit,void *context);
 #endif

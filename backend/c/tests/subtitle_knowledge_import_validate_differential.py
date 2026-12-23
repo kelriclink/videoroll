@@ -54,6 +54,9 @@ def main():
                 (upload(b"x\n\n"*100001,"a.srt"),"knowledge import contains more than 2000 items"),
                 (upload(b"","a.csv"),"CSV import has no header"),
                 (upload(b"\r\n\n","a.csv"),"CSV import has no header"),
+                (upload(b"term,translation\nx\n","a.csv"),"invalid CSV row"),
+                (upload(b"term,translation\nx,y,z\n","a.csv"),"invalid CSV row"),
+                (upload(b"term,translation\n"+b"x,y\n"*2001,"a.csv"),"knowledge import contains more than 2000 items"),
                 (upload(b"x"*(LIMIT+1),"a.json"),"knowledge import file exceeds 5 MiB"),
                 (upload(b"x"*(LIMIT+1),"x"*256+".json"),"knowledge import file exceeds 5 MiB"),
                 (upload(b"{}","a.txt",("import_format",b"csv",None),("import_format",b" XML ",None)),"knowledge import format must be csv, json, or srt"),
@@ -95,13 +98,6 @@ def main():
                         assert post(batch[i][2],prefix+P,{},valid[0],MIME)[0]==401
                         assert post(batch[i][2],prefix+P,headers,b"{}","application/json")[0]==400
                 assert post(batch[3][2],P,{"x-videoroll-internal-token":"bad"},valid[0],MIME)[0]==403
-                if gate=="true":
-                    # CSV row width parsing deliberately deferred; Rust known invalid
-                    # row returns 400, C explicit501 never fake success.
-                    raw=upload(b"term,translation\nx\n","a.csv")
-                    for ri,ci,prefix,headers in pairs:
-                        assert post(batch[ri][2],prefix+P,headers,raw,MIME)[0]==400
-                        assert post(batch[ci][2],prefix+P,headers,raw,MIME)[0]==501
                 if gate=="true":
                     for _,ci,prefix,headers in pairs:
                         port=batch[ci][2];raw=valid[0]

@@ -1,4 +1,5 @@
 #include "videoroll/subtitle_knowledge_import_validate.h"
+#include "videoroll/subtitle_knowledge_import_rows.h"
 #include "videoroll/dictionary_import_core.h"
 #include "videoroll/management.h"
 #include "yyjson.h"
@@ -103,61 +104,6 @@ static int json_guard(const char *s,size_t n,const atomic_bool *cancelled,const 
 done:
     yyjson_doc_free(doc);return status;
 }
-/* Count original SRT chunks using normalized CRLF/CR and UTF-8 byte lengths,
- * no text/document materialization. Rust strips first numeric cue and then
- * timestamp line; emits at 50 cues or accumulated length >4000. */
-static bool numeric(const char *s,size_t n){
-    if(!n)return false;
-    for(size_t i=0;i<n;i++)if(s[i]<'0'||s[i]>'9')return false;
-    return true;
-}
-static bool arrow(const char *s,size_t n){
-    for(size_t i=0;i+3U<=n;i++)if(!memcmp(s+i,"-->",3U))return true;
-    return false;
-}
-static size_t cue_length(const char *s,size_t n){
-    size_t at=0,bytes=0,lines=0;bool first=true,maybe_timestamp=true;
-    while(at<=n){
-        const char *end=memchr(s+at,'\n',n-at);
-        size_t finish=end?(size_t)(end-s):n,begin=0,len=0;
-        if(vr_management_trim_unicode_space(s+at,finish-at,&begin,&len)&&len){
-            const char *text=s+at+begin;
-            if(first&&numeric(text,len)){first=false;}
-            else if(maybe_timestamp&&arrow(text,len)){first=false;maybe_timestamp=false;}
-            else {first=false;maybe_timestamp=false;bytes+=len+(lines?1U:0U);lines++;}
-        }
-        if(!end)break;
-        at=finish+1U;
-    }
-    return bytes;
-}
-static int srt_guard(const char *s,size_t n,const atomic_bool *cancelled,const char **detail){
-    char *normalized=malloc(n+1U);
-    if(!normalized){*detail="internal server error";return 500;}
-    size_t used=0;
-    for(size_t i=0;i<n;i++){
-        if(s[i]=='\r'){normalized[used++]='\n';if(i+1U<n&&s[i+1U]=='\n')i++;}
-        else normalized[used++]=s[i];
-    }
-    size_t at=0,len=0,cues=0,parts=0;int status=501;
-    while(at<=used){
-        if(!alive(cancelled))break;
-        size_t finish=at;
-        while(finish<used&&!(finish+1U<used&&normalized[finish]=='\n'&&normalized[finish+1U]=='\n'))finish++;
-        size_t cue=cue_length(normalized+at,finish-at);
-        if(cue){
-            if(cues&&(cues>=50U||len+cue+1U>4000U)){parts++;cues=0;len=0;}
-            cues++;len+=cue+1U;
-        }
-        if(parts>KNOWLEDGE_IMPORT_ROWS){status=400;break;}
-        if(finish==used)break;
-        at=finish+2U;
-    }
-    if(cues)parts++;
-    free(normalized);
-    if(parts>KNOWLEDGE_IMPORT_ROWS||status==400){*detail="invalid input: knowledge import contains more than 2000 items";return 400;}
-    return 501;
-}
 int vr_knowledge_import_validate(const char *boundary,const char *body,size_t length,
                                   const atomic_bool *cancelled,const char **detail){
     if(!detail)return 500;
@@ -177,13 +123,13 @@ int vr_knowledge_import_validate(const char *boundary,const char *body,size_t le
     if(!utf8(data,n)){*detail="invalid input: knowledge import file must be UTF-8";return 400;}
     status=501;
     if(!strcmp(format,"json"))status=json_guard(data,n,cancelled,detail);
-    if(!strcmp(format,"srt"))status=srt_guard(data,n,cancelled,detail);
-    if(!strcmp(format,"csv")){
-        bool nonempty=false;
-        for(size_t i=0;i<n;i++)if(data[i]!='\r'&&data[i]!='\n'){nonempty=true;break;}
-        if(!nonempty){*detail="invalid input: CSV import has no header";status=400;}
-        /* Remaining CSV row shape and source-compatible item processing
-         * deferred; do not invoke embedding or report imported rows. */
+    if(!strcmp(format,"csv")||!strcmp(format,"srt")){
+        /* Pure parser takes original raw file, strips initial BOM exactly
+         * once (CSV reader additionally strips its own leading BOM). */
+        int parsed=vr_knowledge_import_rows(format,f.filename,f.file,f.file_len,
+             f.lang,f.lang_len,f.domain,f.domain_len,cancelled,NULL,NULL,detail);
+        if(parsed!=200)status=parsed;
+        else *detail="knowledge import requires parser, embedding and persistence parity";
     }
     if(!alive(cancelled)){*detail="knowledge import interrupted";return 503;}
     return status;

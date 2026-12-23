@@ -32,6 +32,7 @@ typedef struct {
     size_t count,charged,jsonl_max_bytes,csv_json_max_bytes;UCaseMap *cm;locale_t numeric_locale;
     piece source,target,domain;
     vr_error *error;
+    bool preserve_csv_field_bom; /* default false: original dictionary policy */
 } parser;
 static piece literal(const char *s) {return (piece){s,strlen(s)};}
 static bool equal(piece a,piece b) {return a.n==b.n && memcmp(a.s,b.s,a.n)==0;}
@@ -317,7 +318,7 @@ static bool csv_append(parser *p,csv_record *r,piece v) {
     }
     s[n]=0;
     piece value={s,n};
-    while(value.n>=3U&&memcmp(value.s,"\xef\xbb\xbf",3)==0){value.s+=3;value.n-=3;}
+    while(!p->preserve_csv_field_bom&&value.n>=3U&&memcmp(value.s,"\xef\xbb\xbf",3)==0){value.s+=3;value.n-=3;}
     r->fields[r->n++]=(csv_field){value,s};return true;
 }
 
@@ -390,6 +391,33 @@ static bool csv_next(parser *p,csv_input *in,unsigned char delim,char *buffer,cs
         }
         buffer[n++]=(char)ch;state=FIELD;
     }
+}
+
+int vr_csv_visit_records(const char *bytes,size_t length,const atomic_bool *cancelled,
+                         vr_csv_record_visitor visit,void *context){
+    if(!bytes||!visit||length>5U*1024U*1024U)return 400;
+    vr_error e;vr_error_clear(&e);
+    parser p={.error=&e,.preserve_csv_field_bom=true};
+    csv_input in={.data=(const unsigned char*)bytes,.available=length,.record_limit=length,
+        .fd=-1,.error=&e,.cancelled=cancelled};
+    csv_record *row=calloc(1,sizeof(*row));
+    vr_csv_field_view *fields=calloc(CSV_COLUMNS_MAX,sizeof(*fields));
+    char *buffer=malloc(length+1U);size_t index=0;int status=500;
+    if(!row||!fields||!buffer)goto done;
+    if(!csv_start(&in))goto parse_failed;
+    for(;;){
+        if(!csv_next(&p,&in,',',buffer,row))goto parse_failed;
+        if(!row->n){status=200;break;}
+        for(size_t i=0;i<row->n;i++)fields[i]=(vr_csv_field_view){row->fields[i].value.s,row->fields[i].value.n};
+        status=visit(context,fields,row->n,index++);
+        if(status!=200)break;
+    }
+    goto done;
+parse_failed:
+    status=cancelled&&atomic_load(cancelled)?503:e.code==VR_ERROR_UNAVAILABLE?503:500;
+done:
+    if(row)csv_clear(row);
+    free(row);free(fields);free(buffer);return status;
 }
 
 static const char *const term_keys[]={"term","word","headword","source","source_term","source text","source_text","expression","simplified","traditional","kanji",NULL};
