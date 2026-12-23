@@ -55,6 +55,61 @@ static bool task_raw_key(const char *key, const char *task_id) {
            identifier[36] == '/';
 }
 
+typedef enum { ORDINARY_KEY_OWNED, ORDINARY_KEY_INVALID, ORDINARY_KEY_UNMIGRATED } ordinary_key_scope;
+
+/* Match uuid 1.29.3 parse_str accepted forms for one storage path segment.
+ * The result is canonical lowercase-independent hyphenated text. */
+static bool ordinary_uuid_segment(const char *segment, size_t length, char uuid[37]) {
+    if (length==38U && segment[0]=='{' && segment[37]=='}') {
+        ++segment; length=36U;
+    } else if (length==45U && strncasecmp(segment,"urn:uuid:",9U)==0) {
+        segment+=9U; length=36U;
+    }
+    if (length==36U) {
+        memcpy(uuid,segment,36U); uuid[36]='\0';
+        return uuid_text(uuid);
+    }
+    if (length!=32U) return false;
+    size_t cursor=0;
+    for (size_t i=0;i<36U;++i) {
+        if (i==8U || i==13U || i==18U || i==23U) uuid[i]='-';
+        else uuid[i]=segment[cursor++];
+    }
+    uuid[36]='\0';
+    return uuid_text(uuid);
+}
+
+/* Rust task_asset_key accepts legacy task-owned directories and the listed
+ * native prefixes. Native keys without a recognized owner are deliberately
+ * not migrated: the original accepts them, but this worker will neither
+ * read nor restore an ambiguous path. Raw downloader output remains subject
+ * to stricter task_raw_key, and manual / explicit recovery remain unchanged. */
+static ordinary_key_scope ordinary_registered_key(const char *key, const char *task_id) {
+    static const char *const legacy[]={"raw","final","sub","work","log","meta","dub"};
+    static const char *const native[]={"raw","sub","render","dubbing","artifacts","youtube-meta","subtitles"};
+    if (!key || !vr_storage_key_valid(key,strlen(key))) return ORDINARY_KEY_INVALID;
+    const bool v2=strncmp(key,"v2/",3U)==0;
+    const char *prefix=v2?key+3U:key;
+    const char *slash=strchr(prefix,'/');
+    if (!slash) return v2?ORDINARY_KEY_UNMIGRATED:ORDINARY_KEY_INVALID;
+    size_t length=(size_t)(slash-prefix);
+    const char *const *prefixes=v2?native:legacy;
+    size_t count=v2?sizeof(native)/sizeof(native[0]):sizeof(legacy)/sizeof(legacy[0]);
+    bool supported=false;
+    for (size_t i=0;i<count;++i)
+        if (strlen(prefixes[i])==length && memcmp(prefix,prefixes[i],length)==0) {supported=true;break;}
+    if (!supported) return v2?ORDINARY_KEY_UNMIGRATED:ORDINARY_KEY_INVALID;
+    const char *owner=slash+1U;
+    const char *tail=strchr(owner,'/');
+    size_t owner_length=tail?(size_t)(tail-owner):strlen(owner);
+    char id[37];
+    if (!ordinary_uuid_segment(owner,owner_length,id))
+        return v2?ORDINARY_KEY_UNMIGRATED:ORDINARY_KEY_INVALID;
+    if (strcasecmp(id,task_id)!=0) return ORDINARY_KEY_INVALID;
+    if (!tail) return v2?ORDINARY_KEY_UNMIGRATED:ORDINARY_KEY_INVALID;
+    return ORDINARY_KEY_OWNED;
+}
+
 typedef struct {
     vr_db_pool *database;
     const vr_config *config;
@@ -571,18 +626,12 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         invalid_dispatch=true;
     }
     if (invalid_dispatch && !acquire) {okay=true;goto done;}
-    if (!invalid_dispatch && !fresh && (!fields[KEY] || !task_raw_key(fields[KEY],task_id))) {
-        /* A recognized raw namespace belonging to another task is invalid in
-         * Rust too; other unimplemented namespaces remain unclaimed. */
-        const char *owner=NULL;
-        if (fields[KEY] && strncmp(fields[KEY],"raw/",4)==0) owner=fields[KEY]+4;
-        else if (fields[KEY] && strncmp(fields[KEY],"v2/raw/",7)==0) owner=fields[KEY]+7;
-        char id[37]={0};
-        if (owner && strlen(owner)>37U && owner[36]=='/') memcpy(id,owner,36U);
-        if (acquire && uuid_text(id) && strcasecmp(id,task_id)!=0) {
+    if (!invalid_dispatch && !fresh) {
+        ordinary_key_scope scope=ordinary_registered_key(fields[KEY],task_id);
+        if (scope==ORDINARY_KEY_INVALID && acquire) {
             vr_error_set(&dispatch_error,VR_ERROR_CONFLICT,"source storage key does not belong to task");
             invalid_dispatch=true;
-        } else {
+        } else if (scope!=ORDINARY_KEY_OWNED) {
             if (selected) outside_scope="registered media namespace not migrated";
             else okay=true;
             goto done;

@@ -21,8 +21,9 @@ bool vr_download_reuse(vr_db_pool *database, const vr_config *config,
                        const char *task_id, const char *workflow_id,
                        bool *settled, vr_error *error);
 
-/* Run one ordinary Worker attempt for a registered canonical raw asset.
- * Only non-Echo workflows; never starts external download or subtitle work. */
+/* Run one ordinary Worker attempt for a registered task-owned raw asset.
+ * Only supported task-owned namespaces and non-Echo workflows; never starts
+ * external download or subtitle work. */
 bool vr_download_ordinary_reuse(vr_db_pool *database, const vr_config *config,
                                 const char *task_id, const char *workflow_id,
                                 bool *settled, vr_error *error);
