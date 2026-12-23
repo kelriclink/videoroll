@@ -51,6 +51,12 @@ static yyjson_mut_val *run(yyjson_mut_doc *doc,yyjson_val *input){
             if(!strcmp(mode,"repair")){
                 if(from_json(yyjson_obj_get(input,"draft"),&draft))
                     ok=vr_translation_repair_prompt(&provider,&profile,&batch,&draft,yyjson_obj_get(input,"plan"),yyjson_obj_get(input,"issues"),&needed,&payload,&e);
+            }else if(!strcmp(mode,"context")){
+                yyjson_val *r=yyjson_obj_get(input,"research");size_t n=0;
+                char *raw=yyjson_val_write(yyjson_obj_get(input,"context"),0,&n);
+                if(raw)ok=vr_translation_context_prompt(&provider,&profile,&batch,yyjson_get_str(r),yyjson_get_len(r),
+                    raw,n,yyjson_get_bool(yyjson_obj_get(input,"enable_summary")),&payload,&e);
+                free(raw);
             }else{
                 yyjson_val *r=yyjson_obj_get(input,"research");
                 ok=vr_translation_batch_prompt(&provider,&profile,&batch,yyjson_get_str(r),yyjson_get_len(r),&payload,&e);
