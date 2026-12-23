@@ -526,6 +526,19 @@ vr_json_value vr_json_array_get_value(const vr_json_document *document,
     return yyjson_arr_get(node, index);
 }
 
+bool vr_json_array_visit(const vr_json_document *document, vr_json_value array,
+                          vr_json_array_visitor visitor, void *context) {
+    const yyjson_val *node = immutable_value(document, array);
+    yyjson_arr_iter iterator;
+    if (visitor == NULL || !yyjson_arr_iter_init(node, &iterator)) return false;
+    size_t index = 0U;
+    yyjson_val *value;
+    while ((value = yyjson_arr_iter_next(&iterator)) != NULL) {
+        if (!visitor(document, value, index++, context)) return false;
+    }
+    return true;
+}
+
 bool vr_json_object_entry_at(const vr_json_document *document, vr_json_value object,
                              size_t index, const char **key, size_t *key_length,
                              vr_json_value *value) {

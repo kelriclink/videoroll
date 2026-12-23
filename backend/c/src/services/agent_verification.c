@@ -59,23 +59,35 @@ static bool reason_within_limit(const char *text, size_t length) {
     return true;
 }
 
-bool vr_agent_verification_decision(const vr_json_document *raw,
-                                    const unsigned char (*allowed)[16],
-                                    size_t allowed_count,
-                                    vr_agent_verification *out, vr_error *error) {
+typedef struct {
+    unsigned char ids[VR_AGENT_VERIFICATION_MAX_EVIDENCE][16];
+} evidence_parse;
+
+static bool parse_evidence(const vr_json_document *raw, vr_json_value item,
+                           size_t index, void *context) {
+    evidence_parse *data = context;
+    const char *text;
+    size_t length;
+    unsigned char id[16];
+    if (!vr_json_value_is_string(raw, item, &text, &length) ||
+        !vr_agent_uuid_parse(text, length, id)) return false;
+    if (index < VR_AGENT_VERIFICATION_MAX_EVIDENCE) {
+        memcpy(data->ids[index], id, sizeof(id));
+    }
+    return true;
+}
+
+static bool decision_document(const vr_json_document *raw,
+                              const unsigned char (*allowed)[16], size_t allowed_count,
+                              vr_agent_verification *out, vr_error *error) {
     static const char *const keys[] = {
         "supported", "context_consistent", "should_write", "should_auto_approve",
         "confidence", "reason", "evidence_ids"
     };
     vr_json_value values[7] = {0};
     vr_agent_verification v = {0};
-    unsigned char ids[5][16] = {{0}};
-    vr_error_clear(error);
-    if (out == NULL || (allowed_count != 0U && allowed == NULL)) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid verification arguments");
-        return false;
-    }
-    *out = v;
+    evidence_parse parsed = {0};
+    const char *reason;
     if (raw == NULL || !vr_json_root_is_object(raw)) goto invalid;
     vr_json_value root = vr_json_root_value(raw);
     size_t n = vr_json_value_size(raw, root);
@@ -100,33 +112,26 @@ bool vr_agent_verification_decision(const vr_json_document *raw,
         !vr_json_value_is_bool(raw, values[2], &v.should_write) ||
         !vr_json_value_is_bool(raw, values[3], &v.should_auto_approve) ||
         !vr_json_value_number(raw, values[4], &v.confidence) ||
-        !vr_json_value_is_string(raw, values[5], &v.reason, &v.reason_length) ||
+        !vr_json_value_is_string(raw, values[5], &reason, &v.reason_length) ||
         !vr_json_value_is_array(raw, values[6])) goto invalid;
     size_t count = vr_json_value_size(raw, values[6]);
     /* Deserialize all UUIDs first, even beyond cap, to keep Rust's error class. */
-    for (size_t i = 0U; i < count; ++i) {
-        const char *text;
-        size_t length;
-        unsigned char id[16];
-        if (!vr_json_value_is_string(raw, vr_json_array_get_value(raw, values[6], i),
-                                     &text, &length) ||
-            !vr_agent_uuid_parse(text, length, id)) goto invalid;
-        if (i < 5U) memcpy(ids[i], id, sizeof(id));
-    }
+    if (!vr_json_array_visit(raw, values[6], parse_evidence, &parsed)) goto invalid;
     if (!isfinite(v.confidence) || v.confidence < 0.0 || v.confidence > 1.0 ||
-        !reason_within_limit(v.reason, v.reason_length) || count > 5U) goto evidence;
+        !reason_within_limit(reason, v.reason_length) || count > VR_AGENT_VERIFICATION_MAX_EVIDENCE) goto evidence;
     for (size_t i = 0U; i < count; ++i) {
         bool found = false;
         for (size_t j = 0U; j < allowed_count && !found; ++j) {
-            found = memcmp(ids[i], allowed[j], 16U) == 0;
+            found = memcmp(parsed.ids[i], allowed[j], 16U) == 0;
         }
         if (!found) goto evidence;
         for (size_t j = 0U; j < i; ++j) {
-            if (memcmp(ids[i], ids[j], 16U) == 0) goto evidence;
+            if (memcmp(parsed.ids[i], parsed.ids[j], 16U) == 0) goto evidence;
         }
     }
     v.evidence_count = count;
-    memcpy(v.evidence_ids, ids, sizeof(ids));
+    memcpy(v.reason, reason, v.reason_length);
+    memcpy(v.evidence_ids, parsed.ids, sizeof(parsed.ids));
     *out = v;
     return true;
 invalid:
@@ -135,6 +140,31 @@ invalid:
 evidence:
     vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid verification evidence or confidence");
     return false;
+}
+
+bool vr_agent_verification_decision(const char *raw, size_t raw_length,
+                                    const unsigned char (*allowed)[16], size_t allowed_count,
+                                    vr_agent_verification *out, vr_error *error) {
+    vr_error_clear(error);
+    if (out != NULL) *out = (vr_agent_verification){0};
+    if (out == NULL || (allowed_count != 0U && allowed == NULL) ||
+        allowed_count > VR_AGENT_VERIFICATION_MAX_EVIDENCE) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid verification arguments");
+        return false;
+    }
+    if (raw_length > VR_AGENT_VERIFICATION_MAX_BYTES) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "verification response exceeds byte budget");
+        return false;
+    }
+    vr_json_document *doc = NULL;
+    vr_error parse_error;
+    if (!vr_json_parse(raw, raw_length, VR_AGENT_VERIFICATION_MAX_BYTES, &doc, &parse_error)) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "RAG Agent reply is not strict JSON");
+        return false;
+    }
+    bool okay = decision_document(doc, allowed, allowed_count, out, error);
+    vr_json_document_free(doc);
+    return okay;
 }
 
 bool vr_agent_verification_accepted(const vr_agent_verification *decision) {

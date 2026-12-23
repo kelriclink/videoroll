@@ -63,6 +63,12 @@ vr_json_value vr_json_object_get_value(const vr_json_document *document,
                                        vr_json_value object, const char *key);
 vr_json_value vr_json_array_get_value(const vr_json_document *document,
                                       vr_json_value array, size_t index);
+/* Immutable sequential walk; callback false aborts immediately. O(n) even
+ * for non-flat arrays. Callback must not mutate/free the document. */
+typedef bool (*vr_json_array_visitor)(const vr_json_document *document,
+                                     vr_json_value value, size_t index, void *context);
+bool vr_json_array_visit(const vr_json_document *document, vr_json_value array,
+                          vr_json_array_visitor visitor, void *context);
 bool vr_json_object_entry_at(const vr_json_document *document, vr_json_value object,
                              size_t index, const char **key, size_t *key_length,
                              vr_json_value *value);

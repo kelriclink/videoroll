@@ -26,8 +26,11 @@ type AppResult<T> = Result<T, AppError>;
 """ + s[start:stop] + """
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let allowed = args[2..].iter().map(|v|Uuid::parse_str(v).unwrap()).collect::<HashSet<_>>();
-    let Ok(raw): Result<Value,_> = serde_json::from_str(&args[1]) else {
+    use std::io::Read;
+    let allowed = args[1..].iter().map(|v|Uuid::parse_str(v).unwrap()).collect::<HashSet<_>>();
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).unwrap();
+    let Ok(raw): Result<Value,_> = serde_json::from_str(&text) else {
         println!("parse-error"); return;
     };
     match verification_decision(raw, &allowed) {
@@ -42,7 +45,7 @@ def main():
     base = dict(supported=True,context_consistent=True,should_write=True,should_auto_approve=False,
                 confidence=.7,reason="evidence",evidence_ids=[IDS[0]])
     cases = []
-    def case(value, allowed=IDS[:6], raw=False):
+    def case(value, allowed=IDS[:5], raw=False):
         cases.append((value if raw else json.dumps(value,ensure_ascii=False),allowed))
     for flags in itertools.product([False, True],repeat=4):
         for confidence in [.6999999999999999,.7,1]:
@@ -65,8 +68,14 @@ def main():
                 [IDS[0].replace("-","")],["{"+IDS[0].replace("-","")+"}"],
                 [IDS[0],IDS[0].replace("-","")],["0"*36],[" "+IDS[0]],
                 ["00000000-0000-0000-0000-00000000000A"],[1],["a\0b"]]:
-        case(dict(base,evidence_ids=ids),IDS[:6]+["00000000-0000-0000-0000-00000000000a"])
+        case(dict(base,evidence_ids=ids),IDS[:4]+["00000000-0000-0000-0000-00000000000a"])
     case(dict(base,evidence_ids=[IDS[0]]),[])
+    # Non-flat nested tail makes ordinal lookup quadratic; typed error wins
+    # over evidence count even when thousands of valid UUIDs precede it.
+    case(dict(base,evidence_ids=[IDS[0]]*5000+[[1]]))
+    case(dict(base,evidence_ids=[IDS[0]]*5000))
+    case(dict(base,evidence_ids=[IDS[0]]*5000+[None]))
+    case(dict(base,evidence_ids=[IDS[0]]*5000+["bad-uuid"]))
     case(dict(base,unknown=True)); case(dict(base,**{"reason\0":1}))
     for x in [None,[],{},1,"text"]: case(x)
     good = json.dumps(base)
@@ -92,12 +101,19 @@ def main():
         subprocess.run(["cargo","build","--offline","--jobs","1","--quiet"],cwd=p,env=env,check=True,timeout=180)
         rust = p/"target/debug/agent-verification-source-oracle"
         for i,(payload,allowed) in enumerate(cases):
-            args=[payload,*allowed]
-            expect=subprocess.check_output([str(rust),*args],text=True,timeout=5)
-            got=subprocess.check_output([str(C),*args],text=True,timeout=5)
+            expect=subprocess.check_output([str(rust),*allowed],input=payload,text=True,timeout=5)
+            got=subprocess.check_output([str(C),*allowed],input=payload,text=True,timeout=5)
             assert got==expect,(i,payload[:130],allowed,expect,got)
         oversized=good[:-1]+(',"supported":true'*256)+'}'
-        assert subprocess.check_output([str(rust),oversized,*IDS[:6]],text=True).startswith('accepted')
-        assert subprocess.check_output([str(C),oversized,*IDS[:6]],text=True)=='invalid knowledge verification response\n'
+        assert subprocess.check_output([str(rust),*IDS[:5]],input=oversized,text=True).startswith('accepted')
+        assert subprocess.check_output([str(C),*IDS[:5]],input=oversized,text=True)=='invalid knowledge verification response\n'
+        # Exactly 256KiB accepted, one byte above rejected before parsing.
+        at_limit=good+' '*(256*1024-len(good)); above=at_limit+' '
+        for binary in (rust,C):
+            assert subprocess.check_output([str(binary),*IDS[:5]],input=at_limit,text=True).startswith('accepted')
+        assert subprocess.check_output([str(rust),*IDS[:5]],input=above,text=True).startswith('accepted')
+        assert subprocess.check_output([str(C),*IDS[:5]],input=above,text=True)=='verification response exceeds byte budget\n'
+        assert subprocess.check_output([str(rust),*IDS[:6]],input=good,text=True).startswith('accepted')
+        assert subprocess.check_output([str(C),*IDS[:6]],input=good,text=True)=='invalid verification arguments\n'
     print(f"PASS {len(cases)} original Rust extracted verification policy vs C, no service")
 if __name__=="__main__":main()
