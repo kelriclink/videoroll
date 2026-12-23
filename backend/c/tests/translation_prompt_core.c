@@ -1,4 +1,5 @@
 #include "videoroll/translation_prompt.h"
+#include "videoroll/translation_fit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +22,14 @@ static yyjson_mut_val *run(yyjson_mut_doc *doc,yyjson_val *input){
     yyjson_mut_val *result=yyjson_mut_obj(doc);
     yyjson_mut_doc *payload=NULL;vr_error e;vr_error_clear(&e);bool ok=false,needed=true;
     const char *mode=yyjson_get_str(yyjson_obj_get(input,"mode"));
-    if(!strcmp(mode,"budget")){
+    if(!strcmp(mode,"fit")){
+        vr_translation_rows batch={0};size_t n=0;
+        char *raw=yyjson_val_write(yyjson_obj_get(input,"context"),0,&n);
+        if(raw&&from_json(yyjson_obj_get(input,"batch"),&batch))
+            ok=vr_translation_fit_context(raw,n,&batch,yyjson_get_uint(yyjson_obj_get(input,"base")),yyjson_get_uint(yyjson_obj_get(input,"budget")),&payload,&e);
+        if(ok&&payload)yyjson_mut_obj_add_val(doc,result,"value",yyjson_mut_val_mut_copy(doc,yyjson_mut_doc_get_root(payload)));
+        free(raw);vr_translation_rows_clear(&batch);
+    }else if(!strcmp(mode,"budget")){
         yyjson_val *output=yyjson_obj_get(input,"output");
         uint64_t budget=vr_translation_input_budget(yyjson_get_uint(yyjson_obj_get(input,"window")),yyjson_is_uint(output),yyjson_get_uint(output));
         yyjson_mut_obj_add_uint(doc,result,"value",budget);ok=true;

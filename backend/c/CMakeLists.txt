@@ -107,6 +107,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/translation_glossary.c
         src/services/translation_memory.c
         src/services/translation_prompt.c
+        src/services/translation_fit.c
         src/services/publish_review.c
         src/services/task_publish_reconcile.c
         src/services/task_read.c
