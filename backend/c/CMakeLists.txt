@@ -260,6 +260,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_system_resource_probe_test PRIVATE include)
     target_link_libraries(vr_system_resource_probe_test PRIVATE PkgConfig::ICU_UC Threads::Threads vr_crypto)
     target_compile_options(vr_system_resource_probe_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+    # Synthetic-only GPU DTO projections; no host GPU/command access.
+    add_executable(vr_system_resource_gpu_test tests/system_resource_gpu_projection.c src/services/system_resource_gpu_projection.c src/services/system_resource_probe.c)
+    target_include_directories(vr_system_resource_gpu_test PRIVATE include)
+    target_link_libraries(vr_system_resource_gpu_test PRIVATE vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
+    target_compile_options(vr_system_resource_gpu_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     add_executable(vr_download_progress_test tests/download_progress.c)
     target_link_libraries(vr_download_progress_test PRIVATE vr_services)
     target_compile_options(vr_download_progress_test PRIVATE

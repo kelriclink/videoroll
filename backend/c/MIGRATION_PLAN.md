@@ -117,6 +117,9 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### System resources 仅测试的 GPU public projection
+- 原 `nvidia_rows`/first64 process/role 和 `pmu_engines`/second buffered JSON loop actual Rust oracle 精确差分 19 NVIDIA +45 Intel synthetic vectors，128KiB/512KiB cap、UTF8、duplicate-last/sorted engine names、unit%/busy 0..100、仅 public fields，无 raw cmdline/client 信息；ASan/UBSan 通过。Intel 完整 live chunk state/timeout、GPU metadata/cache、CUDA 和 HTTP/WS 尚未迁移；未启用接口或实际 GPU，详见 SYSTEM_RESOURCES_PLAN。
+
 ### Diagnostic command test-only PID ownership 审查修复
 - 对照 approved downloader `waitid(P_PID,WEXITED|WNOHANG|WNOWAIT)` ownership。区分 running/exact exited/ECHILD 或错误 identity，pid<=1 拒绝，cleanup 前二次确认，不可确认则不发任何 signal、返回 unavailable；保留 sole waiter 条件。私有 PID namespace 实际 external reap hook 模拟首次 observation/最终 cleanup/ECHILD、mismatched si_pid、pid1，所有无 signal trace，独立 sentinel 活存，旧 fake command/role/group/cancel 安全及 sanitizer 回归通过。仍 test-only，不接入真实服务。
 

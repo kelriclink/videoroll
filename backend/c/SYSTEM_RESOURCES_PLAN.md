@@ -168,3 +168,45 @@ remains alive. Existing fake command, role, cancellation, group/FD/env
 and namespace tests remain passing. ASan/UBSan/leak repeat omits only
 the interposition hook (loader order), which is mandatory in normal run.
 Still no live process path.
+
+## Third stage: pure GPU public projection (dormant)
+
+`system_resource_gpu_projection.c` implements only projection of supplied
+synthetic buffers, not device sampling. NVIDIA input caps 128KiB each,
+strict UTF-8, explicit lengths (embedded NUL preserved in data); GPU query
+missing/invalid gives whole null, valid empty GPU CSV gives empty devices,
+missing/bad process CSV gives empty processes. Original `nvidia_rows` exact
+8 columns, Unicode trim, u32 index, finite nonnegative numeric fields else
+null, name string (including empty). Process parser original first 64 lines
+counted even malformed, first comma split, u32 pid and u64 MiB; role-only
+classification from caller-provided synthetic specimens, no process reader
+or cmdline output. CSV numeric token capped at 127 bytes, conservative for
+malformed/oversized tokens; typical CLI decimals tested, not exhaustive f64
+decimal rounding parity. JSON output capped at 4MiB.
+
+Intel `pmu_engines` and original buffered stream inner loop: skip ASCII
+whitespace/open array/comma, parse exactly first two complete JSON values,
+discard initialization sample and later bytes, return only second sample
+engines. Input 512KiB cap, strict yyjson parsed prefix, original 127-container
+depth limit, scalar boundary check. Sort decoded engine names (Rust map
+order), duplicate-last root/engine/field keys, unit exactly '%' and finite
+numeric 0..100 busy; null if no valid engines. Never output per-client names,
+PID, raw report, or other fields. Original streaming runtime reads variable
+chunks; this helper is the **fully buffered prefix projection**, not a
+live stream state machine. Before activation distinguish incomplete prefix
+from complete second report without engines or malformed report, carry
+offset/seen across actual partial reads, verify chunk boundaries and total
+deadline/process reaping. Do not substitute polling until any successful
+engine sample, which would violate second-report semantics. GPU metadata/
+sysfs checks, cache, actual command runner trust, CUDA readiness and full
+HTTP/WS endpoint remain separate gates.
+
+`system_resource_gpu_differential.py` compiles exact original Rust
+`nvidia_rows`, process iteration/role expression (only host cmdline read
+replaced with synthetic PID map), `pmu_engines` and stream inner loop
+with an already buffered prefix, using existing serde_json rlib. 19 NVIDIA
+and 45 Intel exact public JSON projections including malformed/overflow/
+NUL/UTF-8/cap/64-line, Unicode order/duplicate keys/invalid busy/first-sample
+ignore/second-complete/trailing garbage/partial/depth/scalar boundaries.
+ASan/UBSan/leak passed, bounded test only. No actual GPU, user cmdline, DB,
+host command, server API or runtime activation; no production route count.
