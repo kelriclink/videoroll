@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 97 | 8 | 27 |
-| `subtitle_service` | 55 | 34 | 3 | 18 |
+| `subtitle_service` | 55 | 35 | 3 | 17 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **152** | **13** | **52** |
+| **合计** | **217** | **153** | **13** | **51** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -378,10 +378,15 @@
 - C 精确默认及白名单 DTO、原 opaque JSON 保留、formats 顺序及重复值语义、无效 codec/ASR/provider fallback、YouTube 旧 bool/mode 优先级、字体和 CRF clamp、codec preset 规则（严格 i32 十进制/超界/前导零）、platforms Unicode trim/ASCII lowercase 稳定去重、配音旧前缀兼容及 28 Unicode 字符规则、错误类型 bool false；无额外 DB 写或 provider 解析。
 - `subtitle_auto_profile_differential.py` 实际 Rust/C 隔离 PG18 两入口 41 个 cases status/json 对比、auth/DB 未改变。Debug -j1 通过。既有 4MiB 请求/响应边界、极端 JSON/Unicode 及 PUT 未验收，inventory_only。
 
+### 本次迁移记录：自定义字幕模型 Provider DELETE
+- 对照 Rust `subtitle_provider_write_v1.rs::{delete,remove,writable,lock_and_read,protect_default,persist,error_response}`、原 `browser_gateway_v1.rs::{decode_path,valid_provider,legacy_allowed}`、`legacy_service_v1.rs::Boundary/guard` 与 `parity.rs::V1_ADAPTERS`、Python/Rust 原删除比较、UI `src/web/src/api/translate.ts::removeModelProvider`。仅配置 DELETE，不联系模型、不解密现有 credential。复用同一 locked provider_save flow 之独立 deleting branch；无 JSON extractor（原忽略 body）、gate 409、legacy/index builtin422、missing422、global model dangling conflict409；删除所有完全相同 ID，保留其余 raw rows（含 malformed opaque/Fernet）及顺序，原顶层仅 providers，原 profile→catalog advisory order + FOR UPDATE / version+1。Browser ID 限制与 standalone 原任意 string ID（DELETE 不施加 PUT 128-byte 限制）严格分离；encoded NUL/拒绝 path 未写入。DELETE不触发 GET safe projection。
+- Rust `parity.rs` 明确原 standalone DELETE allow-listed，真实 Rust HMAC 请求证实；C inventory 此单路由 adapter false 属 generator regex 未识别 multiline tuple 内 trailing comma，现只校正该路由 canonical JSON 与生成 C 的 flag=true，不扩大其他原未实现内部路由。后续应单独审计 generator trailing-comma bug。Bounded shared DB lane，原 lock_timeout250ms/statement_timeout1s（正常 SQL），held profile advisory时 DELETE500~0.264s，health~1ms，无落盘。
+- `subtitle_provider_delete_differential.py` actual disposable PG18 Rust/C 20 enabled+4 disabled 双入口 exact response/raw row/version，opaque survivors、same ID duplicate、long/Unicode/dot/case-sensitive standalone/browser split、no-body与 malformed body ignored、auth/raw NUL path。8 mixed same/disjoint concurrent delete pairs（same only one version increment）；3 mixed delete vs default-model selection races 原共享 advisory lock保证无 dangling profile。Shared POST/PUT regression 与 C -j1/217 audit；无 production。inventory_only。
+
 ### 本次迁移记录：字幕模型 Provider PUT（custom + Index builtin）
 - 对照 Rust `subtitle_provider_write_v1.rs::{update,save,normalize,models,lock_and_read,protect_default,persist,safe,error_response}`、`subtitle_builtin_provider_v1.rs::{required_model,positive_int,named_text,locked_translate,patch_index,update}`、原 `browser_gateway_v1.rs::{decode_path,valid_provider,legacy_allowed}`、原 app_settings schema/SQL、Python/Rust provider 更新及 builtin 测试、`src/web/src/api/translate.ts::saveModelProvider`。Custom 复用 create 验证；真实 URI ID 在 browser 僅1..128 ASCII alnum/_/-，不符404；standalone 原 UTF-8 ID<=128 bytes，未找到 ID 新增、legacy422，匹配重复 ID 时保留第一个既有 secret（null/omitted 原样保留含 Fernet、空清除、非空 dbplain:v1），移除所有旧同 ID row 后 append，保护全局默认 model，version+1；URI 只解码一次，raw NUL/malformed MIME 无写入，极端 LWS 路由/extractor差异仍 inventory_only。
 - Index builtin 另行保存 `subtitle.translate`：原 gate、完整 model normalization + EXACT one，timeout/temperature/max tokens/batch/context/Unicode texts fallback/truncate，忽略不适用 metadata/credential/max_retries；单独 `hashtext('subtitle.translate')` advisory lock + FOR UPDATE、INSERT v1/UPDATE 保留 version。原 post-commit catalog read 与 unrelated invalid provider errors 仍按 Rust 可在已写入后422。未使用任何真实 endpoint/secret 解密。共享 bounded queue DB lane、strict worker MIME、owned path ID/detail。250ms lock timeout 类资源保护仅覆盖本地 SQL；没有 hard network deadline。
-- `subtitle_provider_update_differential.py` 36 actual isolated PG18 Rust/C enabled +4 disabled 双入口逐项 exact DTO/DB/version，最初10 cases 通过后发现 browser/standalone ID 边界差异，修正并完成后续26 cases；8 cross-role/concurrent pairs 含 Rust/C混合 custom/builtin Index missing-row advisory lock，原 version/合并行为一致。旧 synthetic Fernet 未变。另 raw MIME/NUL path、held custom & Index advisory lock/health tests，shared POST regression 与 217 contract audit。无 DELETE/remote catalog/model invocation/production。
+- `subtitle_provider_update_differential.py` 36 actual isolated PG18 Rust/C enabled +4 disabled 双入口逐项 exact DTO/DB/version，最初10 cases 通过后发现 browser/standalone ID 边界差异，修正并完成后续26 cases；8 cross-role/concurrent pairs 含 Rust/C混合 custom/builtin Index missing-row advisory lock，原 version/合并行为一致。旧 synthetic Fernet 未变。另 raw MIME/NUL path、held custom & Index advisory lock/health tests，shared POST regression 与 217 contract audit。本阶段无 DELETE/remote catalog/model invocation/production；DELETE 后续独立实现。
 
 ### 本次迁移记录：自定义字幕模型 Provider POST
 - 逐项核对 Rust `subtitle_provider_write_v1.rs::{writable,normalize,url,models,token_budget,int_field,lock_and_read,protect_default,persist,safe,save,create,error_response}`、`subtitle_providers_v1.rs::{normalize_openai_url,public_models,catalog}`、原 `providers.rs` credential contract、原 Python/Rust provider 差分/fast and reasoning unit、app_settings schema、前端 `src/web/src/api/translate.ts::saveModelProvider`。仅 POST config create，本阶段不迁移 custom PUT/builtin update/delete/remote catalog；后续独立批次完成 PUT。无 model/network 调用。C 用 libcurl URL parser（只解析）与原 Unicode trim、模型数量/重复/JSON safe token/temperature/thinking/effort/format/fast/stream 验证、随机 UUIDv4、原 API key null/空→""、非空 `dbplain:v1:` envelope。保留已有 provider entire row（包括 opaque synthetic Fernet），不解密旧值、不回显 secrets；使用原 C safe projection。原写开关、422 bare detail vs 409 conflict、原保护全局默认模型。Rust 的 post-commit safe Unicode model ID 字节限制可返回422但已写入，及已有200 entries→201原特殊行为按实际差分保留；并不改变原 GET cap。

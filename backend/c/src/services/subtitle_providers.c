@@ -427,19 +427,19 @@ static yyjson_doc *parse_request(const char *body,size_t length,vr_error *e){
     if(vr_json_parse(body,length,CATALOG_MAX,&in,e)&&vr_json_write_canonical(in,CATALOG_MAX,&text,&n,e))result=yyjson_read(text,n,0);
     vr_json_document_free(in);vr_secret_compat_free(text,n);return result;
 }
-static int provider_save(vr_db_pool *db,const char *requested_id,const char *body,size_t length,char **response,const char **detail,vr_error *e){
+static int provider_save(vr_db_pool *db,const char *requested_id,bool deleting,const char *body,size_t length,char **response,const char **detail,vr_error *e){
     *response=NULL;*detail=NULL;int code=500;
-    yyjson_doc *input=parse_request(body,length,e),*old=NULL,*profile=NULL,*combined=NULL;
+    yyjson_doc *input=deleting?NULL:parse_request(body,length,e),*old=NULL,*profile=NULL,*combined=NULL;
     yyjson_mut_doc *d=NULL;vr_db_transaction *tx=NULL;vr_db_result *res=NULL;
     vr_json_document *new_public=NULL;json_buffer output={0};
     char *buffer=NULL,*new_text=NULL;size_t bytes=0,new_length=0;char id[37];
-    if(!input){code=400;*detail="invalid JSON body";goto done;}
+    if(!deleting&&!input){code=400;*detail="invalid JSON body";goto done;}
     const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_PROVIDER_WRITES");
     if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){code=409;*detail="conflict: V1 translation provider writes are not enabled";goto done;}
     const char *target_id=requested_id;
     if(requested_id){
-        if(!strcmp(requested_id,"legacy")||!strcmp(requested_id,"index_translate")){code=422;*detail="built-in providers require translation settings";goto done;}
-        if(!*requested_id||strlen(requested_id)>128U){code=422;*detail="invalid provider ID";goto done;}
+        if(!strcmp(requested_id,"legacy")||!strcmp(requested_id,"index_translate")){code=422;*detail=deleting?"built-in provider cannot be deleted":"built-in providers require translation settings";goto done;}
+        if(!deleting&&(!*requested_id||strlen(requested_id)>128U)){code=422;*detail="invalid provider ID";goto done;}
     }else{if(!random_id(id))goto done;target_id=id;}
     if(!vr_db_transaction_begin(db,&tx,e)||!vr_db_transaction_query(tx,
        "SELECT set_config('lock_timeout','250ms',true),set_config('statement_timeout','1s',true)",0,NULL,&res,e))goto done;
@@ -459,15 +459,16 @@ static int provider_save(vr_db_pool *db,const char *requested_id,const char *bod
     yyjson_mut_val *obj=yyjson_mut_obj(d),*array=yyjson_mut_arr(d);if(!obj||!array)goto done;
     yyjson_val *previous=NULL,*candidate;size_t at,total;
     yyjson_arr_foreach(rows,at,total,candidate)if(eqv(yyjson_obj_get(candidate,"id"),target_id)){previous=candidate;break;}
-    yyjson_mut_val *item=normalize_provider(d,yyjson_doc_get_root(input),target_id,previous,detail);
-    if(!item){if(*detail)code=422;goto done;}
+    if(deleting&&!previous){code=422;*detail="provider does not exist";goto done;}
+    yyjson_mut_val *item=deleting?NULL:normalize_provider(d,yyjson_doc_get_root(input),target_id,previous,detail);
+    if(!deleting&&!item){if(*detail)code=422;goto done;}
     size_t i,n;yyjson_val *row;
     yyjson_arr_foreach(rows,i,n,row){
         /* Replace every identical ID, keep first previous secret. */
         if(eqv(yyjson_obj_get(row,"id"),target_id))continue;
         yyjson_mut_val *copy=yyjson_val_mut_copy(d,row);if(!copy||!yyjson_mut_arr_append(array,copy))goto done;
     }
-    if(!yyjson_mut_arr_append(array,item)||!yyjson_mut_obj_add_val(d,obj,"providers",array))goto done;
+    if((!deleting&&!yyjson_mut_arr_append(array,item))||!yyjson_mut_obj_add_val(d,obj,"providers",array))goto done;
     yyjson_mut_doc_set_root(d,obj);
     if(!vr_db_transaction_query(tx,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'),'{}')::text",0,NULL,&res,e))goto done;
     size_t len;const char *p=vr_db_result_value(res,0,0,&len);if(!p||len>CATALOG_MAX)goto done;
@@ -483,6 +484,12 @@ static int provider_save(vr_db_pool *db,const char *requested_id,const char *bod
         1,(const char *const[]){buffer},&res,e))goto done;
     vr_db_result_free(res);res=NULL;
     bool committed=vr_db_transaction_commit(tx,e);tx=NULL;if(!committed)goto done;
+    if(deleting){
+        static const char deleted[]="{\"status\":\"deleted\"}";
+        *response=malloc(sizeof(deleted));
+        if(*response){memcpy(*response,deleted,sizeof(deleted));code=200;}
+        goto done;
+    }
     /* Original save commits before safe() projection. In particular the
      * public model byte limit can reject a stored Unicode ID post-commit. */
     new_text=yyjson_mut_val_write(item,0,&new_length);
@@ -503,7 +510,7 @@ done:
 }
 
 int vr_subtitle_provider_create(vr_db_pool *db,const char *body,size_t length,char **response,const char **detail,vr_error *e){
-    return provider_save(db,NULL,body,length,response,detail,e);
+    return provider_save(db,NULL,false,body,length,response,detail,e);
 }
 
 /* The original built-in Index provider saves subtitle.translate, not the
@@ -613,5 +620,10 @@ done:
 int vr_subtitle_provider_update(vr_db_pool *db,const char *provider_id,const char *body,size_t length,char **response,const char **detail,vr_error *e){
     if(!provider_id){*response=NULL;*detail="invalid provider ID";return 422;}
     if(!strcmp(provider_id,"index_translate"))return update_index(db,body,length,response,detail,e);
-    return provider_save(db,provider_id,body,length,response,detail,e);
+    return provider_save(db,provider_id,false,body,length,response,detail,e);
+}
+
+int vr_subtitle_provider_delete(vr_db_pool *db,const char *provider_id,char **response,const char **detail,vr_error *e){
+    if(!provider_id){*response=NULL;*detail="provider does not exist";return 422;}
+    return provider_save(db,provider_id,true,NULL,0,response,detail,e);
 }

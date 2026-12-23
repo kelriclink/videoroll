@@ -304,7 +304,7 @@ struct vr_http_queue_job {
     bool write,embedding,task_queue,translate_settings,auto_profile,provider_catalog;
     int64_t task_queue_limit;
     const char *storage_root;
-    bool provider_update;char provider_id[VR_HTTP_PATH_CAPACITY];
+    bool provider_update,provider_delete;char provider_id[VR_HTTP_PATH_CAPACITY];
     char *request;
     size_t length;
     int status;
@@ -333,7 +333,8 @@ static void *queue_job_run(void *argument) {
         if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
             vr_error error;
             if(job->provider_catalog){
-                job->status=job->provider_update?
+                job->status=job->provider_delete?
+                    vr_subtitle_provider_delete(job->database,job->provider_id,&job->response,&job->detail,&error):job->provider_update?
                     vr_subtitle_provider_update(job->database,job->provider_id,job->request,job->length,&job->response,&job->detail,&error):job->write?
                     vr_subtitle_provider_create(job->database,job->request,job->length,&job->response,&job->detail,&error):
                     vr_subtitle_provider_catalog(job->database,&job->response,&job->detail,&error);
@@ -2766,9 +2767,10 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     const bool translation=strcmp(handler,"put_translate_settings_view")==0||strcmp(handler,"get_translate_settings_view")==0;
     const bool auto_profile=strcmp(handler,"put_subtitle_auto_profile")==0||strcmp(handler,"get_subtitle_auto_profile")==0;
     const bool provider_update=strcmp(handler,"update_model_provider")==0;
-    const bool provider_catalog=provider_update||strcmp(handler,"get_model_providers")==0||strcmp(handler,"create_model_provider")==0;
+    const bool provider_delete=strcmp(handler,"remove_model_provider")==0;
+    const bool provider_catalog=provider_update||provider_delete||strcmp(handler,"get_model_providers")==0||strcmp(handler,"create_model_provider")==0;
     const char *provider_id=NULL;
-    if(provider_update){
+    if(provider_update||provider_delete){
         static const char marker[]="/subtitle/translate/model-providers/";
         const char *at=strstr(session->path,marker);
         if(!at)return queue_response(wsi,session,400U,"{\"detail\":\"invalid provider path\"}");
@@ -2804,7 +2806,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
     job->task_queue=task_queue;job->task_queue_limit=limit;job->storage_root=context->config->storage_root;
-    job->translate_settings=translation;job->auto_profile=auto_profile;job->provider_catalog=provider_catalog;job->provider_update=provider_update;
+    job->translate_settings=translation;job->auto_profile=auto_profile;job->provider_catalog=provider_catalog;job->provider_update=provider_update;job->provider_delete=provider_delete;
     if(provider_id)snprintf(job->provider_id,sizeof(job->provider_id),"%s",provider_id);
     job->worker_count=context->config->worker_count;
     if (write && session->request_body_length) {
@@ -2892,11 +2894,11 @@ static int subtitle_translate_settings_handler(struct lws *wsi,vr_http_session *
 
 static bool subtitle_provider_catalog_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
-        (strcmp(route->handler,"get_model_providers")==0||strcmp(route->handler,"create_model_provider")==0||strcmp(route->handler,"update_model_provider")==0);
+        (strcmp(route->handler,"get_model_providers")==0||strcmp(route->handler,"create_model_provider")==0||strcmp(route->handler,"update_model_provider")==0||strcmp(route->handler,"remove_model_provider")==0);
 }
 static int subtitle_provider_catalog_handler(struct lws *wsi,vr_http_session *session,
                                               const vr_http_context *context) {
-    return subtitle_broker_handler(wsi,session,context,strcmp(session->method,"PUT")==0?"update_model_provider":strcmp(session->method,"POST")==0?
+    return subtitle_broker_handler(wsi,session,context,strcmp(session->method,"DELETE")==0?"remove_model_provider":strcmp(session->method,"PUT")==0?"update_model_provider":strcmp(session->method,"POST")==0?
         "create_model_provider":"get_model_providers");
 }
 
