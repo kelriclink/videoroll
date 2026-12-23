@@ -1398,7 +1398,7 @@ int vr_task_youtube_metadata(vr_db_pool *database, const char *storage_root,
     if (!vr_db_query_params(database, asset_sql, 1,
             (const char *const[]){task_id}, &asset, error)) goto done;
     if (vr_db_result_rows(asset) == 0U) {
-        vr_error_set(error, VR_ERROR_NOT_FOUND, "YouTube metadata not fetched");
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "resource not found: YouTube metadata not fetched");
         status = 404;
         goto done;
     }
@@ -1490,7 +1490,7 @@ int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_
         " ELSE NULL END,"
         " 'speed_bytes_per_second',CASE WHEN (j.state='running' AND j.lease_until>now()) OR j.state='failed'"
         " THEN m.speed_bytes_per_second ELSE NULL END,"
-        " 'eta_seconds',CASE WHEN (j.state='running' AND j.lease_until>now()) OR j.state='failed'"
+        " 'eta_seconds',CASE WHEN j.state='succeeded' THEN 0 WHEN (j.state='running' AND j.lease_until>now()) OR j.state='failed'"
         " THEN m.eta_seconds ELSE NULL END,"
         " 'filename',CASE WHEN j.state='succeeded' AND a.storage_key IS NOT NULL"
         " THEN regexp_replace(a.storage_key,'^.*/','') ELSE NULL END,"

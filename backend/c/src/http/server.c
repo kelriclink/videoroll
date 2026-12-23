@@ -3528,7 +3528,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return stream_task_asset(wsi, session, context, path, tail);
     }
     if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "subtitle_jobs") == 0) {
+        strcmp(route->handler, "list_task_subtitle_jobs") == 0) {
         return list_task_subtitle_jobs(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
@@ -3536,7 +3536,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return list_task_playout_assets(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "converted") == 0) {
+        strcmp(route->handler, "list_converted_videos") == 0) {
         return list_converted_videos(wsi, session, context);
     }
     if (strcmp(session->method, "GET") == 0 &&
@@ -3544,7 +3544,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return list_task_dubbing_jobs(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "publish_jobs") == 0) {
+        strcmp(route->handler, "list_task_publish_jobs") == 0) {
         return list_task_publish_jobs(wsi, session, context, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
