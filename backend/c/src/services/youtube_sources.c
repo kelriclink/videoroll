@@ -1112,25 +1112,37 @@ static bool ensure_private_cookie_directory(const vr_config *config,
         vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "YouTube cookie directory path is too long");
         return false;
     }
-    if (lstat(path, &status) != 0) {
-        if (errno != ENOENT || (mkdir(path, 0700) != 0 && errno != EEXIST)) {
+    bool created_or_raced=false;
+    if (lstat(path,&status)!=0) {
+        int cause=errno;
+        if (cause!=ENOENT) {
             free(path);
-            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                         "unable to create secure YouTube cookie directory");
+            vr_error_set_io(error,VR_ERROR_INVALID_ARGUMENT,cause,
+                            "unable to inspect secure YouTube cookie directory");
             return false;
         }
-        if (lstat(path, &status) != 0) {
+        if (mkdir(path,0700)!=0 && errno!=EEXIST) {
+            cause=errno;
             free(path);
-            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                         "unable to inspect secure YouTube cookie directory");
+            vr_error_set_io(error,VR_ERROR_INVALID_ARGUMENT,cause,
+                            "unable to create secure YouTube cookie directory");
+            return false;
+        }
+        created_or_raced=true;
+        if (lstat(path,&status)!=0) {
+            cause=errno;
+            free(path);
+            vr_error_set_io(error,VR_ERROR_INVALID_ARGUMENT,cause,
+                            "unable to inspect secure YouTube cookie directory");
             return false;
         }
     }
-    if (!S_ISDIR(status.st_mode) || S_ISLNK(status.st_mode) ||
-        (status.st_mode & 077U) != 0U) {
+    const bool real_directory=S_ISDIR(status.st_mode) && !S_ISLNK(status.st_mode);
+    if (!real_directory || (status.st_mode&077U)!=0U) {
         free(path);
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                     "YouTube cookie directory must be private and must not be a symlink");
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,created_or_raced?"unsafe cookie directory":
+                     !real_directory?"cookie directory must not be a symlink":
+                                     "private cookie directory is not mode 0700");
         return false;
     }
     *directory = path;
@@ -1146,6 +1158,7 @@ static bool write_temporary_cookie_file(const vr_config *config,
     int descriptor = -1;
     size_t written = 0U;
     bool succeeded = false;
+    bool owns_file = false;
     *path = NULL;
     if (!ensure_private_cookie_directory(config, &directory, error)) return false;
     directory_length = strlen(directory);
@@ -1160,10 +1173,19 @@ static bool write_temporary_cookie_file(const vr_config *config,
     }
     (void)snprintf(template, directory_length + sizeof("/yt-source-XXXXXX"),
                    "%s/yt-source-XXXXXX", directory);
-    descriptor = mkstemp(template);
-    if (descriptor < 0 || fchmod(descriptor, 0600) != 0) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                     "unable to create secure YouTube cookie file");
+    /* mkostemp creates an exclusive owner-only file and atomically sets
+     * close-on-exec: a simultaneous child must not inherit the cookie fd.
+     * On failure the modified template does not establish file ownership. */
+    descriptor=mkostemp(template,O_CLOEXEC);
+    if (descriptor<0) {
+        vr_error_set_io(error,VR_ERROR_INVALID_ARGUMENT,errno,
+                        "unable to create secure YouTube cookie file");
+        goto done;
+    }
+    owns_file=true;
+    if (fchmod(descriptor,0600)!=0) {
+        vr_error_set_io(error,VR_ERROR_INVALID_ARGUMENT,errno,
+                        "unable to create secure YouTube cookie file");
         goto done;
     }
     while (written < cookies_length) {
@@ -1171,17 +1193,20 @@ static bool write_temporary_cookie_file(const vr_config *config,
         if (amount > 0) written += (size_t)amount;
         else if (amount < 0 && errno == EINTR) continue;
         else {
-            vr_error_set(error, VR_ERROR_INTERNAL, "unable to write temporary YouTube cookie file");
+            if (amount<0) vr_error_set_io(error,VR_ERROR_INTERNAL,errno,
+                                         "unable to write temporary YouTube cookie file");
+            else vr_error_set(error,VR_ERROR_INTERNAL,"unable to write temporary YouTube cookie file");
             goto done;
         }
     }
-    if (fsync(descriptor) != 0) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "unable to sync temporary YouTube cookie file");
+    if (fsync(descriptor)!=0) {
+        vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"unable to sync temporary YouTube cookie file");
         goto done;
     }
-    if (close(descriptor) != 0) {
-        descriptor = -1;
-        vr_error_set(error, VR_ERROR_INTERNAL, "unable to close temporary YouTube cookie file");
+    if (close(descriptor)!=0) {
+        const int cause=errno;
+        descriptor=-1; /* Linux close may already have released this fd. */
+        vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"unable to close temporary YouTube cookie file");
         goto done;
     }
     descriptor = -1;
@@ -1191,7 +1216,7 @@ static bool write_temporary_cookie_file(const vr_config *config,
 done:
     if (descriptor >= 0) close(descriptor);
     if (template != NULL) {
-        (void)unlink(template);
+        if (owns_file) (void)unlink(template);
         free(template);
     }
     free(directory);
