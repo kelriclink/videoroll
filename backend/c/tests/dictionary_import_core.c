@@ -26,8 +26,9 @@ static int stream_main(char **argv){
     if(context.fd<0)return 2;
     off_t offset=lseek(context.fd,3,SEEK_SET);
     uint64_t emitted=0;vr_error e;
-    bool okay=vr_dictionary_import_stream_lines_fd(context.fd,argv[2],argv[3],argv[4],argv[5],
-                                  stream_emit,&context,&context.cancel,&emitted,&e);
+    bool delimited=strcmp(argv[1],"stream-delimited")==0;
+    bool okay=delimited?vr_dictionary_import_stream_delimited_fd(context.fd,argv[2],argv[3],argv[4],argv[5],stream_emit,&context,&context.cancel,&emitted,&e):
+        vr_dictionary_import_stream_lines_fd(context.fd,argv[2],argv[3],argv[4],argv[5],stream_emit,&context,&context.cancel,&emitted,&e);
     if(emitted!=context.received||(offset>=0&&lseek(context.fd,0,SEEK_CUR)!=offset)){
         close(context.fd);return 2;
     }
@@ -37,7 +38,7 @@ static int stream_main(char **argv){
     return 0;
 }
 int main(int argc,char **argv) {
-    if(argc==8&&strcmp(argv[1],"stream")==0)return stream_main(argv);
+    if(argc==8&&(strcmp(argv[1],"stream")==0||strcmp(argv[1],"stream-delimited")==0))return stream_main(argv);
     bool config=argc==3&&strcmp(argv[1],"config")==0;
     bool persist=argc==7&&strcmp(argv[1],"persist")==0;
     if (!config&&!persist&&argc!=5) return 2;

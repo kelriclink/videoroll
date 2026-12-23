@@ -43,4 +43,11 @@ typedef bool (*vr_dictionary_draft_visitor)(const char *json,size_t length,void 
 bool vr_dictionary_import_stream_lines_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
                          const char *domain,vr_dictionary_draft_visitor visitor,void *context,
                          const atomic_bool *cancelled,uint64_t *emitted,vr_error *error);
+/* Dormant streaming counterpart for delimited records, same fd/callback
+ * ownership and atomic caller rollback requirement. 4MiB raw record cap
+ * (including embedded newlines) and 4096-column budget, no total row cap. */
+#define VR_DICTIONARY_STREAM_RECORD_MAX (4U*1024U*1024U)
+bool vr_dictionary_import_stream_delimited_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
+                         const char *domain,vr_dictionary_draft_visitor visitor,void *context,
+                         const atomic_bool *cancelled,uint64_t *emitted,vr_error *error);
 #endif

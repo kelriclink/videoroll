@@ -28,7 +28,7 @@ typedef struct {char *text,*lower;size_t n,lower_n;} compact_item;
 typedef struct {compact_item items[COMPACT_MAX];size_t count,limit;UCaseMap *cm;bool failed;} compact_list;
 typedef struct {
     yyjson_mut_doc *doc;yyjson_mut_val *array;
-    size_t count,charged,jsonl_max_bytes;UCaseMap *cm;locale_t numeric_locale;
+    size_t count,charged,jsonl_max_bytes,csv_json_max_bytes;UCaseMap *cm;locale_t numeric_locale;
     piece source,target,domain;
     vr_error *error;
 } parser;
@@ -126,6 +126,12 @@ static bool tag_visit(const vr_json_document *doc,vr_json_value value,size_t ind
     if (!array_string(s->p,s->arr,text)) {s->failed=true;return false;}
     return true;
 }
+static bool parser_output(parser *p){
+    if(p->doc)return p->array!=NULL;
+    p->doc=yyjson_mut_doc_new(NULL);p->array=p->doc?yyjson_mut_arr(p->doc):NULL;
+    if(!p->array)return false;
+    yyjson_mut_doc_set_root(p->doc,p->array);return true;
+}
 static bool draft(parser *p,piece term,piece source,piece target,piece definition,
                   const compact_list *translations,bool cedict,piece traditional,piece pinyin,
                   const vr_json_document *doc,vr_json_value tags) {
@@ -133,11 +139,7 @@ static bool draft(parser *p,piece term,piece source,piece target,piece definitio
         vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary parser exceeds draft limit");return false;
     }
     if (!charge(p,512U)) return false;
-    if(!p->doc){ /* dormant streaming line consumer only allocates on emission */
-        p->doc=yyjson_mut_doc_new(NULL);p->array=p->doc?yyjson_mut_arr(p->doc):NULL;
-        if(!p->array)return false;
-        yyjson_mut_doc_set_root(p->doc,p->array);
-    }
+    if(!parser_output(p))return false;
     yyjson_mut_val *row=yyjson_mut_obj(p->doc);
     if (row==NULL || !add_string(p,row,"term",term) || !add_string(p,row,"source_lang",source) ||
         !add_string(p,row,"target_lang",target) || !add_string(p,row,"definition",definition) ||
@@ -317,18 +319,66 @@ static bool csv_append(parser *p,csv_record *r,piece v) {
     while(value.n>=3U&&memcmp(value.s,"\xef\xbb\xbf",3)==0){value.s+=3;value.n-=3;}
     r->fields[r->n++]=(csv_field){value,s};return true;
 }
+
+/* One byte reader shared by bounded memory API and dormant regular-fd
+ * streaming. Refill preserves CSV's state across any chunk boundary. */
+#define CSV_CHUNK (64U*1024U)
+typedef struct {
+    const unsigned char *data;size_t available,at,record_limit;
+    int fd;off_t offset,size;unsigned char *chunk;
+    const atomic_bool *cancelled;vr_error *error;bool failed;
+} csv_input;
+static bool stream_cancelled(const atomic_bool *cancelled,vr_error *error);
+static bool stream_flush(parser *p,bool okay,vr_dictionary_draft_visitor visitor,
+                         void *context,uint64_t *emitted,const atomic_bool *cancelled);
+static bool csv_fill(csv_input *in){
+    if(in->at<in->available)return true;
+    if(in->fd<0||in->offset>=in->size)return false;
+    off_t remaining=in->size-in->offset;
+    size_t want=remaining<(off_t)CSV_CHUNK?(size_t)remaining:CSV_CHUNK,used=0;
+    /* Exact refill of expected bytes makes initial BOM detection stable even
+     * on short pread. A truncate/change is failure, never an artificial EOF. */
+    while(used<want){
+        if(stream_cancelled(in->cancelled,in->error)){in->failed=true;return false;}
+        ssize_t got=pread(in->fd,in->chunk+used,want-used,in->offset+(off_t)used);
+        if(got<0&&errno==EINTR)continue;
+        if(got<=0){
+            vr_error_set(in->error,VR_ERROR_UNAVAILABLE,"dictionary archive changed or read failed");
+            in->failed=true;return false;
+        }
+        used+=(size_t)got;
+    }
+    in->offset+=(off_t)used;in->data=in->chunk;in->available=used;in->at=0;return true;
+}
+static int csv_peek(csv_input *in){
+    if(!csv_fill(in))return in->failed?-2:-1;
+    return in->data[in->at];
+}
+static bool csv_start(csv_input *in){
+    if(csv_fill(in)&&in->available-in->at>=3U&&memcmp(in->data+in->at,"\xef\xbb\xbf",3U)==0)
+        in->at+=3U;
+    return !in->failed;
+}
 /* csv-core default CRLF terminator, flexible records, no comments, no trim:
  * quote only at field start, doubled quotes in quoted field, permissive
  * trailing bytes after closing quote. Blank records are ignored. */
-static bool csv_next(parser *p,const unsigned char *b,size_t len,size_t *at,
-                     unsigned char delim,char *buffer,csv_record *r) {
+static bool csv_next(parser *p,csv_input *in,unsigned char delim,char *buffer,csv_record *r){
     csv_clear(r);
-    while(*at<len&&(b[*at]=='\r'||b[*at]=='\n'))++*at;
-    if(*at==len)return true;
-    size_t n=0;enum {START,FIELD,QUOTED,QUOTE_END} state=START;
-    for(;;) {
-        if(*at==len)return csv_append(p,r,(piece){buffer,n});
-        unsigned char ch=b[(*at)++];
+    if(stream_cancelled(in->cancelled,in->error))return false;
+    int next=csv_peek(in);
+    while(next=='\r'||next=='\n'){++in->at;next=csv_peek(in);}
+    if(next==-2)return false;
+    if(next==-1)return true;
+    size_t n=0,record_n=0;enum {START,FIELD,QUOTED,QUOTE_END} state=START;
+    for(;;){
+        next=csv_peek(in);
+        if(next==-2)return false;
+        if(next==-1)return csv_append(p,r,(piece){buffer,n});
+        if(record_n==in->record_limit){
+            vr_error_set(p->error,VR_ERROR_INVALID_ARGUMENT,"dictionary delimited record exceeds 4 MiB bounded streaming limit");return false;
+        }
+        ++record_n;
+        unsigned char ch=(unsigned char)next;++in->at;
         if(state==QUOTED){if(ch=='"')state=QUOTE_END;else buffer[n++]=(char)ch;continue;}
         if(state==QUOTE_END&&ch=='"'){state=QUOTED;buffer[n++]='"';continue;}
         if(state==START&&ch=='"'){state=QUOTED;continue;}
@@ -340,6 +390,7 @@ static bool csv_next(parser *p,const unsigned char *b,size_t len,size_t *at,
         buffer[n++]=(char)ch;state=FIELD;
     }
 }
+
 static const char *const term_keys[]={"term","word","headword","source","source_term","source text","source_text","expression","simplified","traditional","kanji",NULL};
 static const char *const trans_keys[]={"translation","translations","target","target_term","target text","target_text","zh","chinese","meaning_zh",NULL};
 static const char *const def_keys[]={"definition","definitions","meaning","gloss","glosses","content","description",NULL};
@@ -372,12 +423,12 @@ static bool split_visit(const vr_json_document *doc,vr_json_value v,size_t index
     if(!compact_push(list,as_text(doc,v))){list->failed=true;return false;}
     return list->count<list->limit;
 }
-static bool split_items(piece input,compact_list *list) {
+static bool split_items(piece input,compact_list *list,size_t json_limit) {
     input=trim(input);
     if(!input.n)return true;
     if(input.s[0]=='['&&jsonl_depth_ok(input)) {
         vr_json_document *doc=NULL;vr_error e;
-        if(vr_json_parse(input.s,input.n,VR_DICTIONARY_CORE_FILE_MAX,&doc,&e)){
+        if(vr_json_parse(input.s,input.n,json_limit?json_limit:VR_DICTIONARY_CORE_FILE_MAX,&doc,&e)){
             vr_json_value root=vr_json_root_value(doc);
             if(vr_json_value_is_array(doc,root)){
                 (void)vr_json_array_visit(doc,root,split_visit,list);
@@ -429,17 +480,17 @@ static bool compact_array(parser *p,yyjson_mut_val *row,const char *key,const co
 static bool csv_emit(parser *p,piece term,piece translation,piece definition,piece source,piece target,
                      piece domain,piece pos,piece tags,piece aliases,csv_pair *pairs,size_t n,bool header) {
     compact_list trans={.cm=p->cm,.limit=24},taglist={.cm=p->cm,.limit=24},aliaslist={.cm=p->cm,.limit=24};
-    bool okay=split_items(translation,&trans);
+    bool okay=split_items(translation,&trans,p->csv_json_max_bytes);
     if(okay&&header&&!trans.count){
         size_t lower_n;char *lc=lower(p->cm,p->target,&lower_n);
-        if(!lc)okay=false;else if(lower_n>=2&&memcmp(lc,"en",2)==0)okay=split_items(definition,&trans);
+        if(!lc)okay=false;else if(lower_n>=2&&memcmp(lc,"en",2)==0)okay=split_items(definition,&trans,p->csv_json_max_bytes);
         free(lc);
     }
     if(!okay||!term.n||!trans.count)goto done;
     if(p->count>=VR_DICTIONARY_CORE_DRAFT_MAX){
         vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary parser exceeds draft limit");okay=false;goto done;
     }
-    if(!split_items(tags,&taglist)||!split_items(aliases,&aliaslist)||!charge(p,512)){okay=false;goto done;}
+    if(!split_items(tags,&taglist,p->csv_json_max_bytes)||!split_items(aliases,&aliaslist,p->csv_json_max_bytes)||!charge(p,512)||!parser_output(p)){okay=false;goto done;}
     double quality=header?0.55:0.6;
     if(header){
         if(positive_number(p->numeric_locale,csv_get(pairs,n,(const char*const[]){"collins",NULL},true)))quality+=.12;
@@ -469,13 +520,13 @@ static bool csv_emit(parser *p,piece term,piece translation,piece definition,pie
 done:
     compact_free(&trans);compact_free(&taglist);compact_free(&aliaslist);return okay;
 }
-static bool delimited(parser *p,const unsigned char *bytes,size_t len,unsigned char delim){
+static bool delimited_reader(parser *p,csv_input *in,unsigned char delim,
+                             vr_dictionary_draft_visitor visitor,void *context,uint64_t *emitted){
     csv_record *row=calloc(1,sizeof(*row)),*header=calloc(1,sizeof(*header));
     csv_pair *pairs=calloc(CSV_COLUMNS_MAX,sizeof(*pairs));
-    char *buffer=malloc(len+1);bool okay=false;
+    char *buffer=malloc(in->record_limit+1U);bool okay=false;
     if(!row||!header||!pairs||!buffer)goto done;
-    size_t at=(len>=3&&memcmp(bytes,"\xef\xbb\xbf",3)==0)?3:0;
-    if(!csv_next(p,bytes,len,&at,delim,buffer,row))goto done;
+    if(!csv_start(in)||!csv_next(p,in,delim,buffer,row))goto done;
     bool term=false,trans=false;
     for(size_t i=0;i<row->n;++i){
         piece v=trim(row->fields[i].value);size_t n;char *s=lower(p->cm,v,&n);if(!s)goto done;
@@ -484,7 +535,7 @@ static bool delimited(parser *p,const unsigned char *bytes,size_t len,unsigned c
         trans|=keys_has((piece){s,n},trans_keys)||keys_has((piece){s,n},def_keys);
     }
     bool has_header=term&&trans;
-    if(has_header&&!csv_next(p,bytes,len,&at,delim,buffer,row))goto done;
+    if(has_header&&!csv_next(p,in,delim,buffer,row))goto done;
     while(row->n){
         if(has_header){
             size_t n=row->n<header->n?row->n:header->n;
@@ -506,13 +557,18 @@ static bool delimited(parser *p,const unsigned char *bytes,size_t len,unsigned c
                 pairs,unique,true))goto done;
         }else if(row->n>=2&&!csv_emit(p,trim(row->fields[0].value),row->fields[1].value,literal(""),
               p->source,p->target.n?p->target:literal("zh"),p->domain,literal(""),literal(""),literal(""),NULL,0,false))goto done;
-        if(!csv_next(p,bytes,len,&at,delim,buffer,row))goto done;
+        if(visitor&&!stream_flush(p,true,visitor,context,emitted,in->cancelled))goto done;
+        if(!csv_next(p,in,delim,buffer,row))goto done;
     }
     okay=true;
 done:
     if(row)csv_clear(row);
     if(header)csv_clear(header);
     free(row);free(header);free(pairs);free(buffer);return okay;
+}
+static bool delimited(parser *p,const unsigned char *bytes,size_t len,unsigned char delim){
+    csv_input in={.data=bytes,.available=len,.record_limit=len,.fd=-1,.error=p->error};
+    return delimited_reader(p,&in,delim,NULL,NULL,NULL);
 }
 
 
@@ -1373,11 +1429,10 @@ static bool stream_cancelled(const atomic_bool *cancelled,vr_error *error){
     }
     return false;
 }
-static bool stream_line(parser *p,piece line,bool cedict,vr_dictionary_draft_visitor visitor,
-                        void *context,uint64_t *emitted,const atomic_bool *cancelled){
-    if(stream_cancelled(cancelled,p->error))return false;
-    bool okay=cedict?cedict_line(p,line):jsonl_line(p,line);
-    if(okay&&p->count>1U){vr_error_set(p->error,VR_ERROR_INTERNAL,"dictionary streaming line emitted multiple drafts");okay=false;}
+static bool stream_flush(parser *p,bool okay,vr_dictionary_draft_visitor visitor,
+                         void *context,uint64_t *emitted,const atomic_bool *cancelled){
+    if(okay&&stream_cancelled(cancelled,p->error))okay=false;
+    if(okay&&p->count>1U){vr_error_set(p->error,VR_ERROR_INTERNAL,"dictionary streaming record emitted multiple drafts");okay=false;}
     if(okay&&p->count){
         yyjson_mut_val *row=yyjson_mut_arr_get(p->array,0U);size_t length=0;
         char *json=row?yyjson_mut_val_write(row,0U,&length):NULL;
@@ -1394,10 +1449,36 @@ static bool stream_line(parser *p,piece line,bool cedict,vr_dictionary_draft_vis
     yyjson_mut_doc_free(p->doc);p->doc=NULL;p->array=NULL;p->count=0;p->charged=0;
     return okay;
 }
+static bool stream_line(parser *p,piece line,bool cedict,vr_dictionary_draft_visitor visitor,
+                        void *context,uint64_t *emitted,const atomic_bool *cancelled){
+    if(stream_cancelled(cancelled,p->error))return false;
+    return stream_flush(p,cedict?cedict_line(p,line):jsonl_line(p,line),visitor,context,emitted,cancelled);
+}
 static bool stream_identity(const struct stat *a,const struct stat *b){
     return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_size==b->st_size&&
         a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
         a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+static bool stream_ready(parser *p,int fd,struct stat *before,const atomic_bool *cancelled){
+    if(p->source.n>CORE_FORM_MAX||p->target.n>CORE_FORM_MAX||p->domain.n>CORE_FORM_MAX||
+       !utf8(p->source)||!utf8(p->target)||!utf8(p->domain)){
+        vr_error_set(p->error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream defaults exceed bound");return false;
+    }
+    if(fstat(fd,before)!=0||!S_ISREG(before->st_mode)||before->st_size<0){
+        vr_error_set(p->error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream requires regular archive fd");return false;
+    }
+    if((uint64_t)before->st_size>VR_DICTIONARY_STREAM_FILE_MAX){
+        vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary upload exceeds 512 MiB");return false;
+    }
+    return !stream_cancelled(cancelled,p->error);
+}
+static bool stream_finish(int fd,const struct stat *before,const atomic_bool *cancelled,vr_error *error){
+    if(stream_cancelled(cancelled,error))return false;
+    struct stat after;
+    if(fstat(fd,&after)!=0||!stream_identity(before,&after)){
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary archive changed during parsing");return false;
+    }
+    return true;
 }
 bool vr_dictionary_import_stream_lines_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
                          const char *domain,vr_dictionary_draft_visitor visitor,void *context,
@@ -1412,18 +1493,8 @@ bool vr_dictionary_import_stream_lines_fd(int fd,const char *format,const char *
     }
     parser p={.source=literal(source_lang),.target=literal(target_lang),.domain=literal(domain),
               .error=error,.jsonl_max_bytes=VR_DICTIONARY_STREAM_LINE_MAX};
-    if(p.source.n>CORE_FORM_MAX||p.target.n>CORE_FORM_MAX||p.domain.n>CORE_FORM_MAX||
-       !utf8(p.source)||!utf8(p.target)||!utf8(p.domain)){
-        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream defaults exceed bound");return false;
-    }
-    struct stat before,after;
-    if(fstat(fd,&before)!=0||!S_ISREG(before.st_mode)||before.st_size<0){
-        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream requires regular archive fd");return false;
-    }
-    if((uint64_t)before.st_size>VR_DICTIONARY_STREAM_FILE_MAX){
-        vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary upload exceeds 512 MiB");return false;
-    }
-    if(stream_cancelled(cancelled,error))return false;
+    struct stat before;
+    if(!stream_ready(&p,fd,&before,cancelled))return false;
     UErrorCode e=U_ZERO_ERROR;p.cm=ucasemap_open("",0,&e);
     char *line=malloc(VR_DICTIONARY_STREAM_LINE_MAX);
     unsigned char *chunk=malloc(64U*1024U);
@@ -1454,14 +1525,42 @@ bool vr_dictionary_import_stream_lines_fd(int fd,const char *format,const char *
         }
     }
     if(line_n&&!stream_line(&p,(piece){line,line_n},cedict,visitor,context,emitted,cancelled))goto done;
-    if(stream_cancelled(cancelled,error))goto done;
-    if(fstat(fd,&after)!=0||!stream_identity(&before,&after)){
-        vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary archive changed during parsing");goto done;
-    }
-    okay=true;
+    okay=stream_finish(fd,&before,cancelled,error);
 done:
     yyjson_mut_doc_free(p.doc);if(p.cm)ucasemap_close(p.cm);
     free(line);free(chunk);
+    if(!okay&&error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary streaming allocation failed");
+    return okay;
+}
+
+
+bool vr_dictionary_import_stream_delimited_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
+                         const char *domain,vr_dictionary_draft_visitor visitor,void *context,
+                         const atomic_bool *cancelled,uint64_t *emitted,vr_error *error){
+    vr_error_clear(error);if(emitted)*emitted=0;
+    if(fd<0||!format||!source_lang||!target_lang||!domain||!visitor||!emitted){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid dictionary stream arguments");return false;
+    }
+    bool csv=strcmp(format,"csv")==0||strcmp(format,"ecdict")==0;
+    bool tsv=strcmp(format,"tsv")==0||strcmp(format,"tab")==0;
+    if(!csv&&!tsv){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unsupported dictionary streaming format");return false;
+    }
+    parser p={.source=literal(source_lang),.target=literal(target_lang),.domain=literal(domain),
+              .error=error,.csv_json_max_bytes=3U*VR_DICTIONARY_STREAM_RECORD_MAX};
+    struct stat before;
+    if(!stream_ready(&p,fd,&before,cancelled))return false;
+    UErrorCode e=U_ZERO_ERROR;p.cm=ucasemap_open("",0,&e);p.numeric_locale=newlocale(LC_NUMERIC_MASK,"C",(locale_t)0);
+    unsigned char *chunk=malloc(CSV_CHUNK);bool okay=false;
+    if(!p.cm||U_FAILURE(e)||!p.numeric_locale||!chunk)goto done;
+    csv_input input={.fd=fd,.size=before.st_size,.chunk=chunk,.record_limit=VR_DICTIONARY_STREAM_RECORD_MAX,
+                     .cancelled=cancelled,.error=error};
+    if(!delimited_reader(&p,&input,csv?',':'\t',visitor,context,emitted))goto done;
+    okay=stream_finish(fd,&before,cancelled,error);
+done:
+    yyjson_mut_doc_free(p.doc);if(p.cm)ucasemap_close(p.cm);
+    if(p.numeric_locale)freelocale(p.numeric_locale);
+    free(chunk);
     if(!okay&&error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary streaming allocation failed");
     return okay;
 }
