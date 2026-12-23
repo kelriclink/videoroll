@@ -27,6 +27,7 @@
 #include "videoroll/subtitle_dictionary.h"
 #include "videoroll/subtitle_knowledge.h"
 #include "videoroll/subtitle_providers.h"
+#include "videoroll/subtitle_translate_settings.h"
 #include "videoroll/subtitle_agents.h"
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
@@ -2424,6 +2425,19 @@ static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
     return result;
 }
 
+static bool subtitle_translate_settings_route(const vr_route_contract *route) {
+    return strcmp(route->service,"subtitle_service")==0 &&
+        strcmp(route->handler,"get_translate_settings_view")==0;
+}
+static int subtitle_translate_settings_handler(struct lws *wsi,vr_http_session *session,
+                                                const vr_http_context *context) {
+    char *payload=NULL;const char *detail=NULL;vr_error error;
+    int status=vr_subtitle_translate_settings_read(context->database,&payload,&detail,&error);
+    if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
+    int result=queue_response(wsi,session,200,payload);
+    free(payload);return result;
+}
+
 static bool subtitle_provider_catalog_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
         strcmp(route->handler,"get_model_providers")==0;
@@ -4128,6 +4142,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"Not Found\"}");
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
+        if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
         if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
         if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
@@ -4331,6 +4346,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
     }
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
+    if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
     if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);

@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 87 | 6 | 39 |
-| `subtitle_service` | 55 | 15 | 1 | 39 |
+| `subtitle_service` | 55 | 16 | 1 | 38 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 0 | 2 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **119** | **7** | **91** |
+| **合计** | **217** | **120** | **7** | **90** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -62,6 +62,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕翻译高级设置读取
+- 编码前逐项核对 Rust `subtitle_translate_settings_v1.rs::{defaults,present,pick,n,i,b,csv,view,selected_view,read,router}`、`translate_defaults_v1.json`、`providers.rs::{read_catalog,selected_model}`、`subtitle_providers_v1.rs::normalize_openai_url`、`settings.rs::effective`、`legacy_contracts.rs::service_router`、`legacy_service_v1.rs::Boundary/guard`、`browser_gateway_v1.rs`、原 app_settings schema、`python_rust_subtitle_render_diff.py` 与 Rust unit normalizes、`src/web/src/api/translate.ts`/SettingsReviewPage。仅 GET；不迁移 PUT、密钥解密或 provider 调用。
+- C 保留 Rust 65 项默认、原 null/empty/zero/wrong type fallback（包括 opaque JSON select fields）、Unicode CSV whitespace/dedup/20x80 字符限制、language/time/safesearch/pageno、embedding URL/timeout 优先级，嵌套 credential 只返回存在与否；退休 OpenAI fields 只从原全局 auto_profile 所选 custom provider/model 投影，未选/找不到使用默认，第一条匹配与缺字段 null、200 provider catalog 限制。单 SQL 读取三份原配置，不变更 version/updated_at；Rust 多语句可能有并发快照差异。4MiB adapter cap、极端类型/Unicode 版本及整个契约仍未验收，inventory_only。
+- `subtitle_translate_settings_differential.py` 实际隔离 PG18 Rust/C 随机 API/standalone 双入口 19 个 cases（65 字段默认与 Rust 原 JSON 对照、所有主要字段值/类型、Unicode CSV、selected custom/provider missing/duplicate、retired key redaction、HMAC/auth、无写入）；Debug -j1 通过。
 
 ### 本次迁移记录：字幕 Agent 历史读接口
 - 编码前逐项核对 Rust `subtitle_remaining_v1.rs::{AgentQuery,agent_runs,agent_run,agent_row,hydrate_empty_steps,router}`、`legacy_contracts.rs::service_router`、`legacy_service_v1.rs::Boundary/guard`、`error.rs`、原 `20261123000034_original_agent_history.sql`、`subtitle_remaining_v1_focused.py` 及 AgentMonitorPanel 前端调用，包括 summary 分页/分组、详情。仅原合同中两条 runs 路由，非原清单的 agents/videos 不在本次范围。
