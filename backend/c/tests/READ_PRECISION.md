@@ -452,3 +452,30 @@ with a verified private backend boundary that cannot be accessed by
 untrusted clients (not merely relying on optional proxy headers). The
 direct raw-path acceptance gate remains failing for a standalone LWS
 backend; no production configuration changed in this experiment.
+## Legacy render device catchall: once-decoded advertised identity
+
+Original Rust render_management_control_v1.rs::device_update uses a
+Path<(Uuid,String)> catchall, exact advertised resource/capability device
+identity, ≤256 UTF-8 bytes, locked row and disabled-device label set. The
+frontend renderManagement.ts calls encodeURIComponent(deviceId). Real
+Windows hardware discovery emits software:cpu, qsv:intel and nvidia:<uuid>.
+On current verified 5429b916, paired real APIs demonstrated encoded
+qsv%253Aintel should disable the literal advertised qsv%3Aintel but C disabled
+qsv:intel instead. Similarly literal %2F selected slash identity, and lone
+percent and Unicode/percent valid identifiers were rejected. LWS already
+percent-decodes before route handling; C device_path_from_path decoded again.
+Replace that duplicate decoder with existing ICU UTF-8 validation and exact
+byte copy. Preserve canonical worker UUID and 256-byte business limit,
+write/engine/auth gates, locked advertised-device comparison and label
+transaction. No raw slash/dot ingress policy relaxation.
+
+Dedicated render_device_path_differential.py against real Rust/C, random
+ports, disposable complete PG18 and explicitly enabled isolated legacy
+controls verified 12 advertised IDs disable and enable, all returned JSON
+objects and stored labels exactly equal (colon, literal %, literal escape
+spelling vs decoded other ID, slash, Unicode, punctuation and UTF-8 byte
+limit). Unknown/overlength/invalid UTF-8/NUL/unauthorized requests rejected
+without any task/worker row or timestamp mutation. Existing unknown-device
+404 business detail prefix difference remains, not changed here. Debug C17
+build, download progress unit and route audit passed. Direct LWS slash/dot
+normalization remains production cutover blocker.

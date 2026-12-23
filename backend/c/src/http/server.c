@@ -2564,67 +2564,12 @@ static bool worker_uuid_from_path(const char *path, const char *suffix,
     return true;
 }
 
-static int path_hex_value(unsigned char byte) {
-    if (byte >= (unsigned char)'0' && byte <= (unsigned char)'9') {
-        return (int)(byte - (unsigned char)'0');
-    }
-    if (byte >= (unsigned char)'a' && byte <= (unsigned char)'f') {
-        return (int)(byte - (unsigned char)'a') + 10;
-    }
-    if (byte >= (unsigned char)'A' && byte <= (unsigned char)'F') {
-        return (int)(byte - (unsigned char)'A') + 10;
-    }
-    return -1;
-}
-
-static bool path_utf8_byte(unsigned char byte, unsigned int *remaining,
-                           unsigned char *next_min, unsigned char *next_max) {
-    if (*remaining == 0U) {
-        if (byte <= 0x7fU) return true;
-        if (byte >= 0xc2U && byte <= 0xdfU) {
-            *remaining = 1U;
-        } else if (byte == 0xe0U) {
-            *remaining = 2U;
-            *next_min = 0xa0U;
-        } else if ((byte >= 0xe1U && byte <= 0xecU) ||
-                   (byte >= 0xeeU && byte <= 0xefU)) {
-            *remaining = 2U;
-        } else if (byte == 0xedU) {
-            *remaining = 2U;
-            *next_max = 0x9fU;
-        } else if (byte == 0xf0U) {
-            *remaining = 3U;
-            *next_min = 0x90U;
-        } else if (byte >= 0xf1U && byte <= 0xf3U) {
-            *remaining = 3U;
-        } else if (byte == 0xf4U) {
-            *remaining = 3U;
-            *next_max = 0x8fU;
-        } else {
-            return false;
-        }
-        return true;
-    }
-    if (byte < *next_min || byte > *next_max) return false;
-    --*remaining;
-    *next_min = 0x80U;
-    *next_max = 0xbfU;
-    return true;
-}
-
 static bool device_path_from_path(const char *path, char worker_id[37],
                                   char device_id[257], size_t *device_id_length) {
     static const char prefix[] = "/render-management/workers/";
     static const char devices_marker[] = "/devices/";
     const char *segment;
-    const char *encoded;
     char candidate[37];
-    size_t encoded_length;
-    size_t cursor = 0U;
-    size_t output_length = 0U;
-    unsigned int utf8_remaining = 0U;
-    unsigned char utf8_next_min = 0x80U;
-    unsigned char utf8_next_max = 0xbfU;
     if (path == NULL || worker_id == NULL || device_id == NULL ||
         device_id_length == NULL ||
         strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
@@ -2636,36 +2581,26 @@ static bool device_path_from_path(const char *path, char worker_id[37],
         memcmp(segment + 36U, devices_marker, sizeof(devices_marker) - 1U) != 0) {
         return false;
     }
-    encoded = segment + 36U + sizeof(devices_marker) - 1U;
-    encoded_length = strlen(encoded);
-    if (encoded_length == 0U) return false;
-    while (cursor < encoded_length) {
-        unsigned char byte = (unsigned char)encoded[cursor];
-        if (byte == (unsigned char)'%') {
-            int high;
-            int low;
-            if (cursor + 2U >= encoded_length) return false;
-            high = path_hex_value((unsigned char)encoded[cursor + 1U]);
-            low = path_hex_value((unsigned char)encoded[cursor + 2U]);
-            if (high < 0 || low < 0) return false;
-            byte = (unsigned char)((unsigned int)high * 16U + (unsigned int)low);
-            cursor += 3U;
-        } else {
-            ++cursor;
-        }
-        if (byte == 0U ||
-            !path_utf8_byte(byte, &utf8_remaining,
-                            &utf8_next_min, &utf8_next_max)) return false;
-        if (output_length < 256U) {
-            device_id[output_length] = (char)byte;
-            ++output_length;
-        } else {
-            output_length = 257U;
-        }
+
+    /* LWS percent-decodes the URI once before dispatch. Device IDs are
+     * exact advertised strings, including literal '%'. Decoding again
+     * would let "%253A" select the distinct device containing ':'.
+     * Validate UTF-8 and retain the original bytes; do not normalize. */
+    const char *decoded = segment + 36U + sizeof(devices_marker) - 1U;
+    const size_t length = strlen(decoded);
+    if (length == 0U || length > INT32_MAX) return false;
+    int32_t cursor = 0;
+    while (cursor < (int32_t)length) {
+        UChar32 codepoint;
+        U8_NEXT((const uint8_t *)decoded, cursor, (int32_t)length, codepoint);
+        if (codepoint <= 0) return false;
     }
-    if (utf8_remaining != 0U) return false;
-    device_id[output_length <= 256U ? output_length : 256U] = '\0';
-    *device_id_length = output_length;
+    /* Keep the established >256-byte result so the business handler can
+     * reject it in its usual authorization/validation order without use. */
+    const size_t copied = length <= 256U ? length : 256U;
+    memcpy(device_id, decoded, copied);
+    device_id[copied] = '\0';
+    *device_id_length = length;
     memcpy(worker_id, candidate, sizeof(candidate));
     return true;
 }
