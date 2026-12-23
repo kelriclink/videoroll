@@ -289,3 +289,47 @@ done:
     yyjson_doc_free(body);yyjson_doc_free(meta);yyjson_doc_free(archive);
     return status;
 }
+
+/* Match only the four typed Chrono UTC timestamps. This single snapshot
+ * returns no operation request or result JSON other than the historical
+ * public dubbing UUID explicitly projected by the original get handler. */
+#define P2_US(expr) "to_char((" expr ") AT TIME ZONE 'UTC','US')"
+#define P2_UTC(expr) "(to_char((" expr ") AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') ||" \
+    " CASE WHEN " P2_US(expr) "='000000' THEN '' WHEN right(" P2_US(expr) ",3)='000' THEN '.'||left(" P2_US(expr) ",3)" \
+    " ELSE '.'||" P2_US(expr) " END ||'Z')"
+int vr_bili_p2_read(vr_db_pool *db,const char *task,const char *pub,
+    const atomic_bool *cancel,char **response,vr_error *err){
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    *response=NULL;vr_error_clear(err);int status=500;
+    bool visible=false;const char *t[]={task},*p[]={pub,task};
+    if(cancel&&atomic_load(cancel))goto done;
+    if(!vr_db_transaction_begin(db,&tx,err)||
+       !command(tx,"SET TRANSACTION READ ONLY",0,NULL,false,err)||
+       !command(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,false,err))goto done;
+    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1::uuid)",1,t,&visible,err))goto done;
+    if(!visible){status=fail(err,404,"resource not found: task not found");goto done;}
+    if(!query(tx,
+      "WITH record AS (SELECT jsonb_build_object('publish_job_id',a.publish_job_id,'task_id',a.task_id,"
+      " 'dubbing_job_id',CASE WHEN o.runtime_engine='rust-historical-p2-append'"
+      " THEN (o.request_json->>'historical_dubbing_id')::uuid ELSE a.dubbing_job_id END,"
+      " 'aid',a.aid,'output_video_key',a.output_video_key,'title',a.title,'state',a.state,'attempt',a.attempt,"
+      " 'uploaded_filename',a.uploaded_filename,'uploaded_cid',a.uploaded_cid,'last_error',a.last_error,"
+      " 'operator_evidence',a.operator_evidence,'claimed_at'," P2_UTC("a.claimed_at") ",'finished_at'," P2_UTC("a.finished_at")
+      ",'created_at'," P2_UTC("a.created_at") ",'updated_at'," P2_UTC("a.updated_at") ")::text AS body,"
+      " (o.runtime_engine='rust-historical-p2-append' AND o.request_json->>'historical_dubbing_id' IS NULL) AS invalid"
+      " FROM vr2_bilibili_p2_appends a JOIN operation_inbox o ON o.id=a.publish_job_id"
+      " WHERE a.publish_job_id=$1::uuid AND a.task_id=$2::uuid)"
+      " SELECT CASE WHEN octet_length(body)<=2097152 THEN body END,invalid FROM record",2,p,&r,err))goto done;
+    if(!vr_db_result_rows(r)){status=fail(err,404,"resource not found: P2 append not found");goto done;}
+    if(col(r,1,"t"))goto done;
+    size_t n=0;const char *body=vr_db_result_value(r,0,0,&n);
+    if(!body||n>2U*1024U*1024U||!(*response=malloc(n+1U)))goto done;
+    memcpy(*response,body,n);(*response)[n]=0;
+    if(cancel&&atomic_load(cancel))goto done;
+    status=200;
+done:
+    if(status!=200){free(*response);*response=NULL;}
+    if(status==500)vr_error_set(err,VR_ERROR_INTERNAL,"internal server error");
+    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
+    return status;
+}

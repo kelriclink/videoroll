@@ -96,7 +96,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -247,9 +247,10 @@ static void *workdir_job_run(void *argument) {
         else
             job->status = vr_social_accounts_get(context->config, job->platform,
                                                  &job->cancelled, &job->body);
-    } else if (job->kind == VR_FS_P2_APPEND) {
+    } else if (job->kind == VR_FS_P2_APPEND || job->kind == VR_FS_P2_READ) {
         vr_error error;
-        int status=vr_bili_p2_admit(context->database,context->config,job->task_id,job->job_id,
+        int status=job->kind==VR_FS_P2_READ ? vr_bili_p2_read(context->database,job->task_id,job->job_id,
+            &job->cancelled,&job->body,&error) : vr_bili_p2_admit(context->database,context->config,job->task_id,job->job_id,
             job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error,&error);
         job->status=(unsigned int)status;
         if(status!=200){
@@ -4637,8 +4638,8 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         size_t n=strlen(platform);
         if(n<sizeof(job->provider_id))memcpy(job->provider_id,platform,n+1U);
     } else job->platform = platform;
-    if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE || kind==VR_FS_MANUAL_PUBLISH || kind==VR_FS_P2_APPEND) {
-        if (!task_id || ((kind==VR_FS_DUB_RETRY||kind==VR_FS_P2_APPEND) && !job_id)) {
+    if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE || kind==VR_FS_MANUAL_PUBLISH || kind==VR_FS_P2_APPEND || kind==VR_FS_P2_READ) {
+        if (!task_id || ((kind==VR_FS_DUB_RETRY||kind==VR_FS_P2_APPEND||kind==VR_FS_P2_READ) && !job_id)) {
             free(job);atomic_fetch_sub(counter,1U);
             return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
         }
@@ -4957,7 +4958,7 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->status == 503U;
+    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->status == 503U;
     const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
     unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
     const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
@@ -5218,6 +5219,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (!internal_service && route==NULL && path!=NULL &&
         !strcmp(session->method,"GET") && !strcmp(path,sau_health_route.path))
         route=&sau_health_route;
+    static const vr_route_contract p2_read_route = {
+        .service="orchestrator_api", .method="GET", .path="/tasks/{task_id}/publish_jobs/{publish_job_id}/p2",
+        .handler="get_bilibili_p2", .c_migration_status="partial", .contract_status="inventory_only"
+    };
+    if(!internal_service && route==NULL && path!=NULL && !strcmp(session->method,"GET") &&
+       vr_route_path_matches(p2_read_route.path,path))route=&p2_read_route;
     char authorization[VR_HTTP_HEADER_CAPACITY];
     char internal_token[VR_HTTP_HEADER_CAPACITY];
     char cookie[VR_HTTP_HEADER_CAPACITY];
@@ -5569,9 +5576,11 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             "{\"detail\":\"bilibili browser operation not found\"}");
     }
 
-    if (!strcmp(session->method,"POST")&&!strcmp(route->service,"orchestrator_api")&&
-        !strcmp(route->path,"/tasks/{task_id}/publish_jobs/{publish_job_id}/append_p2")) {
-        static const char prefix[]="/tasks/",middle[]="/publish_jobs/",suffix[]="/append_p2";
+    if (route==&p2_read_route || (!strcmp(session->method,"POST")&&!strcmp(route->service,"orchestrator_api")&&
+        !strcmp(route->path,"/tasks/{task_id}/publish_jobs/{publish_job_id}/append_p2"))) {
+        static const char prefix[]="/tasks/",middle[]="/publish_jobs/";
+        const bool read=route==&p2_read_route;
+        const char *suffix=read?"/p2":"/append_p2";
         char task[37],pub[37],reason[128],detail[VR_HTTP_PATH_CAPACITY+256U];
         const char *first=path+sizeof(prefix)-1U,*sep=strstr(first,middle);
         const char *second=sep?sep+sizeof(middle)-1U:NULL,*end=second?strchr(second,'/'):NULL;
@@ -5585,9 +5594,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             else snprintf(detail,sizeof(detail),"Invalid URL: Cannot parse `%s` with value `%.*s`: UUID parsing failed: %s",field,(int)n,bad,reason);
             return queue_response_with_type(wsi,session,400U,detail,"text/plain; charset=utf-8",NULL,NULL);
         }
-        if(!worker_json_content_type(wsi))
+        if(!read&&!worker_json_content_type(wsi))
             return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
-        return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,VR_FS_P2_APPEND,task,pub);
+        return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,read?VR_FS_P2_READ:VR_FS_P2_APPEND,task,pub);
     }
     if (!strcmp(session->method,"POST")&&!strcmp(route->service,"orchestrator_api")&&
         !strcmp(route->handler,"enqueue_publish_job")) {
