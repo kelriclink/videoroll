@@ -66,6 +66,13 @@ bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
                                 const char *workflow_id, unsigned int lease_seconds,
                                 vr_download_job_lease *lease, bool *claimed,
                                 vr_error *error);
+/* Claim an explicitly selected ordinary queued download generation. This is
+ * admission only: the caller must run and settle it through the Worker, not
+ * the manual download endpoint. Excludes manual/recovery workflows. */
+bool vr_download_claim_ordinary(vr_db_pool *database, const char *task_id,
+                                const char *workflow_id, unsigned int lease_seconds,
+                                vr_download_job_lease *lease, bool *claimed,
+                                vr_error *error);
 /* Native Worker settlement, not the synchronous HTTP one-shot failure policy.
  * A failure uses the Rust retry budget/circuit breaker. The two known download
  * infrastructure reasons defer without a retry; NULL suspend refunds the attempt.
