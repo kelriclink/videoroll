@@ -1878,55 +1878,74 @@ static bool completed_source_find(vr_db_pool *database, const vr_config *config,
     *size_bytes = 0U;
     *duration_ms = 0;
     for (size_t index = 0U; index < sizeof(extensions) / sizeof(extensions[0]); ++index) {
-        char candidate[1025];
-        int written = snprintf(candidate, sizeof(candidate), "%s/source.%s",
-                               backend_key, extensions[index]);
-        uint64_t opened_size = 0U;
-        int descriptor;
-        int64_t probed_duration = 0;
-        if (written < 0 || (size_t)written >= sizeof(candidate)) {
-            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                         "download storage path is too long");
-            goto done;
-        }
-        descriptor = vr_storage_open_file(config->storage_root, candidate,
-                                          &opened_size, error);
-        if (descriptor < 0) {
-            if (error->code == VR_ERROR_NOT_FOUND) {
+        /* Rust accepts case-insensitive extensions but requires stem "source".
+         * Enumerate the bounded alphabetic variants without traversing other
+         * user-controlled filenames. Digits are never duplicated. */
+        size_t letters=0U;
+        const char *ext=extensions[index];
+        for (size_t i=0;ext[i];++i) if (ext[i]>='a'&&ext[i]<='z') ++letters;
+        for (unsigned int mask=0U;mask<(1U<<letters);++mask) {
+            char spelling[5];
+            unsigned int bit=0U;
+            size_t i=0;
+            for (;ext[i];++i) {
+                spelling[i]=ext[i];
+                if (ext[i]>='a'&&ext[i]<='z') {
+                    if (mask&(1U<<bit)) spelling[i]=(char)(ext[i]-'a'+'A');
+                    ++bit;
+                }
+            }
+            spelling[i]='\0';
+            char candidate[1025];
+            int written = snprintf(candidate, sizeof(candidate), "%s/source.%s",
+                                   backend_key, spelling);
+            uint64_t opened_size = 0U;
+            int descriptor;
+            int64_t probed_duration = 0;
+            if (written < 0 || (size_t)written >= sizeof(candidate)) {
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                             "download storage path is too long");
+                goto done;
+            }
+            descriptor = vr_storage_open_file(config->storage_root, candidate,
+                                              &opened_size, error);
+            if (descriptor < 0) {
+                if (error->code == VR_ERROR_NOT_FOUND) {
+                    vr_error_clear(error);
+                    continue;
+                }
+                goto done;
+            }
+            if (opened_size == 0U) {
+                (void)close(descriptor);
+                continue;
+            }
+            bool probed = suspended
+                ? vr_download_probe_duration_worker(database,config,lease,suspended,descriptor,&probed_duration,error)
+                : vr_download_probe_duration(config->ffprobe_binary,descriptor,&probed_duration,error);
+            if (!probed) {
+                (void)close(descriptor);
+                if (suspended && error->code != VR_ERROR_UNAVAILABLE) goto done;
+                /* Rust treats unprobeable/partial files as unfinished candidates. */
                 vr_error_clear(error);
                 continue;
             }
-            goto done;
-        }
-        if (opened_size == 0U) {
             (void)close(descriptor);
-            continue;
+            if (*found) {
+                vr_error_set(error, VR_ERROR_CONFLICT,
+                             "multiple completed source formats require reconciliation");
+                goto done;
+            }
+            *storage_key = strdup(candidate);
+            if (*storage_key == NULL) {
+                vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                             "unable to copy completed download path");
+                goto done;
+            }
+            *found = true;
+            *size_bytes = opened_size;
+            *duration_ms = probed_duration;
         }
-        bool probed = suspended
-            ? vr_download_probe_duration_worker(database,config,lease,suspended,descriptor,&probed_duration,error)
-            : vr_download_probe_duration(config->ffprobe_binary,descriptor,&probed_duration,error);
-        if (!probed) {
-            (void)close(descriptor);
-            if (suspended && error->code != VR_ERROR_UNAVAILABLE) goto done;
-            /* Rust treats unprobeable/partial files as unfinished candidates. */
-            vr_error_clear(error);
-            continue;
-        }
-        (void)close(descriptor);
-        if (*found) {
-            vr_error_set(error, VR_ERROR_CONFLICT,
-                         "multiple completed source formats require reconciliation");
-            goto done;
-        }
-        *storage_key = strdup(candidate);
-        if (*storage_key == NULL) {
-            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
-                         "unable to copy completed download path");
-            goto done;
-        }
-        *found = true;
-        *size_bytes = opened_size;
-        *duration_ms = probed_duration;
     }
     okay = true;
 done:
@@ -1938,6 +1957,15 @@ done:
         *duration_ms = 0;
     }
     return okay;
+}
+
+/* Probe just the root-level completed media, before checking any backend. */
+bool vr_youtube_download_find_root_worker(vr_db_pool *database,const vr_config *config,
+        const vr_download_job_lease *lease,bool *suspended,const char *directory_key,
+        char **storage_key,uint64_t *size_bytes,int64_t *duration_ms,vr_error *error) {
+    bool found=false;
+    return completed_source_find(database,config,lease,suspended,directory_key,&found,
+                                 storage_key,size_bytes,duration_ms,error);
 }
 
 /* Reuse the same backend discovery for both ordinary historical restoration

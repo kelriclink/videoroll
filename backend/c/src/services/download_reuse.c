@@ -572,29 +572,16 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         (void)snprintf(root,sizeof(root),"v2/raw/%s",task_id);
         if (!vr_storage_create_directories(config->storage_root,root,0755U,error)) goto done;
         /* Rust ingest checks completed root media before backend directories. */
-        static const char *const formats[]={"mp4","mkv","webm","mov"};
-        for (size_t i=0;i<sizeof(formats)/sizeof(formats[0]);++i) {
-            char key[160];
-            uint64_t candidate_size=0;
-            (void)snprintf(key,sizeof(key),"%s/source.%s",root,formats[i]);
-            int candidate=vr_storage_open_file(config->storage_root,key,&candidate_size,error);
-            if (candidate<0) {
-                if (error->code!=VR_ERROR_NOT_FOUND) goto done;
-                vr_error_clear(error);continue;
+        uint64_t root_size=0;
+        int64_t root_duration=0;
+        if (!vr_youtube_download_find_root_worker(database,config,&lease,&suspended,root,
+            &candidate_key,&root_size,&root_duration,error)) goto done;
+        if (candidate_key) {
+            fd=vr_storage_open_file(config->storage_root,candidate_key,&opened_size,error);
+            if (fd<0) goto done;
+            if (opened_size!=root_size) {
+                vr_error_set(error,VR_ERROR_CONFLICT,"downloaded source changed after transfer");goto done;
             }
-            int64_t candidate_duration;
-            if (candidate_size==0 || !vr_download_probe_duration_worker(database,config,&lease,&suspended,candidate,&candidate_duration,error)) {
-                close(candidate);
-                if (candidate_size && error->code!=VR_ERROR_UNAVAILABLE) goto done;
-                vr_error_clear(error);continue;
-            }
-            if (fd>=0) {
-                close(candidate);
-                vr_error_set(error,VR_ERROR_CONFLICT,"multiple completed source formats require reconciliation");goto done;
-            }
-            fd=candidate;opened_size=candidate_size;
-            candidate_key=strdup(key);
-            if (!candidate_key) {vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to copy source path");goto done;}
         }
         if (fd<0) {
             int64_t downloaded_duration;

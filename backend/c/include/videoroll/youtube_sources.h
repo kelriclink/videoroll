@@ -63,6 +63,12 @@ bool vr_youtube_download_run(vr_db_pool *database, const vr_config *config,
                              char **storage_key, uint64_t *size_bytes,
                              int64_t *duration_ms, vr_error *error);
 
+/* Root-level checkpoint probe (case-insensitive supported extensions, exact
+ * source stem). No media transfer, NULL key if none. */
+bool vr_youtube_download_find_root_worker(vr_db_pool *database,const vr_config *config,
+        const vr_download_job_lease *lease,bool *suspended,const char *directory_key,
+        char **storage_key,uint64_t *size_bytes,int64_t *duration_ms,vr_error *error);
+
 /* Probe an existing backend checkpoint without starting a transfer. A NULL
  * key on success means no complete backend media. */
 bool vr_youtube_download_find_backend_worker(vr_db_pool *database,const vr_config *config,

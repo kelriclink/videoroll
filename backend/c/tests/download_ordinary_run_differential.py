@@ -98,7 +98,7 @@ def main():
                                  "proxy":f"http://127.0.0.1:{proxy.server_port}"})
             sql(f"INSERT INTO app_settings(key,value_json) VALUES('youtube.settings','{settings}') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json")
             seed(stage="subtitle",workflow_stage="subtitle",state="running",until="now()+interval '15 minutes'")
-            for mode in ("sidecar","fallback","optional","root-checkpoint","backend-checkpoint","wrong","failure","gc"):
+            for mode in ("sidecar","fallback","optional","root-checkpoint","backend-checkpoint","uppercase-root","mixed-backend","ambiguous-case","exact-stem","wrong","failure","gc"):
                 results=[]
                 for backend in ("rust","c"):
                     e,env=setup(root,db,media,mode)
@@ -106,9 +106,12 @@ def main():
                         key=f"v2/raw/{e[0]}/native/source.mp4"
                         digest=hashlib.sha256(media.read_bytes()).hexdigest()
                         sql(f"INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until) VALUES('{key}','{digest}',{media.stat().st_size},'deleting',now())")
-                    if mode.endswith("checkpoint"):
-                        p=root/f"v2/raw/{e[0]}"/("native/source.mp4" if mode=="backend-checkpoint" else "source.mp4")
-                        p.parent.mkdir(parents=True);shutil.copyfile(media,p)
+                    candidates={"root-checkpoint":["source.mp4"],"backend-checkpoint":["native/source.mp4"],
+                        "uppercase-root":["source.MP4"],"mixed-backend":["native-tv-android-web/source.mP4"],
+                        "ambiguous-case":["source.mp4","source.MP4"],"exact-stem":["Source.MP4"]}.get(mode,[])
+                    for relative in candidates:
+                        p=root/f"v2/raw/{e[0]}"/relative
+                        p.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(media,p)
                     if backend=="rust":
                         proc=subprocess.Popen([str(f.RUST),"trial-worker","--task",e[0],"--workflow",e[1]],env=env,
                             stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
@@ -118,12 +121,13 @@ def main():
                         r=subprocess.run([str(f.C),"download-ordinary-run",e[0],e[1]],env=env,capture_output=True,text=True,timeout=40)
                         assert r.returncode==0,r
                     s=snapshot(e);results.append(s)
-                    calls=Path(env["CALLS"]).read_text().splitlines()
+                    calls=Path(env["CALLS"]).read_text().splitlines() if Path(env["CALLS"]).exists() else []
                     expected={"sidecar":["native"],"fallback":["native","native-tv-android-web"],
                         "optional":["native","meta"],"root-checkpoint":["meta"],"backend-checkpoint":["meta"],
+                        "uppercase-root":["meta"],"mixed-backend":["meta"],"ambiguous-case":[],"exact-stem":["native","meta"],
                         "wrong":["native"],"failure":["native"],"gc":["native","meta"]}[mode]
                     assert calls==expected,(mode,backend,calls)
-                    if mode in ("wrong","failure","gc"):
+                    if mode in ("wrong","failure","gc","ambiguous-case"):
                         assert s["job"]["state"]=="failed" and s["assets"]==[] and s["subtitle"] is None,s
                         if mode=="gc":
                             assert sql(f"SELECT state FROM storage_objects WHERE storage_key='{key}'")=="deleting"
