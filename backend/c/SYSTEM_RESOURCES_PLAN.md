@@ -148,3 +148,23 @@ rejection before spawn. PID namespace lets harness inspect just synthetic
 child stat and reap adopted zombies. ASan/UBSan/leak tests passed. No
 absolute host GPU command, user cmdline, DB, production config, HTTP/WS,
 or route changes; executable not linked into server.
+
+
+### Process ownership review correction
+
+The synthetic supervisor now distinguishes child-running (waitid succeeds,
+si_pid=0), exact exited child (si_pid=owned pid), and any errno/mismatched
+identity. It refuses <=1, retries EINTR, never sends direct or group signals
+after ECHILD/unproven ownership, re-observes before cleanup even after prior
+successful observation, and reports unavailable if cleanup cannot establish
+ownership. It mirrors the approved downloader WNOWAIT/one waitpid
+ownership pattern. The sole-waiter invariant remains required for a future
+live process: no external reaper between final verification and group
+signal. In the actual private PID namespace an LD_PRELOAD test reaps the
+exact synthetic leader at first observation and separately at final cleanup;
+also injects mismatched si_pid after exact external reap and invalid pid1
+spawn. All return unavailable, trace no SIGKILL, independent sentinel
+remains alive. Existing fake command, role, cancellation, group/FD/env
+and namespace tests remain passing. ASan/UBSan/leak repeat omits only
+the interposition hook (loader order), which is mandatory in normal run.
+Still no live process path.

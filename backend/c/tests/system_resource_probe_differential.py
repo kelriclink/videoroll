@@ -47,7 +47,7 @@ def synthetic_gone(root,name):
 def setmode(root,mode):
     for f in ("leader.pid","child.pid"):(root/f).unlink(missing_ok=True)
     (root/"scenario").write_text(mode+"\n")
-def inside(root,rust,c,hostns,hostpid):
+def inside(root,rust,c,hostns,hostpid,hook):
     ns=os.readlink("/proc/self/ns/mnt");pidns=os.readlink("/proc/self/ns/pid")
     assert ns!=hostns and pidns!=hostpid
     mounted=root/"mounted";mounted.mkdir()
@@ -97,6 +97,29 @@ def inside(root,rust,c,hostns,hostpid):
     # Marker and namespace check precede spawn; no fixture process launched.
     bad=subprocess.check_output([str(c),str(mounted),hostns,"gpu","ignored"],cwd=root,env=cenv)
     assert bad==b"ERR 1" and not (root/"leader.pid").exists()
+    if hook:
+        # Unexpected external reaper of precisely the fixture child plus an
+        # actual independent sentinel in its own private-namespace process group.
+        sentinel=subprocess.Popen(["/bin/sleep","30"],start_new_session=True)
+        try:
+            for mode in ("eof_echild","cleanup_echild","mismatch","invalid_pid"):
+                setmode(root,"ok")
+                trace=root/f"{mode}.trace";trace.unlink(missing_ok=True)
+                env=dict(cenv,LD_PRELOAD=hook,VR_PROBE_REAP_MODE=mode,VR_PROBE_TRACE=str(trace))
+                out=subprocess.check_output([str(c),str(mounted),ns,"gpu","ignored"],cwd=root,env=env,timeout=5)
+                logs=trace.read_text().splitlines()
+                assert out==b"ERR 1",(mode,out,logs)
+                assert not any(x.startswith("kill ") for x in logs),(mode,logs)
+                if mode=="invalid_pid":
+                    assert logs==["invalid-pid 1"] and not (root/"leader.pid").exists(),logs
+                else:
+                    assert sum(x.startswith("observe ") for x in logs)==(2 if mode=="cleanup_echild" else 1),logs
+                    assert sum(x.startswith("external-reap ") for x in logs)==1,logs
+                    if mode=="mismatch":assert any(x.startswith("mismatch ") for x in logs),logs
+                    synthetic_gone(root,"leader.pid")
+                assert sentinel.poll() is None,mode
+        finally:
+            sentinel.terminate();sentinel.wait(timeout=3)
     (root/"bin/.vr_probe_fixture").unlink()
     bad=subprocess.check_output([str(c),str(mounted),ns,"gpu","ignored"],cwd=root,env=cenv)
     assert bad==b"ERR 1" and not (root/"leader.pid").exists()
@@ -110,10 +133,16 @@ def main():
         subprocess.run(["cc","-std=c17","-Wall","-Wextra",str(REPO/"backend/c/tests/system_resource_probe_fake.c"),"-o",str(fake)],check=True)
         shutil.copyfile(fake,bindir/"nvidia-smi");(bindir/"nvidia-smi").chmod(0o700)
         (bindir/".vr_probe_fixture").write_text("synthetic-only")
+        hook=root/"reap_hook.so"
+        # Sanitizer run may opt out of LD_PRELOAD ordering only; default
+        # unsanitized integration always exercises the actual external reap.
+        skip_hook=os.environ.get("VR_PROBE_SANITIZER_SKIP_PRELOAD")=="1"
+        if not skip_hook:subprocess.run(["cc","-shared","-fPIC","-Wall","-Wextra",str(REPO/"backend/c/tests/system_resource_probe_reap_hook.c"),"-ldl","-o",str(hook)],check=True)
         hostns=os.readlink("/proc/self/ns/mnt");hostpid=os.readlink("/proc/self/ns/pid")
-        subprocess.run(["unshare","--user","--map-root-user","--mount","--propagation","private","--pid","--fork","--mount-proc",sys.executable,str(Path(__file__).resolve()),"--inside",str(root),str(rust),str(C),hostns,hostpid],check=True)
+        subprocess.run(["unshare","--user","--map-root-user","--mount","--propagation","private","--pid","--fork","--mount-proc",sys.executable,str(Path(__file__).resolve()),"--inside",str(root),str(rust),str(C),hostns,hostpid,"" if skip_hook else str(hook)],check=True)
         assert os.readlink("/proc/self/ns/mnt")==hostns
     print("PASS 12 actual original Rust/C fake fixed argv/output decisions; 12 exact synthetic role decisions, cancellation, descendant group, env/fd and namespace marker safety")
+    if not skip_hook:print("PASS ECHILD at observation/cleanup, mismatched si_pid and pid<=1: no signal, exact external reap, independent sentinel alive")
 if __name__=="__main__":
-    if len(sys.argv)>1 and sys.argv[1]=="--inside":inside(Path(sys.argv[2]),Path(sys.argv[3]),Path(sys.argv[4]),sys.argv[5],sys.argv[6])
+    if len(sys.argv)>1 and sys.argv[1]=="--inside":inside(Path(sys.argv[2]),Path(sys.argv[3]),Path(sys.argv[4]),sys.argv[5],sys.argv[6],sys.argv[7])
     else:main()

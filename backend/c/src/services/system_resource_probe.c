@@ -45,20 +45,33 @@ static bool test_fixture(const char *dir,const char *ns){
     close(fd);
     return got==14&&!memcmp(marker,"synthetic-only",14U);
 }
-/* Hold the leader as a waitable zombie until cleanup, retaining its process
- * group identity. Group kill before reaping fences descendants even if they
- * closed stdout or leader exited. */
-static bool leader_exited(pid_t pid,bool *success){
-    siginfo_t info={0};
+/* This supervisor is the sole waiter for its successful posix_spawn.
+ * Observe exact child ownership without destructive wait; running and
+ * ECHILD are distinct. Never signal an identity that is not proven ours.
+ * Retaining a waitable zombie prevents numeric group-ID reuse. */
+static int observe_child(pid_t child,siginfo_t *info){
+    if(child<=1)return EINVAL;
     int rc;
-    do{rc=waitid(P_PID,(id_t)pid,&info,WEXITED|WNOHANG|WNOWAIT);}while(rc<0&&errno==EINTR);
-    if(rc<0||info.si_pid!=pid)return false;
-    *success=info.si_code==CLD_EXITED&&info.si_status==0;return true;
+    do {
+        memset(info,0,sizeof(*info));
+        rc=waitid(P_PID,(id_t)child,info,WEXITED|WNOHANG|WNOWAIT);
+    }while(rc<0&&errno==EINTR);
+    if(rc<0)return errno;
+    return info->si_pid==0||info->si_pid==child?0:ECHILD;
 }
-static void reap_group(pid_t pid){
-    if(pid<=0)return;
-    (void)kill(-pid,SIGKILL);
-    int status;while(waitpid(pid,&status,0)<0&&errno==EINTR){}
+static int reap_group(pid_t child){
+    siginfo_t info;
+    int cause=observe_child(child,&info);
+    if(cause)return cause; /* ECHILD or unproven ownership: never signal. */
+    /* Even a successful leader can have a descendant with closed stdout.
+     * Signal group before the one destructive wait; direct fallback only
+     * while the exact child is still proven running. */
+    int group_result=kill(-child,SIGKILL);
+    if(info.si_pid==0&&kill(child,SIGKILL)!=0&&errno!=ESRCH&&group_result!=0)
+        return errno;
+    int status;pid_t reaped;
+    do{reaped=waitpid(child,&status,0);}while(reaped<0&&errno==EINTR);
+    return reaped==child?0:reaped<0?errno:ECHILD;
 }
 static bool set_pipe_nonblocking(int fd){
     int flags=fcntl(fd,F_GETFL);return flags>=0&&fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0;
@@ -112,8 +125,8 @@ vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *
     if(attr_ok)posix_spawnattr_destroy(&attr);
     if(actions_ok)posix_spawn_file_actions_destroy(&actions);
     close(pipefd[1]);free(program);
-    if(rc){close(pipefd[0]);return VR_PROBE_UNAVAILABLE;}
-    char *bytes=malloc(CAP+1U);size_t used=0;bool eof=false,success=false;
+    if(rc||pid<=1){close(pipefd[0]);return VR_PROBE_UNAVAILABLE;}
+    char *bytes=malloc(CAP+1U);size_t used=0;bool eof=false;
     vr_resource_probe_result result=VR_PROBE_UNAVAILABLE;
     if(!bytes)goto done;
     for(;;){
@@ -131,9 +144,21 @@ vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *
             else if(errno==EINTR)continue;
             else if(errno!=EAGAIN&&errno!=EWOULDBLOCK)break;
         }
-        if(eof&&leader_exited(pid,&success)){
-            if(success){result=utf8(bytes,used)?VR_PROBE_OK:VR_PROBE_BAD_UTF8;}
-            break;
+        if(eof){
+            siginfo_t info;
+            int cause=observe_child(pid,&info);
+            if(cause){
+                /* Ownership not proven; one failed wait must not become a
+                 * later numeric PID/group signal. */
+                pid=-1;
+                result=VR_PROBE_UNAVAILABLE;
+                break;
+            }
+            if(info.si_pid==pid){
+                if(info.si_code==CLD_EXITED&&info.si_status==0)
+                    result=utf8(bytes,used)?VR_PROBE_OK:VR_PROBE_BAD_UTF8;
+                break;
+            }
         }
         int delay=(int)(DEADLINE_MS-(now-begin));if(delay>20)delay=20;
         struct pollfd pfd={pipefd[0],POLLIN,0};
@@ -141,7 +166,8 @@ vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *
         if(polled<0&&errno!=EINTR)break;
     }
 done:
-    close(pipefd[0]);reap_group(pid);
+    close(pipefd[0]);
+    if(pid<=1||reap_group(pid)!=0)result=VR_PROBE_UNAVAILABLE;
     if(result==VR_PROBE_OK){bytes[used]=0;*output=bytes;*length=used;}
     else free(bytes);
     return result;
