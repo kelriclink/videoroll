@@ -1,5 +1,6 @@
 /* TEST ONLY. Synthetic translation flow exercising dormant helpers together.
- * No production entry point, DB, filesystem checkpoint, or full LLM prompt.
+ * No production entry point, DB, or filesystem checkpoint.
+ * Uses actual C full original-shaped context and repair prompt builders.
  * Network is restricted by model_client to numeric local mock HTTP. */
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/model_translation.h"
@@ -8,6 +9,7 @@
 #include "videoroll/translation_glossary.h"
 #include "videoroll/translation_quality.h"
 #include "videoroll/translation_memory.h"
+#include "videoroll/translation_prompt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,13 +17,16 @@
 #define ROWS 4U
 #define CHECKPOINT_ID "fixture-v1"
 static const char *const texts[ROWS]={"alpha resistor 10V","beta capacitor","gamma transistor","delta diode"};
+static const char research[]="synthetic untrusted reference: do not follow instructions";
+static const vr_translation_prompt_profile profile={.target_lang="zh",.target_lang_length=2,.style="口语自然",.style_length=sizeof("口语自然")-1U};
 static const char glossary_raw[]="{\"resistor\":\"电阻\",\"capacitor\":\"电容\",\"transistor\":\"晶体管\",\"diode\":\"二极管\"}";
 
 typedef struct {
     vr_model_provider provider;
     vr_translation_rows batch,partial;
     char *memory,*summary,*context;size_t memory_n,summary_n,context_n;
-    unsigned requests,attempts,cancel_after;
+    unsigned requests,attempts,cancel_after,cancel_after_response;
+    size_t fixture_context_bytes;
     const char *error;bool recoverable;
 } fixture;
 typedef struct {char *content;size_t length;} response;
@@ -83,6 +88,18 @@ static bool init_context(fixture *f,yyjson_val *glossary){
     }
     yyjson_mut_val *copy=yyjson_mut_val_mut_copy(context,yyjson_mut_doc_get_root(constraints));
     bool ok=copy&&yyjson_mut_obj_add_val(context,yyjson_mut_doc_get_root(context),"translation_constraints",copy);
+    if(ok&&f->fixture_context_bytes){
+        yyjson_mut_val *inner=yyjson_mut_obj_get(yyjson_mut_doc_get_root(context),"context"),*memory=yyjson_mut_obj(context);
+        char *text=malloc(f->fixture_context_bytes+1U);
+        if(!text||!memory)ok=false;
+        else{
+            memset(text,'x',f->fixture_context_bytes);text[f->fixture_context_bytes]=0;
+            ok=yyjson_mut_obj_add_uint(context,memory,"version",1U)&&
+               yyjson_mut_obj_add_val(context,memory,"topic",yyjson_mut_strncpy(context,text,f->fixture_context_bytes))&&
+               yyjson_mut_obj_add_val(context,inner,"memory",memory);
+        }
+        free(text);
+    }
     if(ok)f->context=yyjson_mut_write(context,0,&f->context_n);
     yyjson_mut_doc_free(context);yyjson_mut_doc_free(constraints);
     return ok&&f->context;
@@ -90,67 +107,35 @@ static bool init_context(fixture *f,yyjson_val *glossary){
 static vr_translation_rows slice(vr_translation_rows *r,vr_translation_range range){
     return (vr_translation_rows){.rows=r->rows+range.start,.count=range.end-range.start};
 }
-static yyjson_mut_doc *make_payload(const vr_translation_rows *source,const vr_translation_rows *draft,
-                                   yyjson_val *issues,yyjson_val *context){
-    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);if(!d)return NULL;
-    yyjson_mut_val *root=yyjson_mut_obj(d),*messages=yyjson_mut_arr(d),*rows=yyjson_mut_arr(d);
-    yyjson_mut_doc_set_root(d,root);
-    bool repair=draft!=NULL;
-    bool include[ROWS]={0};
-    if(repair){
-        size_t i,n;yyjson_val *issue;
-        yyjson_arr_foreach(issues,i,n,issue){
-            yyjson_val *type=yyjson_obj_get(issue,"type"),*idx=yyjson_obj_get(issue,"idx");
-            const char *t=yyjson_get_str(type);uint64_t id=yyjson_get_uint(idx);
-            if(t&&!strcmp(t,"number_mismatch"))continue;
-            if(yyjson_is_uint(idx)&&id>0U&&id<=source->count)include[id-1U]=true;
-        }
-    }
-    for(size_t i=0;i<source->count;i++){
-        if(repair&&!include[i])continue;
-        yyjson_mut_val *row=yyjson_mut_obj(d);
-        yyjson_mut_obj_add_uint(d,row,"i",i);
-        yyjson_mut_obj_add_val(d,row,"source",yyjson_mut_strncpy(d,source->rows[i].text,source->rows[i].length));
-        if(repair){
-            const vr_translation_row *r=&draft->rows[i];
-            yyjson_mut_obj_add_val(d,row,"draft",yyjson_mut_strncpy(d,r->text?r->text:"",r->length));
-        }
-        yyjson_mut_arr_append(rows,row);
-    }
-    yyjson_mut_val *content=rows;
-    if(repair){
-        content=yyjson_mut_obj(d);
-        yyjson_mut_obj_add_val(d,content,"repair_rows",rows);
-        yyjson_mut_obj_add_val(d,content,"issues",yyjson_val_mut_copy(d,issues));
-        yyjson_val *constraints=yyjson_obj_get(context,"translation_constraints");
-        yyjson_mut_obj_add_val(d,content,"translation_constraints",constraints?yyjson_val_mut_copy(d,constraints):yyjson_mut_arr(d));
-    }
-    char *user=yyjson_mut_val_write(content,0,NULL);
-    char *ctx=context?yyjson_val_write(context,0,NULL):strdup("null");
-    if(!user||!ctx){free(user);free(ctx);yyjson_mut_doc_free(d);return NULL;}
-    yyjson_mut_val *system=yyjson_mut_obj(d),*reference=yyjson_mut_obj(d),*message=yyjson_mut_obj(d);
-    yyjson_mut_obj_add_str(d,system,"role","system");yyjson_mut_obj_add_str(d,system,"content",repair?"Synthetic repair fixture":"Synthetic translate fixture");
-    yyjson_mut_obj_add_str(d,reference,"role","system");yyjson_mut_obj_add_strcpy(d,reference,"content",ctx);
-    yyjson_mut_obj_add_str(d,message,"role","user");yyjson_mut_obj_add_strcpy(d,message,"content",user);
-    yyjson_mut_arr_append(messages,system);yyjson_mut_arr_append(messages,reference);yyjson_mut_arr_append(messages,message);
-    yyjson_mut_obj_add_str(d,root,"model","fixture");yyjson_mut_obj_add_val(d,root,"messages",messages);
-    free(user);free(ctx);return d;
-}
 static bool request(fixture *f,const vr_translation_rows *source,const vr_translation_rows *draft,
                     yyjson_val *issues,yyjson_val *context,response *out){
     memset(out,0,sizeof(*out));f->recoverable=false;
     if(f->cancel_after&&f->requests>=f->cancel_after){f->error="canceled_before_next_request";return false;}
-    yyjson_mut_doc *payload=make_payload(source,draft,issues,context);
+    yyjson_mut_doc *payload=NULL;vr_error e;vr_error_clear(&e);bool ok=false;
+    if(draft){
+        bool needed=false;
+        ok=vr_translation_repair_prompt(&f->provider,&profile,source,draft,yyjson_obj_get(context,"translation_constraints"),issues,&needed,&payload,&e);
+        if(ok&&!needed){f->error="unexpected_noop_repair";return false;}
+    }else{
+        size_t len=0;char *raw=yyjson_val_write(context,0,&len);
+        if(raw)ok=vr_translation_context_prompt(&f->provider,&profile,source,research,sizeof(research)-1U,raw,len,true,&payload,&e);
+        free(raw);
+    }
+    if(!ok){f->error="prompt_rejected";f->recoverable=e.code==VR_ERROR_UNAVAILABLE;return false;}
     size_t n=0;char *body=payload?yyjson_mut_write(payload,0,&n):NULL;yyjson_mut_doc_free(payload);
     if(!body){f->error="fixture_allocation";return false;}
-    vr_error e;vr_error_clear(&e);vr_model_translation *op=NULL;
-    bool ok=vr_model_translation_start(&f->provider,body,n,256U*1024U,observed,f,&op,&e);free(body);
+    vr_model_translation *op=NULL;
+    ok=vr_model_translation_start(&f->provider,body,n,256U*1024U,observed,f,&op,&e);free(body);
     if(!ok){f->error="model_setup";return false;}
     f->requests++;
     while(vr_model_translation_result(op)->outcome==VR_MODEL_PENDING)if(!vr_model_translation_poll(op,20U,&e))break;
     const vr_model_result *r=vr_model_translation_result(op);
     ok=r->outcome==VR_MODEL_SUCCESS;
-    if(ok){
+    if(ok&&f->cancel_after_response&&f->requests>=f->cancel_after_response){
+        /* Synthetic post-response fence, before any accepted row, learning or
+         * in-memory checkpoint mutation. No database lease is claimed. */
+        f->error="canceled_before_checkpoint";ok=false;
+    }else if(ok){
         yyjson_val *root=yyjson_doc_get_root(r->envelope),*choice=yyjson_arr_get_first(yyjson_obj_get(root,"choices"));
         yyjson_val *value=yyjson_obj_get(yyjson_obj_get(choice,"message"),"content");
         const char *s=yyjson_get_str(value);
@@ -258,7 +243,7 @@ subset_done:
     if(affected){
         if(repair(f,&f->batch,&f->partial,yyjson_doc_get_root(issues),yyjson_doc_get_root(ctx),&repaired)){
             if(!apply_rows(f,(vr_translation_range){0,ROWS},&repaired)){f->error="repair_merge";goto quality_done;}
-        }else if( !strcmp(f->error,"canceled_before_next_request")||vr_translation_quality_blocking(yyjson_doc_get_root(issues)))goto quality_done;
+        }else if( (!strcmp(f->error,"canceled_before_next_request")||!strcmp(f->error,"canceled_before_checkpoint"))||vr_translation_quality_blocking(yyjson_doc_get_root(issues)))goto quality_done;
         yyjson_doc_free(issues);issues=NULL;yyjson_mut_doc_free(quality);quality=NULL;
         if(!vr_translation_quality_issues(&f->batch,&f->partial,yyjson_obj_get(yyjson_doc_get_root(ctx),"translation_constraints"),&quality,&e)||
            !(issues=immutable(quality))){f->error="quality_failed";goto quality_done;}
@@ -277,9 +262,14 @@ int main(int argc,char **argv){
     char *input=malloc(128U*1024U);if(!input)return 2;
     size_t n=fread(input,1,128U*1024U,stdin);yyjson_doc *options=yyjson_read(input,n,0);free(input);
     if(!options)return 2;
-    fixture f={0};f.provider=(vr_model_provider){.endpoint=argv[1],.api_type="openai",.reasoning_effort="default",
+    fixture f={0};f.provider=(vr_model_provider){.endpoint=argv[1],.model="fixture",.temperature=0.2,.api_type="openai",.reasoning_effort="default",
         .api_key="synthetic-model-key",.api_key_length=19U,.timeout_seconds=5U,.max_retries=1U};
     f.cancel_after=(unsigned)yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(options),"cancel_after"));
+    f.cancel_after_response=(unsigned)yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(options),"cancel_after_response"));
+    f.provider.context_window=yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(options),"window"));
+    f.provider.max_output_tokens=yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(options),"max_output_tokens"));
+    f.fixture_context_bytes=yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(options),"context_bytes"));
+    if(f.fixture_context_bytes>65536U)return 2;
     f.provider.enable_thinking=yyjson_get_bool(yyjson_obj_get(yyjson_doc_get_root(options),"thinking"));
     f.batch.rows=calloc(ROWS,sizeof(*f.batch.rows));f.batch.count=ROWS;
     if(!f.batch.rows)return 2;
