@@ -207,3 +207,37 @@ All previously exact malformed UUID and auth checks pass. Debug C17 build and
 original Rust isolated render management read regression on C pass. Ordinary
 finite four-digit dates tested; exotic years/infinity, unrelated worker wire
 protocol and all possible management mutations remain outside these samples.
+
+## Localized task stop/resume mutation UUID extraction
+
+Before changes, real paired isolated PG18 sampling on 38d5780 showed both
+POST /tasks/{id}/actions/{stop,resume} returned C JSON 400 for malformed UUID
+instead of Rust's Axum plain-text rejection, and valid simple/braced/URN missing
+IDs returned C 400 instead of Rust 404. Canonical missing, disallowed current
+state and unauthorized statuses/body were already exact.
+
+Reviewed original legacy_contracts.rs::stop_task/resume_task, router Path<Uuid>
+(with no Json body extractor), read_visible_task/V1Task, api.rs::authorize,
+AppError, scheduler.rs::stop_task_compat/resume_task_compat and lock_control_task,
+lock_control_ledgers, stop_task_locked/resume_task_locked, task_control_fence,
+legacy_control_fence, control_flow, historical cancellation intent and
+stop_remote_render, ownership blockers and the C task_control transaction/
+read DTO. Compared frontend tasks.ts/TasksPage.tsx and original task control
+tests. Reuse the already exact UUID decoder only for these two routes, after
+the same authorization gate. No changed stop/resume state, transaction,
+lock/fence, body, bulk or other mutation/worker behavior.
+
+Dedicated task_control_path_differential.py runs real Rust and C on randomly
+bound HTTP and disposable complete PostgreSQL18. Passed 54 exact raw status,
+Content-Type and bytes comparisons: 2 actions × (5 missing UUID spellings,
+5 disallowed-published spellings, 14 malformed, 3 unauthorized). Asserted
+protected rows including timestamp unchanged. Five paired historical sequences
+stop, idempotent stop and resume across canonical/uppercase/simple/braced/URN,
+including deliberately malformed JSON that both implementations ignore.
+Successful DTOs match apart from per-fixture identity and actual mutation clock;
+updated_at is checked against stored DB time, idempotent stop preserves it.
+Native simple UUID stop and URN resume retained current Stage Job ID/state,
+paused/resumed the exact workflow and emitted exactly the two expected events.
+No broad parser or URL normalization changes. Encoded slash/NUL, invalid
+percent encodings, every business fence and worker scheduling are not claimed
+by this targeted test.

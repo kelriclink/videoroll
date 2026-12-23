@@ -540,9 +540,9 @@ static bool task_asset_ids_from_path(const char *path, const char *tail,
     return valid_uuid_text(asset_id);
 }
 
-/* Only selected read-only task/render routes use this
- * extractor. Match uuid 1.29.3's lexical formats and Axum 0.8.9 Path
- * diagnostic precedence without changing write or worker route validation. */
+/* Selected task/render reads and the separately verified task stop/resume
+ * Path routes use this extractor. Match uuid 1.29.3 and Axum 0.8.9
+ * diagnostic precedence without changing other write or worker validation. */
 static bool read_task_uuid(const char *value, size_t length, char output[37],
                            char reason[128]) {
     const char *inner = value;
@@ -683,10 +683,11 @@ static int control_task(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_json_payload payload = {0};
     vr_task_read_status read_status;
-    if (!task_uuid_from_path(path, stop ? "/actions/stop" : "/actions/resume",
-                             task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, stop ? "/actions/stop" : "/actions/resume",
+                                  task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     const int status = vr_task_control(context->database, task_id, stop, &error);
     if (status != HTTP_STATUS_OK) {
