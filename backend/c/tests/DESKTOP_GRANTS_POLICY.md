@@ -17,3 +17,16 @@ Run:
     python3 backend/c/tests/desktop_grants_policy_oracle.py
 
 Cargo builds with --offline, ephemeral target; no network. This batch makes no route inventory status change.
+
+## Isolated transaction prototype (not an HTTP implementation)
+
+Second-stage source review re-read the original row-lock, auth and error order. This separate C test executable is **not linked to the server**, not installed, and requires a random marker row in a fixture-only database table, loopback DSN, and a compiled synthetic cookie secret. The harness starts an actual Rust API on a disposable random port and PG18 full schema, generates synthetic device cookies, and communicates with the C prototype through private stdin/stdout pipes (no real grant, secret or URL logged). Neither production routing nor the route ledger is touched.
+
+- Cookie selection uses the approved length-aware policy and existing C HMAC verifier, without generic service-token fallback. The C verifier currently signs the exact timestamp text whereas Rust parses it as i64 and signs canonical decimal. Prototype permits canonical positive decimal minted cookie timestamps only; leading zero/plus representations are deliberately refused pending independent common verifier compatibility. Password hash read/size limits and credential memory ownership still require review before live use.
+- Create validates after cookie auth, parameterizes every DB write, stores SHA256 token hash only, binds the fingerprint to subject and scope, creates UUIDv4 id and a 300-second expiry (database clock vs Rust process UTC; test compares bounded TTL), retries at most three hash collisions. Returned raw token is only transferred through the synthetic test pipe.
+- Authorize selects original row with FOR UPDATE, then separately evaluates expiry using clock_timestamp() after acquiring the lock (transaction now() would permit a stale grant after waiting). Uses the approved pure decision. UPDATE preserves unrelated JSON keys and last_error, updates consumed_at only on successful WebSocket consumption, preserves revoked_at as original. Invalid scope/expired/exhausted transitions commit and deny; static asset path commits unchanged; invalid/missing owner/resource/status rolls back. No token reuse side channel beyond original distinctions.
+- No desktop ingress trust path exists yet. The prototype accepts only synthetic provided spans; trusted reverse-proxy original URI/TLS and raw duplicate header/length/NUL handling, async request dispatch, existing body framing/limits, error envelope and timeout fidelity, connection/transaction shutdown, scope size limits and live ingress bypass prevention still need separate independent review. Do not activate based solely on the transaction tests.
+
+Run:
+    cmake --build backend/c/.deps/cmake-debug --target vr_desktop_grants_transaction_driver -j1
+    VIDEOROLL_RUST_TEST_BINARY=/path/to/rust/videoroll-v2 python3 backend/c/tests/desktop_grants_transaction_differential.py

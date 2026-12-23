@@ -263,6 +263,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_desktop_grants_policy_driver tests/desktop_grants_policy_driver.c)
     target_link_libraries(vr_desktop_grants_policy_driver PRIVATE vr_services)
     target_compile_options(vr_desktop_grants_policy_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Isolated transaction prototype; not linked into server or installed.
+    add_executable(vr_desktop_grants_transaction_driver tests/desktop_grants_transaction_driver.c)
+    target_link_libraries(vr_desktop_grants_transaction_driver PRIVATE vr_services)
+    target_compile_options(vr_desktop_grants_transaction_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_agent_verification_test tests/agent_verification.c)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
