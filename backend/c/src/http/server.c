@@ -855,9 +855,10 @@ static int list_task_assets(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_task_read_status result;
 
-    if (!task_uuid_from_path(path, "/assets", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, "/assets", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     result = vr_task_assets_json(context->database, task_id, &payload, &error);
     return respond_task_read(wsi, session, result, &payload);
@@ -940,9 +941,10 @@ static int list_task_subtitle_jobs(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_task_read_status result;
 
-    if (!task_uuid_from_path(path, "/subtitle_jobs", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, "/subtitle_jobs", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
@@ -1000,9 +1002,10 @@ static int list_task_dubbing_jobs(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_task_read_status result;
 
-    if (!task_uuid_from_path(path, "/dubbing_jobs", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, "/dubbing_jobs", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
@@ -1024,9 +1027,10 @@ static int list_task_publish_jobs(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_task_read_status result;
 
-    if (!task_uuid_from_path(path, "/publish_jobs", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, "/publish_jobs", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,

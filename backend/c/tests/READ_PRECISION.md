@@ -241,3 +241,31 @@ paused/resumed the exact workflow and emitted exactly the two expected events.
 No broad parser or URL normalization changes. Encoded slash/NUL, invalid
 percent encodings, every business fence and worker scheduling are not claimed
 by this targeted test.
+
+## Task asset/subtitle/dubbing/publish job list Path UUID extraction
+
+Actual Rust/C pre-edit sample on 38d5780 + task-control precision verified
+all four GET routes returned C JSON 400 instead of Axum text for malformed
+UUID, and C 400 for valid simple, braced and URN spellings instead of 200.
+Canonical 200/404 already matched. For the job lists, malformed path combined
+with invalid limit showed that Rust's Path extractor takes precedence.
+
+Reviewed original legacy_contracts.rs::task_assets/subtitle_jobs/dubbing_jobs/
+publish_jobs, Path(id) and optional Query<LimitQuery> registration, visible task
+guard, typed AssetInfo and Rust/native/legacy/mixed/SAU job projections (including
+dubbing P2 progress/receipt joins and separate sidecar limits). Compared C
+server handlers/query_limit and task_read.c corresponding access/existence,
+limits/SQL/payloads, original frontend tasks API and existing populated
+read precision fixture. Only replace their individual path decoders with the
+same reviewed Axum-style single-ID decoder. No query parsing/limits, auth,
+DB SQL/ordering, other routes, mutation or worker behavior changed.
+
+Full paired isolated PG18/random ports: 250 comparisons, all exact. Added 101
+comparisons across these four routes: 5 populated UUID spellings each, 4 missing
+spellings each, 14 malformed raw status/Content-Type/body each, three malformed
+path+query precedence checks, and 6 valid limit checks. Separately checked
+12 unauthorized requests. Includes real assets and native/legacy/mixed job
+fixtures; no empty-list-only assertion. Existing native/legacy render,
+task, timestamp and prior raw UUID regressions continue passing. Full Debug
+build, unit and route audit pass. Malformed query *alone* and broad URL
+normalization cases remain outside this localized patch.

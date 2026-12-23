@@ -387,6 +387,40 @@ def main():
                 assert fixture.sql(f"SELECT status FROM tasks WHERE id='{repair}'") == "published"
                 # Compare both runtimes on the now-reconciled DB state.
                 compare("/tasks?limit=500", expected=200, exact_required=True)
+                # All four single-ID asset/job list routes use Path<Uuid>
+                # before optional Query extraction. Use populated actual rows.
+                for suffix in ("/assets","/subtitle_jobs","/dubbing_jobs","/publish_jobs"):
+                    canonical=compare(base+suffix,expected=200,exact_required=True)
+                    assert canonical,(suffix,"expected populated fixture")
+                    for value in (task.upper(),task.replace("-",""),"%7B"+task+"%7D","URN:UUID:"+task.upper()):
+                        assert compare("/tasks/"+value+suffix,expected=200,exact_required=True)==canonical
+                    if suffix != "/assets":
+                        assert compare("/tasks/"+task.replace("-","")+suffix+"?limit=1",expected=200,exact_required=True) == compare(base+suffix+"?limit=1",expected=200,exact_required=True)
+                    missing_id=missing.rsplit("/",1)[1]
+                    for value in (missing_id,missing_id.replace("-",""),"%7B"+missing_id+"%7D","URN:UUID:"+missing_id):
+                        assert compare("/tasks/"+value+suffix,expected=404,exact_required=True)=={"detail":"resource not found: task not found"}
+                    bads = ("not-a-uuid","bad","0"*31,"0"*33,"0"*36,
+                            "00000000-0000-0000-0000-00000000009g",
+                            "00000000-0000-0000-0000-00000000009",
+                            "00000000-0000-0000-00000000-00000099",
+                            "00000000-0000-0000-000000000000",
+                            "%7B00000000-0000-0000-0000-00000000009g%7D",
+                            "urn:uuid:00000000-0000-0000-0000-00000000009",
+                            "0"*50+"g","bad%E4%B8%AD","%6eot-a-uuid")
+                    paths=["/tasks/"+value+suffix for value in bads]
+                    if suffix!="/assets":
+                        paths.append("/tasks/not-a-uuid"+suffix+"?limit=oops")
+                    for path in paths:
+                        rust,c=[request(p[2],path,raw_response=True) for p in instances]
+                        assert rust==c,(path,rust,c)
+                        assert rust[:2]==(400,"text/plain; charset=utf-8")
+                        assert rust[2].startswith(b"Invalid URL: Cannot parse `id`")
+                        counts["exact"]+=1
+                    for value in ("not-a-uuid",task,task.replace("-","")):
+                        rust,c=[request(p[2],"/tasks/"+value+suffix,False) for p in instances]
+                        assert rust==c==(401,"application/json",{"detail":"not authorized"})
+                    print("PASS task list exact UUID spelling, populated response, missing and raw errors",suffix,flush=True)
+
                 # Run native management on the same disposable database, with
                 # the legacy services stopped. A real awaiting native render
                 # uses updated_at as its derived heartbeat; opaque values stay literal.
