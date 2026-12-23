@@ -162,12 +162,31 @@ namespace, H1 and H2 results:
   include input/ass/srt/audio (normal and dubbed handoff). Windows
   worker formats role literally in a URL from the spec and preserves
   range/output fence semantics. Literal role passes raw gate; encoded
-  non-UUID role (e.g. %69nput) is conservatively denied. A typed exact
-  role exception could preserve known roles after validating complete
-  legacy/native spec vocabulary; do not broadly permit arbitrary
-  escaped path data. Actual protected artifact/Range and output
-  multipart gateway wire tests remain required. Direct backend binary
-  Range/lease tests do not establish reverse proxy qualification.
+  non-UUID role (e.g. %69nput) is conservatively denied by the base
+  policy. `caddy_artifact_raw_path_experiment.py` adds a typed exact
+  candidate for the four generated roles in native `build_spec` and
+  `media/dubbing_handoff.rs`, with case-sensitive exact literal/escaped
+  ASCII characters only, canonical UUID, GET, literal worker roots
+  `/render-workers/v1` and `/api/render-workers/v1` only. It leaves the
+  existing general rule unchanged and does not admit arbitrary encoded
+  role data. Rust `ArtifactSpec.role` is String rather than enum; a
+  stored legacy spec can contain a different role, including a slash or
+  literal percent. That wider domain is a cutover blocker, not an
+  assumption that all stored specs match generated vocabulary. C's
+  current worker artifact path parser accepts canonical UUID only;
+  other Rust UUID spellings are likewise not repaired by this candidate.
+  Actual Caddy 2.11.2 HTTP/1.1 and HTTP/2 h2c on both worker roots
+  each passed 12 URI forms, full and partial Range bytes, exact media
+  headers (content type/length, accept/content range, nosniff),
+  unauthorized/wrong owner and expired lease, invalid Range, missing
+  role and all malformed raw separator/control/static cases. Execution
+  row unchanged by reads and blocked paths. Direct Rust accepted
+  `custom%3Alegacy` and `in%2Fput` in synthetic committed spec, but
+  candidate blocked both; literal `custom:legacy` still matched exactly.
+  Previous base, device, platform and namespace checks also passed.
+  Actual output multipart gateway, large video transfer and disconnect
+  tests remain required. Direct backend binary Range/lease tests alone
+  do not establish reverse proxy qualification.
 - Provider ID: frontend translate.ts uses encodeURIComponent; browser
   gateway `valid_provider` requires 1…128 ASCII [A-Za-z0-9_-]. Existing
   generated IDs are UUIDs or literal builtins legacy/index_translate;
