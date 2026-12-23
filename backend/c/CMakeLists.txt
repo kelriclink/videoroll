@@ -293,6 +293,14 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_system_resource_cache_test PRIVATE include)
     target_link_libraries(vr_system_resource_cache_test PRIVATE Threads::Threads)
     target_compile_options(vr_system_resource_cache_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    # Synthetic DTO envelope + shared cache, not a live resource route.
+    add_executable(vr_system_resource_envelope_test tests/system_resource_envelope.c
+        src/services/system_resource_envelope.c src/services/system_resource_local.c
+        src/services/system_resource_gpu_projection.c src/services/system_resource_probe.c
+        src/services/system_resource_readiness.c src/services/system_resource_cache.c)
+    target_include_directories(vr_system_resource_envelope_test PRIVATE include)
+    target_link_libraries(vr_system_resource_envelope_test PRIVATE vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
+    target_compile_options(vr_system_resource_envelope_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     add_executable(vr_download_progress_test tests/download_progress.c)
     target_link_libraries(vr_download_progress_test PRIVATE vr_services)
     target_compile_options(vr_download_progress_test PRIVATE

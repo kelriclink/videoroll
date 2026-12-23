@@ -303,3 +303,52 @@ CPU/Intel/NVIDIA/disks execution scheduling. Live integration must run
 bounded probes concurrently, respect shared sample/cache ownership,
 settings before lock, clock/cancellation semantics and frontend 10s
 budget, plus previous trusted diagnostic and PMU streaming gates.
+
+## Sixth stage: synthetic complete envelope and shared sample integration
+
+`system_resource_envelope.c` composes the prior reviewed local, NVIDIA/
+PMU and CUDA projections into the exact original full ResourceSample JSON
+field set using **supplied synthetic inputs and sampled-at strings only**.
+Pure Intel metadata projection preserves optional device null, valid
+/dev/dri/renderD[digits], missing metadata, non-Intel vendor, available
+Intel slot/driver/PCI/model, repeated 0x trim, PMU-supported max engine
+usage (including zero), and original Chinese detail; no actual device
+metadata or driver access. NVIDIA nonnull fragment receives its own
+timestamp; null stays null. Public resource event fixture constructs
+original `realtime.rs` v/type/event_id/topics/name/data with injected
+synthetic UUID. Does not create real WebSocket events.
+
+Original source-extracted Rust oracle runs `sample_uncached` full DTO,
+`gpu_sample`, `nvidia_sample`, `disk_sample`, `cuda_readiness`, and
+event expression. Only fixture paths/clocks/PMU buffered read/synthetic
+PID map substituted; actual CPU/mem/cgroup reads are bound synthetic
+/proc/cgroup paths inside private user/mount/PID namespace, original
+cpu_sample static counters => null. Rust metadata/canonicalize/readlink
+uses temporary synthetic sysfs directory and driver link. Fake df and
+nvidia-smi binaries in private bind-mounted marked bin, original Rust
+PATH and reviewed bounded C fake command adapter exercise same fixed
+argv. Never real GPU, device command, actual user cmdline, actual /run
+readiness or production settings. Seven exact full JSON+event cases:
+Intel disabled/invalid/missing/non-Intel/available+valid PMU/zero
+usage/PMU unavailable, missing PCI/driver, NVIDIA unavailable,
+missing/stale/future CUDA, cgroup v1 fallback and unavailable disk.
+
+C test runner creates dormant shared cache manager: synthetic first
+HTTP-like request produces full JSON fixture held by test, second
+WS-like at fake 2999ms reuses same snapshot token (exactly one full and
+NVIDIA collection), event data exactly same JSON. Actual cache TTL,
+concurrency and teardown tested in prior independent manager tests.
+ASan/UBSan/leak full fixture pass. Native server does not link this
+envelope or previous dormant resources modules. This is the first
+end-to-end synthetic DTO acceptance, not live route or WS support.
+
+Remaining cutover gates: integrate trusted bounded **live** read adapters
+and real available_parallelism/privacy review, secure device/sysfs and
+root-owned readiness file handling, NVIDIA role reader bounded to owned
+scope, incremental Intel streaming (need-more/completed-null/invalid,
+arbitrary chunks, timeout/group ownership), actual parallel collect
+scheduling within UI 10s deadline, real settings/HTTP auth and shared
+WS event lifecycle/cache shutdown integration. Synthetic collectors run
+serially in the test (deterministic mock commands), not a claim of
+runtime timing or full original concurrency. No placeholder production
+response; route inventory stays not_started, no contract_verified.
