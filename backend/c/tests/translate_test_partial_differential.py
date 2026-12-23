@@ -1,6 +1,6 @@
 """Actual dual-entry validation-only C HTTP partial; no model transport or
 credential resolution. Invalid Rust cases must reject before any mock call."""
-import copy,json,subprocess,tempfile,threading,socket,http.client,pathlib
+import copy,json,subprocess,tempfile,threading,socket,http.client,pathlib,os
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
@@ -36,6 +36,40 @@ def raw_mime(port,prefix,headers,value):
         except (OSError,http.client.HTTPException):return None
 def snapshot():
     return f.sql("SELECT jsonb_build_object('settings',(SELECT jsonb_agg(to_jsonb(s) ORDER BY key) FROM app_settings s WHERE key IN ('subtitle.auto_profile','subtitle.translate','subtitle.model_providers')),'usage',(SELECT count(*) FROM ai_usage_events))::text")
+def large_setting(key,value):
+    sql="INSERT INTO app_settings(key,value_json,version) VALUES("+f.literal(key)+","+f.literal(json.dumps(value,ensure_ascii=False))+"::jsonb,1) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json"
+    subprocess.run(["docker","exec","-i",f.CONTAINER,"psql","-U","postgres","-q","-v","ON_ERROR_STOP=1"],
+                   input=sql,text=True,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+def fingerprint():
+    return f.sql("SELECT jsonb_build_object('settings',md5((SELECT jsonb_agg(to_jsonb(s) ORDER BY key) FROM app_settings s WHERE key IN ('subtitle.auto_profile','subtitle.translate','subtitle.model_providers'))::text),'usage',(SELECT count(*) FROM ai_usage_events))::text")
+def oversized_metadata(rust,c,prefix,headers,profile,entry,mock):
+    huge="x"*(2*1024*1024+17)
+    zeros="0"*(2*1024*1024+17)
+    nested=0
+    for _ in range(200):nested={"x":nested}
+    valid={"id":"m"}
+    models=[
+       (dict(valid,context_window=nested,max_output_tokens=101),501,False),
+       (dict(valid,context_window=huge,max_output_tokens=101),501,False),
+       (dict(valid,context_window="+"+zeros+"100",max_output_tokens=101),400,True),
+       (dict(valid,context_window=100,max_output_tokens="+"+zeros+"101"),400,True),
+       (dict(valid,context_window=10.0,max_output_tokens=11),501,False),
+       (dict(valid,context_window="000100\n",max_output_tokens=101),501,False)]
+    for model,expected,compare in models:
+        large_setting("subtitle.auto_profile",profile);large_setting("subtitle.translate",{})
+        large_setting("subtitle.model_providers",{"providers":[dict(entry,models=[model])]})
+        before=fingerprint();mock.calls=0
+        b=call(c,prefix,headers,{"text":"bounded metadata"})
+        assert b[0]==expected,(b,expected)
+        if compare:
+            a=call(rust,prefix,headers,{"text":"bounded metadata"});assert a==b,(a,b)
+        assert fingerprint()==before and mock.calls==0
+    for prof,status in [(dict(profile,translate_provider=huge),502),(dict(profile,translate_model_id=huge),501),(dict(profile,translate_provider=nested),501)]:
+        large_setting("subtitle.auto_profile",prof);large_setting("subtitle.model_providers",{"providers":[entry]})
+        before=fingerprint();mock.calls=0
+        assert call(c,prefix,headers,{"text":"bounded mode"})[0]==status
+        assert fingerprint()==before and mock.calls==0
+    print("PASS SQL-bounded malformed/nested/oversize metadata, long leading-zero token parity, mode/id bound, no calls/writes",prefix,flush=True)
 def main():
     mock=ThreadingHTTPServer(("127.0.0.1",0),Mock);mock.calls=0
     threading.Thread(target=mock.serve_forever,daemon=True).start()
@@ -75,7 +109,8 @@ def main():
             variants[4]=(dict(profile,translate_model_id=""),[entry],{})
             for prof,rows,settings in variants:cases.append(({"text":"test"},prof,{"providers":rows},settings,None))
             for ri,ci,prefix,headers in ((0,2,"/api/v1",read.API),(1,3,"",read.HEADER)):
-                for i,(body,prof,catalog,settings,_) in enumerate(cases):
+                fast=os.environ.get("VIDEOROLL_TRANSLATE_METADATA_ONLY")=="1"
+                for i,(body,prof,catalog,settings,_) in enumerate([] if fast else cases):
                     seed(prof,catalog,settings);before=snapshot();mock.calls=0
                     a=call(instances[ri][2],prefix,headers,body)
                     b=call(instances[ci][2],prefix,headers,body)
@@ -101,7 +136,9 @@ def main():
                 assert raw_mime(instances[ci][2],prefix,headers,b"application/json\0junk")==415
                 assert raw_mime(instances[ci][2],prefix,headers,b"application/json; x")==415
                 assert before==snapshot() and mock.calls==0
-                print("PASS",len(cases),"exact pre-secret invalid status/business DTO; type/syntax status, valid501 and no model/usage",prefix,flush=True)
+                if not fast:print("PASS",len(cases),"exact pre-secret invalid status/business DTO; type/syntax status, valid501 and no model/usage",prefix,flush=True)
+                if os.environ.get("VIDEOROLL_TRANSLATE_METADATA_ONLY")!="regression":
+                    oversized_metadata(instances[ri][2],instances[ci][2],prefix,headers,profile,entry,mock)
     finally:
         for i in reversed(instances):f.stop(i)
         mock.shutdown();mock.server_close()
