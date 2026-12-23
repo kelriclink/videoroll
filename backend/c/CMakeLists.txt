@@ -184,14 +184,18 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_bilibili_type_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Dormant pure egress policy, deliberately linked only to offline test.
     # Do not attach it to vr_services, vr_http, or any live request path.
-    add_library(vr_egress_policy STATIC src/services/egress_policy.c)
+    add_library(vr_egress_policy STATIC src/services/egress_policy.c src/services/egress_resolver_stage.c)
     target_include_directories(vr_egress_policy PUBLIC include)
-    target_link_libraries(vr_egress_policy PRIVATE vr_yyjson vr_external_deps m)
+    target_link_libraries(vr_egress_policy PRIVATE vr_yyjson vr_external_deps Threads::Threads m)
     target_compile_options(vr_egress_policy PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_egress_policy_test tests/egress_policy.c)
     target_link_libraries(vr_egress_policy_test PRIVATE vr_egress_policy)
     target_compile_options(vr_egress_policy_test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_egress_resolver_stage_test tests/egress_resolver_stage.c)
+    target_link_libraries(vr_egress_resolver_stage_test PRIVATE vr_egress_policy)
+    target_compile_options(vr_egress_resolver_stage_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_download_progress_test tests/download_progress.c)
     target_link_libraries(vr_download_progress_test PRIVATE vr_services)

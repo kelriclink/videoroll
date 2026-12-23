@@ -99,6 +99,12 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### Egress resolver 生命周期（纯离线 fixture，仍未启用 fetch）
+
+- 逐项对照 Rust `egress_gateway_v1.rs::endpoint`（16 个实际阻塞任务 permit、spawn_blocking 捕获 permit、即使 HTTP future 超时也不提前释放、保留 resolver preference 且 mixed/private 全拒绝）与 `fetch/fetch_http` overall deadline；尚无真实 libc resolver 或 dial。
+- C dormant `egress_resolver_stage.c` 注入 fixture callback，独立 worker/caller 引用、immutable target、绝对 monotonic deadline/nonblocking poll、16 上限和 late result 拒绝；实际 callback 返回后才释放 worker-owned 状态/slot，shutdown stop/drain timeout 时不允许 free，保留 caller handle；literal shortcut 不需要 DNS。当前 saturation 返回 BUSY，与 Rust queued wait 不同，未来接入必须明确 bounded queue/deadline策略。
+- 私有 network namespace `vr_egress_resolver_stage_test` 通过取消/超时后仍占 slot、实际返回后回收、16满/17拒绝、stop/drain/拒绝过早销毁、混合/IP/port/empty/excess/失败/改 target、late result、literal、caller handle after pool destroy；另五轮重复及 GCC ASan/UBSan/leak 测试。仅测试链接，无 DNS/socket/transport/server symbol，详见 EGRESS_POLICY_PLAN.md。POST /fetch 仍 not_started 501，无路由计数变化、不部署。
+
 ### Egress SSRF 基础策略（纯离线，未启用 fetch）
 
 - `EGRESS_POLICY_PLAN.md` 记录原 Rust 从鉴权、JSON、URL、IP/all-DNS、pinned dial、跳转、body/headers 到 research adapter 的完整行为与剩余 transport 安全门槛。C `egress_policy.c` 只进入独立测试库/程序，不链接服务或 HTTP，不含 DNS/socket/curl_easy transport；仅语法候选、纯 IP/all-answer 校验和保守 header/JSON 限额。
