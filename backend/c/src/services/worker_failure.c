@@ -375,6 +375,128 @@ bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_
     return download_worker_settle(database,lease,false,true,reason,error);
 }
 
+/* The global Rust loop reconciles crashed final attempts independently of
+ * queue pause. This one bounded maintenance primitive does not claim or
+ * execute jobs, quarantine publication, or start a worker. Each candidate
+ * uses Task -> Workflow -> Job locks, with a fresh eligibility recheck. */
+static bool worker_reconcile_exhausted_one(vr_db_pool *database,const char *id,
+    const char *task,const char *flow,bool *changed,vr_error *error) {
+    static const char message[]="stage attempt budget exhausted after worker lease expiry";
+    vr_db_transaction *tx=NULL;
+    vr_db_result *row=NULL,*updated=NULL;
+    bool okay=false;
+    *changed=false;
+    if (!vr_db_transaction_begin(database,&tx,error)) goto done;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust'"
+        " AND status<>'canceled'::task_status FOR UPDATE",1,(const char *const[]){task},&row,error)) goto done;
+    if (vr_db_result_rows(row)==0U) {okay=true;goto done;}
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid AND task_id=$2::uuid"
+        " AND state='running' FOR UPDATE",2,(const char *const[]){flow,task},&row,error)) goto done;
+    if (vr_db_result_rows(row)==0U) {okay=true;goto done;}
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "UPDATE vr2_jobs j SET state='failed',last_error=$4,lease_token=NULL,lease_until=NULL,"
+        " finished_at=now(),updated_at=now()"
+        " WHERE j.id=$1::uuid AND j.task_id=$2::uuid AND j.workflow_id=$3::uuid"
+        " AND j.stage<>'publish' AND j.attempts>=j.max_attempts"
+        " AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))"
+        " AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.state='running'"
+        " AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb"
+        " OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=j.generation)"
+        " RETURNING j.stage,j.attempts::text",
+        4,(const char *const[]){id,task,flow,message},&updated,error)) goto done;
+    if (vr_db_result_rows(updated)==0U) {okay=true;goto done;}
+    const char *stage=vr_db_result_value(updated,0,0,NULL),*attempts=vr_db_result_value(updated,0,1,NULL);
+    if (vr_db_result_rows(updated)!=1U || !stage || !attempts) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"invalid exhausted job update");goto done;
+    }
+    if (strcmp(stage,"subtitle")==0 &&
+        !download_settlement_command(tx,
+        "UPDATE subtitle_jobs s SET status='failed',error_message=$2,lease_owner=NULL,lease_until=NULL,"
+        " updated_at=now() FROM vr2_jobs j WHERE j.id=$1::uuid AND s.id=j.id AND s.operation_key=j.operation_key",
+        2,(const char *const[]){id,message},false,error)) goto done;
+    if (!vr_db_transaction_query(tx,
+        "SELECT $2::text='dubbing' AND COALESCE((configuration->'parallel_echo'='true'::jsonb"
+        " OR configuration->'parallel_youdub'='true'::jsonb),false) AND current_stage<>'dubbing'"
+        " FROM vr2_workflows WHERE id=$1::uuid",
+        2,(const char *const[]){flow,stage},&row,error)) goto done;
+    const char *independent=vr_db_result_value(row,0,0,NULL);
+    if (!independent || (strcmp(independent,"t")!=0&&strcmp(independent,"f")!=0)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"invalid exhausted job workflow cursor");goto done;
+    }
+    if (strcmp(independent,"f")==0 &&
+        (!download_settlement_command(tx,
+         "UPDATE vr2_workflows SET state='failed',last_error=$2,updated_at=now() WHERE id=$1::uuid",
+         2,(const char *const[]){flow,message},true,error) ||
+         !download_settlement_command(tx,
+         "UPDATE tasks SET status='failed'::task_status,error_code='V2_WORKFLOW_FAILED',error_message=$2,"
+         " updated_at=now() WHERE id=$1::uuid AND status NOT IN ('published'::task_status,'canceled'::task_status)",
+         2,(const char *const[]){task,message},false,error))) goto done;
+    if (!download_settlement_command(tx,
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.failed_attempt',"
+        " jsonb_build_object('stage',$3::text,'attempts',$4::integer,'state','failed',"
+        " 'reason','lease_attempt_budget_exhausted'))",
+        4,(const char *const[]){flow,id,stage,attempts},true,error)) goto done;
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;
+    *changed=okay;
+done:
+    vr_db_result_free(row);
+    vr_db_result_free(updated);
+    if (tx) vr_db_transaction_rollback(tx);
+    return okay;
+}
+
+bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,vr_error *error) {
+    vr_db_result *candidates=NULL;
+    bool okay=false;
+    if (!database || !changed || !error) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid exhausted-job reconciliation arguments");
+        return false;
+    }
+    *changed=0UL;
+    if (!vr_db_query_params(database,
+        "SELECT j.id::text,j.task_id::text,j.workflow_id::text FROM vr2_jobs j"
+        " JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
+        " WHERE t.runtime_owner='rust' AND t.status<>'canceled'::task_status"
+        " AND w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing'"
+        " AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb)))"
+        " AND w.generation=j.generation AND j.stage<>'publish' AND j.attempts>=j.max_attempts"
+        " AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))"
+        " ORDER BY j.updated_at,j.id LIMIT 100",0,NULL,&candidates,error)) goto done;
+    if (vr_db_result_columns(candidates)!=3U || vr_db_result_rows(candidates)>100U) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"invalid exhausted job candidates");goto done;
+    }
+    /* Copy bounded UUID rows while PGresult owns them. The pool wrapper
+     * leases its connection until result_free; release before transactions
+     * so even a single-connection maintenance caller cannot deadlock. */
+    char identities[100][3][37];
+    const size_t count=vr_db_result_rows(candidates);
+    for (size_t i=0U;i<count;++i) {
+        for (size_t column=0U;column<3U;++column) {
+            size_t length=0;
+            const char *value=vr_db_result_value(candidates,i,column,&length);
+            if (!value || length!=36U) {
+                vr_error_set(error,VR_ERROR_INTERNAL,"invalid exhausted job identity");goto done;
+            }
+            memcpy(identities[i][column],value,length);
+            identities[i][column][length]='\0';
+        }
+    }
+    vr_db_result_free(candidates);candidates=NULL;
+    for (size_t i=0U;i<count;++i) {
+        bool updated=false;
+        if (!worker_reconcile_exhausted_one(database,identities[i][0],identities[i][1],
+                                           identities[i][2],&updated,error)) goto done;
+        if (updated) ++*changed;
+    }
+    vr_error_clear(error);okay=true;
+done:
+    vr_db_result_free(candidates);
+    return okay;
+}
+
 bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,
                              const char *execution_id, const char *error,
                              size_t error_length, int *status) {
