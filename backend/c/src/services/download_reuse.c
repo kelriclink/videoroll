@@ -100,8 +100,8 @@ static bool verification_active(void *context, vr_error *error) {
 }
 
 /* The probe opens the same regular file descriptor instead of resolving the key again. */
-static bool probe_duration(const char *binary, int file, verification_guard *guard,
-                                int64_t *milliseconds, vr_error *error) {
+static bool probe_duration_impl(const char *binary, int file, verification_guard *guard,
+                                bool rust_errors, int64_t *milliseconds, vr_error *error) {
     if (guard && !verification_active(guard,error)) return false;
     int output[2];
     if (pipe(output) != 0) goto unavailable;
@@ -164,6 +164,10 @@ static bool probe_duration(const char *binary, int file, verification_guard *gua
             (void)kill(child,SIGKILL);
             do { waited=waitpid(child,&status,0); } while (waited<0 && errno==EINTR);
             if (interrupted) return false;
+            if (rust_errors && verification_now()>=deadline) {
+                vr_error_set(error,VR_ERROR_UNAVAILABLE,"source probe timed out");
+                return false;
+            }
             goto unavailable;
         }
     } else {
@@ -182,11 +186,20 @@ static bool probe_duration(const char *binary, int file, verification_guard *gua
             waited = waitpid(child, &status, 0);
         } while (waited < 0 && errno == EINTR);
     }
-    if (!complete || waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    if (!complete || waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        if (rust_errors && complete && waited==child) {
+            vr_error_set(error,VR_ERROR_UNAVAILABLE,
+                WIFSIGNALED(status)&&WTERMSIG(status)==SIGALRM?"source probe timed out":"ffprobe cannot parse the rendered media");
+            return false;
+        }
         goto unavailable;
+    }
 
     vr_json_document *document = NULL;
-    if (!vr_json_parse(buffer, length, sizeof(buffer), &document, error)) goto unavailable;
+    if (!vr_json_parse(buffer, length, sizeof(buffer), &document, error)) {
+        if (rust_errors) {vr_error_set(error,VR_ERROR_UNAVAILABLE,"invalid ffprobe output");return false;}
+        goto unavailable;
+    }
     vr_json_value root = vr_json_root_value(document);
     vr_json_value format = vr_json_object_get_value(document, root, "format");
     vr_json_value duration = vr_json_object_get_value(document, format, "duration");
@@ -210,6 +223,12 @@ static bool probe_duration(const char *binary, int file, verification_guard *gua
         char *end;
         double seconds = strtod(duration_text, &end);
         double rounded = round(seconds * 1000.0);
+        if (end == duration_text + duration_length && isfinite(seconds) &&
+            seconds >= 0.1 && (seconds >= (double)INT64_MAX/1000.0 || rounded >= (double)INT64_MAX) && rust_errors) {
+            vr_json_document_free(document);
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"source duration invalid");
+            return false;
+        }
         if (end == duration_text + duration_length && isfinite(rounded) &&
             seconds >= 0.1 && rounded < (double)INT64_MAX) {
             *milliseconds = (int64_t)rounded;
@@ -218,10 +237,19 @@ static bool probe_duration(const char *binary, int file, verification_guard *gua
     }
     vr_json_document_free(document);
     if (valid) return true;
+    if (rust_errors) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"media missing a valid video stream or duration");
+        return false;
+    }
 
 unavailable:
     vr_error_set(error, VR_ERROR_UNAVAILABLE, "ffprobe did not return valid video duration");
     return false;
+}
+
+static bool probe_duration(const char *binary, int file, verification_guard *guard,
+                           int64_t *milliseconds, vr_error *error) {
+    return probe_duration_impl(binary,file,guard,false,milliseconds,error);
 }
 
 bool vr_download_probe_duration(const char *binary, int file,
@@ -432,6 +460,173 @@ done:
     if (transaction != NULL) vr_db_transaction_rollback(transaction);
     vr_db_result_free(asset);
     for (size_t index = 0U; index < FIELD_COUNT; ++index) free(fields[index]);
+    return okay;
+}
+
+/* Bounded existing-asset execution only. Missing media stays unclaimed for the
+ * future ordinary transfer worker. Index-Echo needs parallel dubbing admission,
+ * not implemented here: do not claim a workflow we cannot faithfully advance. */
+bool vr_download_ordinary_reuse(vr_db_pool *database, const vr_config *config,
+                                const char *task_id, const char *workflow_id,
+                                bool *settled, vr_error *error) {
+    *settled = false;
+    const char *backend = getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+    if (backend && strcmp(backend,"index-echo")==0) return true;
+    if (!uuid_text(task_id) || !uuid_text(workflow_id)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"task and workflow must be UUIDs");
+        return false;
+    }
+    const char *params[]={task_id,workflow_id};
+    enum { ID, KEY, SHA, SIZE, TYPE, URL, N };
+    char *fields[N]={0};
+    vr_db_result *row=NULL;
+    vr_db_transaction *tx=NULL;
+    vr_download_job_lease lease={0};
+    bool claimed=false, suspended=false, okay=false;
+    bool probe_failure=false;
+    int fd=-1;
+    if (!vr_db_query_params(database,
+        "SELECT a.id::text,a.storage_key,a.sha256,a.size_bytes::text,t.source_type::text,t.source_url"
+        " FROM tasks t JOIN vr2_workflows w ON w.task_id=t.id"
+        " JOIN LATERAL (SELECT id,storage_key,sha256,size_bytes FROM assets"
+        " WHERE task_id=t.id AND kind='video_raw'::asset_kind"
+        " ORDER BY created_at DESC,id DESC LIMIT 1) a ON true"
+        " WHERE t.id=$1::uuid AND w.id=$2::uuid AND t.runtime_owner='rust'"
+        " AND t.status<>'canceled'::task_status AND t.source_type IN ('local','youtube')"
+        " AND w.state='running' AND w.current_stage='download'"
+        " AND NOT COALESCE(w.configuration->'manual_download_only'='true'::jsonb,false)"
+        " AND NOT (w.configuration ? 'source_recovery')",
+        2,params,&row,error)) goto done;
+    if (vr_db_result_rows(row)==0U) { okay=true; goto done; }
+    for (size_t i=0;i<N;++i) {
+        const char *value=vr_db_result_value(row,0,i,NULL);
+        if (value && !(fields[i]=strdup(value))) {
+            vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to copy raw evidence"); goto done;
+        }
+    }
+    vr_db_result_free(row); row=NULL;
+    if (!fields[KEY] || !task_raw_key(fields[KEY],task_id)) { okay=true; goto done; }
+    char video[12];
+    if (strcmp(fields[TYPE],"youtube")==0 &&
+        (!fields[URL] || !vr_youtube_video_id_from_url(fields[URL],video,error))) {
+        vr_error_clear(error); okay=true; goto done;
+    }
+    uint64_t opened_size=0,size=0;
+    fd=vr_storage_open_file(config->storage_root,fields[KEY],&opened_size,error);
+    if (fd<0) {
+        if (error->code==VR_ERROR_NOT_FOUND) {vr_error_clear(error); okay=true;}
+        goto done;
+    }
+    if (opened_size==0) {okay=true;goto done;}
+    if (!vr_download_claim_ordinary(database,task_id,workflow_id,config->job_lease_seconds,
+                                   &lease,&claimed,error)) goto done;
+    if (!claimed) {okay=true;goto done;}
+    verification_guard guard={database,config,&lease,&suspended,0.0,0.0};
+    struct stat before,after;
+    char sha[65], bytes[32], duration[32], generation[16];
+    int64_t ms;
+    if (fstat(fd,&before)!=0) {vr_error_set(error,VR_ERROR_UNAVAILABLE,"unable to inspect registered source");goto done;}
+    if (!vr_storage_fd_sha256_controlled(fd,sha,&size,verification_active,&guard,error)) goto done;
+    (void)snprintf(bytes,sizeof(bytes),"%" PRIu64,size);
+    if (size!=opened_size || (fields[SHA] && strcasecmp(fields[SHA],sha)!=0) ||
+        (fields[SIZE] && strcmp(fields[SIZE],bytes)!=0)) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"registered source checksum/size mismatch; reconcile source before retry");goto done;
+    }
+    /* Unlike a candidate discovery probe, failure of the chosen registered
+     * media is a normal Rust stage failure; only durable pause refunds it. */
+    if (!probe_duration_impl(config->ffprobe_binary,fd,&guard,true,&ms,error)) {
+        probe_failure=error->code==VR_ERROR_UNAVAILABLE || error->code==VR_ERROR_INVALID_ARGUMENT;
+        goto done;
+    }
+    (void)snprintf(duration,sizeof(duration),"%" PRId64,ms);
+    (void)snprintf(generation,sizeof(generation),"%d",lease.generation);
+    if (!verification_active(&guard,error)) goto done;
+    if (!vr_db_transaction_begin(database,&tx,error)) goto done;
+    if (!lock_row(tx,"SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE",1,params,error) ||
+        !lock_row(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid FOR UPDATE",1,&params[1],error) ||
+        !lock_row(tx,"SELECT id FROM vr2_jobs WHERE id=$1::uuid FOR UPDATE",1,
+                 (const char *const[]){lease.job_id},error)) goto done;
+    if (!lock_row(tx,
+        "SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
+        " WHERE t.id=$1::uuid AND w.id=$2::uuid AND j.id=$3::uuid AND j.lease_token=$4::uuid"
+        " AND j.state='running' AND j.lease_until>clock_timestamp() AND j.stage='download'"
+        " AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status AND t.source_type::text=$5"
+        " AND t.source_url IS NOT DISTINCT FROM $6::text AND w.task_id=t.id"
+        " AND w.state='running' AND w.current_stage=j.stage AND w.generation=j.generation"
+        " AND j.generation=$7::int"
+        " AND NOT COALESCE(w.configuration->'manual_download_only'='true'::jsonb,false)"
+        " AND NOT (w.configuration ? 'source_recovery')"
+        " AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='workflow.global_pause' AND value_json->'paused'='true'::jsonb)",
+        7,(const char *const[]){task_id,workflow_id,lease.job_id,lease.lease_token,
+                               fields[TYPE],fields[URL],generation},error)) goto done;
+    int current=vr_storage_open_file(config->storage_root,fields[KEY],&opened_size,error);
+    if (current<0) goto done;
+    bool unchanged=fstat(current,&after)==0 && opened_size==size &&
+        before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
+        before.st_ctim.tv_sec==after.st_ctim.tv_sec && before.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
+    close(current);
+    if (!unchanged) {vr_error_set(error,VR_ERROR_CONFLICT,"registered source changed during verification");goto done;}
+    if (!changed_one(tx,
+        "UPDATE assets SET duration_ms=$4::bigint WHERE id=$1::uuid AND storage_key=$2 AND task_id=$3::uuid"
+        " AND kind='video_raw'::asset_kind AND sha256 IS NOT DISTINCT FROM $5::text"
+        " AND size_bytes IS NOT DISTINCT FROM $6::bigint AND id=(SELECT id FROM assets WHERE task_id=$3::uuid"
+        " AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1)",
+        6,(const char *const[]){fields[ID],fields[KEY],task_id,duration,fields[SHA],fields[SIZE]},error)) goto done;
+    if (strncmp(fields[KEY],"v2/",3)==0) {
+        if (!changed_one(tx,
+            "INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
+            " VALUES($1,$2,$3::bigint,'live',now()+interval '2 days') ON CONFLICT(storage_key)"
+            " DO UPDATE SET checksum_sha256=excluded.checksum_sha256,size_bytes=excluded.size_bytes,"
+            " state='live',updated_at=now(),retain_until=GREATEST(storage_objects.retain_until,excluded.retain_until)"
+            " WHERE storage_objects.state<>'deleting'",
+            3,(const char *const[]){fields[KEY],sha,bytes},error)) {
+            if (error->code==VR_ERROR_CONFLICT)
+                vr_error_set(error,VR_ERROR_CONFLICT,"garbage collector has fenced this object; retry with a new key");
+            goto done;
+        }
+        if (!vr_db_transaction_query(tx,
+            "INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role)"
+            " VALUES($1,'workflow',$2::uuid,'video_raw') ON CONFLICT DO NOTHING",
+            2,(const char *const[]){fields[KEY],workflow_id},&row,error)) goto done;
+        vr_db_result_free(row);row=NULL;
+    }
+    if (!changed_one(tx,"UPDATE tasks SET status=CASE WHEN status IN ('created','ingested') THEN 'downloaded'::task_status ELSE status END,"
+        " updated_at=CASE WHEN status IN ('created','ingested') THEN now() ELSE updated_at END WHERE id=$1::uuid",1,params,error) ||
+        !changed_one(tx,
+        "UPDATE vr2_jobs SET state='succeeded',result=jsonb_build_object('source','existing_asset','storage_key',$2::text,"
+        " 'sha256',$3::text,'size_bytes',$4::bigint),last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()"
+        " WHERE id=$1::uuid AND state='running' AND lease_token=$5::uuid AND lease_until>clock_timestamp()",
+        5,(const char *const[]){lease.job_id,fields[KEY],sha,bytes,lease.lease_token},error) ||
+        !changed_one(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),workflow_id,id,'job.succeeded',jsonb_build_object('stage',stage,'result',result)"
+        " FROM vr2_jobs WHERE id=$1::uuid",1,(const char *const[]){lease.job_id},error)) goto done;
+    /* Non-Echo Download always advances to Subtitle. Preserve the original
+     * business operation key and five attempts; no immediate stage execution. */
+    if (!vr_db_transaction_query(tx,
+        "INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+        " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'subtitle',$3::int,"
+        " 'vr2:'||$1::text||':subtitle:'||$3::text,'{}'::jsonb,5,'rust-v2')"
+        " ON CONFLICT(operation_key) DO NOTHING",
+        3,(const char *const[]){workflow_id,task_id,generation},&row,error)) goto done;
+    vr_db_result_free(row);row=NULL;
+    if (!changed_one(tx,"UPDATE vr2_workflows SET current_stage='subtitle',updated_at=now() WHERE id=$1::uuid",
+                     1,&params[1],error)) goto done;
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;*settled=okay;
+done:
+    if (fd>=0) close(fd);
+    if (tx) vr_db_transaction_rollback(tx);
+    vr_db_result_free(row);
+    for (size_t i=0;i<N;++i) free(fields[i]);
+    if (claimed && !okay) {
+        vr_error original=*error;
+        if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
+        if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
+        if (original.code!=VR_ERROR_CONFLICT && !probe_failure) {*error=original;return false;}
+        char message[384];
+        (void)snprintf(message,sizeof(message),"%s: %s",original.code==VR_ERROR_CONFLICT?"conflict":
+            original.code==VR_ERROR_INVALID_ARGUMENT?"invalid input":"stage is not available",original.message);
+        return vr_download_worker_fail(database,&lease,message,error);
+    }
     return okay;
 }
 
