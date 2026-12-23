@@ -84,8 +84,23 @@ def main():
                              {"index_max_tokens":1,"index_temperature":-1,"index_timeout_seconds":1}]:
                 case({"text":"　板子　","target_lang":"ja","style":"高强度玩梗"},prof={"translate_provider":"index_translate"},config=settings,content="  Index译文　")
             case({"text":"plain"},prof={"translate_provider":""},config={"default_provider":"index_translate"},content="index")
+            depth_cases=[]
+            for depth in (126,127,128,129,200):
+                nested="["*depth+"0"+"]"*depth
+                case('{"text":"sample","ignored":'+nested+'}')
+                depth_cases.append(cases[-1])
+                case('{"text":'+nested+'}')
+                depth_cases.append(cases[-1])
+                case({"text":"source fallback"},content='{"unrelated":'+nested+'}')
+                depth_cases.append(cases[-1])
+                case({"text":"fallback array"},content=nested)
+                depth_cases.append(cases[-1])
+                objects='{"x":'*depth+'0'+'}'*depth
+                case({"text":"fallback object"},content=objects)
+                depth_cases.append(cases[-1])
             for ri,ci,prefix,headers in ((0,2,"/api/v1",read.API),(1,3,"",read.HEADER)):
-                selected=cases[18:24] if os.environ.get("VIDEOROLL_TRANSLATE_TEST_FAST")=="1" else cases
+                fast_mode=os.environ.get("VIDEOROLL_TRANSLATE_TEST_FAST")
+                selected=depth_cases if fast_mode=="depth" else cases[38:57] if fast_mode=="response" else cases[18:24] if fast_mode=="1" else cases
                 for i,(spec,env,http,ctype,reply) in enumerate(selected):
                     setting("subtitle.auto_profile",spec["profile"]);setting("subtitle.translate",spec["settings"]);setting("subtitle.model_providers",spec["catalog"])
                     mock.reply=(http,ctype,reply);mock.calls.clear()
@@ -98,6 +113,7 @@ def main():
                     opt=dict(spec,run=bool(calls) and not is_index)
                     if is_index and calls:opt["envelope"]=env
                     b=core(opt)
+                    if fast_mode=="depth":print("DEPTH",prefix,i,a[0],b["status"],flush=True)
                     assert a[0]==b["status"],(i,a,b["status"],b.get("error"),spec["body"][:80])
                     if a[0]==200:assert a[1]==b["response"],(i,a,b.get("response"))
                     if calls:

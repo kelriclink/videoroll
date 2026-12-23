@@ -168,17 +168,36 @@ bool vr_translate_test_prepare(const vr_translate_test_input *in,yyjson_val *set
 oom:fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate translation test payload");
 done:if(!ok)vr_translate_test_plan_clear(out);return ok;
 }
+/* serde_json::Value starts with remaining_depth=128 and refuses the
+ * 128th nested container. Typed request ignored fields use Serde's
+ * iterative IgnoredAny path instead and do not have this Value limit;
+ * parse() never walks their contents. Check before copying any Value. */
+static bool value_depth(yyjson_val *v,unsigned ancestors){
+    if(!yyjson_is_arr(v)&&!yyjson_is_obj(v))return true;
+    if(ancestors>=127U)return false;
+    size_t i,n;yyjson_val *item,*key;
+    if(yyjson_is_arr(v)){
+        yyjson_arr_foreach(v,i,n,item)if(!value_depth(item,ancestors+1U))return false;
+    }else{
+        yyjson_obj_foreach(v,i,n,key,item)if(!value_depth(item,ancestors+1U))return false;
+    }
+    return true;
+}
 bool vr_translate_test_response(const vr_translate_test_input *in,bool index,yyjson_val *envelope,yyjson_mut_doc **out,vr_error *e){
     *out=NULL;
     if(!in||!in->source||in->source_length>8000U)return fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid translation test input");
     yyjson_val *first=yyjson_arr_get_first(yyjson_obj_get(envelope,"choices"));
     text raw=get_text(yyjson_obj_get(yyjson_obj_get(first,"message"),"content"),"");
     if(raw.n>RESPONSE_MAX||!trim(&raw)||!raw.n)return fail(e,VR_ERROR_UNAVAILABLE,"translation model returned empty content");
-    text translated=raw;vr_json_document *parsed=NULL;char *canonical=NULL;size_t n=0;yyjson_doc *doc=NULL;bool ok=false;
+    text translated=raw;yyjson_doc *doc=NULL;bool ok=false;
     if(!index){
-        if(!vr_json_parse(raw.s,raw.n,RESPONSE_MAX,&parsed,e)||!vr_json_write_canonical(parsed,RESPONSE_MAX,&canonical,&n,e)||
-           !(doc=yyjson_read(canonical,n,0))){fail(e,VR_ERROR_UNAVAILABLE,"translation response is not JSON");goto done;}
-        translated=get_text(yyjson_obj_get(yyjson_doc_get_root(doc),"translation"),"");
+        doc=yyjson_read(raw.s,raw.n,0);
+        if(!doc||!value_depth(yyjson_doc_get_root(doc),0U)){
+            fail(e,VR_ERROR_UNAVAILABLE,"translation response is not JSON");goto done;
+        }
+        yyjson_val *root=yyjson_doc_get_root(doc),*v=NULL,*key,*item;size_t i,n;
+        yyjson_obj_foreach(root,i,n,key,item)if(same(get_text(key,""),"translation"))v=item;
+        translated=get_text(v,"");
         if(!trim(&translated)||!translated.n)translated=(text){in->source,in->source_length};
     }
     yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);yyjson_mut_val *obj=d?yyjson_mut_obj(d):NULL;
@@ -186,5 +205,80 @@ bool vr_translate_test_response(const vr_translate_test_input *in,bool index,yyj
         yyjson_mut_doc_free(d);fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate translation test response");goto done;
     }
     yyjson_mut_doc_set_root(d,obj);*out=d;ok=true;
-done:vr_json_document_free(parsed);free(canonical);yyjson_doc_free(doc);return ok;
+done:yyjson_doc_free(doc);return ok;
+}
+
+/* Deliberately read projections instead of entire app_settings/catalog JSON.
+ * This partial handler must not obtain raw API key envelopes, decode legacy
+ * secrets, resolve URLs, invoke transport, or write AI usage events. */
+int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
+                               const char **detail,bool *plain,vr_error *e){
+    *detail="internal server error";*plain=false;
+    vr_translate_test_input input={0};
+    int status=vr_translate_test_parse(body,length,&input,e);
+    vr_translate_test_input_clear(&input);
+    if(status!=200){
+        if(status==400&&!strcmp(e->message,"text is required"))*detail="invalid input: text is required";
+        else if(status==400&&!strcmp(e->message,"text too long (max 2000 chars)"))*detail="invalid input: text too long (max 2000 chars)";
+        else if(status==400&&!strcmp(e->message,"invalid translation test language or style"))*detail="invalid input: invalid translation test language or style";
+        else if(status==400){*plain=true;*detail="Failed to parse the request body as JSON";}
+        else if(status==422){*plain=true;*detail="Failed to deserialize the JSON body into the target type";}
+        return status;
+    }
+    int code=500;vr_db_result *res=NULL;yyjson_doc *profile=NULL,*settings=NULL,*meta=NULL;
+    char *provider=NULL,*model=NULL;
+    if(!vr_db_query_params(db,
+        "SELECT COALESCE((SELECT jsonb_build_object('translate_provider',value_json->'translate_provider',"
+        "'translate_model_provider_id',value_json->'translate_model_provider_id','translate_model_id',value_json->'translate_model_id')"
+        " FROM app_settings WHERE key='subtitle.auto_profile'),'{}'::jsonb)::text,"
+        "COALESCE((SELECT jsonb_build_object('default_provider',value_json->'default_provider') FROM app_settings"
+        " WHERE key='subtitle.translate'),'{}'::jsonb)::text",0,NULL,&res,e))goto done;
+    size_t pn,sn;const char *p=vr_db_result_value(res,0,0,&pn),*s=vr_db_result_value(res,0,1,&sn);
+    if(!p||!s||pn>REQUEST_MAX||sn>REQUEST_MAX)goto done;
+    profile=yyjson_read(p,pn,0);settings=yyjson_read(s,sn,0);
+    if(!profile||!settings)goto done;
+    vr_db_result_free(res);res=NULL;
+    yyjson_val *pro=yyjson_doc_get_root(profile);
+    text mode=get_text(yyjson_obj_get(pro,"translate_provider"),"");
+    if(!mode.n)mode=get_text(yyjson_obj_get(yyjson_doc_get_root(settings),"default_provider"),"openai");
+    if(same(mode,"index_translate")){code=501;*detail="translation test model transport is not migrated yet";goto done;}
+    if(!same(mode,"openai")){code=502;*detail="upstream temporarily unavailable";goto done;}
+    if(!vr_model_provider_select(pro,"","",&provider,&model,e)){
+        if(e->code==VR_ERROR_INVALID_ARGUMENT){code=400;*detail="invalid input: select a model in the global model service settings";}
+        goto done;
+    }
+    if(!strcmp(provider,"index_translate")){
+        code=400;*detail="invalid input: Index-Translate must use its own API adapter, not an OpenAI provider";goto done;
+    }
+    /* First matching provider and model, in original order. A duplicate
+     * later row cannot satisfy a missing model on the first row. No key,
+     * base URL string or catalog item is returned across the DB boundary. */
+    if(!vr_db_query_params(db,
+        "WITH raw AS(SELECT COALESCE((SELECT value_json->'providers' FROM app_settings WHERE key='subtitle.model_providers'),'[]'::jsonb) AS v),"
+        "rows AS(SELECT CASE WHEN jsonb_typeof(v)='array' THEN v ELSE '[]'::jsonb END AS v FROM raw),"
+        "p AS(SELECT item FROM rows CROSS JOIN LATERAL jsonb_array_elements(v) WITH ORDINALITY AS a(item,ord)"
+        " WHERE jsonb_array_length(v)<=200 AND jsonb_typeof(item->'id')='string' AND item->>'id'=$1 ORDER BY ord LIMIT 1),"
+        "m AS(SELECT value AS item FROM p CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(item->'models')='array'"
+        " THEN item->'models' ELSE '[]'::jsonb END) WITH ORDINALITY AS a(value,ord)"
+        " WHERE jsonb_typeof(value->'id')='string' AND value->>'id'=$2 ORDER BY ord LIMIT 1)"
+        " SELECT jsonb_build_object('count',jsonb_array_length(rows.v),'provider_found',EXISTS(SELECT 1 FROM p),"
+        "'model_found',EXISTS(SELECT 1 FROM m),'base_url_present',COALESCE((SELECT jsonb_typeof(item->'base_url')='string' FROM p),false),"
+        "'api_type_ok',COALESCE((SELECT CASE WHEN jsonb_typeof(item->'api_type')='string' THEN item->>'api_type' IN ('openai','cerebras') ELSE true END FROM p),false),"
+        "'context_window',(SELECT item->'context_window' FROM m),'max_output_tokens',(SELECT item->'max_output_tokens' FROM m))::text FROM rows",
+        2,(const char *const[]){provider,model},&res,e))goto done;
+    size_t n;const char *m=vr_db_result_value(res,0,0,&n);
+    if(!m||n>REQUEST_MAX)goto done;
+    meta=yyjson_read(m,n,0);if(!meta)goto done;
+    yyjson_val *r=yyjson_doc_get_root(meta);
+    if(yyjson_get_uint(yyjson_obj_get(r,"count"))>200U){code=400;*detail="invalid input: provider catalog exceeds configured limit";goto done;}
+    if(!yyjson_get_bool(yyjson_obj_get(r,"provider_found"))){code=404;*detail="resource not found: selected translation provider was removed";goto done;}
+    if(!yyjson_get_bool(yyjson_obj_get(r,"model_found"))){code=404;*detail="resource not found: selected translation model was removed";goto done;}
+    if(!yyjson_get_bool(yyjson_obj_get(r,"base_url_present"))){code=400;*detail="invalid input: translation provider base_url absent";goto done;}
+    if(!yyjson_get_bool(yyjson_obj_get(r,"api_type_ok"))){code=400;*detail="invalid input: unsupported translation provider API type";goto done;}
+    uint64_t ctx=vr_model_provider_positive_token(yyjson_obj_get(r,"context_window"));
+    uint64_t output=vr_model_provider_positive_token(yyjson_obj_get(r,"max_output_tokens"));
+    if(ctx&&output&&output>=ctx){code=400;*detail="invalid input: model maximum output must fit into context";goto done;}
+    code=501;*detail="translation test model transport is not migrated yet";
+done:
+    vr_db_result_free(res);yyjson_doc_free(profile);yyjson_doc_free(settings);yyjson_doc_free(meta);free(provider);free(model);return code;
 }

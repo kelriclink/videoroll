@@ -18,6 +18,8 @@ typedef struct {
     bool enable_thinking, fast_mode, agent_stream;
 } vr_model_provider;
 
+/* Original positive JSON-safe token limit; zero denotes absent/invalid. */
+uint64_t vr_model_provider_positive_token(yyjson_val *value);
 void vr_model_provider_clear(vr_model_provider *provider);
 bool vr_model_provider_select(yyjson_val *profile, const char *provider_id,
                               const char *model_id, char **provider, char **model,

@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 97 | 17 | 18 |
-| `subtitle_service` | 55 | 35 | 3 | 17 |
+| `subtitle_service` | 55 | 35 | 4 | 16 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **153** | **22** | **42** |
+| **合计** | **217** | **153** | **23** | **41** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -387,10 +387,15 @@
 - C 精确默认及白名单 DTO、原 opaque JSON 保留、formats 顺序及重复值语义、无效 codec/ASR/provider fallback、YouTube 旧 bool/mode 优先级、字体和 CRF clamp、codec preset 规则（严格 i32 十进制/超界/前导零）、platforms Unicode trim/ASCII lowercase 稳定去重、配音旧前缀兼容及 28 Unicode 字符规则、错误类型 bool false；无额外 DB 写或 provider 解析。
 - `subtitle_auto_profile_differential.py` 实际 Rust/C 隔离 PG18 两入口 41 个 cases status/json 对比、auth/DB 未改变。Debug -j1 通过。既有 4MiB 请求/响应边界、极端 JSON/Unicode 及 PUT 未验收，inventory_only。
 
+### 本次迁移记录：字幕翻译连接测试 HTTP 仅校验（partial）
+- 循原 Rust subtitle_translate_test_v1.rs typed Json → validate → settings/profile provider selection → providers.rs::selected_model/read_catalog/resolve 的 credential decode 前顺序、原 browser/service auth、真实 user-facing AppError。C 实际 API/HMAC 仅 deterministic input/metadata 验证，原 semantic invalid/unsupported mode/missing selected ID/Index via OpenAI/provider/model removed/first duplicate provider catalog cap/base_url 类型/API type/context token budget 错误精确。SQL 仅投影非敏感 selected IDs/provider mode、count/existence、base_url string-type boolean（绝不读取 URL 值）、API type boolean、context token metadata；不读完整 credential-bearing config/legacy secret、不解密、不解析或连接实际 endpoint。已通过的请求包括 Index 和 fake invalid Fernet/URL 都明确501。无真实 model call/usage DB write。严格 scoped MIME/raw NUL检查，bounded queue DB lane；语义 error JSON 原文一致，typed/syntax extractor 保留400/422及 plain text，动态 serde line/column/message未声称等价。
+- Serde depth 修复：原 pinned serde_json::IgnoredAny iterative typed unknown fields 不递归检查 Value limit；实际 Rust API/HMAC 在126/127/128/129/200 nested unknown 均接受，已知字符串字段 deep typed422，C 2MiB body上限且不递归访问未知 subtree保持原行为。Inner model JSON Value 精确最多127容器层（包括根），128+ 在原 Rust 502，不允许 C fallback/source；C before value lookup 检查原完整树、逐对象 last duplicate translation。25 actual dual-entry root array/object/unknown subtree深度差分通过。
+- translate_test_partial_differential.py 27 actual invalid cases per entry exact pre-secret semantic DTO/status（含 first duplicate selection, type, budget）；有效支持 provider均501，无任何 mock/model/usage，DB snapshot unchanged，raw MIME/NUL/auth。原 pure诊断57 cases两入口及25 depth新增，response regression，217 audit。JSON+C registry 仅本 route partial; 未启用 live transport、Index UA/endpoint resolution或 ai_usage 生命周期。
+
 ### 本次迁移记录：字幕翻译连接测试纯核心（HTTP 未启用）
 - 逐项核对 Rust subtitle_translate_test_v1.rs::{TranslateRequest,validate,message_text,test}、providers.rs::{resolve,selected_model,apply_openai_options}、media/index_translate.rs::{options,Options::bounded,url,MODEL}、media/translation_style.rs::style_instruction、ai_usage.rs::chat_json/chat_json_observed、原 bilibili_account_v1_isolated.py 与前端 translateApi.test。C translate_test.c dormant pure typed request defaults/validation（Unicode trim、2000 scalar source、target/style byte/control limits；serde struct positional array 和 duplicate known rejection），原 raw profile provider优先/settings fallback；复用现有 provider resolver / exact style preset / OpenAI options，中文 prompt 全文、Index bounded token/temp/timeout + safe URL + fixed User-Agent plan；独立 response mapper解析 envelope content、OpenAI JSON translation 字段（last duplicate或 source fallback），Index plain output。输入/输出有界，密钥仅由 caller 清理 internal plan，不写DB、不打印、无生产路由。
 - translate_test_core_differential.py actual Rust original API/HMAC on disposable PG18 + numeric loopback fake provider，比对 actual full emitted request/payload/DTO/status，C test-only 一次 vr_model_client_start numeric loopback mock（不使用 subtitle translation_chat thinking fallback，原 diagnostic 只有一次 chat_json），Index 比对实际 Rust mock payload/UA 与 C plan-only/response parser（未在 C 发 Index 网络请求）。57 cases each entry，含 SSE、503、invalid JSON、empty/duplicate/Unicode/NUL、meme style、OpenAI thinking/fast/reasoning、Index clamps、invalid provider/secret。附加 extractor trailing positional array 400/typed invalid422 顺序回归。
-- 实际 C /subtitle/translate/test API/HMAC 都保持501且没有任何 mock/model请求，route inventory 不推进。待完成 reviewed transport production allowlist/admission/cancellation、Index actual User-Agent/transport、ai_usage 每次结算与真实 worker/service HTTP 生命周期前不启用；非生产模型/凭据/网络、无 C DB mutation。
+- 本阶段实际 C /subtitle/translate/test API/HMAC 都保持501且没有任何 mock/model请求；后续仅校验状态为 partial，允许输入仍501。待完成 reviewed transport production allowlist/admission/cancellation、Index actual User-Agent/transport、ai_usage 每次结算与真实 worker/service HTTP 生命周期前不启用；非生产模型/凭据/网络、无 C DB mutation。
 
 ### 本次迁移记录：自定义字幕模型 Provider DELETE
 - 对照 Rust `subtitle_provider_write_v1.rs::{delete,remove,writable,lock_and_read,protect_default,persist,error_response}`、原 `browser_gateway_v1.rs::{decode_path,valid_provider,legacy_allowed}`、`legacy_service_v1.rs::Boundary/guard` 与 `parity.rs::V1_ADAPTERS`、Python/Rust 原删除比较、UI `src/web/src/api/translate.ts::removeModelProvider`。仅配置 DELETE，不联系模型、不解密现有 credential。复用同一 locked provider_save flow 之独立 deleting branch；无 JSON extractor（原忽略 body）、gate 409、legacy/index builtin422、missing422、global model dangling conflict409；删除所有完全相同 ID，保留其余 raw rows（含 malformed opaque/Fernet）及顺序，原顶层仅 providers，原 profile→catalog advisory order + FOR UPDATE / version+1。Browser ID 限制与 standalone 原任意 string ID（DELETE 不施加 PUT 128-byte 限制）严格分离；encoded NUL/拒绝 path 未写入。DELETE不触发 GET safe projection。

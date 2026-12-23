@@ -57,7 +57,7 @@ static yyjson_val *find_id(yyjson_val *array,const char *id) {
     }
     return NULL;
 }
-static uint64_t positive(yyjson_val *v) {
+uint64_t vr_model_provider_positive_token(yyjson_val *v) {
     uint64_t n=0;
     if(yyjson_is_uint(v))n=yyjson_get_uint(v);
     else if(yyjson_is_str(v)){
@@ -153,8 +153,8 @@ bool vr_model_provider_resolve(yyjson_val *profile,yyjson_val *catalog,const cha
     if(!c_string(entry,"api_type")||(strcmp(api,"openai")&&strcmp(api,"cerebras"))){
         fail(e,VR_ERROR_INVALID_ARGUMENT,"unsupported translation provider API type");goto done;
     }
-    out->context_window=positive(yyjson_obj_get(model,"context_window"));
-    out->max_output_tokens=positive(yyjson_obj_get(model,"max_output_tokens"));
+    out->context_window=vr_model_provider_positive_token(yyjson_obj_get(model,"context_window"));
+    out->max_output_tokens=vr_model_provider_positive_token(yyjson_obj_get(model,"max_output_tokens"));
     if(out->context_window&&out->max_output_tokens>=out->context_window){
         fail(e,VR_ERROR_INVALID_ARGUMENT,"model maximum output must fit into context");goto done;
     }

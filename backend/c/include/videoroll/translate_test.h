@@ -2,6 +2,7 @@
 #define VIDEOROLL_TRANSLATE_TEST_H
 #include "videoroll/model_provider.h"
 #include "videoroll/error.h"
+#include "videoroll/db.h"
 
 /* Dormant translation diagnostic request shaping. No DB access, route,
  * transport or telemetry. Caller supplies synthetic/isolated snapshots. */
@@ -23,4 +24,9 @@ bool vr_translate_test_prepare(const vr_translate_test_input *input,yyjson_val *
 void vr_translate_test_plan_clear(vr_translate_test_plan *plan);
 bool vr_translate_test_response(const vr_translate_test_input *input,bool index_translate,yyjson_val *envelope,
                                 yyjson_mut_doc **response,vr_error *error);
+/* Validation-only partial HTTP boundary. Reads only selected nonsecret
+ * metadata; never resolves/decodes a key or opens an endpoint. Valid
+ * diagnostic requests stop at 501. plain indicates an extractor error. */
+int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
+                               const char **detail,bool *plain,vr_error *error);
 #endif

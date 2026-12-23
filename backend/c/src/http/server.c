@@ -29,6 +29,7 @@
 #include "videoroll/subtitle_providers.h"
 #include "videoroll/subtitle_remote_models.h"
 #include "videoroll/subtitle_translate_settings.h"
+#include "videoroll/translate_test.h"
 #include "videoroll/subtitle_auto_profile.h"
 #include "videoroll/subtitle_asr_settings.h"
 #include "videoroll/subtitle_intel_hardware.h"
@@ -328,7 +329,7 @@ struct vr_http_queue_job {
     vr_http_queue_state *state;
     vr_db_pool *database;
     uint32_t worker_count;
-    bool write,embedding,task_queue,translate_settings,auto_profile,provider_catalog;
+    bool write,embedding,task_queue,translate_settings,auto_profile,provider_catalog,translate_test,plain_error;
     int64_t task_queue_limit;
     const char *storage_root;
     bool provider_update,provider_delete;char provider_id[VR_HTTP_PATH_CAPACITY];
@@ -359,7 +360,9 @@ static void *queue_job_run(void *argument) {
     if (pthread_mutex_lock(&state->db_lane)==0) {
         if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
             vr_error error;
-            if(job->provider_catalog){
+            if(job->translate_test){
+                job->status=vr_translate_test_validate(job->database,job->request,job->length,&job->detail,&job->plain_error,&error);
+            }else if(job->provider_catalog){
                 job->status=job->provider_delete?
                     vr_subtitle_provider_delete(job->database,job->provider_id,&job->response,&job->detail,&error):job->provider_update?
                     vr_subtitle_provider_update(job->database,job->provider_id,job->request,job->length,&job->response,&job->detail,&error):job->write?
@@ -2753,7 +2756,8 @@ static bool subtitle_broker_route(const vr_route_contract *route) {
 }
 static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
                                    const vr_http_context *context,const char *handler) {
-    bool write=strcmp(session->method,"PUT")==0||strcmp(handler,"create_model_provider")==0;
+    const bool translate_test=strcmp(handler,"translate_test")==0;
+    bool write=strcmp(session->method,"PUT")==0||strcmp(handler,"create_model_provider")==0||translate_test;
     bool task_queue=strcmp(handler,"get_task_queue")==0;
     int64_t limit=200;
     if (task_queue) {
@@ -2815,7 +2819,9 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
         while(pos<(int32_t)n){UChar32 cp;U8_NEXT((const uint8_t*)provider_id,pos,(int32_t)n,cp);
             if(cp<0)return queue_response(wsi,session,400U,"{\"detail\":\"Invalid UTF-8 in provider_id\"}");}
     }
-    if (write && !((translation||auto_profile||provider_catalog)?worker_json_content_type(wsi):bilibili_auth_json_content_type(wsi)))
+    if(translate_test&&!worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
+    if (write && !translate_test && !((translation||auto_profile||provider_catalog)?worker_json_content_type(wsi):bilibili_auth_json_content_type(wsi)))
         return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
     vr_http_queue_state *state=context->queue_state;
     if (atomic_load(&state->stopping) || session->queue_job)
@@ -2833,7 +2839,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
     job->task_queue=task_queue;job->task_queue_limit=limit;job->storage_root=context->config->storage_root;
-    job->translate_settings=translation;job->auto_profile=auto_profile;job->provider_catalog=provider_catalog;job->provider_update=provider_update;job->provider_delete=provider_delete;
+    job->translate_settings=translation;job->auto_profile=auto_profile;job->provider_catalog=provider_catalog;job->provider_update=provider_update;job->provider_delete=provider_delete;job->translate_test=translate_test;
     if(provider_id)snprintf(job->provider_id,sizeof(job->provider_id),"%s",provider_id);
     job->worker_count=context->config->worker_count;
     if (write && session->request_body_length) {
@@ -2871,6 +2877,7 @@ static int poll_queue_job(struct lws *wsi,vr_http_session *session) {
     lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,10);
     int result=job->status==200 && job->response?
         queue_response(wsi,session,200,job->response):
+        job->plain_error?queue_response_with_type(wsi,session,(unsigned)job->status,job->detail,"text/plain; charset=utf-8",NULL,NULL):
         queue_render_management_detail(wsi,session,job->status==200?500U:(unsigned)job->status,job->detail);
     queue_job_unref(job);return result;
 }
@@ -5034,7 +5041,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return start_workdir_job(wsi,session,context,VR_FS_WHISPER_MODELS);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_agent_skills_view")==0)
             return start_workdir_job(wsi,session,context,VR_FS_AGENT_SKILLS);
-        if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
+        if (subtitle_broker_route(route)||strcmp(route->handler,"translate_test")==0) return subtitle_broker_handler(wsi,session,context,route->handler);
         if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
         if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
@@ -5539,7 +5546,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return start_workdir_job(wsi,session,context,VR_FS_WHISPER_MODELS);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_agent_skills_view")==0)
         return start_workdir_job(wsi,session,context,VR_FS_AGENT_SKILLS);
-    if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
+    if (subtitle_broker_route(route)||strcmp(route->handler,"translate_test")==0) return subtitle_broker_handler(wsi,session,context,route->handler);
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
     if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
