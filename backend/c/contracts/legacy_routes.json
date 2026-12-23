@@ -2406,7 +2406,7 @@
       "handler": "list_knowledge_items_view",
       "operation_id": null,
       "response_model": "list[KnowledgeItemRead]",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -2432,7 +2432,7 @@
       "handler": "delete_knowledge_item_view",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },

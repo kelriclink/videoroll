@@ -23,6 +23,7 @@
 #include "videoroll/publish_review.h"
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/subtitle_dictionary.h"
+#include "videoroll/subtitle_knowledge.h"
 #include "videoroll/task_read.h"
 #include "videoroll/task_playout.h"
 #include "videoroll/task_create.h"
@@ -1969,6 +1970,58 @@ static bool subtitle_dictionary_write_route(const vr_route_contract *route) {
          strcmp(route->handler,"delete_dictionary_entry_view")==0);
 }
 
+static bool knowledge_exact_query(struct lws *wsi,const char *name,
+                                  char output[2048],const char **value) {
+    int len=lws_get_urlarg_by_name_safe(wsi,name,output,2048);
+    *value=NULL;
+    if (len<=0) return true;
+    if (len>=2047) return false;
+    *value=output;
+    return true;
+}
+
+static int subtitle_knowledge_handler(struct lws *wsi,vr_http_session *session,
+                                      const vr_http_context *context,const char *path) {
+    if (strcmp(session->method,"DELETE")==0) {
+        const char *prefix="/subtitle/knowledge/items/";
+        if (strncmp(path,prefix,strlen(prefix))!=0 || !valid_uuid_text(path+strlen(prefix)))
+            return queue_response(wsi,session,400,"{\"detail\":\"invalid knowledge UUID\"}");
+        const char *detail=NULL;
+        vr_error error;
+        int status=vr_knowledge_delete(context->database,path+strlen(prefix),&detail,&error);
+        if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
+        return queue_response(wsi,session,200,"{\"deleted\":true}");
+    }
+    char type[2048],status[2048],query[2048],domain[2048],limit_buf[32],offset_buf[32];
+    const char *filters[6]={NULL};
+    int64_t limit=100,offset=0;
+    /* Rust keeps item_type/status literal, but trims q/domain only after
+     * checking whether the original value is empty. */
+    if (!knowledge_exact_query(wsi,"item_type",type,&filters[0]) ||
+        !knowledge_exact_query(wsi,"status",status,&filters[1]) ||
+        !dictionary_query_text(wsi,"q",query,&filters[2]) ||
+        !dictionary_query_text(wsi,"domain",domain,&filters[3]) ||
+        !query_execution_limit(wsi,&limit) ||
+        !query_bounded_i64(wsi,"offset",0,INT64_MIN,INT64_MAX,&offset))
+        return queue_response(wsi,session,400,"{\"detail\":\"invalid knowledge query\"}");
+    if (offset<0) offset=0;
+    (void)snprintf(limit_buf,sizeof(limit_buf),"%lld",(long long)limit);
+    (void)snprintf(offset_buf,sizeof(offset_buf),"%lld",(long long)offset);
+    filters[4]=limit_buf; filters[5]=offset_buf;
+    char *payload=NULL;
+    vr_error error;
+    if (!vr_knowledge_list(context->database,filters,&payload,&error))
+        return queue_response(wsi,session,500,"{\"detail\":\"internal server error\"}");
+    int result=queue_response(wsi,session,200,payload);
+    free(payload);
+    return result;
+}
+static bool subtitle_knowledge_route(const vr_route_contract *route) {
+    return strcmp(route->service,"subtitle_service")==0 &&
+        (strcmp(route->handler,"list_knowledge_items_view")==0 ||
+         strcmp(route->handler,"delete_knowledge_item_view")==0);
+}
+
 static bool execution_uuid_from_path(const char *path, char output[37]) {
     static const char prefix[] = "/render-management/executions/";
     const char *segment;
@@ -3561,6 +3614,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
                                   "{\"detail\":\"Not Found\"}");
         }
+        if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
         if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
@@ -3756,6 +3810,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
     if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
     if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
     if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
