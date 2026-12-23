@@ -4156,6 +4156,15 @@ static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
 
 /* Shared deferred GET lifecycle; operation-specific quotas prevent one
  * slow SAU origin starving workdir reports (or the reverse). */
+/* Match Axum's HEAD behavior for native SAU errors as well as success:
+ * representation headers keep GET content length, but never write a body. */
+static int sau_native_reply(struct lws *wsi,vr_http_session *session,unsigned int status,
+                            const char *body,const char *type) {
+    if (!strcmp(session->method,"HEAD"))
+        return queue_header_only(wsi,status,strlen(body),type,NULL);
+    return queue_response_with_type(wsi,session,status,body,type,NULL,NULL);
+}
+
 static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id,
@@ -4168,17 +4177,19 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         : dubbing_status ? 2U : discovery ? 1U : VR_WORKDIR_INFLIGHT_LIMIT;
     if (atomic_fetch_add(counter, 1U) >= limit) {
         atomic_fetch_sub(counter, 1U);
-        return queue_response(wsi, session, 503U, social_accounts
-            ? "{\"detail\":\"social account service busy\"}"
+        const char *body=social_accounts ? "{\"detail\":\"social account service busy\"}"
             : dubbing_status ? "{\"detail\":\"dubbing status service busy\"}"
             : discovery ? "{\"detail\":\"bilibili discovery busy\"}"
-                             : "{\"detail\":\"workdir scanner busy\"}");
+                        : "{\"detail\":\"workdir scanner busy\"}";
+        return native_sau_list?sau_native_reply(wsi,session,503U,body,"application/json"):
+            queue_response(wsi,session,503U,body);
     }
     vr_http_workdir_job *job = calloc(1U, sizeof(*job));
     if (job == NULL) {
         atomic_fetch_sub(counter, 1U);
-        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                              "{\"detail\":\"internal server error\"}");
+        const char *body="{\"detail\":\"internal server error\"}";
+        return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
+            queue_response(wsi,session,500U,body);
     }
     atomic_init(&job->references, 2U);
     atomic_init(&job->cancelled, false);
@@ -4208,8 +4219,9 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     if (rc != 0) {
         free(job); /* no thread was started */
         atomic_fetch_sub(counter, 1U);
-        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                              "{\"detail\":\"internal server error\"}");
+        const char *body="{\"detail\":\"internal server error\"}";
+        return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
+            queue_response(wsi,session,500U,body);
     }
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
@@ -4394,14 +4406,20 @@ static unsigned int sau_native_auth(struct lws *wsi,const vr_http_context *conte
     static const char name[]="x-videoroll-internal-token:";
     char token[VR_HTTP_HEADER_CAPACITY]={0},expected[68]={0};
     vr_error error;unsigned int status=403U;
-    if(!copy_custom_header(wsi,name,token)||!token[0])status=401U;
-    else{
-        const char *start=token;size_t n=strlen(start);
+    /* Length and bytes must agree: strlen() would silently authorize a
+     * correct token prefix followed by an embedded NUL or truncated suffix. */
+    const int len=lws_hdr_custom_length(wsi,name,(int)(sizeof(name)-1U));
+    if(len<=0)status=401U;
+    else if((size_t)len<sizeof(token)&&
+            lws_hdr_custom_copy(wsi,token,(int)sizeof(token),name,(int)(sizeof(name)-1U))==len&&
+            memchr(token,0,(size_t)len)==NULL) {
+        const char *start=token;size_t n=(size_t)len;
         while(n&&(*start==' '||*start=='\t')){start++;n--;}
         while(n&&(start[n-1U]==' '||start[n-1U]=='\t'))n--;
         if(!n)status=401U;
         else if(vr_auth_internal_service_token(context->config,expected,sizeof(expected),&error)&&
-            n==strlen(expected)&&vr_crypto_constant_time_equal((const unsigned char*)start,(const unsigned char*)expected,n))status=200U;
+            n==strlen(expected)&&vr_crypto_constant_time_equal((const unsigned char*)start,
+                                                              (const unsigned char*)expected,n))status=200U;
     }
     vr_crypto_clear(token,sizeof(token));vr_crypto_clear(expected,sizeof(expected));return status;
 }
@@ -4425,22 +4443,22 @@ static int sau_native_accounts_handler(struct lws *wsi,vr_http_session *session,
         int n=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_URI_ARGS,i);
         if(n<0){
             if(lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_URI_ARGS,i)>0)
-                return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: unsupported social platform\"}");
+                return sau_native_reply(wsi,session,400U,"{\"detail\":\"invalid input: unsupported social platform\"}","application/json");
             break;
         }
         if(n>=8&&!memcmp(fragment,"platform",8U)&&(n==8||fragment[8]=='=')){
             ++count;empty=n<=9;
         }
     }
-    if(count>1U)return queue_response_with_type(wsi,session,400U,
-        "Failed to deserialize query string: duplicate field `platform`","text/plain; charset=utf-8",NULL,NULL);
+    if(count>1U)return sau_native_reply(wsi,session,400U,
+        "Failed to deserialize query string: duplicate field `platform`","text/plain; charset=utf-8");
     const char *platform=NULL;
     if(count==1U){
         int len=lws_get_urlarg_by_name_safe(wsi,"platform",raw,(int)sizeof(raw));
         if(len>0&&(size_t)len<sizeof(raw))platform=sau_native_platform(raw,(size_t)len);
         /* Original Rust treats a present empty string as no filter, but
          * whitespace-only string as invalid after trim. */
-        if((len>0&&!platform)||(len<=0&&!empty))return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: unsupported social platform\"}");
+        if((len>0&&!platform)||(len<=0&&!empty))return sau_native_reply(wsi,session,400U,"{\"detail\":\"invalid input: unsupported social platform\"}","application/json");
     }
     return start_deferred_job(wsi,session,context,true,platform,NULL,false,false,false,false,false,true);
 }
@@ -4457,12 +4475,12 @@ static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_
         vr_route_path_matches("/sau/{platform}/publish",session->path);
     if(!supported_path)return queue_header_only(wsi,404U,0U,NULL,NULL);
     unsigned int auth=sau_native_auth(wsi,context);
-    if(auth==401U)return queue_response(wsi,session,401U,"{\"detail\":\"internal service credentials required\"}");
-    if(auth!=200U)return queue_response(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}");
+    if(auth==401U)return sau_native_reply(wsi,session,401U,"{\"detail\":\"internal service credentials required\"}","application/json");
+    if(auth!=200U)return sau_native_reply(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}","application/json");
     if(accounts&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
         return sau_native_accounts_handler(wsi,session,context);
     if(accounts)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
-    return queue_response(wsi,session,501U,"{\"detail\":\"C native SAU operation is not migrated yet\"}");
+    return sau_native_reply(wsi,session,501U,"{\"detail\":\"C native SAU operation is not migrated yet\"}","application/json");
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,

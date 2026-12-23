@@ -38,6 +38,27 @@ def call(base,path,method="GET",headers=None,body=None):
         body=json.loads(raw) if raw and mime=="application/json" else raw
         assert "FAKE-CREDENTIAL-MUST-NOT-LEAK" not in str(body) and "storage_state" not in str(body)
         return Response(r.status,mime,body,())
+def raw_http(port,path,method="GET",token=None):
+    """Raw synthetic HTTP wire (urllib rejects embedded header NUL itself)."""
+    payload=(f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n").encode()
+    if token is not None:payload+=b"x-videoroll-internal-token: "+token+b"\r\n"
+    raw=b""
+    with socket.create_connection(("127.0.0.1",port),timeout=2) as peer:
+        try:
+            peer.sendall(payload+b"\r\n")
+            while True:
+                part=peer.recv(4096)
+                if not part:break
+                raw+=part
+        except (ConnectionResetError,BrokenPipeError,TimeoutError):
+            pass
+    if b"\r\n\r\n" not in raw:
+        return None,{},raw
+    head,body=raw.split(b"\r\n\r\n",1)
+    lines=head.split(b"\r\n");status=int(lines[0].split()[1])
+    headers=dict((k.lower(),v.strip()) for k,v in (line.split(b":",1) for line in lines[1:] if b":" in line))
+    return status,headers,body
+
 def launch(binary,root,db,family=socket.AF_INET):
     p=port(family);bind=("127.0.0.1:" if family==socket.AF_INET else "[::1]:")+str(p)
     logfile=(root/f"{binary.name}.log").open("wb")
@@ -112,6 +133,25 @@ def main():
                     ({"x-videoroll-internal-token":"wrong"},json_response(403,{"detail":"invalid internal service credentials"})),
                     ({"x-videoroll-internal-token":""},json_response(401,{"detail":"internal service credentials required"}))):
                     exact(ports,"/accounts",expected,headers)
+                # Exact-length auth cannot accept valid-token prefix +
+                # embedded NUL/suffix, nor oversized custom headers. Only
+                # parser-level rejection/disconnect is an acceptable variance.
+                for bad_token in (TOKEN.encode()+b"\x00suffix",TOKEN.encode()+b"suffix",
+                                  b"\x00"+TOKEN.encode(),TOKEN.encode()+b"x"*8192):
+                    status,_,body=raw_http(ports[1],"/accounts",token=bad_token)
+                    assert status is None or status in (400,401,403,431),("malformed token accepted",status)
+                    assert b"check_state" not in body and b"FAKE-CREDENTIAL" not in body
+                assert raw_http(ports[1],"/accounts",token=TOKEN.encode())[0]==200
+                # Real Rust HEAD wire suppresses error representation bytes,
+                # but preserves GET content type and length.
+                for path,header,status in (("/accounts",None,401),("/accounts",b"wrong",403),
+                    ("/accounts?platform=wrong",TOKEN.encode(),400),
+                    ("/accounts?platform=douyin&platform=kuaishou",TOKEN.encode(),400)):
+                    a,b=[raw_http(p,path,"HEAD",header) for p in ports]
+                    assert a[0]==b[0]==status and a[2]==b[2]==b"", (path,a,b)
+                    assert a[1][b"content-type"]==b[1][b"content-type"]
+                    assert a[1][b"content-length"]==b[1][b"content-length"],(path,a,b)
+                print("PASS raw malformed HMAC rejection and HEAD error representation parity",flush=True)
                 rust,c=compare(ports,"/accounts",AUTH)
                 assert rust==c and rust.status==200,(rust,c)
                 assert [x["platform"] for x in rust.body]==["douyin","douyin","kuaishou","xiaohongshu"]
@@ -158,6 +198,8 @@ def main():
                         assert count=="2" and not any(j.done() for j in jobs)
                         assert request(ports[1],"/health")==json_response(200,HEALTH)
                         assert request(ports[1],"/accounts",AUTH)==json_response(503,{"detail":"social account service busy"})
+                        status,headers,body=raw_http(ports[1],"/accounts","HEAD",TOKEN.encode())
+                        assert status==503 and body==b"" and headers[b"content-type"]==b"application/json"
                         p.stdin.write("ROLLBACK;\n");p.stdin.flush()
                         assert all(j.result(timeout=5)==c for j in jobs)
                 finally:

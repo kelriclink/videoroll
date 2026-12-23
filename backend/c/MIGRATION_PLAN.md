@@ -112,6 +112,11 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### Native SAU 审查修复：HMAC 字节边界与 HEAD
+
+- 审查要求 `lws_hdr_custom_length` / `lws_hdr_custom_copy` 精确长度一致且拒绝 embedded NUL；使用原 Rust missing/empty →401、present invalid →403（LWS parser 前置拒绝/断开安全），避免 `strlen` 截断正确 HMAC prefix。实际 raw wire synthetic token+NUL/suffix、prefix NUL 和超大 header 均未授权，并确认普通 token 成功。
+- 实际 Rust 原 HEAD 错误（401/403/400）只有原 GET content type/length header，无表示内容；旧 C 错误发送了 GET body。仅 native SAU HEAD 修正 auth/query/worker busy/立即 allocation error，复测 raw HEAD 内容长度、media type、零 body 和 503 饱和。完整 standalone exact DTO、并发及原 HTTP 回归通过。不增路由计数，无真实账号/凭据/服务。
+
 ### 本次迁移记录：独立 Native SAU health / accounts 只读服务
 
 - 原 Rust 独立二进制 `rust/src/bin/videoroll-sau.rs`（非 orchestrator 代理），完整对照 `sau_account_native_v1.rs::{SauState::new,authenticate,authentication,health,social_platform,list_accounts,account_json,start_native_checker,router}`、schema accounts、`outbox_dispatcher.rs::native_only`、`sau_account_native_v1_isolated.py`、native deployment health 和 SettingsPublishPage account DTO 调用路径；检查原 native check/login/publish 与 browser outbox 的独立边界，不迁移任何账号操作。
