@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 96 | 7 | 29 |
-| `subtitle_service` | 55 | 31 | 1 | 23 |
+| `subtitle_service` | 55 | 31 | 2 | 22 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **148** | **10** | **59** |
+| **合计** | **217** | **148** | **11** | **58** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 

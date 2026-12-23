@@ -183,7 +183,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"subtitle_service", "DELETE", "/subtitle/embedding/models/{name}", "delete_embedding_model", NULL, "not_started", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/embedding/runtime", "get_embedding_runtime_status", "EmbeddingRuntimeStatusRead", "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/embedding/test", "test_embedding", "EmbeddingTestResponse", "not_started", "inventory_only", true},
-    {"subtitle_service", "GET", "/subtitle/hardware/intel", "get_intel_hardware_view", "IntelHardwareProbeRead", "not_started", "inventory_only", true},
+    {"subtitle_service", "GET", "/subtitle/hardware/intel", "get_intel_hardware_view", "IntelHardwareProbeRead", "partial", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/jobs", "create_job", NULL, "partial", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/jobs/{job_id}", "get_job", "SubtitleJobRead", "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/knowledge/import", "import_knowledge_items_view", "KnowledgeBulkImportResponse", "not_started", "inventory_only", true},

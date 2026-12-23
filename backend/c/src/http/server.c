@@ -30,6 +30,7 @@
 #include "videoroll/subtitle_translate_settings.h"
 #include "videoroll/subtitle_auto_profile.h"
 #include "videoroll/subtitle_asr_settings.h"
+#include "videoroll/subtitle_intel_hardware.h"
 #include "videoroll/subtitle_queue.h"
 #include "videoroll/subtitle_embedding_runtime.h"
 #include "videoroll/subtitle_embedding_models.h"
@@ -89,7 +90,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -219,6 +220,8 @@ static void *workdir_job_run(void *argument) {
             : job->kind == VR_FS_SUBTITLE_CONTEXT
               ? vr_subtitle_translation_context_read(context->database, &context->queue_state->db_lane,
                   context->config->storage_root, job->task_id, &job->cancelled, &job->body, &error)
+            : job->kind == VR_FS_INTEL_HARDWARE
+            ? vr_subtitle_intel_hardware_read(&job->cancelled, &job->body, &error)
             : job->kind == VR_FS_WHISPER_MODELS
             ? vr_subtitle_whisper_models_read(&job->cancelled, &job->body, &error)
             : job->kind == VR_FS_AGENT_SKILLS
@@ -4799,6 +4802,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (strcmp(route->service,"subtitle_service")==0 &&
             (strcmp(route->handler,"get_task_subtitle_quality")==0 || strcmp(route->handler,"get_task_translation_context")==0))
             return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_translation_context")==0);
+        if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_intel_hardware_view")==0)
+            return start_workdir_job(wsi,session,context,VR_FS_INTEL_HARDWARE);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
             return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
@@ -5166,6 +5171,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service,"subtitle_service")==0 &&
         (strcmp(route->handler,"get_task_subtitle_quality")==0 || strcmp(route->handler,"get_task_translation_context")==0))
         return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_translation_context")==0);
+    if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_intel_hardware_view")==0)
+        return start_workdir_job(wsi,session,context,VR_FS_INTEL_HARDWARE);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
         return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
