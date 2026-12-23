@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 97 | 17 | 18 |
-| `subtitle_service` | 55 | 35 | 4 | 16 |
+| `subtitle_service` | 55 | 35 | 5 | 15 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **153** | **23** | **41** |
+| **合计** | **217** | **153** | **24** | **40** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -724,6 +724,12 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 - 重新对照 `rust/src/subtitle_dictionary_import_v1.rs::receive/persist/import_dictionary`, `subtitle_dictionary_parse_v1.rs::{normalize,compact}`, `rust/tests/dictionary_import_v1_focused_diff.py`、`bootstrap_legacy_for_integration.sql` 三张原表及唯一索引，`src/web/src/pages/DictionaryPage.tsx::importDictionary` FormData/返回计数。原 receive 先持久原始文件（非 zip 解包）再 config/SQL，后续失败仍保留 archive；C 内部 helper 仅接受已经由可信调用方持久归档的原 bytes/path，计算 SHA256/bytes，**不**访问/创建/删除路径，不把该参数作为公开请求字段。HTTP upload/归档权限和路径完整性尚未接通，路由清单仍未开始；事务 core 是 partial 实现，不准用于生产。
 - 与 Rust 保持同一原表、写 gate、单事务 source slug upsert / batch running / replace delete / 每 Draft upsert 原唯一键 / source entry_count / batch succeeded stats / commit 后才返回 receipt；原 parsed-before-max、二次 compact/normalize/trim、usage/id/created_at 保留与 replace 重建、未提交失败全回滚，文件留存（含不确定 COMMIT）。C 在事务前完成有界解析，保持最终结果而非事务等待时间等价。受限输入/输出和 draft 上限沿用；新增事务 3s 单语句 timeout、30s monotonic deadline（语句检查，不能保证网络黑洞下 libpq 即时返回）；NUL PostgreSQL 文本显式拒绝而非截断。无 HTTP reactor 调度/取消，下一步必须经离线 multipart/安全 archive 与 off-loop 独立受限 lane 评审。
 - 实际 Rust API multipart 与 C 测试专用事务入口使用同一独立 PG18 fixture 和原 migrations；C CLI 需独立 DB 随机 marker，仅处置测试预归档原始文件，未声称双 API 上传或 C HMAC 验证。测试真实数据库完整 source/entry/batch/state 和 archive checksum、gate、SQL trigger + deferred COMMIT rollback、跨 runtime 同 slug 并发等。22 组实际 Rust API/C 事务差分及混合并发/禁用 gate 通过；另有所有 10 格式的 1001 源码 parser 和 284 配置差分单独回归。
+
+### 字典导入实际 bounded HTTP（partial，不代表 512MiB 生产流式兼容）
+
+- 复核 Rust `subtitle_dictionary_import_v1::{router,import_dictionary,receive,persist}` 的 Axum Multipart/auth/写 gate/首 Content-Type/原始 archive/哈希/事务错误及前端 FormData。已有 task/worker 单文件 KMP 上传仅支持单文件且在 reactor 写磁盘，LWS spa 无法证实未知字段/无 filename/严格完成边界，故仅迁移有界浏览器 Content-Length 部分：先经现有 API/admin/内部 HMAC 鉴权、严格首 MIME/无 NUL、gate、CL framing，再每 listener 仅一上传/worker admission。3MiB 整 body、2MiB file、128 非文件字段、8KiB 各字段/part header、30s receive；禁止 transfer-encoding/chunked（Rust 可流式，LWS 未可靠完成）、CL+TE、歧义长度、非法/超限 framing。未声称 512MiB multipart 或全量 ECDICT 支持。保留原始二进制 bytes，原生 memmem bounded 后台解析、多个字段/duplicate last/file 有无 filename/prefix-near delimiters，严格 canonical closing、拒绝异常 preamble/epilogue、不静默截断。NUL config/text 明确拒绝，ICU/极端数字与 XML 原版边界仍见上文。
+- 复用 reviewed `vr_storage_install_new`，仅在完整 valid receive 后按可信 `SUBTITLE_DICTIONARY_DATA_DIR`（默认 data/dictionaries）锚定 `/` 或 `.`、生成 `imports/UTC戳/12hex/safe_filename`，所有目录逐级 nofollow、原子不覆盖、fsync、禁止 `..` root/符号链接，真实 archive checksum 与 bytes。完整 received archive 在 config/parser/SQL/gate race/取消/不确定 commit 时仍保留，malformed multipart 无归档；同 UID/admin 恶意 rename/unlink 不在受信目录假设内。无 zip 解包/任意请求路径。Worker 复用已有 refcount/off-reactor workdir 和共享 DB lane，3s lane/statement、30s checked tx deadline，取消在 DB 前、每 Draft 及 commit 前检查；连接关闭释放 admission，commit 后不撤销，关机等待。libpq 黑洞仍不是可保证即时取消。
+- 实际隔离 PG18 双 Rust/C HTTP API + HMAC：22 组完整事务/回滚/档案/计数/state 差分及 28 组额外 multipart 配对（成功 DTO/原 source/batch/entry 与档案字节、失败状态/no mutation），包括 2MiB 文件边界、prefix-near 字节、missing filename/Windows/遍历、duplicate field、8KiB 字段、无效 UTF8/duplicate file/truncated、HMAC；C-only raw NUL/歧义 CL+TE/重复 CL/3MiB header-only/raw MIME/128 fields、有效 first duplicate MIME、Rust chunked 成功而 C 安全拒绝/transport close。原始 pipeline malformed MIME + 后续有效 POST 仅完整 400 body 且无第二次写入实测；慢客户端占位/断开释放、SQL 锁时 cancellation rollback/档案留存、并发第二 503、health/spare DB、symlink 拒绝、禁用 gate 全部通过（wc_job_eBwlUYGGOSN_h3zQ）。原有上传路径未改；抽取已有严格 MIME 原始 header 长度/fragment helper，行为保持。早期拒绝仅此路由丢弃未授权 body（无缓存）并完整发送错误、显式 Connection: close，防止未读 body 或 pipeline second dispatch；其他 routes 不改。路由只标 `partial`/`inventory_only`，生产 Rust 不切换。
 
 ## C 代码和依赖放置
 

@@ -5,6 +5,8 @@
 #include <expat.h>
 #include "videoroll/json.h"
 #include "videoroll/crypto.h"
+#include "videoroll/storage.h"
+#include <errno.h>
 #include "videoroll/management.h"
 #include "yyjson.h"
 #include <unicode/ucasemap.h>
@@ -868,7 +870,7 @@ done:
 typedef struct {
     parser p;vr_db_transaction *tx;char source_id[37],batch_id[37];
     size_t parsed,upserted,skipped;int64_t max_entries;
-    double deadline;bool failed;
+    double deadline;bool failed;const atomic_bool *cancelled;
 } persist_state;
 static double monotonic_now(void) {
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return -1.;
@@ -876,6 +878,9 @@ static double monotonic_now(void) {
 }
 static bool persist_time(persist_state *s){
     double now=monotonic_now();
+    if(s->cancelled&&atomic_load(s->cancelled)){
+        vr_error_set(s->p.error,VR_ERROR_UNAVAILABLE,"dictionary import cancelled");return false;
+    }
     if(now<0.||now>=s->deadline){
         vr_error_set(s->p.error,VR_ERROR_UNAVAILABLE,"dictionary import transaction exceeded time budget");return false;
     }
@@ -995,7 +1000,7 @@ static const char *cfg_text(const vr_json_document *cfg,const char *key){
     if(!vr_json_object_string(cfg,key,&value,&length)||memchr(value,0,length))return NULL;
     return value;
 }
-bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t fields_length,
+static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,const char *fields,size_t fields_length,
                       const char *filename,const char *trusted_archive_path,const unsigned char *bytes,size_t length,
                       char **response,vr_error *error){
     vr_error_clear(error);
@@ -1010,7 +1015,8 @@ bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t 
     }
     char *config=NULL,*drafts=NULL,*payload=NULL;vr_json_document *cfg=NULL,*draft_doc=NULL;
     vr_db_result *result=NULL;persist_state s={.p={.error=error}};
-    bool okay=false,enabled=false;int64_t priority=0;char priority_buf[32],size_buf[32],hash[65];
+    s.cancelled=cancelled;
+    bool okay=false,enabled=false,locked=false;int64_t priority=0;char priority_buf[32],size_buf[32],hash[65];
     char parsed[32],upserted[32],skipped[32],max_entries[32];unsigned char digest[32];
     if(!vr_dictionary_import_config_core(fields,fields_length,filename,&config,error)||
        !vr_json_parse(config,strlen(config),CORE_OUTPUT_MAX,&cfg,error))goto done;
@@ -1035,7 +1041,19 @@ bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t 
     source_params[12]=priority_buf;source_params[13]=enabled?"true":"false";source_params[14]=hash;
     UErrorCode e=U_ZERO_ERROR;s.p.cm=ucasemap_open("",0,&e);if(!s.p.cm||U_FAILURE(e))goto done;
     double now=monotonic_now();if(now<0.)goto done;s.deadline=now+30.;
-    if(!vr_db_transaction_begin(db,&s.tx,error)||
+    if(lane){
+        double wait_until=now+3.;
+        for(;;){
+            if(!persist_time(&s))goto done;
+            int rc=pthread_mutex_trylock(lane);
+            if(rc==0){locked=true;break;}
+            if(rc!=EBUSY||monotonic_now()>=wait_until){
+                vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary import database lane busy");goto done;
+            }
+            const struct timespec pause={.tv_nsec=10000000L};(void)nanosleep(&pause,NULL);
+        }
+    }
+    if(!persist_time(&s)||!vr_db_transaction_begin(db,&s.tx,error)||
        !command(s.tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,error)||!persist_time(&s))goto done;
     if(!returning_id(s.tx,
        "INSERT INTO translation_dictionary_sources "
@@ -1071,10 +1089,270 @@ bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t 
     if(okay){*response=payload;payload=NULL;}
 done:
     if(s.tx)vr_db_transaction_rollback(s.tx);
+    if(locked)(void)pthread_mutex_unlock(lane);
     vr_db_result_free(result);free(config);free(drafts);free(payload);
     vr_json_document_free(cfg);vr_json_document_free(draft_doc);if(s.p.cm)ucasemap_close(s.p.cm);
     if(!okay&&error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary import persistence failed");
     return okay;
+}
+
+bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t fields_length,
+                      const char *filename,const char *trusted_archive_path,const unsigned char *bytes,size_t length,
+                      char **response,vr_error *error){
+    return persist_impl(db,NULL,NULL,fields,fields_length,filename,trusted_archive_path,bytes,length,response,error);
+}
+
+#define MP_FIELD_MAX 8192U
+#define MP_FIELDS_MAX 128U
+#define MP_HEADERS_MAX 8192U
+static bool mp_token(unsigned char c){
+    return c&&((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
+        strchr("!#$%&'*+-.^\x60|~",(int)c)!=NULL);
+}
+static void mp_space(piece *p){
+    while(p->n&&(p->s[0]==' '||p->s[0]=='\t')){++p->s;--p->n;}
+}
+static bool mp_take(piece *p,char c){
+    if(!p->n||p->s[0]!=c)return false;
+    ++p->s;--p->n;return true;
+}
+static piece mp_next_token(piece *p){
+    size_t n=0;while(n<p->n&&mp_token((unsigned char)p->s[n]))++n;
+    piece v={p->s,n};p->s+=n;p->n-=n;return v;
+}
+/* Shared bounded parameter tokenizer for MIME and Content-Disposition.
+ * Disposition quoted filenames preserve literal backslashes except escaped
+ * quotes, matching browser Windows-path uploads and Rust's quoted form.
+ * MIME boundary parameter uses the MIME restricted ASCII grammar. */
+static bool mp_parameter(piece *p,piece *name,char *value,size_t cap,size_t *n,bool mime){
+    if(!mp_take(p,';'))return false;
+    if(mime){while(p->n&&p->s[0]==' '){++p->s;--p->n;}}
+    else mp_space(p);
+    *name=mp_next_token(p);if(!name->n)return false;
+    if(!mime)mp_space(p);
+    if(!mp_take(p,'='))return false;
+    if(!mime)mp_space(p);
+    *n=0;
+    if(mp_take(p,'"')){
+        bool closed=false;
+        while(p->n){
+            unsigned char ch=(unsigned char)p->s[0];++p->s;--p->n;
+            if(ch=='"'){closed=true;break;}
+            if(ch=='\\'&&!mime&&p->n&&p->s[0]=='"'){ch='"';++p->s;--p->n;}
+            if(ch<32U||ch==127U||(mime&&ch>=127U)||*n+1U>=cap)return false;
+            value[(*n)++]=(char)ch;
+        }
+        if(!closed)return false;
+        if(mime){while(p->n&&p->s[0]==' '){++p->s;--p->n;}}
+        else mp_space(p);
+    }else{
+        piece bare=mp_next_token(p);
+        if(bare.n>=cap||(mime&&!bare.n&&p->n))return false;
+        memcpy(value,bare.s,bare.n);*n=bare.n;
+        if(!mime)mp_space(p);
+    }
+    value[*n]=0;
+    return !p->n||p->s[0]==';';
+}
+bool vr_dictionary_import_boundary(const char *media,char boundary[71]){
+    if(!media||!boundary)return false;
+    boundary[0]=0;
+    piece p=literal(media);
+    if(p.n<19U||!form_ascii_eq((piece){p.s,19U},"multipart/form-data"))return false;
+    p.s+=19U;p.n-=19U;bool seen=false;
+    while(p.n){
+        if(p.n==1&&p.s[0]==';')break;
+        char value[4096];size_t n;piece name;
+        if(!mp_parameter(&p,&name,value,sizeof(value),&n,true))return false;
+        if(form_ascii_eq(name,"boundary")){
+            if(seen||!n||n>70U||value[n-1]==' ')return false;
+            for(size_t i=0;i<n;++i){
+                unsigned char c=(unsigned char)value[i];
+                if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
+                     strchr("'()+_,-./:=? ",(int)c)))return false;
+            }
+            memcpy(boundary,value,n+1U);seen=true;
+        }
+    }
+    return seen;
+}
+typedef struct {
+    piece file;char *filename,*fields;
+} multipart_upload;
+static void multipart_free(multipart_upload *u){free(u->filename);free(u->fields);}
+static bool mp_disposition(piece line,char name[MP_FIELD_MAX+1],char filename[MP_FIELD_MAX+1],bool *filename_present){
+    mp_space(&line);piece kind=mp_next_token(&line);
+    if(!form_ascii_eq(kind,"form-data"))return false;
+    mp_space(&line);bool named=false;
+    *filename_present=false;name[0]=0;filename[0]=0;
+    while(line.n){
+        char value[MP_FIELD_MAX+1];size_t n;piece key;
+        if(!mp_parameter(&line,&key,value,sizeof(value),&n,false)||!utf8((piece){value,n}))return false;
+        if(form_ascii_eq(key,"name")&&!named){memcpy(name,value,n+1U);named=true;}
+        else if(form_ascii_eq(key,"filename")&&!*filename_present){memcpy(filename,value,n+1U);*filename_present=true;}
+    }
+    return true;
+}
+static bool mp_headers(piece h,char name[MP_FIELD_MAX+1],char filename[MP_FIELD_MAX+1],bool *filename_present){
+    bool disposition=false;
+    while(h.n){
+        const char *e=memmem(h.s,h.n,"\r\n",2U);
+        size_t n=e?(size_t)(e-h.s):h.n;
+        piece line={h.s,n};
+        for(size_t i=0;i<n;++i){
+            unsigned char c=(unsigned char)line.s[i];
+            if((c<32U&&c!='\t')||c==127U)return false;
+        }
+        piece key=mp_next_token(&line);
+        if(!key.n||!mp_take(&line,':'))return false;
+        if(form_ascii_eq(key,"content-disposition")){
+            if(disposition||!mp_disposition(line,name,filename,filename_present))return false;
+            disposition=true;
+        }
+        h.s+=n+(e?2U:0U);h.n-=n+(e?2U:0U);
+    }
+    return disposition;
+}
+static int multipart_parse(const char *boundary,const char *body,size_t length,multipart_upload *upload,vr_error *error){
+    if(!boundary||!body||strlen(boundary)>70U||!boundary[0]||length>VR_DICTIONARY_MULTIPART_MAX){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"malformed dictionary multipart upload");return 400;
+    }
+    char marker[75];size_t b=strlen(boundary),m=b+4U;
+    memcpy(marker,"\r\n--",4);memcpy(marker+4,boundary,b);
+    piece remain={body,length};
+    size_t field_count=0;bool file=false;int status=400;
+    yyjson_mut_doc *fields=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *obj=fields?yyjson_mut_obj(fields):NULL;
+    if(!obj){status=500;goto done;}
+    yyjson_mut_doc_set_root(fields,obj);
+    if(remain.n<b+2U||memcmp(remain.s,marker+2,b+2U)!=0)goto done;
+    remain.s+=b+2U;remain.n-=b+2U;
+    for(;;){
+        if(remain.n>=2U&&memcmp(remain.s,"--",2U)==0){
+            remain.s+=2U;remain.n-=2U;
+            /* Canonical browser closing boundary only. Do not silently ignore
+             * arbitrary epilogue or bytes after malformed closing markers. */
+            if(remain.n&&!(remain.n==2U&&memcmp(remain.s,"\r\n",2U)==0))goto done;
+            if(!file){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary upload file is required");goto done;}
+            upload->fields=yyjson_mut_write(fields,0,NULL);
+            status=upload->fields?200:500;goto done;
+        }
+        if(remain.n<2U||memcmp(remain.s,"\r\n",2U)!=0)goto done;
+        remain.s+=2U;remain.n-=2U;
+        size_t scan=remain.n<MP_HEADERS_MAX+4U?remain.n:MP_HEADERS_MAX+4U;
+        const char *headers=memmem(remain.s,scan,"\r\n\r\n",4U);
+        if(!headers){if(remain.n>MP_HEADERS_MAX)status=413;goto done;}
+        size_t header_n=(size_t)(headers-remain.s);
+        char name[MP_FIELD_MAX+1],filename[MP_FIELD_MAX+1];bool filename_present;
+        if(!mp_headers((piece){remain.s,header_n},name,filename,&filename_present))goto done;
+        remain.s=headers+4;remain.n-=header_n+4U;
+        const char *delimiter=memmem(remain.s,remain.n,marker,m);
+        if(!delimiter)goto done;
+        piece data={remain.s,(size_t)(delimiter-remain.s)};
+        remain.s=delimiter+m;remain.n-=data.n+m;
+        if(strcmp(name,"file")==0){
+            if(file){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"only one dictionary file may be uploaded");goto done;}
+            if(data.n>VR_DICTIONARY_CORE_FILE_MAX){
+                vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary upload exceeds bounded 2 MiB file limit");status=413;goto done;
+            }
+            upload->filename=strdup(filename_present?filename:"dictionary.dat");
+            if(!upload->filename){status=500;goto done;}
+            upload->file=data;file=true;
+        }else{
+            if(data.n>MP_FIELD_MAX){
+                vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary form field exceeds 8 KiB");status=413;goto done;
+            }
+            if(++field_count>MP_FIELDS_MAX){
+                vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary upload exceeds field count budget");status=413;goto done;
+            }
+            if(!utf8(data)){
+                vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary form field must be UTF-8");goto done;
+            }
+            yyjson_mut_val *k=yyjson_mut_strcpy(fields,name),*v=yyjson_mut_strncpy(fields,data.s,data.n);
+            if(!k||!v||!yyjson_mut_obj_add(obj,k,v)){status=500;goto done;}
+        }
+    }
+done:
+    yyjson_mut_doc_free(fields);
+    if(status!=200&&error&&error->code==VR_ERROR_NONE)
+        vr_error_set(error,status==413?VR_ERROR_UNAVAILABLE:status==400?VR_ERROR_INVALID_ARGUMENT:VR_ERROR_OUT_OF_MEMORY,
+                     status==413?"dictionary multipart headers exceed 8 KiB":status==400?"malformed dictionary multipart upload":"dictionary multipart allocation failed");
+    return status;
+}
+static bool archive_key(const char *configured,const char *filename,char key[1025],char path[1026],const char **anchor,vr_error *error){
+    const char *root=configured?configured:"data/dictionaries";
+    if(strlen(root)>700U||!utf8(literal(root))){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"dictionary archive root exceeds bound");return false;
+    }
+    bool absolute=root[0]=='/';*anchor=absolute?"/":".";
+    size_t used=0;piece remaining=literal(root);
+    while(remaining.n){
+        while(remaining.n&&remaining.s[0]=='/'){++remaining.s;--remaining.n;}
+        size_t n=0;while(n<remaining.n&&remaining.s[n]!='/')++n;
+        piece component={remaining.s,n};remaining.s+=n;remaining.n-=n;
+        if(!component.n||equal(component,literal(".")))continue;
+        if(equal(component,literal(".."))){vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"unsafe dictionary archive root");return false;}
+        if(used)key[used++]='/';
+        memcpy(key+used,component.s,n);used+=n;
+    }
+    if(used)key[used++]='/';
+    char *safe=filename_clean(literal(filename),false);if(!safe)return false;
+    time_t now=time(NULL);struct tm utc;char date[32];unsigned char bytes[6];
+    if(now==(time_t)-1||!gmtime_r(&now,&utc)||!strftime(date,sizeof(date),"%Y%m%d-%H%M%S",&utc)||
+        !vr_crypto_random_bytes(bytes,sizeof(bytes))){free(safe);return false;}
+    char random[13];static const char digits[]="0123456789abcdef";
+    for(size_t i=0;i<sizeof(bytes);++i){random[i*2]=digits[bytes[i]>>4];random[i*2+1]=digits[bytes[i]&15U];}
+    random[12]=0;
+    int n=snprintf(key+used,1025U-used,"imports/%s/%s/%s",date,random,safe);free(safe);
+    if(n<0||(size_t)n>=1025U-used||!vr_storage_key_valid(key,strlen(key))){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"unsafe dictionary archive key");return false;
+    }
+    n=snprintf(path,1026U,"%s%s",absolute?"/":"",key);
+    return n>0&&(size_t)n<1026U;
+}
+static int import_detail(int status,const vr_error *error,char **response){
+    if(status==200)return 200;
+    const char *prefix=status==400?"invalid input: ":status==409?"conflict: ":status==413?"payload too large: ":"";
+    const char *message=status==500?"internal server error":error&&error->message[0]?error->message:"dictionary import unavailable";
+    char detail[512];(void)snprintf(detail,sizeof(detail),"%s%s",prefix,message);
+    if(!utf8(literal(detail)))strcpy(detail,"invalid dictionary import");
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *obj=doc?yyjson_mut_obj(doc):NULL;
+    if(obj&&yyjson_mut_obj_add_strcpy(doc,obj,"detail",detail)){
+        yyjson_mut_doc_set_root(doc,obj);*response=yyjson_mut_write(doc,0,NULL);
+    }
+    yyjson_mut_doc_free(doc);return status;
+}
+int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const char *boundary,
+                                   const char *body,size_t length,const atomic_bool *cancelled,char **response,vr_error *error){
+    if(!response)return 500;
+    *response=NULL;vr_error_clear(error);
+    multipart_upload upload={0};int status=500;
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"V1 dictionary writes disabled");goto done;
+    }
+    status=multipart_parse(boundary,body,length,&upload,error);
+    if(status!=200)goto done;
+    if(cancelled&&atomic_load(cancelled)){status=503;vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary import cancelled");goto done;}
+    char key[1025],path[1026];const char *anchor=NULL;vr_storage_new_file *file=NULL;
+    if(!archive_key(getenv("SUBTITLE_DICTIONARY_DATA_DIR"),upload.filename,key,path,&anchor,error)||
+       !vr_storage_install_new(anchor,key,upload.file.s,upload.file.n,&file,error)){
+        status=500;goto done;
+    }
+    /* Valid receive retains original archive even for config, parser or SQL
+     * failure, and across uncertain COMMIT. Trusted directory local invariant
+     * is the same as reviewed no-replace storage helper. */
+    if(!vr_storage_new_file_finish(file,true,error)){status=500;goto done;}
+    if(!persist_impl(db,lane,cancelled,upload.fields,strlen(upload.fields),upload.filename,path,
+                     (const unsigned char*)upload.file.s,upload.file.n,response,error)){
+        status=error&&error->code==VR_ERROR_INVALID_ARGUMENT?400:error&&error->code==VR_ERROR_CONFLICT?409:
+               error&&error->code==VR_ERROR_UNAVAILABLE?503:500;goto done;
+    }
+    status=200;
+done:
+    multipart_free(&upload);
+    return import_detail(status,error,response);
 }
 
 bool vr_dictionary_import_parse_core(const char *format,const unsigned char *bytes,size_t length,

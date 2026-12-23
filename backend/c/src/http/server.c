@@ -25,6 +25,7 @@
 #include "videoroll/publish_review.h"
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/subtitle_dictionary.h"
+#include "videoroll/dictionary_import_core.h"
 #include "videoroll/subtitle_knowledge.h"
 #include "videoroll/subtitle_providers.h"
 #include "videoroll/subtitle_remote_models.h"
@@ -92,7 +93,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -130,6 +131,11 @@ typedef struct {
     bool streaming_file;
     bool worker_upload_request;
     bool task_upload_request;
+    bool dictionary_request,dictionary_body_complete,dictionary_early_response;
+    atomic_bool *dictionary_busy_owner;
+    size_t dictionary_expected;
+    int64_t dictionary_deadline_ms;
+    char dictionary_boundary[71];
     vr_http_workdir_job *workdir_job;
     vr_http_bili_job *bili_job;
     vr_http_queue_job *queue_job;
@@ -140,6 +146,7 @@ typedef struct {
     vr_db_pool *database;
     const char *service_role;
     atomic_uint workdir_inflight;
+    atomic_bool dictionary_import_busy;
     vr_http_bili_state *bili_state;
     atomic_uint social_accounts_inflight;
     vr_http_queue_state *queue_state;
@@ -167,6 +174,7 @@ struct vr_http_workdir_job {
     char job_id[37];
     bool cancel_session; /* DELETE only, never set for GET or workdir */
     unsigned int status;
+    char dictionary_boundary[71];
     char *request_body;
     size_t request_length;
     char *body;
@@ -199,7 +207,11 @@ static void *workdir_job_run(void *argument) {
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
         : job->dubbing_status ? &context->dubbing_status_inflight
         : job->discovery ? &context->discovery_inflight : &context->workdir_inflight;
-    if (job->discovery) {
+    if (job->kind==VR_FS_DICTIONARY_IMPORT) {
+        vr_error error;
+        job->status=(unsigned int)vr_dictionary_import_http_core(context->database,&context->queue_state->db_lane,
+            job->dictionary_boundary,job->request_body,job->request_length,&job->cancelled,&job->body,&error);
+    } else if (job->discovery) {
         job->status = vr_bilibili_discovery(context->database, job->discovery_refresh, &job->cancelled, &job->body);
     } else if (job->dubbing_status) {
         job->status = vr_dubbing_status(context->config, context->database, job->dubbing_summary,
@@ -273,6 +285,7 @@ static void *workdir_job_run(void *argument) {
         job->status = vr_workdir_maintenance_json(context->database, &job->cancelled,
                                                    &job->body, &error) ? 200U : 500U;
     }
+    if(job->kind==VR_FS_DICTIONARY_IMPORT)atomic_store(&context->dictionary_import_busy,false);
     atomic_store(&job->done, true);
     workdir_job_unref(job);
     atomic_fetch_sub(counter, 1U);
@@ -435,6 +448,7 @@ static const char *http_method_name(int method) {
 
 static void reset_session(vr_http_session *session) {
     workdir_job_cancel(session);
+    if(session->dictionary_busy_owner)atomic_store(session->dictionary_busy_owner,false);
     bili_job_cancel(session);
     queue_job_cancel(session);
     if (session->worker_upload != NULL) {
@@ -1673,17 +1687,16 @@ static bool bilibili_auth_json_content_type(struct lws *wsi) {
  * subtype() can be json before a structured suffix, and parameter spaces
  * around '=' or before an unquoted ';' are invalid. Keep the older Bili
  * helper unchanged: its distinct adapter error behavior is not this scope. */
-static bool worker_json_content_type(struct lws *wsi) {
-    char content_type[VR_HTTP_HEADER_CAPACITY];
+static bool first_strict_content_type(struct lws *wsi,char content_type[VR_HTTP_HEADER_CAPACITY]) {
     /* LWS exposes raw header byte lengths and preserves repeated headers
      * as fragments. Its aggregate copy can contain embedded NUL even when
      * the prefix is valid JSON MIME. Reject any truncated/ambiguous copy
      * or invalid field-value control before selecting the first fragment,
      * which matches Axum HeaderMap::get for repeated Content-Type. */
     const int total=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE);
-    if (total<=0 || (size_t)total>=sizeof(content_type)) return false;
-    memset(content_type,0xff,sizeof(content_type));
-    int copied=lws_hdr_copy(wsi,content_type,(int)sizeof(content_type),WSI_TOKEN_HTTP_CONTENT_TYPE);
+    if (total<=0 || (size_t)total>=VR_HTTP_HEADER_CAPACITY) return false;
+    memset(content_type,0xff,VR_HTTP_HEADER_CAPACITY);
+    int copied=lws_hdr_copy(wsi,content_type,(int)VR_HTTP_HEADER_CAPACITY,WSI_TOKEN_HTTP_CONTENT_TYPE);
     if (copied!=total || memchr(content_type,'\0',(size_t)total)!=NULL ||
         content_type[total]!='\0') return false;
     for (int i=0;i<total;++i) {
@@ -1692,11 +1705,17 @@ static bool worker_json_content_type(struct lws *wsi) {
     }
     const int first=lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,0);
     if (first<=0 || first>total) return false;
-    memset(content_type,0xff,sizeof(content_type));
-    copied=lws_hdr_copy_fragment(wsi,content_type,(int)sizeof(content_type),
+    memset(content_type,0xff,VR_HTTP_HEADER_CAPACITY);
+    copied=lws_hdr_copy_fragment(wsi,content_type,(int)VR_HTTP_HEADER_CAPACITY,
                                 WSI_TOKEN_HTTP_CONTENT_TYPE,0);
     if (copied!=first || memchr(content_type,'\0',(size_t)first)!=NULL ||
-        content_type[first]!='\0' || strncasecmp(content_type,"application/",12U)!=0) return false;
+        content_type[first]!='\0') return false;
+    return true;
+}
+
+static bool worker_json_content_type(struct lws *wsi) {
+    char content_type[VR_HTTP_HEADER_CAPACITY];
+    if(!first_strict_content_type(wsi,content_type)||strncasecmp(content_type,"application/",12U)!=0)return false;
     const char *subtype=content_type+12U;
     const char *p=subtype;
     const char *plus=NULL;
@@ -3573,6 +3592,12 @@ static int queue_response_with_type(struct lws *wsi, vr_http_session *session,
         session->response_pending = false;
         return -1;
     }
+    if(session->dictionary_request&&!session->dictionary_body_complete){
+        session->dictionary_early_response=true;
+        if(lws_add_http_header_by_token(wsi,WSI_TOKEN_CONNECTION,(const unsigned char*)"close",5,&position,end)!=0){
+            session->response_pending=false;return -1;
+        }
+    }
     if (set_cookie != NULL &&
         lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_SET_COOKIE,
                                      (const unsigned char *)set_cookie,
@@ -4486,8 +4511,9 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT) {
         job->request_body=session->request_body;job->request_length=session->request_body_length;
+        if(kind==VR_FS_DICTIONARY_IMPORT)memcpy(job->dictionary_boundary,session->dictionary_boundary,sizeof(job->dictionary_boundary));
     }
     pthread_attr_t attributes;
     pthread_t thread;
@@ -4498,9 +4524,10 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         (void)pthread_attr_destroy(&attributes);
     }
     if (rc != 0) {
-        /* Context PUT still belongs to session when no worker starts. Manual
-         * dubbing instead owns a copy, which the job must release. */
-        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE) {
+        /* Context PUT/dictionary import still belong to session when no worker
+         * starts; dictionary reservation is also still session-owned. Manual
+         * dubbing owns a copy instead, which the job must release. */
+        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT) {
             job->request_body=NULL;job->request_length=0U;
         }
         workdir_job_unref(job);workdir_job_unref(job); /* no thread was started */
@@ -4509,8 +4536,9 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
             queue_response(wsi,session,500U,body);
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT) {
         session->request_body=NULL;session->request_body_length=0U;
+        if(kind==VR_FS_DICTIONARY_IMPORT)session->dictionary_busy_owner=NULL;
     }
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
@@ -4538,6 +4566,76 @@ static int start_workdir_job_with_task(struct lws *wsi, vr_http_session *session
 static int start_workdir_job(struct lws *wsi, vr_http_session *session,
                              vr_http_context *context, vr_http_fs_kind kind) {
     return start_workdir_job_with_task(wsi, session, context, kind, NULL);
+}
+
+
+/* Auth has already been checked by dispatch_request, now before any body
+ * allocation. Admission reserves one bounded receive/worker per listener. */
+static int dictionary_import_admit(struct lws *wsi,vr_http_session *session,vr_http_context *context){
+    char content_type[VR_HTTP_HEADER_CAPACITY];
+    if(!first_strict_content_type(wsi,content_type)||
+       !vr_dictionary_import_boundary(content_type,session->dictionary_boundary))
+        return queue_response_with_type(wsi,session,400,"Invalid boundary for multipart/form-data request","text/plain; charset=utf-8",NULL,NULL);
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1")))
+        return queue_response(wsi,session,409,"{\"detail\":\"conflict: V1 dictionary writes disabled\"}");
+    int cl=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH);
+    int te=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_TRANSFER_ENCODING);
+    if(cl>0&&te>0)return queue_response(wsi,session,400,"{\"detail\":\"invalid input: ambiguous dictionary body framing\"}");
+    if(cl>0){
+        char value[32];
+        if((size_t)cl>=sizeof(value)||lws_hdr_copy(wsi,value,(int)sizeof(value),WSI_TOKEN_HTTP_CONTENT_LENGTH)!=cl||
+           memchr(value,0,(size_t)cl)||value[cl])return queue_response(wsi,session,400,"{\"detail\":\"invalid input: invalid content length\"}");
+        size_t n=0;
+        for(int i=0;i<cl;++i){
+            unsigned char c=(unsigned char)value[i];
+            if(c<'0'||c>'9')return queue_response(wsi,session,400,"{\"detail\":\"invalid input: invalid content length\"}");
+            size_t digit=(size_t)(c-'0');
+            if(n>(VR_DICTIONARY_MULTIPART_MAX-digit)/10U)
+                return queue_response(wsi,session,413,"{\"detail\":\"payload too large: dictionary request exceeds bounded 3 MiB limit\"}");
+            n=n*10U+digit;
+        }
+        if(!n)return queue_response(wsi,session,400,"{\"detail\":\"invalid input: malformed dictionary multipart upload\"}");
+        session->dictionary_expected=n;
+    }else if(te>0){
+        /* Existing LWS HTTP server does not expose a reliably completed
+         * chunked request body here. Fail closed; never hold admission or
+         * archive transport framing bytes as a dictionary. */
+        return queue_response(wsi,session,400,"{\"detail\":\"invalid input: dictionary upload requires Content-Length\"}");
+    }else return queue_response(wsi,session,400,"{\"detail\":\"invalid input: malformed dictionary multipart upload\"}");
+    int64_t now=bili_http_now_ms();
+    if(now<0||atomic_exchange(&context->dictionary_import_busy,true))
+        return queue_response(wsi,session,503,"{\"detail\":\"dictionary import worker busy\"}");
+    session->dictionary_busy_owner=&context->dictionary_import_busy;
+    session->dictionary_deadline_ms=now+30000;
+    session->request_body=malloc(VR_DICTIONARY_MULTIPART_MAX);
+    if(!session->request_body)
+        return queue_response(wsi,session,500,"{\"detail\":\"internal server error\"}");
+    session->wait_for_body=true;
+    lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,30);
+    lws_set_timer_usecs(wsi,30000000U);
+    return 0;
+}
+static int dictionary_import_feed(struct lws *wsi,vr_http_session *session,const void *input,size_t length){
+    int64_t now=bili_http_now_ms();
+    if(now<0||now>=session->dictionary_deadline_ms)return -1;
+    if(!session->request_body||length>VR_DICTIONARY_MULTIPART_MAX-session->request_body_length||
+       (session->dictionary_expected&&length>session->dictionary_expected-session->request_body_length)){
+        (void)lws_return_http_status(wsi,HTTP_STATUS_REQ_ENTITY_TOO_LARGE,"dictionary request exceeds bounded 3 MiB limit");
+        return -1;
+    }
+    if(length)memcpy(session->request_body+session->request_body_length,input,length);
+    session->request_body_length+=length;return 0;
+}
+static int dictionary_import_finish(struct lws *wsi,vr_http_session *session,vr_http_context *context){
+    int64_t now=bili_http_now_ms();
+    if(now<0||now>=session->dictionary_deadline_ms)return -1;
+    if(!session->request_body_length||(session->dictionary_expected&&session->request_body_length!=session->dictionary_expected))
+        return queue_response(wsi,session,400,"{\"detail\":\"invalid input: malformed dictionary multipart upload\"}");
+    return start_workdir_job(wsi,session,context,VR_FS_DICTIONARY_IMPORT);
+}
+static bool subtitle_dictionary_import_route(const vr_route_contract *route){
+    return strcmp(route->service,"subtitle_service")==0&&strcmp(route->handler,"import_dictionary_view")==0;
 }
 
 static int subtitle_report_handler(struct lws *wsi,vr_http_session *session,
@@ -4700,7 +4798,7 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->status == 503U;
+    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->status == 503U;
     const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
     unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
     const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
@@ -5047,6 +5145,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
         if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
         if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
+        if(subtitle_dictionary_import_route(route))return dictionary_import_admit(wsi,session,context);
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
         if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
@@ -5566,6 +5665,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return remote_models_handler(wsi,session,context,path);
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
+    if(subtitle_dictionary_import_route(route))return dictionary_import_admit(wsi,session,context);
     if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
     if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
     if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
@@ -5882,7 +5982,9 @@ static int write_response(struct lws *wsi, vr_http_session *session) {
     session->response_offset += amount;
     if (protocol == LWS_WRITE_HTTP_FINAL) {
         session->response_pending = false;
+        bool close_early=session->dictionary_early_response;
         reset_session(session);
+        if(close_early)return -1; /* never reuse a connection with rejected unread body */
         return lws_http_transaction_completed(wsi) ? -1 : 0;
     }
     return lws_callback_on_writable(wsi) < 0 ? -1 : 0;
@@ -5948,6 +6050,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (session == NULL || input == NULL || method < 0 || uri == NULL || uri_length <= 0) {
             return -1;
         }
+        if(session->dictionary_early_response&&session->response_pending)return -1;
         reset_session(session);
         if ((size_t)uri_length >= sizeof(session->path)) {
             return queue_response(wsi, session, HTTP_STATUS_REQ_URI_TOO_LONG,
@@ -5987,6 +6090,12 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                                          normalized, route->handler);
             }
         }
+        const char *dictionary_path=strcmp(context->service_role,"orchestrator_api")==0?contract_path(session->path):session->path;
+        if(strcmp(session->method,"POST")==0&&dictionary_path&&strcmp(dictionary_path,"/subtitle/dictionaries/import")==0&&
+           (strcmp(context->service_role,"orchestrator_api")==0||strcmp(context->service_role,"subtitle_service")==0)){
+            session->dictionary_request=true;
+            return dispatch_request(wsi,session,context);
+        }
         content_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
         session->wait_for_body = content_length > 0;
         if (!session->wait_for_body) {
@@ -5996,6 +6105,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     }
     case LWS_CALLBACK_HTTP_BODY:
         if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
+        if(session&&session->response_pending&&session->dictionary_early_response)return 0;
         if (session == NULL || session->response_pending) {
             return -1;
         }
@@ -6025,11 +6135,13 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             }
             return 0;
         }
+        if(session->dictionary_busy_owner)return dictionary_import_feed(wsi,session,input,length);
         if (remote_auto_post_path(session))
             return append_remote_auto_body(wsi, session, input, length);
         return append_request_body(wsi, session, input, length);
     case LWS_CALLBACK_HTTP_BODY_COMPLETION:
         if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
+        if(session&&session->response_pending&&session->dictionary_early_response)return 0;
         if (session == NULL || session->response_pending) {
             return -1;
         }
@@ -6040,6 +6152,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (session->task_upload_request) {
             return finish_task_upload(wsi, session);
         }
+        if(session->dictionary_busy_owner){session->dictionary_body_complete=true;return dictionary_import_finish(wsi,session,context);}
         return dispatch_request(wsi, session, context);
     case LWS_CALLBACK_HTTP_WRITEABLE:
         return session == NULL ? -1 : write_response(wsi, session);
@@ -6047,6 +6160,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (session == NULL) return 0;
         if (session->bili_job != NULL) return poll_bili_job(wsi, session);
         if (session->queue_job != NULL) return poll_queue_job(wsi, session);
+        if(session->dictionary_busy_owner)return -1;
         return poll_workdir_job(wsi, session);
     case LWS_CALLBACK_HTTP_DROP_PROTOCOL:
     case LWS_CALLBACK_CLOSED_HTTP:
@@ -6090,6 +6204,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     http_context.database = database;
     http_context.service_role = service_role;
     atomic_init(&http_context.workdir_inflight, 0U);
+    atomic_init(&http_context.dictionary_import_busy,false);
     atomic_init(&bili_state.inflight,0U);atomic_init(&bili_state.stopping,false);
     http_context.bili_state=&bili_state;
     atomic_init(&http_context.social_accounts_inflight, 0U);

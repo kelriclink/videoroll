@@ -170,7 +170,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"subtitle_service", "GET", "/subtitle/dictionaries/entries", "list_dictionary_entries_view", "list[DictionaryEntryRead]", "implemented", "inventory_only", true},
     {"subtitle_service", "DELETE", "/subtitle/dictionaries/entries/{entry_id}", "delete_dictionary_entry_view", NULL, "implemented", "inventory_only", true},
     {"subtitle_service", "PUT", "/subtitle/dictionaries/entries/{entry_id}", "update_dictionary_entry_view", "DictionaryEntryRead", "implemented", "inventory_only", true},
-    {"subtitle_service", "POST", "/subtitle/dictionaries/import", "import_dictionary_view", "DictionaryImportResponse", "not_started", "inventory_only", true},
+    {"subtitle_service", "POST", "/subtitle/dictionaries/import", "import_dictionary_view", "DictionaryImportResponse", "partial", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/dictionaries/import-presets", "list_dictionary_import_presets_view", NULL, "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/dictionaries/lookup", "lookup_dictionary_view", "DictionaryLookupResponse", "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/dictionaries/promote", "promote_dictionary_entry_view", "DictionaryPromoteResponse", "not_started", "inventory_only", true},

@@ -3,6 +3,9 @@
 #include "videoroll/error.h"
 #include "videoroll/db.h"
 #include <stdbool.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#define VR_DICTIONARY_MULTIPART_MAX (3U*1024U*1024U)
 
 #define VR_DICTIONARY_CORE_FILE_MAX (2U*1024U*1024U)
 #define VR_DICTIONARY_CORE_DRAFT_MAX 16384U
@@ -25,4 +28,9 @@ bool vr_dictionary_import_config_core(const char *fields,size_t fields_length,co
 bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t fields_length,
                       const char *filename,const char *trusted_archive_path,const unsigned char *bytes,size_t length,
                       char **response,vr_error *error);
+/* Bounded partial multipart HTTP worker: body and boundary are already
+ * authenticated/limited by reactor admission. All FS/DB work off reactor. */
+bool vr_dictionary_import_boundary(const char *media,char boundary[71]);
+int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const char *boundary,
+                                   const char *body,size_t length,const atomic_bool *cancelled,char **response,vr_error *error);
 #endif
