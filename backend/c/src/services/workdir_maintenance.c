@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <unicode/utf8.h>
+#include <openssl/evp.h>
 
 #define WORKDIR_MAX_DIRS 20000U
 #define WORKDIR_MAX_JSON (64U * 1024U * 1024U)
@@ -26,6 +27,7 @@ typedef struct {
     size_t length, capacity, count, visited;
     const atomic_bool *cancelled;
     struct timespec deadline;
+    EVP_MD_CTX *proof_digest; /* NULL on unchanged read-only report */
 } scan_result;
 
 static bool append(scan_result *scan, const char *text, size_t length) {
@@ -65,6 +67,28 @@ static bool visit(scan_result *scan) {
     return true;
 }
 
+static bool same_node(const struct stat *a,const struct stat *b) {
+    return a->st_dev==b->st_dev && a->st_ino==b->st_ino &&
+           a->st_mode==b->st_mode && a->st_size==b->st_size &&
+           !later(a->st_mtim,b->st_mtim) && !later(b->st_mtim,a->st_mtim) &&
+           !later(a->st_ctim,b->st_ctim) && !later(b->st_ctim,a->st_ctim);
+}
+static bool proof_hash_entry(scan_result *scan,unsigned depth,const char *name,const struct stat *meta) {
+    if(!scan->proof_digest)return true;
+    const size_t len=strlen(name);
+    return EVP_DigestUpdate(scan->proof_digest,&depth,sizeof(depth))==1 &&
+           EVP_DigestUpdate(scan->proof_digest,&len,sizeof(len))==1 &&
+           EVP_DigestUpdate(scan->proof_digest,name,len)==1 &&
+           EVP_DigestUpdate(scan->proof_digest,&meta->st_dev,sizeof(meta->st_dev))==1 &&
+           EVP_DigestUpdate(scan->proof_digest,&meta->st_ino,sizeof(meta->st_ino))==1 &&
+           EVP_DigestUpdate(scan->proof_digest,&meta->st_mode,sizeof(meta->st_mode))==1 &&
+           EVP_DigestUpdate(scan->proof_digest,&meta->st_size,sizeof(meta->st_size))==1 &&
+           EVP_DigestUpdate(scan->proof_digest,&meta->st_mtim.tv_sec,sizeof(meta->st_mtim.tv_sec))==1 &&
+           EVP_DigestUpdate(scan->proof_digest,&meta->st_mtim.tv_nsec,sizeof(meta->st_mtim.tv_nsec))==1 &&
+           EVP_DigestUpdate(scan->proof_digest,&meta->st_ctim.tv_sec,sizeof(meta->st_ctim.tv_sec))==1 &&
+           EVP_DigestUpdate(scan->proof_digest,&meta->st_ctim.tv_nsec,sizeof(meta->st_ctim.tv_nsec))==1;
+}
+
 /* Rust scan_tree excludes symlinks and counts only regular file sizes.
  * Open nested directories relative to the held fd without following links. */
 static bool scan_tree(scan_result *scan, unsigned int depth, int fd,
@@ -89,6 +113,7 @@ static bool scan_tree(scan_result *scan, unsigned int depth, int fd,
             okay = false;
             break;
         }
+        if (!proof_hash_entry(scan,depth,entry->d_name,&meta)) { okay=false;break; }
         if (S_ISLNK(meta.st_mode)) continue;
         if (later(meta.st_mtim, *latest)) *latest = meta.st_mtim;
         if (S_ISREG(meta.st_mode)) {
@@ -100,9 +125,15 @@ static bool scan_tree(scan_result *scan, unsigned int depth, int fd,
                                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (child < 0) { okay = false; break; }
             struct stat held;
-            if (fstat(child, &held) != 0) { close(child); okay = false; break; }
+            if (fstat(child, &held) != 0 || (scan->proof_digest && !same_node(&held,&meta))) { close(child); okay = false; break; }
             okay = scan_tree(scan, depth + 1U, child, &held, size, latest);
         }
+    }
+        /* Verify nested directory identity and stable contents metadata
+         * before returning a proof fingerprint. Normal GET remains unchanged. */
+    if(scan->proof_digest){
+        struct stat after;
+        okay=okay && fstat(dirfd(directory),&after)==0 && same_node(metadata,&after);
     }
     closedir(directory);
     return okay;
@@ -367,5 +398,176 @@ done:
     if (transaction != NULL) vr_db_transaction_rollback(transaction);
     free(root_text);
     free(scan.json);
+    return okay;
+}
+
+/* Proof is deliberately read-only. A positive result is merely a snapshot,
+ * not a lock on worker scheduling or permission for subsequent deletion. */
+struct vr_workdir_candidate {
+    char *root, *owner;
+    const char *kind;
+    int root_fd, parent_fd, fd;
+    struct stat root_stat, parent_stat, stat;
+    uint64_t size;
+    struct timespec latest;
+    unsigned char digest[32];
+};
+
+static bool same_inode(const struct stat *a, const struct stat *b) {
+    return S_ISDIR(a->st_mode) && S_ISDIR(b->st_mode) &&
+           a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+static bool same_time(struct timespec a, struct timespec b) {
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+static bool same_fingerprint_stat(const struct stat *a,const struct stat *b) {
+    return same_inode(a,b) && same_time(a->st_mtim,b->st_mtim) &&
+           same_time(a->st_ctim,b->st_ctim);
+}
+static bool named_inode(int parent,const char *name,const struct stat *expected) {
+    struct stat now;
+    return fstatat(parent,name,&now,AT_SYMLINK_NOFOLLOW)==0 && same_inode(&now,expected);
+}
+/* Walk every absolute root component without following any symlink,
+ * including trailing slash and nonfinal ancestors. */
+static int proof_open_root(const char *root) {
+    if(!root||root[0]!='/'||root[1]=='\0')return -1;
+    char *copy=strdup(root+1);if(!copy)return -1;
+    int base=open("/",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    char *cursor=copy;
+    while(base>=0&&cursor!=NULL){
+        char *component=cursor;cursor=strchr(cursor,'/');if(cursor)*cursor++='\0';
+        if(!component[0]||!strcmp(component,".")||!strcmp(component,"..")){close(base);base=-1;break;}
+        int next=openat(base,component,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        close(base);base=next;
+    }
+    free(copy);return base;
+}
+static bool candidate_named(const vr_workdir_candidate *c) {
+    int root=proof_open_root(c->root);struct stat actual;
+    bool root_matches=root>=0&&fstat(root,&actual)==0&&same_inode(&actual,&c->root_stat);
+    if(root>=0)close(root);
+    return root_matches &&
+           named_inode(c->root_fd,c->kind,&c->parent_stat) &&
+           named_inode(c->parent_fd,c->owner,&c->stat);
+}
+static bool candidate_scan(const vr_workdir_candidate *c,scan_result *scan,
+                           uint64_t *size,struct timespec *latest,unsigned char digest[32]) {
+    struct stat before,after;
+    /* Separate open file description: dup would share directory offsets. */
+    int fd = openat(c->fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)return false;
+    if(fstat(fd,&before)!=0||!same_fingerprint_stat(&before,&c->stat)||
+       !candidate_named(c)){close(fd);return false;}
+    *size=0U;*latest=before.st_mtim;
+    scan->proof_digest=EVP_MD_CTX_new();
+    unsigned int digest_size=0U;bool okay=false;
+    if(scan->proof_digest && EVP_DigestInit_ex(scan->proof_digest,EVP_sha256(),NULL)==1){
+        okay=scan_tree(scan,1U,fd,&before,size,latest) &&
+             fstat(c->fd,&after)==0 && same_fingerprint_stat(&after,&before) &&
+             candidate_named(c) && scan_active(scan) &&
+             EVP_DigestFinal_ex(scan->proof_digest,digest,&digest_size)==1 && digest_size==32U;
+    }else close(fd);
+    EVP_MD_CTX_free(scan->proof_digest);scan->proof_digest=NULL;
+    return okay;
+}
+static bool begin_candidate_scan(scan_result *scan,const atomic_bool *cancelled) {
+    scan->cancelled=cancelled;
+    if(clock_gettime(CLOCK_MONOTONIC,&scan->deadline)!=0)return false;
+    scan->deadline.tv_sec+=WORKDIR_SCAN_SECONDS;
+    return scan_active(scan);
+}
+void vr_workdir_candidate_free(vr_workdir_candidate *c) {
+    if(c==NULL)return;
+    if(c->fd>=0)close(c->fd);
+    if(c->parent_fd>=0)close(c->parent_fd);
+    if(c->root_fd>=0)close(c->root_fd);
+    free(c->root);free(c->owner);free(c);
+}
+bool vr_workdir_candidate_capture(const char *root,const char *relative,
+                                  const atomic_bool *cancelled,
+                                  vr_workdir_candidate **out,vr_error *error) {
+    if(out==NULL)return false;
+    *out=NULL;
+    scan_result scan={0};
+    if(root==NULL||relative==NULL||root[0]!='/'||strlen(root)>4095U||
+       strlen(relative)>265U||!begin_candidate_scan(&scan,cancelled))goto denied;
+    const char *slash=strchr(relative,'/');
+    if(slash==NULL||slash[1]=='\0'||strchr(slash+1,'/')||strchr(slash+1,'\\')||
+       !strcmp(slash+1,".")||!strcmp(slash+1,".."))goto denied;
+    const char *kind=NULL;
+    if(slash-relative==8&&!memcmp(relative,"subtitle",8))kind="subtitle";
+    if(slash-relative==6&&!memcmp(relative,"render",6))kind="render";
+    if(slash-relative==7&&!memcmp(relative,"youtube",7))kind="youtube";
+    if(kind==NULL)goto denied;
+    /* A lossy UTF8 name from the visibility scan cannot identify a raw
+     * directory with certainty; reject replacement codepoints too. */
+    char *valid=lossy_utf8(slash+1);
+    bool usable=valid!=NULL&&!strcmp(valid,slash+1)&&!strstr(valid,"\xef\xbf\xbd");
+    free(valid);
+    if(!usable)goto denied;
+    vr_workdir_candidate *c=calloc(1,sizeof(*c));
+    if(c==NULL)goto denied;
+    c->root_fd=c->parent_fd=c->fd=-1;
+    c->root=strdup(root);c->owner=strdup(slash+1);c->kind=kind;
+    if(!c->root||!c->owner)goto fail;
+    c->root_fd=proof_open_root(c->root);
+    if(c->root_fd<0||fstat(c->root_fd,&c->root_stat)!=0)goto fail;
+    c->parent_fd=openat(c->root_fd,kind,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(c->parent_fd<0||fstat(c->parent_fd,&c->parent_stat)!=0)goto fail;
+    c->fd=openat(c->parent_fd,c->owner,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(c->fd<0||fstat(c->fd,&c->stat)!=0||
+       !candidate_scan(c,&scan,&c->size,&c->latest,c->digest))goto fail;
+    *out=c;
+    return true;
+fail:
+    vr_workdir_candidate_free(c);
+denied:
+    vr_error_set(error,VR_ERROR_CONFLICT,"workdir candidate missing, changed or unsafe; retained");
+    return false;
+}
+bool vr_workdir_candidate_recheck(vr_db_pool *database,vr_workdir_cleanup_lease *lease,
+                                  const vr_workdir_candidate *c,const atomic_bool *cancelled,
+                                  vr_error *error) {
+    scan_result scan={0};
+    vr_db_transaction *transaction=NULL;
+    vr_db_result *result=NULL;
+    vr_json_document *doc=NULL;
+    uint64_t size=0U;
+    struct timespec latest={0};
+    bool okay=false,reclaimable=false;
+    char grace[32];unsigned char digest[32];
+    if(!database||!lease||!c||!begin_candidate_scan(&scan,cancelled)||
+       !vr_workdir_cleanup_renew(database,lease,error))goto done;
+    if(!candidate_scan(c,&scan,&size,&latest,digest)||size!=c->size||!same_time(latest,c->latest)||memcmp(digest,c->digest,32U)||
+       !append(&scan,"[",1U)||!record(&scan,c->kind,c->owner,size,latest)||!append(&scan,"]",1U))goto done;
+    (void)snprintf(grace,sizeof(grace),"%lld",grace_seconds());
+    const char *params[]={c->root,scan.json,grace};
+    if(!scan_active(&scan)||!vr_db_transaction_begin(database,&transaction,error)||
+       !vr_db_transaction_query(transaction,"SET LOCAL statement_timeout='1s'",0,NULL,&result,error))goto done;
+    vr_db_result_free(result);result=NULL;
+    if(!vr_db_transaction_query(transaction,"SET LOCAL lock_timeout='250ms'",0,NULL,&result,error))goto done;
+    vr_db_result_free(result);result=NULL;
+    if(!scan_active(&scan)||!vr_db_transaction_query(transaction,classify_sql,3,params,&result,error)||
+       vr_db_result_rows(result)!=1U||vr_db_result_is_null(result,0U,0U))goto done;
+    const char *response=vr_db_result_value(result,0U,0U,NULL);
+    if(!response||!vr_json_parse(response,strlen(response),16384U,&doc,error))goto done;
+    vr_json_value entries=vr_json_object_get_value(doc,vr_json_root_value(doc),"entries");
+    if(!vr_json_value_is_array(doc,entries)||vr_json_value_size(doc,entries)!=1U)goto done;
+    vr_json_value entry=vr_json_array_get_value(doc,entries,0U);
+    vr_json_value flag=vr_json_object_get_value(doc,entry,"reclaimable");
+    if(!vr_json_value_is_bool(doc,flag,&reclaimable)||!reclaimable)goto done;
+    vr_db_result_free(result);result=NULL;
+    vr_db_transaction_rollback(transaction);transaction=NULL;
+    /* Repeat the same fd-based fingerprint after the DB snapshot, and
+     * renew only if original ownership remains live. No unlink follows. */
+    if(!candidate_scan(c,&scan,&size,&latest,digest)||size!=c->size||!same_time(latest,c->latest)||memcmp(digest,c->digest,32U)||
+       !vr_workdir_cleanup_renew(database,lease,error)||!scan_active(&scan)||!candidate_named(c))goto done;
+    okay=true;
+done:
+    vr_json_document_free(doc);vr_db_result_free(result);
+    if(transaction)vr_db_transaction_rollback(transaction);
+    free(scan.json);
+    if(!okay&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_CONFLICT,"workdir candidate changed, active or unsafe; retained");
     return okay;
 }
