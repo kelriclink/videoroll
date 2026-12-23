@@ -24,6 +24,13 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：字幕 rolling memory、parallel canonical merge 与 summary（纯核心）
+
+- 对照 Rust `media/translation_context.rs::{clean,take,norm,mentions,field,merge_context,merge_parallel_context}`、`RUNNING_SUMMARY_CHARS`、`asr.rs::translate_batch_once/translate_batch_adaptive`、video overview/parallel wave caller、glossary protect/quality gate、原 context learning/parallel canonical terms/large summary fixtures。只迁移纯 memory/summary，调用者仍须使用原完整回复 eligibility、租约与 checkpoint fence；不凭部分修复学习原不完整记忆。
+- 新 `translation_memory.c`：base 非 object 时原 default memory，保留 object 未知字段。topic/style/scene summary Unicode whitespace clean + character limits；仅从当前 source cues 或 character aliases grounded 的 name/term 学习，处理上限 2×32/64/32、保留原 row order/上限 32/64/32、归一化 identity 匹配/非空字段更新、8 个非空 aliases，未 grounded/无 target/resolution 忽略；scene_summary 优先再 recent_scene，scene_id.max(1)。Parallel merge 保留 prior canonical nonempty translated targets/topic/style 原值（包括未 trim 的原文本），新项仍学习。Running summary 按原启用/eligible gate、trim 及 2000 字符截断。
+- 与 glossary 复用 ICU norm/KMP grounding（预计算当前 cues、每个候选 pattern、128MiB comparison work cap）及 canonical JSON memory parser。Base/update 各 2MiB、8192 nodes、depth32；输出同样在返回前检查 conservative escaped bytes/node/depth，避免合并后扩张不受限；旧 row identity 缓存使匹配有界，超限或 malformed row fail closed 不返回部分 memory。旧 memory rows 超上限部分原本也 truncate；不复制它们进保留数组。Unicode 版本限制沿用前一批。
+- `translation_memory_core_differential.py` 以原 Rust 精确 merge/source/summary 片段与锁定 serde_json/unicode-normalization 缓存编译临时 offline -j1 oracle，328 个实际 Rust 输入与 C 一致（含原 fixtures、随机字段/aliases、Unicode/NUL、grounding、raw old canonical preservation、rows/scene/summary boundaries）。Hostile input/output byte/shape 和 aggregate search exhaustion 验证 fail closed；glossary 475 + quality 325 及 hostile guards regression 通过。无真实模型/DB/网络/文件读写，不启用 worker，路由清单不变。
+
 ### 本次迁移记录：字幕术语身份、显式词汇保护及约束生成（纯核心）
 
 - 完整对照 Rust `media/translation_quality.rs::{validate_glossary,glossary_key,glossary_contains,protect_glossary,constraints}`、`subtitle_knowledge_write_v1::normalize_term`、`translation_context::{norm,mentions}`、ASR profile/quality/context 更新 caller、manual task glossary validation、agent/parallel candidate 检查及原 explicit_glossary_protects_memory/hard_vs_preferred tests。此单元不改 REST 写接口或持久化 memory。

@@ -1,5 +1,5 @@
 #include "videoroll/translation_glossary.h"
-#include "translation_quality_internal.h"
+#include "translation_grounding_internal.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include <stdint.h>
@@ -20,7 +20,6 @@
 #define MEMORY_DEPTH 32U
 typedef struct {yyjson_val *raw,*value;size_t order;normalized identity;} entry;
 typedef struct {entry *entries;entry **by_identity;size_t count;} catalog;
-typedef struct {normalized needle;size_t *prefix;bool ascii;} pattern;
 typedef struct {
     yyjson_mut_doc *doc;yyjson_mut_val *out;
     normalized *cues;size_t rows,search,scoped;
@@ -157,13 +156,13 @@ bool vr_translation_glossary_contains(yyjson_val *glossary,const char *term,size
     bool ok=catalog_has(&g,term,len,contains,e);
     catalog_clear(&g);return ok;
 }
-static void pattern_clear(pattern *p){free(p->prefix);vr_quality_normalized_clear(&p->needle);memset(p,0,sizeof(*p));}
-static bool pattern_init(const char *s,size_t n,pattern *p,vr_error *e){
+void vr_ground_pattern_clear(vr_ground_pattern *p){free(p->prefix);vr_quality_normalized_clear(&p->needle);memset(p,0,sizeof(*p));}
+bool vr_ground_pattern_init(const char *s,size_t n,vr_ground_pattern *p,vr_error *e){
     memset(p,0,sizeof(*p));
     if(!vr_quality_normalize(s,n,true,&p->needle,e))return false;
     if(!p->needle.length)return true;
     p->prefix=malloc(p->needle.length*sizeof(*p->prefix));
-    if(!p->prefix){pattern_clear(p);return fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate translation mention pattern");}
+    if(!p->prefix){vr_ground_pattern_clear(p);return fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate translation mention pattern");}
     vr_quality_build_prefix(&p->needle,p->prefix);
     p->ascii=alnum((unsigned char)p->needle.text[0]);
     for(size_t i=0;p->ascii&&i<p->needle.length;i++){
@@ -172,7 +171,7 @@ static bool pattern_init(const char *s,size_t n,pattern *p,vr_error *e){
     }
     return true;
 }
-static bool match(const normalized *hay,const pattern *p,size_t *work,bool *found,vr_error *e){
+bool vr_ground_match(const normalized *hay,const vr_ground_pattern *p,size_t *work,bool *found,vr_error *e){
     *found=false;size_t n=p->needle.length;
     if(!n||n>hay->length)return true;
     size_t cost=2U*(hay->length+n);
@@ -195,9 +194,9 @@ static bool match(const normalized *hay,const pattern *p,size_t *work,bool *foun
     return true;
 }
 bool vr_translation_mentions(const char *source,size_t sn,const char *needle,size_t nn,bool *mentions,vr_error *e){
-    *mentions=false;normalized hay={0};pattern p={0};size_t work=0;
-    bool ok=vr_quality_normalize(source,sn,true,&hay,e)&&pattern_init(needle,nn,&p,e)&&match(&hay,&p,&work,mentions,e);
-    vr_quality_normalized_clear(&hay);pattern_clear(&p);return ok;
+    *mentions=false;normalized hay={0};vr_ground_pattern p={0};size_t work=0;
+    bool ok=vr_quality_normalize(source,sn,true,&hay,e)&&vr_ground_pattern_init(needle,nn,&p,e)&&vr_ground_match(&hay,&p,&work,mentions,e);
+    vr_quality_normalized_clear(&hay);vr_ground_pattern_clear(&p);return ok;
 }
 static const char *text_field(yyjson_val *row,const char *key,size_t *length){
     yyjson_val *v=yyjson_obj_get(row,key);const char *s=yyjson_get_str(v);
@@ -222,24 +221,24 @@ static bool add_constraint(builder *b,const char *source,size_t sn,const char *t
        !bounded_chars(source,sn,TERM_LIMIT)||!bounded_chars(target,tn,TERM_LIMIT))return true;
     size_t alias_count=yyjson_is_arr(aliases)?yyjson_arr_size(aliases):0;
     if(alias_count>ALIAS_LIMIT)return fail(e,VR_ERROR_INVALID_ARGUMENT,"translation aliases exceed budget");
-    normalized key={0};pattern patterns[ALIAS_LIMIT+1U]={0};size_t used=0;
+    normalized key={0};vr_ground_pattern patterns[ALIAS_LIMIT+1U]={0};size_t used=0;
     bool ok=false;
     if(!identity(source,sn,&key,e))goto done;
     for(size_t i=0;i<b->seen_count;i++)if(same(&key,&b->seen[i])){ok=true;goto done;}
-    if(!pattern_init(source,sn,&patterns[used],e))goto done;
+    if(!vr_ground_pattern_init(source,sn,&patterns[used],e))goto done;
     used++;
     size_t i,n;yyjson_val *alias;
     yyjson_arr_foreach(aliases,i,n,alias){
         if(!yyjson_is_str(alias))continue;
         if(yyjson_get_len(alias)>960U){fail(e,VR_ERROR_INVALID_ARGUMENT,"translation alias exceeds text budget");goto done;}
-        if(!pattern_init(yyjson_get_str(alias),yyjson_get_len(alias),&patterns[used],e))goto done;
+        if(!vr_ground_pattern_init(yyjson_get_str(alias),yyjson_get_len(alias),&patterns[used],e))goto done;
         used++;
     }
     size_t ids[ROW_LIMIT],count=0;
     for(i=0;i<b->rows;i++){
         for(size_t j=0;j<used;j++){
             bool found=false;
-            if(!match(&b->cues[i],&patterns[j],&b->search,&found,e))goto done;
+            if(!vr_ground_match(&b->cues[i],&patterns[j],&b->search,&found,e))goto done;
             if(found){ids[count++]=i+1U;break;}
         }
     }
@@ -260,7 +259,7 @@ oom:
     fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate translation constraints");
 done:
     vr_quality_normalized_clear(&key);
-    for(i=0;i<used;i++)pattern_clear(&patterns[i]);
+    for(i=0;i<used;i++)vr_ground_pattern_clear(&patterns[i]);
     return ok;
 }
 bool vr_translation_constraints(const vr_translation_rows *batch,yyjson_val *glossary,yyjson_val *memory,
@@ -324,20 +323,67 @@ static bool shape(yyjson_val *v,unsigned depth,size_t *nodes){
     }
     return true;
 }
+/* Measure before exposing a merged memory result. Conservative escaping
+ * bound, node and nesting limits agree with the restore/clone reader. */
+static bool memory_charge(size_t *used,size_t amount){
+    if(amount>MEMORY_LIMIT-*used)return false;
+    *used+=amount;return true;
+}
+static bool memory_string(const char *s,size_t n,size_t *bytes){
+    if(!memory_charge(bytes,2U)||n>MEMORY_LIMIT-*bytes)return false;
+    for(size_t i=0;i<n;i++){
+        unsigned char c=(unsigned char)s[i];
+        if(!memory_charge(bytes,c<0x20U?6U:c=='"'||c=='\\'?2U:1U))return false;
+    }
+    return true;
+}
+static bool mutable_shape(yyjson_mut_val *v,unsigned depth,size_t *nodes,size_t *bytes){
+    if(!v||depth>MEMORY_DEPTH||++*nodes>MEMORY_NODES)return false;
+    if(yyjson_mut_is_str(v))return memory_string(yyjson_mut_get_str(v),yyjson_mut_get_len(v),bytes);
+    if(yyjson_mut_is_null(v)||yyjson_mut_is_bool(v))return memory_charge(bytes,5U);
+    if(yyjson_mut_is_num(v))return memory_charge(bytes,32U);
+    size_t i,n;yyjson_mut_val *item,*key;
+    if(yyjson_mut_is_arr(v)){
+        if(yyjson_mut_arr_size(v)>MEMORY_NODES-*nodes||!memory_charge(bytes,2U))return false;
+        yyjson_mut_arr_foreach(v,i,n,item)if(!memory_charge(bytes,1U)||!mutable_shape(item,depth+1U,nodes,bytes))return false;
+        return true;
+    }
+    if(yyjson_mut_is_obj(v)){
+        if(yyjson_mut_obj_size(v)>(MEMORY_NODES-*nodes)/2U||!memory_charge(bytes,2U))return false;
+        yyjson_mut_obj_foreach(v,i,n,key,item)if(++*nodes>MEMORY_NODES||
+            !memory_charge(bytes,2U)||!memory_string(yyjson_mut_get_str(key),yyjson_mut_get_len(key),bytes)||
+            !mutable_shape(item,depth+1U,nodes,bytes))return false;
+        return true;
+    }
+    return false;
+}
+bool vr_translation_memory_result_fits(yyjson_mut_doc *doc,vr_error *e){
+    size_t nodes=0,bytes=0;
+    return (doc&&mutable_shape(yyjson_mut_doc_get_root(doc),0U,&nodes,&bytes))||
+           fail(e,VR_ERROR_INVALID_ARGUMENT,"translation memory result exceeds aggregate shape or byte budget");
+}
+yyjson_doc *vr_translation_memory_document(const char *raw,size_t length,vr_error *e){
+    if(!raw||!length||length>MEMORY_LIMIT){fail(e,VR_ERROR_INVALID_ARGUMENT,"translation memory exceeds budget");return NULL;}
+    vr_json_document *source=NULL;char *canonical=NULL;size_t n=0;
+    yyjson_doc *parsed=yyjson_read(raw,length,0);size_t nodes=0;
+    if(!parsed||!shape(yyjson_doc_get_root(parsed),0,&nodes)){
+        fail(e,VR_ERROR_INVALID_ARGUMENT,"translation memory exceeds shape budget");
+        yyjson_doc_free(parsed);return NULL;
+    }
+    yyjson_doc_free(parsed);parsed=NULL;
+    if(vr_json_parse(raw,length,MEMORY_LIMIT,&source,e)&&vr_json_write_canonical(source,MEMORY_LIMIT,&canonical,&n,e)){
+        parsed=yyjson_read(canonical,n,0);
+        if(!parsed)fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to copy translation memory");
+    }
+    free(canonical);vr_json_document_free(source);return parsed;
+}
 bool vr_translation_protect_glossary(const char *raw,size_t length,yyjson_val *glossary,
                                      yyjson_mut_doc **out,vr_error *e){
     *out=NULL;
-    if(!raw||!length||length>MEMORY_LIMIT)return fail(e,VR_ERROR_INVALID_ARGUMENT,"translation memory exceeds budget");
-    catalog g={0};vr_json_document *source=NULL;char *canonical=NULL;size_t n=0;
-    yyjson_doc *parsed=NULL;yyjson_mut_doc *doc=NULL;bool ok=false;
+    catalog g={0};yyjson_doc *parsed=NULL;yyjson_mut_doc *doc=NULL;bool ok=false;
     if(!catalog_read(glossary,&g,e))return false;
-    parsed=yyjson_read(raw,length,0);
-    size_t nodes=0;
-    if(!parsed||!shape(yyjson_doc_get_root(parsed),0,&nodes)){fail(e,VR_ERROR_INVALID_ARGUMENT,"translation memory exceeds shape budget");goto done;}
-    yyjson_doc_free(parsed);parsed=NULL;
-    if(!vr_json_parse(raw,length,MEMORY_LIMIT,&source,e)||!vr_json_write_canonical(source,MEMORY_LIMIT,&canonical,&n,e))goto done;
-    parsed=yyjson_read(canonical,n,0);
-    if(!parsed)goto oom;
+    parsed=vr_translation_memory_document(raw,length,e);
+    if(!parsed)goto done;
     doc=yyjson_doc_mut_copy(parsed,NULL);if(!doc)goto oom;
     yyjson_val *root=yyjson_doc_get_root(parsed);
     yyjson_mut_val *copy=yyjson_mut_doc_get_root(doc);
@@ -362,11 +408,12 @@ bool vr_translation_protect_glossary(const char *raw,size_t length,yyjson_val *g
         yyjson_mut_val *field=yyjson_mut_strcpy(doc,key);
         if(!field||!yyjson_mut_obj_put(copy,field,retained))goto oom;
     }
+    if(!vr_translation_memory_result_fits(doc,e))goto done;
     *out=doc;ok=true;goto done;
 oom:
     fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate protected translation memory");
 done:
-    catalog_clear(&g);free(canonical);vr_json_document_free(source);yyjson_doc_free(parsed);
+    catalog_clear(&g);yyjson_doc_free(parsed);
     if(!ok)yyjson_mut_doc_free(doc);
     return ok;
 }
