@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact Rust CEDICT/JSONL parser source oracle; no archive or DB route."""
+"""Exact Rust dictionary parser source oracle; no archive or DB route."""
 import json
 import os
 import pathlib
@@ -14,13 +14,13 @@ def source():
     t=(ROOT/"rust/src/subtitle_dictionary_parse_v1.rs").read_text()
     draft=t[t.index("#[derive(Debug, Clone, Default)]"):t.index("pub fn normalize")]
     draft=draft.replace("Debug, Clone, Default","Debug, Clone, Default, serde::Serialize",1)
-    compact=t[t.index("pub fn compact"):t.index("fn split_items")]
-    base=t[t.index("fn base("):t.index("fn get<'a>")]
-    nonempty=t[t.index("fn nonempty("):t.index("fn parse_delimited")]
+    compact=t[t.index("pub fn compact"):t.index("fn parse_cedict")]
+    base=""
+    nonempty=""
     parsers=t[t.index("fn parse_cedict"):t.index("fn xml_lang")]
     return """
 use serde_json::{Value,json};
-use std::{fs::File,io::{BufRead,BufReader,Read},path::Path,sync::Mutex};
+use std::{collections::HashMap,fs::File,io::{BufRead,BufReader},path::Path,sync::Mutex};
 // Test-only collector for the exact source send(blocking_send) call; no
 // async runtime or backend worker. Source parser bodies are unchanged.
 struct Sender<T>(Mutex<Vec<T>>);
@@ -34,6 +34,8 @@ fn main(){
     let path=Path::new(&args[5]);
     let tx=Sender(Mutex::new(Vec::new()));
     let r=if args[1]=="cedict"||args[1]=="cc-cedict"{parse_cedict(path,&defaults,&tx)}
+          else if args[1]=="csv"||args[1]=="ecdict"{parse_delimited(path,b',',&defaults,&tx)}
+          else if args[1]=="tsv"||args[1]=="tab"{parse_delimited(path,b'\\t',&defaults,&tx)}
           else{parse_jsonl(path,&defaults,&tx)};
     if let Err(err)=r{println!("ERR:{err}");return}
     let rows=tx.0.into_inner().unwrap().into_iter().map(|v|v.unwrap()).collect::<Vec<_>>();
@@ -92,12 +94,51 @@ def main():
                     {"translation":rng.choice(names)}]) for _ in range(rng.randrange(0,30))],
                   "senses":[{"glosses":[rng.choice(names)]}],"tags":rng.choices(names,k=rng.randrange(0,8))}
             case(mode,line(item),rng.choice(["","en"]),rng.choice(["","zh","en"]),"")
+    for mode in ("csv","ecdict","tsv","tab"):
+        delim="," if mode in ("csv","ecdict") else "\t"
+        def record(*items):
+            return delim.join('"'+str(v).replace('"','""')+'"' for v in items)
+        fields=["word","term","translation","definition","collins","oxford","frq","aliases","tags","pos","source_lang","target_lang","domain","word","", "metadata"]
+        values=["old","  term  ",'["A"," a ","B",null,2,"C"]',"def","1"," 1 "," +2 ","str|STR；a\\n b","x;y","noun"," en "," zh "," PCB ","last","blank","NUL\0tail"]
+        case(mode,record(*fields)+"\r\n"+record(*values)+"\r\n"+record(*values[:5]))
+        for defaults in [(" en "," EN-us "," domain "),("","",""),("en","en","x"),("en","zh","")]:
+            case(mode,record("source","definition","aliases","target_lang","oxford")+"\n"+record("one","a; b","a\\r\\nb"," zh ","inf"),*defaults)
+            case(mode,record("a","b")+" \r"+record("b","[\"a\",\"b\"]"),*defaults)
+        case(mode,"\ufeff"+record("\ufeffword","translation")+"\n"+record("\ufeffxyz"," \ufeffabc"))
+        case(mode,record("word","translation","word")+"\n"+record("a","x")+"\n"+record("a","x","b"))
+        case(mode,record("term","translation")+"\n"+record("a",";".join(map(str,range(30)))))
+        case(mode,record("a","[1,{\"a\":2},[\"b\"],\"c\"]"))
+        for raw in [b"",b"\r\n\n",b"\xef\xbb\xbf", b"\xff"+delim.encode()+b"\xe1\x80Q",
+                    b"\xed\xa0\x80"+delim.encode()+b"\xf0\x80\x80\x80",
+                    b"a"+delim.encode()+b"\xe2\x82",
+                    b"\x00"+delim.encode()+b"\x00", b'""'+delim.encode()+b'x',
+                    b'"a"tail'+delim.encode()+b'x', b'"a""b"'+delim.encode()+b'x',
+                    b'"a'+delim.encode()+b'b\nc', b'a"b'+delim.encode()+b'x',
+                    b'"a\nb"'+delim.encode()+b'"x\r\ny"', b'a'+delim.encode()+b'"x"tail"end',
+                    b'"a"\r'+b'b'+delim.encode()+b'y']:
+            case(mode,raw)
+        nums=["1","-1","+1","01","0",".1","1.","1e-9999","5e-324","2e-324","1e9999",
+              "NaN","inf","infinity","+INF","-INF","0x1p4","1e"," 1 ","1\0", "1_0", "\u00851\u0085"]
+        case(mode,record("term","translation","collins","oxford","frequency")+"\n"+
+             "\n".join(record("x","y",n,n,n) for n in nums))
+        # Duplicate normalized headers, ragged records and retained arbitrary metadata.
+        rng=random.Random(431)
+        keys=["word","term","translation","definition","frq","frequency","aliases","tags","A"," a ","\0","ΟΣ",""]
+        for _ in range(20):
+            headers=["word","translation"]+rng.choices(keys,k=rng.randrange(1,30))
+            vals=rng.choices(["a","b","x;y","0","1"," ","[\"x\",\"y\"]","a\0b"],k=rng.randrange(1,len(headers)+4))
+            case(mode,record(*headers)+"\n"+record(*vals))
+        rng=random.Random(333)
+        for _ in range(120):
+            symbols=[b"a",b"b",b" ",b'"',delim.encode(),b"\n",b"\r",b"\xff",b"\x00",b"\xef\xbb\xbf"]
+            raw=b"".join(rng.choice(symbols) for _ in range(rng.randrange(1,100)))
+            case(mode,raw)
     with tempfile.TemporaryDirectory(prefix="vr-dict-parse-oracle-") as tmp:
         p=pathlib.Path(tmp);(p/"src").mkdir()
         (p/"src/main.rs").write_text(source())
         (p/"Cargo.toml").write_text('[package]\nname="dictionary-parse-source-oracle"\nversion="0.0.0"\n'
                                     'edition="2021"\n[dependencies]\nserde={version="=1.0.229",features=["derive"]}\n'
-                                    'serde_json="=1.0.154"\n')
+                                    'serde_json="=1.0.154"\ncsv="=1.4.0"\n')
         env=dict(os.environ,CARGO_NET_OFFLINE="true",CARGO_BUILD_JOBS="1",CARGO_TARGET_DIR=str(p/"target"))
         subprocess.run(["cargo","build","--offline","--jobs","1","--quiet"],cwd=p,env=env,check=True,timeout=180)
         oracle=p/"target/debug/dictionary-parse-source-oracle";fixture=p/"fixture.dat"
@@ -108,13 +149,15 @@ def main():
             actual=subprocess.check_output([str(C),*args],input=raw,timeout=5).decode()
             if expected.startswith("ERR:"):assert actual==expected,(i,args,raw[:100],expected,actual)
             else:assert json.loads(actual)==json.loads(expected),(i,args,raw[:100],expected[:400],actual[:400])
-        for mode in ("csv","tsv","ecdict","tmx","tbx","unknown"):
+        for mode in ("tmx","tbx","unknown"):
             result=subprocess.check_output([str(C),mode,"en","zh",""],input=b"term,translation\nx,y\n").decode()
             assert result=="ERR:unsupported bounded dictionary parser format\n",result
         result=subprocess.check_output([str(C),"jsonl","en","zh",""],input=b" "* (2*1024*1024+1)).decode()
         assert result=="ERR:dictionary parser exceeds input budget or invalid defaults\n"
+        result=subprocess.check_output([str(C),"csv","en","zh",""],input=b"x,"*4096+b"x").decode()
+        assert result=="ERR:dictionary parser exceeds column budget\n",result
         # Bounded builder rejects rather than silently truncating accepted rows.
         result=subprocess.check_output([str(C),"cedict","en","zh",""],input=b"a b [p] /x/\n"*20000).decode()
         assert result.startswith("ERR:dictionary parser "),result[:100]
-    print(f"PASS {len(cases)} actual extracted Rust/C CEDICT/JSONL draft cases; unsupported format and resource guards")
+    print(f"PASS {len(cases)} actual extracted Rust/C CEDICT/JSONL/CSV/TSV draft cases; unsupported format and resource guards")
 if __name__=="__main__":main()

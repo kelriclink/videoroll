@@ -668,6 +668,11 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 每个功能完成时记录：原行为来源、C 文件改动、使用的库/外部运行时、请求/响应差分、隔离数据库及文件测试结果、未覆盖场景，以及路由状态变更理由。
 
+### 非激活字典分隔文件解析 core（CSV/ECDICT/TSV/tab）
+
+- 先对照 `rust/src/subtitle_dictionary_parse_v1.rs::parse_delimited/row_to_draft/split_items/compact/get/base/nonempty/parse` 的 csv 1.4.0 ByteRecord 弹性行、BOM、UTF-8 lossy、CRLF、双引号及头列识别/zip last duplicate；沿用前次 `subtitle_dictionary_import_v1` 上传/持久化边界，未接通 multipart、归档、SQL、route 或真实文件。C 逐行扫描原始字节，保留带引号的分隔符/换行、原生 ICU 空白/小写、24 项 compact、原始元数据与词条质量加分（C locale 十进制 f64 正值谓词）；仅输出 Draft，未进行持久化阶段二次 normalize/compact。
+- 新增 4096 columns/record 上限，超限整次拒绝；维持已有 2MiB input、8MiB output/charged、16,384 drafts、8KiB defaults 上限。CSV/TSV 以受限内存逐行处理，不是 Rust 512MiB 流式上传替代；仍明确拒绝 TMX/TBX 和未知格式，不会静默跳过未支持格式。ICU 与 Rust Unicode 版本和 libc/serde 极端浮点解码仍属边界差异；无真实推理、DB、网络或路由激活。原文件直接提取 Rust oracle 使用锁定 csv 1.4.0、serde / serde_json，覆盖随机畸形引号/换行、BOM/非法 UTF8/NUL、重复头/短列、数值/JSON 数组/分隔符、旧 CEDICT/JSONL 回归与资源拒绝。830 组实际 source-extracted Rust/C Draft 字段差分全部通过（676 新分隔文件 + 154 旧格式），Debug -j1 完整构建、下载单测、217 route audit 及 diff-check 通过，覆盖不等于实际 HTTP/数据库导入验收。
+
 ## C 代码和依赖放置
 
 - 项目自有业务逻辑放在 `backend/c/src/services/`，公开模块接口放在 `backend/c/include/videoroll/`。

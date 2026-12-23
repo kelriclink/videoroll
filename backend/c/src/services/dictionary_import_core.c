@@ -1,4 +1,7 @@
+#define _GNU_SOURCE
 #include "videoroll/dictionary_import_core.h"
+#include <locale.h>
+#include <strings.h>
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "yyjson.h"
@@ -11,12 +14,13 @@
 #define CORE_OUTPUT_MAX (8U*1024U*1024U)
 #define CORE_FORM_MAX (8U*1024U)
 #define COMPACT_CAP 12U
+#define COMPACT_MAX 24U
 typedef struct {const char *s;size_t n;} piece;
 typedef struct {char *text,*lower;size_t n,lower_n;} compact_item;
-typedef struct {compact_item items[COMPACT_CAP];size_t count;UCaseMap *cm;bool failed;} compact_list;
+typedef struct {compact_item items[COMPACT_MAX];size_t count,limit;UCaseMap *cm;bool failed;} compact_list;
 typedef struct {
     yyjson_mut_doc *doc;yyjson_mut_val *array;
-    size_t count,charged;UCaseMap *cm;
+    size_t count,charged;UCaseMap *cm;locale_t numeric_locale;
     piece source,target,domain;
     vr_error *error;
 } parser;
@@ -68,7 +72,7 @@ static void compact_free(compact_list *list) {
     for(size_t i=0U;i<list->count;++i) {free(list->items[i].text);free(list->items[i].lower);}
 }
 static bool compact_push(compact_list *list,piece raw) {
-    if (list->count==COMPACT_CAP) return true;
+    if (list->count==(list->limit?list->limit:COMPACT_CAP)) return true;
     size_t n,key_n;char *clean=collapse(raw,&n);
     if (clean==NULL) return false;
     if (n==0U) {free(clean);return true;}
@@ -273,6 +277,231 @@ static bool jsonl_line(parser *p,piece line) {
                    sense.text,&list,false,literal(""),literal(""),doc,field(doc,root,"tags"));
     compact_free(&list);vr_json_document_free(doc);return okay;
 }
+
+#define CSV_COLUMNS_MAX 4096U
+typedef struct {piece value;char *owned;} csv_field;
+typedef struct {csv_field fields[CSV_COLUMNS_MAX];size_t n;} csv_record;
+static void csv_clear(csv_record *r) {
+    for(size_t i=0;i<r->n;++i) free(r->fields[i].owned);
+    r->n=0;
+}
+static bool csv_append(parser *p,csv_record *r,piece v) {
+    if(r->n==CSV_COLUMNS_MAX) {
+        vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary parser exceeds column budget");return false;
+    }
+    /* U8_NEXT consumes precisely the maximal valid UTF8 prefix of a malformed
+     * sequence, matching Rust from_utf8_lossy. */
+    if(v.n>SIZE_MAX/3U-1U) return false;
+    char *s=malloc(v.n*3U+1U);if(!s)return false;
+    size_t n=0;
+    for(int32_t at=0;at<(int32_t)v.n;) {
+        int32_t start=at;UChar32 cp;U8_NEXT((const uint8_t*)v.s,at,(int32_t)v.n,cp);
+        if(cp<0){memcpy(s+n,"\xef\xbf\xbd",3);n+=3;}
+        else {size_t w=(size_t)(at-start);memcpy(s+n,v.s+start,w);n+=w;}
+    }
+    s[n]=0;
+    piece value={s,n};
+    while(value.n>=3U&&memcmp(value.s,"\xef\xbb\xbf",3)==0){value.s+=3;value.n-=3;}
+    r->fields[r->n++]=(csv_field){value,s};return true;
+}
+/* csv-core default CRLF terminator, flexible records, no comments, no trim:
+ * quote only at field start, doubled quotes in quoted field, permissive
+ * trailing bytes after closing quote. Blank records are ignored. */
+static bool csv_next(parser *p,const unsigned char *b,size_t len,size_t *at,
+                     unsigned char delim,char *buffer,csv_record *r) {
+    csv_clear(r);
+    while(*at<len&&(b[*at]=='\r'||b[*at]=='\n'))++*at;
+    if(*at==len)return true;
+    size_t n=0;enum {START,FIELD,QUOTED,QUOTE_END} state=START;
+    for(;;) {
+        if(*at==len)return csv_append(p,r,(piece){buffer,n});
+        unsigned char ch=b[(*at)++];
+        if(state==QUOTED){if(ch=='"')state=QUOTE_END;else buffer[n++]=(char)ch;continue;}
+        if(state==QUOTE_END&&ch=='"'){state=QUOTED;buffer[n++]='"';continue;}
+        if(state==START&&ch=='"'){state=QUOTED;continue;}
+        if(ch==delim||ch=='\r'||ch=='\n'){
+            if(!csv_append(p,r,(piece){buffer,n}))return false;
+            if(ch!=delim)return true;
+            n=0;state=START;continue;
+        }
+        buffer[n++]=(char)ch;state=FIELD;
+    }
+}
+static const char *const term_keys[]={"term","word","headword","source","source_term","source text","source_text","expression","simplified","traditional","kanji",NULL};
+static const char *const trans_keys[]={"translation","translations","target","target_term","target text","target_text","zh","chinese","meaning_zh",NULL};
+static const char *const def_keys[]={"definition","definitions","meaning","gloss","glosses","content","description",NULL};
+static bool keys_has(piece k,const char *const *keys) {
+    for(;*keys;++keys)if(equal(k,literal(*keys)))return true;
+    return false;
+}
+typedef struct {piece key,value;size_t ordinal;} csv_pair;
+static int pair_cmp(const void *av,const void *bv) {
+    const csv_pair *a=av,*b=bv;size_t n=a->key.n<b->key.n?a->key.n:b->key.n;
+    int c=memcmp(a->key.s,b->key.s,n);if(c)return c;
+    return (a->key.n>b->key.n)-(a->key.n<b->key.n);
+}
+/* Sorted unique keys: zip truncates to min column count; duplicate header
+ * last value wins only if that corresponding value actually exists. */
+static int pair_order(const void *av,const void *bv){
+    int c=pair_cmp(av,bv);if(c)return c;
+    const csv_pair *a=av,*b=bv;return (a->ordinal<b->ordinal)-(a->ordinal>b->ordinal);
+}
+static piece csv_get(csv_pair *pairs,size_t n,const char *const *keys,bool raw) {
+    for(;*keys;++keys) {
+        csv_pair key={.key=literal(*keys)};
+        csv_pair *v=bsearch(&key,pairs,n,sizeof(*pairs),pair_cmp);
+        if(v){piece t=trim(v->value);if(raw||t.n)return raw?v->value:t;}
+    }
+    return literal("");
+}
+static bool split_visit(const vr_json_document *doc,vr_json_value v,size_t index,void *ctx){
+    (void)index;compact_list *list=ctx;
+    if(!compact_push(list,as_text(doc,v))){list->failed=true;return false;}
+    return list->count<list->limit;
+}
+static bool split_items(piece input,compact_list *list) {
+    input=trim(input);
+    if(!input.n)return true;
+    if(input.s[0]=='['&&jsonl_depth_ok(input)) {
+        vr_json_document *doc=NULL;vr_error e;
+        if(vr_json_parse(input.s,input.n,VR_DICTIONARY_CORE_FILE_MAX,&doc,&e)){
+            vr_json_value root=vr_json_root_value(doc);
+            if(vr_json_value_is_array(doc,root)){
+                (void)vr_json_array_visit(doc,root,split_visit,list);
+                vr_json_document_free(doc);return !list->failed;
+            }
+            vr_json_document_free(doc);
+        }else if(e.code==VR_ERROR_OUT_OF_MEMORY)return false;
+    }
+    size_t start=0;
+    for(size_t i=0;i<=input.n&&list->count<list->limit;){
+        size_t width=0;
+        if(i==input.n)width=1;
+        else if(input.s[i]=='\r'||input.s[i]=='\n'||input.s[i]==';'||input.s[i]=='|')width=1;
+        else if(input.n-i>=3U&&memcmp(input.s+i,"\xef\xbc\x9b",3)==0)width=3;
+        else if(input.n-i>=4U&&memcmp(input.s+i,"\\r\\n",4)==0)width=4;
+        else if(input.n-i>=2U&&memcmp(input.s+i,"\\n",2)==0)width=2;
+        if(width){if(!compact_push(list,(piece){input.s+start,i-start}))return false;i+=width;start=i;}
+        else ++i;
+    }
+    return true;
+}
+static bool positive_number(locale_t loc,piece v) {
+    /* Rust f64 FromStr accepts decimal/exponent/inf, no whitespace or hex.
+     * Only the >0 predicate matters; locale-independent parse with yyjson
+     * would reject leading +/dot/zeroes, so check grammar and use C locale. */
+    if(!v.n||memchr(v.s,0,v.n))return false;
+    size_t i=0;if(v.s[i]=='-')return false;if(v.s[i]=='+')++i;
+    if(i==v.n)return false;
+    piece rest={v.s+i,v.n-i};
+    if((rest.n==3&&strncasecmp(rest.s,"inf",3)==0)||(rest.n==8&&strncasecmp(rest.s,"infinity",8)==0))return true;
+    bool digits=false;
+    while(i<v.n&&v.s[i]>='0'&&v.s[i]<='9'){digits=true;++i;}
+    if(i<v.n&&v.s[i]=='.'){++i;while(i<v.n&&v.s[i]>='0'&&v.s[i]<='9'){digits=true;++i;}}
+    if(!digits)return false;
+    if(i<v.n&&(v.s[i]=='e'||v.s[i]=='E')){
+        ++i;if(i<v.n&&(v.s[i]=='+'||v.s[i]=='-'))++i;
+        size_t start=i;while(i<v.n&&v.s[i]>='0'&&v.s[i]<='9')++i;if(i==start)return false;
+    }
+    if(i!=v.n)return false;
+    /* CSV fields are backed by owned NUL-terminated buffers; trimming only
+     * shortens at whitespace, which terminates strtod_l after validated digits. */
+    return strtod_l(v.s,NULL,loc)>0.;
+}
+static bool csv_array(parser *p,yyjson_mut_val *row,const char *key,compact_list *list){
+    yyjson_mut_val *arr=yyjson_mut_obj_add_arr(p->doc,row,key);if(!arr)return false;
+    for(size_t i=0;i<list->count;++i)if(!array_string(p,arr,(piece){list->items[i].text,list->items[i].n}))return false;
+    return true;
+}
+static bool csv_emit(parser *p,piece term,piece translation,piece definition,piece source,piece target,
+                     piece domain,piece pos,piece tags,piece aliases,csv_pair *pairs,size_t n,bool header) {
+    compact_list trans={.cm=p->cm,.limit=24},taglist={.cm=p->cm,.limit=24},aliaslist={.cm=p->cm,.limit=24};
+    bool okay=split_items(translation,&trans);
+    if(okay&&header&&!trans.count){
+        size_t lower_n;char *lc=lower(p->cm,p->target,&lower_n);
+        if(!lc)okay=false;else if(lower_n>=2&&memcmp(lc,"en",2)==0)okay=split_items(definition,&trans);
+        free(lc);
+    }
+    if(!okay||!term.n||!trans.count)goto done;
+    if(p->count>=VR_DICTIONARY_CORE_DRAFT_MAX){
+        vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary parser exceeds draft limit");okay=false;goto done;
+    }
+    if(!split_items(tags,&taglist)||!split_items(aliases,&aliaslist)||!charge(p,512)){okay=false;goto done;}
+    double quality=header?0.55:0.6;
+    if(header){
+        if(positive_number(p->numeric_locale,csv_get(pairs,n,(const char*const[]){"collins",NULL},true)))quality+=.12;
+        if(positive_number(p->numeric_locale,csv_get(pairs,n,(const char*const[]){"oxford",NULL},true)))quality+=.12;
+        if(positive_number(p->numeric_locale,csv_get(pairs,n,(const char*const[]){"frq","frequency",NULL},false)))quality+=.08;
+    }
+    yyjson_mut_val *row=yyjson_mut_obj(p->doc);
+    if(!row||!add_string(p,row,"term",term)||!add_string(p,row,"source_lang",source)||
+       !add_string(p,row,"target_lang",target)||!add_string(p,row,"definition",definition)||
+       !add_string(p,row,"domain",domain)||!add_string(p,row,"pos",pos)||
+       !yyjson_mut_obj_add_real(p->doc,row,"quality",quality)||
+       !csv_array(p,row,"translations",&trans)||!csv_array(p,row,"tags",&taglist)||
+       !csv_array(p,row,"aliases",&aliaslist)||!yyjson_mut_obj_add_arr(p->doc,row,"examples")){
+        okay=false;goto done;
+    }
+    yyjson_mut_val *meta=yyjson_mut_obj_add_obj(p->doc,row,"metadata");
+    if(!meta){okay=false;goto done;}
+    for(size_t i=0;i<n;++i){
+        if(keys_has(pairs[i].key,(const char*const[]){"word","term","translation","definition",NULL}))continue;
+        if(!charge(p,pairs[i].key.n+pairs[i].value.n+128)||
+           !yyjson_mut_obj_add(meta,yyjson_mut_strncpy(p->doc,pairs[i].key.s,pairs[i].key.n),
+                               yyjson_mut_strncpy(p->doc,pairs[i].value.s,pairs[i].value.n))){
+            okay=false;goto done;
+        }
+    }
+    okay=yyjson_mut_arr_append(p->array,row);if(okay)++p->count;
+done:
+    compact_free(&trans);compact_free(&taglist);compact_free(&aliaslist);return okay;
+}
+static bool delimited(parser *p,const unsigned char *bytes,size_t len,unsigned char delim){
+    csv_record *row=calloc(1,sizeof(*row)),*header=calloc(1,sizeof(*header));
+    csv_pair *pairs=calloc(CSV_COLUMNS_MAX,sizeof(*pairs));
+    char *buffer=malloc(len+1);bool okay=false;
+    if(!row||!header||!pairs||!buffer)goto done;
+    size_t at=(len>=3&&memcmp(bytes,"\xef\xbb\xbf",3)==0)?3:0;
+    if(!csv_next(p,bytes,len,&at,delim,buffer,row))goto done;
+    bool term=false,trans=false;
+    for(size_t i=0;i<row->n;++i){
+        piece v=trim(row->fields[i].value);size_t n;char *s=lower(p->cm,v,&n);if(!s)goto done;
+        header->fields[header->n++]=(csv_field){{s,n},s};
+        term|=keys_has((piece){s,n},term_keys);
+        trans|=keys_has((piece){s,n},trans_keys)||keys_has((piece){s,n},def_keys);
+    }
+    bool has_header=term&&trans;
+    if(has_header&&!csv_next(p,bytes,len,&at,delim,buffer,row))goto done;
+    while(row->n){
+        if(has_header){
+            size_t n=row->n<header->n?row->n:header->n;
+            /* Dedup sorted keys with original index:
+             * 4096-column cap bounds sorting; metadata retains raw values. */
+            for(size_t i=0;i<n;++i)pairs[i]=(csv_pair){header->fields[i].value,row->fields[i].value,i};
+            qsort(pairs,n,sizeof(*pairs),pair_order);
+            size_t unique=0;
+            for(size_t i=0;i<n;++i)
+                if(!unique||!equal(pairs[i].key,pairs[unique-1].key))pairs[unique++]=pairs[i];
+            if(!csv_emit(p,csv_get(pairs,unique,term_keys,false),csv_get(pairs,unique,trans_keys,false),
+                csv_get(pairs,unique,def_keys,false),
+                nonempty(csv_get(pairs,unique,(const char*const[]){"source_lang","from",NULL},false),p->source),
+                nonempty(csv_get(pairs,unique,(const char*const[]){"target_lang","to",NULL},false),nonempty(p->target,literal("zh"))),
+                nonempty(csv_get(pairs,unique,(const char*const[]){"domain","field","topic",NULL},false),p->domain),
+                csv_get(pairs,unique,(const char*const[]){"pos","part_of_speech","part of speech",NULL},false),
+                csv_get(pairs,unique,(const char*const[]){"tag","tags","labels","subject","category",NULL},false),
+                csv_get(pairs,unique,(const char*const[]){"alias","aliases","variants","exchange",NULL},false),
+                pairs,unique,true))goto done;
+        }else if(row->n>=2&&!csv_emit(p,trim(row->fields[0].value),row->fields[1].value,literal(""),
+              p->source,p->target.n?p->target:literal("zh"),p->domain,literal(""),literal(""),literal(""),NULL,0,false))goto done;
+        if(!csv_next(p,bytes,len,&at,delim,buffer,row))goto done;
+    }
+    okay=true;
+done:
+    if(row)csv_clear(row);
+    if(header)csv_clear(header);
+    free(row);free(header);free(pairs);free(buffer);return okay;
+}
+
 bool vr_dictionary_import_parse_core(const char *format,const unsigned char *bytes,size_t length,
                                       const char *source_lang,const char *target_lang,const char *domain,
                                       char **draft_json,vr_error *error) {
@@ -282,7 +511,9 @@ bool vr_dictionary_import_parse_core(const char *format,const unsigned char *byt
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid dictionary parser arguments");return false;
     }
     bool cedict=strcmp(format,"cedict")==0||strcmp(format,"cc-cedict")==0;
-    if (!cedict&&strcmp(format,"jsonl")!=0&&strcmp(format,"wiktextract")!=0) {
+    bool csv=strcmp(format,"csv")==0||strcmp(format,"ecdict")==0;
+    bool tsv=strcmp(format,"tsv")==0||strcmp(format,"tab")==0;
+    if (!csv&&!tsv&&!cedict&&strcmp(format,"jsonl")!=0&&strcmp(format,"wiktextract")!=0) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unsupported bounded dictionary parser format");return false;
     }
     parser p={.source=literal(source_lang),.target=literal(target_lang),.domain=literal(domain),.error=error};
@@ -295,7 +526,11 @@ bool vr_dictionary_import_parse_core(const char *format,const unsigned char *byt
     p.doc=yyjson_mut_doc_new(NULL);p.array=p.doc==NULL?NULL:yyjson_mut_arr(p.doc);
     if (p.cm==NULL||U_FAILURE(e)||p.array==NULL) goto done;
     yyjson_mut_doc_set_root(p.doc,p.array);
-    for(size_t start=0U;start<length;) {
+    if (csv||tsv) {
+        p.numeric_locale=newlocale(LC_NUMERIC_MASK,"C",(locale_t)0);
+        if(!p.numeric_locale||!delimited(&p,bytes,length,csv?',':'\t'))goto done;
+    }
+    else for(size_t start=0U;start<length;) {
         size_t end=start;while(end<length&&bytes[end]!='\n')++end;
         if (end<length) ++end;
         piece line={(const char *)bytes+start,end-start};
@@ -310,6 +545,7 @@ bool vr_dictionary_import_parse_core(const char *format,const unsigned char *byt
     }
 done:
     yyjson_mut_doc_free(p.doc);if (p.cm!=NULL) ucasemap_close(p.cm);
+    if(p.numeric_locale)freelocale(p.numeric_locale);
     if (*draft_json!=NULL) return true;
     if (error!=NULL&&error->code==VR_ERROR_NONE)
         vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary parser allocation failed");
