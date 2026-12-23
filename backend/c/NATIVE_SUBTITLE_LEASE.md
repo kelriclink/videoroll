@@ -314,3 +314,23 @@ same-size valid-hash wrong timing/text/source, artifact/ref/version/GC/
 owner/generation/operation/lease/parallel/auto-dub, fresh Render collision,
 real object and workflow-ref row locks crossing native expiry, event rollback
 and concurrent once-only commit. No media/model/network/production.
+
+`vr_native_subtitle_lease_test fixture-tick` is a composition test only,
+explicitly absent from the runtime/worker/HTTP dispatch. It requires both
+the synthetic CLI marker and matching workflow fixture marker/mode, a single
+scoped subtitle job and missing-raw evidence for that known failure. Mirrors
+in the success case are injected by synthetic claim-event trigger (the
+actual `asr::start_original_subtitle_job` profile/explicit-input/log write and
+insert path are NOT migrated). Original `executor::worker_loop_inner` polls
+pause before heartbeats, interrupts trace best effort after dropping the local
+stage, and chooses complete/fail/suspend; this test invokes one checkpoint
+and never starts a stage future. Current/historical registered proofs are
+validated by the existing locked settlement functions, known missing-raw
+uses original NotFound text, and a claim-trigger pause uses the original
+attempt refund. No arbitrary error classifier or unsupported proof success;
+failed validation remains an explicit fixture error subject to normal lease
+expiry, not invented business failure. The harness is not a replacement
+for original asynchronous 5s pause / 30s heartbeat, remote orchestration,
+physical file registration or fresh model/media stage. Paired guarded Rust
+and C test fixtures compare prior receipts, failure, pause, trace interruption,
+no-claim and one-shot contention without real media or publish/render claims.
