@@ -248,7 +248,7 @@
       "handler": "proxy_bilibili_browser_operation",
       "operation_id": "proxy_bilibili_browser_get",
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

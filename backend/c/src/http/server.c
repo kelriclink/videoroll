@@ -5110,6 +5110,22 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    /* Original browser gateway accepts only enumerated GET paths. This
+     * wildcard is not a proxy; preserve the genuine allowed account-list
+     * extension's unimplemented status and leave concrete routes alone.
+     * Raw-target validation before libwebsockets normalization is separate. */
+    if (!strcmp(session->method,"GET") &&
+        !strcmp(route->service,"orchestrator_api") &&
+        !strcmp(route->handler,"proxy_bilibili_browser_operation")) {
+        const bool allowed=!strcmp(path,"/bilibili/archive/types") ||
+            !strcmp(path,"/bilibili/auth/me") || !strcmp(path,"/bilibili/auth/settings") ||
+            !strcmp(path,"/bilibili/publish/settings") || !strcmp(path,"/bilibili/discovery") ||
+            !strcmp(path,"/bilibili/accounts") ||
+            vr_route_path_matches("/bilibili/publish/jobs/{job_id}",path);
+        if (!allowed) return queue_response(wsi,session,404U,
+            "{\"detail\":\"bilibili browser operation not found\"}");
+    }
+
     if (strcmp(session->method,"POST")==0 &&
         strcmp(route->handler,"control")==0 &&
         strcmp(route->service,"orchestrator_api")==0 &&
