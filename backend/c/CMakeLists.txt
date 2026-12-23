@@ -149,6 +149,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
+    add_executable(vr_translation_pipeline_fixture_test tests/translation_pipeline_fixture.c)
+    target_link_libraries(vr_translation_pipeline_fixture_test PRIVATE vr_services)
+    target_compile_options(vr_translation_pipeline_fixture_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_translation_memory_core_test tests/translation_memory_core.c)
     target_link_libraries(vr_translation_memory_core_test PRIVATE vr_services)
     target_compile_options(vr_translation_memory_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)

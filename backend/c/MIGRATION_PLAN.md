@@ -24,6 +24,12 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次验收：字幕纯核心组合测试（仅 test executable，非生产 worker）
+
+- 对照 Rust `media/asr.rs::{translate_batch_once,translate_batch_adaptive,repair_translation,can_shrink_translation,translation_chat,selective_lease,atomic_write}` 完整 prompt/context fit/constraints、partial revision/lease/repair/quality/final checkpoint 链及原 `translation_recovery_real_postgres_http`/thinking fixture。新 `tests/translation_pipeline_fixture.c` 只构建 test executable（不进入生产 role/router/worker），以固定四条 synthetic cues、测试-only payload、numeric loopback mock 驱动现有 C provider/model_translation、response parser、adaptive split、scope rebase、glossary/quality/repair、eligible memory/summary、内存 checkpoint restore。只有 synthetic model、无真实模型/凭据、无 DB 或文件 checkpoint 写入。
+- `translation_pipeline_fixture.py` source-based 集成验证：原 partial 0/3 成功、repair401 失败，内存 checkpoint 恢复时只请求 1/2 且 1-based glossary/scene scope 正确重定位；HTTP503 或 duplicate mapping 触发 4→2+2，部分 repair 后仅再请求剩余单行，partial summary/未 grounded memory 不学习。完整 batch 的 hard term repair/拒绝阻塞、数字告警不触发 repair、取消下一请求边界、错误 fingerprint 不复用；thinking HTTP400→SSE fallback 保留 stream/Accept，1 logical batch/2 distinct observed attempts，其余每 mock 请求一次 observer。全部通过。
+- 这里只是**C 集成 source fixture**，未运行原 Rust async worker，未声称完整 prompt 文本/fit/context tokenizer、实际 lease/atomic file/checkpoint、SQL usage writing 等已迁移；各纯函数此前实际 Rust extracted oracle 与 HTTP/usage differential 证据独立。Debug/progress/hash/217-route audit 通过；路由状态无变化，不启用生产。
+
 ### 本次迁移记录：字幕 rolling memory、parallel canonical merge 与 summary（纯核心）
 
 - 对照 Rust `media/translation_context.rs::{clean,take,norm,mentions,field,merge_context,merge_parallel_context}`、`RUNNING_SUMMARY_CHARS`、`asr.rs::translate_batch_once/translate_batch_adaptive`、video overview/parallel wave caller、glossary protect/quality gate、原 context learning/parallel canonical terms/large summary fixtures。只迁移纯 memory/summary，调用者仍须使用原完整回复 eligibility、租约与 checkpoint fence；不凭部分修复学习原不完整记忆。
