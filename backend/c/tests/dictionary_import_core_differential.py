@@ -18,6 +18,26 @@ def source():
     base=""
     nonempty=""
     parsers=t[t.index("fn parse_cedict"):t.index("pub fn parse(")]
+    config=(ROOT/"rust/src/subtitle_dictionary_import_v1.rs").read_text()
+    cfg=config[config.index("fn safe_filename"):config.index("struct Upload")].replace("#[derive(Debug)]","#[derive(Debug, serde::Serialize)]",1)
+    # Original parser and importer both have get/nonempty helpers; keep config
+    # in separate module to preserve exact source names.
+    cfg="""mod import_config {
+    use std::{collections::HashMap,path::Path};
+    use uuid::Uuid;
+    use serde_json::{Value,json};
+    enum AppError{Invalid(String)}
+    type AppResult<T>=Result<T,AppError>;
+    fn invalid(message:impl Into<String>)->AppError{AppError::Invalid(message.into())}
+    """+cfg+"""
+    pub fn run(fields:HashMap<String,String>,filename:&str)->Result<Value,String>{
+        match ImportConfig::from_fields(&fields,filename){
+            Ok(cfg)=>{let mut v=serde_json::to_value(cfg).unwrap();v["safe_filename"]=json!(safe_filename(filename));Ok(v)},
+            Err(AppError::Invalid(s))=>Err(s)
+        }
+    }
+    }
+    """
     return """
 use serde_json::{Value,json};
 use std::{collections::HashMap,fs::File,io::{BufRead,BufReader},path::Path,sync::Mutex};
@@ -27,9 +47,13 @@ struct Sender<T>(Mutex<Vec<T>>);
 impl<T> Sender<T>{
     fn blocking_send(&self,value:T)->Result<(),()> {self.0.lock().unwrap().push(value);Ok(())}
 }
-""" + draft + compact + base + nonempty + parsers + """
+""" + draft + compact + base + nonempty + parsers + cfg + """
 fn main(){
     let args:Vec<String>=std::env::args().collect();
+    if args[1]=="config"{
+        let fields=serde_json::from_slice::<HashMap<String,String>>(&std::fs::read(&args[3]).unwrap()).unwrap();
+        match import_config::run(fields,&args[2]){Ok(v)=>println!("{}",v),Err(e)=>println!("ERR:{e}")};return
+    }
     let defaults=Defaults{source_lang:args[2].clone(),target_lang:args[3].clone(),domain:args[4].clone()};
     let path=Path::new(&args[5]);
     let tx=Sender(Mutex::new(Vec::new()));
@@ -183,7 +207,7 @@ def main():
         (p/"src/main.rs").write_text(source())
         (p/"Cargo.toml").write_text('[package]\nname="dictionary-parse-source-oracle"\nversion="0.0.0"\n'
                                     'edition="2021"\n[dependencies]\nserde={version="=1.0.229",features=["derive"]}\n'
-                                    'serde_json="=1.0.154"\ncsv="=1.4.0"\nroxmltree="=0.20.0"\n')
+                                    'serde_json="=1.0.154"\ncsv="=1.4.0"\nroxmltree="=0.20.0"\nuuid={version="=1.29.3",features=["v4"]}\n')
         env=dict(os.environ,CARGO_NET_OFFLINE="true",CARGO_BUILD_JOBS="1",CARGO_TARGET_DIR=str(p/"target"))
         subprocess.run(["cargo","build","--offline","--jobs","1","--quiet"],cwd=p,env=env,check=True,timeout=180)
         oracle=p/"target/debug/dictionary-parse-source-oracle";fixture=p/"fixture.dat"
@@ -196,6 +220,59 @@ def main():
                 if mode in ("tmx","tbx"):assert actual.startswith("ERR:"),(i,args,raw[:100],expected,actual)
                 else:assert actual==expected,(i,args,raw[:100],expected,actual)
             else:assert json.loads(actual)==json.loads(expected),(i,args,raw[:100],expected[:400],actual[:400])
+        import re
+        configs=[]
+        def cfg(filename,fields):configs.append((filename,json.dumps(fields,ensure_ascii=False).encode()))
+        for filename in ["glossary.csv","dir/file.TSV","../../攻击 test.csv","C:\\x\\term.csv","a/.",".","..","/",
+                         "foo/..","file.csv/","file.csv/.","file.",".hidden","..hidden","...","", "中文.csv",
+                         "  .csv","_-x.csv","a/../../","a//b.jsonl","a / b .tmx", "x"*200+".csv", "a.b.c"]:
+            cfg(filename,{})
+            cfg(filename,{"format_name":"csv"})
+        for value in ["","ecdict","ECDICT","  ECDICT ","fake","-ecdict-","_ecdict_","ＥＣＤＩＣＴ"]:
+            cfg("x.tsv",{"dictionary_preset":value,"format_name":"invalid","priority":"0","full_import":"false","max_entries":"250000"})
+        for key in ["full_import","enabled"]:
+            for val in ["","yes","YES"," no ","1","0","True","False","on","off","enabled","falsee","真","+1"]:
+                cfg("x.csv",{key:val})
+        for key in ["priority","max_entries"]:
+            for value in ["","0","+0","-0","+1","-1","0001","-9999","2000000","9223372036854775807",
+                          "-9223372036854775808","9223372036854775808","-9223372036854775809","1.0","1e3","+","-","１２３","1 2"]:
+                cfg("x.csv",{key:value})
+                cfg("x.csv",{key:value,"dictionary_preset":"ecdict"})
+        for value in ["csv","tsv","tab","ecdict","cc-cedict","CEDICT","JSONL","wiktextract","tmx","tbx","auto","unknown","ＴＳＶ"]:
+            cfg("x.CSV",{"format_name":value})
+        for value in ["","UPSERT","Replace","replace ","drop"," REPLACÉ "]:
+            cfg("x.csv",{"import_mode":value})
+        cfg("sample.csv",{"name":"  \u3000测试  名  ","slug":"____","description":" a  b ","source_lang":" en ",
+                          "target_lang":" zh ","license":" MIT ","license_url":"https://example.test/path",
+                          "source_url":" https://example.test/file ","version":"1.0","attribution":"A","domain":" d "})
+        cfg("x.csv",{"name":"中文 🦀"})
+        cfg("x.csv",{"slug":"-.."+"A"*100+"..-"})
+        cfg("x.csv",{"name":" "*10,"description":"x"*8192})
+        configs.append(("x.csv",b'{"name":"first","name":"second","format_name":"csv"}'))
+        rng=random.Random(2674)
+        for _ in range(100):
+            fields={}
+            for key,values in [("dictionary_preset",["","ecdict","fake"]),("format_name",["auto","csv","tsv","foo"]),
+                    ("name",["","中文","aa b","---"]),("slug",["","-._","X_y.Z","中文"]),("max_entries",["0","1","-2","250000"]),
+                    ("priority",["0","80","-10000"]),("enabled",["true","false","invalid"]),("import_mode",["replace","upsert","bad"])]:
+                if rng.randrange(2):fields[key]=rng.choice(values)
+            cfg(rng.choice(["f.csv","a.TMX","测试","/","a."]),fields)
+        for i,(filename,raw) in enumerate(configs):
+            fixture.write_bytes(raw)
+            expected=subprocess.check_output([str(oracle),"config",filename,str(fixture)],text=True,timeout=5)
+            actual=subprocess.check_output([str(C),"config",filename],input=raw,timeout=5).decode()
+            if expected.startswith("ERR:"):assert actual==expected,(i,filename,raw,expected,actual)
+            else:
+                a,b=json.loads(actual),json.loads(expected)
+                if re.fullmatch(r"dictionary-[0-9a-f]{12}",b["slug"]):
+                    assert re.fullmatch(r"dictionary-[0-9a-f]{12}",a["slug"]),(i,a,b)
+                    a["slug"]=b["slug"]
+                assert a==b,(i,filename,raw[:100],a,b)
+        for raw in [b'{"name":"a\\u0000b"}',b'{"name":42}',b'[]',json.dumps({"unknown":"x"*8193}).encode(),
+                    json.dumps({str(x):"" for x in range(129)}).encode()]:
+            result=subprocess.check_output([str(C),"config","x.csv"],input=raw).decode()
+            assert result.startswith("ERR:"),result
+        print(f"PASS {len(configs)} exact Rust/C import config and filename cases; random slug shape and resource guards")
         for mode in ("unknown",):
             result=subprocess.check_output([str(C),mode,"en","zh",""],input=b"term,translation\nx,y\n").decode()
             assert result=="ERR:unsupported bounded dictionary parser format\n",result

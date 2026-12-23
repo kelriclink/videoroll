@@ -689,6 +689,11 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 - 先读 `rust/src/subtitle_dictionary_parse_v1.rs::xml_lang/text_of/parse_xml/parse`、上次完整上传及持久化链路。Link 缺 libxml2-dev 但已有原生 Expat 2.9.0 开发包，使用 namespace-aware parser，不执行外部实体/文件访问；显式拒绝所有 DTD（包括外部子集及内部定义），禁止参数实体，外部实体回调返回失败，不支持 DTD/自定义实体。允许标准 XML 预定义/数字字符引用，原 Rust UTF8 输入、元素/语言本地名、嵌套 descendants、text_of 子文本聚合、语言优先级、每语言 compact 8/12、quality 0.8/0.82、tags 与原 Defaults 字段保持。
 - 本地 bounded core 保持 2MiB input、8MiB charged/output、16,384 drafts，新增深度128、65,536 events、16MiB traversal work 限额；XML 格式错误整体拒绝，错误文本与 roxmltree 不同，不声称原 Rust 64MiB XML 文件或 512MiB multipart 流式上传等价。Expat 与 roxmltree 解析标准异常边界可能不同。无 multipart/归档、持久化、DB、路由、生产操作。使用实际原 Rust `roxmltree=0.20.0` 提取 oracle，1001 组 Draft 内容/错误分类差分（新增 171 XML，830 旧格式）全部通过，包括 namespace、lang 首属性、大小写、混合文本、CDATA、comment、PI、字符引用、嵌套、资源限制；恶意 DTD 独立 C-only 拒绝用例，不比较特定 XML 错误文本。全部十个格式现有受限 Draft 解析，未知仍拒绝；仍不可激活 HTTP import，必须完整审查流式、归档与事务处理。
 
+### 非激活字典导入配置 contract
+
+- 先对照 `rust/src/subtitle_dictionary_import_v1.rs::{safe_filename,slug,get,parse_bool,parse_i64,ImportConfig::from_fields,receive,persist,import_dictionary}`、原 schema/前端和 focused import integration。C `vr_dictionary_import_config_core` 原始字段/defaults、Linux Path stem/extension 与独立 Windows basename 安全清理、Unicode whitespace/name/slug ASCII 映射、随机 12 hex fallback、preset 优先级/max_entries/full_import、i64 溢出/priority clamp、bool/error 顺序；URL 仅元数据不请求。输出原 config 的 JSON 加 safe_filename，仅供后续内部导入调用。受限 string-valued JSON 表单容器 2MiB/128 fields/8KiB 各字段和 filename，显式拒绝 NUL（避免后续 libpq C-string 截断）、非 UTF8、非字符串；未接通 multipart/实际存储/SQL/API。
+- 实际 Rust 原配置源码 oracle 保留函数体，序列化仅增加测试 wrapper，uuid=1.29.3 随机 slug 比 shape；284 组配置、文件名、preset、边界、非法值、duplicate last、随机组合差分完全一致（另 C-only 资源/NUL 拒绝），1001 组旧 parser、完整 Debug -j1、下载单测、217 route audit、diff check 通过。下一阶段需实际隔离 PG 事务差分与文件持久化边界再启用 HTTP。
+
 ## C 代码和依赖放置
 
 - 项目自有业务逻辑放在 `backend/c/src/services/`，公开模块接口放在 `backend/c/include/videoroll/`。

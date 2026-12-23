@@ -12,4 +12,9 @@
 bool vr_dictionary_import_parse_core(const char *format,const unsigned char *bytes,size_t length,
                                       const char *source_lang,const char *target_lang,const char *domain,
                                       char **draft_json,vr_error *error);
+/* Inactive configuration contract: actual original form keys and defaults,
+ * fields is a bounded string-valued JSON object, result adds safe_filename.
+ * Rejects NUL instead of allowing later PostgreSQL text truncation. */
+bool vr_dictionary_import_config_core(const char *fields,size_t fields_length,const char *filename,
+                                     char **config_json,vr_error *error);
 #endif

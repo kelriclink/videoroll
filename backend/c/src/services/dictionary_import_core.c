@@ -4,6 +4,7 @@
 #include <strings.h>
 #include <expat.h>
 #include "videoroll/json.h"
+#include "videoroll/crypto.h"
 #include "videoroll/management.h"
 #include "yyjson.h"
 #include <unicode/ucasemap.h>
@@ -682,6 +683,183 @@ static bool xml_parse_core(parser *p,const unsigned char *bytes,size_t length,bo
 done:
     if(x.reader)XML_ParserFree(x.reader);
     free(x.events);free(x.data);free(scratch);return okay;
+}
+
+
+static piece path_filename(piece filename) {
+    /* Rust Path on Linux: strip trailing separators and . components,
+     * except parent '..' never supplies a file name. Backslash is literal. */
+    while(filename.n){
+        while(filename.n&&filename.s[filename.n-1]=='/')--filename.n;
+        size_t start=filename.n;
+        while(start&&filename.s[start-1]!='/')--start;
+        piece part={filename.s+start,filename.n-start};
+        if(equal(part,literal("."))){filename.n=start;continue;}
+        if(equal(part,literal("..")))return literal("");
+        return part;
+    }
+    return literal("");
+}
+static size_t path_dot(piece name) {
+    for(size_t i=name.n;i>1;--i)if(name.s[i-1]=='.')return i-1;
+    return SIZE_MAX;
+}
+static char *filename_clean(piece filename,bool slug_mode) {
+    if(!slug_mode){
+        size_t start=0;
+        for(size_t i=0;i<filename.n;++i)if(filename.s[i]=='/'||filename.s[i]=='\\')start=i+1;
+        filename.s+=start;filename.n-=start;
+    }else filename=trim(filename);
+    char *out=malloc(filename.n+1U);if(!out)return NULL;size_t n=0;
+    for(int32_t at=0;at<(int32_t)filename.n;){
+        UChar32 cp;U8_NEXT((const uint8_t*)filename.s,at,(int32_t)filename.n,cp);
+        if(cp<0){free(out);return NULL;}
+        if(cp>='A'&&cp<='Z'&&slug_mode)cp+='a'-'A';
+        out[n++]=(cp>='A'&&cp<='Z')||(cp>='a'&&cp<='z')||(cp>='0'&&cp<='9')||
+                   cp=='.'||cp=='_'||cp=='-'?(char)cp:'-';
+    }
+    size_t start=0;
+    while(start<n&&(out[start]=='-'||out[start]=='.'||(slug_mode&&out[start]=='_')))++start;
+    while(n>start&&(out[n-1]=='-'||out[n-1]=='.'||(slug_mode&&out[n-1]=='_')))--n;
+    n-=start;
+    size_t cap=slug_mode?96U:180U;if(n>cap)n=cap;
+    memmove(out,out+start,n);out[n]=0;
+    if(!slug_mode&&!n){free(out);out=strdup("dictionary.dat");}
+    return out;
+}
+static char *ascii_lower(piece v) {
+    char *s=malloc(v.n+1);if(!s)return NULL;
+    for(size_t i=0;i<v.n;++i){unsigned char ch=(unsigned char)v.s[i];s[i]=(char)(ch>='A'&&ch<='Z'?ch+('a'-'A'):ch);}
+    s[v.n]=0;return s;
+}
+static piece form_get(const vr_json_document *doc,const char *key) {
+    return field_text(doc,vr_json_root_value(doc),key);
+}
+static piece form_first(const vr_json_document *doc,const char *key,bool preset,const char *fallback) {
+    piece value=form_get(doc,key);return value.n?value:literal(preset?fallback:"");
+}
+static bool form_ascii_eq(piece value,const char *ascii){
+    if(strlen(ascii)!=value.n)return false;
+    for(size_t i=0;i<value.n;++i){unsigned char c=(unsigned char)value.s[i];if(c>='A'&&c<='Z')c=(unsigned char)(c+('a'-'A'));if(c!=(unsigned char)ascii[i])return false;}
+    return true;
+}
+static bool form_bool(piece raw,bool fallback,bool *value,vr_error *error) {
+    if(!raw.n){*value=fallback;return true;}
+    static const char *const yes[]={"true","1","on","yes",NULL},*const no[]={"false","0","off","no",NULL};
+    for(size_t i=0;yes[i];++i){
+        if(form_ascii_eq(raw,yes[i])){*value=true;return true;}
+        if(form_ascii_eq(raw,no[i])){*value=false;return true;}
+    }
+    vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid boolean form field");return false;
+}
+static bool form_i64(piece raw,int64_t fallback,const char *name,int64_t *value,vr_error *error) {
+    if(!raw.n){*value=fallback;return true;}
+    size_t i=0;bool neg=raw.s[0]=='-';
+    if(neg||raw.s[0]=='+')++i;
+    uint64_t n=0,bound=(uint64_t)INT64_MAX+(neg?1U:0U);
+    if(i==raw.n)goto bad;
+    for(;i<raw.n;++i){
+        unsigned char c=(unsigned char)raw.s[i];if(c<'0'||c>'9')goto bad;
+        uint64_t d=(uint64_t)(c-'0');if(n>(bound-d)/10U)goto bad;n=n*10U+d;
+    }
+    *value=neg?(n==(uint64_t)INT64_MAX+1U?INT64_MIN:-(int64_t)n):(int64_t)n;return true;
+bad:
+    vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"%s must be an integer",name);return false;
+}
+static bool form_fields_valid(const vr_json_document *doc,vr_error *error) {
+    vr_json_value root=vr_json_root_value(doc);size_t n=vr_json_value_size(doc,root);
+    if(!vr_json_value_is_object(doc,root)||n>128U){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid dictionary form fields or field count exceeds bound");return false;
+    }
+    for(size_t i=0;i<n;++i){
+        const char *key,*v;size_t key_n,v_n;vr_json_value field_value;
+        if(!vr_json_object_entry_at(doc,root,i,&key,&key_n,&field_value)||
+           !vr_json_value_is_string(doc,field_value,&v,&v_n)||
+           key_n>CORE_FORM_MAX||v_n>CORE_FORM_MAX||
+           memchr(key,0,key_n)||memchr(v,0,v_n)||!utf8((piece){key,key_n})||!utf8((piece){v,v_n})){
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary form field must be bounded UTF-8 without NUL");return false;
+        }
+    }
+    return true;
+}
+bool vr_dictionary_import_config_core(const char *fields,size_t fields_length,const char *filename,
+                                     char **config_json,vr_error *error) {
+    vr_error_clear(error);
+    if(config_json)*config_json=NULL;
+    if(!config_json||!fields||!filename||strlen(filename)>CORE_FORM_MAX||!utf8(literal(filename))){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid dictionary configuration arguments");return false;
+    }
+    vr_json_document *doc=NULL;
+    if(!vr_json_parse(fields,fields_length,VR_DICTIONARY_CORE_FILE_MAX,&doc,error))return false;
+    char *preset_slug=NULL,*name=NULL,*slug=NULL,*format=NULL,*parsed=NULL,*mode=NULL,*safe=NULL;
+    parser p={.error=error};
+    if(!form_fields_valid(doc,error))goto done;
+    UErrorCode e=U_ZERO_ERROR;p.cm=ucasemap_open("",0,&e);
+    p.doc=yyjson_mut_doc_new(NULL);p.array=p.doc?yyjson_mut_obj(p.doc):NULL;
+    if(!p.cm||U_FAILURE(e)||!p.array)goto done;
+    yyjson_mut_doc_set_root(p.doc,p.array);
+    piece preset=form_get(doc,"dictionary_preset");bool use=preset.n!=0;
+    if(use){
+        preset_slug=filename_clean(preset,true);if(!preset_slug)goto done;
+        if(strcmp(preset_slug,"ecdict")!=0){
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unsupported dictionary_preset: %.*s",(int)preset.n,preset.s);goto done;
+        }
+    }
+    piece file=path_filename(literal(filename));size_t dot=path_dot(file);
+    piece stem=file.n?(piece){file.s,dot==SIZE_MAX?file.n:dot}:literal("Dictionary");
+    piece raw_name=form_get(doc,"name");
+    if(!raw_name.n)raw_name=use?literal("ECDICT"):stem;
+    size_t name_n;name=collapse(raw_name,&name_n);if(!name)goto done;
+    piece resolved_name=name_n?(piece){name,name_n}:literal("Dictionary");
+    piece name_slug=form_first(doc,"slug",use,"ecdict");
+    slug=filename_clean(name_slug.n?name_slug:resolved_name,true);if(!slug)goto done;
+    char random_slug[sizeof("dictionary-000000000000")];
+    if(!slug[0]){
+        unsigned char bytes[6];if(!vr_crypto_random_bytes(bytes,sizeof(bytes)))goto done;
+        static const char hex[]="0123456789abcdef";memcpy(random_slug,"dictionary-",11);
+        for(size_t i=0;i<sizeof(bytes);++i){random_slug[11+i*2]=hex[bytes[i]>>4];random_slug[12+i*2]=hex[bytes[i]&15U];}
+        random_slug[23]=0;
+    }
+    piece fmt=use?literal("ecdict"):form_get(doc,"format_name");
+    size_t fmt_n;format=lower(p.cm,fmt.n?fmt:literal("auto"),&fmt_n);if(!format)goto done;
+    parsed=strcmp(format,"auto")==0?ascii_lower(dot==SIZE_MAX?literal("csv"):(piece){file.s+dot+1,file.n-dot-1}):strdup(format);
+    if(!parsed)goto done;
+    if(!keys_has(literal(parsed),(const char*const[]){"csv","ecdict","tsv","tab","cedict","cc-cedict","jsonl","wiktextract","tmx","tbx",NULL})){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unsupported dictionary format: %s",format);goto done;
+    }
+    piece raw_mode=form_get(doc,"import_mode");mode=ascii_lower(raw_mode.n?raw_mode:literal("upsert"));if(!mode)goto done;
+    if(strcmp(mode,"upsert")!=0&&strcmp(mode,"replace")!=0){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"import_mode must be upsert or replace");goto done;
+    }
+    int64_t priority,max_entries;bool full,enabled;
+    if(!form_i64(form_get(doc,"priority"),0,"priority",&priority,error))goto done;
+    if(priority==0&&use)priority=80;
+    if(!form_bool(form_get(doc,"full_import"),false,&full,error)||
+       !form_i64(form_get(doc,"max_entries"),250000,"max_entries",&max_entries,error))goto done;
+    if(use&&max_entries==250000)full=true;
+    max_entries=full?0:max_entries==0?250000:max_entries<1?1:max_entries>1000000?1000000:max_entries;
+    if(!form_bool(form_get(doc,"enabled"),true,&enabled,error))goto done;
+    safe=filename_clean(literal(filename),false);if(!safe)goto done;
+    piece target=form_first(doc,"target_lang",use,"zh");if(!target.n)target=literal("zh");
+    if(!add_string(&p,p.array,"name",resolved_name)||!add_string(&p,p.array,"slug",literal(slug[0]?slug:random_slug))||
+       !add_string(&p,p.array,"description",form_first(doc,"description",use,"Free English to Chinese dictionary database."))||
+       !add_string(&p,p.array,"source_lang",form_first(doc,"source_lang",use,"en"))||!add_string(&p,p.array,"target_lang",target)||
+       !add_string(&p,p.array,"format_name",literal(format))||!add_string(&p,p.array,"parsed_format",literal(parsed))||
+       !add_string(&p,p.array,"license",form_first(doc,"license",use,"MIT"))||
+       !add_string(&p,p.array,"license_url",form_first(doc,"license_url",use,"https://github.com/skywind3000/ECDICT/blob/master/LICENSE"))||
+       !add_string(&p,p.array,"source_url",form_first(doc,"source_url",use,"https://github.com/skywind3000/ECDICT"))||
+       !add_string(&p,p.array,"version",form_first(doc,"version",use,""))||!add_string(&p,p.array,"attribution",form_get(doc,"attribution"))||
+       !add_string(&p,p.array,"domain",form_first(doc,"domain",use,""))||
+       !yyjson_mut_obj_add_sint(p.doc,p.array,"priority",priority< -1000?-1000:priority>1000?1000:priority)||
+       !yyjson_mut_obj_add_bool(p.doc,p.array,"enabled",enabled)||!add_string(&p,p.array,"mode",literal(mode))||
+       !yyjson_mut_obj_add_sint(p.doc,p.array,"max_entries",max_entries)||!add_string(&p,p.array,"safe_filename",literal(safe)))goto done;
+    *config_json=yyjson_mut_write(p.doc,0,NULL);
+done:
+    free(preset_slug);free(name);free(slug);free(format);free(parsed);free(mode);free(safe);
+    vr_json_document_free(doc);yyjson_mut_doc_free(p.doc);if(p.cm)ucasemap_close(p.cm);
+    if(*config_json)return true;
+    if(error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary config allocation failed");
+    return false;
 }
 
 bool vr_dictionary_import_parse_core(const char *format,const unsigned char *bytes,size_t length,
