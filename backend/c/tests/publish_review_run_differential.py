@@ -107,6 +107,23 @@ def main():
                 pair("saved fallback",t,{})
                 # Detached synthetic denied result is discoverable through GET.
                 read=call(c[2],t,None,method="GET");assert read[0]==200 and read[1]["ok"] is False,read
+                # Float / lexical -0 / out-of-range integer all held before
+                # normalization or fingerprint persistence. No existing receipt
+                # can be replaced or forged by a serialization alias.
+                t=task();assert call(c[2],t,body)[0]==200
+                prior=snapshot(t)
+                for token in ("1.0","-0","1e-5","18446744073709551616","-9223372036854775809"):
+                    raw=json.dumps({"meta":{**meta,"desc_v2":{"value":"TOKEN"}}}).replace('"TOKEN"',token).encode()
+                    held=call(c[2],t,raw,raw=True);assert held[0]==501 and snapshot(t)==prior,(token,held)
+                key=root/"meta"/t/"publish_meta.json";key.parent.mkdir(parents=True)
+                for token in ("1.0","-0","1e-5","18446744073709551616","-9223372036854775809"):
+                    key.write_text(json.dumps({**meta,"desc_v2":{"value":"TOKEN"}}).replace('"TOKEN"',token))
+                    held=call(c[2],t,{});assert held[0]==501 and snapshot(t)==prior,(token,held)
+                    held=call(c[2],t,body);assert held[0]==501 and snapshot(t)==prior,(token,held)
+                key.unlink()
+                # Exact integer extrema and strings resembling numeric tokens
+                # remain usable and hash exactly like the original.
+                pair("nested integer extrema",t,{"meta":{**meta,"desc_v2":{"a":18446744073709551615,"b":-9223372036854775808,"text":"-0 1.0 1e-5"}}})
                 # A deterministic review write must roll back on immediate/deferred failures.
                 for defer in (False,True):
                     t=task();before=snapshot(t)

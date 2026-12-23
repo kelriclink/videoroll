@@ -446,6 +446,34 @@ static bool run_depth(const char *s,size_t n){
         else if(c=='}'||c==']'){if(!depth)return false;--depth;}}
     return !quote&&!depth;
 }
+
+/* The original review fingerprint hashes serde_json Value metadata. Until
+ * floating point serialization is qualified, never persist a possibly
+ * aliased negative fingerprint. Scan raw input before writing/canonicalizing
+ * any parsed value: a parser can collapse lexical -0 to integer zero.
+ * Valid JSON syntax has already been checked by the caller. */
+static bool run_numeric_exact(const char *s,size_t n){
+    bool quote=false,escape=false;
+    for(size_t i=0;i<n;i++){
+        char c=s[i];
+        if(quote){if(escape)escape=false;else if(c=='\\')escape=true;else if(c=='"')quote=false;continue;}
+        if(c=='"'){quote=true;continue;}
+        if(c!='-'&&(c<'0'||c>'9'))continue;
+        bool negative=c=='-';
+        if(negative){if(++i==n)return false;}
+        size_t first=i;uint64_t value=0;
+        uint64_t max=negative?(uint64_t)INT64_MAX+1U:UINT64_MAX;
+        for(;i<n&&s[i]>='0'&&s[i]<='9';i++){
+            unsigned digit=(unsigned)(s[i]-'0');
+            if(value>(max-digit)/10U)return false;
+            value=value*10U+digit;
+        }
+        if(i==first||(negative&&value==0)||
+           (i<n&&(s[i]=='.'||s[i]=='e'||s[i]=='E')))return false;
+        --i;
+    }
+    return true;
+}
 static bool run_exec(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_error *err){
     vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,n,p,&r,err);vr_db_result_free(r);return ok;
 }
@@ -540,6 +568,11 @@ int vr_publish_review_run(vr_db_pool *db,const char *root,const char *task,const
     /* Rust Option::or eagerly reads saved metadata even for explicit meta. */
     if(!run_read_meta(tx,root,task,&saved,&saved_n,err)){status=error_status(err);goto done;}
     if(!provided&&!saved){status=run_fail(err,400,"publish review requires Bilibili metadata");goto done;}
+    /* Body scan covers even duplicate/ignored fields conservatively when
+     * explicit metadata is supplied; saved raw file/JSONB is also checked. */
+    if((provided&&!run_numeric_exact(body,length))||(saved&&!run_numeric_exact(saved,saved_n))){
+        status=run_fail(err,501,"publication review numeric fingerprint is not qualified");goto done;
+    }
     if(!vr_publish_meta_normalize_json(provided?provided:saved,provided?provided_n:saved_n,&meta,err)){
         status=error_status(err);goto done;}
     if(!vr_json_parse(meta,strlen(meta),65536U,&meta_doc,err)||

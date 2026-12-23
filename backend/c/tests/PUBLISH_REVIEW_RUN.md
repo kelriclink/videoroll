@@ -52,3 +52,15 @@ waiting force-review read new rules, held model-needed request at 501,
 and did not resurrect the cleared old fingerprint. Debug C17 build,
 217-route audit and download-progress assertions passed. Inventory changes
 only this route to partial. No production touched.
+
+Independent review remediation: before metadata normalization or fingerprint
+persistence, scan exact original explicit request bytes (conservatively the
+whole body when explicit meta is present) and saved raw file/JSONB text.
+Hold501 for real/exponent numbers, lexical negative zero and integer
+overflow outside signed/unsigned 64-bit JSON values. Quoted strings are
+excluded. This prevents a lossy C numeric serialization from aliasing a
+different serde fingerprint. Actual 19-case prior regression plus five
+unsafe literals x explicit, saved fallback and eager saved+explicit (all
+501, existing review row unchanged); exact nested i64/u64 extrema and
+strings resembling numeric tokens matched original fingerprint. No model
+or platform call. Debug build and private paired suite exit0.
