@@ -84,12 +84,25 @@ def main():
             seed(models);before=snapshot()
             for i,prefix,headers in ((2,"/api/v1",read.API),(3,"",read.HEADER)):
                 port=instances[i][2]
-                with ThreadPoolExecutor(max_workers=1) as pool:
+                with ThreadPoolExecutor(max_workers=2) as pool:
                     with async_test.locked("app_settings"):
-                        future=pool.submit(read.call,port,prefix+P,headers)
+                        first=pool.submit(read.call,port,prefix+P,headers)
                         async_test.wait_for(lambda:async_test.waiting("SELECT COALESCE((SELECT value_json FROM app_settings"))
+                        second=pool.submit(read.call,port,prefix+P,headers)
+                        import time
+                        time.sleep(.2)
+                        # The second FS job is admitted but waiting for the
+                        # shared DB lane; a protected query to a different
+                        # table can still use the spare standalone connection.
+                        assert read.call(port,prefix+P,headers)[0]==503
+                        blocked=fixture.sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'SELECT COALESCE((SELECT value_json FROM app_settings%'")
+                        assert blocked=="1",blocked
+                        start=time.monotonic()
+                        assert read.call(port,prefix+"/subtitle/knowledge/items?limit=1",headers)[0]==200
+                        assert time.monotonic()-start<1.0
                         async_test.health(port)
-                        assert future.result(timeout=6)[0]==500
+                        assert first.result(timeout=8)[0]==500
+                        assert second.result(timeout=8)[0]==500
                     assert read.call(port,prefix+P,headers)[0]==200
             for i in (0,2):assert read.call(instances[i][2],"/api/v1"+P,{})[0]==401
             for i in (1,3):

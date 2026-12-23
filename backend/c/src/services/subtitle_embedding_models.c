@@ -142,21 +142,54 @@ static bool encode_models(model *rows,size_t count,char **response,vr_error *e) 
     if (okay) *response=out.data; else free(out.data);
     return okay;
 }
-static int inventory(const char *root,const atomic_bool *cancelled,char **response,vr_error *e) {
+/* Rust create_dir_all permits an empty path, follows already-configured
+ * parent paths, and accepts concurrent mkdir if the component is a directory.
+ * Native mkdir applies process umask; never chmod, truncate, or remove. */
+static bool ensure_dir(const char *path) {
+    if (mkdir(path,0777)==0) return true;
+    struct stat st;
+    return errno==EEXIST && stat(path,&st)==0 && S_ISDIR(st.st_mode);
+}
+static int ensure_root(scan *s,const char *root) {
+    if (!*root) return 200;
+    /* An already-existing directory needs no mkdir calls. A missing path
+     * requires each parent prefix, with cancellation between syscalls. */
+    struct stat st;
+    if (stat(root,&st)==0) return S_ISDIR(st.st_mode)?200:500;
+    if (strlen(root)>4096U) return 503;
+    char *path=strdup(root);
+    if (!path) return 500;
+    int status=200;
+    for (size_t i=1;path[i];i++) {
+        if (path[i]!='/' || path[i-1]=='/') continue;
+        if (!active(s)) {status=503;break;}
+        path[i]='\0';
+        bool okay=ensure_dir(path);
+        path[i]='/';
+        if (!okay) {status=500;break;}
+    }
+    if (status==200) status=!active(s)?503:ensure_dir(path)?200:500;
+    free(path);return status;
+}
+static int inventory(const char *root,bool whisper,const atomic_bool *cancelled,char **response,vr_error *e) {
     scan s={.cancelled=cancelled};
     if (clock_gettime(CLOCK_MONOTONIC,&s.deadline)!=0) return 500;
     s.deadline.tv_sec+=10;
     if (!active(&s)) return 503;
     struct stat st;
-    /* Rust root.exists() returns false for failed metadata. Reading an
-     * existing non-directory root is an error, not an empty inventory. */
-    if (stat(root,&st)!=0) {*response=strdup("[]");return *response?200:500;}
+    if (whisper) {
+        int status=ensure_root(&s,root);
+        if (status!=200) return status;
+    }
+    /* Embedding root.exists() returns false for failed metadata; Whisper
+     * always attempts read_dir after create_dir_all (empty path errors). */
+    if (!whisper && stat(root,&st)!=0) {*response=strdup("[]");return *response?200:500;}
     int fd=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (fd<0) return 500;
     DIR *dir=fdopendir(fd);
     if (!dir) {close(fd);return 500;}
     UErrorCode icu_status=U_ZERO_ERROR;
-    UCaseMap *cm=ucasemap_open("root",0,&icu_status);
+    UCaseMap *cm=whisper?NULL:ucasemap_open("root",0,&icu_status);
     model *rows=calloc(MODEL_MAX_ROWS,sizeof(*rows));
     size_t count=0;
     int status=500;
@@ -170,12 +203,12 @@ static int inventory(const char *root,const atomic_bool *cancelled,char **respon
         if (dot(entry->d_name)) continue;
         if (!visit(&s)) {status=503;break;}
         if (fstatat(dirfd(dir),entry->d_name,&st,AT_SYMLINK_NOFOLLOW)!=0) break;
-        if (!S_ISDIR(st.st_mode)) continue;
+        if (!S_ISDIR(st.st_mode) || (whisper && entry->d_name[0]=='.')) continue;
         if (count>=MODEL_MAX_ROWS) {status=503;break;}
         model *m=&rows[count];m->order=count++;
         m->name=lossy(entry->d_name);
         m->path=display_path(root,entry->d_name);
-        m->key=m->name?lower(cm,m->name):NULL;
+        m->key=m->name?(whisper?strdup(m->name):lower(cm,m->name)):NULL;
         if (!m->name || !m->path || !m->key) break;
         int child=openat(dirfd(dir),entry->d_name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
         if (child>=0 && !dir_bytes(&s,child,1,&m->bytes)) {status=503;break;}
@@ -184,12 +217,18 @@ done:
     for (size_t i=0;i<count;i++) {free(rows[i].name);free(rows[i].path);free(rows[i].key);}
     free(rows);if (cm) ucasemap_close(cm);closedir(dir);return status;
 }
-int vr_subtitle_embedding_models_read(vr_db_pool *db,const atomic_bool *cancelled,
-                                       char **response,vr_error *e) {
+int vr_subtitle_embedding_models_read(vr_db_pool *db,pthread_mutex_t *config_lane,
+                                       const atomic_bool *cancelled,char **response,vr_error *e) {
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
     vr_json_document *cfg=NULL;char *base=NULL,*root=NULL;
     *response=NULL;int status=500;size_t n;
     if (cancelled && atomic_load(cancelled)) return 503;
+    /* Share the listener's single diagnostic DB lane with broker/runtime
+     * queries. Two FS jobs may scan concurrently but must not occupy both
+     * standalone DB connections while resolving model configuration. */
+    if (!config_lane || pthread_mutex_lock(config_lane)!=0) return 500;
+    bool lane_held=true;
+    if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
     if (!vr_db_transaction_begin(db,&tx,e) ||
         !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&r,e)) goto done;
     vr_db_result_free(r);r=NULL;
@@ -200,13 +239,21 @@ int vr_subtitle_embedding_models_read(vr_db_pool *db,const atomic_bool *cancelle
         !vr_json_parse(base,strlen(base),MODEL_JSON_MAX,&cfg,e)) goto done;
     vr_db_result_free(r);r=NULL;
     vr_db_transaction_rollback(tx);tx=NULL;
+    (void)pthread_mutex_unlock(config_lane);lane_held=false;
     const char *s;size_t len,start,trimmed;
     if (!vr_json_object_string(cfg,"rag_embedding_model_dir",&s,&len) ||
         !vr_management_trim_unicode_space(s,len,&start,&trimmed) || !trimmed)
         root=strdup("/models/embeddings");
     else root=strndup(s,len); /* Trim is presence test only; preserve path bytes. */
-    if (root) status=inventory(root,cancelled,response,e);
+    if (root) status=inventory(root,false,cancelled,response,e);
 done:
     vr_db_result_free(r);if (tx) vr_db_transaction_rollback(tx);
+    if (lane_held) (void)pthread_mutex_unlock(config_lane);
     vr_json_document_free(cfg);free(base);free(root);return status;
+}
+
+int vr_subtitle_whisper_models_read(const atomic_bool *cancelled,char **response,vr_error *e) {
+    const char *root=getenv("SUBTITLE_WHISPER_MODEL_DIR");
+    *response=NULL;
+    return inventory(root?root:"/models/whisper",true,cancelled,response,e);
 }

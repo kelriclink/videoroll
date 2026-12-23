@@ -84,6 +84,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -144,7 +145,7 @@ struct vr_http_workdir_job {
     atomic_bool done;
     vr_http_context *context;
     bool social_accounts;
-    bool embedding_models;
+    vr_http_fs_kind kind;
     bool social_health;
     bool dubbing_status;
     bool dubbing_summary;
@@ -199,9 +200,12 @@ static void *workdir_job_run(void *argument) {
         else
             job->status = vr_social_accounts_get(context->config, job->platform,
                                                  &job->cancelled, &job->body);
-    } else if (job->embedding_models) {
+    } else if (job->kind != VR_FS_WORKDIR) {
         vr_error error;
-        job->status = (unsigned int)vr_subtitle_embedding_models_read(context->database, &job->cancelled, &job->body, &error);
+        job->status = (unsigned int)(job->kind == VR_FS_WHISPER_MODELS
+            ? vr_subtitle_whisper_models_read(&job->cancelled, &job->body, &error)
+            : vr_subtitle_embedding_models_read(context->database, &context->queue_state->db_lane,
+                                                &job->cancelled, &job->body, &error));
     } else {
         vr_error error;
         job->status = vr_workdir_maintenance_json(context->database, &job->cancelled,
@@ -4146,7 +4150,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id,
                           bool dubbing_status, bool dubbing_summary,
-                          bool discovery, bool discovery_refresh, bool social_health, bool embedding_models) {
+                          bool discovery, bool discovery_refresh, bool social_health, vr_http_fs_kind kind) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
         : discovery ? &context->discovery_inflight : &context->workdir_inflight;
@@ -4171,7 +4175,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     atomic_init(&job->done, false);
     job->context = context;
     job->social_accounts = social_accounts;
-    job->embedding_models = embedding_models;
+    job->kind = kind;
     job->social_health = social_health;
     job->dubbing_status = dubbing_status;
     job->dubbing_summary = dubbing_summary;
@@ -4210,13 +4214,13 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
                           bool dubbing_status, bool dubbing_summary,
                           bool discovery, bool discovery_refresh, bool social_health) {
     return start_deferred_job_impl(wsi, session, context, social_accounts, platform,
-        session_id, dubbing_status, dubbing_summary, discovery, discovery_refresh, social_health, false);
+        session_id, dubbing_status, dubbing_summary, discovery, discovery_refresh, social_health, VR_FS_WORKDIR);
 }
 
 static int start_workdir_job(struct lws *wsi, vr_http_session *session,
-                             vr_http_context *context, bool embedding_models) {
+                             vr_http_context *context, vr_http_fs_kind kind) {
     return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
-                                  false, false, false, false, false, embedding_models);
+                                  false, false, false, false, false, kind);
 }
 
 static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
@@ -4230,8 +4234,8 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
     const int queued = job->body != NULL
         ? queue_response(wsi, session, job->status, job->body)
-        : job->embedding_models && job->status == 503U
-          ? queue_response(wsi,session,503U,"{\"detail\":\"embedding model listing interrupted or exceeds bounds\"}")
+        : job->kind != VR_FS_WORKDIR && job->status == 503U
+          ? queue_response(wsi,session,503U,"{\"detail\":\"model listing interrupted or exceeds bounds\"}")
           : queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                          "{\"detail\":\"internal server error\"}");
     workdir_job_unref(job);
@@ -4461,7 +4465,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
-            return start_workdir_job(wsi,session,context,true);
+            return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
+        if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
+            return start_workdir_job(wsi,session,context,VR_FS_WHISPER_MODELS);
         if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
         if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
@@ -4682,7 +4688,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     }
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
-        return start_workdir_job(wsi,session,context,true);
+        return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
+    if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
+        return start_workdir_job(wsi,session,context,VR_FS_WHISPER_MODELS);
     if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);

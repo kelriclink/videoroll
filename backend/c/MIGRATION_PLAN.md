@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 92 | 6 | 34 |
-| `subtitle_service` | 55 | 24 | 1 | 30 |
+| `subtitle_service` | 55 | 25 | 1 | 29 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **134** | **9** | **74** |
+| **合计** | **217** | **135** | **9** | **73** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -206,6 +206,12 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：Whisper 本地模型清单及配置 DB lane 容量修复
+- 编码前核对 Rust `subtitle_models_v1.rs::{model_dir,dir_bytes,list_models,router}`、官方 `std::fs::create_dir_all` 语义（https://doc.rust-lang.org/std/fs/fn.create_dir_all.html）、系统 libc `mkdir/stat` 头文件、`python_rust_subtitle_render_diff.py`、前端 SettingsASRPage WhisperModelInfo 与 browser/service auth。仅 GET /subtitle/models，不移植模型删除/下载/上传/代理测试。原 route 缺 root 时明确 create_dir_all，因此 C 仅按可信进程配置 SUBTITLE_WHISPER_MODEL_DIR 创建必要 root/parents，0777 受原 umask，已有目录不更改，纯清单读取；所有测试配置独立临时路径，不读取/创建真实默认 /models/whisper。
+- C 复用 fd-based 有界扫描、Unicode lossy display、逻辑字节原语，Whisper 特有顶层 dot 文件夹过滤、原 case-sensitive UTF8 byte sort（非 embedding lowercase）、空 env 原 mkdir 空路径 no-op 后读失败、非目录/坏 root symlink 500、configured root symlink 跟随及并发创建成功；无 chmod/文件内容读取/删除、网络或推理。现有扫描边界 503、异常 mount/syscall 与并发外部 FS 替换仍 inventory_only。
+- 审查修复：embedding root 配置查询加入同 listener 单 diagnostic DB lane（与 broker/runtime 共用），等待后 recheck cancel，3s local SQL timeout，释放 transaction/lane 后才执行 FS 扫描。两个 FS worker 不会因配置锁同时占满 standalone 两个连接；真实双列表 lock fixture 验证只有一个 SQL blocked、第三请求 503、不同表的授权 knowledge GET 和 health <1s、timeout 后正常恢复；未改变全局 DB policy。
+- `subtitle_whisper_models_differential.py` 实际 Rust/C 双入口 scoped missing parent/root mkdir、并发首次创建、无授权不创建、原 case-sensitive/hidden/Unicode 及嵌套逻辑 bytes、配置 symlink/regular/empty/broken link 行为、FS canaries/DB 不变；`subtitle_embedding_models_differential.py` 更新真实认证读取容量 regression。生产仍 Rust。
 
 ### 本次迁移记录：字幕 embedding 本地模型只读清单
 - 编码前核对 Rust `subtitle_embedding_v1.rs::{config,directory,list_dir,list_models,router}`、`subtitle_translate_settings_v1.rs::view/defaults`、共享 `subtitle_models_v1.rs::dir_bytes`、原 `embedding_v1_focused_diff.py`/inventory unit、前端 api/translate.ts typed 模型清单及 browser/service auth。仅 GET configured root，绝不实现 POST caller supplied 路径/下载/删除、无 mkdir，使用的 fixture root 均为独立临时目录（不读取实际默认 /models/embeddings）。

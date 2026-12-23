@@ -2,7 +2,11 @@
 #define VIDEOROLL_SUBTITLE_EMBEDDING_MODELS_H
 #include "videoroll/db.h"
 #include <stdatomic.h>
+#include <pthread.h>
 /* Read only server-configured root. No user-supplied path, mkdir, or delete. */
-int vr_subtitle_embedding_models_read(vr_db_pool *db,const atomic_bool *cancelled,
-                                       char **response,vr_error *error);
+int vr_subtitle_embedding_models_read(vr_db_pool *db,pthread_mutex_t *config_lane,
+                                       const atomic_bool *cancelled,char **response,vr_error *error);
+/* Original Whisper list initializes the operator-configured directory only
+ * when missing, filters dot directories, and sorts without case folding. */
+int vr_subtitle_whisper_models_read(const atomic_bool *cancelled,char **response,vr_error *error);
 #endif
