@@ -2,6 +2,7 @@
 #include "videoroll/dictionary_import_core.h"
 #include <locale.h>
 #include <strings.h>
+#include <expat.h>
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "yyjson.h"
@@ -408,7 +409,7 @@ static bool positive_number(locale_t loc,piece v) {
      * shortens at whitespace, which terminates strtod_l after validated digits. */
     return strtod_l(v.s,NULL,loc)>0.;
 }
-static bool csv_array(parser *p,yyjson_mut_val *row,const char *key,compact_list *list){
+static bool compact_array(parser *p,yyjson_mut_val *row,const char *key,const compact_list *list){
     yyjson_mut_val *arr=yyjson_mut_obj_add_arr(p->doc,row,key);if(!arr)return false;
     for(size_t i=0;i<list->count;++i)if(!array_string(p,arr,(piece){list->items[i].text,list->items[i].n}))return false;
     return true;
@@ -438,8 +439,8 @@ static bool csv_emit(parser *p,piece term,piece translation,piece definition,pie
        !add_string(p,row,"target_lang",target)||!add_string(p,row,"definition",definition)||
        !add_string(p,row,"domain",domain)||!add_string(p,row,"pos",pos)||
        !yyjson_mut_obj_add_real(p->doc,row,"quality",quality)||
-       !csv_array(p,row,"translations",&trans)||!csv_array(p,row,"tags",&taglist)||
-       !csv_array(p,row,"aliases",&aliaslist)||!yyjson_mut_obj_add_arr(p->doc,row,"examples")){
+       !compact_array(p,row,"translations",&trans)||!compact_array(p,row,"tags",&taglist)||
+       !compact_array(p,row,"aliases",&aliaslist)||!yyjson_mut_obj_add_arr(p->doc,row,"examples")){
         okay=false;goto done;
     }
     yyjson_mut_val *meta=yyjson_mut_obj_add_obj(p->doc,row,"metadata");
@@ -502,6 +503,187 @@ done:
     free(row);free(header);free(pairs);free(buffer);return okay;
 }
 
+
+#define VR_XML_DEPTH_MAX 128U
+#define VR_XML_EVENTS_MAX 65536U
+#define VR_XML_WORK_MAX (16U*1024U*1024U)
+typedef enum {XML_OTHER,XML_CONCEPT_TMX,XML_CONCEPT_TBX,XML_GROUP_TMX,XML_GROUP_TBX,XML_TERM_TMX,XML_TERM_TBX,XML_TEXT_NODE} xml_kind;
+typedef struct {xml_kind kind;size_t end,offset,length;} xml_event;
+typedef struct {
+    parser *p;XML_Parser reader;xml_event *events;size_t count;
+    size_t stack[VR_XML_DEPTH_MAX],depth,used;
+    char *data;size_t capacity;
+    bool merge,failed;size_t work;
+} xml_state;
+static void xml_abort(xml_state *x,const char *reason,vr_error_code error) {
+    if(!x->failed)vr_error_set(x->p->error,error,reason);
+    x->failed=true;(void)XML_StopParser(x->reader,XML_FALSE);
+}
+static const char *xml_local(const char *name) {
+    const char *end=strrchr(name,'\x1f');return end?end+1:name;
+}
+static bool xml_name(const char *name,const char *ascii) {
+    for(;*name&&*ascii;++name,++ascii) {
+        unsigned char ch=(unsigned char)*name;
+        if(ch>='A'&&ch<='Z')ch=(unsigned char)(ch+('a'-'A'));
+        if(ch!=(unsigned char)*ascii)return false;
+    }
+    return !*name&&!*ascii;
+}
+static xml_kind xml_type(const char *name) {
+    name=xml_local(name);
+    if(xml_name(name,"tu"))return XML_CONCEPT_TMX;
+    if(xml_name(name,"termentry")||xml_name(name,"conceptentry"))return XML_CONCEPT_TBX;
+    if(xml_name(name,"tuv"))return XML_GROUP_TMX;
+    if(xml_name(name,"langset"))return XML_GROUP_TBX;
+    if(xml_name(name,"seg"))return XML_TERM_TMX;
+    if(xml_name(name,"term"))return XML_TERM_TBX;
+    return XML_OTHER;
+}
+static bool xml_store(xml_state *x,const char *bytes,size_t n) {
+    if(n>x->capacity-x->used){xml_abort(x,"dictionary XML exceeds text budget",VR_ERROR_UNAVAILABLE);return false;}
+    memcpy(x->data+x->used,bytes,n);x->used+=n;return true;
+}
+static void XMLCALL xml_start(void *ctx,const XML_Char *name,const XML_Char **attrs) {
+    xml_state *x=ctx;if(x->failed)return;
+    if(x->depth==VR_XML_DEPTH_MAX||x->count==VR_XML_EVENTS_MAX){
+        xml_abort(x,"dictionary XML exceeds depth or event budget",VR_ERROR_UNAVAILABLE);return;
+    }
+    x->merge=false;
+    xml_event event={.kind=xml_type(name),.offset=x->used};
+    if(event.kind==XML_GROUP_TMX||event.kind==XML_GROUP_TBX) {
+        for(size_t i=0;attrs[i];i+=2){
+            if(strcmp(xml_local(attrs[i]),"lang")==0){
+                piece lang=trim(literal(attrs[i+1]));
+                event.length=lang.n;if(!xml_store(x,lang.s,lang.n))return;break;
+            }
+        }
+    }
+    x->stack[x->depth++]=x->count;x->events[x->count++]=event;
+}
+static void XMLCALL xml_end(void *ctx,const XML_Char *name) {
+    (void)name;xml_state *x=ctx;if(x->failed)return;
+    x->merge=false;
+    if(x->depth)x->events[x->stack[--x->depth]].end=x->count;
+}
+static void XMLCALL xml_characters(void *ctx,const XML_Char *chars,int length) {
+    xml_state *x=ctx;if(x->failed||length<=0||!x->depth)return;
+    size_t n=(size_t)length;
+    if(x->merge){
+        if(xml_store(x,chars,n))x->events[x->count-1].length+=n;
+        return;
+    }
+    if(x->count==VR_XML_EVENTS_MAX){xml_abort(x,"dictionary XML exceeds depth or event budget",VR_ERROR_UNAVAILABLE);return;}
+    xml_event e={.kind=XML_TEXT_NODE,.offset=x->used,.length=n};
+    if(xml_store(x,chars,n)){x->events[x->count++]=e;x->merge=true;}
+}
+static void XMLCALL xml_comment(void *ctx,const XML_Char *value) {
+    (void)value;((xml_state*)ctx)->merge=false;
+}
+static void XMLCALL xml_pi(void *ctx,const XML_Char *target,const XML_Char *data) {
+    (void)target;(void)data;((xml_state*)ctx)->merge=false;
+}
+static void XMLCALL xml_doctype(void *ctx,const XML_Char *name,const XML_Char *sys,
+                               const XML_Char *pub,int internal) {
+    (void)name;(void)sys;(void)pub;(void)internal;
+    xml_abort(ctx,"dictionary XML DTD is forbidden",VR_ERROR_INVALID_ARGUMENT);
+}
+static int XMLCALL xml_external(XML_Parser p,const XML_Char *context,const XML_Char *base,
+                               const XML_Char *system,const XML_Char *public_id) {
+    (void)p;(void)context;(void)base;(void)system;(void)public_id;return XML_STATUS_ERROR;
+}
+static bool xml_work(xml_state *x,size_t amount) {
+    if(amount>VR_XML_WORK_MAX-x->work){
+        vr_error_set(x->p->error,VR_ERROR_UNAVAILABLE,"dictionary XML exceeds traversal budget");return false;
+    }
+    x->work+=amount;return true;
+}
+static bool xml_text(xml_state *x,size_t i,char *scratch,piece *out) {
+    size_t n=0;
+    for(size_t j=i+1;j<x->events[i].end;++j){
+        xml_event *e=&x->events[j];if(!xml_work(x,1))return false;
+        if(e->kind!=XML_TEXT_NODE)continue;
+        if(!xml_work(x,e->length))return false;
+        /* Each source text event copied once per term traversal; scratch is
+         * input-byte capacity plus maximum event separators. */
+        if(n)scratch[n++]=' ';
+        memcpy(scratch+n,x->data+e->offset,e->length);n+=e->length;
+    }
+    *out=(piece){scratch,n};return true;
+}
+static bool xml_emit(parser *p,piece term,piece source,piece target,const compact_list *translations,bool tmx){
+    if(p->count>=VR_DICTIONARY_CORE_DRAFT_MAX){
+        vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary parser exceeds draft limit");return false;
+    }
+    if(!charge(p,512U))return false;
+    yyjson_mut_val *row=yyjson_mut_obj(p->doc);
+    if(!row||!add_string(p,row,"term",term)||!add_string(p,row,"source_lang",source)||
+       !add_string(p,row,"target_lang",target)||!add_string(p,row,"domain",p->domain)||
+       !add_string(p,row,"definition",literal(""))||!add_string(p,row,"pos",literal(""))||
+       !yyjson_mut_obj_add_real(p->doc,row,"quality",tmx?.8:.82)||
+       !compact_array(p,row,"translations",translations)||!yyjson_mut_obj_add_arr(p->doc,row,"aliases")||
+       !yyjson_mut_obj_add_arr(p->doc,row,"examples")||!yyjson_mut_obj_add_obj(p->doc,row,"metadata"))return false;
+    yyjson_mut_val *tags=yyjson_mut_obj_add_arr(p->doc,row,"tags");
+    if(!tags||!array_string(p,tags,literal(tmx?"tmx":"tbx"))||!yyjson_mut_arr_append(p->array,row))return false;
+    ++p->count;return true;
+}
+static bool xml_concept(xml_state *x,size_t concept,bool tmx,char *scratch) {
+    parser *p=x->p;size_t cap=tmx?8U:12U;
+    compact_list sources={.cm=p->cm,.limit=cap},targets={.cm=p->cm,.limit=cap};
+    piece source=trim(p->source),target=nonempty(p->target,literal("zh"));
+    xml_kind group=tmx?XML_GROUP_TMX:XML_GROUP_TBX,part=tmx?XML_TERM_TMX:XML_TERM_TBX;
+    bool okay=false;
+    for(size_t i=concept+1;i<x->events[concept].end;++i) {
+        xml_event *g=&x->events[i];
+        if(!xml_work(x,1))goto done;
+        if(g->kind!=group||!g->length)continue;
+        piece lang={x->data+g->offset,g->length};
+        for(size_t j=i+1;j<g->end;++j) {
+            if(!xml_work(x,1))goto done;
+            if(x->events[j].kind!=part)continue;
+            piece raw;if(!xml_text(x,j,scratch,&raw))goto done;
+            raw=trim(raw);if(!raw.n)continue;
+            if(!source.n)source=lang;
+            if(equal(lang,source)&&!compact_push(&sources,raw))goto done;
+            if(equal(lang,target)&&!compact_push(&targets,raw))goto done;
+            if(tmx)break;
+        }
+    }
+    if(targets.count)for(size_t i=0;i<sources.count;++i)
+        if(!xml_emit(p,(piece){sources.items[i].text,sources.items[i].n},source,target,&targets,tmx))goto done;
+    okay=true;
+done:
+    compact_free(&sources);compact_free(&targets);return okay;
+}
+static bool xml_parse_core(parser *p,const unsigned char *bytes,size_t length,bool tmx) {
+    if(!utf8((piece){(const char*)bytes,length})){
+        vr_error_set(p->error,VR_ERROR_INVALID_ARGUMENT,"dictionary XML is not valid UTF-8");return false;
+    }
+    xml_state x={.p=p,.capacity=length};
+    x.events=calloc(VR_XML_EVENTS_MAX,sizeof(*x.events));x.data=malloc(length+1U);
+    char *scratch=malloc(length+VR_XML_EVENTS_MAX+1U);bool okay=false;
+    x.reader=XML_ParserCreateNS("UTF-8",'\x1f');
+    if(!x.events||!x.data||!scratch||!x.reader)goto done;
+    XML_SetUserData(x.reader,&x);
+    XML_SetElementHandler(x.reader,xml_start,xml_end);
+    XML_SetCharacterDataHandler(x.reader,xml_characters);
+    XML_SetCommentHandler(x.reader,xml_comment);
+    XML_SetProcessingInstructionHandler(x.reader,xml_pi);
+    XML_SetStartDoctypeDeclHandler(x.reader,xml_doctype);
+    XML_SetExternalEntityRefHandler(x.reader,xml_external);
+    if(!XML_SetParamEntityParsing(x.reader,XML_PARAM_ENTITY_PARSING_NEVER))goto done;
+    if(XML_Parse(x.reader,(const char*)bytes,(int)length,XML_TRUE)!=XML_STATUS_OK){
+        if(!x.failed)vr_error_set(p->error,VR_ERROR_INVALID_ARGUMENT,"malformed dictionary XML");
+        goto done;
+    }
+    for(size_t i=0;i<x.count;++i)
+        if(x.events[i].kind==(tmx?XML_CONCEPT_TMX:XML_CONCEPT_TBX)&&!xml_concept(&x,i,tmx,scratch))goto done;
+    okay=true;
+done:
+    if(x.reader)XML_ParserFree(x.reader);
+    free(x.events);free(x.data);free(scratch);return okay;
+}
+
 bool vr_dictionary_import_parse_core(const char *format,const unsigned char *bytes,size_t length,
                                       const char *source_lang,const char *target_lang,const char *domain,
                                       char **draft_json,vr_error *error) {
@@ -513,7 +695,8 @@ bool vr_dictionary_import_parse_core(const char *format,const unsigned char *byt
     bool cedict=strcmp(format,"cedict")==0||strcmp(format,"cc-cedict")==0;
     bool csv=strcmp(format,"csv")==0||strcmp(format,"ecdict")==0;
     bool tsv=strcmp(format,"tsv")==0||strcmp(format,"tab")==0;
-    if (!csv&&!tsv&&!cedict&&strcmp(format,"jsonl")!=0&&strcmp(format,"wiktextract")!=0) {
+    bool tmx=strcmp(format,"tmx")==0,tbx=strcmp(format,"tbx")==0;
+    if (!tmx&&!tbx&&!csv&&!tsv&&!cedict&&strcmp(format,"jsonl")!=0&&strcmp(format,"wiktextract")!=0) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unsupported bounded dictionary parser format");return false;
     }
     parser p={.source=literal(source_lang),.target=literal(target_lang),.domain=literal(domain),.error=error};
@@ -530,6 +713,7 @@ bool vr_dictionary_import_parse_core(const char *format,const unsigned char *byt
         p.numeric_locale=newlocale(LC_NUMERIC_MASK,"C",(locale_t)0);
         if(!p.numeric_locale||!delimited(&p,bytes,length,csv?',':'\t'))goto done;
     }
+    else if(tmx||tbx){if(!xml_parse_core(&p,bytes,length,tmx))goto done;}
     else for(size_t start=0U;start<length;) {
         size_t end=start;while(end<length&&bytes[end]!='\n')++end;
         if (end<length) ++end;

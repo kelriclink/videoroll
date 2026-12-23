@@ -681,11 +681,16 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 - 先对照 `rust/src/subtitle_dictionary_parse_v1.rs::parse_delimited/row_to_draft/split_items/compact/get/base/nonempty/parse` 的 csv 1.4.0 ByteRecord 弹性行、BOM、UTF-8 lossy、CRLF、双引号及头列识别/zip last duplicate；沿用前次 `subtitle_dictionary_import_v1` 上传/持久化边界，未接通 multipart、归档、SQL、route 或真实文件。C 逐行扫描原始字节，保留带引号的分隔符/换行、原生 ICU 空白/小写、24 项 compact、原始元数据与词条质量加分（C locale 十进制 f64 正值谓词）；仅输出 Draft，未进行持久化阶段二次 normalize/compact。
 - 新增 4096 columns/record 上限，超限整次拒绝；维持已有 2MiB input、8MiB output/charged、16,384 drafts、8KiB defaults 上限。CSV/TSV 以受限内存逐行处理，不是 Rust 512MiB 流式上传替代；仍明确拒绝 TMX/TBX 和未知格式，不会静默跳过未支持格式。ICU 与 Rust Unicode 版本和 libc/serde 极端浮点解码仍属边界差异；无真实推理、DB、网络或路由激活。原文件直接提取 Rust oracle 使用锁定 csv 1.4.0、serde / serde_json，覆盖随机畸形引号/换行、BOM/非法 UTF8/NUL、重复头/短列、数值/JSON 数组/分隔符、旧 CEDICT/JSONL 回归与资源拒绝。830 组实际 source-extracted Rust/C Draft 字段差分全部通过（676 新分隔文件 + 154 旧格式），Debug -j1 完整构建、下载单测、217 route audit 及 diff-check 通过，覆盖不等于实际 HTTP/数据库导入验收。
 
+### 非激活字典 XML 解析 core（TMX/TBX）
+
+- 先读 `rust/src/subtitle_dictionary_parse_v1.rs::xml_lang/text_of/parse_xml/parse`、上次完整上传及持久化链路。Link 缺 libxml2-dev 但已有原生 Expat 2.9.0 开发包，使用 namespace-aware parser，不执行外部实体/文件访问；显式拒绝所有 DTD（包括外部子集及内部定义），禁止参数实体，外部实体回调返回失败，不支持 DTD/自定义实体。允许标准 XML 预定义/数字字符引用，原 Rust UTF8 输入、元素/语言本地名、嵌套 descendants、text_of 子文本聚合、语言优先级、每语言 compact 8/12、quality 0.8/0.82、tags 与原 Defaults 字段保持。
+- 本地 bounded core 保持 2MiB input、8MiB charged/output、16,384 drafts，新增深度128、65,536 events、16MiB traversal work 限额；XML 格式错误整体拒绝，错误文本与 roxmltree 不同，不声称原 Rust 64MiB XML 文件或 512MiB multipart 流式上传等价。Expat 与 roxmltree 解析标准异常边界可能不同。无 multipart/归档、持久化、DB、路由、生产操作。使用实际原 Rust `roxmltree=0.20.0` 提取 oracle，1001 组 Draft 内容/错误分类差分（新增 171 XML，830 旧格式）全部通过，包括 namespace、lang 首属性、大小写、混合文本、CDATA、comment、PI、字符引用、嵌套、资源限制；恶意 DTD 独立 C-only 拒绝用例，不比较特定 XML 错误文本。全部十个格式现有受限 Draft 解析，未知仍拒绝；仍不可激活 HTTP import，必须完整审查流式、归档与事务处理。
+
 ## C 代码和依赖放置
 
 - 项目自有业务逻辑放在 `backend/c/src/services/`，公开模块接口放在 `backend/c/include/videoroll/`。
 - libpq、OpenSSL、libcurl、JSON 解析、存储和网络适配继续放在 `src/infra/{db,crypto,json,net,storage}/`；HTTP 与 libwebsockets 只留在 `src/http/`。
-- 当前构建声明系统依赖：PostgreSQL/libpq、libcurl、OpenSSL Crypto、libwebsockets、ICU4C 和 pthreads；JSON 使用已固定版本及许可证的 `backend/c/third_party/yyjson/`。
+- 当前构建声明系统依赖：PostgreSQL/libpq、libcurl、OpenSSL Crypto、libwebsockets、ICU4C、Expat（libexpat1-dev）和 pthreads；JSON 使用已固定版本及许可证的 `backend/c/third_party/yyjson/`。
 - 其余上游代码不复制进 `src/`。yt-dlp、FFmpeg/ffprobe、SAU、YouDub、ffplayout 和 ASR/Embedding 模型按既有进程或服务协议接入；C 负责调用、数据校验、持久化和兼容边界。
 - 复用既有 PostgreSQL schema 和配置名，不在服务启动时自动执行迁移。Rust 与 C 不得同时消费同一持久队列。
 

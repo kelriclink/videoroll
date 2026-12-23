@@ -5,7 +5,8 @@
 
 #define VR_DICTIONARY_CORE_FILE_MAX (2U*1024U*1024U)
 #define VR_DICTIONARY_CORE_DRAFT_MAX 16384U
-/* Inactive bounded pure parser. CEDICT/cc-cedict, JSONL/wiktextract, CSV/ECDICT and TSV/tab.
+/* Inactive bounded pure parser. CEDICT/cc-cedict, JSONL/wiktextract, CSV/ECDICT,
+ * TSV/tab and TMX/TBX (no DTD/entity definitions).
  * No file/network/DB, unsupported format fails closed. Returns owned JSON
  * array of original Draft fields, not a completed import or durable receipt. */
 bool vr_dictionary_import_parse_core(const char *format,const unsigned char *bytes,size_t length,

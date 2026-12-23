@@ -167,7 +167,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK)
         target_compile_definitions(vr_services PRIVATE VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK=1)
     endif()
-    target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC m)
+    target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC PkgConfig::EXPAT m)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )

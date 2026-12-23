@@ -17,7 +17,7 @@ def source():
     compact=t[t.index("pub fn compact"):t.index("fn parse_cedict")]
     base=""
     nonempty=""
-    parsers=t[t.index("fn parse_cedict"):t.index("fn xml_lang")]
+    parsers=t[t.index("fn parse_cedict"):t.index("pub fn parse(")]
     return """
 use serde_json::{Value,json};
 use std::{collections::HashMap,fs::File,io::{BufRead,BufReader},path::Path,sync::Mutex};
@@ -36,6 +36,7 @@ fn main(){
     let r=if args[1]=="cedict"||args[1]=="cc-cedict"{parse_cedict(path,&defaults,&tx)}
           else if args[1]=="csv"||args[1]=="ecdict"{parse_delimited(path,b',',&defaults,&tx)}
           else if args[1]=="tsv"||args[1]=="tab"{parse_delimited(path,b'\\t',&defaults,&tx)}
+          else if args[1]=="tmx"||args[1]=="tbx"{parse_xml(path,&args[1],&defaults,&tx)}
           else{parse_jsonl(path,&defaults,&tx)};
     if let Err(err)=r{println!("ERR:{err}");return}
     let rows=tx.0.into_inner().unwrap().into_iter().map(|v|v.unwrap()).collect::<Vec<_>>();
@@ -133,12 +134,56 @@ def main():
             symbols=[b"a",b"b",b" ",b'"',delim.encode(),b"\n",b"\r",b"\xff",b"\x00",b"\xef\xbb\xbf"]
             raw=b"".join(rng.choice(symbols) for _ in range(rng.randrange(1,100)))
             case(mode,raw)
+    for mode in ("tmx","tbx"):
+        concept,group,term=("tu","tuv","seg") if mode=="tmx" else ("conceptEntry","langSet","term")
+        def group_xml(lang,*texts,ns="",tag=group):
+            return f'<{ns}{tag} xml:lang="{lang}">'+''.join(f'<{ns}{term}>{t}</{ns}{term}>' for t in texts)+f'</{ns}{tag}>'
+        def concept_xml(*groups,ns="",tag=concept):
+            return f'<{ns}{tag}>'+''.join(groups)+f'</{ns}{tag}>'
+        for defaults in [("en","zh","pcb"),("","",""),(" en "," zh "," d "),("zh","en",""),("en","en","")]:
+            case(mode,'<root>'+concept_xml(group_xml("en"," a  <b>word</b> here","alias"),group_xml("zh","电路","走线"),
+                                          group_xml("en","A  WORD HERE","other"),group_xml("zh","第二","第二","第 三"))+'</root>',*defaults)
+            case(mode,'<root>'+concept_xml(group_xml("fr","empty"),group_xml("en","a"),group_xml("zh","b"))+'</root>',*defaults)
+        texts=["abc", "a&amp;b", "a<![CDATA[x]]>b", "a<!-- comment -->b",
+               "a<?pi value?>b", "a<b/>b", "a<b>c</b>d", "a&#x20;b",
+               "a\r\nb", "a&#13;b", " a\u3000b ", "a&amp;<![CDATA[&]]>b",
+               "&#x1F980;"*241, "a&#x85;b", "a<![CDATA[]]>b"]
+        for t in texts:
+            case(mode,'<root>'+concept_xml(group_xml("en",t),group_xml("zh","x"))+'</root>')
+        case(mode,'<root xmlns:n="urn:n" xmlns:l="urn:lang">'+
+             f'<n:{concept.upper()}><n:{group.upper()} l:lang="en"><n:{term.upper()}>A</n:{term.upper()}></n:{group.upper()}>'
+             f'<n:{group.upper()} xml:lang="zh"><n:{term.upper()}>B</n:{term.upper()}></n:{group.upper()}></n:{concept.upper()}></root>')
+        case(mode,'<root xmlns:n="urn:n">'+
+             f'<{concept}><{group} n:lang="zh" lang="en"><{term}>B</{term}></{group}>'
+             f'<{group} lang="en" n:lang="zh"><{term}>A</{term}></{group}></{concept}></root>')
+        case(mode,'<root>'+concept_xml(group_xml("en"," ","x","y"),group_xml("zh"," ","a","b"))+'</root>')
+        case(mode,'<root>'+concept_xml(group_xml("en","x"),group_xml("zh",*map(str,range(30))))+'</root>')
+        case(mode,'<root>'+concept_xml(group_xml("en",*[str(i) for i in range(30)]),group_xml("zh","x"))+'</root>')
+        case(mode,'<root>'+concept_xml(group_xml("en","a"),group_xml("zh","b"),
+                         concept_xml(group_xml("en","nested"),group_xml("zh","inner")))+'</root>')
+        case(mode,'<root>'+concept_xml(group_xml("en",f'a<{term}>b</{term}>c'),group_xml("zh","z"))+'</root>')
+        case(mode,'\ufeff<?xml version="1.0" encoding="UTF-8"?>'+concept_xml(group_xml("en","x"),group_xml("zh","y")))
+        case(mode,'<?xml version="1.0" encoding="ISO-8859-1"?>'+concept_xml(group_xml("en","é"),group_xml("zh","中文")))
+        case(mode,'<root><!-- <!DOCTYPE not-a-dtd> -->'+concept_xml(group_xml("en","x"),group_xml("zh","y"))+'</root>')
+        if mode=="tbx":
+            case(mode,'<root>'+concept_xml(group_xml("en","a"),group_xml("zh","b"),tag="termEntry")+'</root>')
+        for raw in [b"",b"<root>",b"<a/><b/>",b"<a>&unknown;</a>",b"<a>&#0;</a>",
+                    b'<a x="1" x="2"/>',b"<n:a/>",b"<a>\xff</a>",b"<a>\0</a>",b"<a><!--bad--x--></a>"]:
+            case(mode,raw)
+        rng=random.Random(123)
+        for _ in range(40):
+            groups=[group_xml(rng.choice(["en","zh","fr"," en ",""]),
+                 *rng.choices(texts[:13],k=rng.randrange(0,5))) for _ in range(rng.randrange(0,10))]
+            # Inner group descendants intentionally remain visible to outer group.
+            if rng.randrange(2):
+                groups.append(group_xml("en",group_xml("zh","inner")+"outer"))
+            case(mode,'<root>'+concept_xml(*groups)+'</root>',rng.choice(["","en","zh"]),rng.choice(["","en","zh"]),"d")
     with tempfile.TemporaryDirectory(prefix="vr-dict-parse-oracle-") as tmp:
         p=pathlib.Path(tmp);(p/"src").mkdir()
         (p/"src/main.rs").write_text(source())
         (p/"Cargo.toml").write_text('[package]\nname="dictionary-parse-source-oracle"\nversion="0.0.0"\n'
                                     'edition="2021"\n[dependencies]\nserde={version="=1.0.229",features=["derive"]}\n'
-                                    'serde_json="=1.0.154"\ncsv="=1.4.0"\n')
+                                    'serde_json="=1.0.154"\ncsv="=1.4.0"\nroxmltree="=0.20.0"\n')
         env=dict(os.environ,CARGO_NET_OFFLINE="true",CARGO_BUILD_JOBS="1",CARGO_TARGET_DIR=str(p/"target"))
         subprocess.run(["cargo","build","--offline","--jobs","1","--quiet"],cwd=p,env=env,check=True,timeout=180)
         oracle=p/"target/debug/dictionary-parse-source-oracle";fixture=p/"fixture.dat"
@@ -147,17 +192,34 @@ def main():
             args=[mode,source_lang,target_lang,domain]
             expected=subprocess.check_output([str(oracle),*args,str(fixture)],text=True,timeout=5)
             actual=subprocess.check_output([str(C),*args],input=raw,timeout=5).decode()
-            if expected.startswith("ERR:"):assert actual==expected,(i,args,raw[:100],expected,actual)
+            if expected.startswith("ERR:"):
+                if mode in ("tmx","tbx"):assert actual.startswith("ERR:"),(i,args,raw[:100],expected,actual)
+                else:assert actual==expected,(i,args,raw[:100],expected,actual)
             else:assert json.loads(actual)==json.loads(expected),(i,args,raw[:100],expected[:400],actual[:400])
-        for mode in ("tmx","tbx","unknown"):
+        for mode in ("unknown",):
             result=subprocess.check_output([str(C),mode,"en","zh",""],input=b"term,translation\nx,y\n").decode()
             assert result=="ERR:unsupported bounded dictionary parser format\n",result
         result=subprocess.check_output([str(C),"jsonl","en","zh",""],input=b" "* (2*1024*1024+1)).decode()
         assert result=="ERR:dictionary parser exceeds input budget or invalid defaults\n"
         result=subprocess.check_output([str(C),"csv","en","zh",""],input=b"x,"*4096+b"x").decode()
         assert result=="ERR:dictionary parser exceeds column budget\n",result
+        for mode in ("tmx","tbx"):
+            for dtd in [b'<!DOCTYPE a><a/>',b'<!DOCTYPE a [<!ENTITY x "secret">]><a>&x;</a>',
+                        b'<!DOCTYPE a SYSTEM "file:///nonexistent-vr-test"><a/>',
+                        b'<!DOCTYPE a [<!ENTITY x SYSTEM "file:///nonexistent-vr-test">]><a>&x;</a>',
+                        b'<!DOCTYPE a [<!ENTITY % p SYSTEM "file:///nonexistent-vr-test">%p;]><a/>']:
+                result=subprocess.check_output([str(C),mode,"en","zh",""],input=dtd).decode()
+                assert result=="ERR:dictionary XML DTD is forbidden\n",result
+            result=subprocess.check_output([str(C),mode,"en","zh",""],input=b"<a>"*129+b"</a>"*129).decode()
+            assert result=="ERR:dictionary XML exceeds depth or event budget\n",result
+            result=subprocess.check_output([str(C),mode,"en","zh",""],input=b"<a>"+b"<b/>"*65536+b"</a>").decode()
+            assert result=="ERR:dictionary XML exceeds depth or event budget\n",result
+            c,g,t=(b"tu",b"tuv",b"seg") if mode=="tmx" else (b"conceptEntry",b"langSet",b"term")
+            raw=b"<"+c+b">"+(b"<"+g+b' lang="en">')*100+b"<"+t+b">"+b"x"*210000+b"</"+t+b">"+(b"</"+g+b">")*100+b"</"+c+b">"
+            result=subprocess.check_output([str(C),mode,"en","zh",""],input=raw,timeout=5).decode()
+            assert result=="ERR:dictionary XML exceeds traversal budget\n",result
         # Bounded builder rejects rather than silently truncating accepted rows.
         result=subprocess.check_output([str(C),"cedict","en","zh",""],input=b"a b [p] /x/\n"*20000).decode()
         assert result.startswith("ERR:dictionary parser "),result[:100]
-    print(f"PASS {len(cases)} actual extracted Rust/C CEDICT/JSONL/CSV/TSV draft cases; unsupported format and resource guards")
+    print(f"PASS {len(cases)} actual extracted Rust/C CEDICT/JSONL/CSV/TSV/TMX/TBX draft cases; unsupported format and resource guards")
 if __name__=="__main__":main()
