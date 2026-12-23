@@ -2335,6 +2335,22 @@ int vr_worker_wire(vr_db_pool *db, const char *action, const char *id, const cha
     if (!poll &&
         (!body || !vr_json_parse(body, length, 2097152, &d, &error) || !vr_json_root_is_object(d)))
         goto done;
+    /* Serde's derived ExecutionComplete/ExecutionFail rejects repeated
+     * known top-level fields before handler authentication. yyjson's
+     * object lookup chooses one value, so reject ambiguities before using
+     * any fence or callback fields. Unknown fields and nested Value data
+     * retain their previous behavior. Each count is a single linear scan. */
+    if (!strcmp(action, "complete")) {
+        if (vr_json_object_key_count(d, "fence_token") > 1U ||
+            vr_json_object_key_count(d, "output_asset_id") > 1U ||
+            vr_json_object_key_count(d, "output") > 1U)
+            goto done;
+    } else if (!strcmp(action, "fail")) {
+        if (vr_json_object_key_count(d, "fence_token") > 1U ||
+            vr_json_object_key_count(d, "error") > 1U ||
+            vr_json_object_key_count(d, "retryable") > 1U)
+            goto done;
+    }
     if (local)
         token = "";
     else if (enroll) {

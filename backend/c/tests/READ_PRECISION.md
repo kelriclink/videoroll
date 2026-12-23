@@ -790,3 +790,37 @@ later field never mutated execution/receipt; first invalid/empty then
 JSON denied, valid JSON first plus later textual invalid/empty/JSON
 accepted exact original semantics. Original 244 MIME regression, Debug
 C17 build, download progress unit and route audit also passed.
+
+## Worker complete/fail duplicate known struct-field admission
+
+Original `ExecutionComplete` derives Deserialize for `fence_token`,
+`output_asset_id`, `output`; `ExecutionFail` for `fence_token`, `error`,
+`retryable`. Axum `Json` invokes serde derived struct deserializer before
+handler bearer authorization; repeated known keys reject with 422 and
+source position. Unknown keys are ignored and `output: Value` remains
+arbitrary nested data. Actual raw before fix with correct first fence
+and conflicting repeated fence produced Rust422 unchanged vs C200
+clearing an owned stopped lease / committing noop completion receipt.
+The wire function now checks only its exact three known decoded root
+keys per callback after initial yyjson parse, before bearer dispatch,
+using existing `vr_json_object_key_count` (each count is a single linear
+scan; not O(n²) indexed traversal). No global duplicate policy, no
+unknown/nested duplicate rejection, no extra parse, no changes to
+fence/checksum/receipt SQL or body/type/size validation.
+
+Intentional diagnostic difference: reject 422 with existing generic C
+JSON detail rather than fabricate Serde exact text/line/column. Rust raw
+malformed JSON400 vs generic C422 and missing/type field ordering remain
+separate, not advertised as full wire parity. MIME/Path admission still
+precedes duplicate checks. Actual `worker_body_duplicate_differential.py`
+152 paired checks passed (both callbacks/aliases): every known field
+conflicting forward/reverse/equal duplicates, escaped decoded key, tail
+after 3000 ignored keys; valid owner/wrong owner/no bearer all422 and full
+execution/job/workflow/task/events/assets/ledger snapshot unchanged.
+Unknown repeated top-level and nested known-looking keys still successful
+for authorized requests; nested output Value duplicate itself allowed.
+Malformed JSON, bad MIME and bad UUID remain rejected without mutation.
+Debug build passed; same final binary also passed 44 raw MIME-header and
+244 MIME classifier/mutation regressions, unit and contract audit. No
+production/route counts changes; actual source position precision not
+claimed.
