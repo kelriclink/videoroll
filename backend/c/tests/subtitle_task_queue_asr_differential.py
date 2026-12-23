@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.request import Request, urlopen
 import source_recovery_differential as fixture
 import subtitle_dictionary_differential as read
 import subtitle_task_queue_differential as queue
@@ -106,6 +107,47 @@ def main():
                 mock.payload=('{"ok":false,"ok":true,"result":{"backends":[{"admission_waits":[{"job_id":"wrong","job_id":"'+jid+'"}]}]}}').encode()
                 data=pair();target=next(row for row in data["tasks"] if row["native_job_id"]==jid)
                 assert target["gpu_admission_wait_ms"] is None
+                # Original serde_json accepts at most 127 nested containers,
+                # including ignored values. Test the exact boundary and much
+                # deeper malicious frames, not just a parser rejection.
+                begin=('{"ok":true,"result":{"backends":[{"admission_waits":[{"job_id":"'+jid+'","wait_ms":').encode()
+                end=b'}]}]}}'
+                def deep(n):return b"["*n+b"7"+b"]"*n
+                mock.payload=begin+deep(121)+end
+                data=pair();target=next(row for row in data["tasks"] if row["native_job_id"]==jid)
+                assert "gpu_admission_wait_ms" in target
+                for n in (122,6000):
+                    mock.payload=begin+deep(n)+end
+                    data=pair()
+                    assert all("gpu_admission_wait_ms" not in row for row in data["tasks"])
+                    for i in range(4):async_test.health(instances[i][2])
+                # Root object is depth 1; ignored 126 levels is legal, 127 is not.
+                for n in (126,127,6000):
+                    mock.payload=b'{"ignored":'+deep(n)+b','+begin[1:]+b'42'+end
+                    data=pair();target=next(row for row in data["tasks"] if row["native_job_id"]==jid)
+                    assert ("gpu_admission_wait_ms" in target)==(n==126),(n,target)
+                    for i in range(4):async_test.health(instances[i][2])
+                quoted="["*600+"{"+'\\'+'"'+"]"*600
+                mock.payload=begin+json.dumps(quoted).encode()+end
+                data=pair();target=next(row for row in data["tasks"] if row["native_job_id"]==jid)
+                assert target["gpu_admission_wait_ms"]==quoted
+                # Check raw output for no duplicate keys, not just parsed
+                # equality (Python JSON loading would silently keep last).
+                mock.payload=begin+br'{"x":{"old":true},"\u0078":[{"a":1,"a":2}],"\u0000a":1,"\u0000a":3}' +end
+                data=pair();target=next(row for row in data["tasks"] if row["native_job_id"]==jid)
+                assert target["gpu_admission_wait_ms"]=={"x":[{"a":2}],"\x00a":3}
+                def no_duplicates(pairs):
+                    result={}
+                    for k,v in pairs:
+                        assert k not in result,("duplicate emitted key",k)
+                        result[k]=v
+                    return result
+                for i in range(4):
+                    prefix,h=("/api/v1",read.API) if i%2==0 else ("",read.HEADER)
+                    with urlopen(Request(f"http://127.0.0.1:{instances[i][2]}{prefix}{queue.P}",headers=h),timeout=7) as reply:
+                        result=json.loads(reply.read(),object_pairs_hook=no_duplicates)
+                    target=next(row for row in result["tasks"] if row["native_job_id"]==jid)
+                    assert target["gpu_admission_wait_ms"]=={"x":[{"a":2}],"\x00a":3}
                 for payload in (b"{oops",b'{"ok":false}',b'{"ok":true,"result":{"backends":null}}',b'[]'):
                     mock.payload=payload
                     data=pair()

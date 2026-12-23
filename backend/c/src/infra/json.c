@@ -699,6 +699,61 @@ bool vr_json_object_array_object_set_i64(vr_json_document *document,
     return true;
 }
 
+/* serde_json::Value keeps the last duplicate key. Sort references rather
+ * than repeatedly scanning a large object's growing mutable key list.
+ * Handle embedded NUL using exact decoded key lengths. The only caller
+ * applies its whole-frame 127-container admission before JSON parsing. */
+typedef struct {const yyjson_val *key;size_t order;} vr_json_copy_entry;
+static int vr_json_copy_key_cmp(const yyjson_val *a,const yyjson_val *b) {
+    size_t an=yyjson_get_len(a),bn=yyjson_get_len(b),n=an<bn?an:bn;
+    int cmp=memcmp(yyjson_get_str(a),yyjson_get_str(b),n);
+    return cmp?cmp:an<bn?-1:an>bn?1:0;
+}
+static int vr_json_copy_entry_cmp(const void *a,const void *b) {
+    const vr_json_copy_entry *x=a,*y=b;
+    int cmp=vr_json_copy_key_cmp(x->key,y->key);
+    return cmp?cmp:x->order<y->order?-1:x->order>y->order?1:0;
+}
+static yyjson_mut_val *vr_json_copy_last(yyjson_mut_doc *dst,const yyjson_val *node,unsigned depth) {
+    if (!node) return yyjson_mut_null(dst);
+    if (!yyjson_is_arr(node) && !yyjson_is_obj(node)) return yyjson_val_mut_copy(dst,node);
+    if(depth>=127U) return NULL;
+    if (yyjson_is_arr(node)) {
+        yyjson_mut_val *out=yyjson_mut_arr(dst);
+        if (!out) return NULL;
+        yyjson_arr_iter it;
+        if(!yyjson_arr_iter_init(node,&it)) return NULL;
+        yyjson_val *item;
+        while((item=yyjson_arr_iter_next(&it))!=NULL) {
+            yyjson_mut_val *value=vr_json_copy_last(dst,item,depth+1U);
+            if(!value || !yyjson_mut_arr_append(out,value)) return NULL;
+        }
+        return out;
+    }
+    yyjson_mut_val *out=yyjson_mut_obj(dst);
+    if(!out) return NULL;
+    size_t count=yyjson_obj_size(node);
+    if(!count) return out;
+    if(count>SIZE_MAX/sizeof(vr_json_copy_entry)) return NULL;
+    vr_json_copy_entry *entries=malloc(count*sizeof(*entries));
+    if(!entries) return NULL;
+    yyjson_obj_iter it;
+    if(!yyjson_obj_iter_init(node,&it)) {free(entries);return NULL;}
+    yyjson_val *key;
+    size_t i=0;
+    while((key=yyjson_obj_iter_next(&it))!=NULL) {
+        entries[i]=(vr_json_copy_entry){.key=key,.order=i};++i;
+    }
+    qsort(entries,count,sizeof(*entries),vr_json_copy_entry_cmp);
+    for(i=0;i<count;i++) {
+        if(i+1U<count && vr_json_copy_key_cmp(entries[i].key,entries[i+1U].key)==0) continue;
+        key=(yyjson_val *)entries[i].key;
+        yyjson_mut_val *name=yyjson_mut_strncpy(dst,yyjson_get_str(key),yyjson_get_len(key));
+        yyjson_mut_val *value=vr_json_copy_last(dst,yyjson_obj_iter_get_val(key),depth+1U);
+        if(!name || !value || !yyjson_mut_obj_add(out,name,value)) {free(entries);return NULL;}
+    }
+    free(entries);return out;
+}
 bool vr_json_object_array_object_copy_value(vr_json_document *document,
                                            const char *array_key,size_t index,const char *key,
                                            const vr_json_document *source,vr_json_value value,vr_error *error) {
@@ -706,8 +761,7 @@ bool vr_json_object_array_object_copy_value(vr_json_document *document,
     yyjson_mut_val *object=key?object_array_item(document,array_key,index,error):NULL;
     if (!object || (value && !node)) return false;
     yyjson_mut_val *name=yyjson_mut_strcpy(document->mutable_document,key);
-    yyjson_mut_val *copy=node?yyjson_val_mut_copy(document->mutable_document,node):
-                             yyjson_mut_null(document->mutable_document);
+    yyjson_mut_val *copy=vr_json_copy_last(document->mutable_document,node,0U);
     if (!name || !copy || !yyjson_mut_obj_put(object,name,copy)) {
         vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to copy JSON array object field");
         return false;

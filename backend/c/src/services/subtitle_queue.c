@@ -271,6 +271,29 @@ static bool asr_status_io(int fd,void *data,size_t len,bool send_bytes,int64_t d
     }
     return true;
 }
+/* serde_json::Deserializer starts with remaining_depth=128 and rejects
+ * the container that decrements it to zero. Enforce the same 127 limit
+ * before yyjson parse, even in ignored fields. Quotes and escapes matter;
+ * full syntax/UTF-8 validation remains with the parser. */
+static bool asr_json_depth_ok(const char *body,size_t bytes) {
+    unsigned depth=0;
+    bool quoted=false,escaped=false;
+    for(size_t i=0;i<bytes;i++) {
+        unsigned char c=(unsigned char)body[i];
+        if(quoted) {
+            if(escaped) escaped=false;
+            else if(c=='\\') escaped=true;
+            else if(c=='"') quoted=false;
+        } else if(c=='"') quoted=true;
+        else if(c=='{' || c=='[') {
+            if(++depth>127U) return false;
+        } else if(c=='}' || c==']') {
+            if(!depth) return false;
+            --depth;
+        }
+    }
+    return depth==0U && !quoted;
+}
 static vr_json_document *asr_status_fetch(const char *root,const atomic_bool *cancel) {
     struct sockaddr_un addr={.sun_family=AF_UNIX};
     if (!root || !*root || (cancel && atomic_load(cancel))) return NULL;
@@ -299,7 +322,8 @@ static vr_json_document *asr_status_fetch(const char *root,const atomic_bool *ca
     uint32_t bytes=((uint32_t)header[0]<<24)|((uint32_t)header[1]<<16)|((uint32_t)header[2]<<8)|header[3];
     if (!bytes || bytes>ASR_STATUS_MAX) goto done;
     body=malloc(bytes);
-    if (!body || !asr_status_io(fd,body,bytes,false,deadline,cancel)) goto done;
+    if (!body || !asr_status_io(fd,body,bytes,false,deadline,cancel) ||
+        !asr_json_depth_ok(body,bytes)) goto done;
     vr_error ignored;
     (void)vr_json_parse(body,bytes,ASR_STATUS_MAX,&doc,&ignored);
 done:
@@ -365,7 +389,9 @@ static bool asr_collect_backend(const vr_json_document *doc,vr_json_value backen
 }
 static bool asr_overlay(const char *root,const atomic_bool *cancel,char **queue,vr_error *error) {
     vr_json_document *projection=NULL,*status=NULL;
-    bool ok=vr_json_parse(*queue,strlen(*queue),QUEUE_JSON_MAX,&projection,error);
+    const size_t queue_bytes=strlen(*queue);
+    if (!asr_json_depth_ok(*queue,queue_bytes)) return true; /* no unsafe mutable copy */
+    bool ok=vr_json_parse(*queue,queue_bytes,QUEUE_JSON_MAX,&projection,error);
     if (!ok) return false;
     vr_json_value tasks=vr_json_object_get_value(projection,vr_json_root_value(projection),"tasks");
     size_t count=vr_json_value_size(projection,tasks);
