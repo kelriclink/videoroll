@@ -24,6 +24,14 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：字幕数字语义与质量 issue 分类（纯核心）
+
+- 完整对照 Rust `media/translation_quality.rs::{norm,canonical,numbers,missing_numbers,issues,blocking}`、`translation_context.rs::{clean,take,norm,quality}`、glossary constraint generation/保护与 `asr.rs` quality→repair→blocking→checkpoint caller。原 `semantic_numbers`、`hard_vs_preferred` tests 保持数值告警非阻塞，hard term/空译文为 error，preferred/adjacent duplicate 为 warning；本单元不生成/变更 glossary 或执行 repair。
+- `translation_quality.c` 按 [ICU NFKC](https://unicode-org.github.io/icu-docs/apidoc/released/icu4c/unorm2_8h.html) 与 [u_strToLower](https://unicode-org.github.io/icu-docs/apidoc/released/icu4c/ustring_8h.html) 实现 NFKC 后逐 scalar root lowercase（非 context-sensitive whole-string），Unicode 空白折叠，context norm 的 ß→ss、final sigma→sigma 与 4000 字截断。十进制文本运算保留 ± 符号、分组/小数分隔、英文 scale、万/亿/兆、identifier hyphen，按原 sorted difference 仅 12 个 numeric warnings，不用浮点。
+- 纯 quality issues 顺序对照：每行 numeric mismatch 与相邻不同原文/同译文重复告警、全部 empty translation errors、按传入 constraints 顺序 hard/preferred term 缺失；原 1-based idx（0 饱和为首条）及 Value source_span 保留；blocking 仅 severity=error 且非 number_mismatch。防御限额：每行 64KiB、1024 行、整批/归一化字节 cap、160 constraints 及每项 1024 scope IDs/240 字术语，越界拒绝不返回部分结果。
+- `translation_quality_core_differential.py` 从实际 Rust 源提取以上纯函数，以锁定 serde_json 1.0.154/unicode-normalization 0.1.26 缓存编译临时 offline -j1 oracle；与 C 321 个实际 Rust 函数输入对照（原 test fixtures、随机数值/异常数字、Unicode/全角/ß/İ/Σ、NUL、adjacent duplicate、hard/preferred/empty/issue blocking）。额外 resource guards 通过，Debug 构建无新增 warning。**Unicode 版本限制**：Link ICU 76.1 与 Rust normalization crate Unicode 18.0 data 不同，新分配字符/极端 Unicode 未验证，不标完整字符集 parity。
+- 路由清单无变化；不启用 model、worker、DB、文件写或 glossary/memory mutation。后续仍需原 glossary validate/constraints/protect、grounded context merge 及实际字幕质量/lease 端到端验收。
+
 ### 本次迁移记录：字幕子批次上下文投影与 checkpoint 恢复 admission（纯核心）
 
 - 对照原 Rust `media/asr.rs::{sub_batch_context,PartialTranslation,TranslationCheckpoint,translate_batch_adaptive,atomic_write,fingerprint,selective_lease}` 及最终 checkpoint caller (revision 8/9、provider/scene/source/context/RAG/model 参数 identity)，`translation_context.rs::batch_context/merge_context/fit_batch_context`、质量 glossary fence 和原 `translation_partial_preserves_good_rows_and_rebases_constraints`、`translation_recovery_real_postgres_http`。读完原 Task→Workflow→Job 事务锁、lease clock recheck 和临时文件原子替换；本单元明确不写文件/DB、不生成 identity。
