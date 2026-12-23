@@ -249,7 +249,7 @@ done:
     return status;
 }
 
-/* POST only; normalize a synthetic/new configuration without connecting to
+/* Config only; normalize a synthetic/new configuration without connecting to
  * the provider. Existing catalog entries (including Fernet) are opaque. */
 static bool contains_chars(const char *s,size_t n,size_t limit){
     if(!s||n>INT32_MAX)return false;
@@ -366,7 +366,7 @@ static bool random_id(char out[37]){
     size_t pos=0;for(size_t i=0;i<16;i++){if(i==4||i==6||i==8||i==10)out[pos++]='-';out[pos++]=digits[b[i]>>4U];out[pos++]=digits[b[i]&15U];}
     out[pos]=0;return true;
 }
-static yyjson_mut_val *normalize_new(yyjson_mut_doc *d,yyjson_val *payload,const char *id,const char **detail){
+static yyjson_mut_val *normalize_provider(yyjson_mut_doc *d,yyjson_val *payload,const char *id,yyjson_val *previous,const char **detail){
     if(!yyjson_is_obj(payload)){invalid(detail,"provider must be a JSON object");return NULL;}
     yyjson_val *v=yyjson_obj_get(payload,"name");const char *name=yyjson_get_str(v);size_t nn=yyjson_get_len(v);
     if(!name){invalid(detail,"missing name");return NULL;}
@@ -390,7 +390,10 @@ static yyjson_mut_val *normalize_new(yyjson_mut_doc *d,yyjson_val *payload,const
         if(!trim_text(&key,&kn))goto done;
     }
     yyjson_mut_val *obj=yyjson_mut_obj(d);if(!obj)goto done;
-    if(kn){
+    if(!v||yyjson_is_null(v)){
+        size_t prev_n;const char *prev=vtext(previous,"api_key_enc","",&prev_n);
+        if(!add_string(d,obj,"api_key_enc",prev,prev_n))goto done;
+    }else if(kn){
         const size_t prefix=sizeof("dbplain:v1:")-1U;char *encoded=malloc(prefix+kn+1U);if(!encoded)goto done;
         memcpy(encoded,"dbplain:v1:",prefix);memcpy(encoded+prefix,key,kn);encoded[prefix+kn]=0;
         bool ok=add_string(d,obj,"api_key_enc",encoded,prefix+kn);vr_secret_compat_free(encoded,prefix+kn);
@@ -424,7 +427,7 @@ static yyjson_doc *parse_request(const char *body,size_t length,vr_error *e){
     if(vr_json_parse(body,length,CATALOG_MAX,&in,e)&&vr_json_write_canonical(in,CATALOG_MAX,&text,&n,e))result=yyjson_read(text,n,0);
     vr_json_document_free(in);vr_secret_compat_free(text,n);return result;
 }
-int vr_subtitle_provider_create(vr_db_pool *db,const char *body,size_t length,char **response,const char **detail,vr_error *e){
+static int provider_save(vr_db_pool *db,const char *requested_id,const char *body,size_t length,char **response,const char **detail,vr_error *e){
     *response=NULL;*detail=NULL;int code=500;
     yyjson_doc *input=parse_request(body,length,e),*old=NULL,*profile=NULL,*combined=NULL;
     yyjson_mut_doc *d=NULL;vr_db_transaction *tx=NULL;vr_db_result *res=NULL;
@@ -433,7 +436,11 @@ int vr_subtitle_provider_create(vr_db_pool *db,const char *body,size_t length,ch
     if(!input){code=400;*detail="invalid JSON body";goto done;}
     const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_PROVIDER_WRITES");
     if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){code=409;*detail="conflict: V1 translation provider writes are not enabled";goto done;}
-    if(!random_id(id))goto done;
+    const char *target_id=requested_id;
+    if(requested_id){
+        if(!strcmp(requested_id,"legacy")||!strcmp(requested_id,"index_translate")){code=422;*detail="built-in providers require translation settings";goto done;}
+        if(!*requested_id||strlen(requested_id)>128U){code=422;*detail="invalid provider ID";goto done;}
+    }else{if(!random_id(id))goto done;target_id=id;}
     if(!vr_db_transaction_begin(db,&tx,e)||!vr_db_transaction_query(tx,
        "SELECT set_config('lock_timeout','250ms',true),set_config('statement_timeout','1s',true)",0,NULL,&res,e))goto done;
     vr_db_result_free(res);res=NULL;
@@ -450,12 +457,14 @@ int vr_subtitle_provider_create(vr_db_pool *db,const char *body,size_t length,ch
     if(yyjson_arr_size(rows)>200){code=422;*detail="too many stored providers";goto done;}
     d=yyjson_mut_doc_new(NULL);if(!d)goto done;
     yyjson_mut_val *obj=yyjson_mut_obj(d),*array=yyjson_mut_arr(d);if(!obj||!array)goto done;
-    yyjson_mut_val *item=normalize_new(d,yyjson_doc_get_root(input),id,detail);
+    yyjson_val *previous=NULL,*candidate;size_t at,total;
+    yyjson_arr_foreach(rows,at,total,candidate)if(eqv(yyjson_obj_get(candidate,"id"),target_id)){previous=candidate;break;}
+    yyjson_mut_val *item=normalize_provider(d,yyjson_doc_get_root(input),target_id,previous,detail);
     if(!item){if(*detail)code=422;goto done;}
     size_t i,n;yyjson_val *row;
     yyjson_arr_foreach(rows,i,n,row){
-        /* UUID collision branch matches Rust save's replacement semantics. */
-        if(eqv(yyjson_obj_get(row,"id"),id))continue;
+        /* Replace every identical ID, keep first previous secret. */
+        if(eqv(yyjson_obj_get(row,"id"),target_id))continue;
         yyjson_mut_val *copy=yyjson_val_mut_copy(d,row);if(!copy||!yyjson_mut_arr_append(array,copy))goto done;
     }
     if(!yyjson_mut_arr_append(array,item)||!yyjson_mut_obj_add_val(d,obj,"providers",array))goto done;
@@ -491,4 +500,118 @@ done:
     vr_json_document_free(new_public);vr_secret_compat_free(buffer,bytes);vr_secret_compat_free(new_text,new_length);free(output.data);
     if(!*detail)*detail="internal server error";
     return code;
+}
+
+int vr_subtitle_provider_create(vr_db_pool *db,const char *body,size_t length,char **response,const char **detail,vr_error *e){
+    return provider_save(db,NULL,body,length,response,detail,e);
+}
+
+/* The original built-in Index provider saves subtitle.translate, not the
+ * custom catalog. Preserve its independent lock/version and post-commit
+ * entire catalog validation, including errors from unrelated stored rows. */
+static bool set_value(yyjson_mut_doc *d,yyjson_mut_val *obj,const char *key,yyjson_mut_val *value){
+    yyjson_mut_val *k=yyjson_mut_strcpy(d,key);return k&&value&&yyjson_mut_obj_put(obj,k,value);
+}
+static bool index_positive(yyjson_val *v,int64_t fallback,int64_t min,int64_t max,const char *range_detail,int64_t *out,const char **detail){
+    int64_t number=fallback;
+    if(v&&!yyjson_is_null(v)){
+        if(!yyjson_is_sint(v)&&!(yyjson_is_uint(v)&&yyjson_get_uint(v)<=INT64_MAX))return invalid(detail,"integer configuration expected");
+        number=yyjson_get_sint(v);
+    }
+    if(number<min||number>max)return invalid(detail,range_detail);
+    *out=number;return true;
+}
+static int64_t index_old_int(yyjson_mut_val *obj,const char *key,int64_t fallback){
+    yyjson_mut_val *v=yyjson_mut_obj_get(obj,key);
+    return yyjson_mut_is_sint(v)||(yyjson_mut_is_uint(v)&&yyjson_mut_get_uint(v)<=INT64_MAX)?yyjson_mut_get_sint(v):fallback;
+}
+static size_t prefix_chars(const char *s,size_t n,size_t max){
+    int32_t i=0;size_t count=0;
+    while(i<(int32_t)n&&count<max){UChar32 cp;U8_NEXT((const uint8_t*)s,i,(int32_t)n,cp);if(cp<0)break;count++;}
+    return (size_t)i;
+}
+static bool index_text(yyjson_mut_doc *d,yyjson_mut_val *obj,yyjson_val *options,const char *key,const char *stored_key,const char *fallback,size_t max){
+    yyjson_val *v=yyjson_obj_get(options,key);const char *s=yyjson_get_str(v);size_t n=yyjson_get_len(v);
+    if(!s){yyjson_mut_val *old=yyjson_mut_obj_get(obj,stored_key);s=yyjson_mut_get_str(old);n=yyjson_mut_get_len(old);}
+    if(!s){s=fallback;n=strlen(fallback);}
+    return set_value(d,obj,stored_key,yyjson_mut_strncpy(d,s,prefix_chars(s,n,max)));
+}
+static bool patch_index(yyjson_mut_doc *d,yyjson_mut_val *obj,yyjson_val *body,yyjson_val *model,const char **detail){
+    int64_t timeout,tokens,batch,chars;
+    if(!index_positive(yyjson_obj_get(body,"timeout_seconds"),180,15,300,"index_timeout_seconds out of supported range",&timeout,detail))return false;
+    yyjson_val *t=yyjson_obj_get(model,"temperature");
+    yyjson_mut_val *temp=t&&!yyjson_is_null(t)?yyjson_val_mut_copy(d,t):yyjson_mut_obj_get(obj,"index_temperature");
+    if(!temp)temp=yyjson_mut_real(d,0.0);
+    else if(!t||yyjson_is_null(t))temp=yyjson_mut_val_mut_copy(d,temp);
+    if(!temp)return false;
+    if(!yyjson_mut_is_num(temp))return invalid(detail,"index_temperature invalid");
+    double num=yyjson_mut_get_num(temp);
+    if(!isfinite(num)||num<0||num>2)return invalid(detail,"index_temperature outside supported range");
+    if(!index_positive(yyjson_obj_get(model,"max_output_tokens"),index_old_int(obj,"index_max_tokens",4096),128,16384,
+                       "index_max_tokens out of supported range",&tokens,detail))return false;
+    yyjson_val *options=yyjson_obj_get(body,"options");
+    if(options&&!yyjson_is_null(options)&&!yyjson_is_obj(options))return invalid(detail,"index options must be an object");
+    if(!index_positive(yyjson_obj_get(options,"batch_size"),index_old_int(obj,"index_batch_size",12),1,30,
+        "index_batch_size out of supported range",&batch,detail)||
+       !index_positive(yyjson_obj_get(options,"context_chars"),index_old_int(obj,"index_context_chars",6000),4000,100000,
+        "index_context_chars out of supported range",&chars,detail))return false;
+    return set_value(d,obj,"index_temperature",temp)&&set_value(d,obj,"index_timeout_seconds",yyjson_mut_real(d,(double)timeout))&&
+        set_value(d,obj,"index_max_tokens",yyjson_mut_sint(d,tokens))&&set_value(d,obj,"index_batch_size",yyjson_mut_sint(d,batch))&&
+        set_value(d,obj,"index_context_chars",yyjson_mut_sint(d,chars))&&
+        index_text(d,obj,options,"domain","index_domain","视频字幕",90)&&index_text(d,obj,options,"glossary","index_glossary","",4000)&&
+        index_text(d,obj,options,"instruction","index_instruction","",2000);
+}
+static int update_index(vr_db_pool *db,const char *body,size_t length,char **response,const char **detail,vr_error *e){
+    *response=NULL;*detail=NULL;int code=500;
+    yyjson_doc *input=parse_request(body,length,e),*old=NULL,*model=NULL,*catalog=NULL;
+    yyjson_mut_doc *normalized=NULL,*d=NULL;vr_db_transaction *tx=NULL;vr_db_result *res=NULL;
+    char *buffer=NULL,*model_raw=NULL,*catalog_raw=NULL;size_t bytes=0,model_n=0;
+    if(!input){code=400;*detail="invalid JSON body";goto done;}
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_PROVIDER_WRITES");
+    if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){code=409;*detail="conflict: V1 translation provider writes are not enabled";goto done;}
+    yyjson_val *payload=yyjson_doc_get_root(input),*models=yyjson_obj_get(payload,"models");
+    if(!models){code=422;*detail="built-in provider requires exactly one model";goto done;}
+    normalized=yyjson_mut_doc_new(NULL);if(!normalized)goto done;
+    yyjson_mut_val *array=normalized_models(normalized,models,detail);
+    if(!array){if(*detail)code=422;goto done;}
+    if(yyjson_mut_arr_size(array)!=1U){code=422;*detail="built-in provider requires exactly one model";goto done;}
+    model_raw=yyjson_mut_val_write(yyjson_mut_arr_get_first(array),0,&model_n);
+    if(!model_raw)goto done;
+    model=yyjson_read(model_raw,model_n,0);if(!model)goto done;
+    if(!vr_db_transaction_begin(db,&tx,e)||!vr_db_transaction_query(tx,
+       "SELECT set_config('lock_timeout','250ms',true),set_config('statement_timeout','1s',true)",0,NULL,&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtext($1))",1,(const char *const[]){"subtitle.translate"},&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT value_json::text FROM app_settings WHERE key='subtitle.translate' FOR UPDATE",0,NULL,&res,e))goto done;
+    if(vr_db_result_rows(res)){
+        size_t n;const char *s=vr_db_result_value(res,0,0,&n);if(!s||n>CATALOG_MAX)goto done;old=yyjson_read(s,n,0);if(!old)goto done;
+    }
+    vr_db_result_free(res);res=NULL;
+    if(old&&yyjson_is_obj(yyjson_doc_get_root(old)))d=yyjson_doc_mut_copy(old,NULL);
+    else{d=yyjson_mut_doc_new(NULL);if(d)yyjson_mut_doc_set_root(d,yyjson_mut_obj(d));}
+    if(!d||!yyjson_mut_doc_get_root(d))goto done;
+    if(!patch_index(d,yyjson_mut_doc_get_root(d),payload,yyjson_doc_get_root(model),detail)){if(*detail)code=422;goto done;}
+    buffer=yyjson_mut_write(d,0,&bytes);if(!buffer||bytes>CATALOG_MAX)goto done;
+    if(!vr_db_transaction_query(tx,"INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.translate',$1::jsonb,1)"
+         " ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=now()",1,(const char *const[]){buffer},&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    bool committed=vr_db_transaction_commit(tx,e);tx=NULL;if(!committed)goto done;
+    int result=vr_subtitle_provider_catalog(db,&catalog_raw,detail,e);
+    if(result!=200){if(result==400){code=422;if(*detail&&!strncmp(*detail,"invalid input: ",15))*detail+=15;}goto done;}
+    catalog=yyjson_read(catalog_raw,strlen(catalog_raw),0);if(!catalog)goto done;
+    yyjson_val *item=yyjson_arr_get_first(yyjson_doc_get_root(catalog));
+    if(!eqv(yyjson_obj_get(item,"id"),"index_translate")){code=422;*detail="builtin translation provider projection unavailable";goto done;}
+    *response=yyjson_val_write(item,0,NULL);if(*response)code=200;
+done:
+    vr_db_result_free(res);if(tx)vr_db_transaction_rollback(tx);
+    yyjson_doc_free(input);yyjson_doc_free(old);yyjson_doc_free(model);yyjson_doc_free(catalog);yyjson_mut_doc_free(normalized);yyjson_mut_doc_free(d);
+    vr_secret_compat_free(buffer,bytes);free(model_raw);free(catalog_raw);
+    if(!*detail)*detail="internal server error";
+    return code;
+}
+int vr_subtitle_provider_update(vr_db_pool *db,const char *provider_id,const char *body,size_t length,char **response,const char **detail,vr_error *e){
+    if(!provider_id){*response=NULL;*detail="invalid provider ID";return 422;}
+    if(!strcmp(provider_id,"index_translate"))return update_index(db,body,length,response,detail,e);
+    return provider_save(db,provider_id,body,length,response,detail,e);
 }
