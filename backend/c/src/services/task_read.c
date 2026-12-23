@@ -881,7 +881,7 @@ vr_task_read_status vr_task_dubbing_jobs_json(vr_db_pool *database,
         " 'subtitle_srt_key',source_srt_key,'render_job_id',p2_execution_id,"
         " 'audio_key',p2_spec#>'{request,audio_key}','voice_key',p2_spec#>'{request,voice_key}',"
         " 'aligned_srt_key',p2_spec#>'{request,srt_key}'),'error_message',last_error,"
-        " 'created_at',created_at,'updated_at',updated_at) AS data,created_at,id,1 AS source_order"
+        " 'created_at'," VR_UTC_TIMESTAMP("created_at") ",'updated_at'," VR_UTC_TIMESTAMP("updated_at") ") AS data,created_at,id,1 AS source_order"
         " FROM source ORDER BY created_at DESC LIMIT $2::bigint),";
     static const char query_suffix[] =
         " historical_rows AS (SELECT jsonb_build_object('id',d.id,'task_id',d.task_id,"
@@ -982,19 +982,21 @@ vr_task_read_status vr_task_publish_jobs_json(vr_db_pool *database,
     static const char query_part_two[] =
         " 'account_id',NULL,'upload_progress',CASE WHEN result->'confirmed'='true'::jsonb"
         " AND jsonb_typeof(receipt_id)='string' AND octet_length(receipt_id#>>'{}') BETWEEN 6 AND 200"
-        " THEN 100 ELSE 0 END,'upload_active',job_state='running','started_at',started_at,"
-        " 'finished_at',finished_at,'error_message',last_error,'created_at',created_at,"
-        " 'updated_at',updated_at) AS data,created_at,id FROM v2_source),"
+        " THEN 100 ELSE 0 END,'upload_active',job_state='running','started_at'," VR_UTC_TIMESTAMP("started_at") ","
+        " 'finished_at'," VR_UTC_TIMESTAMP("finished_at") ",'error_message',last_error,'created_at'," VR_UTC_TIMESTAMP("created_at") ","
+        " 'updated_at'," VR_UTC_TIMESTAMP("updated_at") ") AS data,created_at,id FROM v2_source),";
+    static const char query_part_social[] =
         " social_rows AS (SELECT jsonb_build_object('id',s.id,'task_id',s.task_id,"
         " 'batch_id',NULL,'platform',s.platform,'state',CASE WHEN s.state IN"
         " ('queued','dispatching','accepted') THEN 'submitting' ELSE s.state END,"
         " 'aid',NULL,'bvid',NULL,'external_id',s.external_id,'external_url',s.external_url,"
         " 'account_id',s.account_id,'upload_progress',CASE WHEN s.state IN ('submitted','published')"
         " THEN 100 ELSE 0 END,'upload_active',s.state IN ('queued','dispatching','accepted'),"
-        " 'started_at',s.dispatched_at,'finished_at',s.finished_at,'error_message',s.last_error,"
-        " 'created_at',s.created_at,'updated_at',s.updated_at) AS data,s.created_at,s.id"
+        " 'started_at'," VR_UTC_TIMESTAMP("s.dispatched_at") ",'finished_at'," VR_UTC_TIMESTAMP("s.finished_at") ",'error_message',s.last_error,"
+        " 'created_at'," VR_UTC_TIMESTAMP("s.created_at") ",'updated_at'," VR_UTC_TIMESTAMP("s.updated_at") ") AS data,s.created_at,s.id"
         " FROM vr2_social_publish_intents s WHERE s.task_id=$1::uuid"
-        " AND NOT (SELECT mixed FROM flags) ORDER BY s.created_at DESC LIMIT $2::bigint),"
+        " AND NOT (SELECT mixed FROM flags) ORDER BY s.created_at DESC LIMIT $2::bigint),";
+    static const char query_part_history[] =
         " historical_rows AS (SELECT jsonb_build_object('id',p.id,'task_id',p.task_id,"
         " 'batch_id',p.batch_id,'platform',p.platform::text,'state',p.state::text,"
         " 'aid',p.aid::text,'bvid',p.bvid,'external_id',p.external_id,'external_url',p.external_url,"
@@ -1034,8 +1036,9 @@ vr_task_read_status vr_task_publish_jobs_json(vr_db_pool *database,
         return VR_TASK_READ_ERROR;
     }
     memset(payload, 0, sizeof(*payload));
-    length = snprintf(query, sizeof(query), "%s%s%s",
-                      query_part_one, query_part_two, query_part_three);
+    length = snprintf(query, sizeof(query), "%s%s%s%s%s",
+                      query_part_one, query_part_two, query_part_social,
+                      query_part_history, query_part_three);
     if (length < 0 || (size_t)length >= sizeof(query)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "publish job query exceeds its limit");
         return VR_TASK_READ_ERROR;

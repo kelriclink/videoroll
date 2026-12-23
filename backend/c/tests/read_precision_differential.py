@@ -84,7 +84,9 @@ def main():
                         assert c[2] == {"detail": "invalid UUID"}
                         category = "known_uuid_error"
                     else:
-                        assert rust[:2] == c[:2] and shape(rust[2]) == shape(c[2]) and normalize(rust[2]) == normalize(c[2]), (path, rust, c)
+                        assert rust[:2] == c[:2] and shape(rust[2]) == shape(c[2]), (path, rust, c)
+                        if rust != c:
+                            assert normalize(rust[2]) == normalize(c[2]), (path, rust, c)
                         category = "exact" if rust == c else "timestamp_format"
                     counts[category] += 1
                     print("PASS", category, path.replace(task, "{task_id}"), flush=True)
@@ -153,6 +155,72 @@ def main():
                     rows = compare(path + "?limit=1", expected=200)
                     assert len(rows) == 1
                     compare(path + "?limit=0", expected=200)
+                # Native job and SAU intent timestamps are typed Chrono UTC;
+                # the historic/mixed/subtitle branches are PostgreSQL JSON
+                # Value projections and must keep their original +00:00 form.
+                second_flow, newer_publish, native_dub = [str(uuid4()) for _ in range(3)]
+                social, social_account, history, old_dub, old_sub = [str(uuid4()) for _ in range(5)]
+                mix_task, mix_batch, mix_publish = [str(uuid4()) for _ in range(3)]
+                fixture.sql(f"""
+                  UPDATE operation_inbox SET created_at='2026-01-01T00:00:00Z',
+                    updated_at='2026-01-01T08:00:00.120+08:00',
+                    started_at='2026-01-01T00:00:00Z',finished_at='2026-01-01T00:00:00.123450Z'
+                    WHERE task_id='{task}' AND stage='publish';
+                  UPDATE operation_inbox SET created_at='2026-01-01T00:00:00.120Z',
+                    updated_at='2026-01-01T00:00:00.123450Z'
+                    WHERE task_id='{task}' AND stage='subtitle';
+                  INSERT INTO vr2_workflows(id,task_id,state,generation,current_stage)
+                    VALUES('{second_flow}','{task}','failed',2,'publish');
+                  INSERT INTO operation_inbox(id,operation_key,runtime_engine,workflow_id,task_id,stage,
+                    generation,status,result_json,created_at,updated_at)
+                    VALUES('{newer_publish}','fixture:{newer_publish}','rust-v2','{second_flow}','{task}',
+                    'publish',2,'pending','{{}}','2026-01-01T00:00:00.001Z','2026-01-01T00:00:00.001Z'),
+                    ('{native_dub}','fixture:{native_dub}','rust-v2','{flow}','{task}',
+                    'dubbing',1,'pending','{{}}','2026-01-01T00:00:00.001Z','2026-01-01T00:00:00.123450Z');
+                  UPDATE operation_inbox SET request_json='{{"created_at":"keep-original-format"}}'
+                    WHERE id='{native_dub}';
+                  INSERT INTO operation_inbox(id,operation_key,runtime_engine,task_id,stage,generation,
+                    sau_platform,sau_account_id,sau_video_key,sau_fingerprint,status,
+                    attempt_count,max_attempts,sau_dispatched_at,finished_at,created_at,updated_at)
+                    VALUES('{social}','fixture:{social}','rust-v2','{task}','sau_publish',0,
+                      'douyin','{social_account}','fixture.mp4','fixture','published',1,1,
+                      '2025-12-31T19:00:00.010-05:00','2026-01-01T00:00:00.123456Z',
+                      '2026-01-01T00:00:00Z','2026-01-01T00:00:00.120Z');
+                  INSERT INTO publish_jobs(id,task_id,platform,state,created_at,updated_at)
+                    VALUES('{history}','{task}','bilibili','published','2026-01-01T00:00:00.120Z','2026-01-01T00:00:00.123450Z');
+                  INSERT INTO dubbing_jobs(id,task_id,status,output_json,created_at,updated_at)
+                    VALUES('{old_dub}','{task}','succeeded','{{"video_key":"fixture.mp4"}}',
+                      '2026-01-01T00:00:00.120Z','2026-01-01T00:00:00.123450Z');
+                  INSERT INTO operation_inbox(id,operation_key,runtime_engine,task_id,status,result_json)
+                    VALUES(gen_random_uuid(),'fixture:history:{old_dub}','rust-historical-p2-render','{task}',
+                      'completed','{{"historical_dubbing_id":"{old_dub}","video_key":"fixture.mp4"}}');
+                  INSERT INTO subtitle_jobs(id,task_id,status,created_at,updated_at)
+                    VALUES('{old_sub}','{task}','succeeded','2026-01-01T00:00:00.001Z','2026-01-01T00:00:00.123450Z');
+                  INSERT INTO tasks(id,source_type,source_license,status)
+                    VALUES('{mix_task}','local','own','created');
+                  INSERT INTO publish_batches(id,task_id,state,request_json)
+                    VALUES('{mix_batch}','{mix_task}','succeeded','{{"runtime":"rust-mixed-v1"}}');
+                  INSERT INTO publish_jobs(id,task_id,batch_id,platform,state,created_at,updated_at)
+                    VALUES('{mix_publish}','{mix_task}','{mix_batch}','bilibili','failed',
+                      '2026-01-01T00:00:00.120Z','2026-01-01T00:00:00.123450Z')
+                """)
+                pubs = compare(base + "/publish_jobs", expected=200, exact_required=True)
+                assert len(pubs) == 4
+                assert pubs[0]["id"] == newer_publish and pubs[0]["started_at"] is None
+                assert pubs[1]["created_at"] == "2026-01-01T00:00:00Z"
+                assert pubs[1]["finished_at"] == "2026-01-01T00:00:00.123450Z"
+                assert pubs[2]["id"] == social and pubs[2]["started_at"] == "2026-01-01T00:00:00.010Z"
+                assert pubs[2]["finished_at"] == "2026-01-01T00:00:00.123456Z"
+                assert pubs[3]["id"] == history and pubs[3]["created_at"] == "2026-01-01T00:00:00.12+00:00"
+                mix = compare(f"/tasks/{mix_task}/publish_jobs", expected=200, exact_required=True)
+                assert mix[0]["created_at"] == "2026-01-01T00:00:00.12+00:00"
+                dubs = compare(base + "/dubbing_jobs", expected=200, exact_required=True)
+                assert len(dubs) == 2 and dubs[0]["id"] == native_dub
+                assert dubs[0]["updated_at"] == "2026-01-01T00:00:00.123450Z"
+                assert dubs[0]["request"]["created_at"] == "keep-original-format"
+                assert dubs[1]["id"] == old_dub and dubs[1]["created_at"] == "2026-01-01T00:00:00.12+00:00"
+                subs = compare(base + "/subtitle_jobs", expected=200, exact_required=True)
+                assert len(subs) == 2 and all(row["updated_at"] == "2026-01-01T00:00:00.12345+00:00" for row in subs)
                 for tail in ("/publish_jobs", "/subtitle_jobs"):
                     # compare error code; Rust's extractor/detail body differs.
                     rust, c = [request(p[2], missing + tail) for p in instances]

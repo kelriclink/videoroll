@@ -75,3 +75,26 @@ task_publish_reconcile.py suite needs psycopg, absent on Link; the changed
 refresh path is tested in the differential directly without installing new
 dependencies. Unusual dates outside four-digit years/infinity were not verified.
 Native publish/dubbing typed timestamps remain separate scope.
+
+## Native job timestamp projections
+
+Reviewed Rust `legacy_contracts.rs::{publish_jobs,dubbing_jobs,subtitle_jobs,LimitQuery,
+read_visible_task}`, `publish.rs::has_confirmed_result`, operation_inbox and SAU intent views
+(migrations 20261123000023 and 20261123000028), C task_read queries and frontend
+tasks.ts job DTO calls. Native publish jobs, native dubbing jobs and SAU intents convert
+typed DateTime<Utc> values through serde (including nullable start/finish times); mixed
+publish jobs, recovered historical publish/dubbing rows, and both subtitle branches
+return PostgreSQL jsonb Values, including their original +00:00 and trimmed fractions.
+Only the typed branches now format exact Chrono UTC strings. Ordering still uses raw
+timestamp columns, and nested arbitrary JSON such as request.created_at is untouched.
+
+The expanded dual-runtime fixture passed 47 compared scenarios (46 exact, one
+known invalid UUID discrepancy on this run; the unrelated download progress
+timestamp can vary by fraction). Populated native publish jobs ordered across an exact
+second, nullable starts, SAU intent, mixed/historical publish, native/historical dubbing
+and native/legacy subtitle rows all compared exactly, including explicit time offset,
+microsecond and millisecond values. Old historical_p2_render.py isolated real FFmpeg
+admission/settlement/corruption regression passed. Debug build, assertion-enabled unit
+and inventory audit passed. Download-progress native Rust uses .to_rfc3339(), which
+retains +00:00 (unlike serde Z), and was deliberately left for separate coordination
+with the download worker. No global formatting change, no contract_verified claim.
