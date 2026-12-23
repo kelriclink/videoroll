@@ -1507,57 +1507,62 @@ static bool youtube_download_attempt_internal(
             &arguments, error) ||
         !vr_download_progress_reporter_create(&reporter, error)) goto done;
     (void)proxy_length;
-    if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0) {
-        vr_error_set(error, VR_ERROR_UNAVAILABLE,
-                     "unable to start yt-dlp download process");
+    /* Linux pipe2 closes the race between pipe() and F_SETFD when API/
+     * worker threads concurrently spawn. Only the parent's readers are
+     * nonblocking; the downloader retains blocking stdout/stderr writes. */
+    if (pipe2(stdout_pipe,O_CLOEXEC) != 0 || pipe2(stderr_pipe,O_CLOEXEC) != 0) {
+        vr_error_set_io(error,VR_ERROR_UNAVAILABLE,errno,
+                        "unable to start yt-dlp download process");
         goto done;
     }
-    int out_flags = fcntl(stdout_pipe[0], F_GETFL, 0);
-    int err_flags = fcntl(stderr_pipe[0], F_GETFL, 0);
-    int out_fd_flags = fcntl(stdout_pipe[0], F_GETFD, 0);
-    int out_write_fd_flags = fcntl(stdout_pipe[1], F_GETFD, 0);
-    int err_fd_flags = fcntl(stderr_pipe[0], F_GETFD, 0);
-    int err_write_fd_flags = fcntl(stderr_pipe[1], F_GETFD, 0);
-    if (out_flags < 0 || err_flags < 0 ||
-        out_fd_flags < 0 || out_write_fd_flags < 0 ||
-        err_fd_flags < 0 || err_write_fd_flags < 0 ||
-        fcntl(stdout_pipe[0], F_SETFL, out_flags | O_NONBLOCK) < 0 ||
-        fcntl(stderr_pipe[0], F_SETFL, err_flags | O_NONBLOCK) < 0 ||
-        fcntl(stdout_pipe[0], F_SETFD, out_fd_flags | FD_CLOEXEC) < 0 ||
-        fcntl(stdout_pipe[1], F_SETFD, out_write_fd_flags | FD_CLOEXEC) < 0 ||
-        fcntl(stderr_pipe[0], F_SETFD, err_fd_flags | FD_CLOEXEC) < 0 ||
-        fcntl(stderr_pipe[1], F_SETFD, err_write_fd_flags | FD_CLOEXEC) < 0 ||
-        posix_spawn_file_actions_init(&actions) != 0) {
-        vr_error_set(error, VR_ERROR_UNAVAILABLE,
-                     "unable to configure yt-dlp process pipes");
+    int spawn_error=0;
+    for (size_t i=0U;i<2U;++i) {
+        const int reader=i==0U?stdout_pipe[0]:stderr_pipe[0];
+        const int flags=fcntl(reader,F_GETFL,0);
+        if (flags<0 || fcntl(reader,F_SETFL,flags|O_NONBLOCK)<0) {
+            spawn_error=errno;
+            break;
+        }
+    }
+    if (spawn_error==0) spawn_error=posix_spawn_file_actions_init(&actions);
+    if (spawn_error!=0) {
+        vr_error_set_io(error,VR_ERROR_UNAVAILABLE,spawn_error,
+                        "unable to configure yt-dlp process pipes");
         goto done;
     }
     actions_ready = true;
-    int spawn_error = posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
+    spawn_error = posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
     if (spawn_error == 0) spawn_error = posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
     if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
     if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
     if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
     if (spawn_error == 0) spawn_error = posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
-    if (spawn_error != 0 || posix_spawnattr_init(&attributes) != 0) {
-        vr_error_set(error, VR_ERROR_UNAVAILABLE,
-                     "unable to configure yt-dlp process isolation");
+    if (spawn_error==0) spawn_error=posix_spawnattr_init(&attributes);
+    if (spawn_error != 0) {
+        vr_error_set_io(error,VR_ERROR_UNAVAILABLE,spawn_error,
+                        "unable to configure yt-dlp process isolation");
         goto done;
     }
     attributes_ready = true;
-    if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) != 0 ||
-        posix_spawnattr_setpgroup(&attributes, 0) != 0) {
-        vr_error_set(error, VR_ERROR_UNAVAILABLE,
-                     "unable to isolate yt-dlp process group");
+    spawn_error=posix_spawnattr_setflags(&attributes,POSIX_SPAWN_SETPGROUP);
+    if (spawn_error==0) spawn_error=posix_spawnattr_setpgroup(&attributes,0);
+    if (spawn_error != 0) {
+        vr_error_set_io(error,VR_ERROR_UNAVAILABLE,spawn_error,
+                        "unable to isolate yt-dlp process group");
         goto done;
     }
-    spawn_error = posix_spawnp(&child, arguments.items[0], &actions, &attributes,
+    /* POSIX returns the error number directly; errno is not the result.
+     * The output PID is unspecified on failure. Adopt it only on success. */
+    pid_t spawned=-1;
+    spawn_error = posix_spawnp(&spawned, arguments.items[0], &actions, &attributes,
                                arguments.items, environ);
     if (spawn_error != 0) {
-        vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to start yt-dlp download process");
+        vr_error_set_io(error,VR_ERROR_UNAVAILABLE,spawn_error,
+                        "unable to start yt-dlp download process");
         goto done;
     }
+    child=spawned;
     close(stdout_pipe[1]);
     stdout_pipe[1] = -1;
     close(stderr_pipe[1]);
