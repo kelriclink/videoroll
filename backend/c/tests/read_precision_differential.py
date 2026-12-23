@@ -421,6 +421,115 @@ def main():
                         assert rust==c==(401,"application/json",{"detail":"not authorized"})
                     print("PASS task list exact UUID spelling, populated response, missing and raw errors",suffix,flush=True)
 
+                # Read visible historical and native task ownership. Real
+                # ready links, two batch receipts, canonical metadata storage
+                # and checked review fingerprint; staging links stay hidden.
+                old_task, new_task, old_asset, new_asset, old_link, excluded_link, old_batch, newer_batch, batch_job = (str(uuid4()) for _ in range(9))
+                opaque_date = "2026-01-01T08:00:00.123450+08:00"
+                meta = {"title":"precision metadata","tags":["测试"],"typeid":21,"custom_date":opaque_date}
+                rules = {"enabled":True,"blocked_words":["bad"],"ai_rules":"rules"}
+                fingerprint=hashlib.sha256(json.dumps({"revision":3,"meta":meta,"rules":rules,"subtitle":""},
+                    ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+                saved_review={"enabled":True,"checked":True,"ok":True,"reason":"fixture","matched_blocked_words":[],
+                              "checked_at":opaque_date}
+                meta_text=json.dumps(meta,ensure_ascii=False)
+                source_meta=directory/"meta"/old_task/"publish_meta.json"
+                source_meta.parent.mkdir(parents=True,exist_ok=True)
+                source_meta.write_text(meta_text,encoding="utf-8")
+                fixture.sql(f"""INSERT INTO tasks(id,source_type,source_license,status,runtime_owner)
+                  VALUES('{old_task}','local','own','downloaded','python'),('{new_task}','local','own','downloaded','rust');
+                  INSERT INTO app_settings(key,value_json,version) VALUES('publish.review.settings','{json.dumps(rules)}'::jsonb,1)
+                  ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,version=app_settings.version+1;
+                  UPDATE tasks SET publish_meta_json='{meta_text}'::jsonb,publish_meta_revision=1,
+                    publish_meta_sha256='{hashlib.sha256(meta_text.encode()).hexdigest()}',publish_meta_updated_at=now()
+                    WHERE id='{new_task}';
+                  UPDATE tasks SET publish_review_fingerprint='{fingerprint}',publish_review_approved=true,
+                    publish_review_result='{json.dumps(saved_review)}'::jsonb,publish_review_checked_at=now() WHERE id='{old_task}';
+                  INSERT INTO assets(id,task_id,kind,storage_key,size_bytes)
+                  VALUES('{old_asset}','{old_task}','video_final','v2/final/{old_task}/fixture.mp4',7),
+                        ('{new_asset}','{new_task}','video_final','v2/final/{new_task}/fixture.mp4',9);
+                  INSERT INTO playout_asset_links(id,task_id,asset_id,source_asset_id,ffplayout_channel_id,
+                    relative_media_path,transfer_mode,status,runtime_engine,created_at,updated_at)
+                  VALUES('{old_link}','{old_task}','{old_asset}','{old_asset}',1,'precision/{old_task}.mp4','copy','ready','python',
+                    '2026-01-01T08:00:00.123450+08:00','2026-01-01T00:00:00.010Z'),
+                    ('{excluded_link}','{old_task}',NULL,'{old_asset}',2,'precision/staging.mp4',NULL,'staging','rust-v2',
+                    '2026-01-01T00:00:01Z','2026-01-01T00:00:01Z');
+                  INSERT INTO publish_batches(id,task_id,state,expected_targets,outcomes_json,cleanup_enqueued_at,finished_at,created_at,updated_at)
+                  VALUES('{old_batch}','{old_task}','succeeded','[]','{{"opaque":{{"created_at":"{opaque_date}"}}}}',
+                    '2026-01-01T08:00:00.001+08:00',NULL,'2025-12-31T19:00:00-05:00','2026-01-01T00:00:00.123450Z'),
+                    ('{newer_batch}','{old_task}','failed','[]','{{}}',NULL,'2026-01-01T00:00:00.123456Z',
+                    '2026-01-01T00:00:00.001Z','2026-01-01T00:00:00Z');
+                  INSERT INTO publish_jobs(id,task_id,batch_id,platform,state,response_json,created_at,updated_at)
+                  VALUES('{batch_job}','{old_task}','{old_batch}','bilibili','failed','{{"error":" failed ","code":12}}',
+                    '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')""")
+                # No read side-effect to metadata file, task rows, links, receipts.
+                def state_snapshot():
+                    return fixture.sql(f"""SELECT jsonb_build_object(
+                      'tasks',(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM tasks t WHERE id IN ('{old_task}','{new_task}')),
+                      'links',(SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM playout_asset_links p WHERE task_id='{old_task}'),
+                      'batches',(SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM publish_batches b WHERE task_id='{old_task}'))::text""")
+                snapshot_before=state_snapshot()
+                for suffix in ("/playout-assets","/publish_batches","/publish_meta","/publish_review"):
+                    old_path="/tasks/"+old_task+suffix
+                    canonical=compare(old_path,expected=200,exact_required=True)
+                    assert canonical
+                    for value in (old_task.upper(),old_task.replace("-",""),"%7B"+old_task+"%7D","URN:UUID:"+old_task.upper()):
+                        assert compare("/tasks/"+value+suffix,expected=200,exact_required=True)==canonical
+                    new_path="/tasks/"+new_task+suffix
+                    native=compare(new_path,expected=200,exact_required=True)
+                    assert compare("/tasks/"+new_task.replace("-","")+suffix,expected=200,exact_required=True)==native
+                    if suffix=="/playout-assets":
+                        assert [item["id"] for item in canonical]==[old_link] and native==[]
+                        # Original PG JSON values must remain in PG format.
+                        assert canonical[0]["created_at"]=="2026-01-01T00:00:00.12345+00:00"
+                    elif suffix=="/publish_batches":
+                        assert [item["id"] for item in canonical]==[newer_batch,old_batch] and native==[]
+                        assert canonical[0]["finished_at"]=="2026-01-01T00:00:00.123456Z"
+                        assert canonical[0]["cleanup_enqueued_at"] is None
+                        assert canonical[1]["cleanup_enqueued_at"]=="2026-01-01T00:00:00.001Z"
+                        assert canonical[1]["created_at"]=="2026-01-01T00:00:00Z"
+                        assert canonical[1]["updated_at"]=="2026-01-01T00:00:00.123450Z" and canonical[1]["finished_at"] is None
+                        assert canonical[1]["outcomes"]["opaque"]["created_at"]==opaque_date
+                        assert canonical[1]["outcomes"]["bilibili:default"]=={"state":"failed","detail":"failed (code=12)","job_id":batch_job}
+                        assert compare("/tasks/"+old_task.replace("-","")+suffix+"?limit=1",expected=200,exact_required=True)==canonical[:1]
+                        for limit in (0,101,-1):
+                            assert compare(old_path+"?limit="+str(limit),expected=400,exact_required=True)=={"detail":"invalid input: limit must be between 1 and 100"}
+                    elif suffix=="/publish_meta":
+                        assert canonical==native==meta
+                    else:
+                        assert canonical==saved_review and not native["checked"]
+                    missing_id=missing.rsplit("/",1)[1]
+                    for value in (missing_id,missing_id.replace("-",""),"%7B"+missing_id+"%7D","URN:UUID:"+missing_id):
+                        assert compare("/tasks/"+value+suffix,expected=404,exact_required=True)=={"detail":"resource not found: task not found"}
+                    errors=("not-a-uuid","bad","0"*31,"0"*33,"0"*36,
+                            "00000000-0000-0000-0000-00000000009g",
+                            "00000000-0000-0000-0000-00000000009",
+                            "00000000-0000-0000-00000000-00000099",
+                            "00000000-0000-0000-000000000000",
+                            "%7B00000000-0000-0000-0000-00000000009g%7D",
+                            "urn:uuid:00000000-0000-0000-0000-00000000009","0"*50+"g","bad%E4%B8%AD","%6eot-a-uuid")
+                    paths=["/tasks/"+value+suffix for value in errors]
+                    if suffix=="/publish_batches":
+                        paths.append("/tasks/not-a-uuid"+suffix+"?limit=oops")
+                    key=b"task_id" if suffix=="/publish_batches" else b"id"
+                    for path in paths:
+                        rust,c=[request(p[2],path,raw_response=True) for p in instances]
+                        assert rust==c and rust[:2]==(400,"text/plain; charset=utf-8"),(path,rust,c)
+                        assert rust[2].startswith(b"Invalid URL: Cannot parse `"+key+b"`")
+                        counts["exact"]+=1
+                    for value in ("not-a-uuid",old_task,old_task.replace("-","")):
+                        rust,c=[request(p[2],"/tasks/"+value+suffix,False) for p in instances]
+                        assert rust==c==(401,"application/json",{"detail":"not authorized"})
+                assert state_snapshot()==snapshot_before and source_meta.read_text(encoding="utf-8")==meta_text
+                # Original file has precedence over DB fallback; stale fingerprints
+                # never survive a changed metadata snapshot.
+                source_meta.write_text(json.dumps(dict(meta,title="changed"),ensure_ascii=False),encoding="utf-8")
+                assert not compare("/tasks/"+old_task.replace("-","")+"/publish_review",expected=200,exact_required=True)["checked"]
+                source_meta.write_text("{broken",encoding="utf-8")
+                assert compare("/tasks/"+old_task.replace("-","")+"/publish_meta",expected=400,exact_required=True)=={"detail":"invalid input: original publish metadata corrupt"}
+                source_meta.write_text(meta_text,encoding="utf-8")
+                print("PASS task playout/batch/meta/review UUID ownership, receipt/date, metadata/fingerprint and no mutation",flush=True)
+
                 # Run native management on the same disposable database, with
                 # the legacy services stopped. A real awaiting native render
                 # uses updated_at as its derived heartbeat; opaque values stay literal.

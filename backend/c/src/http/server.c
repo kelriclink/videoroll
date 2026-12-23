@@ -655,7 +655,7 @@ static bool read_uuid_from_path(const char *path, const char *prefix,
                        key,(int)length,value,reason);
     return false;
 bad_path:
-    (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: invalid %s path",strcmp(key,"id")==0 ? "task" : "execution");
+    (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: invalid %s path",strcmp(key,"execution_id")==0 ? "execution" : "task");
     return false;
 }
 
@@ -969,9 +969,10 @@ static int list_task_playout_assets(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_task_read_status result;
 
-    if (!task_uuid_from_path(path, "/playout-assets", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, "/playout-assets", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     result = vr_task_playout_assets_json(context->database, task_id, &payload, &error);
     return respond_task_read(wsi, session, result, &payload);
@@ -1059,9 +1060,10 @@ static int list_task_publish_batches(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_task_read_status result;
 
-    if (!task_uuid_from_path(path, "/publish_batches", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_uuid_from_path(path, "/tasks/", "task_id", "/publish_batches", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     if (raw_length >= 0) {
         if (raw_length == 0 || (size_t)raw_length >= sizeof(raw) - 1U) {
@@ -1070,9 +1072,13 @@ static int list_task_publish_batches(struct lws *wsi, vr_http_session *session,
         }
         errno = 0;
         limit = strtoll(raw, &end, 10);
-        if (errno != 0 || end == raw || *end != '\0' || limit < 1 || limit > 100) {
+        if (errno != 0 || end == raw || *end != '\0') {
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                                   "{\"detail\":\"limit must be between 1 and 100\"}");
+        }
+        if (limit < 1 || limit > 100) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid input: limit must be between 1 and 100\"}");
         }
     }
     result = vr_task_publish_batches_json(context->database, task_id, limit,
@@ -1087,9 +1093,10 @@ static int get_task_publish_meta(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_task_read_status result;
 
-    if (!task_uuid_from_path(path, "/publish_meta", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, "/publish_meta", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     result = vr_task_publish_meta_json(context->database, context->config->storage_root,
                                        task_id, &payload, &error);
@@ -1204,13 +1211,13 @@ static int get_task_publish_review(struct lws *wsi, vr_http_session *session,
     vr_error error;
     int status;
     vr_error_clear(&error);
-    if (!task_uuid_from_path(path, "/publish_review", task_id)) {
-        status = 400;
-        vr_error_set(&error, VR_ERROR_INVALID_ARGUMENT, "invalid UUID");
-    } else {
-        status = vr_publish_review_read(context->database, context->config->storage_root,
-                                        task_id, &response, &response_length, &error);
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, "/publish_review", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
+    status = vr_publish_review_read(context->database, context->config->storage_root,
+                                    task_id, &response, &response_length, &error);
     if (status != 200) {
         char detail[320];
         const char *prefix = status == 400 ? "invalid input: " :

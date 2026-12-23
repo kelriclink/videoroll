@@ -269,3 +269,49 @@ fixtures; no empty-list-only assertion. Existing native/legacy render,
 task, timestamp and prior raw UUID regressions continue passing. Full Debug
 build, unit and route audit pass. Malformed query *alone* and broad URL
 normalization cases remain outside this localized patch.
+
+## Task playout/batch/meta/review GET path and typed batch receipts
+
+Before edits, real paired isolated sampling found these four GET routes
+returned C JSON 400 on malformed UUID, and rejected valid simple/braced/URN
+IDs instead of reaching Rust's existing visibility and lookup. Batch Path
+parameter is named `task_id`, unlike the other three `id` routes. A separate
+populated batch sample confirmed typed Chrono dates were C raw PG offset
+strings, and integer out-of-range limit 0/101 missed Rust's invalid input
+prefix. GET draft also has UUID discrepancy, but can invoke title AI and
+record usage for unsaved YouTube metadata; left separate rather than
+silently broadening this patch.
+
+Reviewed original legacy_contracts.rs::playout_assets (ready links/opaque PG
+JSON), legacy_reliability_v1.rs::publish_batches, BatchQuery/receipt/job_error/
+merge_outcomes, publish_meta.rs::read_saved/saved and canonical storage
+fallback, publish_review.rs::read_review/settings/subtitle_content/fingerprint
+and read-only saved-result logic, their route keys, shared visibility, auth
+and AppError. Compared C per-route handlers, task_read.c projection,
+publish_review.c fingerprint/storage logic, frontend tasks API and existing
+metadata/review/playout tests. Only these GET paths accept original UUID
+forms; batch key diagnostic exact; valid parsed integer range failures add
+prefix. Serialize only batch receipt's four typed date fields (not nested
+outcomes, raw SQL sorting or playout's intentional opaque PG JSON). Split
+static SQL strings to avoid C17 length warning. No global query or routing
+rewrite, writes, draft/AI, mutation or worker behavior changed.
+
+Full real disposable PG18/random-port Rust/C sample: 357/357 comparisons
+exact, 107 added. Four routes seven valid ID/ownership cases each (historical
+and native task), four missing spellings each, 56 raw malformed UUID cases,
+one bad Path+Query precedence, four batch range/limit tests and two changed
+review/corrupt metadata tests. Separately 12 unauthorized 401. Populated ready
+and excluded staging links, actual two batch receipts with merged job error,
+UTC 0/3/6 fraction/null and raw outcomes, original metadata file and DB
+fallback plus current vs stale review fingerprint. Asserted task/link/batch
+rows and read metadata file unchanged. Original file corruption rejected exactly.
+Debug build without new warning, unit and route audit passed.
+
+Known pre-edit global path discrepancy reproduced independently: URL
+`/tasks/bad%3Fabc/publish_batches` reaches Rust Path value `bad?abc` and key
+`task_id`; C truncates already decoded `?` and responds as task detail
+with Path key `id` and value `bad`. Likewise other suffixes. Not corrected
+here, no global URL parser alteration; malformed Query alone, encoded
+slash/NUL/question-mark, invalid percent encodings remain unclaimed.
+
+Original C publish_meta.py, publish_review_read.py and task_playout.py regression scripts also passed on another random-port disposable PG18, with a disposable playout root.

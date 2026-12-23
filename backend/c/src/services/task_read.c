@@ -1067,7 +1067,7 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
                                                  long long limit,
                                                  vr_json_payload *payload,
                                                  vr_error *error) {
-    static const char query[] =
+    static const char query_part_one[] =
         "WITH visible AS (SELECT id FROM tasks WHERE id=$1::uuid),"
         " batches AS (SELECT b.id,b.task_id,b.state,b.expected_targets,b.outcomes_json,"
         " b.cleanup_enqueued_at,b.finished_at,b.created_at,b.updated_at"
@@ -1109,15 +1109,18 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
         " ELSE CASE WHEN char_length(message || ' (' || array_to_string(extras,', ') || ')')>500"
         " THEN left(message || ' (' || array_to_string(extras,', ') || ')',499) || '…'"
         " ELSE message || ' (' || array_to_string(extras,', ') || ')' END END,'job_id',id)) AS outcomes"
-        " FROM messages GROUP BY batch_id)"
+        " FROM messages GROUP BY batch_id)";
+    static const char query_part_two[] =
         " SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM visible) THEN NULL::text"
         " ELSE COALESCE(jsonb_agg(jsonb_build_object('id',b.id,'task_id',b.task_id,"
         " 'state',b.state,'expected_targets',b.expected_targets,'outcomes',"
         " (CASE WHEN jsonb_typeof(b.outcomes_json)='object' THEN b.outcomes_json"
         " ELSE '{}'::jsonb END) || COALESCE(j.outcomes,'{}'::jsonb),"
-        " 'cleanup_enqueued_at',b.cleanup_enqueued_at,'finished_at',b.finished_at,"
-        " 'created_at',b.created_at,'updated_at',b.updated_at) ORDER BY b.created_at DESC)::text,'[]') END"
+        " 'cleanup_enqueued_at'," VR_UTC_TIMESTAMP("b.cleanup_enqueued_at") ",'finished_at',"
+        VR_UTC_TIMESTAMP("b.finished_at") ",'created_at'," VR_UTC_TIMESTAMP("b.created_at")
+        ",'updated_at'," VR_UTC_TIMESTAMP("b.updated_at") ") ORDER BY b.created_at DESC)::text,'[]') END"
         " FROM batches b LEFT JOIN job_outcomes j ON j.batch_id=b.id";
+    char query[sizeof(query_part_one) + sizeof(query_part_two) - 1U];
     char limit_text[32];
     const char *parameters[2];
     bool not_found = false;
@@ -1128,6 +1131,8 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
         return VR_TASK_READ_ERROR;
     }
     memset(payload, 0, sizeof(*payload));
+    memcpy(query, query_part_one, sizeof(query_part_one) - 1U);
+    memcpy(query + sizeof(query_part_one) - 1U, query_part_two, sizeof(query_part_two));
     length = snprintf(limit_text, sizeof(limit_text), "%lld", limit);
     if (length < 0 || (size_t)length >= sizeof(limit_text)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "publish batch limit serialization failed");
