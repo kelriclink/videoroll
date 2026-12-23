@@ -2449,12 +2449,20 @@ static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
 
 static bool subtitle_asr_settings_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
-        strcmp(route->handler,"get_asr_settings_view")==0;
+        (strcmp(route->handler,"get_asr_settings_view")==0 ||
+         strcmp(route->handler,"put_asr_settings_view")==0);
 }
 static int subtitle_asr_settings_handler(struct lws *wsi,vr_http_session *session,
                                           const vr_http_context *context) {
     char *payload=NULL;vr_error error;
-    if (!vr_subtitle_asr_settings_read(context->database,&payload,&error))
+    if (strcmp(session->method,"PUT")==0) {
+        if (!dictionary_json_media(wsi))
+            return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
+        const char *detail=NULL;
+        int status=vr_subtitle_asr_settings_write(context->database,session->request_body,
+              session->request_body_length,&payload,&detail,&error);
+        if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
+    } else if (!vr_subtitle_asr_settings_read(context->database,&payload,&error))
         return queue_response(wsi,session,500,"{\"detail\":\"internal server error\"}");
     int result=queue_response(wsi,session,200,payload);
     free(payload);return result;

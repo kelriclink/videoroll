@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 89 | 6 | 37 |
-| `subtitle_service` | 55 | 18 | 1 | 36 |
+| `subtitle_service` | 55 | 19 | 1 | 35 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **124** | **9** | **84** |
+| **合计** | **217** | **125** | **9** | **83** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -88,6 +88,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕 ASR 高级设置写入
+- 编码前逐项核对 Rust `subtitle_asr_settings_v1.rs::{patch_nested,validate_number,patch,asr_put,asr_get,view,router}`、`subtitle_providers_v1.rs::normalize_openai_url`、原 app_settings 原始实体、`legacy_contracts.rs`、`browser_gateway_v1.rs`、`legacy_service_v1.rs`、原 Rust unit 与 `python_rust_subtitle_render_diff.py`、前端 SettingsASRPage。原 `Json<Value>`（duplicate-last、按 decoded key 排序）和 gate `VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES=true|1`，null 忽略、未知非空字段拒绝、每个数值/布尔/UTF8 长度、cuda batch/idle/整数、Groq model 原 pre-trim 判定，三 nested 设置及旧/未知字段保留。
+- C 原 `SELECT ... FOR UPDATE`、原固定 version=2 UPSERT、完整 patch 及响应提前构造在同一事务，失败 rollback。secret 严格复用原 `dbplain:v1:` 兼容格式（不是加密），空串删除、null 保留、暂存缓冲使用 secret compat wipe；响应只复用 GET 白名单/secret_set，无凭据解密或网络。未添加 schema。原 C adapter 4MiB 场景，顶层字段枚举 cap 2048（防止 O(n²)），Axum extractor body/MIME 边界、极端类型或初次并发插入原 race 未完整验收，inventory_only。
+- `subtitle_asr_settings_write_differential.py` 实际隔离 PG18 Rust/C 双 entry 比较完整 DTO、row value/version/updated_at、初次建行、空/重复/null/未知、三 credential 置/清除、全字段和错误范围/型别、原 gate、失败无变、已有行并发合并、HMAC/auth。未访问真实模型或生产数据库。
 
 ### 本次迁移记录：字幕 ASR 高级设置读取
 - 编码前逐项核对 Rust `subtitle_asr_settings_v1.rs::{env,env_n,env_f,env_b,string,integer,number,boolean,secret_set,short,view,asr_get,router}`、`subtitle_providers_v1.rs::normalize_openai_url`、原 app_settings schema 与 browser/service auth/route、原 Rust tests cuda_settings_and_validation/views_and_updates、`python_rust_subtitle_render_diff.py`、前端 SettingsASRPage。仅 GET `/subtitle/asr/settings`，PUT/runtime/test 不在本次范围。
