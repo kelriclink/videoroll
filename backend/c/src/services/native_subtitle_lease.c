@@ -1,11 +1,15 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/native_subtitle_lease.h"
+#include "videoroll/storage.h"
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static bool uuid_text(const char *s) {
     if (!s || strlen(s)!=36U) return false;
@@ -190,4 +194,212 @@ bool vr_native_subtitle_interrupt_trace(vr_db_pool *db,const vr_native_subtitle_
     bool okay=vr_db_result_affected_rows(r,&n);vr_db_result_free(r);
     if(!okay){vr_error_set(error,VR_ERROR_INTERNAL,"invalid native subtitle trace update count");return false;}
     *changed=(uint64_t)n;vr_error_clear(error);return true;
+}
+
+#define VR_HISTORICAL_SRT_LIMIT (8U*1024U*1024U)
+typedef struct {int fd;struct stat identity;} subtitle_file_guard;
+static bool srt_same_inode(const struct stat *a,const struct stat *b) {
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_size==b->st_size&&
+        a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
+        a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+static bool srt_unchanged(void *context,vr_error *error) {
+    subtitle_file_guard *g=context;struct stat now;
+    if(fstat(g->fd,&now)==0&&srt_same_inode(&g->identity,&now))return true;
+    vr_error_set(error,VR_ERROR_CONFLICT,"historical SRT file changed during verification");return false;
+}
+static bool srt_identity(const char *root,const char *key,const char *sha,uint64_t bytes,
+                         char digest[65],vr_error *error) {
+    if(bytes==0U||bytes>VR_HISTORICAL_SRT_LIMIT||!sha||strlen(sha)!=64U||
+       strspn(sha,"0123456789abcdefABCDEF")!=64U) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"historical SRT exact proof unavailable");return false;
+    }
+    bool okay=false;uint64_t opened=0,hashed=0,again_size=0;
+    int fd=vr_storage_open_file(root,key,&opened,error),again=-1;
+    if(fd<0)return false;
+    subtitle_file_guard g={.fd=fd};struct stat latest;
+    if(opened!=bytes||fstat(fd,&g.identity)!=0||g.identity.st_size<0||
+       (uint64_t)g.identity.st_size!=bytes)goto mismatch;
+    if(!vr_storage_fd_sha256_controlled(fd,digest,&hashed,srt_unchanged,&g,error))goto done;
+    if(hashed!=bytes||strcasecmp(sha,digest)||!srt_unchanged(&g,error))goto mismatch;
+    again=vr_storage_open_file(root,key,&again_size,error);
+    if(again<0)goto done;
+    if(again_size!=bytes||fstat(again,&latest)!=0||!srt_same_inode(&g.identity,&latest))goto mismatch;
+    okay=true;goto done;
+mismatch:
+    vr_error_set(error,VR_ERROR_CONFLICT,"historical SRT checksum or size mismatch");
+done:
+    if(again>=0)close(again);
+    close(fd);return okay;
+}
+static bool srt_row(vr_db_transaction *tx,const char *sql,int n,const char *const *p,
+                    vr_db_result **row,vr_error *error) {
+    if(!vr_db_transaction_query(tx,sql,n,p,row,error))return false;
+    if(vr_db_result_rows(*row)==1U)return true;
+    vr_error_set(error,VR_ERROR_CONFLICT,"historical SRT completion evidence changed or unsupported");return false;
+}
+static bool srt_command(vr_db_transaction *tx,const char *sql,int n,const char *const *p,
+                        bool exact,vr_error *error) {
+    vr_db_result *r=NULL;unsigned long affected=0;
+    if(!vr_db_transaction_query(tx,sql,n,p,&r,error))return false;
+    bool okay=vr_db_result_affected_rows(r,&affected)&&(!exact||affected==1UL);
+    vr_db_result_free(r);
+    if(!okay)vr_error_set(error,VR_ERROR_CONFLICT,"historical subtitle completion ownership lost");
+    return okay;
+}
+/* Scope is the original legacy SRT reuse result, not newly generated SRT,
+ * no-speech, current-workflow checkpoint/resume or parallel dubbing. */
+bool vr_native_subtitle_complete_reused_srt(vr_db_pool *db,const char *root,
+    const vr_native_subtitle_lease *lease,const char *prior_job_id,const char *key,vr_error *error) {
+    vr_db_transaction *tx=NULL;vr_db_result *row=NULL;bool okay=false;
+    char canonical[37],prefix[48],gen[16],digest[65],size_text[32];
+    if(!db||!root||!lease||!error||!key||!uuid_text(prior_job_id)||
+       !memchr(lease->job_id,'\0',sizeof(lease->job_id))||
+       !memchr(lease->workflow_id,'\0',sizeof(lease->workflow_id))||
+       !memchr(lease->task_id,'\0',sizeof(lease->task_id))||
+       !memchr(lease->lease_token,'\0',sizeof(lease->lease_token))||
+       !memchr(lease->operation_key,'\0',sizeof(lease->operation_key))||
+       !uuid_text(lease->job_id)||!uuid_text(lease->workflow_id)||!uuid_text(lease->task_id)||
+       !uuid_text(lease->lease_token)||lease->generation<1||!vr_storage_key_valid(key,strlen(key))) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid historical subtitle completion evidence");return false;
+    }
+    for(size_t i=0;i<36U;++i)canonical[i]=(char)tolower((unsigned char)lease->task_id[i]);
+    canonical[36]='\0';
+    snprintf(prefix,sizeof(prefix),"sub/%s/",canonical);
+    size_t len=strlen(key);
+    if(strncmp(key,prefix,strlen(prefix))||len<strlen(prefix)+4U||strcasecmp(key+len-4U,".srt"))goto unsupported;
+    if(getenv("VIDEOROLL_V2_DUBBING_BACKEND")&&
+       !strcmp(getenv("VIDEOROLL_V2_DUBBING_BACKEND"),"index-echo"))goto unsupported;
+    snprintf(gen,sizeof(gen),"%d",lease->generation);
+    const char *p[]={canonical,lease->workflow_id,lease->job_id,lease->lease_token,gen,lease->operation_key,key,prior_job_id};
+    if(!vr_db_transaction_begin(db,&tx,error))goto done;
+    if(!srt_row(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust'"
+       " AND status NOT IN ('canceled','published','publishing') AND stopped_status IS NULL FOR UPDATE",1,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    /* Replay can occur after render advanced; lock workflow by identity. */
+    if(!srt_row(tx,"SELECT id FROM vr2_workflows WHERE id=$2::uuid AND task_id=$1::uuid"
+       " AND generation=$3::integer FOR UPDATE",3,(const char *const[]){canonical,p[1],gen},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_row(tx,"SELECT state,result=jsonb_build_object('srt_key',$7::text,'reused',true),lease_token=$4::uuid"
+       " FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid AND id=$3::uuid"
+       " AND generation=$5::integer AND operation_key=$6 AND stage='subtitle' FOR UPDATE",
+       7,p,&row,error))goto done;
+    const char *state=vr_db_result_value(row,0,0,NULL);
+    const char *same=vr_db_result_value(row,0,1,NULL);
+    bool replay=state&&!strcmp(state,"succeeded")&&same&&!strcmp(same,"t");
+    const char *token_matches=vr_db_result_value(row,0,2,NULL);
+    bool running=state&&!strcmp(state,"running")&&token_matches&&!strcmp(token_matches,"t");
+    vr_db_result_free(row);row=NULL;
+    if(replay) {
+        if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE workflow_id=$1::uuid AND task_id=$2::uuid"
+          " AND generation=$3::integer AND stage='render' AND operation_key='vr2:'||$1::uuid::text||':render:'||$3::text",
+          3,(const char *const[]){p[1],p[0],gen},&row,error))goto done;
+        vr_db_result_free(row);row=NULL;okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
+    }
+    if(!running)goto unsupported;
+    /* The row lock may have waited after evaluating the first query.
+     * Avoid even reading a file for an already expired claim. */
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
+       " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
+       " AND stage='subtitle' AND state='running' AND lease_until>clock_timestamp()",
+       6,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    /* Raw effective profile parity: invalid platform list is not silently
+     * ignored even when auto publishing is disabled; any effective auto-dub
+     * or special branch is deferred in this bounded implementation. */
+    if(!srt_row(tx,"WITH selected AS (SELECT configuration c,COALESCE((SELECT value_json FROM app_settings"
+       " WHERE key='subtitle.auto_profile'),'{}'::jsonb) profile FROM vr2_workflows"
+       " WHERE id=$1::uuid AND state='running' AND current_stage='subtitle'),"
+       " opts AS (SELECT c,profile,COALESCE(c->'auto_publish_platforms',profile->'auto_publish_platforms','[]'::jsonb) platforms FROM selected)"
+       " SELECT 1 FROM opts WHERE jsonb_typeof(c)='object'"
+       " AND NOT(c ?| ARRAY['selective_retranslate','subtitle_resume_plan','after_render_publish','bilibili_direct_v1',"
+       " 'auto_publish_dubbing_job_id','post_publish_p2','source_recovery'])"
+       " AND NOT COALESCE(c->'parallel_echo'='true'::jsonb,false) AND NOT COALESCE(c->'parallel_youdub'='true'::jsonb,false)"
+       " AND NOT COALESCE(c->'manual_download_only'='true'::jsonb,false)"
+       " AND NOT COALESCE(CASE WHEN jsonb_typeof(c#>'{dubbing,enabled}')='boolean' THEN (c#>>'{dubbing,enabled}')::boolean END,"
+       " CASE WHEN jsonb_typeof(c->'auto_dub_p2')='boolean' THEN (c->>'auto_dub_p2')::boolean END,"
+       " profile->'auto_dub_p2'='true'::jsonb,false)"
+       " AND CASE WHEN jsonb_typeof(platforms)='array' THEN jsonb_array_length(platforms)<=4"
+       " AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(platforms) v WHERE v NOT IN"
+       " ('\"bilibili\"'::jsonb,'\"douyin\"'::jsonb,'\"xiaohongshu\"'::jsonb,'\"kuaishou\"'::jsonb)) ELSE false END",
+       1,(const char *const[]){p[1]},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    /* Exact prior native receipt and its matching historical original
+     * subtitle mirror. Current lease mirror must have actually started and
+     * pin the latest task video_raw key (no raw media read). */
+    if(!srt_row(tx,"SELECT j.id FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+       " JOIN subtitle_jobs s ON s.id=j.id AND s.task_id=j.task_id AND s.operation_key=j.operation_key"
+       " WHERE j.id=$3::uuid AND j.task_id=$1::uuid AND j.stage='subtitle' AND j.state='succeeded'"
+       " AND j.generation<$2::integer AND w.task_id=j.task_id AND w.generation=j.generation AND w.state<>'running'"
+       " AND j.result->>'srt_key'=$4 AND s.status::text='succeeded' FOR UPDATE OF j,w,s",
+       4,(const char *const[]){p[0],gen,p[7],key},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_row(tx,"SELECT s.id FROM subtitle_jobs s WHERE s.task_id=$1::uuid AND s.id=$2::uuid"
+       " AND s.operation_key=$3 AND s.status::text='running' AND s.lease_owner=$4::uuid::text"
+       " AND s.lease_until>clock_timestamp() AND s.request_json#>>'{input,type}'='storage'"
+       " AND s.request_json#>>'{input,key}'=(SELECT storage_key FROM assets a WHERE a.task_id=$1::uuid"
+       " AND a.kind='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE) FOR UPDATE",
+       4,(const char *const[]){p[0],p[2],p[5],p[3]},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_row(tx,"SELECT sha256,size_bytes::text,storage_key FROM assets WHERE task_id=$1::uuid"
+       " AND kind='subtitle_srt' ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",1,p,&row,error))goto done;
+    const char *sha=vr_db_result_value(row,0,0,NULL),*saved=vr_db_result_value(row,0,2,NULL);
+    int64_t bytes=0;char expected[65];
+    if(!sha||strlen(sha)!=64U||!saved||strcmp(saved,key)||
+       !parse_integer(vr_db_result_value(row,0,1,NULL),&bytes)||bytes<=0||bytes>VR_HISTORICAL_SRT_LIMIT)goto unsupported;
+    memcpy(expected,sha,65U);vr_db_result_free(row);row=NULL;
+    /* Historical assets may not have a GC registration. If present the
+     * object must not be deleting/deleted, and the identity must match. */
+    snprintf(size_text,sizeof(size_text),"%" PRId64,bytes);
+    if(!vr_db_transaction_query(tx,"SELECT state='live' AND checksum_sha256=lower($2::text)"
+       " AND size_bytes=$3::bigint FROM storage_objects WHERE storage_key=$1 FOR UPDATE",
+       3,(const char *const[]){key,expected,size_text},&row,error))goto done;
+    if(vr_db_result_rows(row)>0U) {
+        const char *live=vr_db_result_value(row,0,0,NULL);
+        if(!live||strcmp(live,"t"))goto unsupported;
+    }
+    vr_db_result_free(row);row=NULL;
+    /* The prior/asset/registry locks can wait too; do not open a historical
+     * file once the current native lease has expired. */
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
+       " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
+       " AND stage='subtitle' AND state='running' AND lease_until>clock_timestamp()",
+       6,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_identity(root,key,expected,(uint64_t)bytes,digest,error))goto done;
+    /* Take the exact wall-clock fence after all row/IO waits. */
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
+       " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
+       " AND stage='subtitle' AND state='running' AND lease_until>clock_timestamp()",
+       6,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_command(tx,"UPDATE subtitle_jobs SET status='succeeded',progress=100,error_message=NULL,"
+       " request_json=jsonb_set(request_json,'{artifacts}',COALESCE(request_json->'artifacts','{}'::jsonb)||'{}'::jsonb),"
+       " lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now()"
+       " WHERE id=$1::uuid AND task_id=$2::uuid AND operation_key=$3 AND lease_owner=$4::uuid::text"
+       " AND status::text='running' AND lease_until>clock_timestamp()",
+       4,(const char *const[]){p[2],p[0],p[5],p[3]},true,error)||
+       !srt_command(tx,"UPDATE vr2_jobs SET state='succeeded',result=jsonb_build_object('srt_key',$2::text,'reused',true),"
+       " last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now() WHERE id=$1::uuid"
+       " AND lease_token=$3::uuid AND lease_until>clock_timestamp()",3,(const char *const[]){p[2],key,p[3]},true,error)||
+       !srt_command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+       " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.succeeded',jsonb_build_object('stage','subtitle',"
+       " 'result',jsonb_build_object('srt_key',$3::text,'reused',true)))",3,(const char *const[]){p[1],p[2],key},true,error)||
+       !srt_command(tx,"INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+       " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'render',$3::integer,'vr2:'||$1::uuid::text||':render:'||$3::text,'{}'::jsonb,5,'rust-v2')"
+       " ON CONFLICT(operation_key) DO NOTHING",3,(const char *const[]){p[1],p[0],gen},false,error))goto done;
+    /* Original idempotent next insert may hit an existing operation. Refuse
+     * an inconsistent or already executing next job rather than advancing. */
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE workflow_id=$1::uuid AND task_id=$2::uuid"
+       " AND generation=$3::integer AND stage='render' AND operation_key='vr2:'||$1::uuid::text||':render:'||$3::text"
+       " AND state='pending' AND attempts=0 AND max_attempts=5 AND lease_token IS NULL AND lease_until IS NULL FOR UPDATE",
+       3,(const char *const[]){p[1],p[0],gen},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_command(tx,"UPDATE vr2_workflows SET current_stage='render',updated_at=now()"
+       " WHERE id=$1::uuid AND state='running' AND current_stage='subtitle'",1,(const char *const[]){p[1]},true,error))goto done;
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
+unsupported:
+    vr_error_set(error,VR_ERROR_CONFLICT,"historical SRT completion evidence changed or unsupported");
+done:
+    vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);return okay;
 }

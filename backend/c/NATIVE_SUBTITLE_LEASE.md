@@ -158,3 +158,55 @@ settles stage, no false failure or rollback of unrelated work. C-only stale
 old token, successor and corrupt foreign task fence, concurrent idempotent
 interruption and native state/event/circuit unchanged. No model or SSE
 requests, no automatic worker activation.
+
+## Historical original SRT reuse success → Render (partial)
+
+Source-first comparison: `executor.rs::execute(Subtitle)` resolves explicit
+input/selective/resume/preferred-source/runtime ASR gates; `media/asr.rs::
+start_original_subtitle_job` starts the exact original mirror from latest
+raw asset, and `process_inner` returns only `{"srt_key":key,"reused":true}`
+when an existing non-current-job historical SRT is found (current native
+snapshot branch has distinct multi-artifact proof/result). `process` logs
+completion. `scheduler.rs::transition/settle_locked/insert_job` marks this
+mirror succeeded/100/clears error and lease/heartbeat, merges empty artifacts
+object, succeeds native job with that exact result and clears lease/error,
+emits job.succeeded and inserts Render (max_attempts5, deterministic
+operation key, pending, empty payload). Changes workflow cursor only, not
+Task status. Original auto-platform validation and dubbing_enabled precedence
+were read from task_manual.rs and media/dubbing.rs; Stage::after and original
+storage/GC locking read from domain.rs and storage.rs. Original tests,
+schema and frontend receipt/legacy subtitle access were used in earlier
+native lease work.
+
+Only the dormant scheduler settlement of an already-started local subtitle
+attempt is exposed. Does not dispatch ASR/render, prepare work, create
+original mirror or log, write/substitute SRT, or execute any model. Stricter
+scope: exact same-task legacy `sub/<Task>/...srt` historical regular file ≤8MiB,
+positive immutable asset SHA/size and current latest asset, prior lower
+generation succeeded native subtitle receipt and matching succeeded original
+mirror, prior workflow not active, exact current generation/operation/lease,
+own running original mirror with matching lease and latest raw input
+key (raw file never read), Rust-owned unstopped unpublished Task. Reject
+unsupported native-snapshot, selective/resume, special publication,
+parallel Echo/YouDub or effective auto-dub, malformed platform list;
+explicit false dubbing overrides follow original precedence. Registry row
+if present must be live and exact digest/bytes. No new registration/ref
+or cleanup mutation. Task→Workflow→Job and matching historical/asset/
+registry rows locked; check wall clock after Job lock, after asset waits,
+after bounded native nofollow descriptor hash and same-inode re-open, and
+on final mutation. More restrictive than Rust historical metadata-only reuse
+by design; missing evidence is not a successful native completion. Replay
+only recognizes exact stored same-task receipt plus correct existing Render
+identity and is read-only. Unknown next-stage collision/foreign/mismatched
+proof fails closed. No native current checkpoint, no-speech, or arbitrary
+success branch.
+
+`native_subtitle_reuse_differential.py` real guarded scoped Rust existing
+synthetic historical SRT, pre-existing immutable synthetic log file and
+synthetic raw registration (raw bytes absent), dummy ASR endpoint never
+queried; pause trigger upon actual job.succeeded prevents any Render or
+next stage claim. Paired exact native/legacy receipt and Task/flow/Render
+state, registry present/absent. C-only negative file/hash/size/namespace/
+registry/receipt/owner/lease/generation/profile cases, unchanged asset row
+lock crossing native expiry, concurrent idempotent/atomic event rollback.
+No production dispatch or Worker loop.

@@ -30,4 +30,8 @@ bool vr_native_subtitle_defer(vr_db_pool *db,const vr_native_subtitle_lease *lea
  * after a false result and must not refund or fail work because of it. */
 bool vr_native_subtitle_interrupt_trace(vr_db_pool *db,const vr_native_subtitle_lease *lease,
     uint64_t *changed,vr_error *error);
+/* Narrow completion of a verified historical legacy SRT; no ASR/render,
+ * only already-started exact subtitle mirror and prior succeeded receipt. */
+bool vr_native_subtitle_complete_reused_srt(vr_db_pool *db,const char *storage_root,
+    const vr_native_subtitle_lease *lease,const char *prior_job_id,const char *srt_key,vr_error *error);
 #endif
