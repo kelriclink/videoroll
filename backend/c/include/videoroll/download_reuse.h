@@ -27,8 +27,8 @@ bool vr_download_ordinary_reuse(vr_db_pool *database, const vr_config *config,
                                 const char *task_id, const char *workflow_id,
                                 bool *settled, vr_error *error);
 
-/* Ordinary non-Echo Worker acquisition for a new YouTube source without any
- * historical raw asset, or reuse of a registered canonical raw. */
+/* Ordinary non-Echo Worker acquisition/reuse, including safe restoration
+ * of a missing historical raw with the exact registered checksum and size. */
 bool vr_download_ordinary_run(vr_db_pool *database, const vr_config *config,
                                const char *task_id, const char *workflow_id,
                                bool *settled, vr_error *error);

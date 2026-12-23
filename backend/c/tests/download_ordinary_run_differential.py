@@ -163,13 +163,13 @@ def main():
                         assert s["job"]["state"]=="failed" and len(s["assets"])==1,s
                 finally:
                     if proc.poll() is None:stop(proc)
-            # Missing historical raw is not a fresh source; no transfer/claim.
+            # Reuse-only CLI must not claim a missing historical raw.
             e,env=setup(root,db,media,"failure")
             sql(f"INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES(gen_random_uuid(),'{e[0]}','video_raw','v2/raw/{e[0]}/historical.mp4','{'0'*64}',1)")
-            r=subprocess.run([str(f.C),"download-ordinary-run",e[0],e[1]],env=env,capture_output=True,text=True,timeout=20)
+            r=subprocess.run([str(f.C),"download-ordinary-reuse",e[0],e[1]],env=env,capture_output=True,text=True,timeout=20)
             assert r.returncode==0 and "settled: no" in r.stdout and not Path(env["CALLS"]).exists()
             assert snapshot(e)["job"]["attempts"]==0
-            print("PASS ordinary transfer pause, stale lease, raw asset race and historical missing fence")
+            print("PASS ordinary transfer pause, stale lease, raw asset race and reuse-only missing fence")
     finally:
         proxy.shutdown();proxy.server_close();thread.join(timeout=3)
         if f.created:subprocess.run(["docker","rm","-f","-v",f.CONTAINER],check=True,stdout=subprocess.DEVNULL)

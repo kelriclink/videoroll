@@ -1940,6 +1940,35 @@ done:
     return okay;
 }
 
+/* Reuse the same backend discovery for both ordinary historical restoration
+ * and normal acquisition. A missing checkpoint is success with NULL key. */
+bool vr_youtube_download_find_backend_worker(vr_db_pool *database,const vr_config *config,
+        const vr_download_job_lease *lease,bool *suspended,const char *directory_key,
+        char **storage_key,uint64_t *size_bytes,int64_t *duration_ms,vr_error *error) {
+    static const char *const backend_names[]={"parallel","native","native-tv-android-web","native-android-web"};
+    *storage_key=NULL;*size_bytes=0;*duration_ms=0;
+    for (size_t i=0;i<sizeof(backend_names)/sizeof(backend_names[0]);++i) {
+        char key[1025];char *candidate=NULL;bool found=false;
+        uint64_t n=0;int64_t ms=0;
+        int count=snprintf(key,sizeof(key),"%s/%s",directory_key,backend_names[i]);
+        if (count<0 || (size_t)count>=sizeof(key)) {
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"download storage path is too long");goto fail;
+        }
+        if (!completed_source_find(database,config,lease,suspended,key,&found,&candidate,&n,&ms,error)) goto fail;
+        if (!found) continue;
+        if (*storage_key) {
+            free(candidate);
+            vr_error_set(error,VR_ERROR_CONFLICT,"multiple completed backend outputs require reconciliation");
+            goto fail;
+        }
+        *storage_key=candidate;*size_bytes=n;*duration_ms=ms;
+    }
+    return true;
+fail:
+    free(*storage_key);*storage_key=NULL;*size_bytes=0;*duration_ms=0;
+    return false;
+}
+
 static bool download_backend_fallback(vr_download_backend current,
                                       vr_download_failure_kind failure,
                                       bool compatibility,
@@ -1970,9 +1999,6 @@ static bool youtube_download_run_internal(vr_db_pool *database, const vr_config 
                              const char *url, const char *directory_key,
                              char **storage_key, uint64_t *size_bytes,
                              int64_t *duration_ms, bool *suspended, vr_error *error) {
-    static const char *const backend_names[] = {
-        "parallel", "native", "native-tv-android-web", "native-android-web"
-    };
     char *cookies = NULL;
     size_t cookies_length = 0U;
     char *proxy = NULL;
@@ -1982,10 +2008,6 @@ static bool youtube_download_run_internal(vr_db_pool *database, const vr_config 
     bool parallel_enabled = true;
     uint64_t connections = 8U;
     bool use_aria2 = false;
-    char *recovered_key = NULL;
-    uint64_t recovered_size = 0U;
-    int64_t recovered_duration = 0;
-    bool recovered = false;
     bool succeeded = false;
     vr_download_backend backend = DOWNLOAD_BACKEND_NATIVE;
     bool retried_stall = false;
@@ -2018,43 +2040,9 @@ static bool youtube_download_run_internal(vr_db_pool *database, const vr_config 
         use_aria2 = true;
         backend = DOWNLOAD_BACKEND_PARALLEL;
     }
-    for (size_t index = 0U;
-         index < sizeof(backend_names) / sizeof(backend_names[0]); ++index) {
-        char backend_key[1025];
-        int written = snprintf(backend_key, sizeof(backend_key), "%s/%s",
-                               directory_key, backend_names[index]);
-        bool found = false;
-        char *candidate_key = NULL;
-        uint64_t candidate_size = 0U;
-        int64_t candidate_duration = 0;
-        if (written < 0 || (size_t)written >= sizeof(backend_key)) {
-            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                         "download storage path is too long");
-            goto done;
-        }
-        if (!completed_source_find(database, config, lease, suspended, backend_key, &found, &candidate_key,
-                &candidate_size, &candidate_duration, error)) goto done;
-        if (found) {
-            if (recovered) {
-                free(candidate_key);
-                vr_error_set(error, VR_ERROR_CONFLICT,
-                             "multiple completed backend outputs require reconciliation");
-                goto done;
-            }
-            recovered = true;
-            recovered_key = candidate_key;
-            recovered_size = candidate_size;
-            recovered_duration = candidate_duration;
-        }
-    }
-    if (recovered) {
-        *storage_key = recovered_key;
-        recovered_key = NULL;
-        *size_bytes = recovered_size;
-        *duration_ms = recovered_duration;
-        succeeded = true;
-        goto done;
-    }
+    if (!vr_youtube_download_find_backend_worker(database,config,lease,suspended,directory_key,
+            storage_key,size_bytes,duration_ms,error)) goto done;
+    if (*storage_key) {succeeded=true;goto done;}
 
     for (;;) {
         if (suspended != NULL) {
@@ -2144,7 +2132,6 @@ static bool youtube_download_run_internal(vr_db_pool *database, const vr_config 
         goto done;
     }
 done:
-    free(recovered_key);
     vr_secret_compat_free(cookies, cookies_length);
     free(proxy);
     if (succeeded) vr_error_clear(error);
