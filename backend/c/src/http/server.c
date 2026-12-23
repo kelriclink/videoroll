@@ -91,7 +91,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -165,6 +165,8 @@ struct vr_http_workdir_job {
     char provider_id[129];
     bool cancel_session; /* DELETE only, never set for GET or workdir */
     unsigned int status;
+    char *request_body;
+    size_t request_length;
     char *body;
 };
 
@@ -172,6 +174,8 @@ static void workdir_job_unref(vr_http_workdir_job *job) {
     if (job != NULL && atomic_fetch_sub(&job->references, 1U) == 1U) {
         if (job->body != NULL) vr_crypto_clear(job->body, strlen(job->body));
         free(job->body);
+        if (job->request_body!=NULL) vr_crypto_clear(job->request_body,job->request_length);
+        free(job->request_body);
         free(job);
     }
 }
@@ -219,6 +223,9 @@ static void *workdir_job_run(void *argument) {
         job->status = (unsigned int)(job->kind == VR_FS_SUBTITLE_QUALITY
             ? vr_subtitle_quality_read(context->database, &context->queue_state->db_lane,
                                        context->config->storage_root, job->task_id, &job->cancelled, &job->body, &error)
+            : job->kind == VR_FS_SUBTITLE_CONTEXT_WRITE
+              ? vr_subtitle_translation_context_write(context->database,&context->queue_state->db_lane,
+                  context->config->storage_root,job->task_id,job->request_body,job->request_length,&job->cancelled,&job->body,&error)
             : job->kind == VR_FS_SUBTITLE_CONTEXT
               ? vr_subtitle_translation_context_read(context->database, &context->queue_state->db_lane,
                   context->config->storage_root, job->task_id, &job->cancelled, &job->body, &error)
@@ -4425,6 +4432,9 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
     }
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE) {
+        job->request_body=session->request_body;job->request_length=session->request_body_length;
+    }
     pthread_attr_t attributes;
     pthread_t thread;
     int rc = pthread_attr_init(&attributes);
@@ -4439,6 +4449,9 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         const char *body="{\"detail\":\"internal server error\"}";
         return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
             queue_response(wsi,session,500U,body);
+    }
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE) {
+        session->request_body=NULL;session->request_body_length=0U;
     }
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
@@ -4487,7 +4500,10 @@ static int subtitle_report_handler(struct lws *wsi,vr_http_session *session,
         canonical[at++]=hex[uuid[i]>>4U];canonical[at++]=hex[uuid[i]&15U];
     }
     canonical[at]='\0';
-    return start_workdir_job_with_task(wsi,session,context,
+    bool write=context_mode&&strcmp(session->method,"PUT")==0;
+    if (write&&!bilibili_auth_json_content_type(wsi))
+        return queue_response(wsi,session,415U,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
+    return start_workdir_job_with_task(wsi,session,context,write?VR_FS_SUBTITLE_CONTEXT_WRITE:
         context_mode?VR_FS_SUBTITLE_CONTEXT:VR_FS_SUBTITLE_QUALITY,canonical);
 }
 
@@ -4849,8 +4865,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
         if (strcmp(route->service,"subtitle_service")==0 &&
-            (strcmp(route->handler,"get_task_subtitle_quality")==0 || strcmp(route->handler,"get_task_translation_context")==0))
-            return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_translation_context")==0);
+            (strcmp(route->handler,"get_task_subtitle_quality")==0 || strcmp(route->handler,"get_task_translation_context")==0 ||
+             strcmp(route->handler,"put_task_translation_context")==0))
+            return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_subtitle_quality")!=0);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_intel_hardware_view")==0)
             return start_workdir_job(wsi,session,context,VR_FS_INTEL_HARDWARE);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
@@ -5298,8 +5315,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                               "{\"detail\":\"youtube browser operation not found\"}");
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
     if (strcmp(route->service,"subtitle_service")==0 &&
-        (strcmp(route->handler,"get_task_subtitle_quality")==0 || strcmp(route->handler,"get_task_translation_context")==0))
-        return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_translation_context")==0);
+        (strcmp(route->handler,"get_task_subtitle_quality")==0 || strcmp(route->handler,"get_task_translation_context")==0 ||
+         strcmp(route->handler,"put_task_translation_context")==0))
+        return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_subtitle_quality")!=0);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_intel_hardware_view")==0)
         return start_workdir_job(wsi,session,context,VR_FS_INTEL_HARDWARE);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)

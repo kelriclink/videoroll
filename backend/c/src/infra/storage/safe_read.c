@@ -455,6 +455,123 @@ bool vr_storage_read_file(const char *storage_root, const char *storage_key,
     return true;
 }
 
+struct vr_storage_new_file {
+    int directory;
+    dev_t device;
+    ino_t inode;
+    char name[VR_STORAGE_KEY_LIMIT+1U];
+};
+
+static bool same_installed_file(const vr_storage_new_file *file) {
+    struct stat current;
+    return fstatat(file->directory,file->name,&current,AT_SYMLINK_NOFOLLOW)==0 &&
+        S_ISREG(current.st_mode) && current.st_dev==file->device && current.st_ino==file->inode;
+}
+
+bool vr_storage_new_file_finish(vr_storage_new_file *file,bool keep,vr_error *error) {
+    vr_error_clear(error);
+    if (file==NULL) return true;
+    bool okay=true;
+    if (!keep) {
+        if (same_installed_file(file)) {
+            if (unlinkat(file->directory,file->name,0)!=0 || fsync(file->directory)!=0) okay=false;
+        } else {
+            /* Missing/replaced destination: never remove a different inode. */
+            struct stat unused;
+            if (fstatat(file->directory,file->name,&unused,AT_SYMLINK_NOFOLLOW)==0 || errno!=ENOENT) okay=false;
+        }
+    }
+    (void)close(file->directory);free(file);
+    if (!okay) vr_error_set(error,VR_ERROR_INTERNAL,"new storage file rollback unavailable");
+    return okay;
+}
+
+bool vr_storage_install_new(const char *storage_root,const char *storage_key,
+                            const char *contents,size_t contents_length,
+                            vr_storage_new_file **installed,vr_error *error) {
+    if (installed!=NULL) *installed=NULL;
+    if (installed==NULL || storage_root==NULL || storage_key==NULL ||
+        (contents_length!=0U && contents==NULL) ||
+        !vr_storage_key_valid(storage_key,strlen(storage_key))) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid storage key");return false;
+    }
+    vr_storage_new_file *file=calloc(1U,sizeof(*file));
+    if (file==NULL) {vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"new storage file allocation failed");return false;}
+    file->directory=-1;
+    char path[VR_STORAGE_KEY_LIMIT+1U],temp[96]={0};
+    size_t length=strlen(storage_key),cursor=0U,written=0U;
+    memcpy(path,storage_key,length+1U);
+    int fd=-1;bool temp_created=false,published=false,okay=false;
+    file->directory=open(storage_root,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if (file->directory<0) goto io;
+    while(cursor<length) {
+        char *slash=strchr(path+cursor,'/');
+        if (slash==NULL) break;
+        *slash='\0';
+        int next=openat(file->directory,path+cursor,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+        if (next<0 && errno==ENOENT) {
+            if (mkdirat(file->directory,path+cursor,S_IRWXU)!=0 && errno!=EEXIST) goto io;
+            if (fsync(file->directory)!=0) goto io;
+            next=openat(file->directory,path+cursor,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+        }
+        if (next<0) {
+            if (storage_component_is_symlink(file->directory,path+cursor)) {
+                vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"symbolic link in storage path");goto done;
+            }
+            goto io;
+        }
+        (void)close(file->directory);file->directory=next;cursor=(size_t)(slash-path)+1U;
+    }
+    memcpy(file->name,path+cursor,length-cursor+1U);
+    for(unsigned int attempt=0U;attempt<32U;++attempt) {
+        uint64_t seq=atomic_fetch_add_explicit(&storage_temp_sequence,1U,memory_order_relaxed);
+        int n=snprintf(temp,sizeof(temp),".vr-new-%ld-%llu",(long)getpid(),(unsigned long long)seq);
+        if (n<0 || (size_t)n>=sizeof(temp)) goto io;
+        fd=openat(file->directory,temp,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,S_IRUSR|S_IWUSR);
+        if (fd>=0) {temp_created=true;break;}
+        if (errno!=EEXIST) goto io;
+    }
+    if (fd<0) goto io;
+    while(written<contents_length) {
+        ssize_t amount=write(fd,contents+written,contents_length-written);
+        if (amount<0 && errno==EINTR) continue;
+        if (amount<=0) goto io;
+        written+=(size_t)amount;
+    }
+    struct stat identity,temp_identity;
+    if (fsync(fd)!=0 || fstat(fd,&identity)!=0 || !S_ISREG(identity.st_mode) ||
+        fstatat(file->directory,temp,&temp_identity,AT_SYMLINK_NOFOLLOW)!=0 ||
+        identity.st_dev!=temp_identity.st_dev || identity.st_ino!=temp_identity.st_ino) goto io;
+    file->device=identity.st_dev;file->inode=identity.st_ino;
+    /* linkat is atomic no-replace; a preexisting regular or symlink name is
+     * never overwritten. Only the temporary file we created is linked. */
+    if (linkat(file->directory,temp,file->directory,file->name,0)!=0) {
+        if (errno==EEXIST) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"new storage file already exists");goto done;
+        }
+        goto io;
+    }
+    published=true;
+    if (!same_installed_file(file) || unlinkat(file->directory,temp,0)!=0) goto io;
+    temp_created=false;
+    if (close(fd)!=0) {fd=-1;goto io;} fd=-1;
+    if (fsync(file->directory)!=0) goto io;
+    okay=true;*installed=file;vr_error_clear(error);goto done;
+io:
+    vr_error_set(error,VR_ERROR_INTERNAL,"new storage file unavailable");
+done:
+    if (fd>=0) (void)close(fd);
+    if (temp_created) (void)unlinkat(file->directory,temp,0);
+    if (!okay) {
+        if (published && same_installed_file(file)) {
+            (void)unlinkat(file->directory,file->name,0);(void)fsync(file->directory);
+        }
+        if (file->directory>=0) (void)close(file->directory);
+        free(file);
+    }
+    return okay;
+}
+
 bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
                              const char *contents, size_t contents_length,
                              vr_error *error) {

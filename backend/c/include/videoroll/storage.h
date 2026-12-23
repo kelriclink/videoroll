@@ -38,5 +38,13 @@ bool vr_storage_fd_sha256(int descriptor, char hex_digest[65], uint64_t *file_si
 bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
                              const char *contents, size_t contents_length,
                              vr_error *error);
+/* Creates a new regular file atomically without replacing any existing name.
+ * Retains a pinned parent directory and inode identity for rollback before DB
+ * commit. Finish always releases handle; keep=true never unlinks. */
+typedef struct vr_storage_new_file vr_storage_new_file;
+bool vr_storage_install_new(const char *storage_root,const char *storage_key,
+                            const char *contents,size_t contents_length,
+                            vr_storage_new_file **installed,vr_error *error);
+bool vr_storage_new_file_finish(vr_storage_new_file *installed,bool keep,vr_error *error);
 
 #endif

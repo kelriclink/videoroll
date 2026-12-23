@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 97 | 8 | 27 |
-| `subtitle_service` | 55 | 33 | 3 | 19 |
+| `subtitle_service` | 55 | 34 | 3 | 18 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **151** | **13** | **53** |
+| **合计** | **217** | **152** | **13** | **52** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -269,6 +269,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：手工 subtitle translation-context PUT（原子文件 + 原 legacy job pointer）
+- 编码前读完整 `subtitle_context_write_v1.rs::{save_context,term_map,changed_source_terms,contains_term,affected_indices}` 与 parent::context_memory/read_job_report、storage checked key、原 browser gateway UUID/standalone service auth、schema/原 `python_rust_subtitle_render_diff.py` 对比 fixture/frontend PUT caller。原无额外设置写 gate；仅授权入口，latest original subtitle_job FOR UPDATE（无 owner/status filter，job不存在才查 task）、先读 previous stored key（NotFound 容忍，malformed/symlink非法拒绝）、规范 memory 非空、summary raw nonempty 选新否则旧再 trim/500 scalars、原 changed terms + latest segments_json asset primary-only indices/secondary-only row编号，无实际 media decode/推理。C 复用 prior GET memory、delta/indices 和完整 receipt/request 4MiB/原 artifact 2MiB validator；asset lookup 在同一 READ COMMITTED transaction（原 Rust另 pool connection），不占 standalone第二连接；保持 lock order，3s per-statement timeout，128MiB aggregate matching 安全限，body 原2MiB cap/MIME/json/UUID boundary，bounded detached FS worker (2 slots/诊断单DB lane)，已观察 cancellation 在 commit 前 fail closed。原提取器状态核验，错误 body/transport/chunked 未全面字节验收。
+- 文件只由 server 生成 `sub/{task}/translation_context/manual-<v4uuid>.json`，不接收 caller path；payload version=1/summary/memory、旧 pointer 其他 request/artifacts 字段保留，更新同一 row request_json/updated_at，不变 task/workflow/assets/worker。C `vr_storage_install_new` fd-relative O_NOFOLLOW mkdir/open、fsync(file + created ancestor parents + final dir)、atomic linkat no-replace（同名/符号链接绝不覆盖；更严格 than Rust rename）、pinned parent fd + inode identity rollback（不删后来替换 inode），2MiB bounded artifact；mode0600/0700 安全强化。确定 UPDATE/commit尝试前失败先 rollback 再清理自己安装的新文件；**任何 COMMIT attempt 后错误保留该文件**，可能留下 orphan，避免网络回执未知时误删已提交 DB pointer；原 Rust commit error 会删文件，此安全差异明确。未做跨进程崩溃/网络黑洞/恶意同UID竞态完整验收，FS挂死 syscall 不可中断，失败删除也可能留 orphan，不自动清扫。
+- `subtitle_context_write_differential.py` 实际隔离 PG18 Rust/C API/HMAC 两入口 40 组 paired 核验 exact DTO/GET readback/parsed JSON artifact、旧 pointer/非原 job fields/更新时间、owner/state/legacy tie、summary fallback/empty、no prior/malformed/path/ignored body key、latest source malformed/no fallback、missing task/job、auth/MIME/invalid/2MiB body、生成目录 symlink拒绝/外部 canary不变；真实 UPDATE trigger rollback 无新文件、deferred COMMIT trigger失败 C保留自己 orphan/pointer仍旧（Rust删文件）及同 row lock串行两个提交/第三503、health/knowledge spare DB、断开 peer 后 lock release 无 pointer/file mutation。`vr_storage_new_file_test` 实际临时目录同名/并发 no-replace、abort/keep/pinned rollback identity、replacement/symlink 安全。原 GET context、C unit/audit 本轮回归（quality GET 共享 loader 已在上一批复跑）；仅隔离数据/临时文件，未部署，route implemented/inventory_only。实际 lost COMMIT reply 未注入，但未确认提交错误分支统一 keep，已通过 deferred COMMIT failure。
 
 ### 本次迁移记录：PostgreSQL COMMIT 命令标签安全修复
 - 现有 C libpq commit wrapper 以前将任意 PGRES_COMMAND_OK 判断为提交成功；真实 PG18 已 abort transaction 后 COMMIT 可返回成功协议状态但命令标签 ROLLBACK。现在同时要求 PQcmdStatus == COMMIT，不变其他事务接口/生产配置。`db_commit_differential.py` 实际隔离 PG18 psql 证明 ROLLBACK tag，C 成功提交/abort COMMIT false/已提交行仍正确；原 `subtitle_queue_settings_differential.py` 双入口、版本/并发/回滚/提交后查询回归通过。为后续 context 写入文件/DB 一致性基础；commit false 不应被当作可安全删除已安装文件（网络结果可能不确定）。
