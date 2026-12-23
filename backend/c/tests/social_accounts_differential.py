@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Actual Rust/C SAU account list proxy parity and off-loop transport tests.
+"""Actual Rust/C SAU account list, login-session lookup/cancel and off-loop tests.
 
 Local HMAC-checked sidecar only. No real login, credentials, publisher,
 external network or production database. Independently tests origin
@@ -40,13 +40,22 @@ class Sidecar(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.mode = (200, json.dumps(ROWS, ensure_ascii=False).encode(), 0.0)
         self.requests = []
+        self.wire_requests = []
         self.lock = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        self.respond()
+
+    def do_DELETE(self):
+        self.respond()
+
+    def respond(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         with self.server.lock:
             self.server.requests.append((self.path, self.headers.get("x-videoroll-internal-token")))
+            self.server.wire_requests.append((self.command, self.path, self.headers.get("x-videoroll-internal-token"), body))
             status, payload, delay = self.server.mode
         if delay:
             time.sleep(delay)
@@ -108,9 +117,9 @@ def get(port, path=PATH, auth=AUTH, timeout=12):
         return response.status, json.load(response)
 
 
-def abandoned(port, path=PATH):
+def abandoned(port, path=PATH, method="GET"):
     peer = socket.create_connection(("127.0.0.1", port), timeout=2)
-    peer.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+    peer.sendall((f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                   f"x-videoroll-v2-internal-token: {f.TOKEN}\r\n"
                   "Connection: close\r\n\r\n").encode("ascii"))
     return peer
@@ -164,13 +173,14 @@ def session_cases(sidecar, ports):
     # Router/percent decoding may differ; neither runtime may send a malformed
     # UUID/path to the sidecar. These are rejection-only, not exact wire claims.
     for form in (SESSION_ID + "%2Fother", "%2F%2Fexample.test", "bad%00suffix",
+                 SESSION_ID + "%00suffix",
                  SESSION_ID + "%3Fpath=accounts", SESSION_ID + "%23fragment"):
         for index, port in enumerate(ports):
             try:
                 response = request(port, SESSION_PATH + form, AUTH)
             except RemoteDisconnected:
                 # libwebsockets can reject encoded NUL before dispatch.
-                assert index == 1 and form == "bad%00suffix", (index, form)
+                assert index == 1 and form in ("bad%00suffix", SESSION_ID + "%00suffix"), (index, form)
             else:
                 assert response.status in (400, 404), (form, response)
     assert len(calls(sidecar)) == before
@@ -185,6 +195,66 @@ def session_cases(sidecar, ports):
         exact(ports, SESSION_PATH + SESSION_ID, expected, AUTH)
         assert calls(sidecar)[before:] == [(SESSION_UPSTREAM, TOKEN)] * 2
     print("PASS GET login-session canonical UUID/path, query isolation, errors/auth and exact Rust/C results", flush=True)
+
+
+def cancel_request(port, path, auth=AUTH, body=None):
+    headers = dict(auth)
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        response = urlopen(Request(f"http://127.0.0.1:{port}" + path, method="DELETE",
+                                   headers=headers, data=body), timeout=10)
+    except HTTPError as error:
+        response = error
+    with response:
+        media_type = response.headers.get("Content-Type")
+        raw = response.read()
+        return Response(response.status, media_type, json.loads(raw) if media_type == "application/json" else raw, ())
+
+
+def cancel_cases(sidecar, ports):
+    expected_row = {"id": SESSION_ID, "state": "canceled"}
+    exact_wire = ("DELETE", SESSION_UPSTREAM, TOKEN, b"")
+    mode(sidecar, 200, expected_row)
+    for form, body in ((SESSION_ID, None), (SESSION_ID.upper(), None),
+                       (SESSION_ID.replace("-", ""), None), ("%7B" + SESSION_ID + "%7D", None),
+                       ("urn:uuid:" + SESSION_ID, None),
+                       (SESSION_ID + "?path=/accounts&platform=evil", b"not-json")):
+        before = len(calls(sidecar))
+        pair = [cancel_request(port, SESSION_PATH + form, body=body) for port in ports]
+        assert pair == [json_response(200, expected_row)] * 2, (form, pair)
+        assert sidecar.wire_requests[before:] == [exact_wire] * 2
+    before = len(calls(sidecar))
+    for form in ("bad", SESSION_ID[:-1], "douyin"):
+        pair = [cancel_request(port, SESSION_PATH + form) for port in ports]
+        assert pair[0] == pair[1] and pair[0].status == 400, (form, pair)
+        assert [cancel_request(port, SESSION_PATH + form, auth={}) for port in ports] == [
+            json_response(401, {"detail": "not authorized"})] * 2
+    assert [cancel_request(port, SESSION_PATH + SESSION_ID, auth={}) for port in ports] == [
+        json_response(401, {"detail": "not authorized"})] * 2
+    for form in (SESSION_ID + "%00suffix", SESSION_ID + "%2Fother",
+                 SESSION_ID + "%3Fpath=accounts", SESSION_ID + "%23fragment"):
+        for index, port in enumerate(ports):
+            try:
+                response = cancel_request(port, SESSION_PATH + form)
+            except RemoteDisconnected:
+                assert index == 1 and form == SESSION_ID + "%00suffix"
+            else:
+                assert response.status in (400, 404), (form, response)
+    assert len(calls(sidecar)) == before
+    for code, payload, expected in (
+            (404, {"detail": "session not found"}, json_response(404, {"detail": "resource not found: session not found"})),
+            (409, {"detail": "session expired"}, json_response(409, {"detail": "conflict: session expired"})),
+            (422, {"detail": "invalid"}, json_response(400, {"detail": "invalid input: invalid"})),
+            (403, {}, json_response(401, {"detail": "not authorized"})),
+            (302, {"detail": "redirect"}, json_response(502, {"detail": "upstream temporarily unavailable"})),
+            (502, {}, json_response(502, {"detail": "upstream temporarily unavailable"}))):
+        before = len(calls(sidecar))
+        mode(sidecar, code, payload)
+        pair = [cancel_request(port, SESSION_PATH + SESSION_ID) for port in ports]
+        assert pair == [expected] * 2, (code, pair)
+        assert sidecar.wire_requests[before:] == [exact_wire] * 2, "unexpected redirect/retry or body"
+    print("PASS DELETE login-session exact cancel method/path/no body, UUID/auth/errors, malformed path rejected, no retry/redirect", flush=True)
 
 
 def main():
@@ -254,6 +324,7 @@ def main():
                     check(sidecar, ports, "", unavailable, "/accounts")
 
                 session_cases(sidecar, ports)
+                cancel_cases(sidecar, ports)
                 mode(sidecar, 200, ROWS, delay=3.0)
                 c_port = ports[1]
                 before = len(calls(sidecar))
@@ -266,6 +337,7 @@ def main():
                     # Workdir GET has an independent worker quota.
                     assert get(c_port, "/api/v1/maintenance/workdir")[0] == 200
                     assert get(c_port) == get(c_port, SESSION_PATH + SESSION_ID) == (503, {"detail": "social account service busy"})
+                    assert cancel_request(c_port, SESSION_PATH + SESSION_ID) == json_response(503, {"detail": "social account service busy"})
                     assert all(x.result(timeout=8) == (200, ROWS) for x in slow)
                     before = len(calls(sidecar))
                     in_flight = pool.submit(retry_busy, c_port)
@@ -279,19 +351,20 @@ def main():
                     assert not in_flight.done(), "disconnect did not recycle worker quota"
                     assert replacement.result(timeout=8) == (200, ROWS)
                     assert in_flight.result(timeout=8) == (200, ROWS)
-                assert f.sql(state_sql) == before_state, "GET accounts mutated DB state"
+                assert f.sql(state_sql) == before_state, "SAU proxy mutated orchestration DB state"
                 print("PASS local SAU transport, HMAC, bounds, exact responses, concurrent health, independent workdir quota and disconnect cancellation", flush=True)
                 mode(sidecar, 200, ROWS, delay=10.0)
                 before = len(calls(sidecar))
-                abandoned_socket = abandoned(c_port, SESSION_PATH + SESSION_ID)
+                abandoned_socket = abandoned(c_port, SESSION_PATH + SESSION_ID, "DELETE")
                 try:
                     wait_calls(sidecar, before + 1)
+                    assert sidecar.wire_requests[before:] == [("DELETE", SESSION_UPSTREAM, TOKEN, b"")]
                     process = instances[1][0]
                     process.terminate()
                     assert process.wait(timeout=5) == 0
                 finally:
                     abandoned_socket.close()
-                print("PASS social account scanner canceled and drained on server shutdown", flush=True)
+                print("PASS in-flight synthetic session DELETE canceled and drained on server shutdown", flush=True)
             finally:
                 for instance in reversed(instances):
                     f.stop(instance)
@@ -316,6 +389,9 @@ def main():
                     for binary in (f.RUST, f.C):
                         pair.append(f.start(binary, root, db))
                     check(sidecar, [x[2] for x in pair], "", expected)
+                    before = len(calls(sidecar))
+                    assert [cancel_request(x[2], SESSION_PATH + SESSION_ID) for x in pair] == [expected] * 2
+                    assert len(calls(sidecar)) == before
                 finally:
                     for instance in reversed(pair):
                         f.stop(instance)

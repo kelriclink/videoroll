@@ -8,4 +8,7 @@ unsigned int vr_social_accounts_get(const vr_config *config, const char *platfor
 /* Fixed SAU login-sessions GET by canonical lowercase UUID only. */
 unsigned int vr_social_login_session_get(const vr_config *config, const char *session_id,
                                          const atomic_bool *cancelled, char **body);
+/* Fixed SAU login-sessions DELETE by canonical lowercase UUID only. */
+unsigned int vr_social_login_session_cancel(const vr_config *config, const char *session_id,
+                                            const atomic_bool *cancelled, char **body);
 #endif

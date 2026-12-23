@@ -129,6 +129,7 @@ struct vr_http_workdir_job {
     bool social_accounts;
     const char *platform; /* NULL or static allow-listed platform */
     char session_id[37]; /* owned canonical UUID, or empty for accounts */
+    bool cancel_session; /* DELETE only, never set for GET or workdir */
     unsigned int status;
     char *body;
 };
@@ -158,11 +159,15 @@ static void *workdir_job_run(void *argument) {
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
                                                 : &context->workdir_inflight;
     if (job->social_accounts) {
-        job->status = job->session_id[0]
-            ? vr_social_login_session_get(context->config, job->session_id,
-                                           &job->cancelled, &job->body)
-            : vr_social_accounts_get(context->config, job->platform,
-                                      &job->cancelled, &job->body);
+        if (job->cancel_session)
+            job->status = vr_social_login_session_cancel(context->config, job->session_id,
+                                                         &job->cancelled, &job->body);
+        else if (job->session_id[0])
+            job->status = vr_social_login_session_get(context->config, job->session_id,
+                                                      &job->cancelled, &job->body);
+        else
+            job->status = vr_social_accounts_get(context->config, job->platform,
+                                                 &job->cancelled, &job->body);
     } else {
         vr_error error;
         job->status = vr_workdir_maintenance_json(context->database, &job->cancelled,
@@ -4006,7 +4011,7 @@ static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
 
 /* Shared deferred GET lifecycle; operation-specific quotas prevent one
  * slow SAU origin starving workdir reports (or the reverse). */
-static int start_read_job(struct lws *wsi, vr_http_session *session,
+static int start_deferred_job(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
@@ -4031,7 +4036,10 @@ static int start_read_job(struct lws *wsi, vr_http_session *session,
     job->context = context;
     job->social_accounts = social_accounts;
     job->platform = platform;
-    if (session_id != NULL) memcpy(job->session_id, session_id, sizeof(job->session_id));
+    if (session_id != NULL) {
+        memcpy(job->session_id, session_id, sizeof(job->session_id));
+        job->cancel_session = strcmp(session->method, "DELETE") == 0;
+    }
     pthread_attr_t attributes;
     pthread_t thread;
     int rc = pthread_attr_init(&attributes);
@@ -4095,7 +4103,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
                     "text/plain; charset=utf-8", NULL, NULL);
         }
     }
-    if (count == 0U) return start_read_job(wsi, session, context, true, NULL, NULL);
+    if (count == 0U) return start_deferred_job(wsi, session, context, true, NULL, NULL);
     const int length = lws_get_urlarg_by_name_safe(wsi, key, value, (int)sizeof(value));
     const char *platform = NULL;
     if (length >= 0 && (size_t)length < sizeof(value) &&
@@ -4107,7 +4115,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
     if (platform == NULL)
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid input: unsupported SAU platform\"}");
-    return start_read_job(wsi, session, context, true, platform, NULL);
+    return start_deferred_job(wsi, session, context, true, platform, NULL);
 }
 
 static int social_login_session_handler(struct lws *wsi, vr_http_session *session,
@@ -4129,7 +4137,7 @@ static int social_login_session_handler(struct lws *wsi, vr_http_session *sessio
         return queue_response_with_type(wsi, session, 400U, message,
                                         "text/plain; charset=utf-8", NULL, NULL);
     }
-    return start_read_job(wsi, session, context, true, NULL, id);
+    return start_deferred_job(wsi, session, context, true, NULL, id);
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -4425,7 +4433,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_workdir_maintenance") == 0) {
-        return start_read_job(wsi, session, context, false, NULL, NULL);
+        return start_deferred_job(wsi, session, context, false, NULL, NULL);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
@@ -4433,8 +4441,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return social_accounts_handler(wsi, session, context);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "get_social_login_session") == 0) {
+        ((strcmp(session->method, "GET") == 0 &&
+          strcmp(route->handler, "get_social_login_session") == 0) ||
+         (strcmp(session->method, "DELETE") == 0 &&
+          strcmp(route->handler, "cancel_social_login_session") == 0))) {
         return social_login_session_handler(wsi, session, context, path);
     }
     if (strcmp(route->service, "subtitle_service") == 0 &&
@@ -4816,7 +4826,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             "/api/v1/settings/publish/social/login-sessions/";
         if (query != NULL &&
             !(strcmp(context->service_role, "orchestrator_api") == 0 &&
-              strcmp(method_name, "GET") == 0 &&
+              (strcmp(method_name, "GET") == 0 || strcmp(method_name, "DELETE") == 0) &&
               strncmp(session->path, social_session_prefix,
                       sizeof(social_session_prefix) - 1U) == 0)) {
             session->path[(size_t)(query - session->path)] = '\0';

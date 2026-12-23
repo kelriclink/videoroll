@@ -10,19 +10,25 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 88 | 6 | 38 |
+| `orchestrator_api` | 132 | 89 | 6 | 37 |
 | `subtitle_service` | 55 | 18 | 1 | 36 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **123** | **9** | **85** |
+| **合计** | **217** | **124** | **9** | **84** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：SAU 登录会话取消
+
+- 对照 Rust `social_accounts.rs::cancel_session`、`Path<Uuid>`、原 router/core_router 权限边界、`call/trusted_sidecar/sidecar_resource/service_token`、config/error、`sau_publish_isolated.sh`、`contract_parity_64.py` 以及 SettingsPublishPage 的取消按钮。原 Rust 仅向已有 SAU sidecar 发送固定 DELETE /login-sessions/{uuid}，不向数据库写状态、不转发 query/body，不创建或登录账号。
+- C 对同一路径的 DELETE 复用固定 canonical UUID、HMAC、可信 origin、bounded worker、错误和取消边界；只由专用 wrapper 设置 DELETE，无任意 method、重定向或应用层重试。客户端断开/上游错误不能证明已取消，保持原不确定性，不自动重发，不声称 rollback。
+- 实际隔离 PG18/Rust/C/mock `social_accounts_differential.py` 精确比较 method/path/HMAC/空 body、合法 UUID/无效 UUID/鉴权、忽略来访 query/body、404/409/422/403/302/502、无重定向或额外请求、恶意编码分隔符拒绝、共享 quota、mock 在途 DELETE 退出取消与原数据库快照不变；特别补测合法 UUID + %00suffix 对 GET 与 DELETE 均不触发上游。LWS 编码 NUL 可能在路由前断开，非逐字 wire match。未启动真实 SAU/login，未部署，inventory_only。
 
 ### 本次迁移记录：SAU 登录会话查询
 

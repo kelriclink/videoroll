@@ -48,7 +48,7 @@ static unsigned int error_response(unsigned int code, const char *prefix,
  * Rust host_str on IPv6 includes brackets, so the existing `::1` match
  * does not admit an IPv6 HTTP origin; preserve this measured behavior.
  * External HTTP is rejected before adding the HMAC or making any request. */
-static unsigned int read_url(const char *base, const char *platform,
+static unsigned int sau_url(const char *base, const char *platform,
                                  const char *session_id,
                                  CURLU **result, char **body) {
     CURLU *url = curl_url();
@@ -217,8 +217,9 @@ static unsigned int parsed_response(long status, vr_json_document *doc,
     return okay ? mapped : 500U;
 }
 
-static unsigned int social_get(const vr_config *config, const char *platform,
-                               const char *session_id, const atomic_bool *cancelled, char **body) {
+static unsigned int social_request(const vr_config *config, const char *platform,
+                                   const char *session_id, bool cancel_session,
+                                   const atomic_bool *cancelled, char **body) {
     CURLU *url = NULL;
     CURL *client = NULL;
     struct curl_slist *headers = NULL;
@@ -232,7 +233,7 @@ static unsigned int social_get(const vr_config *config, const char *platform,
         return error_response(400U, "invalid input: ", "unsupported SAU platform", body);
     if (config->social_publisher_url == NULL || !vr_curl_runtime_init(&error))
         return error_response(502U, "", "upstream temporarily unavailable", body);
-    unsigned int result = read_url(config->social_publisher_url, platform, session_id, &url, body);
+    unsigned int result = sau_url(config->social_publisher_url, platform, session_id, &url, body);
     if (result != 200U) return result;
     result = 502U;
     if (!sau_header(config->legacy_internal_secret, header)) goto done;
@@ -255,6 +256,10 @@ static unsigned int social_get(const vr_config *config, const char *platform,
         curl_easy_setopt(client, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK ||
         /* Service origin directly, never send the HMAC to a proxy. */
         curl_easy_setopt(client, CURLOPT_PROXY, "") != CURLE_OK) goto done;
+    /* Only the dedicated cancel wrapper requests DELETE. No upload body,
+     * query, redirect, automatic fallback or application-level retry. */
+    if (cancel_session && curl_easy_setopt(client, CURLOPT_CUSTOMREQUEST, "DELETE") != CURLE_OK)
+        goto done;
     if (cancelled != NULL && atomic_load(cancelled)) goto done;
     long status = 0;
     if (curl_easy_perform(client) != CURLE_OK ||
@@ -277,12 +282,19 @@ done:
 
 unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
                                     const atomic_bool *cancelled, char **body) {
-    return social_get(config, platform, NULL, cancelled, body);
+    return social_request(config, platform, NULL, false, cancelled, body);
 }
 
 unsigned int vr_social_login_session_get(const vr_config *config, const char *session_id,
                                          const atomic_bool *cancelled, char **body) {
     if (session_id == NULL)
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
-    return social_get(config, NULL, session_id, cancelled, body);
+    return social_request(config, NULL, session_id, false, cancelled, body);
+}
+
+unsigned int vr_social_login_session_cancel(const vr_config *config, const char *session_id,
+                                            const atomic_bool *cancelled, char **body) {
+    if (session_id == NULL)
+        return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
+    return social_request(config, NULL, session_id, true, cancelled, body);
 }
