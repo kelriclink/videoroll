@@ -14,6 +14,22 @@
 #define VR_TASK_METADATA_LIMIT (64U * 1024U * 1024U)
 #define VR_TASK_METADATA_KEY "__metadata_storage_key"
 
+/* Chrono's serde DateTime<Utc> uses RFC3339 with Z and AutoSi precision:
+ * PostgreSQL timestamptz is microsecond-precise, so emit 0, 3 or 6 digits.
+ * Format only Rust's typed DTO fields, never SQL-generated opaque JSON,
+ * and retain the underlying timestamp columns for ORDER BY and filters. */
+#define VR_UTC_MICROSECONDS(expr) "to_char((" expr ") AT TIME ZONE 'UTC','US')"
+#define VR_UTC_TIMESTAMP(expr) \
+    "(to_char((" expr ") AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') ||" \
+    " CASE WHEN " VR_UTC_MICROSECONDS(expr) "='000000' THEN ''" \
+    " WHEN right(" VR_UTC_MICROSECONDS(expr) ",3)='000' THEN '.'||left(" \
+    VR_UTC_MICROSECONDS(expr) ",3) ELSE '.'||" VR_UTC_MICROSECONDS(expr) " END ||'Z')"
+#define VR_TYPED_TASK_JSON(alias) \
+    "(to_jsonb(" alias ") || jsonb_build_object('created_at'," \
+    VR_UTC_TIMESTAMP(alias ".created_at") ",'updated_at'," \
+    VR_UTC_TIMESTAMP(alias ".updated_at") "))"
+
+
 static const char task_view[] =
     "SELECT t.id,t.source_type::text AS source_type,t.source_url,"
     " t.source_license::text AS source_license,t.source_proof_url,"
@@ -221,7 +237,7 @@ static bool refresh_reconciled_task_payload(vr_db_pool *database,
     length = snprintf(sql, sizeof(sql),
         "WITH requested AS (SELECT r.id,r.ordinality FROM unnest($1::uuid[])"
         " WITH ORDINALITY AS r(id,ordinality))"
-        " SELECT COALESCE(json_agg(to_jsonb(task) ORDER BY requested.ordinality),"
+        " SELECT COALESCE(json_agg(" VR_TYPED_TASK_JSON("task") " ORDER BY requested.ordinality),"
         " '[]'::json)::text FROM requested"
         " JOIN LATERAL (%s WHERE t.id=requested.id) AS task ON TRUE"
         " WHERE $2::text IS NULL OR requested.id <> ALL($3::uuid[]) OR task.status=$2",
@@ -458,7 +474,7 @@ vr_task_read_status vr_task_list_json(vr_db_pool *database, const char *storage_
     length = snprintf(sql, sizeof(sql), "WITH selected AS (%s"
                       " WHERE ($1::text IS NULL OR upper(t.status::text)=$1)"
                       " ORDER BY t.created_at DESC LIMIT $2::bigint)"
-                      " SELECT COALESCE(json_agg(selected ORDER BY created_at DESC),"
+                      " SELECT COALESCE(json_agg(" VR_TYPED_TASK_JSON("selected") " ORDER BY created_at DESC),"
                       "'[]'::json)::text FROM selected", task_view);
     if (length < 0 || (size_t)length >= sizeof(sql)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "task list SQL exceeds its limit");
@@ -517,7 +533,7 @@ vr_task_read_status vr_task_get_json(vr_db_pool *database, const char *storage_r
     if (!vr_task_publish_reconcile(database, task_ids, 1U, repaired, 1U, error)) {
         return VR_TASK_READ_ERROR;
     }
-    length = snprintf(sql, sizeof(sql), "SELECT row_to_json(task)::text FROM (%s"
+    length = snprintf(sql, sizeof(sql), "SELECT " VR_TYPED_TASK_JSON("task") "::text FROM (%s"
                       " WHERE t.id=$1::uuid) AS task", task_view);
     if (length < 0 || (size_t)length >= sizeof(sql)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "task lookup SQL exceeds its limit");
@@ -554,7 +570,7 @@ vr_task_read_status vr_task_get_visible_json(vr_db_pool *database,
     }
     memset(payload, 0, sizeof(*payload));
     length = snprintf(sql, sizeof(sql),
-        "SELECT (row_to_json(task)::jsonb-'__metadata_storage_key')::text FROM (%s"
+        "SELECT (" VR_TYPED_TASK_JSON("task") "-'__metadata_storage_key')::text FROM (%s"
         " WHERE t.id=$1::uuid) AS task", task_view);
     if (length < 0 || (size_t)length >= sizeof(sql)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "task lookup SQL exceeds its limit");
@@ -576,7 +592,7 @@ vr_task_read_status vr_task_assets_json(vr_db_pool *database, const char *task_i
         "SELECT CASE WHEN EXISTS(SELECT 1 FROM tasks WHERE id=$1::uuid) THEN "
         "COALESCE((SELECT json_agg(json_build_object('id',a.id,'task_id',a.task_id,"
         " 'kind',a.kind::text,'storage_key',a.storage_key,'sha256',a.sha256,"
-        " 'size_bytes',a.size_bytes,'duration_ms',a.duration_ms,'created_at',a.created_at)"
+        " 'size_bytes',a.size_bytes,'duration_ms',a.duration_ms,'created_at'," VR_UTC_TIMESTAMP("a.created_at") ")"
         " ORDER BY a.created_at ASC,a.id ASC)::text FROM assets a WHERE a.task_id=$1::uuid),"
         "'[]') ELSE NULL END";
     const char *parameters[1];
@@ -762,13 +778,13 @@ vr_task_read_status vr_task_converted_videos_json(vr_db_pool *database,
         " ORDER BY task_id,created_at DESC,id DESC),"
         " selected AS (SELECT * FROM latest ORDER BY created_at DESC,id DESC LIMIT $2::bigint)"
         " SELECT COALESCE(json_agg(data ORDER BY created_at DESC,id DESC),'[]'::json)::text"
-        " FROM (SELECT jsonb_build_object('task',to_jsonb(task)-'__metadata_storage_key',"
+        " FROM (SELECT jsonb_build_object('task'," VR_TYPED_TASK_JSON("task") "-'__metadata_storage_key',"
         " 'final_asset',jsonb_build_object('id',final.id,'task_id',final.task_id,'kind',final.kind,"
         " 'storage_key',final.storage_key,'sha256',final.sha256,'size_bytes',final.size_bytes,"
-        " 'duration_ms',final.duration_ms,'created_at',final.created_at),"
+        " 'duration_ms',final.duration_ms,'created_at'," VR_UTC_TIMESTAMP("final.created_at") "),"
         " 'cover_asset',(SELECT jsonb_build_object('id',cover.id,'task_id',cover.task_id,"
         " 'kind',cover.kind::text,'storage_key',cover.storage_key,'sha256',cover.sha256,"
-        " 'size_bytes',cover.size_bytes,'duration_ms',cover.duration_ms,'created_at',cover.created_at)"
+        " 'size_bytes',cover.size_bytes,'duration_ms',cover.duration_ms,'created_at'," VR_UTC_TIMESTAMP("cover.created_at") ")"
         " FROM assets cover WHERE cover.task_id=final.task_id AND cover.kind::text='cover_image'"
         " ORDER BY cover.created_at DESC,cover.id DESC LIMIT 1),"
         " 'display_title',task.display_title) AS data,final.created_at,final.id"

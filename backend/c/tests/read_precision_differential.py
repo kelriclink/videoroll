@@ -72,10 +72,13 @@ def main():
                     "/subtitle_jobs", "/youtube_download_progress", "/youtube_meta")]
                 paths += [missing, "/tasks/not-a-uuid"]
 
-                def compare(path, *, authenticated=True, expected=None):
+                def compare(path, *, authenticated=True, expected=None, exact_required=False):
                     rust, c = [request(instance[2], path, authenticated) for instance in instances]
                     if expected is not None:
                         assert rust[0] == c[0] == expected, (path, rust, c)
+                    if exact_required:
+                        assert rust == c and shape(rust[2]) == shape(c[2]), (path, rust, c)
+
                     if path == "/tasks/not-a-uuid":
                         assert rust[0] == c[0] == 400 and rust[1] == "text/plain" and c[1] == "application/json"
                         assert c[2] == {"detail": "invalid UUID"}
@@ -88,7 +91,24 @@ def main():
                     return rust[2]
 
                 for path in paths:
-                    compare(path)
+                    compare(path, exact_required=path in ("/tasks", base, base + "/assets"))
+
+                # Explicit precision boundaries: whole seconds, millisecond and
+                # microsecond precision, timezone offsets and chronological
+                # ordering around the exact second. The database retains dates.
+                second = str(uuid4())
+                fixture.sql(f"""UPDATE tasks SET created_at='2026-01-01T00:00:00+00:00',
+                  updated_at='2026-01-01T08:00:00.120+08:00' WHERE id='{task}';
+                  UPDATE assets SET created_at='2026-01-01T08:00:00.123450+08:00' WHERE task_id='{task}';
+                  INSERT INTO tasks(id,source_type,source_license,status,created_at,updated_at)
+                  VALUES('{second}','local','own','created','2026-01-01T00:00:00.001Z','2026-01-01T00:00:00.001Z')""")
+                listed = compare("/tasks?limit=2", expected=200, exact_required=True)
+                assert [row["id"] for row in listed] == [second, task]
+                row = compare(base, expected=200, exact_required=True)
+                assert row["created_at"] == "2026-01-01T00:00:00Z"
+                assert row["updated_at"] == "2026-01-01T00:00:00.120Z"
+                assets = compare(base + "/assets", expected=200, exact_required=True)
+                assert assets[0]["created_at"] == "2026-01-01T00:00:00.123450Z"
 
                 # Localized missing-resource envelopes, with no global HTTP
                 # reformatting or change to access-control behavior.
@@ -116,8 +136,14 @@ def main():
                 # Nonempty real rows exercise actual implementation, not simply
                 # an empty response from a handler.
                 final = uuid4()
-                fixture.sql(f"""INSERT INTO assets(id,task_id,kind,storage_key,size_bytes)
-                  VALUES('{final}','{task}','video_final','v2/final/{task}/final.mp4',7)""")
+                cover = uuid4()
+                fixture.sql(f"""INSERT INTO assets(id,task_id,kind,storage_key,size_bytes,created_at)
+                  VALUES('{final}','{task}','video_final','v2/final/{task}/final.mp4',7,'2026-01-01T00:00:00.123456Z'),
+                    ('{cover}','{task}','cover_image','v2/cover/{task}/cover.jpg',7,'2025-12-31T19:00:00.010-05:00')""")
+                conversion = compare("/videos/converted", expected=200, exact_required=True)
+                assert conversion[0]["final_asset"]["created_at"] == "2026-01-01T00:00:00.123456Z"
+                assert conversion[0]["cover_asset"]["created_at"] == "2026-01-01T00:00:00.010Z"
+
                 for stage, status in (("subtitle", "pending"), ("publish", "succeeded")):
                     job = uuid4()
                     fixture.sql(f"""INSERT INTO operation_inbox(id,operation_key,runtime_engine,workflow_id,task_id,stage,
@@ -136,6 +162,24 @@ def main():
                     rust, c = [request(p[2], path, False) for p in instances]
                     assert rust[0] == c[0] == 401
                     print("PASS auth status", path.replace(task, "{task_id}"))
+
+                # C's list reconcile refresh uses a separate SELECT; prove
+                # the typed serializer is applied after that mutation too.
+                repair = str(uuid4())
+                fixture.sql(f"""INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,created_at)
+                  VALUES('{repair}','local','own','rendered','rust','2026-01-02T00:00:00.001Z');
+                  INSERT INTO publish_jobs(id,task_id,platform,state,external_id,response_json,finished_at,updated_at)
+                  VALUES(gen_random_uuid(),'{repair}','bilibili','published','BV-fixture',
+                    '{{"fixture":"keep"}}',now()-interval '2 hours',now()-interval '2 hours')""")
+                assert fixture.sql(f"SELECT status FROM tasks WHERE id='{repair}'") == "rendered"
+                response = request(instances[1][2], "/tasks?limit=500")
+                assert response[0] == 200
+                row = next(row for row in response[2] if row["id"] == repair)
+                assert row["status"] == "PUBLISHED", row
+                assert row["created_at"] == "2026-01-02T00:00:00.001Z"
+                assert fixture.sql(f"SELECT status FROM tasks WHERE id='{repair}'") == "published"
+                # Compare both runtimes on the now-reconciled DB state.
+                compare("/tasks?limit=500", expected=200, exact_required=True)
             finally:
                 for instance in reversed(instances):
                     fixture.stop(instance)

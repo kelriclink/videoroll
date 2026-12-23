@@ -47,3 +47,31 @@ original youtube_download_progress.py, youtube_metadata.py, and Rust's
 render_management_read_v1_isolated.py ran against C in an isolated PG18 and a random API port.
 Debug build, assertion-enabled download progress unit and route audit passed. No full contract
 verification claim.
+
+## Typed task and asset UTC serialization
+
+Reviewed Rust `legacy_contracts.rs::{V1Task,list_tasks,get_task,read_visible_task,
+task_assets,converted,stop_task,resume_task,create_task}`, `domain.rs::AssetInfo`
+(DateTime<Utc> serde), publish legacy reconciliation, frontend task and asset API
+DTOs, and C consumers of task_view and vr_task_get_visible_json including
+task_create and stop/resume. Rust's typed DTOs serialize UTC with Z and Chrono's
+AutoSi fractional precision; PostgreSQL JSON serializers strip trailing zeros
+and use +00:00. SQL-built opaque Value objects (e.g. subtitle, historical publish,
+playout) intentionally differ and are not normalized globally.
+
+For V1Task and AssetInfo projections only, serialize normal finite UTC
+timestamps with second, millisecond or microsecond precision; preserve raw
+timestamp columns for sort/filter and all DB state. Includes task list refresh
+following receipt reconciliation, single task readback in mutations, raw assets
+and nested converted task/final/cover DTOs. No schema changes.
+
+Extended Rust/C sample passed 43 comparisons (39 exact, up to 3 equivalent
+timestamp representations on unrelated DTOs, 1 known UUID format). Explicit
+whole-second, millisecond with trailing zero, microsecond with trailing zero,
++08/-05 offsets and within-second chronological ordering verified, including
+actual repaired task list and post-reconcile persistent PUBLISHED state.
+Create and task control regression scripts also passed. The full
+task_publish_reconcile.py suite needs psycopg, absent on Link; the changed
+refresh path is tested in the differential directly without installing new
+dependencies. Unusual dates outside four-digit years/infinity were not verified.
+Native publish/dubbing typed timestamps remain separate scope.
