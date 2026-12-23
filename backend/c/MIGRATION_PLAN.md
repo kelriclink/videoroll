@@ -117,6 +117,9 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### System resources test-only native Linux parallelism estimate
+- 对照原 `cpu_cores` + Rust std 官方 Linux affinity/cgroup source（实际 rustc1.96.1），native fixed cpu_set_t/count/min quota/sysconf fallback、v2 controller+祖先 quota floor/literal-space/early-stop、v1 优先/default mount/mountinfo bind-prefix，approved injected mount FD only。私有 synthetic 整体 /proc/self + cgroup、仅测试子进程 affinity pin，24 actual installed Rust/C exact、5 C-only traversal/symlink/FIFO/cap guards+pure fallback，ASan/UBSan mounted（LSan requires real own /proc/task）、独立 synthetic FD-only LSan 通过。无真实 host cgroup/proc/GPU、未链接 runtime，仍待 live trust/deadline/parallel sampler/WS 等，详见 SYSTEM_RESOURCES_PLAN。
+
 ### System resources 有界 native local FD collector
 - 原 `cpu_sample/cgroup_memory/cpu_cores` fixed paths 原始逻辑，test-only fd-relative native collector（trusted injected proc/cgroup FD、nofollow regular/nonblocking、v1 parent guard、cap+1、valid first stat 后 50ms、monotonic deadline/cancel、v2 valid skip v1、missing null/fallback）。5 actual Rust/C private synthetic mount snapshots incl inotify-coordinated dynamic CPU exact，cancel/deadline/FIFO/symlink/oversize/missing 安全，ASan/UBSan 通过，复用到 prior envelope/API fixture 全回归。原 available_parallelism 注入，live kernel FS trust+native affinity/真实 parallel collectors/PMU/WS blockers，仍未接入 production route，不读真实 host proc/GPU 或实际磁盘命令。
 

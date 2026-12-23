@@ -461,3 +461,55 @@ reviewed synthetic envelope/LWS fixture, prior seven full envelope,
 private API concurrency/health/disconnect/shutdown and eleven local
 projection cases rerun. Default production route unchanged 501,
 no fabricated GPU availability.
+
+## Ninth stage: dormant native Linux available_parallelism
+
+Original VideoRoll `cpu_cores` starts with Rust std
+`thread::available_parallelism()` and then its own explicit root quota
+floor. Installed Rust toolchain is 1.96.1 (31fca3adb); its source package
+was not installed at the runner paths, so audited official Rust std
+[Linux affinity and cgroup source](https://doc.rust-lang.org/stable/src/std/sys/thread/unix.rs.html)
+and [API semantics](https://doc.rust-lang.org/std/thread/fn.available_parallelism.html),
+plus local libc sched.h and measured actual installed binary behavior.
+Native C dormant helper implements fixed cpu_set_t sched_getaffinity
+count, min quota (at least1), online sysconf fallback when affinity
+unavailable/empty; fallback arithmetic tested with supplied values.
+Original project explicit root quota clamp stays separate in existing
+local projection. Target current Linux 64-bit usize semantics.
+
+C uses only caller-supplied trusted directory FDs (proc/self, cgroup root,
+optional approved v1 mountpoint map), no host path acquisition. Membership
+prefers cpu-controller v1 over v2, v2 requires leaf cgroup.controllers
+then walks leaf-to-root min finite cpu.max floor with literal-space and
+early-stop semantics; v1 standard cpu then cpu,cpuacct, first existing
+hierarchy, negative/invalid quota unavailable, Unicode trimmed numeric
+quota/period min ancestors; mountinfo fallback match cpu controller,
+bind subpath prefix removed, only exact externally approved mountpoint
+FD (never chase arbitrary mountinfo paths). Nofollow each directory
+component/final regular nonblocking bounded file; membership64KiB,
+mountinfo512KiB, individual4KiB, max64 path components/name255,
+8 approved mount mappings/256 mountinfo fields. Reject traversal,
+escaped/ambiguous malformed path and symlink, unavailable quota uses
+unlimited as Rust unknown. Conservative divergences in malformed/oversize
+files, symlinks and unapproved custom mount paths explicitly tested; no
+claim complete arbitrary mount hierarchy parity. Future live FD/mount
+trust validation, absolute collection deadline/cancel and actual
+parallel sampler still required; no real sysconf failure-path host
+experiment.
+
+`system_resource_parallelism_differential.py` runs actual installed
+Rust std minimal oracle versus native C on 24 synthetic v1/v2/hybrid/
+ancestor/floor/unlimited/literal-space/early-stop/UTF8/standard mount/
+mountinfo bind-prefix fixtures. Entire synthetic /proc/self and
+/sys/fs/cgroup bind-mounted inside private user/mount namespace; pin
+only private test child to at most four process-allowed CPUs (no host
+settings change, no actual /proc data). Verify quota directly and
+Rust/C native estimate exact; pure fallback six vectors. Additional
+five C-only traversal/symlink leaf/controllers/FIFO/cap guards, unapproved
+custom path refusal. ASan/UBSan mounted run passes with leak detection
+off because fake entire /proc deliberately hides sanitizer process/task
+files; separate LSan-enabled FD-only run of same 24 quota fixtures +
+5 safety guards with synthetic affinity arithmetic passes, no live
+resource reads. Full route not_started, helper test-only and existing
+full envelope still uses injected base until separately integrated native
+FD/affinity adapter. No actual GPU/host cgroup/DB/API access.

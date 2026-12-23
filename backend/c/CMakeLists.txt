@@ -319,6 +319,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_system_resource_collect_test PRIVATE include)
     target_link_libraries(vr_system_resource_collect_test PRIVATE vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
     target_compile_options(vr_system_resource_collect_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    # Dormant Linux affinity/cgroup hierarchy estimate, synthetic FD tests.
+    add_executable(vr_system_resource_parallelism_test tests/system_resource_parallelism.c src/services/system_resource_parallelism.c)
+    target_include_directories(vr_system_resource_parallelism_test PRIVATE include)
+    target_link_libraries(vr_system_resource_parallelism_test PRIVATE PkgConfig::ICU_UC)
+    target_compile_options(vr_system_resource_parallelism_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     add_executable(vr_download_progress_test tests/download_progress.c)
     target_link_libraries(vr_download_progress_test PRIVATE vr_services)
     target_compile_options(vr_download_progress_test PRIVATE
