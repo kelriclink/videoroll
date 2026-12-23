@@ -24,6 +24,14 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：字幕回复解析、局部修复校验与 adaptive 队列核心（暂不启用入口）
+
+- 完整对照原 Rust `media/asr.rs::{translation_json,parse_translation_value,missing_runs,repair_translation,translate_batch_once,translate_batch_adaptive,can_shrink_translation,sub_batch_context,persist_partial_translation,selective_lease}`、`PartialTranslation` revision/fingerprint/schema、`translation_context` summary/update gate 与原 `translation_json_wrappers_are_strict`、`translation_partial_preserves_good_rows_and_rebases_constraints`、`rejects_duplicate_or_missing_translation_indices`、`translation_recovery_real_postgres_http`。前端/API config 的默认 batch 上限 50/选择性重译 500；C 核心防御性上限 1024 rows、16MiB reply，不接受任意大数组。
+- `translation_batch.c` 纯 parser：仅单一 JSON object，兼容原 trim/BOM/think/JSON fence，last-key canonical，索引必须 unsigned 整数/在范围内/不重复，保留独立合法行，缺失/非字符串文本空行，Unicode 字符截 6000，字节长度保留内嵌 NUL。不从部分回复学习 summary/context（`context_eligible` 基于原回复，repair 不得追溯赋予资格）。repair 仅影响有效 issues 中非 number_mismatch 的 1-based indices；返回映射 0-based，拒绝未授权行/重复/空文字，只有全 missing_translation issues 才容许局部 repair 遗漏，保留其他行不变。
+- 自然 C owned ranges queue 实现纯 adaptive 调度：首次只请求 missing contiguous runs；preferred_width 限制；可恢复错误二分/减宽；部分 repair 只重新排缺失区间；整批仍空二分，单行仍空或关闭 auto-shrink 则失败；预算 n*4 与原一致。API 不做网络、checkpoint、收敛判定/质量规则/租约检查；caller 保留原事务 fence、summary/context merge 和 error classification，防止已有行重复请求。调用方必须只对当前 active range 更新已校验 rows，settle exactly once。
+- `translation_batch_core_differential.py` 从仓库实际原 `asr.rs` **提取代码片段并编译运行** `translation_json/parse_translation_value/missing_runs` 及 `repair_translation` 的纯映射片段，使用锁定 serde_json 1.0.154 缓存的临时 Cargo offline -j1 oracle，不重编整个 Rust 后端；与 C 比对 253 个真实函数执行输入（含随机、wrapper、重复/错误索引、Unicode/NUL、partial context gate、repair 边界）。另 9 个原 adaptive fixture/guard 调度预期与 C 一致（source-based，不宣称执行原异步 worker）；Debug build/hash/progress/route audit 通过，无真实外部模型、DB 或生产操作。
+- 路由清单不变；尚未迁移 sub-batch context/rebased constraints 的完整 merge、质量检查、checkpoint 文件写入、真实模型 worker 及 lease、cancel 等 integration，不启用 C subtitle HTTP 或后台执行。
+
 ### 本次迁移记录：共享字幕模型 thinking fallback 与 retry 纯策略（暂不启用入口）
 
 - 对照 Rust `media/asr.rs::{translation_chat,translate_batch_once,translate_batch_adaptive,check_translation_prompt_budget,translation_json,selective_lease,repair_translation}`、`providers.rs::resolve/apply_openai_options`、`ai_usage::{chat_json,chat_json_traced,chat_json_inner}`、`translation_trace.rs` 的 lease/cancel、原 `thinking_real_postgres_http` 和 `translation_recovery_real_postgres_http` 实机 mock；完整保留单次 inner fallback 与 outer batch retry 的不同责任，不把 Groq/Whisper 的规则混入翻译模型。
