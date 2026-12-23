@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 88 | 6 | 38 |
-| `subtitle_service` | 55 | 17 | 1 | 37 |
+| `subtitle_service` | 55 | 18 | 1 | 36 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 1 | 1 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **122** | **8** | **87** |
+| **合计** | **217** | **123** | **8** | **86** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -75,6 +75,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕 ASR 高级设置读取
+- 编码前逐项核对 Rust `subtitle_asr_settings_v1.rs::{env,env_n,env_f,env_b,string,integer,number,boolean,secret_set,short,view,asr_get,router}`、`subtitle_providers_v1.rs::normalize_openai_url`、原 app_settings schema 与 browser/service auth/route、原 Rust tests cuda_settings_and_validation/views_and_updates、`python_rust_subtitle_render_diff.py`、前端 SettingsASRPage。仅 GET `/subtitle/asr/settings`，PUT/runtime/test 不在本次范围。
+- C 原 49 项字段显式投影，按引擎/环境 default、退役 faster-whisper 替换 model、Groq model 限定、非零数值 fallback+clamp（speech_pad 特例）、cuda batch/idle、OpenVINO VAD 错误值回环境、布尔解析、Unicode trim 和长度、nested URL 正规化、三种 credential 只投影存在布尔，不解密或出站。无 DB 写；4MiB 输入/响应边界与极端环境/JSON numeric 未全验收，inventory_only。
+- `subtitle_asr_settings_differential.py` 实际隔离 PG18 双入口默认/非默认环境两组，包含 mock/openvino/cuda/external/Groq/Cloudflare/auto-local、非法/退役、完整字段、clamp/null/malformed、Unicode 字符长度、fake DB/env secret flags 与授权/DB 不变；38 个 case-env pairs status/完整 JSON 对比，Debug -j1 通过。
 
 ### 本次迁移记录：字幕自动任务配置读取
 - 编码前逐项核对 Rust `subtitle_management_v1.rs::{default_profile,shared_dub_prefix,normalized_profile,normalized_preset,profile_get,router}`、`settings.rs::effective`、`legacy_contracts.rs`、`legacy_service_v1.rs`、`browser_gateway_v1.rs`、原 app_settings schema、`auto_runtime_profile_v1_isolated.py` 与 `python_rust_subtitle_render_diff.py`、前端 SettingsAutoPage 与 api/subtitle.ts。仅 GET；PUT 的 provider validation 等行为独立待迁移。
