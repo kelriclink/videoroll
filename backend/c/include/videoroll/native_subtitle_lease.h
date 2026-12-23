@@ -34,4 +34,8 @@ bool vr_native_subtitle_interrupt_trace(vr_db_pool *db,const vr_native_subtitle_
  * only already-started exact subtitle mirror and prior succeeded receipt. */
 bool vr_native_subtitle_complete_reused_srt(vr_db_pool *db,const char *storage_root,
     const vr_native_subtitle_lease *lease,const char *prior_job_id,const char *srt_key,vr_error *error);
+/* Register already-written current-job canonical SRT bytes with exact
+ * caller proof. No file write/rename, media, timing generation or settlement. */
+bool vr_native_subtitle_register_srt(vr_db_pool *db,const char *storage_root,
+    const vr_native_subtitle_lease *lease,const char *sha256,uint64_t size_bytes,vr_error *error);
 #endif

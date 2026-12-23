@@ -213,3 +213,48 @@ state, registry present/absent. C-only negative file/hash/size/namespace/
 registry/receipt/owner/lease/generation/profile cases, unchanged asset row
 lock crossing native expiry, concurrent idempotent/atomic event rollback.
 No production dispatch or Worker loop.
+
+## Current-job canonical SRT existing-file registration (partial)
+
+Original `media/ffmpeg.rs::ensure_task_asset/commit_task_asset` hashes
+already-written bytes, takes Task → Workflow → Job, upserts immutable
+storage_objects identity and retention only if live/exact, rejects any
+conflicting known asset hash/size, rechecks lease, adds workflow object ref,
+inserts asset if absent, then inserts original subtitles row (current
+generation, srt, zh) if absent and moves only the original six predecessor
+Task states to subtitle_ready. Existing nullable asset identity fields are
+not backfilled by Rust; subsequent registry proof still has actual digest
+and bytes. This primitive mirrors that subset only; prepared-file install
+/ rename and newly-generated subtitle result are not implemented.
+`media/asr.rs::process_inner` current-job snapshot recovery reuses already
+written segments/SRT/optional ASS via ensure_task_asset and builds a
+different complete result than ordinary historical fallback. Fresh result
+also includes quality/readability/source/timing data; cannot claim that
+fresh ASR/media generation is migrated from a storage registration.
+
+`vr_native_subtitle_register_srt` derives exact current
+`v2/sub/<task>/<job>/subtitle.srt` (no arbitrary storage path). Requires
+caller SHA256/size proof, nofollow regular nonempty bytes ≤8MiB, double
+verification before/after locks, exact claimed native Task/Workflow/Job,
+generation/operation/lease and current started legacy mirror/latest raw
+input key without reading raw media, post-lock/pre/post-proof/final lease
+checks, retained workdir if present, immutable storage upsert and matching
+known asset identity. Extra cross-task/kind/subtitle version/format and
+deleting workdir fences intentionally refuse inconsistent rows. No file
+creation, overwrite, rename, media parsing/model, subtitle cue generation or
+proof of ASR timing semantics; this is exact byte identity of an existing
+receipt only. Original Task status updates and ledger/ref/subtitles writes
+commit together. Does not change native stage state, attempts, lease,
+mirror progress, result or workflow events, and cannot create Render.
+
+`native_subtitle_register_differential.py` uses actual guarded Rust
+current-job snapshot reuse from a synthetic SRT and metadata snapshot
+(no actual raw media file; immutable synthetic log; ASR dummy endpoint
+never accessed; pause trigger before Render claim), compare ONLY SRT
+registration subset (registry/ref/asset/subtitles/version/Task). Includes
+non-null/nullable existing asset proof, existing retention, published Task
+protected, C-only absent asset ledger registration and concurrent idempotent
+retry, bad proof/file/symlink/GC/foreign ownership/generation/lease, storage
+object row lock through expiry or same-size content replacement between
+hash and lock, rollback after rejected legacy subtitle insert. No claim of
+complete native snapshot or newly generated settlement.

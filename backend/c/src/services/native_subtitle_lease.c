@@ -405,3 +405,117 @@ unsupported:
 done:
     vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);return okay;
 }
+
+/* Rust ffmpeg::ensure_task_asset -> commit_task_asset, limited to an
+ * already-written canonical SRT of the currently claimed subtitle job.
+ * No prepared attempt/private rename and no stage success is implemented. */
+bool vr_native_subtitle_register_srt(vr_db_pool *db,const char *root,
+    const vr_native_subtitle_lease *lease,const char *sha256,uint64_t bytes,vr_error *error) {
+    if(!db||!root||!lease||!sha256||!error||lease->generation<1||
+       !memchr(lease->job_id,'\0',sizeof(lease->job_id))||
+       !memchr(lease->workflow_id,'\0',sizeof(lease->workflow_id))||
+       !memchr(lease->task_id,'\0',sizeof(lease->task_id))||
+       !memchr(lease->lease_token,'\0',sizeof(lease->lease_token))||
+       !memchr(lease->operation_key,'\0',sizeof(lease->operation_key))||
+       !uuid_text(lease->job_id)||!uuid_text(lease->workflow_id)||!uuid_text(lease->task_id)||
+       !uuid_text(lease->lease_token)||strlen(sha256)!=64U||
+       strspn(sha256,"0123456789abcdefABCDEF")!=64U||bytes==0U||bytes>VR_HISTORICAL_SRT_LIMIT) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid canonical SRT receipt proof");return false;
+    }
+    char task[37],job[37],key[100],gen[16],size[32],digest[65],second[65];
+    for(size_t i=0;i<36U;++i) {
+        task[i]=(char)tolower((unsigned char)lease->task_id[i]);
+        job[i]=(char)tolower((unsigned char)lease->job_id[i]);
+    }
+    task[36]='\0';job[36]='\0';
+    snprintf(key,sizeof(key),"v2/sub/%s/%s/subtitle.srt",task,job);
+    snprintf(gen,sizeof(gen),"%d",lease->generation);
+    snprintf(size,sizeof(size),"%" PRIu64,bytes);
+    const char *p[]={task,lease->workflow_id,job,lease->lease_token,gen,lease->operation_key};
+    vr_db_transaction *tx=NULL;vr_db_result *row=NULL;bool okay=false;
+    /* Original hashes outside the transaction. Verify supplied durable
+     * proof first, then reverify after row locks to reject a replaced file. */
+    if(!srt_identity(root,key,sha256,bytes,digest,error))return false;
+    if(!vr_db_transaction_begin(db,&tx,error))goto done;
+    if(!srt_row(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust'"
+       " AND status<>'canceled'::task_status AND stopped_status IS NULL FOR UPDATE",1,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_row(tx,"SELECT id FROM vr2_workflows WHERE id=$2::uuid AND task_id=$1::uuid"
+       " AND generation=$3::integer AND current_stage='subtitle' AND state='running' FOR UPDATE",
+       3,(const char *const[]){task,p[1],gen},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
+       " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
+       " AND stage='subtitle' AND state='running' AND lease_until>clock_timestamp() FOR UPDATE",6,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
+       " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
+       " AND stage='subtitle' AND state='running' AND lease_until>clock_timestamp()",6,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    /* Original subtitle startup records the exact mirror. Do not register
+     * precreated bytes for a job whose stage was never started. */
+    if(!srt_row(tx,"SELECT s.id FROM subtitle_jobs s WHERE s.task_id=$1::uuid AND s.id=$2::uuid"
+       " AND s.operation_key=$3 AND s.status::text='running' AND s.lease_owner=$4::uuid::text"
+       " AND s.lease_until>clock_timestamp() AND s.request_json#>>'{input,type}'='storage'"
+       " AND s.request_json#>>'{input,key}'=(SELECT storage_key FROM assets a WHERE a.task_id=$1::uuid"
+       " AND a.kind='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE) FOR UPDATE",
+       4,(const char *const[]){task,job,p[5],p[3]},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    /* GC workdir claim is additionally guarded if present. */
+    if(!vr_db_transaction_query(tx,"SELECT state='retained' AND task_id=$1::uuid FROM storage_workdirs"
+       " WHERE path_key='v2/sub/'||$1::uuid::text FOR UPDATE",1,p,&row,error))goto done;
+    if(vr_db_result_rows(row)>0U) {
+        const char *retained=vr_db_result_value(row,0,0,NULL);
+        if(!retained||strcmp(retained,"t"))goto conflict;
+    }
+    vr_db_result_free(row);row=NULL;
+    if(!srt_command(tx,"INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
+       " VALUES($1,$2,$3::bigint,'live',now()+interval '2 days') ON CONFLICT(storage_key) DO UPDATE"
+       " SET retain_until=GREATEST(storage_objects.retain_until,now()+interval '2 days') WHERE"
+       " storage_objects.state='live' AND storage_objects.checksum_sha256=EXCLUDED.checksum_sha256"
+       " AND storage_objects.size_bytes=EXCLUDED.size_bytes",3,(const char *const[]){key,digest,size},true,error))goto done;
+    /* Original mismatches forbid publication; foreign task/kind/version
+     * collisions are additionally refused instead of duplicating evidence. */
+    if(!srt_row(tx,"SELECT NOT EXISTS(SELECT 1 FROM assets WHERE storage_key=$1 AND"
+       " (task_id<>$4::uuid OR kind::text<>'subtitle_srt' OR (sha256 IS NOT NULL AND sha256<>$2)"
+       " OR (size_bytes IS NOT NULL AND size_bytes<>$3::bigint))) AND"
+       " NOT EXISTS(SELECT 1 FROM subtitles WHERE storage_key=$1 AND"
+       " (task_id<>$4::uuid OR version<>$5::integer OR format::text<>'srt'))",
+       5,(const char *const[]){key,digest,size,task,gen},&row,error))goto done;
+    const char *matching=vr_db_result_value(row,0,0,NULL);
+    if(!matching||strcmp(matching,"t"))goto conflict;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
+       " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
+       " AND stage='subtitle' AND state='running' AND lease_until>clock_timestamp()",6,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_identity(root,key,digest,bytes,second,error))goto done;
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
+       " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
+       " AND stage='subtitle' AND state='running' AND lease_until>clock_timestamp()",6,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_command(tx,"INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role)"
+       " VALUES($1,'workflow',$2::uuid,'subtitle_srt') ON CONFLICT DO NOTHING",2,
+       (const char *const[]){key,p[1]},false,error)||
+       !srt_command(tx,"INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes)"
+       " SELECT gen_random_uuid(),$1::uuid,'subtitle_srt'::asset_kind,$2,$3,$4::bigint WHERE NOT EXISTS"
+       " (SELECT 1 FROM assets WHERE task_id=$1::uuid AND storage_key=$2 AND kind::text='subtitle_srt')",
+       4,(const char *const[]){task,key,digest,size},false,error)||
+       !srt_command(tx,"INSERT INTO subtitles(id,task_id,version,format,language,storage_key)"
+       " SELECT gen_random_uuid(),$1::uuid,$2::integer,'srt'::subtitle_format,'zh',$3 WHERE NOT EXISTS"
+       " (SELECT 1 FROM subtitles WHERE task_id=$1::uuid AND version=$2::integer AND format::text='srt' AND storage_key=$3)",
+       3,(const char *const[]){task,gen,key},false,error)||
+       !srt_command(tx,"UPDATE tasks SET status='subtitle_ready'::task_status,updated_at=now() WHERE id=$1::uuid"
+       " AND status IN ('created','ingested','downloaded','audio_extracted','asr_done','translated')",
+       1,p,false,error))goto done;
+    /* Do not claim successful registration if a trigger/lock consumed the
+     * remainder of the lease. Roll back all rows and never alter bytes. */
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
+       " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
+       " AND stage='subtitle' AND state='running' AND lease_until>clock_timestamp()",6,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
+conflict:
+    vr_error_set(error,VR_ERROR_CONFLICT,"canonical SRT storage identity mismatch or GC fenced");
+done:
+    vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);return okay;
+}
