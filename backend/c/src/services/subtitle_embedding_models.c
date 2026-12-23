@@ -217,6 +217,23 @@ done:
     for (size_t i=0;i<count;i++) {free(rows[i].name);free(rows[i].path);free(rows[i].key);}
     free(rows);if (cm) ucasemap_close(cm);closedir(dir);return status;
 }
+int vr_subtitle_embedding_root_select(const char *configured,size_t configured_len,
+                                       const char *supplied,size_t supplied_len,char **root) {
+    if(!root)return 500;
+    *root=NULL;
+    size_t start,trimmed;
+    const char *selected=configured;size_t length=configured_len;
+    if(supplied&&vr_management_trim_unicode_space(supplied,supplied_len,&start,&trimmed)&&trimmed){
+        selected=supplied;length=supplied_len;
+    }else if(!configured||!vr_management_trim_unicode_space(configured,configured_len,&start,&trimmed)||!trimmed){
+        selected="/models/embeddings";length=strlen(selected);
+    }
+    /* Rust PathBuf::exists returns false for NUL in either selected
+     * directory. Reject before any C string conversion or filesystem call. */
+    if(memchr(selected,0,length))return 200;
+    *root=strndup(selected,length);
+    return *root?200:500;
+}
 static int embedding_inventory(vr_db_pool *db,pthread_mutex_t *config_lane,
                                const char *supplied,size_t supplied_len,
                                const atomic_bool *cancelled,char **response,vr_error *e) {
@@ -241,19 +258,13 @@ static int embedding_inventory(vr_db_pool *db,pthread_mutex_t *config_lane,
     vr_db_result_free(r);r=NULL;
     vr_db_transaction_rollback(tx);tx=NULL;
     (void)pthread_mutex_unlock(config_lane);lane_held=false;
-    const char *s;size_t len,start,trimmed;
-    if (supplied && vr_management_trim_unicode_space(supplied,supplied_len,&start,&trimmed) && trimmed) {
-        /* Rust PathBuf with embedded NUL cannot exist; never truncate it
-         * to a different directory that may disclose its inventory. */
-        if (memchr(supplied,0,supplied_len)) {
-            *response=strdup("[]");status=*response?200:500;goto done;
-        }
-        root=strndup(supplied,supplied_len);
-    } else if (!vr_json_object_string(cfg,"rag_embedding_model_dir",&s,&len) ||
-        !vr_management_trim_unicode_space(s,len,&start,&trimmed) || !trimmed)
-        root=strdup("/models/embeddings");
-    else root=strndup(s,len); /* Trim is presence test only; preserve path bytes. */
-    if (root) status=inventory(root,false,cancelled,response,e);
+    const char *s=NULL;size_t len=0U;
+    (void)vr_json_object_string(cfg,"rag_embedding_model_dir",&s,&len);
+    status=vr_subtitle_embedding_root_select(s,len,supplied,supplied_len,&root);
+    if(status==200) {
+        if(root)status=inventory(root,false,cancelled,response,e);
+        else {*response=strdup("[]");status=*response?200:500;}
+    }
 done:
     vr_db_result_free(r);if (tx) vr_db_transaction_rollback(tx);
     if (lane_held) (void)pthread_mutex_unlock(config_lane);

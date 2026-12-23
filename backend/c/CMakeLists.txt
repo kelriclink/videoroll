@@ -179,6 +179,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
+    add_executable(vr_embedding_root_select_test tests/embedding_root_select_core.c)
+    target_link_libraries(vr_embedding_root_select_test PRIVATE vr_services)
+    target_compile_options(vr_embedding_root_select_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_translation_prompt_core_test tests/translation_prompt_core.c)
     target_link_libraries(vr_translation_prompt_core_test PRIVATE vr_services)
     add_executable(vr_translate_test_core_test tests/translate_test_core.c)

@@ -3,6 +3,10 @@
 #include "videoroll/db.h"
 #include <stdatomic.h>
 #include <pthread.h>
+/* Pure selection: 200 + NULL root means the chosen path contains NUL and
+ * cannot exist. Otherwise caller frees root. No filesystem access. */
+int vr_subtitle_embedding_root_select(const char *configured,size_t configured_len,
+                                       const char *supplied,size_t supplied_len,char **root);
 /* GET read-only server-configured root; no mkdir or delete. */
 int vr_subtitle_embedding_models_read(vr_db_pool *db,pthread_mutex_t *config_lane,
                                        const atomic_bool *cancelled,char **response,vr_error *error);
