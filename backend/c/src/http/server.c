@@ -5127,16 +5127,17 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     }
 
     if (strcmp(session->method,"POST")==0 &&
-        strcmp(route->handler,"control")==0 &&
+        (strcmp(route->handler,"control")==0 || strcmp(route->handler,"retry")==0) &&
         strcmp(route->service,"orchestrator_api")==0 &&
         strstr(path,"/dubbing_jobs/")!=NULL) {
+        bool retry=!strcmp(route->handler,"retry");
         static const char prefix[]="/tasks/",middle[]="/dubbing_jobs/",key[]="action";
         char task_id[37],job_id[37],reason[128],detail[VR_HTTP_PATH_CAPACITY+256U];
         const char *task=path+sizeof(prefix)-1U,*split=strstr(task,middle);
         if (strncmp(path,prefix,sizeof(prefix)-1U) || !split)
             return queue_response(wsi,session,400U,"{\"detail\":\"invalid UUID\"}");
         const char *job=split+sizeof(middle)-1U,*end=strchr(job,'/');
-        if (!end || strcmp(end,"/control"))
+        if (!end || strcmp(end,retry?"/retry":"/control"))
             return queue_response(wsi,session,400U,"{\"detail\":\"invalid UUID\"}");
         const char *field=NULL,*bad=NULL;size_t width=0U;
         if (!read_task_uuid(task,(size_t)(split-task),task_id,reason)) {
@@ -5147,6 +5148,23 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (field) {
             (void)snprintf(detail,sizeof(detail),"Invalid URL: Cannot parse `%s` with value `%.*s`: UUID parsing failed: %s",field,(int)width,bad,reason);
             return queue_response_with_type(wsi,session,400U,detail,"text/plain; charset=utf-8",NULL,NULL);
+        }
+        if (retry) {
+            const char *runtime=context->config->youdub_runtime;
+            if (!runtime) runtime=getenv("VIDEOROLL_YOUDUB_RUNTIME");
+            if (!runtime) runtime="/DATA/youdub-runtime";
+            char *response=NULL;
+            vr_error error;
+            int status=vr_dubbing_retry_admission(context->database,runtime,task_id,job_id,&response,&error);
+            if (status==200 && response) {
+                const int queued=queue_response(wsi,session,200U,response);free(response);return queued;
+            }
+            free(response);
+            if (status==200) status=500;
+            (void)snprintf(detail,sizeof(detail),"%s%s",
+                status==404?"resource not found: ":status==409?"conflict: ":"",
+                status==502?"upstream temporarily unavailable":status>=500?"internal server error":error.message);
+            return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
         }
         char action[VR_HTTP_HEADER_CAPACITY]={0},fragment[VR_HTTP_HEADER_CAPACITY];
         unsigned count=0U;

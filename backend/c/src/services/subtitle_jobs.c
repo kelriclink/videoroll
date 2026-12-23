@@ -5,6 +5,8 @@
 #include "videoroll/task_publish_reconcile.h"
 
 #include <inttypes.h>
+#include <errno.h>
+#include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1557,6 +1559,256 @@ skipped: {
             memcpy(*response,text,(size_t)n+1U);status=200;
         }
     }
+done:
+    vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    return status;
+}
+
+/* UUID v5 uses RFC 4122's OID namespace and historical workflow identity,
+ * never a random job ID. The provider pin is an immutable retry choice. */
+static bool dubbing_pin_key(const char *workflow,char key[96]) {
+    static const unsigned char oid[16]={0x6b,0xa7,0xb8,0x12,0x9d,0xad,0x11,0xd1,0x80,0xb4,0x00,0xc0,0x4f,0xd4,0x30,0xc8};
+    static const char prefix[]="VideoRoll-v2-YouDub:";
+    static const char hex[]="0123456789abcdef";
+    unsigned char input[sizeof(oid)+sizeof(prefix)-1U+36U],digest[EVP_MAX_MD_SIZE];
+    unsigned int length=0;
+    if (strlen(workflow)!=36U) return false;
+    memcpy(input,oid,sizeof(oid));
+    memcpy(input+sizeof(oid),prefix,sizeof(prefix)-1U);
+    memcpy(input+sizeof(oid)+sizeof(prefix)-1U,workflow,36U);
+    if (EVP_Digest(input,sizeof(input),digest,&length,EVP_sha1(),NULL)!=1 || length!=20U) return false;
+    digest[6]=(unsigned char)((digest[6]&0x0fU)|0x50U);
+    digest[8]=(unsigned char)((digest[8]&0x3fU)|0x80U);
+    char uuid[37];size_t pos=0U;
+    for (size_t i=0;i<16U;i++) {
+        if (i==4U||i==6U||i==8U||i==10U) uuid[pos++]='-';
+        uuid[pos++]=hex[digest[i]>>4U];uuid[pos++]=hex[digest[i]&15U];
+    }
+    uuid[pos]='\0';
+    (void)snprintf(key,96U,".videoroll-source-pins/%s.json",uuid);
+    return true;
+}
+
+static bool dubbing_provider_value(const char *value,size_t length,char selected[9]) {
+    if (length==7U && !memcmp(value,"voxcpm2",7U)) {
+        memcpy(selected,"voxcpm2",8U);return true;
+    }
+    if (length==8U && !memcmp(value,"moss-tts",8U)) {
+        memcpy(selected,"moss-tts",9U);return true;
+    }
+    return false;
+}
+
+/* Both readers are read-only, bounded, no-follow for pin/control path
+ * components under the configured root. Only true ENOENT may fall back. */
+static bool dubbing_provider_file(const char *runtime,const char *key,bool pin,
+                                  char selected[9],bool *missing,vr_error *error) {
+    char *raw=NULL;
+    size_t length=0U;
+    vr_json_document *doc=NULL;
+    bool okay=false;
+    *missing=false;
+    if (!vr_storage_read_file(runtime,key,1024U*1024U,&raw,&length,error)) {
+        if (error->system_errno==ENOENT) {
+            *missing=true;vr_error_clear(error);return true;
+        }
+        /* A malformed path/symlink/oversized file must never silently
+         * select a different provider. No provider process runs here. */
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to read original YouDub provider file");
+        return false;
+    }
+    const char *provider="voxcpm2";size_t n=7U;
+    if (!vr_json_parse(raw,length,1024U*1024U,&doc,error)) {
+        if (pin) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"YouDub source pin is invalid");goto done;
+        }
+        /* Original control file invalid JSON defaults to voxcpm2. */
+        if (error->code==VR_ERROR_OUT_OF_MEMORY) goto done;
+    } else {
+        vr_json_value v=vr_json_object_get_last_value(doc,vr_json_root_value(doc),"tts_provider");
+        const char *candidate=NULL;size_t candidate_length=0U;
+        if (vr_json_value_is_string(doc,v,&candidate,&candidate_length)) {
+            provider=candidate;n=candidate_length;
+        }
+    }
+    if (!dubbing_provider_value(provider,n,selected)) {
+        vr_error_set(error,VR_ERROR_CONFLICT,pin?"YouDub source pin has an unsupported TTS provider":
+            "runtime has an unsupported YouDub TTS provider");goto done;
+    }
+    vr_error_clear(error);okay=true;
+done:
+    free(raw);vr_json_document_free(doc);return okay;
+}
+
+static bool dubbing_retry_provider(const char *runtime,const char *workflow,
+                                   const char *fallback,size_t fallback_length,
+                                   char provider[9],vr_error *error) {
+    char key[96];bool missing=false;
+    if (!dubbing_pin_key(workflow,key)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to derive original YouDub source pin");return false;
+    }
+    if (!dubbing_provider_file(runtime,key,true,provider,&missing,error)) return false;
+    if (!missing) return true;
+    if (fallback) {
+        if (!dubbing_provider_value(fallback,fallback_length,provider)) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"workflow has an unsupported YouDub TTS provider");return false;
+        }
+        return true;
+    }
+    if (!dubbing_provider_file(runtime,"videoroll-control.json",false,provider,&missing,error)) return false;
+    if (missing) memcpy(provider,"voxcpm2",8U);
+    return true;
+}
+
+/* Scoped retry of a failed/quality-blocked native audio stage. Render-only
+ * retry and post-published P2 append need their own proof/receipt path;
+ * never replace those with a new model generation. */
+int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const char *task_id,
+                               const char *job_id,char **response,vr_error *error) {
+    static const char render_retry[]=
+        "SELECT EXISTS(SELECT 1 FROM render_executions WHERE runtime_engine='rust-v2' AND mode='dub_burn_in'"
+        " AND job_id=$1::uuid AND task_id=$2::uuid)";
+    static const char insert_sql[]=
+        "WITH prev AS (SELECT generation,configuration FROM vr2_workflows WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1),base AS (SELECT COALESCE((SELECT generation FROM prev),0)+1 generation,"
+        " COALESCE((SELECT configuration FROM prev),'{}'::jsonb) config),"
+        " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+        " SELECT gen_random_uuid(),$1::uuid,generation,'running','dubbing',CASE WHEN jsonb_typeof(config)='object' THEN"
+        " (config-ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
+        " 'p1_first','parallel_echo','parallel_youdub','post_publish_p2','post_publish_auto_append']::text[])"
+        " ||jsonb_build_object('manual_dub_operation_key',NULL,'auto_dub_p2',true,'dubbing',"
+        " jsonb_build_object('enabled',true,'provider',$2::text),'auto_publish',false,'auto_publish_platforms','[]'::jsonb)"
+        " ELSE config END FROM base RETURNING id,generation),"
+        " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+        " SELECT gen_random_uuid(),id,$1::uuid,'dubbing',generation,'vr2:'||id::text||':dubbing:'||generation::text,'{}'::jsonb,5,'rust-v2'"
+        " FROM workflow ON CONFLICT(operation_key) DO NOTHING RETURNING id),"
+        " task AS (UPDATE tasks SET status='rendered',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
+        " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',jsonb_build_object('generation',generation,'stage','dubbing')"
+        " FROM workflow) SELECT id::text FROM workflow";
+    static const char assets_sql[]="SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind::text=$2)";
+    vr_db_result *row=NULL;
+    vr_db_transaction *tx=NULL;
+    bool yes=false,create=true;
+    char workflow[37],provider[9];
+    const char *value,*state,*quality;
+    size_t fallback_length=0U;
+    int status=500;
+    if (!database || !runtime || !task_id || !job_id || !response || !error) return 500;
+    *response=NULL;vr_error_clear(error);
+    if (!vr_db_query_params(database,"SELECT id FROM tasks t WHERE id=$1::uuid"
+        " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,NULL,render_retry,2,(const char *const[]){job_id,task_id},&yes,error)) goto done;
+    if (yes) goto render_only;
+    if (!vr_db_query_params(database,
+        "SELECT j.state,w.id::text,j.result#>>'{quality_review,status}',"
+        " CASE WHEN jsonb_typeof(COALESCE(w.configuration#>'{dubbing,provider}',w.configuration#>'{dubbing,tts_provider}'))='string'"
+        " THEN COALESCE(w.configuration#>'{dubbing,provider}',w.configuration#>'{dubbing,tts_provider}')#>>'{}' END"
+        " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " WHERE j.id=$1::uuid AND j.task_id=$2::uuid AND j.stage='dubbing'",
+        2,(const char *const[]){job_id,task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 YouDub stage job not found");goto done;
+    }
+    state=vr_db_result_value(row,0U,0U,NULL);quality=vr_db_result_value(row,0U,2U,NULL);
+    if (!state) goto done;
+    if (strcmp(state,"failed") && (strcmp(state,"succeeded") || !quality || strcmp(quality,"needs_review"))) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"only a failed or quality-blocked native dubbing stage is retryable");goto done;
+    }
+    value=vr_db_result_value(row,0U,1U,NULL);
+    if (!value || strlen(value)!=36U) goto done;
+    memcpy(workflow,value,37U);
+    value=vr_db_result_value(row,0U,3U,&fallback_length);
+    if (!dubbing_retry_provider(runtime,workflow,value,fallback_length,provider,error)) {
+        status=error->code==VR_ERROR_CONFLICT?409:500;goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,"SELECT upper(status::text) FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2-owned task not found");goto done;
+    }
+    state=vr_db_result_value(row,0U,0U,NULL);
+    if (!state) goto done;
+    if (!strcmp(state,"PUBLISHED")) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"post-publication retry requires original confirmed P1 reconciliation");goto done;
+    }
+    if (!strcmp(state,"CANCELED") || !strcmp(state,"PUBLISHING")) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"task status %s forbids stage restart",state);goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    /* Recheck alternate branch under parent Task lock. Any discovered
+     * native render-only intent blocks a new synthesis generation. */
+    if (!handoff_bool(database,tx,render_retry,2,(const char *const[]){job_id,task_id},&yes,error)) goto done;
+    if (yes) goto render_only;
+    if (!handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"a queued, successful or uncertain publication blocks restart; verify external outcome first");goto done;
+    }
+    if (!vr_db_transaction_query(tx,
+        "SELECT id::text,state,current_stage,COALESCE(configuration->'manual_dub_operation_key'='null'::jsonb,false)"
+        " AND COALESCE(configuration->'auto_dub_p2'='true'::jsonb,false)"
+        " AND COALESCE(configuration->'dubbing'=jsonb_build_object('enabled',true,'provider',$2::text),false)"
+        " AND COALESCE(configuration->'auto_publish'='false'::jsonb,false)"
+        " AND COALESCE(configuration->'auto_publish_platforms'='[]'::jsonb,false)"
+        " FROM vr2_workflows WHERE task_id=$1::uuid ORDER BY generation DESC LIMIT 1 FOR UPDATE",
+        2,(const char *const[]){task_id,provider},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        state=vr_db_result_value(row,0U,1U,NULL);
+        const char *stage=vr_db_result_value(row,0U,2U,NULL);
+        if (!state || !stage) goto done;
+        if (!strcmp(state,"unknown")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"uncertain external workflow must be reconciled first");goto done;
+        }
+        if (!strcmp(state,"running") && !strcmp(stage,"dubbing")) {
+            value=vr_db_result_value(row,0U,3U,NULL);
+            if (!value) goto done;
+            if (strcmp(value,"t")) {
+                status=409;vr_error_set(error,VR_ERROR_CONFLICT,
+                    "same stage already running with different settings; cannot mutate an active generation");goto done;
+            }
+            value=vr_db_result_value(row,0U,0U,NULL);
+            if (!value || strlen(value)!=36U) goto done;
+            memcpy(workflow,value,37U);create=false;
+        } else if (!strcmp(state,"running") || !strcmp(state,"paused")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"another workflow is active or paused; stop or resume it before restarting");goto done;
+        }
+    }
+    vr_db_result_free(row);row=NULL;
+    if (create) {
+        if (!handoff_bool(database,tx,assets_sql,2,(const char *const[]){task_id,"video_raw"},&yes,error)) goto done;
+        if (!yes) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"stage dubbing requires an existing V2 video_raw asset");goto done;
+        }
+        if (!handoff_bool(database,tx,assets_sql,2,(const char *const[]){task_id,"subtitle_srt"},&yes,error)) goto done;
+        if (!yes) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"requested stage needs a translated SRT");goto done;
+        }
+        if (!vr_db_transaction_query(tx,insert_sql,2,(const char *const[]){task_id,provider},&row,error)) goto done;
+        value=vr_db_result_value(row,0U,0U,NULL);
+        if (!value || strlen(value)!=36U) goto done;
+        memcpy(workflow,value,37U);vr_db_result_free(row);row=NULL;
+    }
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;
+    if (!vr_db_query_params(database,
+        "SELECT jsonb_build_object('job_id',id,'status',state)::text FROM vr2_jobs"
+        " WHERE workflow_id=$1::uuid AND stage='dubbing' ORDER BY created_at DESC LIMIT 1",
+        1,(const char *const[]){workflow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"new V2 workflow has no stage job");goto done;
+    }
+    if (reply(row,0U,response,error)) status=200;
+    goto done;
+render_only:
+    status=409;vr_error_set(error,VR_ERROR_CONFLICT,"P2 render-only retry requires original audio handoff verification");
 done:
     vr_db_result_free(row);
     if (tx) vr_db_transaction_rollback(tx);

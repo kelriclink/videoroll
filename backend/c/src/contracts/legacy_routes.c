@@ -126,7 +126,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/confirm", "retired_legacy_workflow", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/control", "control", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/rerun", "retired_legacy_workflow", NULL, "implemented", "inventory_only", false},
-    {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/retry", "retry", "RemoteJobResponse", "not_started", "inventory_only", false},
+    {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/retry", "retry", "RemoteJobResponse", "partial", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/playout-assets", "list_task_playout_assets", "list[PlayoutAssetLinkRead]", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/publish_batches", "list_task_publish_batches", "list[PublishBatchSummary]", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/publish_jobs", "list_task_publish_jobs", "list[PublishJobSummary]", "implemented", "inventory_only", false},

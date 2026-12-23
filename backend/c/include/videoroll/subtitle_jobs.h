@@ -35,4 +35,8 @@ int vr_auto_publish_admission(vr_db_pool *database,const char *task_id,const cha
 int vr_auto_dubbing_admission(vr_db_pool *database,const char *task_id,bool runtime_configured,
                               char **response,vr_error *error);
 
+/* Prepublication native audio retry only; render-only/postpublished guarded. */
+int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const char *task_id,
+                               const char *job_id,char **response,vr_error *error);
+
 #endif
