@@ -29,6 +29,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s historical-p2-tick\n", program);
     (void)printf("  %s download-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-reuse TASK_ID WORKFLOW_ID\n", program);
+    (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-checkpoint TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-tick TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-run TASK_ID WORKFLOW_ID\n", program);
@@ -193,7 +194,8 @@ static int download_reuse(const char *task_id, const char *workflow_id, bool rec
         (void)fprintf(stderr, "download reuse setup: %s\n", error.message);
         return 1;
     }
-    bool okay = ordinary ? vr_download_ordinary_reuse(database,&config,task_id,workflow_id,&settled,&error)
+    bool okay = ordinary ? (transfer ? vr_download_ordinary_run(database,&config,task_id,workflow_id,&settled,&error)
+                                   : vr_download_ordinary_reuse(database,&config,task_id,workflow_id,&settled,&error))
                  : transfer ? vr_download_recovery_run(database,&config,task_id,workflow_id,&settled,&error)
                  : worker ? vr_download_recovery_tick(database,&config,task_id,workflow_id,&settled,&error)
                  : recovery ? vr_download_recovery_checkpoint(database, &config, task_id, workflow_id, &settled, &error)
@@ -246,6 +248,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "download-ordinary-reuse") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], false, false, false, true);
+    }
+    if (strcmp(argv[1], "download-ordinary-run") == 0 && argc == 4) {
+        return download_reuse(argv[2], argv[3], false, false, true, true);
     }
     if (strcmp(argv[1], "download-recovery-checkpoint") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], true, false, false, false);
