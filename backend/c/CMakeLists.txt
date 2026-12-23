@@ -7,6 +7,10 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
+option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
+if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    message(FATAL_ERROR "Model catalog loopback fixture is Debug-only and must not be installed")
+endif()
 
 include(cmake/Dependencies.cmake)
 
@@ -122,6 +126,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_dictionary.c
         src/services/subtitle_knowledge.c
         src/services/subtitle_providers.c
+        src/services/subtitle_remote_models.c
         src/services/subtitle_translate_settings.c
         src/services/subtitle_auto_profile.c
         src/services/subtitle_asr_settings.c
@@ -158,6 +163,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     set_source_files_properties(src/services/subtitle_agent_skills.c PROPERTIES
         COMPILE_DEFINITIONS "VR_BUILTIN_SKILLS_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/../../rust/resources/agent-skills\"")
     target_include_directories(vr_services PUBLIC include)
+    if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK)
+        target_compile_definitions(vr_services PRIVATE VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK=1)
+    endif()
     target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC m)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
@@ -290,4 +298,6 @@ target_compile_options(videoroll-c PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
 )
 
-install(TARGETS videoroll-c RUNTIME DESTINATION bin)
+if(NOT VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK)
+    install(TARGETS videoroll-c RUNTIME DESTINATION bin)
+endif()

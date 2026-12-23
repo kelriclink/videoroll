@@ -27,6 +27,7 @@
 #include "videoroll/subtitle_dictionary.h"
 #include "videoroll/subtitle_knowledge.h"
 #include "videoroll/subtitle_providers.h"
+#include "videoroll/subtitle_remote_models.h"
 #include "videoroll/subtitle_translate_settings.h"
 #include "videoroll/subtitle_auto_profile.h"
 #include "videoroll/subtitle_asr_settings.h"
@@ -90,7 +91,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -161,6 +162,7 @@ struct vr_http_workdir_job {
     bool discovery_refresh;
     const char *platform; /* NULL or static allow-listed platform */
     char session_id[37]; /* owned canonical UUID, or empty for accounts */
+    char provider_id[129];
     bool cancel_session; /* DELETE only, never set for GET or workdir */
     unsigned int status;
     char *body;
@@ -220,6 +222,8 @@ static void *workdir_job_run(void *argument) {
             : job->kind == VR_FS_SUBTITLE_CONTEXT
               ? vr_subtitle_translation_context_read(context->database, &context->queue_state->db_lane,
                   context->config->storage_root, job->task_id, &job->cancelled, &job->body, &error)
+            : job->kind == VR_FS_REMOTE_MODELS
+            ? vr_subtitle_remote_models_read(context->database,&context->queue_state->db_lane,job->provider_id,&job->cancelled,&job->body,&error)
             : job->kind == VR_FS_INTEL_HARDWARE
             ? vr_subtitle_intel_hardware_read(&job->cancelled, &job->body, &error)
             : job->kind == VR_FS_WHISPER_MODELS
@@ -4413,7 +4417,10 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     job->dubbing_summary = dubbing_summary;
     job->discovery = discovery;
     job->discovery_refresh = discovery_refresh;
-    job->platform = platform;
+    if(kind==VR_FS_REMOTE_MODELS && platform) {
+        size_t n=strlen(platform);
+        if(n<sizeof(job->provider_id))memcpy(job->provider_id,platform,n+1U);
+    } else job->platform = platform;
     if (session_id != NULL) {
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
@@ -4482,6 +4489,25 @@ static int subtitle_report_handler(struct lws *wsi,vr_http_session *session,
     canonical[at]='\0';
     return start_workdir_job_with_task(wsi,session,context,
         context_mode?VR_FS_SUBTITLE_CONTEXT:VR_FS_SUBTITLE_QUALITY,canonical);
+}
+
+static int remote_models_handler(struct lws *wsi,vr_http_session *session,
+                                  vr_http_context *context,const char *path) {
+    static const char prefix[]="/subtitle/translate/model-providers/";
+    static const char suffix[]="/remote-models";
+    size_t n=strlen(path),p=sizeof(prefix)-1U,s=sizeof(suffix)-1U;
+    if(n<=p+s || n-p-s>128U || strncmp(path,prefix,p) || strcmp(path+n-s,suffix))
+        goto refused;
+    char id[129];size_t len=n-p-s;
+    for(size_t i=0;i<len;i++) {
+        unsigned char c=(unsigned char)path[p+i];
+        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'))goto refused;
+        id[i]=(char)c;
+    }
+    id[len]=0;
+    return start_deferred_job_impl(wsi,session,context,false,id,NULL,false,false,false,false,false,false,VR_FS_REMOTE_MODELS,NULL);
+refused:
+    return queue_response(wsi,session,404U,"{\"detail\":\"subtitle browser operation not found\"}");
 }
 
 static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
@@ -5298,6 +5324,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return start_deferred_job(wsi, session, context, false, NULL, NULL, true,
                                   strcmp(path, "/settings/dubbing") == 0, false, false, false, false);
     }
+    if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"remote_model_provider_models")==0)
+        return remote_models_handler(wsi,session,context,path);
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
     if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);

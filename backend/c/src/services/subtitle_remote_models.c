@@ -1,0 +1,318 @@
+#define _POSIX_C_SOURCE 200809L
+#include "videoroll/subtitle_remote_models.h"
+#include "videoroll/json.h"
+#include "videoroll/management.h"
+#include <curl/curl.h>
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unicode/utf8.h>
+#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
+#include "videoroll/secret_compat.h"
+#include "yyjson.h"
+#include "videoroll/crypto.h"
+#include "videoroll/curl_runtime.h"
+#endif
+#define CATALOG_FRAME_MAX 2097152U
+#define BASE_MAX 2048U
+static int reply(char **out,int code,const char *detail) {
+    *out=NULL;
+    size_t n=strlen(detail)+15U;
+    *out=malloc(n);
+    if(!*out)return 500;
+    (void)snprintf(*out,n,"{\"detail\":\"%s\"}",detail);return code;
+}
+static bool present(const char *s,size_t n) {
+    size_t offset=0,len=0;
+    return s && vr_management_trim_unicode_space(s,n,&offset,&len) && len!=0;
+}
+static bool raw_clean(const char *raw,size_t n) {
+    for(size_t i=0;i<n;i++) {
+        unsigned char c=(unsigned char)raw[i];
+        if(c<=0x20U || c>=0x7fU || c=='\\')return false;
+    }
+    return true;
+}
+static bool public_v4(const unsigned char o[4]) {
+    return o[0]>0 && o[0]<224 && o[0]!=10 && o[0]!=127 &&
+        !(o[0]==169&&o[1]==254) && !(o[0]==172&&o[1]>=16&&o[1]<=31) &&
+        !(o[0]==192&&o[1]==168) && !(o[0]==100&&o[1]>=64&&o[1]<=127) &&
+        !(o[0]==192&&o[1]==0&&(o[2]==0||o[2]==2)) && !(o[0]==192&&o[1]==88&&o[2]==99) &&
+        !(o[0]==198&&(o[1]==18||o[1]==19)) && !(o[0]==198&&o[1]==51&&o[2]==100) &&
+        !(o[0]==203&&o[1]==0&&o[2]==113);
+}
+static bool test_enabled(void) {
+#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
+    const char *v=getenv("VIDEOROLL_V2_ALLOW_TEST_MODEL_CATALOG_LOOPBACK");
+    return v && (!strcmp(v,"1")||!strcmp(v,"true"));
+#else
+    return false;
+#endif
+}
+static int endpoint(const char *base,size_t n,char **url,bool *mock,const char **detail) {
+    *url=NULL;*mock=false;
+    if(n>BASE_MAX || !present(base,n)){*detail="invalid input: remote provider URL invalid";return 400;}
+    if(!raw_clean(base,n)){*detail="invalid input: remote model URL invalid";return 400;}
+    while(n && base[n-1]=='/')--n;
+    bool v1=n>=3U && !memcmp(base+n-3U,"/v1",3U);
+    char raw[BASE_MAX+16U];
+    (void)snprintf(raw,sizeof(raw),"%.*s%s",(int)n,base,v1?"/models":"/v1/models");
+    CURLU *u=curl_url();
+    char *scheme=NULL,*host=NULL,*part=NULL,*normalized=NULL;
+    int status=400;
+    *detail="invalid input: remote model URL invalid";
+    if(!u || curl_url_set(u,CURLUPART_URL,raw,CURLU_DISALLOW_USER)!=CURLUE_OK) {
+        const char *auth=strstr(raw,"://");
+        if(auth && memchr(auth+3,'@',strcspn(auth+3,"/?#")))
+            *detail="invalid input: remote model URL must not contain credentials, query or fragment";
+        goto done;
+    }
+    if(curl_url_get(u,CURLUPART_SCHEME,&scheme,0)!=CURLUE_OK ||
+       curl_url_get(u,CURLUPART_HOST,&host,0)!=CURLUE_OK || !*host)
+        goto done;
+    *detail="invalid input: remote model URL must not contain credentials, query or fragment";
+    if((strcmp(scheme,"http") && strcmp(scheme,"https")) ||
+       strchr(raw,'?') || strchr(raw,'#'))goto done;
+    /* No percent aliases or userinfo in authority. Test build will only
+     * transport an exact original literal 127.0.0.1, never a DNS name,
+     * alternate numeric spelling, or caller-controlled redirect. */
+    const char *authority=strstr(raw,"://");
+    if(!authority)goto done;
+    authority+=3;
+    size_t alen=strcspn(authority,"/");
+    if(memchr(authority,'@',alen)||memchr(authority,'%',alen))goto done;
+    unsigned char ip[4],v6[16];
+    bool v4=inet_pton(AF_INET,host,ip)==1;
+    bool literal_loopback=v4&&ip[0]==127U;
+    bool exact_mock=!strcmp(host,"127.0.0.1") && alen>=9U &&
+        !memcmp(authority,"127.0.0.1",9U) && (alen==9U||authority[9]==':');
+    if(!strcmp(scheme,"http")) {
+        if(!test_enabled()||!literal_loopback||!exact_mock){
+            *detail="invalid input: remote model catalog requires HTTPS public origin";goto done;
+        }
+        *mock=true;
+    } else {
+        if(v4 && !public_v4(ip)) {*detail="invalid input: remote model address is not permitted";goto done;}
+        if(host[0]=='[') {
+            size_t hlen=strlen(host);
+            char literal[128];
+            if(hlen<3||hlen>=sizeof(literal)||host[hlen-1]!=']')goto done;
+            memcpy(literal,host+1,hlen-2);literal[hlen-2]=0;
+            if(inet_pton(AF_INET6,literal,v6)!=1 || (v6[0]&0xe0U)!=0x20U ||
+                (v6[0]==0x20&&v6[1]==0x01&&v6[2]==0x0d&&v6[3]==0xb8)) {
+                *detail="invalid input: remote model address is not permitted";goto done;
+            }
+        }
+        /* Public HTTPS and DNS are never dialed: resolver, per-address
+         * pinning, TLS and transport acceptance remain separate work. */
+        status=501;*detail="remote model public HTTPS transport not migrated";goto done;
+    }
+    if(curl_url_get(u,CURLUPART_URL,&normalized,0)!=CURLUE_OK)goto done;
+    *url=strdup(normalized);
+    status=*url?200:500;*detail="internal server error";
+done:
+    curl_free(scheme);curl_free(host);curl_free(part);curl_free(normalized);
+    if(u)curl_url_cleanup(u);
+    return status;
+}
+#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
+/* Fixture-only transport code absent from default builds. The exact literal
+ * origin is asserted again at the point of I/O; credentials cannot be sent
+ * to any other address, proxy, TLS host, or redirect. */
+typedef struct {char *data;size_t n;bool overflow;const atomic_bool *cancel;} body;
+static size_t receive(char *p,size_t size,size_t nmemb,void *opaque) {
+    body *b=opaque;
+    if(size && nmemb>SIZE_MAX/size)return 0;
+    size_t n=size*nmemb;
+    if(n>CATALOG_FRAME_MAX-b->n){b->overflow=true;return 0;}
+    if(b->cancel && atomic_load(b->cancel))return 0;
+    memcpy(b->data+b->n,p,n);b->n+=n;return n;
+}
+static int progress(void *o,curl_off_t a,curl_off_t b,curl_off_t c,curl_off_t d) {
+    (void)a;(void)b;(void)c;(void)d;body *buffer=o;
+    return buffer->cancel&&atomic_load(buffer->cancel);
+}
+static bool bounded_depth(const char *p,size_t n) {
+    bool quoted=false,escaped=false;unsigned depth=0;
+    for(size_t i=0;i<n;i++) {
+        if(quoted){if(escaped)escaped=false;else if(p[i]=='\\')escaped=true;else if(p[i]=='"')quoted=false;}
+        else if(p[i]=='"')quoted=true;
+        else if(p[i]=='{'||p[i]=='['){if(++depth>127U)return false;}
+        else if(p[i]=='}'||p[i]==']'){if(!depth)return false;--depth;}
+    }
+    return !quoted&&!depth;
+}
+static yyjson_val *last(yyjson_val *obj,const char *key) {
+    yyjson_obj_iter it;
+    if(!yyjson_obj_iter_init(obj,&it))return NULL;
+    size_t n=strlen(key);yyjson_val *k,*v=NULL;
+    while((k=yyjson_obj_iter_next(&it))!=NULL)
+        if(yyjson_get_len(k)==n&&!memcmp(yyjson_get_str(k),key,n))v=yyjson_obj_iter_get_val(k);
+    return v;
+}
+static uint64_t positive(yyjson_val *v) {
+    uint64_t n=0;
+    if(yyjson_is_uint(v))n=yyjson_get_uint(v);
+    else if(yyjson_is_sint(v)&&yyjson_get_sint(v)>0)n=(uint64_t)yyjson_get_sint(v);
+    else if(yyjson_is_str(v)) {
+        const char *p=yyjson_get_str(v);size_t len=yyjson_get_len(v);
+        if(!len||len>16U)return 0;
+        for(size_t i=0;i<len;i++){if(p[i]<'0'||p[i]>'9')return 0;n=n*10U+(unsigned)(p[i]-'0');}
+    }
+    return n<=9007199254740991ULL?n:0;
+}
+static uint64_t first(yyjson_val **values,size_t n) {
+    for(size_t i=0;i<n;i++){uint64_t v=positive(values[i]);if(v)return v;}return 0;
+}
+typedef struct {const char *id;size_t n,order;uint64_t context,output;} model;
+static int model_key(const model *a,const model *b) {
+    size_t n=a->n<b->n?a->n:b->n;
+    int c=memcmp(a->id,b->id,n);return c?c:a->n<b->n?-1:a->n>b->n?1:0;
+}
+static int model_cmp(const void *a,const void *b) {
+    const model *x=a,*y=b;int c=model_key(x,y);
+    return c?c:x->order<y->order?-1:x->order>y->order?1:0;
+}
+static bool valid_id(yyjson_val *v) {
+    if(!yyjson_is_str(v)||!yyjson_get_len(v)||yyjson_get_len(v)>1024U)return false;
+    int32_t i=0,n=(int32_t)yyjson_get_len(v);size_t count=0;
+    const uint8_t *text=(const uint8_t *)yyjson_get_str(v);
+    while(i<n){UChar32 cp;U8_NEXT(text,i,n,cp);if(cp<0||++count>256U)return false;}
+    return true;
+}
+static int parse_models(const char *bytes,size_t n,char **response) {
+    if(!bounded_depth(bytes,n))return reply(response,502,"upstream temporarily unavailable");
+    yyjson_doc *doc=yyjson_read(bytes,n,0);
+    if(!doc)return reply(response,502,"upstream temporarily unavailable");
+    yyjson_val *data=last(yyjson_doc_get_root(doc),"data");
+    if(!yyjson_is_arr(data)){yyjson_doc_free(doc);return reply(response,400,"invalid input: remote model API did not return OpenAI /models format");}
+    model items[500];size_t count=0,i=0;
+    yyjson_arr_iter it;yyjson_arr_iter_init(data,&it);yyjson_val *row;
+    while(i<500U && (row=yyjson_arr_iter_next(&it))!=NULL) {
+        size_t order=i++;yyjson_val *id=last(row,"id");
+        if(!valid_id(id))continue;
+        yyjson_val *meta=last(row,"top_provider");
+        uint64_t ctx=first((yyjson_val *[]){last(meta,"context_length"),last(row,"context_length"),last(row,"context_window"),last(row,"max_model_len")},4);
+        uint64_t out=first((yyjson_val *[]){last(meta,"max_completion_tokens"),last(row,"max_completion_tokens"),last(row,"max_output_tokens")},3);
+        if(ctx&&out>=ctx)out=0;
+        items[count++]=(model){yyjson_get_str(id),yyjson_get_len(id),order,ctx,out};
+    }
+    qsort(items,count,sizeof(*items),model_cmp);
+    yyjson_mut_doc *out=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root=out?yyjson_mut_obj(out):NULL,*names=out?yyjson_mut_arr(out):NULL,*details=out?yyjson_mut_obj(out):NULL;
+    bool ok=root&&names&&details&&yyjson_mut_obj_add_val(out,root,"models",names)&&yyjson_mut_obj_add_val(out,root,"details",details);
+    if(ok)yyjson_mut_doc_set_root(out,root);
+    for(size_t j=0,added=0;ok&&j<count&&added<200U;j++) {
+        if(j&&model_key(&items[j-1],&items[j])==0)continue;
+        model *m=&items[j];++added;
+        yyjson_mut_val *name=yyjson_mut_strncpy(out,m->id,m->n);
+        ok=name&&yyjson_mut_arr_append(names,name);
+        if(ok&&(m->context||m->output)) {
+            yyjson_mut_val *k=yyjson_mut_strncpy(out,m->id,m->n),*d=yyjson_mut_obj(out);
+            ok=k&&d&&yyjson_mut_obj_add_val(out,d,"context_window",m->context?yyjson_mut_uint(out,m->context):yyjson_mut_null(out))&&
+                yyjson_mut_obj_add_val(out,d,"max_output_tokens",m->output?yyjson_mut_uint(out,m->output):yyjson_mut_null(out))&&yyjson_mut_obj_add(details,k,d);
+        }
+    }
+    *response=ok?yyjson_mut_write(out,0,NULL):NULL;
+    yyjson_mut_doc_free(out);yyjson_doc_free(doc);
+    return *response?200:reply(response,500,"internal server error");
+}
+static int fetch_mock(const char *url,const char *encoded,size_t enc_len,const atomic_bool *cancel,char **response,vr_error *e) {
+    if(!test_enabled()||strncmp(url,"http://127.0.0.1",16U)||
+       (url[16]!=':'&&url[16]!='/'))return reply(response,501,"remote model public HTTPS transport not migrated");
+    char *token=NULL;size_t token_n=0;
+    if(!vr_secret_compat_decode(encoded,enc_len,&token,&token_n,e)) {
+        return reply(response,e&&e->code==VR_ERROR_INVALID_ARGUMENT?400:502,e&&e->code==VR_ERROR_INVALID_ARGUMENT?"invalid input: stored credential is oversized":"upstream temporarily unavailable");
+    }
+    int code=502;const char *detail="upstream temporarily unavailable";
+    char *header=NULL;
+    CURL *curl=NULL;struct curl_slist *headers=NULL;
+    body b={.cancel=cancel};
+    if(token_n && (token_n>16384U||memchr(token,'\r',token_n)||memchr(token,'\n',token_n))){
+        code=400;detail="invalid input: invalid stored translation token";goto done;}
+    if(token_n>8192U){code=400;detail="invalid input: stored provider token invalid";goto done;}
+    for(size_t i=0;i<token_n;i++) {
+        unsigned char c=(unsigned char)token[i];
+        if((c<0x20U&&c!='\t')||c==0x7fU)goto done;
+    }
+    if(cancel&&atomic_load(cancel))goto done;
+    if(!vr_curl_runtime_init(e))goto done;
+    b.data=malloc(CATALOG_FRAME_MAX);
+    curl=curl_easy_init();
+    if(!curl||!b.data)goto done;
+    if(token_n) {
+        header=malloc(token_n+23U);
+        if(!header)goto done;
+        (void)snprintf(header,token_n+23U,"Authorization: Bearer %s",token);
+        headers=curl_slist_append(NULL,header);
+        if(!headers)goto done;
+    }
+#define OPT(k,v) if(curl_easy_setopt(curl,k,v)!=CURLE_OK)goto done
+    OPT(CURLOPT_URL,url);OPT(CURLOPT_PROTOCOLS_STR,"http");OPT(CURLOPT_REDIR_PROTOCOLS_STR,"http");
+    OPT(CURLOPT_FOLLOWLOCATION,0L);OPT(CURLOPT_PROXY,"");OPT(CURLOPT_NOPROXY,"*");
+    OPT(CURLOPT_NOSIGNAL,1L);OPT(CURLOPT_HTTPGET,1L);OPT(CURLOPT_CONNECTTIMEOUT_MS,5000L);OPT(CURLOPT_TIMEOUT_MS,15000L);
+    OPT(CURLOPT_HTTPHEADER,headers);OPT(CURLOPT_WRITEFUNCTION,receive);OPT(CURLOPT_WRITEDATA,&b);
+    OPT(CURLOPT_NOPROGRESS,0L);OPT(CURLOPT_XFERINFOFUNCTION,progress);OPT(CURLOPT_XFERINFODATA,&b);
+    OPT(CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)CATALOG_FRAME_MAX);
+#undef OPT
+    CURLcode result=curl_easy_perform(curl);long http=0;
+    (void)curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&http);
+    if(http>=300&&http!=0){detail="upstream temporarily unavailable";goto done;}
+    if(b.overflow||result==CURLE_FILESIZE_EXCEEDED){code=400;detail="invalid input: remote model catalog exceeds response budget";goto done;}
+    if(result!=CURLE_OK){if(http>=200&&http<300)detail="upstream temporarily unavailable";goto done;}
+    if(http<200||http>=300){detail="upstream temporarily unavailable";goto done;}
+    code=parse_models(b.data,b.n,response);detail=NULL;
+done:
+    if(curl)curl_easy_cleanup(curl);
+    if(headers){for(struct curl_slist *h=headers;h;h=h->next)vr_crypto_clear(h->data,strlen(h->data));curl_slist_free_all(headers);}
+    if(header){vr_crypto_clear(header,strlen(header));free(header);}
+    vr_secret_compat_free(token,token_n);free(b.data);
+    return detail?reply(response,code,detail):code;
+}
+#endif
+int vr_subtitle_remote_models_read(vr_db_pool *db,pthread_mutex_t *lane,const char *id,const atomic_bool *cancel,char **response,vr_error *error) {
+    *response=NULL;
+    if(!id||!*id||strlen(id)>128U)return reply(response,400,"invalid input: remote provider ID invalid");
+    if(cancel&&atomic_load(cancel))return reply(response,502,"upstream temporarily unavailable");
+    /* Only target row and count; default build doesn't even select secret. */
+    static const char sql[]=
+      "WITH saved AS (SELECT CASE WHEN jsonb_typeof(value_json->'providers')='array' THEN value_json->'providers' ELSE '[]'::jsonb END AS rows FROM app_settings WHERE key='subtitle.model_providers'),"
+      " candidates AS (SELECT item,ord FROM saved CROSS JOIN LATERAL jsonb_array_elements(rows) WITH ORDINALITY e(item,ord)),"
+      " item AS (SELECT item FROM candidates WHERE jsonb_typeof(item->'id')='string' AND item->>'id'=$1 ORDER BY ord LIMIT 1)"
+      " SELECT (SELECT count(*) FROM candidates)::text,EXISTS(SELECT 1 FROM item)::text,"
+      " (SELECT CASE WHEN jsonb_typeof(item->'base_url')='string' THEN item->>'base_url' END FROM item)"
+#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
+      ",(SELECT CASE WHEN jsonb_typeof(item->'api_key_enc')='string' THEN item->>'api_key_enc' ELSE '' END FROM item)"
+#endif
+      ;
+    vr_db_result *r=NULL;
+    if(!lane || pthread_mutex_lock(lane)!=0)return reply(response,500,"internal server error");
+    vr_db_transaction *tx=NULL;vr_db_result *set=NULL;
+    bool queried=(!cancel||!atomic_load(cancel)) && vr_db_transaction_begin(db,&tx,error);
+    if(queried)queried=vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&set,error);
+    vr_db_result_free(set);
+    if(queried)queried=vr_db_transaction_query(tx,sql,1,&id,&r,error);
+    if(tx)vr_db_transaction_rollback(tx);
+    (void)pthread_mutex_unlock(lane);
+    if(!queried){vr_db_result_free(r);return reply(response,500,"internal server error");}
+    size_t base_n=0;
+    const char *n=vr_db_result_value(r,0,0,NULL),*exists=vr_db_result_value(r,0,1,NULL);
+    const char *base=vr_db_result_value(r,0,2,&base_n);
+    int code=500;const char *detail="internal server error";
+    char *url=NULL;bool mock=false;
+    if(n&&strtoull(n,NULL,10)>200U){code=400;detail="invalid input: provider catalog exceeds configured limit";}
+    else if(!exists||strcmp(exists,"true")){code=400;detail="invalid input: save the provider before fetching remote models";}
+    else if(!base){code=400;detail="invalid input: remote provider URL missing";}
+    else code=endpoint(base,base_n,&url,&mock,&detail);
+#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
+    if(code==200&&mock) {
+        size_t enc_len=0;const char *enc=vr_db_result_value(r,0,3,&enc_len);
+        code=fetch_mock(url,enc?enc:"",enc?enc_len:0U,cancel,response,error);
+        detail=NULL;
+    }
+#endif
+    free(url);vr_db_result_free(r);
+    return detail?reply(response,code,detail):code;
+}
