@@ -5043,6 +5043,29 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
     }
     if (strcmp(session->method,"POST")==0 &&
+        strcmp(route->handler,"auto_dubbing")==0 &&
+        strcmp(route->service,"orchestrator_api")==0) {
+        char task_id[37],invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
+        if (!read_uuid_from_path(path,"/tasks/","task_id","/actions/auto_dubbing",task_id,invalid_uuid))
+            return queue_response_with_type(wsi,session,400U,invalid_uuid,"text/plain; charset=utf-8",NULL,NULL);
+        const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+        bool configured=(backend && !strcmp(backend,"index-echo")) ||
+            (context->config->youdub_python && context->config->youdub_bridge);
+        char *response=NULL;
+        vr_error error;
+        int status=vr_auto_dubbing_admission(context->database,task_id,configured,&response,&error);
+        if (status==200 && response) {
+            const int queued=queue_response(wsi,session,200U,response);free(response);return queued;
+        }
+        free(response);
+        if (status==200) status=500;
+        char detail[1024];
+        (void)snprintf(detail,sizeof(detail),"%s%s",
+            status==404?"resource not found: ":status==409?"conflict: ":"",
+            status==502?"upstream temporarily unavailable":status>=500?"internal server error":error.message);
+        return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
+    }
+    if (strcmp(session->method,"POST")==0 &&
         strcmp(route->handler,"auto_publish_task")==0 &&
         strcmp(route->service,"orchestrator_api")==0) {
         char task_id[37],dubbing_id[37],invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];

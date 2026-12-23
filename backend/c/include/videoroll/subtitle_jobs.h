@@ -31,4 +31,8 @@ int vr_auto_subtitle_handoff(vr_db_pool *database,const char *task_id,
 int vr_auto_publish_admission(vr_db_pool *database,const char *task_id,const char *dubbing_job_id,
                               bool native_bilibili,char **response,vr_error *error);
 
+/* Automatic dubbing admission only (no runtime invocation). */
+int vr_auto_dubbing_admission(vr_db_pool *database,const char *task_id,bool runtime_configured,
+                              char **response,vr_error *error);
+
 #endif

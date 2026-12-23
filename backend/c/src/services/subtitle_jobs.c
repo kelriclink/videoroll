@@ -1382,6 +1382,187 @@ done:
     return status;
 }
 
+/* Automatic P2 is independent of publish policy. This route only queues
+ * durable jobs and never invokes the configured YouDub/Echo runtime. */
+int vr_auto_dubbing_admission(vr_db_pool *database,const char *task_id,bool runtime_configured,
+                              char **response,vr_error *error) {
+    static const char insert_sql[]=
+        "WITH prev AS (SELECT generation,configuration FROM vr2_workflows WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1),base AS (SELECT COALESCE((SELECT generation FROM prev),0)+1 generation,"
+        " COALESCE((SELECT configuration FROM prev),'{}'::jsonb) config),"
+        " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+        " SELECT gen_random_uuid(),$1::uuid,generation,'running','dubbing',CASE WHEN jsonb_typeof(config)='object' THEN"
+        " (config-ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
+        " 'p1_first','parallel_echo','parallel_youdub','post_publish_p2','post_publish_auto_append']::text[])"
+        " ||'{\"auto_dub_p2\":true,\"dubbing\":{\"enabled\":true},\"auto_publish\":false,\"auto_publish_platforms\":[]}'::jsonb"
+        " ELSE config END FROM base RETURNING id,generation),"
+        " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+        " SELECT gen_random_uuid(),id,$1::uuid,'dubbing',generation,'vr2:'||id::text||':dubbing:'||generation::text,'{}'::jsonb,5,'rust-v2'"
+        " FROM workflow ON CONFLICT(operation_key) DO NOTHING RETURNING id),"
+        " task AS (UPDATE tasks SET status='rendered',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
+        " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',jsonb_build_object('generation',generation,'stage','dubbing')"
+        " FROM workflow) SELECT id::text FROM workflow";
+    static const char asset_sql[]="SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind::text=$2)";
+    vr_db_result *row=NULL;
+    vr_db_transaction *tx=NULL;
+    bool youtube=false,allowed=false,yes=false,has_subtitle=false,create=true;
+    const char *value,*skip_reason=NULL;
+    char workflow[37];
+    int status=500;
+    if (!database || !task_id || !response || !error) return 500;
+    *response=NULL;vr_error_clear(error);
+    if (!vr_db_query_params(database,
+        "SELECT source_type::text,upper(status::text) FROM tasks t WHERE id=$1::uuid"
+        " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
+    }
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value) goto done;
+    youtube=!strcmp(value,"youtube");
+    value=vr_db_result_value(row,0U,1U,NULL);
+    if (!value) goto done;
+    allowed=strcmp(value,"CANCELED") && strcmp(value,"PUBLISHED") && strcmp(value,"PUBLISHING");
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,NULL,
+        "SELECT COALESCE((SELECT value_json->'auto_dub_p2'='true'::jsonb FROM app_settings"
+        " WHERE key='subtitle.auto_profile'),false)",0,NULL,&yes,error)) goto done;
+    if (!yes) {skip_reason="automatic P2 is disabled";goto skipped;}
+    if (!vr_db_query_params(database,"SELECT runtime_origin FROM tasks WHERE id=$1::uuid AND runtime_owner='rust'",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    value=vr_db_result_value(row,0U,0U,NULL);
+    /* In the original SQLx query_scalar<String>, SQL NULL is a decoding
+     * error for an existing Rust row, not an absent row. */
+    if (vr_db_result_rows(row)>0U && !value) goto done;
+    if (!youtube || !value || strcmp(value,"youtube_auto")) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"automatic P2 requires an automatic YouTube task");goto done;
+    }
+    if (!allowed) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"task state forbids a new dubbing stage");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_query_params(database,
+        "SELECT COALESCE(result->'no_speech'='true'::jsonb,false) FROM vr2_jobs WHERE task_id=$1::uuid AND stage='subtitle'"
+        " AND state='succeeded' ORDER BY generation DESC,created_at DESC LIMIT 1",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    has_subtitle=vr_db_result_rows(row)>0U;
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (has_subtitle && value && !strcmp(value,"t")) {
+        skip_reason="no speech: no P2 voiceover needed";goto skipped;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,NULL,
+        "SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='video_raw'::asset_kind)"
+        " AND EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='subtitle_srt'::asset_kind)",
+        1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (!has_subtitle || !yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"automatic P2 needs Chinese subtitles and source video");goto done;
+    }
+    if (!runtime_configured) {
+        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"native YouDub runtime is not configured");goto done;
+    }
+    if (!vr_db_query_params(database,
+        "SELECT state,jsonb_build_object('status',CASE WHEN state='succeeded' THEN 'succeeded' ELSE 'queued' END,"
+        " 'detail',CASE WHEN state='succeeded' THEN 'existing YouDub result ready' ELSE 'existing YouDub stage reused' END,"
+        " 'dubbing_job_id',id)::text FROM vr2_jobs WHERE task_id=$1::uuid AND stage='dubbing'"
+        " ORDER BY generation DESC,created_at DESC LIMIT 1",1,(const char *const[]){task_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        value=vr_db_result_value(row,0U,0U,NULL);
+        if (!value) goto done;
+        if (!strcmp(value,"pending") || !strcmp(value,"running") || !strcmp(value,"awaiting") || !strcmp(value,"succeeded")) {
+            if (reply(row,1U,response,error)) status=200;
+            goto done;
+        }
+        if (!strcmp(value,"unknown")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"YouDub result uncertain: no automatic replay");goto done;
+        }
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,"SELECT upper(status::text) FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2-owned task not found");goto done;
+    }
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value) goto done;
+    if (!strcmp(value,"PUBLISHED") || !strcmp(value,"CANCELED") || !strcmp(value,"PUBLISHING")) {
+        char message[96];
+        (void)snprintf(message,sizeof(message),"task status %s forbids stage restart",value);
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,message);goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"a queued, successful or uncertain publication blocks restart; verify external outcome first");goto done;
+    }
+    if (!vr_db_transaction_query(tx,
+        "SELECT id::text,state,current_stage,COALESCE(configuration->'auto_dub_p2'='true'::jsonb,false)"
+        " AND COALESCE(configuration->'dubbing'='{\"enabled\":true}'::jsonb,false)"
+        " AND COALESCE(configuration->'auto_publish'='false'::jsonb,false)"
+        " AND COALESCE(configuration->'auto_publish_platforms'='[]'::jsonb,false)"
+        " FROM vr2_workflows WHERE task_id=$1::uuid ORDER BY generation DESC LIMIT 1 FOR UPDATE",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        const char *state=vr_db_result_value(row,0U,1U,NULL),*stage=vr_db_result_value(row,0U,2U,NULL);
+        if (!state || !stage) goto done;
+        if (!strcmp(state,"unknown")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"uncertain external workflow must be reconciled first");goto done;
+        }
+        if (!strcmp(state,"running") && !strcmp(stage,"dubbing")) {
+            value=vr_db_result_value(row,0U,3U,NULL);
+            if (!value) goto done;
+            if (strcmp(value,"t")) {
+                status=409;vr_error_set(error,VR_ERROR_CONFLICT,
+                    "same stage already running with different settings; cannot mutate an active generation");goto done;
+            }
+            value=vr_db_result_value(row,0U,0U,NULL);
+            if (!value || strlen(value)!=36U) goto done;
+            memcpy(workflow,value,37U);create=false;
+        } else if (!strcmp(state,"running") || !strcmp(state,"paused")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"another workflow is active or paused; stop or resume it before restarting");goto done;
+        }
+    }
+    vr_db_result_free(row);row=NULL;
+    if (create) {
+        if (!handoff_bool(database,tx,asset_sql,2,(const char *const[]){task_id,"video_raw"},&yes,error)) goto done;
+        if (!yes) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"stage dubbing requires an existing V2 video_raw asset");goto done;
+        }
+        if (!handoff_bool(database,tx,asset_sql,2,(const char *const[]){task_id,"subtitle_srt"},&yes,error)) goto done;
+        if (!yes) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"requested stage needs a translated SRT");goto done;
+        }
+        if (!vr_db_transaction_query(tx,insert_sql,1,(const char *const[]){task_id},&row,error)) goto done;
+        value=vr_db_result_value(row,0U,0U,NULL);
+        if (!value || strlen(value)!=36U) goto done;
+        memcpy(workflow,value,37U);vr_db_result_free(row);row=NULL;
+    }
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;
+    if (!vr_db_query_params(database,
+        "SELECT jsonb_build_object('status','queued','detail','native YouDub stage scheduled','dubbing_job_id',id)::text"
+        " FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='dubbing' ORDER BY created_at DESC LIMIT 1",
+        1,(const char *const[]){workflow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"YouDub stage was not persisted");goto done;
+    }
+    if (reply(row,0U,response,error)) status=200;
+    goto done;
+skipped: {
+        char text[200];int n=snprintf(text,sizeof(text),"{\"status\":\"skipped\",\"detail\":\"%s\",\"dubbing_job_id\":null}",skip_reason);
+        if (n>=0 && (size_t)n<sizeof(text) && (*response=malloc((size_t)n+1U))) {
+            memcpy(*response,text,(size_t)n+1U);status=200;
+        }
+    }
+done:
+    vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    return status;
+}
+
 int vr_subtitle_manual_action(vr_db_pool *database, const char *root,
                               const char *task_id, const char *body,
                               size_t length, char **response, vr_error *error) {
