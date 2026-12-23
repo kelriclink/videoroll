@@ -146,3 +146,57 @@ The immediate next decision is dependency approval and an OFF-default
 library capability fixture, not deployment. Until a selected server
 proves raw identity + decoded framing + auth timing in actual bytes,
 retain default /fetch 501 and the broader LWS raw-path cutover blocker.
+
+## Actual installed libevent capability probe (read-only)
+
+`tests/raw_ingress_libevent_probe.py` compiles a tiny diagnostic
+observer with installed pkg-config libevent 2.1.13-stable public
+headers/APIs (no new dependency or CMake target). It requires explicit
+fixture-only flag, differing parent/current net namespace and sole lo,
+binds fixed 127.0.0.1:18200 only in disposable user/net namespace.
+Generic callback reports raw URI and decoded synthetic body as hex,
+header occurrence counts and synthetic-marker equality. It is **not**
+an authentication implementation or route dispatcher, never calls
+outbound transport. The same harness source-compiles exact original
+Axum Egress router/auth/fetch in separate 18197 listener and its
+synthetic local upstream on 18098 (original test-loopback cfg).
+No public network or real secret.
+
+Actual observed behavior:
+- All eight raw request targets preserved exactly by
+  evhttp_request_get_uri, including /%66etch, /bogus/../fetch,
+  /fetch%3Fanything, //fetch, /fetch?x=1&x=2, /fetch%2f,
+/fetch%00 and /fetch. Original statuses measured 404 for encoded/
+  alias paths and 422 for literal /fetch with synthetic invalid body.
+  This solves the raw URI observability gap of LWS for these inputs.
+- Valid split chunked body decoded exactly in evhttp input buffer.
+  Original paired local fetch returned200 and one upstream visit;
+  observer returned only bytes/count/URI, no upstream visit.
+- Unauthorized incomplete Content-Length100 at both listeners:
+  original immediately401, observer no response during additional
+  .3s after original; after remaining99 bytes delivered generic
+  observer callback returns401 with body_bytes100. Installed
+  generic callback cannot enforce original auth-before-body.
+- Unauthorized Expect:100-continue: original directly401; installed
+  libevent sends 100 Continue before generic handler, then sees100
+  body bytes and returns401. This is a stronger timing blocker.
+- Raw request-target embedded NUL rejected400. **Header NUL
+  suffix is discarded before callback**: synthetic-marker followed
+  by NUL+tail is exposed as exact marker, first_auth_len16, count1,
+  probe reports equality true. Original actual raw token+NUL+tail
+  rejects. Therefore installed C-string header boundary is not
+  safe for HMAC validation even if auth timing were improved.
+  Duplicate auth and CL are visible as two occurrences but not
+  automatically rejected; this alone is insufficient.
+- Normal and ASan/UBSan/LSan observer code runs pass (system libevent
+  prebuilt); mismatching namespace refuses. The documented blockers
+  are explicit assertions, not silent expected-success or approval.
+
+**Decision:** do not replace default LWS ingress with installed
+libevent 2.1.13. Raw URI/chunked capabilities are useful but
+header-byte identity and auth timing fail. A newer libevent
+pre-header/server-hook evaluation would still need the raw NUL
+proof; recommend first evaluate supported MHD URI and length-aware
+header APIs after dependency approval, or offline llhttp byte-span
+parser capability if needed. No production route, dependency or
+server changes, no package installation.
