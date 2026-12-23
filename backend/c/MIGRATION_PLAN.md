@@ -117,6 +117,9 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### System resources 第一阶段已验证的纯 DTO
+- 原 `system_resources.rs` CPU/mem/cgroup/disk、settings cache/realtime 及 frontend 完整审查，见 [SYSTEM_RESOURCES_PLAN.md](SYSTEM_RESOURCES_PLAN.md)。test-only local projection 精确比较实际原 Rust 提取函数与 C 11 个私有 mount namespace synthetic /proc/cgroup + fake df，核验 Linux counter、overflow/reset/null、quota/fallback、UTF8/磁盘单位和缺值；ASan/UBSan 通过。没有 HTTP/WS/DB/GPU/真实磁盘命令，GPU/cache/deferred adapter/完整 envelope 待完成，route 仍 not_started/inventory_only。
+
 ### Native SAU test-only canonical subset/equality
 - 复读原 `sau_check_native_v1.rs::canonical/import_account` 的完整 queued+active+pending+exact credential bytes 去重边界。本批只 synthetic canonical 子集：嵌套排序/duplicate-last/默认 origins/compact escapes/整数，严格拒绝所有浮点、指数、-0、溢出整数（不得错误去重）。固定 1MiB 输入、16MiB parser pool、2MiB output cap、清理 scratch allocations；C 比较完整 canonical bytes，hash 仅测试，不回传原内容。121 supported digest/length 原 Rust oracle 精确、13 fail-closed 数字、15 错误、6 equality；完整数值 parity 未完成，尤其 cookie expiry float 常见，不能启用 import。不连接真实 credential/account/DB/外部服务，不增路由；见 SAU_POLICY_PLAN。
 

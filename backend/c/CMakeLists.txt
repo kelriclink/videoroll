@@ -241,6 +241,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_sau_canonical_policy_test PRIVATE include)
     target_link_libraries(vr_sau_canonical_policy_test PRIVATE vr_yyjson vr_crypto)
     target_compile_options(vr_sau_canonical_policy_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+    # CPU/memory/cgroup/disk-only projection, no runtime HTTP/diagnostic route.
+    add_executable(vr_system_resource_local_test tests/system_resource_local.c src/services/system_resource_local.c)
+    target_include_directories(vr_system_resource_local_test PRIVATE include)
+    target_link_libraries(vr_system_resource_local_test PRIVATE vr_yyjson PkgConfig::ICU_UC m)
+    target_compile_options(vr_system_resource_local_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     add_executable(vr_download_progress_test tests/download_progress.c)
     target_link_libraries(vr_download_progress_test PRIVATE vr_services)
     target_compile_options(vr_download_progress_test PRIVATE

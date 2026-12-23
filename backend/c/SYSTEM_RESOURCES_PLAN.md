@@ -1,0 +1,103 @@
+# Native system resource diagnostics: staged migration
+The original route is `rust/src/system_resources.rs::system_resources/sample`,
+merged by `legacy_contracts.rs`, listed in `parity.rs`, with the ordinary
+orchestrator auth boundary and no query/body. The frontend
+`src/web/src/api/renderManagement.ts::systemResources` (DashboardPage and
+RenderManagementPage) has a 10s timeout. `rust/src/realtime.rs` uses the same
+sample function. Do not confuse these host measurements with render worker
+telemetry or fabricate a healthy zero when a measurement is absent.
+
+## First stage: pure local projection (dormant)
+
+`system_resource_local.c` implements only the CPU/memory/cgroup/disk part
+of the DTO from bounded text snapshots; no actual host file reads, commands,
+DB, GPU, API, WebSocket, cache, or sampled_at. It requires the caller's
+available_parallelism result, not a guess from /proc/cpuinfo. The C test
+adapter is separate and refuses host paths unless the test namespace ID
+and private synthetic cgroup marker are present.
+
+- Original `parse_meminfo/mem_view`: last valid duplicate key, kB
+  saturating multiply, available <= total, fallback zeros + null percent.
+- Original `cpu_snapshot/cpu_percent`: first CPU line, first ten values
+  parsed, first eight sum checked, idle+iowait checked; guest counters
+  already included, delta underflow/zero or idle>total yields null.
+- Original `cgroup_view/cgroup_memory/cpu_cores`: v2 first, v1 fallback,
+  clamp usage, v1 huge sentinel unavailable; exact quota floor min
+  available parallelism, at least one when quota/period positive.
+- Original load parser first three floats; malformed array null, nonfinite
+  values serialize null. C locale-independent decimal syntax, bounded
+  tokens. Input caps and NUL-free C string requirement are conservative
+  (actual kernel text is much smaller and should not contain NUL).
+- Original `disk_sample/host_command`: last line of bounded successful
+  UTF-8 `df -Pk -- path` output, six+ tokens, checked KiB multiplication
+  and u32 percent with trailing % stripped; malformed individual values
+  null, incomplete report null. Helper takes captured stdout, never
+  invokes disk commands or calls potentially blocking statvfs.
+
+`system_resource_local_differential.py` compiles exact original Rust
+functions (including async cgroup_memory, cpu_cores, cpu_sample,
+host_command and disk_sample) against existing compatible serde_json
+and full-featured Tokio rlibs. Its test shim uses original mem/load
+projection blocks and two fixed sampled CPU counters; checks original
+cpu_sample returns null when the mounted synthetic source is static.
+Eleven cases actually bind synthetic /proc/stat, /proc/meminfo,
+/proc/loadavg and cgroup tree inside new private user/mount namespaces,
+assert exact synthetic mount data, compare Rust/C JSON including real
+private-mount reads, exercise fake df command only from isolated PATH.
+Positive, malformed UTF-8/number, overflow/saturation, reset/no delta,
+Unicode whitespace, cgroup v1/v2, quota and disk edge cases included.
+No GPU/physical disk/production service diagnostics, no DB. Caller core
+count from Rust reference used only to compare pure C quota arithmetic.
+Host namespace unchanged and marker absent after test. ASan/UBSan/leak
+tests pass. Build target `vr_system_resource_local_test` only.
+
+## Remaining gates before route activation
+
+1. Actual C host snapshot adapter: fixed known paths, regular fd checks,
+   nonblocking bounded read, real available_parallelism matching effective
+   process affinity/cgroup, cancellable 50ms sampling. Do not trust
+   arbitrary fixture root or caller-supplied command paths in live API.
+   Bounded subprocess runner for fixed `df -Pk --` args, 2s/128KiB
+   successful UTF-8 capture, no shell, process group kill/reap on
+   disconnect/deadline, sanitized environment. Preserve actual configured
+   storage root path; no probing production during test.
+2. Effective original DB settings `subtitle.auto_profile` via
+   `settings::effective`, absent {} means Intel disabled, only exact
+   bool true selects configured INTEL_GPU_RENDER_DEVICE (nonblank default
+   /dev/dri/renderD128). Original Rust sample caches by this device key
+   for 3s (after DB query), shared HTTP/WebSocket, no duplicate scans.
+   Implement bounded off-lws asynchronous worker/cache with correct
+   cancellation/refcount/context drain and independently measured health
+   responsiveness, not synchronous proc/command reads in event loop.
+3. Intel GPU diagnostic source `gpu_sample`: preserve full DTO and Chinese
+   details; exact /dev/dri/renderD[digits], metadata then vendor 0x8086,
+   PCI/device/driver/slot symlink resolution, no arbitrary device paths.
+   `pmu_sample` fixed /usr/bin/intel_gpu_top JSON stream second complete
+   object within 2s/512KiB; only engines with unit % and finite 0..100
+   busy values, maximum engine usage, never per-client/PID info.
+   Synthetic private-mount fake executable/device/sysfs tests only,
+   including stream timeout/oversize/invalid/truncated, process cleanup.
+   Missing measurements null/unsupported; do not pass sysfs counters as
+   PMU or claim full GPU parity without real acceptance later.
+4. NVIDIA original `nvidia_sample`: separate 10s cache under mutex,
+   two fixed nvidia-smi queries via 2s/128KiB bounded runner; parse exact
+   eight-column CSV rows, finite nonnegative metrics else null; failed GPU
+   query entire null. Up to 64 compute-process rows, pid+used memory and
+   role classification from private bounded cmdline only; never output,
+   log or retain full command lines. Test synthetic CLI and fake proc
+   paths in isolated namespace, no actual GPU invocation.
+5. CUDA readiness from root-owned atomic /run/videoroll-gpu-readiness.json
+   <=4KiB, exact JSON integer sampled_at_unix, age 0..300 inclusive;
+   unavailable vs invalid vs stale preservation, stale/future ready null.
+   Security review trusted file path/type/bounds and output keys; fake
+   private mount fixture only, do not read actual production readiness.
+6. Full envelope sampled_at RFC3339, nvidia sampled_at original chrono,
+   GPU null vs disabled vs unavailable distinguishes; original query/auth
+   semantics, storage-path and device changes, cache invalidation and
+   concurrent health/disconnect tests; frontend 10s budget, source Rust
+   runs CPU/Intel/NVIDIA/disks concurrently, not serial 2s commands.
+   Compare exact synthetic projections and real host snapshots only after
+   separately authorized read-only test; timestamps and dynamic counters
+   tolerance explicitly scoped. Verify WebSocket sharing/realtime path
+   separately. Route remains not_started until all enabled fields have
+   genuine implementation; no fabricated placeholder DTO or route exposure.
