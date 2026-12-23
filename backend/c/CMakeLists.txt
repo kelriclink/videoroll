@@ -261,6 +261,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_dictionary_import_core_test PRIVATE vr_services)
     target_compile_options(vr_dictionary_import_core_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_dictionary_import_stream_http_fixture tests/dictionary_import_stream_http_fixture.c)
+    target_link_libraries(vr_dictionary_import_stream_http_fixture PRIVATE vr_services vr_external_deps)
+    target_compile_options(vr_dictionary_import_stream_http_fixture PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_storage_new_file_test tests/storage_new_file.c)
     target_link_libraries(vr_storage_new_file_test PRIVATE vr_storage vr_app vr_crypto Threads::Threads)
     target_compile_options(vr_storage_new_file_test PRIVATE
