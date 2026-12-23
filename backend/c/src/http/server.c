@@ -552,9 +552,10 @@ static bool task_asset_ids_from_path(const char *path, const char *tail,
     return valid_uuid_text(asset_id);
 }
 
-/* Selected task/render/SAU session reads and separately verified task stop/resume
- * Path routes use this extractor. Match uuid 1.29.3 and Axum 0.8.9
- * diagnostic precedence without changing other write or worker validation. */
+/* Selected task/render/SAU session reads, worker artifact reads and
+ * separately verified task stop/resume Path routes use this extractor.
+ * Match uuid 1.29.3 and Axum 0.8.9 diagnostic precedence without changing
+ * other write or worker validation. */
 static bool read_task_uuid(const char *value, size_t length, char output[37],
                            char reason[128]) {
     const char *inner = value;
@@ -3522,25 +3523,53 @@ static int stream_task_asset(struct lws *wsi, vr_http_session *session,
 }
 
 static bool worker_artifact_route_parts(const char *path, char execution_id[37],
-                                        const char **role, size_t *role_length) {
+                                       const char **role, size_t *role_length,
+                                       char message[VR_HTTP_PATH_CAPACITY+256U]) {
     static const char prefix[] = "/render-workers/v1/executions/";
     static const char artifact_segment[] = "/artifacts/";
     const char *execution;
+    const char *end;
     const char *role_start;
+    char reason[128];
+    size_t length;
+    bool valid;
+    /* Path<(Uuid,String)> validates decoded UTF-8 of every parameter before
+     * Serde parses the UUID. LWS already decoded once: never decode again or
+     * permit an additional separator in either parameter. */
     if (path == NULL || execution_id == NULL || role == NULL || role_length == NULL ||
-        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
+        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) goto bad_path;
     execution = path + sizeof(prefix) - 1U;
-    if (strlen(execution) < 36U + sizeof(artifact_segment) || execution[36] != '/' ||
-        memcmp(execution + 36U, artifact_segment, sizeof(artifact_segment) - 1U) != 0)
+    end = strchr(execution, '/');
+    if (!end || strncmp(end, artifact_segment, sizeof(artifact_segment)-1U)!=0)
+        goto bad_path;
+    role_start = end + sizeof(artifact_segment)-1U;
+    if (role_start[0] == '\0' || strchr(role_start, '/') != NULL) goto bad_path;
+    length = (size_t)(end-execution);
+    valid = read_task_uuid(execution, length, execution_id, reason);
+    if (!valid && strcmp(reason,"non-UTF8 input")==0) {
+        (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: Invalid UTF-8 in `id`");
         return false;
-    memcpy(execution_id, execution, 36U);
-    execution_id[36] = '\0';
-    if (!valid_uuid_text(execution_id)) return false;
-    role_start = execution + 36U + sizeof(artifact_segment) - 1U;
-    if (role_start[0] == '\0' || strchr(role_start, '/') != NULL) return false;
-    *role = role_start;
+    }
     *role_length = strlen(role_start);
+    for (int32_t i=0; i<(int32_t)*role_length;) {
+        UChar32 cp;
+        U8_NEXT((const uint8_t*)role_start,i,(int32_t)*role_length,cp);
+        if (cp<0) {
+            (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: Invalid UTF-8 in `role`");
+            return false;
+        }
+    }
+    if (!valid) {
+        (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,
+                       "Invalid URL: Cannot parse `id` with value `%.*s`: UUID parsing failed: %s",
+                       (int)length,execution,reason);
+        return false;
+    }
+    *role = role_start;
     return true;
+bad_path:
+    (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: invalid render artifact path");
+    return false;
 }
 
 static bool worker_output_route_execution_id(const char *path,
@@ -3577,9 +3606,10 @@ static int download_worker_artifact(struct lws *wsi, vr_http_session *session,
     bool partial = false;
     const bool have_range = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_RANGE) > 0;
 
-    if (!worker_artifact_route_parts(path, execution_id, &role, &role_length)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
+    if (!worker_artifact_route_parts(path, execution_id, &role, &role_length, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                        invalid_uuid, "text/plain; charset=utf-8", NULL, NULL);
     }
     if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization)) {
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,

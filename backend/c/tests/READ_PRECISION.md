@@ -479,3 +479,38 @@ without any task/worker row or timestamp mutation. Existing unknown-device
 404 business detail prefix difference remains, not changed here. Debug C17
 build, download progress unit and route audit passed. Direct LWS slash/dot
 normalization remains production cutover blocker.
+
+## Worker artifact route UUID and tuple UTF-8 extraction
+
+Original `rust/src/remote_render/routes.rs::worker_router` mounts the same
+GET `executions/{id}/artifacts/{role}` route under `/render-workers/v1` and
+`/api/render-workers/v1`. `execution_artifact` extracts
+`Path<(Uuid,String)>` before `enrolled_execution`, requiring a 64-hex
+Bearer token, enabled enrolled worker and exact execution ownership before
+checking running/uploading state and active lease, committed `RenderSpec`,
+role or storage path. It streams the exact bytes and Range response with
+content type/length, nosniff and content-range. Windows worker constructs
+canonical execution IDs and roles from committed spec. Axum 0.8.9
+`routing/url_params.rs` percent-decodes and validates UTF-8 of all tuple
+parameters before `extract/path/de.rs` calls Serde `Uuid` visitor.
+UUID custom errors are `DeserializeError` keyed by `id`, not an index.
+
+Direct pre-edit isolated requests confirmed simple/braced/URN UUID forms
+Rust 401 vs C 400, invalid UUIDs Rust exact `text/plain; charset=utf-8`
+vs C generic JSON, and invalid UTF-8 role even with malformed *valid
+UTF-8* id Rust rejects before UUID parsing and bearer validation. The
+C GET artifact helper now uses existing narrow Rust-compatible UUID
+validator and ICU UTF-8 iteration, retaining exact single-segment role
+bytes unchanged after LWS decoding, and returns the Axum rejection
+before auth. No changes to bearer/ownership/lease, committed spec, storage,
+Range, worker mutations, router selection or raw ingress policy. Alternate
+UUID worker actions remain separate. Direct parser normalizes raw encoded
+slash/dot and cannot preserve arbitrary encoded role data; ingress cutover
+blockers remain, including candidate typed role exception limited to
+canonical execution IDs until separately qualified through proxy.
+
+Dedicated `worker_artifact_uuid_differential.py` passed 212 exact real
+Rust/C responses on both worker roots (nine UUID forms, authenticated full
+and Range transfer, MIME/headers/bytes, absent/wrong owner, malformed
+UUID and tuple UTF-8 errors, missing role, expired lease and unknown
+execution). Full fixture execution row unchanged by reads/rejections.

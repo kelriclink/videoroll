@@ -172,9 +172,12 @@ namespace, H1 and H2 results:
   role data. Rust `ArtifactSpec.role` is String rather than enum; a
   stored legacy spec can contain a different role, including a slash or
   literal percent. That wider domain is a cutover blocker, not an
-  assumption that all stored specs match generated vocabulary. C's
-  current worker artifact path parser accepts canonical UUID only;
-  other Rust UUID spellings are likewise not repaired by this candidate.
+  assumption that all stored specs match generated vocabulary. The direct
+  C worker artifact path parser now accepts all nine tested Rust UUID
+  forms, including simple/braced/URN and escaped variants; see
+  `worker_artifact_uuid_differential.py`. The typed proxy candidate still
+  allows canonical UUID only when the role also uses escaped characters;
+  those additional UUID/role combinations need proxy qualification.
   Actual Caddy 2.11.2 HTTP/1.1 and HTTP/2 h2c on both worker roots
   each passed 12 URI forms, full and partial Range bytes, exact media
   headers (content type/length, accept/content range, nosniff),
