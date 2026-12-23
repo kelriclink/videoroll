@@ -152,6 +152,40 @@ bool vr_config_load_egress(vr_config *config, vr_error *error) {
     return true;
 }
 
+bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
+    if(!config){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"config output must not be NULL");return false;}
+    memset(config,0,sizeof(*config));
+    config->database_url=env_nonempty("DATABASE_URL");
+    if(!config->database_url){vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"DATABASE_URL is required");return false;}
+    config->legacy_internal_secret=env_nonempty("INTERNAL_API_SECRET");
+    if(!vr_config_validate_internal_service(config,error))return false;
+    /* C role deliberately supports only original read-only subset.
+     * Do not claim a healthy browser/check/login/publish runtime when
+     * the operator requested an unported mode. */
+    if(env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK")||
+       env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN")||
+       env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")||
+       env_exact_true("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX")){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
+            "C SAU is read-only; native check/login/publish and browser outbox are not migrated");
+        return false;
+    }
+    const char *bind=getenv("VIDEOROLL_V2_SAU_BIND");
+    if(!bind)bind="127.0.0.1:18087";
+    if(!parse_bind(bind,config->bind_host,sizeof(config->bind_host),&config->bind_port)){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"VIDEOROLL_V2_SAU_BIND must be an IPv4 or bracketed IPv6 socket address");
+        return false;
+    }
+    struct in_addr v4;struct in6_addr v6;
+    bool loopback=(inet_pton(AF_INET,config->bind_host,&v4)==1&&(ntohl(v4.s_addr)>>24U)==127U)||
+        (inet_pton(AF_INET6,config->bind_host,&v6)==1&&IN6_IS_ADDR_LOOPBACK(&v6));
+    if(!loopback&&!env_exact_true("VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND")){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU must bind loopback unless container binding explicitly enabled");
+        return false;
+    }
+    vr_error_clear(error);return true;
+}
+
 static uint32_t worker_count(void) {
     const char *raw = getenv("VIDEOROLL_V2_WORKERS");
     char *end = NULL;

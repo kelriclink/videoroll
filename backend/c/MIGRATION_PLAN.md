@@ -14,9 +14,9 @@
 | `subtitle_service` | 55 | 26 | 1 | 28 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
-| `social_publisher` | 9 | 0 | 0 | 9 |
+| `social_publisher` | 9 | 2 | 0 | 7 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **136** | **9** | **72** |
+| **合计** | **217** | **138** | **9** | **70** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -112,6 +112,13 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### 本次迁移记录：独立 Native SAU health / accounts 只读服务
+
+- 原 Rust 独立二进制 `rust/src/bin/videoroll-sau.rs`（非 orchestrator 代理），完整对照 `sau_account_native_v1.rs::{SauState::new,authenticate,authentication,health,social_platform,list_accounts,account_json,start_native_checker,router}`、schema accounts、`outbox_dispatcher.rs::native_only`、`sau_account_native_v1_isolated.py`、native deployment health 和 SettingsPublishPage account DTO 调用路径；检查原 native check/login/publish 与 browser outbox 的独立边界，不迁移任何账号操作。
+- C CLI `videoroll-c service social-publisher` 专用 DB + 非默认 HMAC secret + `VIDEOROLL_V2_SAU_BIND` 默认 127.0.0.1:18087，原 exact true container-bind opt-in，拒绝配置 native check/login/publish/browser outbox true（尚不支持，不虚构健康），不依赖 orchestrator token/storage。不启动浏览器或后台 checker。独立 dispatch GET/HEAD /health public {status:ok,driver:sau}、GET/HEAD /accounts HMAC；其它原 SAU 操作授权后明确 501、不读取 mutation body，不曝光 admin routes。
+- `sau_native_read.c` 原 platform 白名单/Unicode trim/case/empty filter/排序，查询显式 DTO 字段（绝不查询 secrets_encrypted/storage_state），chrono UTC timestamp 0/3/6 小数位及 null，独立两 bounded async worker / SQL 3s timeout / 4MiB HTTP limit；无修改数据库。
+- `sau_native_read_differential.py` 实际 Rust/C standalone 隔离 PG18 random IPv4/IPv6 loopback，仅 synthetic accounts，完整 JSON/时间/权限/filter/duplicate/NUL 拒绝、Bili 排除和 inactive 保留、restart、无 fake credential 输出和 DB 不变。锁定 disposable accounts 表，两读取在途 health responsive，第三 503，解锁结果相同。C unsupported flags/secret/非 loopback gate 负向，未在 host wildcard bind 或真实 SAU 上测试。health/list_accounts 两条 implemented / inventory_only；其余登录/check/删除/publish 保持 not_started，原 72 legacy adapter 数不变。不部署。
+
 ### Egress resolver 生命周期（纯离线 fixture，仍未启用 fetch）
 
 - 逐项对照 Rust `egress_gateway_v1.rs::endpoint`（16 个实际阻塞任务 permit、spawn_blocking 捕获 permit、即使 HTTP future 超时也不提前释放、保留 resolver preference 且 mixed/private 全拒绝）与 `fetch/fetch_http` overall deadline；尚无真实 libc resolver 或 dial。

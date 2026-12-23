@@ -1,0 +1,7 @@
+#ifndef VIDEOROLL_SAU_NATIVE_READ_H
+#define VIDEOROLL_SAU_NATIVE_READ_H
+#include "videoroll/db.h"
+#include <stdatomic.h>
+/* Standalone native SAU account DTO read only; never select storage secrets. */
+unsigned int vr_sau_native_accounts(vr_db_pool *,const char *platform,const atomic_bool *,char **body);
+#endif

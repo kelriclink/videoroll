@@ -34,7 +34,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-recovery-checkpoint TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-tick TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-run TASK_ID WORKFLOW_ID\n", program);
-    (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest|egress-gateway\n", program);
+    (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest|egress-gateway|social-publisher\n", program);
 }
 
 static int print_contract_audit(void) {
@@ -90,7 +90,8 @@ static int run_role(const char *service_role) {
     vr_config config;
     vr_error error;
     const bool egress = strcmp(service_role,"egress_gateway") == 0;
-    if (!(egress ? vr_config_load_egress(&config,&error) : vr_config_load(&config, &error))) {
+    const bool sau = strcmp(service_role,"social_publisher") == 0;
+    if (!(egress ? vr_config_load_egress(&config,&error) : sau ? vr_config_load_sau_readonly(&config,&error) : vr_config_load(&config, &error))) {
         (void)fprintf(stderr, "configuration error: %s\n", error.message);
         return 2;
     }
@@ -131,6 +132,7 @@ static const char *service_name(const char *argument) {
     if (strcmp(argument, "subtitle-service") == 0) return "subtitle_service";
     if (strcmp(argument, "youtube-ingest") == 0) return "youtube_ingest";
     if (strcmp(argument, "egress-gateway") == 0) return "egress_gateway";
+    if (strcmp(argument, "social-publisher") == 0) return "social_publisher";
     return NULL;
 }
 

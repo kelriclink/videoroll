@@ -60,6 +60,8 @@ typedef struct {
 bool vr_config_load(vr_config *config, vr_error *error);
 /* Standalone egress role has no orchestrator DB/storage/token dependency. */
 bool vr_config_load_egress(vr_config *config, vr_error *error);
+/* Standalone read-only social publisher. No browser/check/login/publish. */
+bool vr_config_load_sau_readonly(vr_config *config, vr_error *error);
 bool vr_config_validate_internal_service(const vr_config *config, vr_error *error);
 bool vr_config_internal_service_secret(const vr_config *config, char *output,
                                       size_t output_capacity, vr_error *error);

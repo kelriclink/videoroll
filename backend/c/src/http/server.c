@@ -52,6 +52,7 @@
 #include "videoroll/remote_auto_youtube.h"
 #include "videoroll/workdir_maintenance.h"
 #include "videoroll/social_accounts.h"
+#include "videoroll/sau_native_read.h"
 #include "videoroll/dubbing_status.h"
 #include "videoroll/bilibili_discovery.h"
 
@@ -72,6 +73,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <unicode/utf8.h>
+#include <unicode/uchar.h>
 
 #define VR_HTTP_PATH_CAPACITY 2048U
 #define VR_HTTP_METHOD_CAPACITY 16U
@@ -148,6 +150,7 @@ struct vr_http_workdir_job {
     bool social_accounts;
     vr_http_fs_kind kind;
     bool social_health;
+    bool native_sau_list;
     bool dubbing_status;
     bool dubbing_summary;
     bool discovery;
@@ -190,7 +193,9 @@ static void *workdir_job_run(void *argument) {
         job->status = vr_dubbing_status(context->config, context->database, job->dubbing_summary,
                                         &job->cancelled, &job->body);
     } else if (job->social_accounts) {
-        if (job->social_health)
+        if (job->native_sau_list)
+            job->status = vr_sau_native_accounts(context->database, job->platform, &job->cancelled, &job->body);
+        else if (job->social_health)
             job->status = vr_social_health_get(context->config, &job->cancelled, &job->body);
         else if (job->cancel_session)
             job->status = vr_social_login_session_cancel(context->config, job->session_id,
@@ -318,6 +323,7 @@ static void *queue_job_run(void *argument) {
 
 static int queue_response(struct lws *wsi, vr_http_session *session,
                           unsigned int status, const char *json_body);
+static int queue_header_only(struct lws *wsi,unsigned int status,size_t length,const char *type,const char *allow);
 static int queue_response_with_type(struct lws *wsi, vr_http_session *session,
                                     unsigned int status, const char *body,
                                     const char *content_type,
@@ -4154,7 +4160,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id,
                           bool dubbing_status, bool dubbing_summary,
-                          bool discovery, bool discovery_refresh, bool social_health, vr_http_fs_kind kind) {
+                          bool discovery, bool discovery_refresh, bool social_health, bool native_sau_list, vr_http_fs_kind kind) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
         : discovery ? &context->discovery_inflight : &context->workdir_inflight;
@@ -4181,6 +4187,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     job->social_accounts = social_accounts;
     job->kind = kind;
     job->social_health = social_health;
+    job->native_sau_list = native_sau_list;
     job->dubbing_status = dubbing_status;
     job->dubbing_summary = dubbing_summary;
     job->discovery = discovery;
@@ -4216,15 +4223,15 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id,
                           bool dubbing_status, bool dubbing_summary,
-                          bool discovery, bool discovery_refresh, bool social_health) {
+                          bool discovery, bool discovery_refresh, bool social_health, bool native_sau_list) {
     return start_deferred_job_impl(wsi, session, context, social_accounts, platform,
-        session_id, dubbing_status, dubbing_summary, discovery, discovery_refresh, social_health, VR_FS_WORKDIR);
+        session_id, dubbing_status, dubbing_summary, discovery, discovery_refresh, social_health, native_sau_list, VR_FS_WORKDIR);
 }
 
 static int start_workdir_job(struct lws *wsi, vr_http_session *session,
                              vr_http_context *context, vr_http_fs_kind kind) {
     return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
-                                  false, false, false, false, false, kind);
+                                  false, false, false, false, false, false, kind);
 }
 
 static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
@@ -4236,12 +4243,12 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const int queued = job->body != NULL
-        ? queue_response(wsi, session, job->status, job->body)
-        : job->kind != VR_FS_WORKDIR && job->status == 503U
-          ? queue_response(wsi,session,503U,"{\"detail\":\"model listing interrupted or exceeds bounds\"}")
-          : queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                         "{\"detail\":\"internal server error\"}");
+    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->status == 503U;
+    const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
+    unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
+    const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
+        ? queue_header_only(wsi,status,strlen(body),"application/json",NULL)
+        : queue_response(wsi,session,status,body);
     workdir_job_unref(job);
     return queued;
 }
@@ -4270,7 +4277,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
                     "text/plain; charset=utf-8", NULL, NULL);
         }
     }
-    if (count == 0U) return start_deferred_job(wsi, session, context, true, NULL, NULL, false, false, false, false, false);
+    if (count == 0U) return start_deferred_job(wsi, session, context, true, NULL, NULL, false, false, false, false, false, false);
     const int length = lws_get_urlarg_by_name_safe(wsi, key, value, (int)sizeof(value));
     const char *platform = NULL;
     if (length >= 0 && (size_t)length < sizeof(value) &&
@@ -4282,7 +4289,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
     if (platform == NULL)
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid input: unsupported SAU platform\"}");
-    return start_deferred_job(wsi, session, context, true, platform, NULL, false, false, false, false, false);
+    return start_deferred_job(wsi, session, context, true, platform, NULL, false, false, false, false, false, false);
 }
 
 static int social_login_session_handler(struct lws *wsi, vr_http_session *session,
@@ -4304,7 +4311,7 @@ static int social_login_session_handler(struct lws *wsi, vr_http_session *sessio
         return queue_response_with_type(wsi, session, 400U, message,
                                         "text/plain; charset=utf-8", NULL, NULL);
     }
-    return start_deferred_job(wsi, session, context, true, NULL, id, false, false, false, false, false);
+    return start_deferred_job(wsi, session, context, true, NULL, id, false, false, false, false, false, false);
 }
 
 static int discovery_handler(struct lws *wsi, vr_http_session *session, vr_http_context *context) {
@@ -4333,13 +4340,13 @@ static int discovery_handler(struct lws *wsi, vr_http_session *session, vr_http_
             return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
         }
     }
-    return start_deferred_job(wsi,session,context,false,NULL,NULL,false,false,true,refresh,false);
+    return start_deferred_job(wsi,session,context,false,NULL,NULL,false,false,true,refresh,false,false);
 }
 
 /* Egress is a dedicated DB-free process. No compatibility/API routes or
  * generic downloader are reachable from this boundary. Only health is
  * migrated; authenticated /fetch explicitly remains unimplemented. */
-static int egress_header_only(struct lws *wsi,unsigned int status,size_t length,
+static int queue_header_only(struct lws *wsi,unsigned int status,size_t length,
                               const char *type,const char *allow) {
     unsigned char buffer[LWS_PRE+512U];
     unsigned char *p=buffer+LWS_PRE,*end=buffer+sizeof(buffer);
@@ -4356,7 +4363,7 @@ static int egress_dispatch(struct lws *wsi,vr_http_session *session,const vr_htt
     if (!strcmp(session->path,"/health")&&!strcmp(session->method,"GET"))
         return queue_response(wsi,session,200U,"{\"status\":\"ok\"}");
     if(!strcmp(session->path,"/health")&&!strcmp(session->method,"HEAD"))
-        return egress_header_only(wsi,200U,sizeof("{\"status\":\"ok\"}")-1U,"application/json",NULL);
+        return queue_header_only(wsi,200U,sizeof("{\"status\":\"ok\"}")-1U,"application/json",NULL);
     if (!strcmp(session->path,"/fetch")&&!strcmp(session->method,"POST")) {
         static const char name[]="x-videoroll-internal-token:";
         int len=lws_hdr_custom_length(wsi,name,(int)(sizeof(name)-1U));
@@ -4378,9 +4385,84 @@ static int egress_dispatch(struct lws *wsi,vr_http_session *session,const vr_htt
         if(!valid)return queue_response(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}");
         return queue_response(wsi,session,501U,"{\"detail\":\"C egress fetch is not migrated yet\"}");
     }
-    if(!strcmp(session->path,"/health"))return egress_header_only(wsi,405U,0U,NULL,"GET,HEAD");
-    if(!strcmp(session->path,"/fetch"))return egress_header_only(wsi,405U,0U,NULL,"POST");
-    return egress_header_only(wsi,404U,0U,NULL,NULL);
+    if(!strcmp(session->path,"/health"))return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
+    if(!strcmp(session->path,"/fetch"))return queue_header_only(wsi,405U,0U,NULL,"POST");
+    return queue_header_only(wsi,404U,0U,NULL,NULL);
+}
+
+static unsigned int sau_native_auth(struct lws *wsi,const vr_http_context *context) {
+    static const char name[]="x-videoroll-internal-token:";
+    char token[VR_HTTP_HEADER_CAPACITY]={0},expected[68]={0};
+    vr_error error;unsigned int status=403U;
+    if(!copy_custom_header(wsi,name,token)||!token[0])status=401U;
+    else{
+        const char *start=token;size_t n=strlen(start);
+        while(n&&(*start==' '||*start=='\t')){start++;n--;}
+        while(n&&(start[n-1U]==' '||start[n-1U]=='\t'))n--;
+        if(!n)status=401U;
+        else if(vr_auth_internal_service_token(context->config,expected,sizeof(expected),&error)&&
+            n==strlen(expected)&&vr_crypto_constant_time_equal((const unsigned char*)start,(const unsigned char*)expected,n))status=200U;
+    }
+    vr_crypto_clear(token,sizeof(token));vr_crypto_clear(expected,sizeof(expected));return status;
+}
+static const char *sau_native_platform(const char *raw,size_t len) {
+    int32_t pos=0,first=-1,last=0;
+    while(pos<(int32_t)len){
+        int32_t start=pos;UChar32 cp;U8_NEXT((const uint8_t*)raw,pos,(int32_t)len,cp);
+        if(cp<0)return NULL;
+        if(!u_isUWhiteSpace(cp)){if(first<0)first=start;last=pos;}
+    }
+    if(first<0)return NULL;
+    size_t n=(size_t)(last-first);
+    const char *platforms[]={"douyin","xiaohongshu","kuaishou"};
+    for(size_t i=0;i<3U;i++)if(strlen(platforms[i])==n&&!strncasecmp(raw+first,platforms[i],n))return platforms[i];
+    return NULL;
+}
+static int sau_native_accounts_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context){
+    char fragment[VR_HTTP_HEADER_CAPACITY],raw[VR_HTTP_HEADER_CAPACITY];
+    unsigned int count=0;bool empty=false;
+    for(int i=0;;i++){
+        int n=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_URI_ARGS,i);
+        if(n<0){
+            if(lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_URI_ARGS,i)>0)
+                return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: unsupported social platform\"}");
+            break;
+        }
+        if(n>=8&&!memcmp(fragment,"platform",8U)&&(n==8||fragment[8]=='=')){
+            ++count;empty=n<=9;
+        }
+    }
+    if(count>1U)return queue_response_with_type(wsi,session,400U,
+        "Failed to deserialize query string: duplicate field `platform`","text/plain; charset=utf-8",NULL,NULL);
+    const char *platform=NULL;
+    if(count==1U){
+        int len=lws_get_urlarg_by_name_safe(wsi,"platform",raw,(int)sizeof(raw));
+        if(len>0&&(size_t)len<sizeof(raw))platform=sau_native_platform(raw,(size_t)len);
+        /* Original Rust treats a present empty string as no filter, but
+         * whitespace-only string as invalid after trim. */
+        if((len>0&&!platform)||(len<=0&&!empty))return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: unsupported social platform\"}");
+    }
+    return start_deferred_job(wsi,session,context,true,platform,NULL,false,false,false,false,false,true);
+}
+static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_context *context) {
+    if(!strcmp(session->path,"/health")){
+        if(!strcmp(session->method,"GET"))return queue_response(wsi,session,200U,"{\"status\":\"ok\",\"driver\":\"sau\"}");
+        if(!strcmp(session->method,"HEAD"))return queue_header_only(wsi,200U,sizeof("{\"status\":\"ok\",\"driver\":\"sau\"}")-1U,"application/json",NULL);
+        return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
+    }
+    bool accounts=!strcmp(session->path,"/accounts");
+    bool supported_path=accounts||vr_route_path_matches("/accounts/{account_id}",session->path)||
+        vr_route_path_matches("/accounts/{account_id}/check",session->path)||
+        vr_route_path_matches("/login-sessions/{session_id}",session->path)||
+        vr_route_path_matches("/sau/{platform}/publish",session->path);
+    if(!supported_path)return queue_header_only(wsi,404U,0U,NULL,NULL);
+    unsigned int auth=sau_native_auth(wsi,context);
+    if(auth==401U)return queue_response(wsi,session,401U,"{\"detail\":\"internal service credentials required\"}");
+    if(auth!=200U)return queue_response(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}");
+    if(accounts&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
+        return sau_native_accounts_handler(wsi,session,context);
+    if(accounts)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
+    return queue_response(wsi,session,501U,"{\"detail\":\"C native SAU operation is not migrated yet\"}");
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -4706,7 +4788,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
     if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
     if (route == &sau_health_route)
-        return start_deferred_job(wsi,session,context,true,NULL,NULL,false,false,false,false,true);
+        return start_deferred_job(wsi,session,context,true,NULL,NULL,false,false,false,false,true,false);
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "bilibili_discovery") == 0)
@@ -4715,7 +4797,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(session->method, "GET") == 0 &&
         (strcmp(path, "/settings/dubbing") == 0 || strcmp(path, "/settings/dubbing/native") == 0)) {
         return start_deferred_job(wsi, session, context, false, NULL, NULL, true,
-                                  strcmp(path, "/settings/dubbing") == 0, false, false, false);
+                                  strcmp(path, "/settings/dubbing") == 0, false, false, false, false);
     }
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
@@ -4725,7 +4807,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_workdir_maintenance") == 0) {
-        return start_deferred_job(wsi, session, context, false, NULL, NULL, false, false, false, false, false);
+        return start_deferred_job(wsi, session, context, false, NULL, NULL, false, false, false, false, false, false);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
@@ -5122,6 +5204,8 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         (void)snprintf(session->method, sizeof(session->method), "%s", method_name);
         if (strcmp(context->service_role,"egress_gateway")==0)
             return egress_dispatch(wsi,session,context);
+        if (strcmp(context->service_role,"social_publisher")==0)
+            return sau_native_dispatch(wsi,session,context);
         if (strcmp(session->method, "POST") == 0 &&
             strcmp(context->service_role, "orchestrator_api") == 0) {
             const char *normalized = contract_path(session->path);
@@ -5146,7 +5230,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         return 0;
     }
     case LWS_CALLBACK_HTTP_BODY:
-        if (strcmp(context->service_role,"egress_gateway")==0) return 0;
+        if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
         if (session == NULL || session->response_pending) {
             return -1;
         }
@@ -5180,7 +5264,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             return append_remote_auto_body(wsi, session, input, length);
         return append_request_body(wsi, session, input, length);
     case LWS_CALLBACK_HTTP_BODY_COMPLETION:
-        if (strcmp(context->service_role,"egress_gateway")==0) return 0;
+        if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
         if (session == NULL || session->response_pending) {
             return -1;
         }
