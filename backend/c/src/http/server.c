@@ -4968,6 +4968,16 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             status>=500?"internal server error":error.message);
         return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
     }
+    /* The original GET YouTube browser wildcard permits only literal
+     * /youtube/sources (already matched by the concrete, more-specific
+     * service adapter). Every remaining matched GET wildcard is denied
+     * after browser auth. Never forward an arbitrary decoded path or
+     * reuse the separate internal service HMAC. Raw LWS normalization
+     * is a remaining ingress qualification blocker. */
+    if (!strcmp(route->service,"orchestrator_api") && !strcmp(session->method,"GET") &&
+        !strcmp(route->handler,"proxy_youtube_browser_operation"))
+        return queue_response(wsi,session,HTTP_STATUS_NOT_FOUND,
+                              "{\"detail\":\"youtube browser operation not found\"}");
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
         return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);

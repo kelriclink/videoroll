@@ -886,3 +886,53 @@ progress unit and route audit passed. Body-only enrollment malformed
 raw HTTP and global transport/header limits, multipart Content-Type/body
 boundary validation remain distinct ingress acceptance work; no general
 header or production safety claim.
+
+## Partial YouTube browser GET wildcard refusal
+
+Original `api.rs` browser `/api/v1` legacy-protected router uses outer
+`authorize` (browser internal token or admin authentication), merges
+`browser_gateway_v1` catchalls, not an external proxy. `decode_path`
+once per segment rejects encoded slash/backslash/percent, dot segments,
+control/invalid UTF-8; `legacy_allowed` GET YouTube permits only the exact
+`/youtube/sources`. Even though the inner `youtube_sources_v1::router`
+has per-id GET, browser does not allow it. Dispatch keeps ORIGINAL URI,
+method/query/headers/body to the fixed local `legacy_contracts::service_router`
+with extensions cleared. There is no configurable upstream URL, HMAC
+outbound request, arbitrary route forwarding or platform network call in
+this read. `youtube_sources_v1::list` is SQL read using typed SourceRead
+ordered by created_at DESC, query ignored. Existing C concrete native
+adapter already handles `/youtube/sources` by same SQL; route specificity
+wins over wildcard. Standalone `service youtube-ingest` original Rust
+`legacy_service_v1::Boundary` requires derived HMAC `v1.` + SHA256 label
+`videoroll-internal-service:v1` with nondefault secret and exact per-role
+catalog allowlist. C standalone boundary stays separate, browser HMAC
+not accepted as administrator auth, browser token not a service HMAC.
+
+Pre-edit actual populated list both200 except five typed timestamp
+spelling gap (UTC Z vs PG +00:00). Authenticated ordinary unsupported
+GET `/youtube/sources/{id}`, `/scan`, `/ingest`, unknown and decoded
+invalid `%3F/%25/%FF` Rust404 `youtube browser operation not found`, C501.
+Scoped C only returns same 404 for this exact GET wildcard after browser
+authorization; never admits a new path or runs an upstream request.
+Catalog GET wildcard moves not_started -> **partial**, inventory_only,
+not implemented or verified. Standalone and all write routes unchanged.
+`youtube_gateway_get_differential.py` actual four processes (isolated
+Rust/C API and standalone YouTube roles, random ports/full PG18) 46
+cases passed canonical list semantic projection (dates temporarily
+normalized explicitly), current order/query/fallback URL/scan lease,
+normal wildcard denials before/after auth, external-looking string denial,
+role/HMAC/other-service fences; source/task/ingested rows unchanged.
+Debug C17 and 217-route audit pass.
+
+Actual raw ingress blocker remains: both browser `/api/v1/youtube` and
+standalone `/youtube` scopes, `%73ources` (encoded static segment),
+`sources%2F..%2Fsources`, `./sources`, `//sources` original Rust404 while
+LWS normalized C200 list. The original browser `%73ources` is allowed
+by decode/allowlist but dispatches original raw URI, inner static route
+404 empty; standalone exact raw route HMAC boundary rejects 404 JSON.
+Known eight mismatches logged by fixture, optional
+`--require-raw-path-fidelity` deliberately fails until ingress qualified.
+Do not reconstruct raw target from decoded path; tested first-ingress
+raw policy/direct bypass still required. No production config or new
+external network access, root bare `/youtube` fallback discrepancy not
+in wildcard scope. Typed list UTC projection separate follow-up.

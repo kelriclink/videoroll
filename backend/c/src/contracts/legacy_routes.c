@@ -144,7 +144,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "GET", "/videos/converted", "list_converted_videos", "list[ConvertedVideoItem]", "implemented", "inventory_only", false},
     {"orchestrator_api", "WEBSOCKET", "/ws/events", "realtime_events", NULL, "not_started", "inventory_only", false},
     {"orchestrator_api", "DELETE", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "not_started", "inventory_only", false},
-    {"orchestrator_api", "GET", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "not_started", "inventory_only", false},
+    {"orchestrator_api", "GET", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "PATCH", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "not_started", "inventory_only", false},
     {"social_publisher", "GET", "/accounts", "list_accounts", "list[SocialAccountRead]", "implemented", "inventory_only", false},
