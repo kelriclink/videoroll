@@ -42,6 +42,10 @@ bool vr_native_subtitle_register_srt(vr_db_pool *db,const char *storage_root,
  * new mirror/log creation or ASR. Requires exact fixture config and proof. */
 bool vr_native_subtitle_refresh_fixture_start(vr_db_pool *db,const char *storage_root,
     const vr_native_subtitle_lease *lease,vr_error *error);
+/* Synthetic-only new mirror with fixed original defaults + preexisting
+ * immutable log. Explicit fixture endpoint/model + workflow marker. */
+bool vr_native_subtitle_insert_fixture_start(vr_db_pool *db,const char *storage_root,
+    const vr_native_subtitle_lease *lease,vr_error *error);
 /* Existing registered current-job canonical snapshot recovery only.
  * Verifies bounded snapshot/SRT/optional ASS proof; no generation/registration. */
 bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *storage_root,

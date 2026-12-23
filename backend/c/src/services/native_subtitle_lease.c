@@ -541,14 +541,14 @@ static bool snapshot_live(vr_db_transaction *tx,const char *const p[],vr_error *
        " AND stage='subtitle' AND state='running' AND lease_until>clock_timestamp()",6,p,&r,error);
     vr_db_result_free(r);return okay;
 }
-/* Original asr::start_original_subtitle_job existing-row conflict branch.
- * Deliberately synthetic ordinary configuration and existing immutable log:
- * no provider/profile resolution, new request synthesis, file creation or
- * local ASR/media. No caller in the production worker or HTTP routes. */
-bool vr_native_subtitle_refresh_fixture_start(vr_db_pool *db,const char *root,
-    const vr_native_subtitle_lease *lease,vr_error *error) {
+/* Original asr::start_original_subtitle_job INSERT/conflict branches.
+ * Deliberately synthetic ordinary configuration and existing immutable log.
+ * New-row request is the exact original defaults for one synthetic model,
+ * not general profile/provider resolution. No production dispatcher. */
+static bool fixture_start(vr_db_pool *db,const char *root,
+    const vr_native_subtitle_lease *lease,bool create,vr_error *error) {
     vr_db_transaction *tx=NULL;vr_db_result *row=NULL;bool okay=false;
-    char task[37],job[37],gen[16],log[100],sha[65],verified[65],size[32];
+    char task[37],job[37],gen[16],log[100],raw[80],sha[65],verified[65],size[32];
     int64_t bytes=0;
     if(!db||!root||!lease||!error||lease->generation<1||
        !memchr(lease->task_id,'\0',sizeof(lease->task_id))||
@@ -560,20 +560,31 @@ bool vr_native_subtitle_refresh_fixture_start(vr_db_pool *db,const char *root,
        !uuid_text(lease->job_id)||!uuid_text(lease->lease_token)) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid fixture subtitle startup lease");return false;
     }
+    /* A second explicit synthetic boundary for constructing, rather than
+     * refreshing, the request. Never inspect or read credentials. */
+    if(create) {
+        const char *endpoint=getenv("VIDEOROLL_V2_ASR_ENDPOINT"),*model=getenv("VIDEOROLL_V2_ASR_MODEL");
+        if(!endpoint||strcmp(endpoint,"http://127.0.0.1:1/audio/transcriptions")||
+           !model||strcmp(model,"synthetic-subtitle-start-v1")) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"synthetic startup endpoint/model marker required");return false;
+        }
+    }
     for(size_t i=0;i<36U;++i){task[i]=(char)tolower((unsigned char)lease->task_id[i]);job[i]=(char)tolower((unsigned char)lease->job_id[i]);}
     task[36]='\0';job[36]='\0';
     snprintf(gen,sizeof(gen),"%d",lease->generation);
     snprintf(log,sizeof(log),"log/%s/subtitle_%s.log",task,job);
+    snprintf(raw,sizeof(raw),"raw/%s/unread-source.mp4",task);
     const char *p[]={task,lease->workflow_id,job,lease->lease_token,gen,lease->operation_key};
     if(!vr_db_transaction_begin(db,&tx,error))goto done;
     if(!srt_row(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' AND source_type='local'"
        " AND stopped_status IS NULL AND status NOT IN ('canceled','publishing','published') FOR UPDATE",1,p,&row,error))goto done;
     vr_db_result_free(row);row=NULL;
     if(!srt_row(tx,"SELECT id FROM vr2_workflows WHERE id=$2::uuid AND task_id=$1::uuid AND generation=$3::integer"
-       " AND state='running' AND current_stage='subtitle' AND configuration="
+       " AND state='running' AND current_stage='subtitle' AND configuration=("
        " '{\"auto_publish\":false,\"auto_dub_p2\":false,\"auto_publish_platforms\":[],"
-       "\"subtitle\":{\"youtube_subtitle_mode\":\"off\"},\"native_subtitle_fixture_v1\":\"startup\"}'::jsonb FOR UPDATE",
-       3,(const char *const[]){task,p[1],gen},&row,error))goto done;
+       "\"subtitle\":{\"youtube_subtitle_mode\":\"off\"}}'::jsonb||"
+       " jsonb_build_object('native_subtitle_fixture_v1',$4::text)) FOR UPDATE",
+       4,(const char *const[]){task,p[1],gen,create?"startup_new":"startup"},&row,error))goto done;
     vr_db_result_free(row);row=NULL;
     if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
        " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
@@ -590,7 +601,16 @@ bool vr_native_subtitle_refresh_fixture_start(vr_db_pool *db,const char *root,
        " AND EXISTS(SELECT 1 FROM app_settings WHERE key='subtitle.translate' AND value_json='{}'::jsonb)",
        0,NULL,&row,error))goto done;
     vr_db_result_free(row);row=NULL;
-    if(!srt_row(tx,"SELECT s.id FROM subtitle_jobs s WHERE s.task_id=$1::uuid AND s.id=$2::uuid"
+    if(create) {
+        /* Only the known synthetic latest raw key, never the media bytes.
+         * Never convert an existing/conflicting mirror into a new admission. */
+        if(!srt_row(tx,"SELECT (SELECT storage_key FROM assets a WHERE a.task_id=$1::uuid"
+           " AND a.kind='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE)=$2"
+           " AND NOT EXISTS(SELECT 1 FROM subtitle_jobs s WHERE s.id=$3::uuid)",
+           3,(const char *const[]){task,raw,job},&row,error))goto done;
+        const char *valid=vr_db_result_value(row,0,0,NULL);
+        if(!valid||strcmp(valid,"t"))goto conflict;
+    } else if(!srt_row(tx,"SELECT s.id FROM subtitle_jobs s WHERE s.task_id=$1::uuid AND s.id=$2::uuid"
        " AND s.operation_key=$3 AND s.logs_key=$4 AND s.request_json#>>'{input,type}'='storage'"
        " AND s.request_json#>>'{input,key}'=(SELECT storage_key FROM assets a WHERE a.task_id=$1::uuid"
        " AND a.kind='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE) FOR UPDATE",
@@ -617,8 +637,26 @@ bool vr_native_subtitle_refresh_fixture_start(vr_db_pool *db,const char *root,
     vr_db_result_free(row);row=NULL;
     if(!snapshot_live(tx,p,error)||!srt_identity(root,log,sha,(uint64_t)bytes,verified,error)||
        !snapshot_live(tx,p,error))goto done;
+    if(create) {
+        /* Exact Rust default SubtitleProfile/RenderProfile under the fixed
+         * fixture configuration. JSONB is built from typed parameters and
+         * immutable constants; no environment provider/model resolution. */
+        if(!srt_command(tx,"INSERT INTO subtitle_jobs(id,task_id,status,progress,request_json,logs_key,operation_key,created_at,lease_owner,lease_until,heartbeat_at)"
+           " SELECT j.id,j.task_id,'running',0,jsonb_build_object('task_id',j.task_id,'runtime_profile',false,'resume',false,"
+           " 'input',jsonb_build_object('type','storage','key',$8::text),'prefer_youtube_subtitles',false,'youtube_subtitle_mode','off',"
+           " 'asr','{\"engine\":\"auto\",\"language\":\"auto\",\"model\":\"synthetic-subtitle-start-v1\"}'::jsonb,"
+           " 'translate','{\"enabled\":true,\"target_lang\":\"zh\",\"provider\":\"openai\",\"style\":\"口语自然\","
+           "\"batch_size\":null,\"parallelism\":null,\"enable_summary\":null,\"bilingual\":false}'::jsonb,"
+           " 'output','{\"formats\":[\"srt\",\"ass\"],\"render\":{\"burn_in\":true,\"soft_sub\":false,\"video_codec\":\"h264\","
+           "\"use_intel_gpu\":false,\"video_crf\":null,\"video_preset\":null,\"rate_control\":null,\"bitrate_kbps\":null,"
+           "\"ass_style\":\"clean_white\",\"primary_font_scale_percent\":100,\"secondary_font_scale_percent\":100}}'::jsonb,"
+           " 'artifacts','{}'::jsonb,'output_prefix','sub/'||j.task_id::text||'/'),$7,j.operation_key,j.created_at,j.lease_token::text,j.lease_until,now()"
+           " FROM vr2_jobs j WHERE j.task_id=$1::uuid AND j.workflow_id=$2::uuid AND j.id=$3::uuid AND j.lease_token=$4::uuid"
+           " AND j.generation=$5::integer AND j.operation_key=$6 AND j.stage='subtitle' AND j.state='running'"
+           " AND j.lease_until>clock_timestamp() ON CONFLICT DO NOTHING",8,
+           (const char *const[]){p[0],p[1],p[2],p[3],p[4],p[5],log,raw},true,error))goto done;
     /* Existing-row UPDATE only: same original ON CONFLICT columns. */
-    if(!srt_command(tx,"UPDATE subtitle_jobs s SET status='running',error_message=NULL,"
+    } else if(!srt_command(tx,"UPDATE subtitle_jobs s SET status='running',error_message=NULL,"
        " lease_owner=j.lease_token::text,lease_until=j.lease_until,heartbeat_at=now(),updated_at=now()"
        " FROM vr2_jobs j WHERE s.id=j.id AND s.task_id=j.task_id AND s.operation_key=j.operation_key"
        " AND j.task_id=$1::uuid AND j.workflow_id=$2::uuid AND j.id=$3::uuid AND j.lease_token=$4::uuid"
@@ -631,6 +669,14 @@ conflict:
     vr_error_set(error,VR_ERROR_CONFLICT,"fixture subtitle startup evidence mismatched or unsupported");
 done:
     vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);return okay;
+}
+bool vr_native_subtitle_refresh_fixture_start(vr_db_pool *db,const char *root,
+    const vr_native_subtitle_lease *lease,vr_error *error) {
+    return fixture_start(db,root,lease,false,error);
+}
+bool vr_native_subtitle_insert_fixture_start(vr_db_pool *db,const char *root,
+    const vr_native_subtitle_lease *lease,vr_error *error) {
+    return fixture_start(db,root,lease,true,error);
 }
 static bool snapshot_depth(const char *raw,size_t n) {
     unsigned d=0;bool quoted=false,escaped=false;

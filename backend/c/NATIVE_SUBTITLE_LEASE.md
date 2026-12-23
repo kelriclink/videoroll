@@ -362,3 +362,32 @@ C exact transition and later handoff, unchanged log and preserved original
 request/progress/created; refuses missing/mismatched evidence, profile and
 ownership, tests actual lock crossing expiry, same-size log alteration after
 initial proof and transactional trigger rollback.
+
+`vr_native_subtitle_insert_fixture_start` adds the complementary original
+startup INSERT only for exact marked local synthetic workflow configuration
+(`startup_new`), explicit dummy loopback ASR endpoint and fixed synthetic
+model label, empty stored ASR/translate and known default auto-profile.
+Original executor dispatch in this configuration returns no preferred
+captions and uses environment ASR config without provider call. Original
+`SubtitleProfile::default`, `RenderProfile::default`, settings merge,
+captions mode off, native model/engine selection and startup request fields
+produce the exact inserted JSONB: raw input, runtime/resume false, ASR
+auto/language auto/model label, translate enabled/zh/openai/口语自然 with
+nullable batch/parallel/summary, bilingual false, output srt+ass and
+default render plus font scales, empty artifacts, task output prefix.
+The existing canonical immutable fixture log must already exist with
+matching ledger SHA/size; latest raw ledger key must be the explicit
+unread synthetic key (no raw media read). Shared existing-start locks,
+proof, and post-INSERT hash/clock checks preserve lease identity and exact
+original native job created_at, progress0, running state, operation and
+heartbeat. Unlike the original combined ON CONFLICT UPDATE, this new-row
+helper refuses all existing or concurrent conflicting mirrors; existing
+refresh remains a separate function and marker. No credential reads,
+general provider/profile resolution, creation of log bytes, media/model
+execution, Worker automatic start, or route dispatch.
+`native_subtitle_new_start_differential.py` captures actual guarded Rust
+new INSERT before historical reuse completion, compares full request and
+created/lease/state, rejects marker/config/evidence/conflicting mirror/
+stopped/owner/lease/generation, tests concurrent same-token exactly one
+insert, real unchanged raw asset lock crossing expiry and deferred commit
+rollback/recovery. No actual inference/network/render.
