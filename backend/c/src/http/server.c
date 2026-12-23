@@ -98,7 +98,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -282,6 +282,23 @@ static void *workdir_job_run(void *argument) {
                 vr_json_document *doc=NULL;size_t length=0U;
                 if(!vr_json_parse("{}",2U,128U,&doc,NULL)||
                    !vr_json_object_set_string(doc,"detail",error.message,strlen(error.message),NULL)||
+                   !vr_json_write(doc,&job->body,&length,NULL))job->status=500U;
+                vr_json_document_free(doc);
+            }
+        }
+    } else if (job->kind == VR_FS_REVIEW_RUN) {
+        vr_error error;
+        int status=vr_publish_review_run(context->database,context->config->storage_root,job->task_id,
+            job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error,&error);
+        job->status=(unsigned int)status;
+        if(status!=200){
+            if(job->plain_error)job->body=strdup(error.message);
+            else{
+                char detail[sizeof(error.message)+32U];
+                snprintf(detail,sizeof(detail),"%s%s",status==400?"invalid input: ":status==404?"resource not found: ":"",error.message);
+                vr_json_document *doc=NULL;size_t length=0U;
+                if(!vr_json_parse("{}",2U,128U,&doc,NULL)||
+                   !vr_json_object_set_string(doc,"detail",detail,strlen(detail),NULL)||
                    !vr_json_write(doc,&job->body,&length,NULL))job->status=500U;
                 vr_json_document_free(doc);
             }
@@ -4662,13 +4679,13 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         size_t n=strlen(platform);
         if(n<sizeof(job->provider_id))memcpy(job->provider_id,platform,n+1U);
     } else job->platform = platform;
-    if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE || kind==VR_FS_MANUAL_PUBLISH || kind==VR_FS_P2_APPEND || kind==VR_FS_P2_READ || kind==VR_FS_PUBLISH_ALL) {
+    if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE || kind==VR_FS_MANUAL_PUBLISH || kind==VR_FS_P2_APPEND || kind==VR_FS_P2_READ || kind==VR_FS_PUBLISH_ALL || kind==VR_FS_REVIEW_RUN) {
         if (!task_id || ((kind==VR_FS_DUB_RETRY||kind==VR_FS_P2_APPEND||kind==VR_FS_P2_READ) && !job_id)) {
             free(job);atomic_fetch_sub(counter,1U);
             return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
         }
         if (job_id) memcpy(job->job_id,job_id,sizeof(job->job_id));
-        if ((kind==VR_FS_DUB_CREATE||kind==VR_FS_MANUAL_PUBLISH||kind==VR_FS_P2_APPEND||kind==VR_FS_PUBLISH_ALL) && session->request_body_length) {
+        if ((kind==VR_FS_DUB_CREATE||kind==VR_FS_MANUAL_PUBLISH||kind==VR_FS_P2_APPEND||kind==VR_FS_PUBLISH_ALL||kind==VR_FS_REVIEW_RUN) && session->request_body_length) {
             job->request_body=malloc(session->request_body_length+1U);
             if (!job->request_body) {
                 free(job);atomic_fetch_sub(counter,1U);
@@ -5035,7 +5052,7 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->kind != VR_FS_PUBLISH_ALL && job->kind != VR_FS_DICTIONARY_PROMOTE_VALIDATE && job->kind != VR_FS_KNOWLEDGE_IMPORT_VALIDATE && job->status == 503U;
+    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->kind != VR_FS_PUBLISH_ALL && job->kind != VR_FS_REVIEW_RUN && job->kind != VR_FS_DICTIONARY_PROMOTE_VALIDATE && job->kind != VR_FS_KNOWLEDGE_IMPORT_VALIDATE && job->status == 503U;
     const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
     unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
     const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
@@ -5686,6 +5703,15 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if(!worker_json_content_type(wsi))
             return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
         return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,VR_FS_PUBLISH_ALL,task_id,NULL);
+    }
+    if (!strcmp(session->method,"POST")&&!strcmp(route->service,"orchestrator_api")&&
+        !strcmp(route->handler,"run_task_publish_review")) {
+        char task_id[37],invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
+        if(!read_task_uuid_from_path(path,"/actions/publish_review",task_id,invalid_uuid))
+            return queue_response_with_type(wsi,session,400U,invalid_uuid,"text/plain; charset=utf-8",NULL,NULL);
+        if(!worker_json_content_type(wsi))
+            return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
+        return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,VR_FS_REVIEW_RUN,task_id,NULL);
     }
     if (!strcmp(session->method,"POST")&&!strcmp(route->service,"orchestrator_api")&&
         !strcmp(route->handler,"enqueue_publish_job")) {

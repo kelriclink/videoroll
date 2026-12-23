@@ -597,6 +597,18 @@ done:
     return succeeded;
 }
 
+bool vr_settings_review_json_tx(vr_db_transaction *transaction, char **json,
+                                size_t *length, vr_error *error) {
+    vr_review_settings settings;
+    *json=NULL;*length=0;
+    if(!transaction || !settings_init(&settings,error))return false;
+    bool ok=normalize_current_settings(NULL,transaction,true,false,&settings,error)
+        && build_settings_json(&settings,json,length,error);
+    settings_clear(&settings);
+    if(!ok){free(*json);*json=NULL;*length=0;}
+    return ok;
+}
+
 bool vr_settings_review_update_json(vr_db_pool *database,
                                     const char *body,
                                     size_t body_length,

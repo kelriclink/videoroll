@@ -1,15 +1,20 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/publish_review.h"
 
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
+#include "videoroll/publish_meta.h"
 #include "videoroll/management.h"
 #include "videoroll/settings_review.h"
 #include "videoroll/storage.h"
 #include "videoroll/task_read.h"
 
 #include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <unicode/ucasemap.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -176,20 +181,25 @@ static bool plain_subtitle(const char *raw, size_t raw_length, char **plain,
     return true;
 }
 
-static bool load_subtitle(vr_db_pool *database, const char *storage_root,
+static bool load_subtitle_tx(vr_db_pool *database,vr_db_transaction *tx,const char *storage_root,
                           const char *task_id, char **plain, size_t *plain_length,
                           vr_error *error) {
     static const char query[] =
         "SELECT storage_key FROM assets WHERE task_id=$1::uuid "
         "AND kind='subtitle_srt'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1";
+    static const char locked_query[] =
+        "SELECT storage_key FROM assets WHERE task_id=$1::uuid "
+        "AND kind='subtitle_srt'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1 FOR SHARE";
+    const size_t limit=tx?2U*1024U*1024U:VR_REVIEW_SUBTITLE_MAX;
     vr_db_result *row = NULL;
     char *raw = NULL;
     size_t raw_length = 0U;
     bool succeeded = false;
     *plain = NULL;
     *plain_length = 0U;
-    if (!vr_db_query_params(database, query, 1, (const char *const[]){task_id}, &row, error))
-        return false;
+    const char *const params[]={task_id};
+    if (!(tx?vr_db_transaction_query(tx,locked_query,1,params,&row,error):
+          vr_db_query_params(database,query,1,params,&row,error)))return false;
     if (vr_db_result_rows(row) == 0U || vr_db_result_is_null(row, 0U, 0U)) {
         vr_db_result_free(row);
         *plain = calloc(1U, 1U);
@@ -202,11 +212,11 @@ static bool load_subtitle(vr_db_pool *database, const char *storage_root,
     {
         const char *key = vr_db_result_value(row, 0U, 0U, NULL);
         if (key == NULL || !vr_storage_read_file(storage_root, key,
-                VR_REVIEW_SUBTITLE_MAX + 1U, &raw, &raw_length, error)) {
+                limit + 1U, &raw, &raw_length, error)) {
             vr_db_result_free(row);
             if (error != NULL && error->code == VR_ERROR_INVALID_ARGUMENT &&
                 strstr(error->message, "read budget") != NULL)
-                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "subtitle too large for AI review");
+                vr_error_set(error, tx?VR_ERROR_UNAVAILABLE:VR_ERROR_INVALID_ARGUMENT, tx?"deterministic review subtitle exceeds migration budget":"subtitle too large for AI review");
             else if (error != NULL && error->code == VR_ERROR_NOT_FOUND)
                 vr_error_set(error, VR_ERROR_INTERNAL, "subtitle storage file is unavailable");
             return false;
@@ -214,9 +224,9 @@ static bool load_subtitle(vr_db_pool *database, const char *storage_root,
     }
     vr_db_result_free(row);
     row = NULL;
-    if (raw_length > VR_REVIEW_SUBTITLE_MAX) {
+    if (raw_length > limit) {
         free(raw);
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "subtitle too large for AI review");
+        vr_error_set(error, tx?VR_ERROR_UNAVAILABLE:VR_ERROR_INVALID_ARGUMENT, tx?"deterministic review subtitle exceeds migration budget":"subtitle too large for AI review");
         return false;
     }
     succeeded = plain_subtitle(raw, raw_length, plain, plain_length, error);
@@ -390,7 +400,7 @@ int vr_publish_review_read(vr_db_pool *database, const char *storage_root,
             database, storage_root, task_id, &meta, error);
         if (meta_status == VR_TASK_READ_ERROR) goto done;
         if (meta_status == VR_TASK_READ_OK) {
-            if (!load_subtitle(database, storage_root, task_id,
+            if (!load_subtitle_tx(database,NULL, storage_root, task_id,
                                &subtitle, &subtitle_length, error) ||
                 !review_fingerprint(meta.data, meta.length, settings_json, settings_length,
                                     subtitle, subtitle_length, fingerprint, error)) goto done;
@@ -423,4 +433,176 @@ done:
         if (result_code == 500) result_code = error_status(error);
     }
     return result_code;
+}
+
+/* Deterministic force-review only. No provider resolution, credential or
+ * model invocation. A valid model-required request is held, not approved. */
+#define RUN_REVIEW_BODY_MAX (2U*1024U*1024U)
+static bool run_depth(const char *s,size_t n){
+    unsigned depth=0;bool quote=false,escape=false;
+    for(size_t i=0;i<n;i++){char c=s[i];
+        if(quote){if(escape)escape=false;else if(c=='\\')escape=true;else if(c=='"')quote=false;}
+        else if(c=='"')quote=true;else if(c=='{'||c=='['){if(++depth>127)return false;}
+        else if(c=='}'||c==']'){if(!depth)return false;--depth;}}
+    return !quote&&!depth;
+}
+static bool run_exec(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_error *err){
+    vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,n,p,&r,err);vr_db_result_free(r);return ok;
+}
+static int run_fail(vr_error *e,int status,const char *text){
+    vr_error_set(e,status==400?VR_ERROR_INVALID_ARGUMENT:status==404?VR_ERROR_NOT_FOUND:
+        status==501?VR_ERROR_UNAVAILABLE:VR_ERROR_INTERNAL,"%s",text);return status;
+}
+static bool run_read_meta(vr_db_transaction *tx,const char *root,const char *task,char **out,size_t *len,vr_error *e){
+    char key[64];snprintf(key,sizeof(key),"meta/%s/publish_meta.json",task);
+    *out=NULL;*len=0;vr_json_document *doc=NULL;
+    if(vr_storage_read_file(root,key,65536U,out,len,e)){
+        if(!run_depth(*out,*len)||!vr_json_parse(*out,*len,65536U,&doc,e)){
+            vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"original publish metadata corrupt");return false;}
+        bool object=vr_json_root_is_object(doc);vr_json_document_free(doc);
+        if(!object){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"original publish metadata is not an object");return false;}
+        return true;
+    }
+    if(e->code!=VR_ERROR_NOT_FOUND){
+        if(e->code==VR_ERROR_INVALID_ARGUMENT&&strstr(e->message,"read budget"))
+            vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"publish metadata exceeds read budget");
+        return false;}
+    vr_error_clear(e);vr_db_result *r=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT CASE WHEN octet_length(value_json::text)<=65536 THEN value_json::text END FROM vr2_publish_meta WHERE task_id=$1::uuid",1,&task,&r,e))return false;
+    bool ok=true;
+    if(vr_db_result_rows(r)){
+        const char *p=vr_db_result_value(r,0,0,len);
+        if(!p||!(*out=malloc(*len+1U)))ok=false;
+        else{memcpy(*out,p,*len);(*out)[*len]=0;}
+    }
+    vr_db_result_free(r);return ok;
+}
+static bool run_trim(const vr_json_document *doc,const char *field,const char **s,size_t *n){
+    vr_json_value v=vr_json_object_get_value(doc,vr_json_root_value(doc),field);
+    if(!vr_json_value_is_string(doc,v,s,n)){*s="";*n=0;}
+    size_t start=0,trim=0;
+    if(!vr_management_trim_unicode_space(*s,*n,&start,&trim))return false;
+    *s+=start;*n=trim;return true;
+}
+static bool run_chars(const char *s,size_t n,size_t *count){
+    int32_t i=0;*count=0;
+    while(i<(int32_t)n){UChar32 cp;U8_NEXT((const uint8_t*)s,i,(int32_t)n,cp);if(cp<0)return false;++*count;}
+    return true;
+}
+static char *run_limited(const char *s,size_t n,size_t limit){
+    size_t count=0;if(!run_chars(s,n,&count))return NULL;
+    if(count<=limit)return strndup(s,n);
+    int32_t i=0;for(size_t k=0;k<limit-1U;k++){UChar32 cp;U8_NEXT((const uint8_t*)s,i,(int32_t)n,cp);if(cp<0)return NULL;}
+    char *out=malloc((size_t)i+4U);if(!out)return NULL;
+    memcpy(out,s,(size_t)i);memcpy(out+i,"…",4U);return out;
+}
+static char *run_lower(UCaseMap *map,const char *s,size_t n,size_t *len){
+    if(n>INT32_MAX-1U)return NULL;
+    UErrorCode e=U_ZERO_ERROR;
+    int32_t need=ucasemap_utf8ToLower(map,NULL,0,s,(int32_t)n,&e);
+    if((U_FAILURE(e)&&e!=U_BUFFER_OVERFLOW_ERROR)||need<0||need==INT32_MAX)return NULL;
+    char *p=malloc((size_t)need+1U);if(!p)return NULL;e=U_ZERO_ERROR;
+    int32_t actual=ucasemap_utf8ToLower(map,p,need+1,s,(int32_t)n,&e);
+    if(U_FAILURE(e)||actual!=need){free(p);return NULL;}p[need]=0;*len=(size_t)need;return p;
+}
+static bool run_time(char out[64]){
+    struct timespec ts;struct tm tm;
+    if(clock_gettime(CLOCK_REALTIME,&ts)||!gmtime_r(&ts.tv_sec,&tm))return false;
+    size_t k=strftime(out,64,"%Y-%m-%dT%H:%M:%S",&tm);
+    if(!k)return false;
+    if(ts.tv_nsec==0)snprintf(out+k,64-k,"+00:00");
+    else if(ts.tv_nsec%1000000==0)snprintf(out+k,64-k,".%03ld+00:00",ts.tv_nsec/1000000);
+    else if(ts.tv_nsec%1000==0)snprintf(out+k,64-k,".%06ld+00:00",ts.tv_nsec/1000);
+    else snprintf(out+k,64-k,".%09ld+00:00",ts.tv_nsec);
+    return true;
+}
+int vr_publish_review_run(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
+    const atomic_bool *cancel,char **response,bool *plain_error,vr_error *err){
+    int status=500;*response=NULL;*plain_error=false;vr_error_clear(err);
+    vr_json_document *input=NULL,*meta_doc=NULL,*settings=NULL,*result=NULL;
+    vr_db_transaction *tx=NULL;vr_db_result *row=NULL;
+    char *saved=NULL,*provided=NULL,*meta=NULL,*cfg=NULL,*sub=NULL,*title=NULL,*summary=NULL,*reason=NULL,*lower[3]={NULL};
+    size_t saved_n=0,provided_n=0,cfg_n=0,sub_n=0,chars=0,n[3]={0},ln[3]={0};
+    const char *text[3]={NULL},*matches[300];size_t match_n[300],matched=0;
+    UCaseMap *map=NULL;char fp[65],now[64];bool enabled=true;
+    if(!body||!length||length>RUN_REVIEW_BODY_MAX||!run_depth(body,length)||
+       !vr_json_parse(body,length,RUN_REVIEW_BODY_MAX,&input,err)){
+        *plain_error=true;status=run_fail(err,400,"Failed to parse the request body as JSON");goto done;}
+    if(cancel&&atomic_load(cancel))goto done;
+    if(!vr_db_transaction_begin(db,&tx,err)||
+       !run_exec(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,err)||
+       !run_exec(tx,"SELECT pg_advisory_xact_lock(hashtextextended('vr2.publish.review.settings',0))",0,NULL,err)||
+       !vr_db_transaction_query(tx,"SELECT id FROM tasks t WHERE id=$1::uuid AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id)) FOR UPDATE",1,&task,&row,err))goto done;
+    if(!vr_db_result_rows(row)){status=run_fail(err,404,"V2 task not found");goto done;}
+    vr_db_result_free(row);row=NULL;
+    vr_json_value supplied=vr_json_object_get_last_value(input,vr_json_root_value(input),"meta");
+    if(vr_json_value_is_object(input,supplied)&&!vr_json_value_write(input,supplied,RUN_REVIEW_BODY_MAX,&provided,&provided_n,err))goto done;
+    /* Rust Option::or eagerly reads saved metadata even for explicit meta. */
+    if(!run_read_meta(tx,root,task,&saved,&saved_n,err)){status=error_status(err);goto done;}
+    if(!provided&&!saved){status=run_fail(err,400,"publish review requires Bilibili metadata");goto done;}
+    if(!vr_publish_meta_normalize_json(provided?provided:saved,provided?provided_n:saved_n,&meta,err)){
+        status=error_status(err);goto done;}
+    if(!vr_json_parse(meta,strlen(meta),65536U,&meta_doc,err)||
+       !vr_settings_review_json_tx(tx,&cfg,&cfg_n,err)||
+       !vr_json_parse(cfg,cfg_n,4U*1024U*1024U,&settings,err)){
+        status=error_status(err);goto done;}
+    (void)vr_json_object_bool(settings,"enabled",&enabled);
+    if(!run_trim(meta_doc,"title",&text[0],&n[0])||!run_trim(meta_doc,"desc",&text[1],&n[1])||
+       !load_subtitle_tx(db,tx,root,task,&sub,&sub_n,err)){status=err->code==VR_ERROR_UNAVAILABLE?501:error_status(err);goto done;}
+    if(sub_n>RUN_REVIEW_BODY_MAX){status=run_fail(err,501,"deterministic review subtitle exceeds migration budget");goto done;}
+    if(memchr(text[0],0,n[0])||memchr(text[1],0,n[1])){status=run_fail(err,501,"review metadata contains an unsupported zero byte");goto done;}
+    text[2]=sub;n[2]=sub_n;
+    if(!run_chars(sub,sub_n,&chars)||!(title=run_limited(text[0],n[0],120))||!(summary=run_limited(text[1],n[1],3000))||
+       !review_fingerprint(meta,strlen(meta),cfg,cfg_n,sub,sub_n,fp,err))goto done;
+    if(enabled){
+        UErrorCode ue=U_ZERO_ERROR;map=ucasemap_open("",0,&ue);
+        if(U_FAILURE(ue)||!map)goto done;
+        for(size_t i=0;i<3;i++){lower[i]=run_lower(map,text[i],n[i],&ln[i]);if(!lower[i])goto done;}
+        vr_json_value words=vr_json_object_get_value(settings,vr_json_root_value(settings),"blocked_words");
+        size_t count=vr_json_value_size(settings,words);
+        if(count>300)goto done;
+        for(size_t i=0;i<count;i++){
+            if(cancel&&atomic_load(cancel))goto done;
+            const char *word=NULL;size_t wn=0,wl=0;
+            if(!vr_json_value_is_string(settings,vr_json_array_get_value(settings,words,i),&word,&wn))goto done;
+            char *w=run_lower(map,word,wn,&wl);if(!w)goto done;
+            bool hit=false;
+            for(size_t k=0;k<3;k++)if(wl&&memmem(lower[k],ln[k],w,wl)){hit=true;break;}
+            free(w);if(hit){matches[matched]=word;match_n[matched++]=wn;}
+        }
+        if(!matched){status=run_fail(err,501,"AI publication review is not migrated");goto done;}
+        size_t rn=strlen("命中违禁词：");for(size_t i=0;i<matched;i++)rn+=match_n[i]+(i?2U:0U);
+        reason=malloc(rn+1U);if(!reason)goto done;
+        size_t pos=strlen("命中违禁词：");memcpy(reason,"命中违禁词：",pos);
+        for(size_t i=0;i<matched;i++){if(i){memcpy(reason+pos,", ",2);pos+=2;}memcpy(reason+pos,matches[i],match_n[i]);pos+=match_n[i];}
+        reason[pos]=0;if(!run_time(now))goto done;
+    }
+    if(!vr_json_parse("{}",2,16,&result,err)||
+       !vr_json_object_set_bool(result,"enabled",enabled,err)||!vr_json_object_set_bool(result,"checked",enabled,err)||
+       !(enabled?vr_json_object_set_bool(result,"ok",false,err):vr_json_object_set_null(result,"ok",err))||
+       !(enabled?vr_json_object_set_string(result,"reason",reason,strlen(reason),err):vr_json_object_set_null(result,"reason",err))||
+       !vr_json_object_set_string_array(result,"matched_blocked_words",matches,match_n,matched,err)||
+       !(enabled?vr_json_object_set_string(result,"review_mode","blocked_words",13,err):vr_json_object_set_null(result,"review_mode",err))||
+       !vr_json_object_set_string_array(result,"risk_tags",enabled?(const char*[]){"blocked_word"}:NULL,enabled?(size_t[]){12}:NULL,enabled?1:0,err)||
+       !vr_json_object_set_string(result,"title",title,strlen(title),err)||!vr_json_object_set_string(result,"summary",summary,strlen(summary),err)||
+       !vr_json_object_set_i64(result,"subtitle_chars",(int64_t)chars,err)||
+       !(enabled?vr_json_object_set_string(result,"checked_at",now,strlen(now),err):vr_json_object_set_null(result,"checked_at",err))||
+       !vr_json_write(result,response,&length,err))goto done;
+    if(cancel&&atomic_load(cancel))goto done;
+    if(enabled){
+        const char *p[]={task,fp,*response};
+        if(!run_exec(tx,"UPDATE tasks SET publish_review_fingerprint=$2,publish_review_approved=false,publish_review_result=$3::jsonb,publish_review_checked_at=now() WHERE id=$1::uuid AND runtime_owner='rust'",3,p,err))goto done;
+        if(cancel&&atomic_load(cancel))goto done;
+        if(!vr_db_transaction_commit(tx,err)){tx=NULL;goto done;}tx=NULL;
+    }
+    status=200;
+done:
+    if(status!=200){free(*response);*response=NULL;}
+    if(status==500)vr_error_set(err,VR_ERROR_INTERNAL,"internal server error");
+    vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);
+    vr_json_document_free(input);vr_json_document_free(meta_doc);vr_json_document_free(settings);vr_json_document_free(result);
+    free(saved);free(provided);free(meta);free(cfg);free(sub);free(title);free(summary);free(reason);
+    for(size_t i=0;i<3;i++)free(lower[i]);
+    if(map)ucasemap_close(map);
+    return status;
 }

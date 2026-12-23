@@ -16,4 +16,5 @@ bool vr_settings_review_update_json(vr_db_pool *database,
                                     size_t *json_length,
                                     vr_error *error);
 
+bool vr_settings_review_json_tx(vr_db_transaction *transaction, char **json, size_t *length, vr_error *error);
 #endif
