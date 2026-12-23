@@ -315,3 +315,75 @@ here, no global URL parser alteration; malformed Query alone, encoded
 slash/NUL/question-mark, invalid percent encodings remain unclaimed.
 
 Original C publish_meta.py, publish_review_read.py and task_playout.py regression scripts also passed on another random-port disposable PG18, with a disposable playout root.
+
+## Decoded question-mark routing safety — residual raw-path blocker
+
+Actual pre-edit Rust/C requests on disposable PG18 showed that
+`POST /api/v1/tasks/<fixture>/actions/stop%3Fjunk` returned Rust 404 without
+changing the row, but C returned 200 and canceled the fixture. Likewise
+`PATCH /api/v1/youtube/sources/<fixture>%3Fjunk` returned Rust 400 unchanged
+but C 200 and changed enabled to false. Both genuine `?ignored=1` query
+requests intentionally succeeded. A malformed encoded question mark in a
+task path parameter before a suffix could route to task detail rather than
+the selected list route. Static settings routes were also reachable with
+decoded question-mark suffixes.
+
+Reviewed original Rust api.rs middleware/router, Axum 0.8.9 route parameter
+decoding after matching, legacy task control and source Path handlers/
+transactional state changes, native/legacy worker protocol, auth/status,
+SAU GET/DELETE and upstream fixed path/authorization; compared C server
+dispatch, route matching, upload pre-dispatch, YouTube source UUID parser
+and SAU prior local exception. Official libwebsockets v4.3.5 HTTP parser,
+[parsers.c lines 772–928](https://github.com/warmcat/libwebsockets/blob/v4.3.5/lib/roles/http/parsers.c#L772-L928),
+percent-decodes before path processing; only a literal (unencoded) question
+mark switches to the URI argument token. The installed library's public
+headers/documentation expose an already parsed URI, query fragment API and
+reject encoded NUL in paths. An actual temporary LD_PRELOAD probe of the
+installed binary proved literal `?probe=1&limit=2` yields path bytes
+`/api/v1/settings/review` with two WSI_TOKEN_HTTP_URI_ARGS fragments;
+`%3Fprobe=1` instead yields decoded path bytes including the question mark,
+with no URI args. Therefore remove redundant path truncation rather than
+reimplement HTTP parsing. Add a defensive explicit-length embedded-NUL
+rejection before C-string routing. Remove the second question-mark
+delimiter in the source UUID helper; existing SAU exception is no longer
+necessary, and its decoded UUID validation remains unchanged. No auth,
+SQL/lease, callback lifecycle, or actual query extraction edits.
+
+New http_decoded_path_differential.py uses real Rust/C with random loopback
+ports and disposable PG18, plus a deterministic loopback-only HMAC-verified
+SAU fake. Verified canonical and true-query static settings/task list/health/
+ready/auth/status and both worker protocol paths; exact task/batch UUID
+decoded question mark and hash raw diagnostics, authorization precedence,
+list numeric limits and NUL transport rejection. Confirmed malformed paths
+including encoded question mark, hash, NUL and double escaped question mark
+cannot mutate single/bulk task stop or source PATCH/DELETE; protected rows'
+timestamps unchanged. Valid true query task stop/resume and source patch
+still work. Fake SAU GET and DELETE deliver exactly the same fixed path,
+method and credential to local fake with and without true queries;
+malformed path emits no wire request. Generic static route rejection
+envelopes and source UUID rejection format may differ; both reject safely.
+
+**Production cutover remains blocked by raw encoded separator/dot
+normalization.** Installed libwebsockets 4.3.5 transforms literal,
+percent-encoded slash, repeated slash and dot segments before this callback.
+The official parser source above performs that normalization unconditionally
+in the path state machine. The public
+[context/vhost header](https://github.com/warmcat/libwebsockets/blob/v4.3.5/include/libwebsockets/lws-context-vhost.h)
+has no normalization toggle found; the documented FILTER_HTTP_CONNECTION
+callback already receives the parsed request. Temporary probe gave
+byte-identical path and zero query arguments for
+`/settings/review`, `/settings%2Freview`, `/settings/./review` and
+`/settings/unused/../review`. The original raw target is irrecoverable
+from those public parsed tokens. Proven unsafe fixture requests
+`POST /tasks/<id>%2Factions%2Fstop`, `/actions%2Fstop`,
+`/actions/stop/../stop` (and `/actions/./stop`) normalize into valid C
+mutations whereas Rust rejects them. This commit does not claim to fix
+those or broadly rewrite URL handling. The optional
+`http_decoded_path_differential.py --require-raw-path-fidelity` is a separate
+production acceptance gate requiring each malformed raw target to reject
+without a state change; currently fails. Do not bypass this gate or switch
+production: choose an HTTP library-supported raw-path policy or vetted
+ingress that validates the raw target before normalization, prevents direct
+backend bypass, and test all ingress/worker/direct callers (including HTTP/2,
+queries, uploads and streaming). No insecure decoded-string workaround
+can distinguish identical parser outputs.

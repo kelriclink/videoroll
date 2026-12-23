@@ -3034,7 +3034,10 @@ static bool source_uuid_from_path(const char *path, char output[37],
     if (start == NULL) goto invalid;
     start += sizeof(source_path) - 1U;
     end = start;
-    while (*end != '\0' && *end != '/' && *end != '?') ++end;
+    /* The HTTP layer passes only the decoded URI path, never the query.
+     * An encoded question mark belongs to the UUID segment and must fail
+     * validation rather than selecting a different source row. */
+    while (*end != '\0' && *end != '/') ++end;
     length = (size_t)(end - start);
     if (length != 36U) goto invalid;
     for (index = 0U; index < length; ++index) {

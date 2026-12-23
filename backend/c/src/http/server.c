@@ -4805,7 +4805,6 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         int uri_length = 0;
         const int method = lws_http_get_uri_and_method(wsi, &uri, &uri_length);
         const char *method_name = http_method_name(method);
-        const char *query;
         int content_length;
         if (session == NULL || input == NULL || method < 0 || uri == NULL || uri_length <= 0) {
             return -1;
@@ -4815,22 +4814,19 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             return queue_response(wsi, session, HTTP_STATUS_REQ_URI_TOO_LONG,
                                   "{\"detail\":\"URI too long\"}");
         }
+        /* Paths are consumed by C string-based route matchers. The LWS
+         * parser rejects encoded NUL; defend against any embedded NUL
+         * reaching here instead of dispatching a truncated prefix. */
+        if (memchr(uri, '\0', (size_t)uri_length) != NULL) {
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                  "{\"detail\":\"invalid request path\"}");
+        }
         memcpy(session->path, uri, (size_t)uri_length);
         session->path[uri_length] = '\0';
-        query = strchr(session->path, '?');
-        /* libwebsockets separates literal URI args before this callback; a
-         * decoded '?' in a login-session path is part of the identifier.
-         * Keep it so the UUID extractor rejects it instead of requesting
-         * a truncated, different identifier. Other route handling unchanged. */
-        static const char social_session_prefix[] =
-            "/api/v1/settings/publish/social/login-sessions/";
-        if (query != NULL &&
-            !(strcmp(context->service_role, "orchestrator_api") == 0 &&
-              (strcmp(method_name, "GET") == 0 || strcmp(method_name, "DELETE") == 0) &&
-              strncmp(session->path, social_session_prefix,
-                      sizeof(social_session_prefix) - 1U) == 0)) {
-            session->path[(size_t)(query - session->path)] = '\0';
-        }
+        /* libwebsockets already separates literal URI arguments into
+         * WSI_TOKEN_HTTP_URI_ARGS. A '?' remaining in this decoded path
+         * is data (for example %3F), not a delimiter. Never truncate it:
+         * doing so can dispatch a different valid mutation. */
         (void)snprintf(session->method, sizeof(session->method), "%s", method_name);
         if (strcmp(session->method, "POST") == 0 &&
             strcmp(context->service_role, "orchestrator_api") == 0) {
