@@ -290,7 +290,7 @@ struct vr_http_queue_job {
     vr_http_queue_state *state;
     vr_db_pool *database;
     uint32_t worker_count;
-    bool write,embedding,task_queue,translate_settings,auto_profile;
+    bool write,embedding,task_queue,translate_settings,auto_profile,provider_catalog;
     int64_t task_queue_limit;
     const char *storage_root;
     char *request;
@@ -320,7 +320,12 @@ static void *queue_job_run(void *argument) {
     if (pthread_mutex_lock(&state->db_lane)==0) {
         if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
             vr_error error;
-            if(job->auto_profile){
+            if(job->provider_catalog){
+                job->status=job->write?
+                    vr_subtitle_provider_create(job->database,job->request,job->length,&job->response,&job->detail,&error):
+                    vr_subtitle_provider_catalog(job->database,&job->response,&job->detail,&error);
+                if(job->detail){snprintf(job->owned_detail,sizeof(job->owned_detail),"%s",job->detail);job->detail=job->owned_detail;}
+            } else if(job->auto_profile){
                 job->status=job->write?
                     vr_subtitle_auto_profile_write(job->database,job->request,job->length,&job->response,&job->detail,&error):
                     (vr_subtitle_auto_profile_read(job->database,&job->response,&error)?200:500);
@@ -2707,7 +2712,7 @@ static bool subtitle_broker_route(const vr_route_contract *route) {
 }
 static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
                                    const vr_http_context *context,const char *handler) {
-    bool write=strcmp(session->method,"PUT")==0;
+    bool write=strcmp(session->method,"PUT")==0||strcmp(handler,"create_model_provider")==0;
     bool task_queue=strcmp(handler,"get_task_queue")==0;
     int64_t limit=200;
     if (task_queue) {
@@ -2747,7 +2752,8 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     }
     const bool translation=strcmp(handler,"put_translate_settings_view")==0||strcmp(handler,"get_translate_settings_view")==0;
     const bool auto_profile=strcmp(handler,"put_subtitle_auto_profile")==0||strcmp(handler,"get_subtitle_auto_profile")==0;
-    if (write && !((translation||auto_profile)?worker_json_content_type(wsi):bilibili_auth_json_content_type(wsi)))
+    const bool provider_catalog=strcmp(handler,"get_model_providers")==0||strcmp(handler,"create_model_provider")==0;
+    if (write && !((translation||auto_profile||provider_catalog)?worker_json_content_type(wsi):bilibili_auth_json_content_type(wsi)))
         return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
     vr_http_queue_state *state=context->queue_state;
     if (atomic_load(&state->stopping) || session->queue_job)
@@ -2765,7 +2771,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
     job->task_queue=task_queue;job->task_queue_limit=limit;job->storage_root=context->config->storage_root;
-    job->translate_settings=translation;job->auto_profile=auto_profile;
+    job->translate_settings=translation;job->auto_profile=auto_profile;job->provider_catalog=provider_catalog;
     job->worker_count=context->config->worker_count;
     if (write && session->request_body_length) {
         job->length=session->request_body_length;
@@ -2852,18 +2858,12 @@ static int subtitle_translate_settings_handler(struct lws *wsi,vr_http_session *
 
 static bool subtitle_provider_catalog_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
-        strcmp(route->handler,"get_model_providers")==0;
+        (strcmp(route->handler,"get_model_providers")==0||strcmp(route->handler,"create_model_provider")==0);
 }
 static int subtitle_provider_catalog_handler(struct lws *wsi,vr_http_session *session,
                                               const vr_http_context *context) {
-    char *payload=NULL;
-    const char *detail=NULL;
-    vr_error error;
-    int status=vr_subtitle_provider_catalog(context->database,&payload,&detail,&error);
-    if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
-    int result=queue_response(wsi,session,200,payload);
-    free(payload);
-    return result;
+    return subtitle_broker_handler(wsi,session,context,strcmp(session->method,"POST")==0?
+        "create_model_provider":"get_model_providers");
 }
 
 static bool execution_action_uuid_from_path(const char *path,

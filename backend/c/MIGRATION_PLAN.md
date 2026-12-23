@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 97 | 7 | 28 |
-| `subtitle_service` | 55 | 31 | 2 | 22 |
+| `subtitle_service` | 55 | 32 | 2 | 21 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **149** | **11** | **57** |
+| **合计** | **217** | **150** | **11** | **56** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -354,6 +354,11 @@
 - 编码前逐项核对 Rust `subtitle_management_v1.rs::{default_profile,shared_dub_prefix,normalized_profile,normalized_preset,profile_get,router}`、`settings.rs::effective`、`legacy_contracts.rs`、`legacy_service_v1.rs`、`browser_gateway_v1.rs`、原 app_settings schema、`auto_runtime_profile_v1_isolated.py` 与 `python_rust_subtitle_render_diff.py`、前端 SettingsAutoPage 与 api/subtitle.ts。仅 GET；PUT 的 provider validation 等行为独立待迁移。
 - C 精确默认及白名单 DTO、原 opaque JSON 保留、formats 顺序及重复值语义、无效 codec/ASR/provider fallback、YouTube 旧 bool/mode 优先级、字体和 CRF clamp、codec preset 规则（严格 i32 十进制/超界/前导零）、platforms Unicode trim/ASCII lowercase 稳定去重、配音旧前缀兼容及 28 Unicode 字符规则、错误类型 bool false；无额外 DB 写或 provider 解析。
 - `subtitle_auto_profile_differential.py` 实际 Rust/C 隔离 PG18 两入口 41 个 cases status/json 对比、auth/DB 未改变。Debug -j1 通过。既有 4MiB 请求/响应边界、极端 JSON/Unicode 及 PUT 未验收，inventory_only。
+
+### 本次迁移记录：自定义字幕模型 Provider POST
+- 逐项核对 Rust `subtitle_provider_write_v1.rs::{writable,normalize,url,models,token_budget,int_field,lock_and_read,protect_default,persist,safe,save,create,error_response}`、`subtitle_providers_v1.rs::{normalize_openai_url,public_models,catalog}`、原 `providers.rs` credential contract、原 Python/Rust provider 差分/fast and reasoning unit、app_settings schema、前端 `src/web/src/api/translate.ts::saveModelProvider`。仅 POST config create，不迁移 custom PUT/builtin update/delete/remote catalog；无 model/network 调用。C 用 libcurl URL parser（只解析）与原 Unicode trim、模型数量/重复/JSON safe token/temperature/thinking/effort/format/fast/stream 验证、随机 UUIDv4、原 API key null/空→""、非空 `dbplain:v1:` envelope。保留已有 provider entire row（包括 opaque synthetic Fernet），不解密旧值、不回显 secrets；使用原 C safe projection。原写开关、422 bare detail vs 409 conflict、原保护全局默认模型。Rust 的 post-commit safe Unicode model ID 字节限制可返回422但已写入，及已有200 entries→201原特殊行为按实际差分保留；并不改变原 GET cap。
+- 保留原 advisory lock 顺序（先 `app.settings:subtitle.auto_profile`，再 `hashtext('subtitle.model_providers')`）、FOR UPDATE、原 INSERT version1/UPDATE version+1、顶层只存 providers。GET/POST 共 bounded queue DB lane + scoped strict MIME, lock_timeout250ms/statement_timeout1s。实际 PG first/existing row跨 Rust/C API/HMAC 并发 two creators 无丢失，version +2；故意持原 profile lock 时 POST500约0.266s/no seed row、并行 health约1ms。已验证 4MiB cap 内及普通 URL；curl vs WHATWG 极端 URL parser 差异仍 inventory_only，不声称任意 URL 等价。
+- `subtitle_provider_create_differential.py` 实际 isolated PG18 39 enabled +4 disabled (both entries) exact DTO/DB rows with RFC UUID normalized, credentials redacted, malformed MIME/auth and raw NUL no mutation; concurrent lock/fence, existing Fernet preserved. 初次全量 case pass 后 raw fixture CRLF escaping 修正，再次代表性6 cases+全并发/resource checks通过。原 GET catalog regression，Debug -j1，217 route audit；无 production model/config。
 
 ### 本次迁移记录：字幕自动处理 profile PUT
 - 编码前逐项核对 Rust `subtitle_management_v1.rs::{default_profile,normalized_profile,shared_dub_prefix,normalized_preset,supported_update,validate_update,profile_put}`、`task_manual.rs::auto_platform_selection`、`providers.rs::{selected_model,validate_selection,resolve,endpoint,decode_secret}`、`settings.rs::effective`、`error.rs`、原 app_settings schema/SQL、原 `auto_runtime_profile_v1_isolated.py` 及前端 `SettingsAutoPage.tsx::autoProfilePatch`。复用已有 C GET normalize、shared provider resolver。按 serde Value last duplicate/lexical key order、未知字段409（包括 null）、普通 null保留/nullable preset 与 CRF清空、strict boolean/format/platform/scale/mode/engine/model checks、平台原顺序去重、codec 变化清空不兼容 preset、ASR model trim、YouTube 旧 bool 与新 mode 优先、共享配音 prefix normalization；不将 normalized defaults 错写为 whole raw profile，保留旧未知值。

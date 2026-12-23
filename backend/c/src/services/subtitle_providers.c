@@ -1,6 +1,13 @@
 #include "videoroll/subtitle_providers.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
+#include "videoroll/crypto.h"
+#include "videoroll/secret_compat.h"
+#include <yyjson.h>
+#include <curl/curl.h>
+#include <unicode/utf8.h>
+#include <math.h>
+#include <strings.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -240,4 +247,248 @@ int vr_subtitle_provider_catalog(vr_db_pool *db,char **response,
 done:
     free(catalog.data); vr_json_document_free(translate); vr_json_document_free(providers);
     return status;
+}
+
+/* POST only; normalize a synthetic/new configuration without connecting to
+ * the provider. Existing catalog entries (including Fernet) are opaque. */
+static bool contains_chars(const char *s,size_t n,size_t limit){
+    if(!s||n>INT32_MAX)return false;
+    int32_t i=0;size_t count=0;while(i<(int32_t)n){UChar32 cp;U8_NEXT((const uint8_t*)s,i,(int32_t)n,cp);if(cp<0||++count>limit)return false;}
+    return true;
+}
+static bool trim_text(const char **s,size_t *n){
+    size_t start=0,trimmed=0;
+    if(!vr_management_trim_unicode_space(*s,*n,&start,&trimmed))return false;
+    *s+=start;*n=trimmed;return true;
+}
+static bool eqv(yyjson_val *v,const char *s){return yyjson_is_str(v)&&equals(yyjson_get_str(v),yyjson_get_len(v),s);}
+static bool choice_text(const char *s,size_t n,const char *const *choices,size_t count){
+    for(size_t i=0;i<count;i++)if(equals(s,n,choices[i]))return true;
+    return false;
+}
+static const char *vtext(yyjson_val *obj,const char *key,const char *fallback,size_t *n){
+    yyjson_val *v=yyjson_obj_get(obj,key);const char *s=yyjson_get_str(v);
+    *n=s?yyjson_get_len(v):strlen(fallback);return s?s:fallback;
+}
+static bool invalid(const char **detail,const char *s){*detail=s;return false;}
+static bool add_string(yyjson_mut_doc *d,yyjson_mut_val *o,const char *k,const char *s,size_t n){
+    yyjson_mut_val *val=yyjson_mut_strncpy(d,s,n);return val&&yyjson_mut_obj_add_val(d,o,k,val);
+}
+static bool scalar_i64(yyjson_val *obj,const char *key,int64_t default_value,int64_t *out,const char **detail){
+    yyjson_val *v=yyjson_obj_get(obj,key);
+    if(!v){*out=default_value;return true;}
+    if(!yyjson_is_sint(v)&&!(yyjson_is_uint(v)&&yyjson_get_uint(v)<=INT64_MAX))
+        return invalid(detail,"integer field invalid");
+    *out=yyjson_get_sint(v);return true;
+}
+static bool budget(yyjson_val *obj,const char *key,uint64_t *out,const char **detail){
+    yyjson_val *v=yyjson_obj_get(obj,key);*out=0;
+    if(!v||yyjson_is_null(v))return true;
+    if(!yyjson_is_uint(v)||yyjson_get_uint(v)==0||yyjson_get_uint(v)>UINT64_C(9007199254740991))
+        return invalid(detail,"token budget must be positive JSON-safe integer");
+    *out=yyjson_get_uint(v);return true;
+}
+static bool normalize_url(const char *raw,size_t length,char **out,size_t *out_length,const char **detail){
+    *out=NULL;*out_length=0;
+    const char *s=raw;size_t n=length;
+    if(!contains_chars(raw,length,2048)||!trim_text(&s,&n)||!n)return invalid(detail,"provider URL length invalid");
+    if(memchr(s,0,n))return invalid(detail,"provider URL invalid");
+    char *str=malloc(n+12U);if(!str)return false;
+    memcpy(str,s,n);str[n]=0;
+    if(!strstr(str,"://")){memmove(str+8,str,n+1);memcpy(str,"https://",8);n+=8;}
+    while(n&&str[n-1]=='/')str[--n]=0;
+    const char *authority=strstr(str,"://");
+    if(!authority||!strchr(authority+3,'/')){memcpy(str+n,"/v1",4);n+=3;}
+    CURLU *url=curl_url();char *scheme=NULL,*host=NULL,*user=NULL,*pass=NULL;
+    bool ok=false;
+    if(!url)goto done;
+    if(curl_url_set(url,CURLUPART_URL,str,CURLU_NON_SUPPORT_SCHEME|CURLU_ALLOW_SPACE)!=CURLUE_OK||
+       curl_url_get(url,CURLUPART_SCHEME,&scheme,0)!=CURLUE_OK){
+        invalid(detail,"provider URL invalid");goto done;
+    }
+    (void)curl_url_get(url,CURLUPART_HOST,&host,0);
+    (void)curl_url_get(url,CURLUPART_USER,&user,0);
+    (void)curl_url_get(url,CURLUPART_PASSWORD,&pass,0);
+    if((strcasecmp(scheme,"http")&&strcasecmp(scheme,"https"))||!host||(user&&*user)||pass){
+        invalid(detail,"provider URL requires HTTP(S) with no credentials");goto done;
+    }
+    *out=str;*out_length=n;str=NULL;ok=true;
+done:
+    curl_free(scheme);curl_free(host);curl_free(user);curl_free(pass);curl_url_cleanup(url);free(str);return ok;
+}
+static yyjson_mut_val *normalized_models(yyjson_mut_doc *d,yyjson_val *raw,const char **detail){
+    if(raw&&!yyjson_is_arr(raw)){invalid(detail,"models must be an array");return NULL;}
+    if(yyjson_arr_size(raw)>200U){invalid(detail,"too many models");return NULL;}
+    yyjson_mut_val *arr=yyjson_mut_arr(d);if(!arr)return NULL;
+    const char *ids[200];size_t lengths[200],count=0,i,n;yyjson_val *row;
+    yyjson_arr_foreach(raw,i,n,row){
+        yyjson_val *idv=yyjson_obj_get(row,"id");const char *id=yyjson_get_str(idv);size_t idn=yyjson_get_len(idv);
+        if(!id){invalid(detail,"invalid model ID");return NULL;}
+        if(!trim_text(&id,&idn)||!idn||!contains_chars(id,idn,256)){invalid(detail,"model ID invalid or duplicate");return NULL;}
+        for(size_t j=0;j<count;j++)if(idn==lengths[j]&&!memcmp(id,ids[j],idn)){invalid(detail,"model ID invalid or duplicate");return NULL;}
+        ids[count]=id;lengths[count++]=idn;
+        uint64_t ctx,out;if(!budget(row,"context_window",&ctx,detail)||!budget(row,"max_output_tokens",&out,detail))return NULL;
+        if(ctx&&out>=ctx){invalid(detail,"model output exceeds context");return NULL;}
+        yyjson_val *temp=yyjson_obj_get(row,"temperature");
+        if(temp&&!yyjson_is_null(temp)&&(!yyjson_is_num(temp)||!isfinite(yyjson_get_num(temp))||yyjson_get_num(temp)<0||yyjson_get_num(temp)>2)){
+            invalid(detail,"model temperature invalid");return NULL;
+        }
+        yyjson_val *thinking=yyjson_obj_get(row,"enable_thinking");
+        if(thinking&&!yyjson_is_bool(thinking)){invalid(detail,"model thinking must be boolean");return NULL;}
+        size_t en,fn,on;
+        const char *effort=vtext(row,"reasoning_effort","medium",&en),*format=vtext(row,"reasoning_format","parsed",&fn);
+        if(!choice_text(effort,en,(const char *const[]){"low","medium","high"},3)||
+           !choice_text(format,fn,(const char *const[]){"parsed","raw","hidden"},3)){
+            invalid(detail,"model reasoning mode invalid");return NULL;}
+        const char *openai=vtext(row,"openai_reasoning_effort","default",&on);
+        if(!choice_text(openai,on,(const char *const[]){"default","none","minimal","low","medium","high","xhigh","max"},8)){
+            invalid(detail,"OpenAI reasoning effort invalid");return NULL;}
+        yyjson_val *fast=yyjson_obj_get(row,"fast_mode"),*stream=yyjson_obj_get(row,"agent_stream");
+        if((fast&&!yyjson_is_bool(fast))||(stream&&!yyjson_is_bool(stream))){invalid(detail,"model fast/stream options must be boolean");return NULL;}
+        yyjson_mut_val *obj=yyjson_mut_obj(d);if(!obj||
+           !add_string(d,obj,"id",id,idn)||
+           !yyjson_mut_obj_add_val(d,obj,"context_window",ctx?yyjson_mut_uint(d,ctx):yyjson_mut_null(d))||
+           !yyjson_mut_obj_add_val(d,obj,"max_output_tokens",out?yyjson_mut_uint(d,out):yyjson_mut_null(d))||
+           !yyjson_mut_obj_add_val(d,obj,"temperature",temp?yyjson_val_mut_copy(d,temp):yyjson_mut_real(d,0.2))||
+           !yyjson_mut_obj_add_bool(d,obj,"enable_thinking",thinking&&yyjson_get_bool(thinking))||
+           !add_string(d,obj,"reasoning_effort",effort,en)||!add_string(d,obj,"reasoning_format",format,fn)||
+           !add_string(d,obj,"openai_reasoning_effort",openai,on)||
+           !yyjson_mut_obj_add_bool(d,obj,"fast_mode",fast&&yyjson_get_bool(fast))||
+           !yyjson_mut_obj_add_bool(d,obj,"agent_stream",!stream||yyjson_get_bool(stream))||
+           !yyjson_mut_arr_append(arr,obj))return NULL;
+    }
+    return arr;
+}
+static bool random_id(char out[37]){
+    static const char digits[]="0123456789abcdef";unsigned char b[16];
+    if(!vr_crypto_random_bytes(b,sizeof(b)))return false;
+    b[6]=(unsigned char)((b[6]&0x0fU)|0x40U);b[8]=(unsigned char)((b[8]&0x3fU)|0x80U);
+    size_t pos=0;for(size_t i=0;i<16;i++){if(i==4||i==6||i==8||i==10)out[pos++]='-';out[pos++]=digits[b[i]>>4U];out[pos++]=digits[b[i]&15U];}
+    out[pos]=0;return true;
+}
+static yyjson_mut_val *normalize_new(yyjson_mut_doc *d,yyjson_val *payload,const char *id,const char **detail){
+    if(!yyjson_is_obj(payload)){invalid(detail,"provider must be a JSON object");return NULL;}
+    yyjson_val *v=yyjson_obj_get(payload,"name");const char *name=yyjson_get_str(v);size_t nn=yyjson_get_len(v);
+    if(!name){invalid(detail,"missing name");return NULL;}
+    if(!contains_chars(name,nn,80)||!trim_text(&name,&nn)||!nn){invalid(detail,"provider name invalid");return NULL;}
+    v=yyjson_obj_get(payload,"base_url");const char *base=yyjson_get_str(v);size_t bn=yyjson_get_len(v);
+    if(!base){invalid(detail,"missing base_url");return NULL;}
+    char *normalized_url=NULL;size_t url_n=0;
+    if(!normalize_url(base,bn,&normalized_url,&url_n,detail))return NULL;
+    yyjson_mut_val *result=NULL;size_t api_n=0;
+    const char *api=vtext(payload,"api_type","openai",&api_n);
+    if(!choice_text(api,api_n,(const char *const[]){"openai","cerebras"},2)){invalid(detail,"provider API type invalid");goto done;}
+    int64_t timeout,retry;
+    if(!scalar_i64(payload,"timeout_seconds",180,&timeout,detail)||!scalar_i64(payload,"max_retries",3,&retry,detail))goto done;
+    if(timeout<5||timeout>1200||retry<1||retry>10){invalid(detail,"timeout or retries invalid");goto done;}
+    yyjson_mut_val *models=normalized_models(d,yyjson_obj_get(payload,"models"),detail);if(!models)goto done;
+    v=yyjson_obj_get(payload,"api_key");const char *key="";size_t kn=0;
+    if(v&&!yyjson_is_null(v)){
+        key=yyjson_get_str(v);kn=yyjson_get_len(v);
+        if(!key){invalid(detail,"API key must be string or null");goto done;}
+        if(!contains_chars(key,kn,8192)){invalid(detail,"API key too long");goto done;}
+        if(!trim_text(&key,&kn))goto done;
+    }
+    yyjson_mut_val *obj=yyjson_mut_obj(d);if(!obj)goto done;
+    if(kn){
+        const size_t prefix=sizeof("dbplain:v1:")-1U;char *encoded=malloc(prefix+kn+1U);if(!encoded)goto done;
+        memcpy(encoded,"dbplain:v1:",prefix);memcpy(encoded+prefix,key,kn);encoded[prefix+kn]=0;
+        bool ok=add_string(d,obj,"api_key_enc",encoded,prefix+kn);vr_secret_compat_free(encoded,prefix+kn);
+        if(!ok)goto done;
+    }else if(!add_string(d,obj,"api_key_enc","",0))goto done;
+    if(!add_string(d,obj,"id",id,strlen(id))||!add_string(d,obj,"name",name,nn)||
+       !add_string(d,obj,"base_url",normalized_url,url_n)||!add_string(d,obj,"api_type",api,api_n)||
+       !yyjson_mut_obj_add_sint(d,obj,"timeout_seconds",timeout)||!yyjson_mut_obj_add_sint(d,obj,"max_retries",retry)||
+       !yyjson_mut_obj_add_val(d,obj,"models",models))goto done;
+    result=obj;
+done:free(normalized_url);return result;
+}
+static bool selected_safe(yyjson_val *profile,yyjson_val *rows){
+    size_t pn,mn;const char *p=vtext(profile,"translate_model_provider_id","",&pn),*m=vtext(profile,"translate_model_id","",&mn);
+    trim_text(&p,&pn);trim_text(&m,&mn);
+    if(!pn||equals(p,pn,"legacy")||equals(p,pn,"index_translate"))return true;
+    size_t i,n;yyjson_val *row;
+    yyjson_arr_foreach(rows,i,n,row){
+        yyjson_val *id=yyjson_obj_get(row,"id");
+        if(!yyjson_is_str(id)||yyjson_get_len(id)!=pn||memcmp(yyjson_get_str(id),p,pn))continue;
+        size_t j,k;yyjson_val *model;
+        yyjson_arr_foreach(yyjson_obj_get(row,"models"),j,k,model){
+            yyjson_val *mid=yyjson_obj_get(model,"id");
+            if(yyjson_is_str(mid)&&yyjson_get_len(mid)==mn&&!memcmp(yyjson_get_str(mid),m,mn))return true;
+        }
+    }
+    return false;
+}
+static yyjson_doc *parse_request(const char *body,size_t length,vr_error *e){
+    vr_json_document *in=NULL;char *text=NULL;size_t n=0;yyjson_doc *result=NULL;
+    if(vr_json_parse(body,length,CATALOG_MAX,&in,e)&&vr_json_write_canonical(in,CATALOG_MAX,&text,&n,e))result=yyjson_read(text,n,0);
+    vr_json_document_free(in);vr_secret_compat_free(text,n);return result;
+}
+int vr_subtitle_provider_create(vr_db_pool *db,const char *body,size_t length,char **response,const char **detail,vr_error *e){
+    *response=NULL;*detail=NULL;int code=500;
+    yyjson_doc *input=parse_request(body,length,e),*old=NULL,*profile=NULL,*combined=NULL;
+    yyjson_mut_doc *d=NULL;vr_db_transaction *tx=NULL;vr_db_result *res=NULL;
+    vr_json_document *new_public=NULL;json_buffer output={0};
+    char *buffer=NULL,*new_text=NULL;size_t bytes=0,new_length=0;char id[37];
+    if(!input){code=400;*detail="invalid JSON body";goto done;}
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_PROVIDER_WRITES");
+    if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){code=409;*detail="conflict: V1 translation provider writes are not enabled";goto done;}
+    if(!random_id(id))goto done;
+    if(!vr_db_transaction_begin(db,&tx,e)||!vr_db_transaction_query(tx,
+       "SELECT set_config('lock_timeout','250ms',true),set_config('statement_timeout','1s',true)",0,NULL,&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtextextended('app.settings:subtitle.auto_profile',0))",0,NULL,&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtext($1))",1,(const char *const[]){"subtitle.model_providers"},&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT value_json::text FROM app_settings WHERE key='subtitle.model_providers' FOR UPDATE",0,NULL,&res,e))goto done;
+    if(vr_db_result_rows(res)){
+        size_t n;const char *s=vr_db_result_value(res,0,0,&n);if(!s||n>CATALOG_MAX)goto done;old=yyjson_read(s,n,0);if(!old)goto done;
+    }
+    vr_db_result_free(res);res=NULL;
+    yyjson_val *rows=yyjson_obj_get(yyjson_doc_get_root(old),"providers");
+    if(yyjson_arr_size(rows)>200){code=422;*detail="too many stored providers";goto done;}
+    d=yyjson_mut_doc_new(NULL);if(!d)goto done;
+    yyjson_mut_val *obj=yyjson_mut_obj(d),*array=yyjson_mut_arr(d);if(!obj||!array)goto done;
+    yyjson_mut_val *item=normalize_new(d,yyjson_doc_get_root(input),id,detail);
+    if(!item){if(*detail)code=422;goto done;}
+    size_t i,n;yyjson_val *row;
+    yyjson_arr_foreach(rows,i,n,row){
+        /* UUID collision branch matches Rust save's replacement semantics. */
+        if(eqv(yyjson_obj_get(row,"id"),id))continue;
+        yyjson_mut_val *copy=yyjson_val_mut_copy(d,row);if(!copy||!yyjson_mut_arr_append(array,copy))goto done;
+    }
+    if(!yyjson_mut_arr_append(array,item)||!yyjson_mut_obj_add_val(d,obj,"providers",array))goto done;
+    yyjson_mut_doc_set_root(d,obj);
+    if(!vr_db_transaction_query(tx,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'),'{}')::text",0,NULL,&res,e))goto done;
+    size_t len;const char *p=vr_db_result_value(res,0,0,&len);if(!p||len>CATALOG_MAX)goto done;
+    profile=yyjson_read(p,len,0);if(!profile)goto done;
+    vr_db_result_free(res);res=NULL;
+    buffer=yyjson_mut_write(d,0,&bytes);if(!buffer||bytes>CATALOG_MAX)goto done;
+    combined=yyjson_read(buffer,bytes,0);if(!combined)goto done;
+    if(!selected_safe(yyjson_doc_get_root(profile),yyjson_obj_get(yyjson_doc_get_root(combined),"providers"))){
+        code=409;*detail="conflict: cannot remove the global default model; select another default first";goto done;
+    }
+    if(!vr_db_transaction_query(tx,"INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.model_providers',$1::jsonb,1)"
+        " ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=app_settings.version+1,updated_at=now()",
+        1,(const char *const[]){buffer},&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    bool committed=vr_db_transaction_commit(tx,e);tx=NULL;if(!committed)goto done;
+    /* Original save commits before safe() projection. In particular the
+     * public model byte limit can reject a stored Unicode ID post-commit. */
+    new_text=yyjson_mut_val_write(item,0,&new_length);
+    if(!new_text||!vr_json_parse(new_text,new_length,CATALOG_MAX,&new_public,e))goto done;
+    int projected=custom_provider(new_public,vr_json_root_value(new_public),&output,detail,e);
+    if(projected!=200){
+        if(projected==400){code=422;if(*detail&&!strncmp(*detail,"invalid input: ",15))*detail+=15;}
+        goto done;
+    }
+    if(!output.data||output.len<2||output.data[0]!=',')goto done;
+    memmove(output.data,output.data+1,output.len);*response=output.data;output.data=NULL;code=200;
+done:
+    vr_db_result_free(res);if(tx)vr_db_transaction_rollback(tx);
+    yyjson_doc_free(input);yyjson_doc_free(old);yyjson_doc_free(profile);yyjson_doc_free(combined);yyjson_mut_doc_free(d);
+    vr_json_document_free(new_public);vr_secret_compat_free(buffer,bytes);vr_secret_compat_free(new_text,new_length);free(output.data);
+    if(!*detail)*detail="internal server error";
+    return code;
 }
