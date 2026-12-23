@@ -33,6 +33,7 @@
 #include "videoroll/subtitle_queue.h"
 #include "videoroll/subtitle_embedding_runtime.h"
 #include "videoroll/subtitle_embedding_models.h"
+#include "videoroll/subtitle_agent_skills.h"
 #include "videoroll/subtitle_agents.h"
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
@@ -84,7 +85,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -204,7 +205,10 @@ static void *workdir_job_run(void *argument) {
         vr_error error;
         job->status = (unsigned int)(job->kind == VR_FS_WHISPER_MODELS
             ? vr_subtitle_whisper_models_read(&job->cancelled, &job->body, &error)
-            : vr_subtitle_embedding_models_read(context->database, &context->queue_state->db_lane,
+            : job->kind == VR_FS_AGENT_SKILLS
+              ? vr_subtitle_agent_skills_read(context->database, &context->queue_state->db_lane,
+                                              &job->cancelled, &job->body, &error)
+              : vr_subtitle_embedding_models_read(context->database, &context->queue_state->db_lane,
                                                 &job->cancelled, &job->body, &error));
     } else {
         vr_error error;
@@ -4468,6 +4472,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
             return start_workdir_job(wsi,session,context,VR_FS_WHISPER_MODELS);
+        if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_agent_skills_view")==0)
+            return start_workdir_job(wsi,session,context,VR_FS_AGENT_SKILLS);
         if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
         if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
@@ -4693,6 +4699,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
         return start_workdir_job(wsi,session,context,VR_FS_WHISPER_MODELS);
+    if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_agent_skills_view")==0)
+        return start_workdir_job(wsi,session,context,VR_FS_AGENT_SKILLS);
     if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);

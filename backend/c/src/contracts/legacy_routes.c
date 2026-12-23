@@ -157,7 +157,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"social_publisher", "GET", "/login-sessions/{session_id}", "get_login_session", "SocialLoginSessionRead", "not_started", "inventory_only", false},
     {"social_publisher", "POST", "/sau/{platform}/publish", "publish", "SocialPublishResponse", "not_started", "inventory_only", false},
     {"subtitle_service", "GET", "/health", "health", NULL, "implemented", "inventory_only", true},
-    {"subtitle_service", "GET", "/subtitle/agent/skills", "list_agent_skills_view", "list[AgentSkillRead]", "not_started", "inventory_only", true},
+    {"subtitle_service", "GET", "/subtitle/agent/skills", "list_agent_skills_view", "list[AgentSkillRead]", "implemented", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/agents/runs", "list_agent_runs_view", "list[AgentRunRead]", "implemented", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/agents/runs/{run_id}", "get_agent_run_view", "AgentRunRead", "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/asr/cloudflare/test", "test_cloudflare_workers_ai", "CloudflareWorkersAITestResponse", "not_started", "inventory_only", true},

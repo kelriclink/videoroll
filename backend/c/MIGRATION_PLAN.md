@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 92 | 6 | 34 |
-| `subtitle_service` | 55 | 25 | 1 | 29 |
+| `subtitle_service` | 55 | 26 | 1 | 28 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **135** | **9** | **73** |
+| **合计** | **217** | **136** | **9** | **72** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -219,6 +219,12 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕 Agent Skills 只读 metadata 清单
+- 编码前核对 Rust `agent_skills_v1.rs::{flag,builtin_root,user_root,strings,markdown_metadata,one,registry,gather,list,router}` 全函数、`settings.rs::effective`、原 packaged/resources 结构与 unit、`legacy_gap_youdub_skills_local_enroll.py`、前端 AgentSkillInfo/translateApi 及 browser/service auth。仅 GET summary metadata；不执行 Skill，不返回 instructions，不读 resource 内容，不修改 DB/files。
+- C 原 builtin/user 开关（总 research flag 不影响 list）、环境配置/可执行文件相对 packaged fallback/source fallback、稳定 Unicode lowercase 目录/名称去重和 builtin 优先、UTF8 lossy name/path、JSON duplicate-last、Markdown 原实际“closing --- 后正文”解析/256行、原 scalar/default/trim/name120/desc500/list120/triggers20 等、资源仅 regular metadata count，ICU native UTF8。DB config 使用共享单 diagnostic lane + 3s SQL timeout 后释放，FS scan off-loop bounded。
+- **安全边界**：原 Rust child canonical containment 后读 metadata 跟随 symlink 可读 configured root 外文件。C canonical path component containment + root fd 固定逐级 O_NOFOLLOW；metadata O_PATH/fstat 确认为普通文件后 via 可信 /proc/self/fd reopen 固定 inode，防 device/FIFO/替换 symlink，拒绝 outside metadata symlink；resource 暴露 count only、拒绝词法逃逸/外部绝对引用且验证 canonical child containment。原可接受绕外部符号链接后返回目录的复杂路径有意 fail closed。metadata 512KiB 预读上限、总16MiB、2048 registry/seen、256 keys、4096 list/resource items、10s/cooperative deadline、4MiB response；超界 503 或原无效 metadata 跳过，无部分输出；文件系统挂死 syscall、procfs 不可用、Unicode 版本及源代码 fallback packaging 未完整验收，inventory_only。
+- `subtitle_agent_skills_differential.py` 实际 Rust/C 隔离 PG18 两入口，synthetic builtin/user roots、开关/JSON/Markdown/default/malformed/duplicate/Unicode/hidden/alias/invalid UTF8/FIFO/资源计数及无 instructions 输出；outside metadata symlink 仅用 synthetic canary 证明 C 拒绝（Rust 原能读），明确 list bound 安全差异。真实双配置 SQL lock/第三 503/授权 knowledge query + health<1s、DB/文件无改变；私有复制的两个 binary 共用 synthetic release/share/agent-skills 测试 packaged fallback，不接触实际默认、生产 skill 文件或资源。
 
 ### 本次迁移记录：Whisper 本地模型清单及配置 DB lane 容量修复
 - 编码前核对 Rust `subtitle_models_v1.rs::{model_dir,dir_bytes,list_models,router}`、官方 `std::fs::create_dir_all` 语义（https://doc.rust-lang.org/std/fs/fn.create_dir_all.html）、系统 libc `mkdir/stat` 头文件、`python_rust_subtitle_render_diff.py`、前端 SettingsASRPage WhisperModelInfo 与 browser/service auth。仅 GET /subtitle/models，不移植模型删除/下载/上传/代理测试。原 route 缺 root 时明确 create_dir_all，因此 C 仅按可信进程配置 SUBTITLE_WHISPER_MODEL_DIR 创建必要 root/parents，0777 受原 umask，已有目录不更改，纯清单读取；所有测试配置独立临时路径，不读取/创建真实默认 /models/whisper。
