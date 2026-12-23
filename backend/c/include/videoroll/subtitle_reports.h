@@ -8,4 +8,8 @@ int vr_subtitle_quality_read(vr_db_pool *db, pthread_mutex_t *db_lane,
                              const char *storage_root, const char *task_id,
                              const atomic_bool *cancelled,
                              char **response, vr_error *error);
+int vr_subtitle_translation_context_read(vr_db_pool *db,pthread_mutex_t *db_lane,
+                                         const char *storage_root,const char *task_id,
+                                         const atomic_bool *cancelled,
+                                         char **response,vr_error *error);
 #endif

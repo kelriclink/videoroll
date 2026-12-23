@@ -89,7 +89,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -216,6 +216,9 @@ static void *workdir_job_run(void *argument) {
         job->status = (unsigned int)(job->kind == VR_FS_SUBTITLE_QUALITY
             ? vr_subtitle_quality_read(context->database, &context->queue_state->db_lane,
                                        context->config->storage_root, job->task_id, &job->cancelled, &job->body, &error)
+            : job->kind == VR_FS_SUBTITLE_CONTEXT
+              ? vr_subtitle_translation_context_read(context->database, &context->queue_state->db_lane,
+                  context->config->storage_root, job->task_id, &job->cancelled, &job->body, &error)
             : job->kind == VR_FS_WHISPER_MODELS
             ? vr_subtitle_whisper_models_read(&job->cancelled, &job->body, &error)
             : job->kind == VR_FS_AGENT_SKILLS
@@ -4380,10 +4383,11 @@ static int start_workdir_job(struct lws *wsi, vr_http_session *session,
     return start_workdir_job_with_task(wsi, session, context, kind, NULL);
 }
 
-static int subtitle_quality_handler(struct lws *wsi,vr_http_session *session,
-                                     vr_http_context *context,const char *path) {
-    static const char prefix[]="/subtitle/tasks/", suffix[]="/quality";
-    const size_t length=strlen(path), p=sizeof(prefix)-1U, s=sizeof(suffix)-1U;
+static int subtitle_report_handler(struct lws *wsi,vr_http_session *session,
+                                     vr_http_context *context,const char *path,bool context_mode) {
+    static const char prefix[]="/subtitle/tasks/";
+    const char *suffix=context_mode?"/translation-context":"/quality";
+    const size_t length=strlen(path), p=sizeof(prefix)-1U, s=strlen(suffix);
     unsigned char uuid[16];
     if (length<=p+s || strncmp(path,prefix,p)!=0 || strcmp(path+length-s,suffix)!=0 ||
         !vr_agent_uuid_parse(path+p,length-p-s,uuid)) {
@@ -4398,7 +4402,8 @@ static int subtitle_quality_handler(struct lws *wsi,vr_http_session *session,
         canonical[at++]=hex[uuid[i]>>4U];canonical[at++]=hex[uuid[i]&15U];
     }
     canonical[at]='\0';
-    return start_workdir_job_with_task(wsi,session,context,VR_FS_SUBTITLE_QUALITY,canonical);
+    return start_workdir_job_with_task(wsi,session,context,
+        context_mode?VR_FS_SUBTITLE_CONTEXT:VR_FS_SUBTITLE_QUALITY,canonical);
 }
 
 static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
@@ -4739,8 +4744,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"Not Found\"}");
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
-        if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_task_subtitle_quality")==0)
-            return subtitle_quality_handler(wsi,session,context,path);
+        if (strcmp(route->service,"subtitle_service")==0 &&
+            (strcmp(route->handler,"get_task_subtitle_quality")==0 || strcmp(route->handler,"get_task_translation_context")==0))
+            return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_translation_context")==0);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
             return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
@@ -5036,8 +5042,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi,session,HTTP_STATUS_NOT_FOUND,
                               "{\"detail\":\"youtube browser operation not found\"}");
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
-    if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_task_subtitle_quality")==0)
-        return subtitle_quality_handler(wsi,session,context,path);
+    if (strcmp(route->service,"subtitle_service")==0 &&
+        (strcmp(route->handler,"get_task_subtitle_quality")==0 || strcmp(route->handler,"get_task_translation_context")==0))
+        return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_translation_context")==0);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
         return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)

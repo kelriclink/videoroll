@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 94 | 7 | 31 |
-| `subtitle_service` | 55 | 27 | 1 | 27 |
+| `subtitle_service` | 55 | 28 | 1 | 26 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **142** | **10** | **65** |
+| **合计** | **217** | **143** | **10** | **64** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -251,6 +251,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕任务 translation-context GET（只读原 legacy artifact/DTO）
+- 编码前核对 Rust `subtitle_management_v1.rs::{task_translation_context,context_memory,collapsed,latest_task_subtitle_job,job_artifact_key,read_job_report,router}`、共享 storage/DB/schema/error/auth/UUID browser gateway、`subtitle_context_write_v1.rs` 的共同 memory 规范（仅阅读，不迁移 PUT/changed_terms/affected indices 计算或写 pointer）、`python_rust_subtitle_render_diff.py` 原 GET 与 PUT 后 GET fixture、`src/web/src/api/subtitle.ts::TranslationContextResponse/Memory`。与 quality 不同，此 GET 仅 latest original subtitle_jobs，不读取 native receipt 或 workflow，无 owner/status 过滤；无 task/job 404，无 key 则 false/empty summary/default memory/empty affected_indices，有 key 且合法任意 JSON root 皆 true，summary 只取500 scalars、不 trim，memory 规范化 version=1。
+- C 复用同一 off-reactor FS/诊断 DB lane、4MiB 完整 request JSONB cap/2MiB 安全 artifact regular-only/no symlink/relative key/depth127 loader，provider/DB 不写。原 memory DTO 只 whitelist fields；ICU Unicode scalar + White_Space split/join/截断（保留截断末端 inserted space、embedded NUL/control、Unicode astral）、character 32（name fallback target）、aliases 8（去重保序、大小写敏感、空数组省略）、terms 64/ambiguities 32（跳 invalid，不去重）、recent_scene summary nonempty + signed64 scene_id default/min1，所有字段原长度限。已验证正常 huge arrays 通过线性 visitor（跳过无效项，达有效 count 才提前止），native yyjson bounded mutable builder；无任意 artifact field 泄露/部分输出，原 GET affected_indices 恒 []。先前质量路由、独立 PUT 未改业务；共享 storage/DB 资源安全边界与 serde_json/yyjson 极端数字/Path 400 文字差异保持 inventory_only。
+- `subtitle_translation_context_differential.py` 56 组实际 Rust/C API+HMAC 双入口，真实 native-only/not-needed/inactive/invalid native result/operation_inbox lock 无影响、legacy tie/status/owner、missing/unsafe/size/depth/duplicate/NUL/Unicode 字段及所有 count/scalar caps、含12000 invalid rows 后 valid、auth/DB+artifact不变，C FIFO 只读 regular failclosed。实际 subtitle_jobs table lock: 两 worker 共单诊断 DB lane/第三503/health+knowledge read 及时/timeout recovery。原 quality 共享 loader 回归另测60组。仅隔离 PG18/temp files，不接触生产、不执行 PUT。新增一条 implemented；全路线仍 inventory_only。
 
 ### 本次迁移记录：字幕任务质量报告 GET（native receipt / original artifact）
 - 编码前完整核对 Rust `subtitle_management_v1.rs::{task_quality,latest_task_subtitle_job,job_artifact_key,read_job_report,router}`、`storage.rs::{checked_key,resolve_existing}`、`browser_gateway_v1.rs` UUID operation allowlist / standalone HMAC boundary、`error.rs`、`20261123000023_unify_operation_inbox.sql` vr2_jobs view/原 subtitle_jobs/task schema、`python_rust_subtitle_render_diff.py`、前端 `api/subtitle.ts::SubtitleQualityResponse/quality`。原 native 仅 rust-v2 subtitle report 对 task runtime_owner=rust 且不存在 strictly newer original subtitle_jobs，created_at/id tie、status=succeeded & object quality 才 available；即使最新 native 失败/无报告也不回退旧报告。legacy fallback task exists、latest job，无 owner/status filter、原 trimmed string artifact key、missing key false，任意有效 JSON root true。沿用原 schema，无状态更改。

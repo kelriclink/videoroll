@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_reports.h"
+#include "videoroll/subtitle_context_memory.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "videoroll/storage.h"
@@ -52,11 +53,11 @@ static bool report_depth_ok(const char *raw, size_t n) {
     return true;
 }
 
-static int quality_artifact(const char *root, const char *job_id, const char *key,
-                            const atomic_bool *cancelled, char **out, vr_error *error) {
-    vr_json_document *prefix = NULL, *report = NULL;
-    char *raw = NULL, *canonical = NULL, *head = NULL;
-    size_t raw_n = 0U, canonical_n = 0U, head_n = 0U;
+/* Common original read_job_report, including safe storage key and JSON depth. */
+static int load_report_document(const char *root,const char *key,const atomic_bool *cancelled,
+                                vr_json_document **report,char **out,vr_error *error) {
+    char *raw=NULL;size_t raw_n=0U;
+    *report=NULL;
     const char *detail = "internal server error";
     int status = 500;
     if (stopped(cancelled)) {
@@ -79,9 +80,27 @@ static int quality_artifact(const char *root, const char *job_id, const char *ke
         status = 503; detail = "subtitle report interrupted"; goto done;
     }
     if (!report_depth_ok(raw, raw_n) ||
-        !vr_json_parse(raw, raw_n, REPORT_MAX_BYTES, &report, error)) {
+        !vr_json_parse(raw, raw_n, REPORT_MAX_BYTES, report, error)) {
         status = 400; detail = "invalid input: subtitle artifact JSON invalid"; goto done;
     }
+    status=200;
+done:
+    free(raw);
+    if (status!=200) {
+        vr_json_document_free(*report);*report=NULL;
+        return report_error(out,status,detail);
+    }
+    return 200;
+}
+
+static int quality_artifact(const char *root,const char *job_id,const char *key,
+                             const atomic_bool *cancelled,char **out,vr_error *error) {
+    vr_json_document *prefix=NULL,*report=NULL;
+    char *canonical=NULL,*head=NULL;
+    size_t canonical_n=0U,head_n=0U;
+    int status=load_report_document(root,key,cancelled,&report,out,error);
+    if (status!=200) return status;
+    status=500;const char *detail="internal server error";
     /* Original decodes an opaque Value; duplicate last, any JSON root. */
     if (!vr_json_write_canonical(report, RESPONSE_MAX_BYTES, &canonical, &canonical_n, error)) goto done;
     if (!vr_json_parse("{}", 2U, 2U, &prefix, error) ||
@@ -106,7 +125,7 @@ static int quality_artifact(const char *root, const char *job_id, const char *ke
     (*out)[used] = '\0';
     status = 200;
 done:
-    free(raw); free(canonical); free(head);
+    free(canonical); free(head);
     vr_json_document_free(prefix); vr_json_document_free(report);
     return status == 200 ? status : report_error(out, status, detail);
 }
@@ -151,8 +170,20 @@ done:
     return status;
 }
 
-static int quality_legacy(const char *root,const char *job_id,const char *raw,size_t raw_n,
-                          const atomic_bool *cancelled,char **out,vr_error *error) {
+static int context_artifact(const char *root,const char *job_id,const char *key,
+                             const atomic_bool *cancelled,char **out,vr_error *error) {
+    vr_json_document *report=NULL;
+    if (key!=NULL) {
+        int status=load_report_document(root,key,cancelled,&report,out,error);
+        if (status!=200) return status;
+    }
+    bool okay=vr_subtitle_context_response(report,job_id,key,out,error);
+    vr_json_document_free(report);
+    return okay?200:report_error(out,500,"internal server error");
+}
+
+static int legacy_report(const char *root,const char *job_id,const char *raw,size_t raw_n,
+                          bool context_mode,const atomic_bool *cancelled,char **out,vr_error *error) {
     vr_json_document *request=NULL;
     char *key=NULL;size_t length,begin,trimmed;
     const char *text;
@@ -160,7 +191,8 @@ static int quality_legacy(const char *root,const char *job_id,const char *raw,si
     if (!report_depth_ok(raw,raw_n) ||
         !vr_json_parse(raw,raw_n,RESPONSE_MAX_BYTES,&request,error)) goto done;
     vr_json_value artifacts=vr_json_object_get_last_value(request,vr_json_root_value(request),"artifacts");
-    vr_json_value field=vr_json_object_get_last_value(request,artifacts,"subtitle_quality_key");
+    vr_json_value field=vr_json_object_get_last_value(request,artifacts,
+        context_mode?"translation_context_key":"subtitle_quality_key");
     if (vr_json_value_is_string(request,field,&text,&length)) {
         if (!vr_management_trim_unicode_space(text,length,&begin,&trimmed)) goto done;
         if (trimmed!=0U) {
@@ -171,17 +203,17 @@ static int quality_legacy(const char *root,const char *job_id,const char *raw,si
             if (key==NULL) goto done;
         }
     }
-    status=key==NULL?no_report(job_id,out,error):quality_artifact(root,job_id,key,cancelled,out,error);
+    status=context_mode?context_artifact(root,job_id,key,cancelled,out,error):
+        key==NULL?no_report(job_id,out,error):quality_artifact(root,job_id,key,cancelled,out,error);
 done:
     vr_json_document_free(request);free(key);
     if (status==500 && *out==NULL) return report_error(out,500,"internal server error");
     return status;
 }
 
-int vr_subtitle_quality_read(vr_db_pool *db, pthread_mutex_t *db_lane,
-                             const char *storage_root, const char *task_id,
-                             const atomic_bool *cancelled,
-                             char **response, vr_error *error) {
+static int read_report(vr_db_pool *db,pthread_mutex_t *db_lane,
+                        const char *storage_root,const char *task_id,bool context_mode,
+                        const atomic_bool *cancelled,char **response,vr_error *error) {
     if (response == NULL) return 500;
     *response = NULL;
     if (db == NULL || db_lane == NULL || task_id == NULL || error == NULL) {
@@ -215,8 +247,9 @@ int vr_subtitle_quality_read(vr_db_pool *db, pthread_mutex_t *db_lane,
     if (!vr_db_transaction_begin(db, &tx, error) ||
         !vr_db_transaction_query(tx, "SET LOCAL statement_timeout='3000ms'", 0, NULL, &rows, error)) goto db_done;
     vr_db_result_free(rows); rows = NULL;
-    if (!vr_db_transaction_query(tx, native_sql, 1, params, &rows, error)) goto db_done;
-    if (vr_db_result_rows(rows) != 0U) {
+    /* GET translation-context never considers native receipts. */
+    if (!context_mode && !vr_db_transaction_query(tx,native_sql,1,params,&rows,error)) goto db_done;
+    if (!context_mode && vr_db_result_rows(rows)!=0U) {
         native_found=true;
         value=vr_db_result_value(rows,0U,0U,&length);
         if (value==NULL || length!=36U) goto db_done;
@@ -279,7 +312,18 @@ db_done:
     }
     /* Release DB connection before filesystem traversal and JSON parsing. */
     status=native_found ? quality_native(job_id,native_succeeded,receipt_json,receipt_length,response,error) :
-        quality_legacy(storage_root,job_id,receipt_json,receipt_length,cancelled,response,error);
+        legacy_report(storage_root,job_id,receipt_json,receipt_length,context_mode,cancelled,response,error);
     free(receipt_json);
     return status;
+}
+
+int vr_subtitle_quality_read(vr_db_pool *db,pthread_mutex_t *db_lane,
+                             const char *storage_root,const char *task_id,
+                             const atomic_bool *cancelled,char **response,vr_error *error) {
+    return read_report(db,db_lane,storage_root,task_id,false,cancelled,response,error);
+}
+int vr_subtitle_translation_context_read(vr_db_pool *db,pthread_mutex_t *db_lane,
+                                         const char *storage_root,const char *task_id,
+                                         const atomic_bool *cancelled,char **response,vr_error *error) {
+    return read_report(db,db_lane,storage_root,task_id,true,cancelled,response,error);
 }
