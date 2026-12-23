@@ -24,6 +24,13 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：共享模型 provider resolver 核心（不启用入口）
+
+- 完整对照 Rust `providers.rs::{read_catalog,selected_model,validate_selection,resolve,endpoint,decode_secret,TranslationProvider::apply_openai_options}`、`settings.rs::effective`、`secret_compat.rs`、`subtitle_translate_test_v1.rs::{validate,test,message_text}`、原 provider unit tests、`subtitle_translate_settings_v1.rs`、`subtitle_management_v1.rs` 的调用与原 app_settings schema、前端 `src/web/src/api/translate.ts`、`SettingsAutoPage.tsx`、`ModelChoiceSelect.tsx`。原 C `publish_draft.c::load_provider` 为标题专用，缺少全局继承、字符串精确 token 数、完整 provider fields，暂不切换已部署兼容入口。
+- 新 `model_provider.c` 提供共享内部 typed resolver：有效 profile/catalog JSON 快照作为输入，选择独立或继承 ID、拒绝过时/缺失模型、200 provider cap、OpenAI/Cerebras API type、精确 token budget 与原默认值/clamp、复用现有 Fernet/dbplain secret compat（清理私密内存、不序列化）、HTTPS 或 HTTP loopback URL 与 path suffix，provider scoped fast/reasoning options。NUL 字符串 fail closed；libcurl 与 Rust URL parser 极端规范化差异、secret_compat 原有限制留作后续安全验证。
+- `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
+- 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
+
 ### 本次迁移记录：SAU 登录会话取消
 
 - 对照 Rust `social_accounts.rs::cancel_session`、`Path<Uuid>`、原 router/core_router 权限边界、`call/trusted_sidecar/sidecar_resource/service_token`、config/error、`sau_publish_isolated.sh`、`contract_parity_64.py` 以及 SettingsPublishPage 的取消按钮。原 Rust 仅向已有 SAU sidecar 发送固定 DELETE /login-sessions/{uuid}，不向数据库写状态、不转发 query/body，不创建或登录账号。

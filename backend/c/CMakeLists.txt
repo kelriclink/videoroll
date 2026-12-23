@@ -93,6 +93,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/bilibili_direct.c
         src/services/publish_meta.c
         src/services/publish_draft.c
+        src/services/model_provider.c
         src/services/publish_review.c
         src/services/task_publish_reconcile.c
         src/services/task_read.c
@@ -134,6 +135,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
+    add_executable(vr_model_provider_core_test tests/model_provider_core.c)
+    target_link_libraries(vr_model_provider_core_test PRIVATE vr_services)
+    target_compile_options(vr_model_provider_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_bilibili_direct_core_test tests/bilibili_direct_core.c)
     target_link_libraries(vr_bilibili_direct_core_test PRIVATE vr_services)
     target_compile_options(vr_bilibili_direct_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
