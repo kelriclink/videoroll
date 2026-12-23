@@ -10,13 +10,13 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 91 | 6 | 35 |
+| `orchestrator_api` | 132 | 92 | 6 | 34 |
 | `subtitle_service` | 55 | 23 | 1 | 31 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **131** | **9** | **77** |
+| **合计** | **217** | **132** | **9** | **76** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -78,6 +78,13 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### 本次迁移记录：B 站公开热点和活动发现
+
+- 编码前逐项阅读 Rust `bilibili_discovery_v1.rs::{QueryArgs,upstream_base,client,upstream,ranking,activities,label,n,public_link,image_link,fetch_ranking,fetch_activities,cached_value,old_value,feed,read,router}` 和 `bili_activity.rs::{positive_id,bounded,active_public,get_json,public_catalog}` 的原共享缓存/SQL、认证/配置、原 `bilibili_discovery_v1_isolated.py`/Rust parser tests 及 React BilibiliDiscoveryView DTO/refresh；发现页公开目录不建立账号投稿资格，不将目录 id 用作 mission/topic。
+- C `bilibili_discovery.c` 使用 libcurl 固定公开 ranking/popular/activity 端点，原 UA/Referer/Accept、无 cookie/代理/重定向、4s connect/8s request、1MiB rank/256KiB page、40s 总目录截止和 50 页上限；测试 origin 只允许原明确 opt-in 固定 loopback 18196。保留原 UTF-8 trim/字符上限、排名防重复/path/host 安全链接、活动筛选、短页/重复签名、敏感字段排除，仅返回 unknown eligibility。C 对浏览器不一致的控制字符/反斜线链接、非 canonical test origin 和极端日期/缓存体积使用更保守安全边界。
+- 进程级 rank TTL 300s/force cooldown 60s/stale 3600s，原 PG app_settings SHA256 origin key、公用 raw rows 字段、版本递增和 partial/stale 无覆盖；独立一 worker quota、event loop timer 返回、取消/关机清理 rank cache，SQL 本地 3s timeout，目录请求不持数据库连接；仅写原公开缓存、不变更任务/账号/投稿。C HTTP 既有 4MiB output、16MiB shared cache cap，不冒充无边界兼容。
+- `bilibili_discovery_differential.py` 实际 Rust/C 隔离 PG18 + 固定本地 fake upstream：auth/query wire、排名/活动 DTO（只对各自采样 timestamp 浮动容忍）、双进程共享缓存/schema/version/cooldown/force、fallback/partial/stale/expiry、重复签名及 50页/1000行、健康/并发/断开回收、invalid test gate 不出站。没有真实 B站网络/账号；inventory_only，未部署。
+
 ### 本次迁移记录：Index-Echo 运行状态（完成两个 GET）
 
 - 编码前对照完整 Rust `youdub_control_v1.rs::{status,echo_service_state,get_native,get_settings}`、`media/dubbing.rs::{echo_selected,echo_path,echo_model_revision,echo_selected_revision,echo_revision,echo_installed,echo_url,echo_health}`、`settings.rs::effective`、原 schema/worker count、frontend DTO/auth；不同于 YouDub，Index-Echo 只计算特定 native running/awaiting 状态，开关仅当原 gate state 为字符串 paused 时禁用，必须有真实 healthz 证据才报告 GPU loaded。

@@ -20,7 +20,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/auth/setup", "auth_setup", "AdminAuthStatusRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/auth/status", "auth_status", "AdminAuthStatusRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/auto/youtube", "auto_youtube", "AutoYouTubeResponse", "not_started", "inventory_only", false},
-    {"orchestrator_api", "GET", "/bilibili/discovery", "bilibili_discovery", NULL, "not_started", "inventory_only", false},
+    {"orchestrator_api", "GET", "/bilibili/discovery", "bilibili_discovery", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/bilibili/{service_path:path}", "proxy_bilibili_browser_operation", NULL, "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/bilibili/{service_path:path}", "proxy_bilibili_browser_operation", NULL, "not_started", "inventory_only", false},
     {"orchestrator_api", "PUT", "/bilibili/{service_path:path}", "proxy_bilibili_browser_operation", NULL, "not_started", "inventory_only", false},

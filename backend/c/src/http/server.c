@@ -51,6 +51,7 @@
 #include "videoroll/workdir_maintenance.h"
 #include "videoroll/social_accounts.h"
 #include "videoroll/dubbing_status.h"
+#include "videoroll/bilibili_discovery.h"
 
 #include <libwebsockets.h>
 
@@ -133,6 +134,7 @@ typedef struct {
     atomic_uint social_accounts_inflight;
     vr_http_queue_state *queue_state;
     atomic_uint dubbing_status_inflight;
+    atomic_uint discovery_inflight;
 } vr_http_context;
 
 struct vr_http_workdir_job {
@@ -143,6 +145,8 @@ struct vr_http_workdir_job {
     bool social_accounts;
     bool dubbing_status;
     bool dubbing_summary;
+    bool discovery;
+    bool discovery_refresh;
     const char *platform; /* NULL or static allow-listed platform */
     char session_id[37]; /* owned canonical UUID, or empty for accounts */
     bool cancel_session; /* DELETE only, never set for GET or workdir */
@@ -173,8 +177,11 @@ static void *workdir_job_run(void *argument) {
     vr_http_workdir_job *job = argument;
     vr_http_context *context = job->context;
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
-        : job->dubbing_status ? &context->dubbing_status_inflight : &context->workdir_inflight;
-    if (job->dubbing_status) {
+        : job->dubbing_status ? &context->dubbing_status_inflight
+        : job->discovery ? &context->discovery_inflight : &context->workdir_inflight;
+    if (job->discovery) {
+        job->status = vr_bilibili_discovery(context->database, job->discovery_refresh, &job->cancelled, &job->body);
+    } else if (job->dubbing_status) {
         job->status = vr_dubbing_status(context->config, context->database, job->dubbing_summary,
                                         &job->cancelled, &job->body);
     } else if (job->social_accounts) {
@@ -4130,16 +4137,19 @@ static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
 static int start_deferred_job(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id,
-                          bool dubbing_status, bool dubbing_summary) {
+                          bool dubbing_status, bool dubbing_summary,
+                          bool discovery, bool discovery_refresh) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
-        : dubbing_status ? &context->dubbing_status_inflight : &context->workdir_inflight;
+        : dubbing_status ? &context->dubbing_status_inflight
+        : discovery ? &context->discovery_inflight : &context->workdir_inflight;
     const unsigned int limit = social_accounts ? VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT
-        : dubbing_status ? 2U : VR_WORKDIR_INFLIGHT_LIMIT;
+        : dubbing_status ? 2U : discovery ? 1U : VR_WORKDIR_INFLIGHT_LIMIT;
     if (atomic_fetch_add(counter, 1U) >= limit) {
         atomic_fetch_sub(counter, 1U);
         return queue_response(wsi, session, 503U, social_accounts
             ? "{\"detail\":\"social account service busy\"}"
             : dubbing_status ? "{\"detail\":\"dubbing status service busy\"}"
+            : discovery ? "{\"detail\":\"bilibili discovery busy\"}"
                              : "{\"detail\":\"workdir scanner busy\"}");
     }
     vr_http_workdir_job *job = calloc(1U, sizeof(*job));
@@ -4155,6 +4165,8 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
     job->social_accounts = social_accounts;
     job->dubbing_status = dubbing_status;
     job->dubbing_summary = dubbing_summary;
+    job->discovery = discovery;
+    job->discovery_refresh = discovery_refresh;
     job->platform = platform;
     if (session_id != NULL) {
         memcpy(job->session_id, session_id, sizeof(job->session_id));
@@ -4177,7 +4189,7 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
-    lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, 40);
+    lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, discovery ? 70 : 40);
     lws_set_timer_usecs(wsi, VR_WORKDIR_POLL_USECS);
     return 0;
 }
@@ -4223,7 +4235,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
                     "text/plain; charset=utf-8", NULL, NULL);
         }
     }
-    if (count == 0U) return start_deferred_job(wsi, session, context, true, NULL, NULL, false, false);
+    if (count == 0U) return start_deferred_job(wsi, session, context, true, NULL, NULL, false, false, false, false);
     const int length = lws_get_urlarg_by_name_safe(wsi, key, value, (int)sizeof(value));
     const char *platform = NULL;
     if (length >= 0 && (size_t)length < sizeof(value) &&
@@ -4235,7 +4247,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
     if (platform == NULL)
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid input: unsupported SAU platform\"}");
-    return start_deferred_job(wsi, session, context, true, platform, NULL, false, false);
+    return start_deferred_job(wsi, session, context, true, platform, NULL, false, false, false, false);
 }
 
 static int social_login_session_handler(struct lws *wsi, vr_http_session *session,
@@ -4257,7 +4269,36 @@ static int social_login_session_handler(struct lws *wsi, vr_http_session *sessio
         return queue_response_with_type(wsi, session, 400U, message,
                                         "text/plain; charset=utf-8", NULL, NULL);
     }
-    return start_deferred_job(wsi, session, context, true, NULL, id, false, false);
+    return start_deferred_job(wsi, session, context, true, NULL, id, false, false, false, false);
+}
+
+static int discovery_handler(struct lws *wsi, vr_http_session *session, vr_http_context *context) {
+    char fragment[VR_HTTP_HEADER_CAPACITY], raw[VR_HTTP_HEADER_CAPACITY], message[VR_HTTP_HEADER_CAPACITY+128U];
+    unsigned int count=0;
+    for (int i=0;;++i) {
+        int len=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_URI_ARGS,i);
+        if (len<0) {
+            if (lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_URI_ARGS,i)>0)
+                return queue_response_with_type(wsi,session,400U,"Failed to deserialize query string",
+                                                "text/plain; charset=utf-8",NULL,NULL);
+            break;
+        }
+        if (len>=7&&!memcmp(fragment,"refresh",7U)&&(len==7||fragment[7]=='='))++count;
+    }
+    if (count>1U)
+        return queue_response_with_type(wsi,session,400U,"Failed to deserialize query string: duplicate field `refresh`",
+                                        "text/plain; charset=utf-8",NULL,NULL);
+    bool refresh=false;
+    if(count==1U) {
+        int len=lws_get_urlarg_by_name_safe(wsi,"refresh",raw,(int)sizeof(raw));
+        if(len==4&&!memcmp(raw,"true",4U))refresh=true;
+        else if(!(len==5&&!memcmp(raw,"false",5U))) {
+            if(len<0)raw[0]=0;
+            (void)snprintf(message,sizeof(message),"Failed to deserialize query string: refresh: provided string was not `true` or `false`");
+            return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
+        }
+    }
+    return start_deferred_job(wsi,session,context,false,NULL,NULL,false,false,true,refresh);
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -4549,9 +4590,13 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "bilibili_discovery") == 0)
+        return discovery_handler(wsi,session,context);
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        strcmp(session->method, "GET") == 0 &&
         (strcmp(path, "/settings/dubbing") == 0 || strcmp(path, "/settings/dubbing/native") == 0)) {
         return start_deferred_job(wsi, session, context, false, NULL, NULL, true,
-                                  strcmp(path, "/settings/dubbing") == 0);
+                                  strcmp(path, "/settings/dubbing") == 0, false, false);
     }
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
@@ -4561,7 +4606,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_workdir_maintenance") == 0) {
-        return start_deferred_job(wsi, session, context, false, NULL, NULL, false, false);
+        return start_deferred_job(wsi, session, context, false, NULL, NULL, false, false, false, false);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
@@ -5078,6 +5123,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     atomic_init(&queue_state.inflight,0U);atomic_init(&queue_state.stopping,false);
     http_context.queue_state=&queue_state;
     atomic_init(&http_context.dubbing_status_inflight, 0U);
+    atomic_init(&http_context.discovery_inflight, 0U);
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -5122,10 +5168,12 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
            atomic_load(&bili_state.inflight) != 0U ||
            atomic_load(&http_context.social_accounts_inflight) != 0U ||
            atomic_load(&queue_state.inflight) != 0U ||
-           atomic_load(&http_context.dubbing_status_inflight) != 0U) {
+           atomic_load(&http_context.dubbing_status_inflight) != 0U ||
+           atomic_load(&http_context.discovery_inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }
     (void)pthread_mutex_destroy(&queue_state.db_lane);
+    vr_bilibili_discovery_cleanup();
     return service_result < 0 ? -1 : 0;
 }
