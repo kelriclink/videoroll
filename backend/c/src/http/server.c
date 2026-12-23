@@ -5035,7 +5035,7 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->kind != VR_FS_DICTIONARY_PROMOTE_VALIDATE && job->kind != VR_FS_KNOWLEDGE_IMPORT_VALIDATE && job->status == 503U;
+    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->kind != VR_FS_PUBLISH_ALL && job->kind != VR_FS_DICTIONARY_PROMOTE_VALIDATE && job->kind != VR_FS_KNOWLEDGE_IMPORT_VALIDATE && job->status == 503U;
     const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
     unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
     const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
