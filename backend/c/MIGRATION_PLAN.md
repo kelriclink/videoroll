@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 93 | 7 | 32 |
-| `subtitle_service` | 55 | 26 | 1 | 28 |
+| `subtitle_service` | 55 | 27 | 1 | 27 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **140** | **10** | **67** |
+| **合计** | **217** | **141** | **10** | **66** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -251,6 +251,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕任务质量报告 GET（native receipt / original artifact）
+- 编码前完整核对 Rust `subtitle_management_v1.rs::{task_quality,latest_task_subtitle_job,job_artifact_key,read_job_report,router}`、`storage.rs::{checked_key,resolve_existing}`、`browser_gateway_v1.rs` UUID operation allowlist / standalone HMAC boundary、`error.rs`、`20261123000023_unify_operation_inbox.sql` vr2_jobs view/原 subtitle_jobs/task schema、`python_rust_subtitle_render_diff.py`、前端 `api/subtitle.ts::SubtitleQualityResponse/quality`。原 native 仅 rust-v2 subtitle report 对 task runtime_owner=rust 且不存在 strictly newer original subtitle_jobs，created_at/id tie、status=succeeded & object quality 才 available；即使最新 native 失败/无报告也不回退旧报告。legacy fallback task exists、latest job，无 owner/status filter、原 trimmed string artifact key、missing key false，任意有效 JSON root true。沿用原 schema，无状态更改。
+- C 复用 off-reactor 有界 FS lane 2 slots 与共享诊断 DB 单 lane/3s statement timeout，原 native/legacy SQL 比较与查询顺序，完整 receipt/request JSONB 先验解析（包含 ignored fields, 不在 SQL 内只投影报告），DB 池释放后再读取/解析；安全响应和 DB row transfer 4MiB caps（原 Rust 未同限），无额外生产 DB/文件查询。复用 fd-relative O_NOFOLLOW/O_NONBLOCK regular-only 安全读，2MiB artifact exact bound、invalid relative key/UTF8/control、symlink、missing、JSON depth 127 与 duplicate-last canonical、decoded JSON value opaque。不读取 caller 自由路径，仅原授权 task 的 stored key；原 Rust 路径检查/读之间竞态和 FIFO 读潜在阻塞 C fail closed，真实坏文件系统 syscall 仍不可中断；极端数值 serde_json/yyjson rounding caveat、Path UUID extractor 原 400 文字非完全一致。路径正常/compact UUID 保持，未动 translation-context/PUT。
+- `subtitle_quality_differential.py` 实际隔离 PG18 Rust/C API/HMAC 两入口，native/legacy owner/status/tie/fallback/缺不存在，完整 receipt/request ignored overflow、独立超 4MiB fail closed、原 artifact JSON scalar/list/null/duplicate/depth/2MiB exact+1/unsafe symlink/path 等、授权与 DB snapshot 不变；C-only FIFO 不阻塞；真正 PostgreSQL table lock 两 worker 共享一连接、第三 503、health + knowledge read 仍及时、timeout/recovery。仅临时路径与隔离数据库，不接触实际生产数据。route implemented，inventory_only。
 
 ### 本次迁移记录：RAG/Embedding 纯 vector_literal 和零向量门控（未接入 DB/Worker）
 - 对照 Rust `subtitle_embedding_infer_v1.rs::{vector_component,vector_literal}` 原按 f32→f64、log10 floor 的指数分支、科学计数精确七位小数、固定小数去尾零、±0 规范成 0，原 `text_and_endpoint_match_python` 单测；`rag_original_v1.rs::vector` 在存在 eligible 原知识向量后才推理，推理后 all-zero 检查、再 literal、后续 transaction/CASE mixed dimension/score LIMIT；知识 create、dict promote、rebuild、original_rag_retrieval.rs 的实际 literal 消费。此批只 pure literal 和 zero gate，不移植 eligible SQL/score 查询/写库/inference。

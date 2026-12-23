@@ -33,6 +33,8 @@
 #include "videoroll/subtitle_queue.h"
 #include "videoroll/subtitle_embedding_runtime.h"
 #include "videoroll/subtitle_embedding_models.h"
+#include "videoroll/subtitle_reports.h"
+#include "videoroll/agent_verification.h"
 #include "videoroll/subtitle_agent_skills.h"
 #include "videoroll/subtitle_agents.h"
 #include <unicode/utf8.h>
@@ -87,7 +89,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -149,6 +151,7 @@ struct vr_http_workdir_job {
     vr_http_context *context;
     bool social_accounts;
     vr_http_fs_kind kind;
+    char task_id[37];
     bool social_health;
     bool native_sau_list;
     bool dubbing_status;
@@ -210,7 +213,10 @@ static void *workdir_job_run(void *argument) {
                                                  &job->cancelled, &job->body);
     } else if (job->kind != VR_FS_WORKDIR) {
         vr_error error;
-        job->status = (unsigned int)(job->kind == VR_FS_WHISPER_MODELS
+        job->status = (unsigned int)(job->kind == VR_FS_SUBTITLE_QUALITY
+            ? vr_subtitle_quality_read(context->database, &context->queue_state->db_lane,
+                                       context->config->storage_root, job->task_id, &job->cancelled, &job->body, &error)
+            : job->kind == VR_FS_WHISPER_MODELS
             ? vr_subtitle_whisper_models_read(&job->cancelled, &job->body, &error)
             : job->kind == VR_FS_AGENT_SKILLS
               ? vr_subtitle_agent_skills_read(context->database, &context->queue_state->db_lane,
@@ -4291,7 +4297,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id,
                           bool dubbing_status, bool dubbing_summary,
-                          bool discovery, bool discovery_refresh, bool social_health, bool native_sau_list, vr_http_fs_kind kind) {
+                          bool discovery, bool discovery_refresh, bool social_health, bool native_sau_list, vr_http_fs_kind kind, const char *task_id) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
         : discovery ? &context->discovery_inflight : &context->workdir_inflight;
@@ -4319,6 +4325,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     job->context = context;
     job->social_accounts = social_accounts;
     job->kind = kind;
+    if (task_id != NULL) memcpy(job->task_id, task_id, sizeof(job->task_id));
     job->social_health = social_health;
     job->native_sau_list = native_sau_list;
     job->dubbing_status = dubbing_status;
@@ -4359,13 +4366,39 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
                           bool dubbing_status, bool dubbing_summary,
                           bool discovery, bool discovery_refresh, bool social_health, bool native_sau_list) {
     return start_deferred_job_impl(wsi, session, context, social_accounts, platform,
-        session_id, dubbing_status, dubbing_summary, discovery, discovery_refresh, social_health, native_sau_list, VR_FS_WORKDIR);
+        session_id, dubbing_status, dubbing_summary, discovery, discovery_refresh, social_health, native_sau_list, VR_FS_WORKDIR, NULL);
+}
+
+static int start_workdir_job_with_task(struct lws *wsi, vr_http_session *session,
+                             vr_http_context *context, vr_http_fs_kind kind, const char *task_id) {
+    return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
+                                  false, false, false, false, false, false, kind, task_id);
 }
 
 static int start_workdir_job(struct lws *wsi, vr_http_session *session,
                              vr_http_context *context, vr_http_fs_kind kind) {
-    return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
-                                  false, false, false, false, false, false, kind);
+    return start_workdir_job_with_task(wsi, session, context, kind, NULL);
+}
+
+static int subtitle_quality_handler(struct lws *wsi,vr_http_session *session,
+                                     vr_http_context *context,const char *path) {
+    static const char prefix[]="/subtitle/tasks/", suffix[]="/quality";
+    const size_t length=strlen(path), p=sizeof(prefix)-1U, s=sizeof(suffix)-1U;
+    unsigned char uuid[16];
+    if (length<=p+s || strncmp(path,prefix,p)!=0 || strcmp(path+length-s,suffix)!=0 ||
+        !vr_agent_uuid_parse(path+p,length-p-s,uuid)) {
+        if (strcmp(context->service_role,"orchestrator_api")==0)
+            return queue_response(wsi,session,404,"{\"detail\":\"subtitle browser operation not found\"}");
+        return queue_response(wsi,session,400,"{\"detail\":\"invalid UUID\"}");
+    }
+    static const char hex[]="0123456789abcdef";
+    char canonical[37];size_t at=0U;
+    for (size_t i=0U;i<16U;++i) {
+        if (i==4U||i==6U||i==8U||i==10U) canonical[at++]='-';
+        canonical[at++]=hex[uuid[i]>>4U];canonical[at++]=hex[uuid[i]&15U];
+    }
+    canonical[at]='\0';
+    return start_workdir_job_with_task(wsi,session,context,VR_FS_SUBTITLE_QUALITY,canonical);
 }
 
 static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
@@ -4706,6 +4739,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"Not Found\"}");
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
+        if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_task_subtitle_quality")==0)
+            return subtitle_quality_handler(wsi,session,context,path);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
             return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
@@ -4979,6 +5014,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi,session,HTTP_STATUS_NOT_FOUND,
                               "{\"detail\":\"youtube browser operation not found\"}");
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
+    if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_task_subtitle_quality")==0)
+        return subtitle_quality_handler(wsi,session,context,path);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
         return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
