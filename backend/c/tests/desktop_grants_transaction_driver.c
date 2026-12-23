@@ -56,7 +56,7 @@ static void create(vr_db_pool *db,yyjson_val *input,const char owner[65]){
     vr_desktop_span exp=ok?col(r,0):(vr_desktop_span){0};
     if(!exp.data||exp.length>=sizeof(expiry)){vr_db_result_free(r);status(500);return;}
     memcpy(expiry,exp.data,exp.length);expiry[exp.length]='\0';vr_db_result_free(r);r=NULL;
-    unsigned result=503;
+    unsigned result=502;
     for(unsigned i=0;i<3;i++){
         if(!vr_desktop_token_generate(token)||!vr_desktop_hash((vr_desktop_span){token,43},hash)||!uuid4(id)){result=500;break;}
         const char *params[]={id,hash,owner,vr_desktop_kind_name(request.kind),request.resource,expiry};
@@ -79,7 +79,7 @@ static unsigned authorize(vr_db_pool *db,yyjson_val *input,const char owner[65])
     if(!vr_db_transaction_begin(db,&tx,&err))goto done;
     if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,&update,&err))goto done;
     vr_db_result_free(update);update=NULL;
-    if(!vr_db_transaction_query(tx,"SELECT subject,scope_json::text,status FROM desktop_access_grants WHERE token_hash=$1 FOR UPDATE",1,params,&row,&err))goto done;
+    if(!vr_db_transaction_query(tx,"SELECT subject,CASE WHEN octet_length(scope_json::text)<=65536 THEN scope_json::text ELSE NULL END,status FROM desktop_access_grants WHERE token_hash=$1 FOR UPDATE",1,params,&row,&err))goto done;
     if(vr_db_result_rows(row)!=1){result=403;goto done;}
     /* Separate evaluation after row lock: a transaction started before expiry
      * may have waited on another consumer until after expiration. */

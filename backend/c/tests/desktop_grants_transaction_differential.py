@@ -149,6 +149,63 @@ def main():
                         assert call(scoped(token,"/social-login/websockify"))=={"status":403}
                     finally: locker.communicate(timeout=5)
                     assert row(token)["status"]=="expired" and not row(token)["consumed"]
+                # A disposable trigger replaces the generated hash with an existing
+                # fixture hash for exactly N attempts. PostgreSQL ON CONFLICT
+                # still commits the trigger counter, proving retry budget.
+                collision=rust(payload(body))["token"]
+                collision_hash=digest(collision)
+                f.sql("CREATE TABLE desktop_grant_collision_fixture(attempts int,budget int);"
+                      "INSERT INTO desktop_grant_collision_fixture VALUES(0,0);"
+                      "CREATE FUNCTION desktop_grant_collision_trigger() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                      "DECLARE n int; b int; BEGIN UPDATE desktop_grant_collision_fixture SET attempts=attempts+1 "
+                      "RETURNING attempts,budget INTO n,b; IF n<=b THEN NEW.token_hash="+f.literal(collision_hash)+"; END IF; RETURN NEW; END $$;"
+                      "CREATE TRIGGER desktop_grant_collision BEFORE INSERT ON desktop_access_grants FOR EACH ROW EXECUTE FUNCTION desktop_grant_collision_trigger()")
+                for call in (rust,c):
+                    for budget,expected in ((3,502),(2,200)):
+                        f.sql(f"UPDATE desktop_grant_collision_fixture SET attempts=0,budget={budget}")
+                        count=int(f.sql("SELECT count(*) FROM desktop_access_grants"))
+                        result=check_unchanged(collision,lambda:call(payload(body)))
+                        assert result["status"]==expected and f.sql("SELECT attempts FROM desktop_grant_collision_fixture")=="3"
+                        assert int(f.sql("SELECT count(*) FROM desktop_access_grants"))==count+(expected==200)
+                f.sql("DROP TRIGGER desktop_grant_collision ON desktop_access_grants; DROP FUNCTION desktop_grant_collision_trigger(); DROP TABLE desktop_grant_collision_fixture")
+                # Immediate insert and update errors, plus deferred COMMIT
+                # failures must not leave a token or reconnect state behind.
+                f.sql("CREATE FUNCTION desktop_grant_fixture_error() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic failure'; END $$;"
+                      "CREATE TRIGGER desktop_grant_insert_error BEFORE INSERT ON desktop_access_grants FOR EACH ROW EXECUTE FUNCTION desktop_grant_fixture_error()")
+                count=int(f.sql("SELECT count(*) FROM desktop_access_grants"))
+                pair(payload(body),500)
+                assert int(f.sql("SELECT count(*) FROM desktop_access_grants"))==count
+                f.sql("DROP TRIGGER desktop_grant_insert_error ON desktop_access_grants")
+                f.sql("CREATE CONSTRAINT TRIGGER desktop_grant_insert_error AFTER INSERT ON desktop_access_grants DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION desktop_grant_fixture_error()")
+                pair(payload(body),500)
+                assert int(f.sql("SELECT count(*) FROM desktop_access_grants"))==count
+                f.sql("DROP TRIGGER desktop_grant_insert_error ON desktop_access_grants")
+                grant=rust(payload(body));token=grant["token"]
+                for kind in ("BEFORE","DEFERRED"):
+                    if kind=="BEFORE":
+                        f.sql("CREATE TRIGGER desktop_grant_update_error BEFORE UPDATE ON desktop_access_grants FOR EACH ROW EXECUTE FUNCTION desktop_grant_fixture_error()")
+                    else:
+                        f.sql("CREATE CONSTRAINT TRIGGER desktop_grant_update_error AFTER UPDATE ON desktop_access_grants DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION desktop_grant_fixture_error()")
+                    check_unchanged(token,lambda:pair(scoped(token,"/social-login/websockify"),500))
+                    f.sql("DROP TRIGGER desktop_grant_update_error ON desktop_access_grants")
+                f.sql("DROP FUNCTION desktop_grant_fixture_error()")
+                assert c(scoped(token,"/social-login/websockify"))=={"status":204}
+                assert row(token)["scope_json"]["reconnect_count"]==1
+                # SQL projection bounds oversized persisted JSON before transfer.
+                # Rust accepts an irrelevant oversized extension; C refuses it
+                # safely without update, but expiry precedes scope parse.
+                token=rust(payload(body))["token"]
+                predicate=" WHERE token_hash="+f.literal(digest(token))
+                f.sql("UPDATE desktop_access_grants SET scope_json=scope_json||jsonb_build_object('large',repeat('x',70000))"+predicate)
+                assert f.sql("SELECT (CASE WHEN octet_length(scope_json::text)<=65536 THEN scope_json::text ELSE NULL END) IS NULL FROM desktop_access_grants"+predicate)=="t"
+                assert check_unchanged(token,lambda:rust(scoped(token)))=={"status":204}
+                assert check_unchanged(token,lambda:c(scoped(token)))=={"status":403}
+                assert check_unchanged(token,lambda:c(scoped(token,"/social-login/websockify")))=={"status":403}
+                f.sql("UPDATE desktop_access_grants SET expires_at=clock_timestamp()-interval '1 second'"+predicate)
+                assert check_unchanged(token,lambda:c(scoped(token,who=OTHER)))=={"status":403}
+                assert c(scoped(token))=={"status":403}
+                assert row(token)["status"]=="expired"
+                print("PASS: injected 3 hash collisions=>502 and 2 collisions=>success, exact immediate/deferred insert/update failure rollback, SQL-side oversized scope fail-closed")
                 print("PASS: isolated Rust / C transaction grant create, cookie-only, no plaintext token, TTL, owner/resource/type, static no spend, mixed 16-way reconnect fence (8/8), invalid/exhausted/expired transitions, lock-wait expiry")
             finally:f.stop(instance)
     finally:
