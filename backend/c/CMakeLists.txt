@@ -45,7 +45,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     find_package(Threads REQUIRED)
     add_library(vr_storage STATIC src/infra/storage/safe_read.c)
     target_include_directories(vr_storage PUBLIC include)
-    target_link_libraries(vr_storage PUBLIC vr_app)
+    target_link_libraries(vr_storage PUBLIC vr_app OpenSSL::Crypto)
     target_compile_options(vr_storage PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
@@ -90,6 +90,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/bilibili_read.c
         src/services/social_accounts.c
         src/services/bilibili_type.c
+        src/services/bilibili_direct.c
         src/services/publish_meta.c
         src/services/publish_draft.c
         src/services/publish_review.c
@@ -133,6 +134,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
+    add_executable(vr_bilibili_direct_core_test tests/bilibili_direct_core.c)
+    target_link_libraries(vr_bilibili_direct_core_test PRIVATE vr_services)
+    target_compile_options(vr_bilibili_direct_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_bilibili_type_core_test tests/bilibili_type_core.c)
     target_link_libraries(vr_bilibili_type_core_test PRIVATE vr_services)
     target_compile_options(vr_bilibili_type_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)

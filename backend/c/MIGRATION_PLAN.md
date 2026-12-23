@@ -13,10 +13,10 @@
 | `orchestrator_api` | 132 | 88 | 6 | 38 |
 | `subtitle_service` | 55 | 18 | 1 | 36 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
-| `bilibili_publisher` | 10 | 8 | 1 | 1 |
+| `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **123** | **8** | **86** |
+| **合计** | **217** | **123** | **9** | **85** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -35,6 +35,13 @@
 - 编码前完整对照 Rust `social_accounts.rs::{accounts,call,service_token,trusted_sidecar,sidecar_resource,social_platform}`、route/鉴权、`config.rs`、`error.rs`、原 `sau_publish_isolated.sh`、契约及 Rust unit 测试，及 React SettingsPublishPage / api/publish.ts。仅实现 orchestrator GET 账户列表，不增加账号、登录、检查或发布。
 - `social_accounts.c` 使用原 HMAC 标签、配置原始 secret 字节、固定 /accounts 路径及平台白名单，支持可信 HTTPS 根或 loopback HTTP、禁止 credentials/query/fragment/path，30s curl 超时、256KiB 上限、无重定向；明确禁止 ambient HTTP proxy 避免泄露 HMAC（安全策略差异）。保持原错误映射、JSON duplicate-last、Unicode detail 上限及前置 query/auth 规则；不修改数据库。
 - 与 workdir 共用安全 timer 回传机制但独立两 worker 上限；Bili worker 保持原独立状态，reset 取消两种 job 类型，关机等待三类计数。实际 `social_accounts_differential.py` 隔离 PG18、真实 Rust/C + 本机 mock 验证 HMAC、平台、鉴权、错误、JSON/大小边界、拒绝 origin、无重定向、DB 不变及并发/取消/退出；`async_http_workers_differential.py` 验证三个异步模块交叉运行、独立饱和、响应与取消回收。真实 HTTPS/SAU 外部、极端 URL/JSON 未验收，仍为 inventory_only；未部署。
+
+### 本次迁移记录：B 站直接投稿媒体 admission 纯核心（partial，不启用入口）
+
+- 对照 Rust `bilibili_publish_v1.rs::{Request,MediaRef,VideoPart,enabled,normalize_meta,check_ref,check_parts,prepare,enqueue_prepared}`、`bilibili::ArchiveMeta::validate`、`bilibili_account_v1.rs::selected_publication_credentials`、`storage::{checked_key,verify_original_read,task_asset_key}`、原 `rust/tests/bilibili_publish_direct_v1_isolated.py` 及 P1/P2 proof/operation_inbox、路由鉴权；读完原事务锁/发布状态及重复发布防护。复用已有 C `vr_storage_key_valid`，不复用不等价的任务投稿 metadata normalizer。
+- `bilibili_direct.c` 纯媒体/mode 计划：storage ref 默认类型与键检查、force_retry 禁止、typeid_mode 枚举、单片或按顺序两片且不同键并与 P1 一致、原样 Unicode 标题字数/空白及封面校验；生成原 `video`,`video_parts`,`parts`,`cover_key`,`typeid_mode` 的 prospective JSON 计划，没有文件/DB/网络写操作。
+- `bilibili_direct_core_differential.py` 用隔离 PG18、独立存储和假凭据，仅启动原 Rust route（不启动 worker），比较 C 纯 harness 与真实 Rust orchestrator/HMAC admission 的 23 类请求、隔离 publish_jobs/workflow 计划以及错误无 job 状态。无真实平台调用。
+- `POST /bilibili/publish` 仍 partial/inventory_only，C HTTP 继续 501；全请求类型及 metadata 归一化、enablement、账户/审查确认、任务/媒体归属及文件检查、数据库原子 admission/fences 与实际后台投稿尚未迁移。此纯模块不能绕过这些检查或作为独立 POST handler；调用者须保留原 metadata 校验顺序。
 
 ### 本次迁移记录：B 站 AI 分区推荐纯核心（partial，不启用入口）
 
