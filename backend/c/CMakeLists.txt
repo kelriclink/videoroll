@@ -138,6 +138,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_knowledge_validate.c
         src/services/subtitle_knowledge_import_validate.c
         src/services/subtitle_knowledge_import_rows.c
+        src/services/subtitle_knowledge_term.c
         src/services/subtitle_providers.c
         src/services/subtitle_remote_models.c
         src/services/subtitle_translate_settings.c
@@ -270,6 +271,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_dictionary_import_core_test tests/dictionary_import_core.c)
     target_link_libraries(vr_dictionary_import_core_test PRIVATE vr_services)
     target_compile_options(vr_dictionary_import_core_test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_knowledge_term_fixture EXCLUDE_FROM_ALL tests/subtitle_knowledge_term_fixture.c)
+    target_link_libraries(vr_knowledge_term_fixture PRIVATE vr_services)
+    target_compile_options(vr_knowledge_term_fixture PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_dictionary_promote_transaction_fixture EXCLUDE_FROM_ALL tests/dictionary_promote_transaction.c)
     target_link_libraries(vr_dictionary_promote_transaction_fixture PRIVATE vr_services)
