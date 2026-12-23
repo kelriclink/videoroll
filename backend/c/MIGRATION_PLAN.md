@@ -117,6 +117,9 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### System resources 仅测试的有界 diagnostic command adapter
+- 原 `system_resources.rs::host_command/nvidia_sample` 固定 df/NVIDIA argv、2s/128KiB capture、UTF8、空成功/非零错误；test-only C synthetic private mount/PID namespace adapter，LC_ALL=C/no shell/closefrom/process group/cancel/WNOWAIT 安全回收。实际原 Rust 提取函数 C 12 个 fake binary output 决策精确，12 synthetic role-only 分类精确，descendant/closed stdout/cancel/env/fd/marker 安全测试及 ASan/UBSan 通过。不读取实际 cmdline 或 GPU、未链接正式 server；Intel streaming、NVIDIA CSV+cache、readiness、HTTP/WS 仍待完成，详见 SYSTEM_RESOURCES_PLAN。
+
 ### System resources 第一阶段已验证的纯 DTO
 - 原 `system_resources.rs` CPU/mem/cgroup/disk、settings cache/realtime 及 frontend 完整审查，见 [SYSTEM_RESOURCES_PLAN.md](SYSTEM_RESOURCES_PLAN.md)。test-only local projection 精确比较实际原 Rust 提取函数与 C 11 个私有 mount namespace synthetic /proc/cgroup + fake df，核验 Linux counter、overflow/reset/null、quota/fallback、UTF8/磁盘单位和缺值；ASan/UBSan 通过。没有 HTTP/WS/DB/GPU/真实磁盘命令，GPU/cache/deferred adapter/完整 envelope 待完成，route 仍 not_started/inventory_only。
 

@@ -1,0 +1,173 @@
+#define _GNU_SOURCE
+#include "videoroll/system_resource_probe.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <unicode/utf8.h>
+
+#define CAP (128U*1024U)
+#define DEADLINE_MS 2000LL
+static bool stopped(const atomic_bool *flag){return flag&&atomic_load(flag);}
+static int64_t now_ms(void){
+    struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return -1;
+    return (int64_t)t.tv_sec*1000LL+t.tv_nsec/1000000L;
+}
+static bool utf8(const char *s,size_t n){
+    if(n>INT32_MAX)return false;
+    for(int32_t i=0;i<(int32_t)n;){UChar32 cp;U8_NEXT((const uint8_t*)s,i,(int32_t)n,cp);if(cp<0)return false;}
+    return true;
+}
+/* Test-only admission: no host binary path and no PATH search. The harness
+ * creates the marker in its private bind mount and verifies namespace differs
+ * from parent. Future live executable trust policy must be reviewed separately. */
+static bool test_fixture(const char *dir,const char *ns){
+    if(!dir||strncmp(dir,"/tmp/vr-resource-probe-",23U)||!ns||strlen(dir)>4096U)return false;
+    char actual[128];ssize_t n=readlink("/proc/self/ns/mnt",actual,sizeof(actual)-1U);
+    if(n<=0)return false;
+    actual[n]=0;if(strcmp(actual,ns))return false;
+    int root=open(dir,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if(root<0)return false;
+    int fd=openat(root,".vr_probe_fixture",O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW);
+    close(root);if(fd<0)return false;
+    struct stat st;char marker[32];ssize_t got=-1;
+    if(!fstat(fd,&st)&&S_ISREG(st.st_mode))got=read(fd,marker,sizeof(marker));
+    close(fd);
+    return got==14&&!memcmp(marker,"synthetic-only",14U);
+}
+/* Hold the leader as a waitable zombie until cleanup, retaining its process
+ * group identity. Group kill before reaping fences descendants even if they
+ * closed stdout or leader exited. */
+static bool leader_exited(pid_t pid,bool *success){
+    siginfo_t info={0};
+    int rc;
+    do{rc=waitid(P_PID,(id_t)pid,&info,WEXITED|WNOHANG|WNOWAIT);}while(rc<0&&errno==EINTR);
+    if(rc<0||info.si_pid!=pid)return false;
+    *success=info.si_code==CLD_EXITED&&info.si_status==0;return true;
+}
+static void reap_group(pid_t pid){
+    if(pid<=0)return;
+    (void)kill(-pid,SIGKILL);
+    int status;while(waitpid(pid,&status,0)<0&&errno==EINTR){}
+}
+static bool set_pipe_nonblocking(int fd){
+    int flags=fcntl(fd,F_GETFL);return flags>=0&&fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0;
+}
+vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *ns,
+    vr_resource_probe_kind kind,const char *path,const atomic_bool *cancelled,char **output,size_t *length){
+    if(!output||!length)return VR_PROBE_UNAVAILABLE;
+    *output=NULL;*length=0;
+    if(stopped(cancelled))return VR_PROBE_CANCELLED;
+    if(!test_fixture(dir,ns))return VR_PROBE_UNAVAILABLE;
+    struct sigaction current;
+    if(sigaction(SIGCHLD,NULL,&current)||current.sa_handler!=SIG_DFL||
+       (current.sa_flags&SA_NOCLDWAIT))return VR_PROBE_UNAVAILABLE;
+    const char *name=NULL,*query=NULL;
+    switch(kind){
+    case VR_PROBE_DF:
+        if(!path||strnlen(path,4097U)>4096U||!utf8(path,strlen(path)))return VR_PROBE_UNAVAILABLE;
+        name="df";break;
+    case VR_PROBE_NVIDIA_GPU:
+        name="nvidia-smi";query="--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw";break;
+    case VR_PROBE_NVIDIA_PROCESSES:
+        name="nvidia-smi";query="--query-compute-apps=pid,used_memory";break;
+    default:return VR_PROBE_UNAVAILABLE;
+    }
+    char *program=NULL;
+    if(asprintf(&program,"%s/%s",dir,name)<0)return VR_PROBE_UNAVAILABLE;
+    struct stat st;
+    if(lstat(program,&st)||!S_ISREG(st.st_mode)||(st.st_mode&0111)==0){free(program);return VR_PROBE_UNAVAILABLE;}
+    int pipefd[2];
+    if(pipe2(pipefd,O_CLOEXEC)){free(program);return VR_PROBE_UNAVAILABLE;}
+    /* dup actions assume standard descriptors exist; prevent collision. */
+    if(pipefd[0]<3||pipefd[1]<3||!set_pipe_nonblocking(pipefd[0])){
+        close(pipefd[0]);close(pipefd[1]);free(program);return VR_PROBE_UNAVAILABLE;
+    }
+    char *args_df[]={program,"-Pk","--",(char*)path,NULL};
+    char *args_nv[]={program,(char*)query,"--format=csv,noheader,nounits",NULL};
+    char *env[]={"LC_ALL=C",NULL};
+    posix_spawn_file_actions_t actions;posix_spawnattr_t attr;pid_t pid=0;
+    bool actions_ok=false,attr_ok=false;
+    int rc=posix_spawn_file_actions_init(&actions);actions_ok=rc==0;
+    if(!rc)rc=posix_spawn_file_actions_addopen(&actions,STDIN_FILENO,"/dev/null",O_RDONLY,0);
+    if(!rc)rc=posix_spawn_file_actions_adddup2(&actions,pipefd[1],STDOUT_FILENO);
+    if(!rc)rc=posix_spawn_file_actions_addopen(&actions,STDERR_FILENO,"/dev/null",O_WRONLY,0);
+    if(!rc)rc=posix_spawn_file_actions_addclosefrom_np(&actions,3);
+    if(!rc){rc=posix_spawnattr_init(&attr);attr_ok=rc==0;}
+    if(!rc)rc=posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP);
+    if(!rc)rc=posix_spawnattr_setpgroup(&attr,0);
+    int64_t begin=now_ms();
+    if(!rc&&begin<0)rc=EINVAL;
+    if(!rc)rc=posix_spawn(&pid,program,&actions,&attr,kind==VR_PROBE_DF?args_df:args_nv,env);
+    if(attr_ok)posix_spawnattr_destroy(&attr);
+    if(actions_ok)posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[1]);free(program);
+    if(rc){close(pipefd[0]);return VR_PROBE_UNAVAILABLE;}
+    char *bytes=malloc(CAP+1U);size_t used=0;bool eof=false,success=false;
+    vr_resource_probe_result result=VR_PROBE_UNAVAILABLE;
+    if(!bytes)goto done;
+    for(;;){
+        if(stopped(cancelled)){result=VR_PROBE_CANCELLED;break;}
+        int64_t now=now_ms();
+        if(now<0||now-begin>=DEADLINE_MS){result=VR_PROBE_TIMEOUT;break;}
+        if(!eof){
+            ssize_t n=read(pipefd[0],bytes+used,CAP+1U-used);
+            if(n>0){
+                used+=(size_t)n;
+                if(used>CAP){result=VR_PROBE_TOO_LARGE;break;}
+                continue;
+            }
+            if(!n)eof=true;
+            else if(errno==EINTR)continue;
+            else if(errno!=EAGAIN&&errno!=EWOULDBLOCK)break;
+        }
+        if(eof&&leader_exited(pid,&success)){
+            if(success){result=utf8(bytes,used)?VR_PROBE_OK:VR_PROBE_BAD_UTF8;}
+            break;
+        }
+        int delay=(int)(DEADLINE_MS-(now-begin));if(delay>20)delay=20;
+        struct pollfd pfd={pipefd[0],POLLIN,0};
+        int polled=poll(eof?NULL:&pfd,eof?0U:1U,delay);
+        if(polled<0&&errno!=EINTR)break;
+    }
+done:
+    close(pipefd[0]);reap_group(pid);
+    if(result==VR_PROBE_OK){bytes[used]=0;*output=bytes;*length=used;}
+    else free(bytes);
+    return result;
+}
+
+
+static bool contains_ascii(const unsigned char *bytes,size_t length,const char *needle){
+    size_t n=strlen(needle);if(n>length)return false;
+    for(size_t i=0;i<=length-n;++i){
+        size_t j=0;
+        for(;j<n;++j){
+            unsigned char c=bytes[i+j];
+            if(c>='A'&&c<='Z')c=(unsigned char)(c+'a'-'A');
+            if(c!=(unsigned char)needle[j])break;
+        }
+        if(j==n)return true;
+    }
+    return false;
+}
+const char *vr_resource_probe_role(const unsigned char *bytes,size_t length){
+    /* All needles ASCII: invalid UTF-8 bytes cannot form an ASCII match.
+     * Rust from_utf8_lossy replaces only invalid sequences; valid ASCII
+     * bytes and embedded NUL separators remain unchanged. */
+    if(!bytes||length>64U*1024U)return "GPU 计算进程";
+    if(contains_ascii(bytes,length,"cuda_asr"))return "CUDA ASR";
+    if(contains_ascii(bytes,length,"separate")||contains_ascii(bytes,length,"demucs"))return "Demucs";
+    if(contains_ascii(bytes,length,"resident")||contains_ascii(bytes,length,"moss")||contains_ascii(bytes,length,"voxcpm"))return "TTS / 常驻进程";
+    return "GPU 计算进程";
+}

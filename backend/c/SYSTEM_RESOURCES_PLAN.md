@@ -101,3 +101,50 @@ tests pass. Build target `vr_system_resource_local_test` only.
    tolerance explicitly scoped. Verify WebSocket sharing/realtime path
    separately. Route remains not_started until all enabled fields have
    genuine implementation; no fabricated placeholder DTO or route exposure.
+
+## Second stage: bounded synthetic command adapter and role projection
+
+`system_resource_probe.c` is a separate dormant test-only adapter for the
+original finite `host_command` call sites, not Intel PMU streaming:
+
+- Exact original argv: `df -Pk -- path`, NVIDIA device query for index,
+  name, total/used/free memory, GPU utilization, temperature and power,
+  and NVIDIA compute query for pid/used memory; no shell or arbitrary command.
+- Requires explicit /tmp synthetic fixture directory, exact private mount
+  namespace ID and marker, regular executable; no PATH resolution or host
+  binary. Test harness bind-mounts fake binaries inside private user/mount/
+  PID namespace, checks both namespace IDs differ from host. It supplies
+  only synthetic arguments and scenario files. No actual GPU, df, or
+  process command line measurement.
+- `posix_spawn` fixed argv, LC_ALL=C, no inherited application environment,
+  stdin/stderr /dev/null, closefrom>=3, own process group. Only default
+  SIGCHLD ownership accepted. Nonblocking stdout, 2s monotonic deadline,
+  hard 128KiB cap before accumulating more, UTF-8 validation, empty output
+  valid, null output on nonzero/timeout/cancel. Poll observes cancellation
+  every <=20ms between reads. Leader retained waitable via WNOWAIT until
+  group killed and leader reaped, including output EOF before exit and
+  leader exit before descendant closes inherited pipe. No stderr or command
+  log. Future production integration must explicitly review trusted
+  executable resolution, inherited environment needs, signal ownership,
+  child escaping its group, kernel uninterruptible I/O and process
+  lifetime; test fixture admission is not a live command trust policy.
+- Separate role-only classification mirrors original precedence (CUDA ASR,
+  Demucs, TTS/resident, generic) with ASCII case-insensitive search over
+  synthetic byte strings, embedded NUL and invalid UTF-8. >64KiB falls back
+  generic. Returns static role string only, never full cmdline. No system
+  process reader. Original actual NVIDIA CSV row/process parsing and 10s
+  cache remain to migrate. Intel second-object streaming subprocess remains
+  a separate stage (do not treat a one-shot command as equivalent).
+
+`system_resource_probe_differential.py` compiles the original Rust
+`host_command` and role expression with full Tokio from a locally
+compatible existing rlib, then compares exact synthetic stdout digest/
+length or failure on 12 argv/capture cases, 12 synthetic role inputs,
+including UTF-8, NUL, exact cap, over cap, nonzero, empty and timeout.
+C-only stronger safety cases verify cancellation, descendant with inherited
+stdout timeout, descendant with stdout closed on leader success killed,
+no inherited sentinel environment or descriptor 199, marker/namespace
+rejection before spawn. PID namespace lets harness inspect just synthetic
+child stat and reap adopted zombies. ASan/UBSan/leak tests passed. No
+absolute host GPU command, user cmdline, DB, production config, HTTP/WS,
+or route changes; executable not linked into server.
