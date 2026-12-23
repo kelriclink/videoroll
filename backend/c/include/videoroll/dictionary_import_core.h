@@ -1,0 +1,14 @@
+#ifndef VIDEOROLL_DICTIONARY_IMPORT_CORE_H
+#define VIDEOROLL_DICTIONARY_IMPORT_CORE_H
+#include "videoroll/error.h"
+#include <stdbool.h>
+
+#define VR_DICTIONARY_CORE_FILE_MAX (2U*1024U*1024U)
+#define VR_DICTIONARY_CORE_DRAFT_MAX 16384U
+/* Inactive bounded pure parser. Only CEDICT/cc-cedict and JSONL/wiktextract.
+ * No file/network/DB, unsupported format fails closed. Returns owned JSON
+ * array of original Draft fields, not a completed import or durable receipt. */
+bool vr_dictionary_import_parse_core(const char *format,const unsigned char *bytes,size_t length,
+                                      const char *source_lang,const char *target_lang,const char *domain,
+                                      char **draft_json,vr_error *error);
+#endif

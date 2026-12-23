@@ -124,6 +124,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/task_asset_delete.c
         src/services/subtitle_jobs.c
         src/services/subtitle_dictionary.c
+        src/services/dictionary_import_core.c
         src/services/subtitle_knowledge.c
         src/services/subtitle_providers.c
         src/services/subtitle_remote_models.c
@@ -227,6 +228,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_db_commit_test tests/db_commit.c)
     target_link_libraries(vr_db_commit_test PRIVATE vr_db vr_app)
     target_compile_options(vr_db_commit_test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_dictionary_import_core_test tests/dictionary_import_core.c)
+    target_link_libraries(vr_dictionary_import_core_test PRIVATE vr_services)
+    target_compile_options(vr_dictionary_import_core_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_storage_new_file_test tests/storage_new_file.c)
     target_link_libraries(vr_storage_new_file_test PRIVATE vr_storage vr_app vr_crypto Threads::Threads)
