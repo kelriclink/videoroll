@@ -1,10 +1,12 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "videoroll/workdir_maintenance.h"
 #include "videoroll/json.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
+#include <sys/syscall.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +30,7 @@ typedef struct {
     const atomic_bool *cancelled;
     struct timespec deadline;
     EVP_MD_CTX *proof_digest; /* NULL on unchanged read-only report */
+    uint64_t proof_mount;
 } scan_result;
 
 static bool append(scan_result *scan, const char *text, size_t length) {
@@ -73,6 +76,32 @@ static bool same_node(const struct stat *a,const struct stat *b) {
            !later(a->st_mtim,b->st_mtim) && !later(b->st_mtim,a->st_mtim) &&
            !later(a->st_ctim,b->st_ctim) && !later(b->st_ctim,a->st_ctim);
 }
+/* Linux openat2 RESOLVE_NO_XDEV also rejects same-device bind mounts.
+ * Refuse proof when kernel/statx mask is unsupported; no weaker fallback. */
+static int proof_open_child(int parent,const char *name,int flags) {
+    const struct open_how how={
+        .flags=(uint64_t)(unsigned int)(flags|O_CLOEXEC|O_NOFOLLOW),
+        .resolve=RESOLVE_BENEATH|RESOLVE_NO_XDEV|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS
+    };
+    return (int)syscall(SYS_openat2,parent,name,&how,sizeof(how));
+}
+static bool proof_mount_id(int fd,uint64_t *mount) {
+    struct statx sx={0};
+    if(statx(fd,"",AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW,STATX_MNT_ID,&sx)!=0||
+       (sx.stx_mask&STATX_MNT_ID)==0)return false;
+    *mount=sx.stx_mnt_id;
+    return true;
+}
+static bool proof_same_mount(int fd,uint64_t mount) {
+    uint64_t actual=0;
+    return proof_mount_id(fd,&actual)&&actual==mount;
+}
+static bool proof_child_stat(int parent,const char *name,uint64_t mount,struct stat *meta) {
+    const int fd=proof_open_child(parent,name,O_PATH);
+    if(fd<0)return false;
+    bool okay=proof_same_mount(fd,mount)&&fstat(fd,meta)==0;
+    close(fd);return okay;
+}
 static bool proof_hash_entry(scan_result *scan,unsigned depth,const char *name,const struct stat *meta) {
     if(!scan->proof_digest)return true;
     const size_t len=strlen(name);
@@ -109,7 +138,8 @@ static bool scan_tree(scan_result *scan, unsigned int depth, int fd,
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
         if (!visit(scan)) { okay = false; break; }
         struct stat meta;
-        if (fstatat(dirfd(directory), entry->d_name, &meta, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (scan->proof_digest ? !proof_child_stat(dirfd(directory),entry->d_name,scan->proof_mount,&meta) :
+            fstatat(dirfd(directory), entry->d_name, &meta, AT_SYMLINK_NOFOLLOW) != 0) {
             okay = false;
             break;
         }
@@ -121,11 +151,11 @@ static bool scan_tree(scan_result *scan, unsigned int depth, int fd,
             const uint64_t bytes = (uint64_t)meta.st_size;
             *size = UINT64_MAX - *size < bytes ? UINT64_MAX : *size + bytes;
         } else if (S_ISDIR(meta.st_mode)) {
-            const int child = openat(dirfd(directory), entry->d_name,
-                                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            const int child = scan->proof_digest ? proof_open_child(dirfd(directory),entry->d_name,O_RDONLY|O_DIRECTORY) :
+                              openat(dirfd(directory), entry->d_name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
             if (child < 0) { okay = false; break; }
             struct stat held;
-            if (fstat(child, &held) != 0 || (scan->proof_digest && !same_node(&held,&meta))) { close(child); okay = false; break; }
+            if (fstat(child, &held) != 0 || (scan->proof_digest && (!same_node(&held,&meta)||!proof_same_mount(child,scan->proof_mount)))) { close(child); okay = false; break; }
             okay = scan_tree(scan, depth + 1U, child, &held, size, latest);
         }
     }
@@ -411,6 +441,8 @@ struct vr_workdir_candidate {
     uint64_t size;
     struct timespec latest;
     unsigned char digest[32];
+    uint64_t mount;
+    char lease_owner[96];
 };
 
 static bool same_inode(const struct stat *a, const struct stat *b) {
@@ -424,9 +456,9 @@ static bool same_fingerprint_stat(const struct stat *a,const struct stat *b) {
     return same_inode(a,b) && same_time(a->st_mtim,b->st_mtim) &&
            same_time(a->st_ctim,b->st_ctim);
 }
-static bool named_inode(int parent,const char *name,const struct stat *expected) {
+static bool named_inode(int parent,const char *name,const struct stat *expected,uint64_t mount) {
     struct stat now;
-    return fstatat(parent,name,&now,AT_SYMLINK_NOFOLLOW)==0 && same_inode(&now,expected);
+    return proof_child_stat(parent,name,mount,&now) && same_inode(&now,expected);
 }
 /* Walk every absolute root component without following any symlink,
  * including trailing slash and nonfinal ancestors. */
@@ -445,21 +477,22 @@ static int proof_open_root(const char *root) {
 }
 static bool candidate_named(const vr_workdir_candidate *c) {
     int root=proof_open_root(c->root);struct stat actual;
-    bool root_matches=root>=0&&fstat(root,&actual)==0&&same_inode(&actual,&c->root_stat);
+    bool root_matches=root>=0&&fstat(root,&actual)==0&&same_inode(&actual,&c->root_stat)&&proof_same_mount(root,c->mount);
     if(root>=0)close(root);
     return root_matches &&
-           named_inode(c->root_fd,c->kind,&c->parent_stat) &&
-           named_inode(c->parent_fd,c->owner,&c->stat);
+           named_inode(c->root_fd,c->kind,&c->parent_stat,c->mount) &&
+           named_inode(c->parent_fd,c->owner,&c->stat,c->mount);
 }
 static bool candidate_scan(const vr_workdir_candidate *c,scan_result *scan,
                            uint64_t *size,struct timespec *latest,unsigned char digest[32]) {
     struct stat before,after;
     /* Separate open file description: dup would share directory offsets. */
-    int fd = openat(c->fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    int fd = proof_open_child(c->fd,".",O_RDONLY|O_DIRECTORY);
     if(fd<0)return false;
-    if(fstat(fd,&before)!=0||!same_fingerprint_stat(&before,&c->stat)||
+    if(fstat(fd,&before)!=0||!same_fingerprint_stat(&before,&c->stat)||!proof_same_mount(fd,c->mount)||
        !candidate_named(c)){close(fd);return false;}
     *size=0U;*latest=before.st_mtim;
+    scan->proof_mount=c->mount;
     scan->proof_digest=EVP_MD_CTX_new();
     unsigned int digest_size=0U;bool okay=false;
     if(scan->proof_digest && EVP_DigestInit_ex(scan->proof_digest,EVP_sha256(),NULL)==1){
@@ -484,7 +517,7 @@ void vr_workdir_candidate_free(vr_workdir_candidate *c) {
     if(c->root_fd>=0)close(c->root_fd);
     free(c->root);free(c->owner);free(c);
 }
-bool vr_workdir_candidate_capture(const char *root,const char *relative,
+static bool candidate_capture(const char *root,const char *relative,
                                   const atomic_bool *cancelled,
                                   vr_workdir_candidate **out,vr_error *error) {
     if(out==NULL)return false;
@@ -512,11 +545,11 @@ bool vr_workdir_candidate_capture(const char *root,const char *relative,
     c->root=strdup(root);c->owner=strdup(slash+1);c->kind=kind;
     if(!c->root||!c->owner)goto fail;
     c->root_fd=proof_open_root(c->root);
-    if(c->root_fd<0||fstat(c->root_fd,&c->root_stat)!=0)goto fail;
-    c->parent_fd=openat(c->root_fd,kind,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if(c->parent_fd<0||fstat(c->parent_fd,&c->parent_stat)!=0)goto fail;
-    c->fd=openat(c->parent_fd,c->owner,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if(c->fd<0||fstat(c->fd,&c->stat)!=0||
+    if(c->root_fd<0||fstat(c->root_fd,&c->root_stat)!=0||!proof_mount_id(c->root_fd,&c->mount))goto fail;
+    c->parent_fd=proof_open_child(c->root_fd,kind,O_RDONLY|O_DIRECTORY);
+    if(c->parent_fd<0||fstat(c->parent_fd,&c->parent_stat)!=0||!proof_same_mount(c->parent_fd,c->mount))goto fail;
+    c->fd=proof_open_child(c->parent_fd,c->owner,O_RDONLY|O_DIRECTORY);
+    if(c->fd<0||fstat(c->fd,&c->stat)!=0||!proof_same_mount(c->fd,c->mount)||
        !candidate_scan(c,&scan,&c->size,&c->latest,c->digest))goto fail;
     *out=c;
     return true;
@@ -526,9 +559,9 @@ denied:
     vr_error_set(error,VR_ERROR_CONFLICT,"workdir candidate missing, changed or unsafe; retained");
     return false;
 }
-bool vr_workdir_candidate_recheck(vr_db_pool *database,vr_workdir_cleanup_lease *lease,
+static bool candidate_verify(vr_db_pool *database,vr_workdir_cleanup_lease *lease,
                                   const vr_workdir_candidate *c,const atomic_bool *cancelled,
-                                  vr_error *error) {
+                                  char **report,vr_error *error) {
     scan_result scan={0};
     vr_db_transaction *transaction=NULL;
     vr_db_result *result=NULL;
@@ -537,7 +570,7 @@ bool vr_workdir_candidate_recheck(vr_db_pool *database,vr_workdir_cleanup_lease 
     struct timespec latest={0};
     bool okay=false,reclaimable=false;
     char grace[32];unsigned char digest[32];
-    if(!database||!lease||!c||!begin_candidate_scan(&scan,cancelled)||
+    if(!database||!lease||!c||!memchr(lease->owner,0,sizeof(lease->owner))||strcmp(lease->owner,c->lease_owner)||!begin_candidate_scan(&scan,cancelled)||
        !vr_workdir_cleanup_renew(database,lease,error))goto done;
     if(!candidate_scan(c,&scan,&size,&latest,digest)||size!=c->size||!same_time(latest,c->latest)||memcmp(digest,c->digest,32U)||
        !append(&scan,"[",1U)||!record(&scan,c->kind,c->owner,size,latest)||!append(&scan,"]",1U))goto done;
@@ -557,12 +590,15 @@ bool vr_workdir_candidate_recheck(vr_db_pool *database,vr_workdir_cleanup_lease 
     vr_json_value entry=vr_json_array_get_value(doc,entries,0U);
     vr_json_value flag=vr_json_object_get_value(doc,entry,"reclaimable");
     if(!vr_json_value_is_bool(doc,flag,&reclaimable)||!reclaimable)goto done;
+    char *initial_report=report?strdup(response):NULL;
+    if(report&&!initial_report)goto done;
     vr_db_result_free(result);result=NULL;
     vr_db_transaction_rollback(transaction);transaction=NULL;
     /* Repeat the same fd-based fingerprint after the DB snapshot, and
      * renew only if original ownership remains live. No unlink follows. */
     if(!candidate_scan(c,&scan,&size,&latest,digest)||size!=c->size||!same_time(latest,c->latest)||memcmp(digest,c->digest,32U)||
-       !vr_workdir_cleanup_renew(database,lease,error)||!scan_active(&scan)||!candidate_named(c))goto done;
+       !vr_workdir_cleanup_renew(database,lease,error)||!scan_active(&scan)||!candidate_named(c)){free(initial_report);goto done;}
+    if(report)*report=initial_report;
     okay=true;
 done:
     vr_json_document_free(doc);vr_db_result_free(result);
@@ -570,4 +606,27 @@ done:
     free(scan.json);
     if(!okay&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_CONFLICT,"workdir candidate changed, active or unsafe; retained");
     return okay;
+}
+
+/* Single-candidate initial report and exact stamp are created together; no
+ * untrusted caller can present a path-only visibility entry as a stamp. */
+bool vr_workdir_candidate_begin(vr_db_pool *database,vr_workdir_cleanup_lease *lease,
+                                const char *root,const char *relative,const atomic_bool *cancelled,
+                                vr_workdir_candidate **out,char **report,vr_error *error) {
+    if(!out||!report)return false;
+    *out=NULL;*report=NULL;
+    if(!database||!lease||!lease->held||!lease->owner[0]||!memchr(lease->owner,0,sizeof(lease->owner))||
+       (cancelled&&atomic_load(cancelled))||!vr_workdir_cleanup_renew(database,lease,error))return false;
+    vr_workdir_candidate *c=NULL;
+    if(!candidate_capture(root,relative,cancelled,&c,error))return false;
+    memcpy(c->lease_owner,lease->owner,sizeof(c->lease_owner));
+    if(!candidate_verify(database,lease,c,cancelled,report,error)){
+        vr_workdir_candidate_free(c);return false;
+    }
+    *out=c;return true;
+}
+bool vr_workdir_candidate_recheck(vr_db_pool *database,vr_workdir_cleanup_lease *lease,
+                                  const vr_workdir_candidate *c,const atomic_bool *cancelled,
+                                  vr_error *error) {
+    return candidate_verify(database,lease,c,cancelled,NULL,error);
 }

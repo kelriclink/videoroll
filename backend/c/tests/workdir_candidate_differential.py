@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Private temp directories + isolated PG; Rust GET oracle only, no deletion."""
-import os, tempfile, pathlib, subprocess, time, json
+import os, tempfile, pathlib, subprocess, time, json, shutil
 from uuid import uuid4
 import source_recovery_differential as f
 from workdir_maintenance_differential import create_task, job, URL
@@ -26,14 +26,17 @@ def main():
                 req=urllib.request.Request(f"http://127.0.0.1:{rust[2]}"+URL,headers=AUTH)
                 with urllib.request.urlopen(req,timeout=10) as r:
                     rows=json.load(r)["entries"]
-                return next(x for x in rows if x["rel_path"]==str(path.relative_to(root)))["reclaimable"]
+                return next(x for x in rows if x["rel_path"]==str(path.relative_to(root)))
             def prove(path,expect,change=lambda:None,action="go",oracle=True):
                 rel=str(path.relative_to(root))
                 p=subprocess.Popen([str(CORE),str(root),rel],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
                 children.append(p)
                 assert p.stdout.readline().strip()=="200 1",rel
+                initial=json.loads(p.stdout.readline())
+                assert initial["entries"][0]["rel_path"]==rel and initial["entries"][0]["reclaimable"] is True
+                if oracle:assert report(path)==initial["entries"][0],(rel,initial["entries"][0],report(path))
                 change()
-                if oracle:assert report(path)==expect,rel
+                if oracle:assert report(path)["reclaimable"]==expect,rel
                 assert p.poll() is None
                 p.stdin.write(action+"\n");p.stdin.flush()
                 row=p.stdout.readline().strip().split()
@@ -56,7 +59,12 @@ def main():
             idle=create_task();s=job("subtitle",idle,"succeeded");p=folder("subtitle",s)
             prove(p,False,lambda:f.sql(f"UPDATE subtitle_jobs SET status='running' WHERE id='{s}'"))
             p=folder("render",job("render",None,"failed"));prove(p,True)
+            initially_active=create_task();p=folder("youtube",initially_active);job("subtitle",initially_active,"queued")
+            proc=subprocess.run([str(CORE),str(root),str(p.relative_to(root))],env=env,text=True,capture_output=True,timeout=10,check=True)
+            assert proc.stdout.strip()=="200 0" and not report(p)["reclaimable"]
+            print("PASS initial active row cannot produce identity stamp",flush=True)
             p=folder("render","old-cancel");prove(p,False,action="cancel",oracle=False)
+            p=folder("render","different-valid-lease");prove(p,False,action="reacquire",oracle=False)
             p=folder("render","old-size");prove(p,False,lambda:(p/"data").write_bytes(b"longer"),oracle=False)
             p=folder("render","old-mtime");prove(p,False,lambda:os.utime(p/"data",ns=(old+17,old+17)),oracle=False)
             p=folder("render","old-inode")
@@ -91,6 +99,64 @@ def main():
             for badroot in (str(linked),str(linked)+"/",str(ancestor/"work"),str(root)+"/"):
                 proc=subprocess.run([str(CORE),badroot,"render/old-cancel"],env=env,text=True,capture_output=True,timeout=10,check=True)
                 assert proc.stdout.strip()=="200 0",(badroot,proc.stdout)
+            # Symlink leaf is metadata only, never opens target.
+            leaf=folder("render","symlink-leaf");(leaf/"link").symlink_to(outside)
+            os.utime(leaf,ns=(old,old));prove(leaf,True)
+            origin=os.environ.get("VIDEOROLL_ORIGINAL_MOUNT_NS")
+            if origin:
+                assert os.readlink("/proc/self/ns/mnt")!=origin, "must be private mount namespace"
+                # Confirm root mount propagation is not shared.
+                root_mount=next(x for x in pathlib.Path("/proc/self/mountinfo").read_text().splitlines() if x.split()[4]=="/")
+                assert not any(x.startswith("shared:") for x in root_mount.split(" - ")[0].split()[6:])
+                mounted=set()
+                def bind(source,dest):
+                    subprocess.run(["mount","--bind",str(source),str(dest)],check=True,capture_output=True)
+                    mounted.add(dest)
+                def unbind(dest):
+                    if dest in mounted:
+                        subprocess.run(["umount",str(dest)],check=True,capture_output=True)
+                        mounted.remove(dest)
+                def reject_initial(path):
+                    proc=subprocess.run([str(CORE),str(root),str(path.relative_to(root))],env=env,text=True,capture_output=True,timeout=10,check=True)
+                    assert proc.stdout.strip()=="200 0",(path,proc.stdout)
+                mount_point=folder("render","same-inode-bind")
+                try:
+                    bind(mount_point,mount_point)
+                    reject_initial(mount_point)
+                finally: unbind(mount_point)
+                nested=folder("render","nested-bind")
+                sub=nested/"sub";sub.mkdir();(sub/"child").write_bytes(b"nested")
+                os.utime(sub,ns=(old,old));os.utime(nested,ns=(old,old))
+                try:
+                    bind(sub,sub)
+                    reject_initial(nested)
+                finally: unbind(sub)
+                dest=folder("render","file-bind")
+                try:
+                    bind(dest/"data",dest/"data")
+                    reject_initial(dest)
+                finally:unbind(dest/"data")
+                p=folder("render","candidate-mounted-after-report")
+                try:prove(p,False,lambda:bind(p,p),oracle=False)
+                finally:unbind(p)
+                p=folder("render","root-mounted-after-report")
+                try:prove(p,False,lambda:bind(root,root),oracle=False)
+                finally:unbind(root)
+                p=folder("render","parent-mounted-after-report")
+                try:prove(p,False,lambda:bind(root/"render",root/"render"),oracle=False)
+                finally:unbind(root/"render")
+                p=folder("render","nested-mounted-after-report")
+                sub=p/"sub";sub.mkdir();(sub/"child").write_bytes(b"nested");os.utime(sub/"child",ns=(old,old));os.utime(sub,ns=(old,old));os.utime(p,ns=(old,old))
+                try:prove(p,False,lambda:bind(sub,sub),oracle=False)
+                finally:unbind(sub)
+                print("PASS 7 actual same-device same-inode bind mounts rejected before/after stamp in private mount namespace",flush=True)
+            else:
+                print("SKIP private mount namespace cases (set VIDEOROLL_ORIGINAL_MOUNT_NS and unshare --mount --propagation private)",flush=True)
+            if shutil.which("strace"):
+                for syscall in ("openat2","statx"):
+                    proc=subprocess.run(["strace","-qq","-e",f"trace={syscall}","-e",f"inject={syscall}:error=ENOSYS",str(CORE),str(root),"render/old-cancel"],env=env,text=True,capture_output=True,timeout=10,check=True)
+                    assert proc.stdout.strip()=="200 0" and "ENOSYS" in proc.stderr,(syscall,proc.stdout,proc.stderr)
+                print("PASS actual syscall ENOSYS injection fails closed without fallback",flush=True)
             assert (outside/"data").read_bytes()==b"canary"
             print("PASS 10 invalid/symlink paths; outside canary unchanged; no deletion",flush=True)
     finally:
