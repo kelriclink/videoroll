@@ -14,9 +14,16 @@ int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_
                                       const char *task_id, char **response,
                                       vr_error *error);
 
-/* Validate a completed download's own info.json when present. Missing/truncated
- * metadata remains recoverable; never accept a valid document for another ID. */
-bool vr_youtube_recovery_validate_sidecar(const char *storage_root, const char *media_key,
-                                         const char *url, vr_error *error);
+/* Prepare optional downloaded metadata without starting a media transfer.
+ * The caller holds a native lease and commits the prepared receipt under the
+ * same raw-asset/proof transaction. NULL info means optional metadata absent. */
+typedef struct vr_youtube_downloaded_info vr_youtube_downloaded_info;
+bool vr_youtube_downloaded_info_prepare(vr_db_pool *database,const vr_config *config,
+                                        const char *media_key,const char *url,
+                                        vr_youtube_downloaded_info **info,vr_error *error);
+bool vr_youtube_downloaded_info_persist(vr_db_transaction *tx,const char *storage_root,
+                                        const char *task_id,const char *url,
+                                        const vr_youtube_downloaded_info *info,vr_error *error);
+void vr_youtube_downloaded_info_free(vr_youtube_downloaded_info *info);
 
 #endif

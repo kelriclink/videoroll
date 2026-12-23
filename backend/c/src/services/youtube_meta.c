@@ -381,47 +381,294 @@ done:
     return succeeded;
 }
 
-bool vr_youtube_recovery_validate_sidecar(const char *storage_root, const char *media_key,
-                                         const char *url, vr_error *error) {
-    char sidecar[VR_STORAGE_KEY_LIMIT + 1U], expected[12];
-    char *data = NULL;
-    size_t length = 0U;
-    vr_json_document *metadata = NULL, *view = NULL;
-    bool okay = false;
-    if (!vr_storage_key_valid(media_key,strlen(media_key)) ||
-        !vr_youtube_video_id_from_url(url,expected,error)) return false;
-    const char *dot = strrchr(media_key,'.'), *slash = strrchr(media_key,'/');
-    if (dot == NULL || slash == NULL || dot < slash ||
-        (size_t)(dot-media_key)+strlen(".info.json")>=sizeof(sidecar)) {
-        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid downloaded metadata path"); return false;
-    }
-    (void)snprintf(sidecar,sizeof(sidecar),"%.*s.info.json",(int)(dot-media_key),media_key);
-    if (!vr_storage_read_file(storage_root,sidecar,VR_YOUTUBE_METADATA_LIMIT,&data,&length,error)) {
-        if (error->code==VR_ERROR_NOT_FOUND) { vr_error_clear(error); return true; }
-        if (error->code==VR_ERROR_INVALID_ARGUMENT)
-            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"downloaded YouTube metadata invalid");
+/* serde_json's object semantics keep the last duplicate key. Canonicalize
+ * the parsed value for validation/view while hashing the original file bytes. */
+static bool metadata_normalize_document(vr_json_document **doc,vr_error *error) {
+    char *canonical=NULL;
+    size_t length=0U;
+    vr_json_document *normalized=NULL;
+    bool okay=vr_json_write_canonical(*doc,VR_YOUTUBE_METADATA_LIMIT,&canonical,&length,error) &&
+        vr_json_parse(canonical,length,VR_YOUTUBE_METADATA_LIMIT,&normalized,error);
+    free(canonical);
+    if (okay) {
+        vr_json_document_free(*doc);
+        *doc=normalized;
+    } else vr_json_document_free(normalized);
+    return okay;
+}
+
+/* Original downloaded-info receipt: the exact sidecar bytes and the
+ * typed snapshot that will be committed beside the raw media. */
+struct vr_youtube_downloaded_info {
+    char key[VR_STORAGE_KEY_LIMIT+1U];
+    char sha[65];
+    char bytes[32];
+    char video_id[12];
+    char duration[16];
+    bool has_duration;
+    char *title, *description, *webpage_url, *uploader, *upload_date;
+    char *repair;
+    size_t repair_length;
+};
+
+void vr_youtube_downloaded_info_free(vr_youtube_downloaded_info *info) {
+    if (info==NULL) return;
+    free(info->title);
+    free(info->description);
+    free(info->webpage_url);
+    free(info->uploader);
+    free(info->upload_date);
+    free(info->repair);
+    free(info);
+}
+
+static bool downloaded_string(const char *value,size_t length,char **output,vr_error *error) {
+    if (memchr(value,'\0',length)!=NULL) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"downloaded YouTube metadata contains NUL");
         return false;
     }
+    *output=strndup(value,length);
+    if (*output==NULL) {
+        vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to copy downloaded metadata field");
+        return false;
+    }
+    return true;
+}
+
+/* Rust trim().chars().take(limit); a blank uploader uses channel, while
+ * a present but blank channel/upload_date is stored as an empty string. */
+static bool downloaded_trimmed(const vr_json_document *doc,const char *field,size_t limit,
+                               bool omit_blank,char **output,vr_error *error) {
+    const char *raw,*trimmed;
+    size_t length,trim_length,characters,prefix;
+    *output=NULL;
+    if (!vr_json_object_string(doc,field,&raw,&length)) return true;
+    if (!trim_title(raw,length,&trimmed,&trim_length,&characters) ||
+        !utf8_prefix(trimmed,trim_length,limit,&prefix)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid downloaded YouTube metadata text");
+        return false;
+    }
+    if (omit_blank && characters==0U) return true;
+    return downloaded_string(trimmed,prefix,output,error);
+}
+
+static bool downloaded_info_from_bytes(const char *key,const char *data,size_t length,
+                                       const char *url,const char *expected,
+                                       vr_youtube_downloaded_info **output,vr_error *error) {
+    vr_json_document *metadata=NULL,*view=NULL;
+    vr_youtube_downloaded_info *info=NULL;
+    bool okay=false;
+    *output=NULL;
     if (length==0U || !vr_json_parse(data,length,VR_YOUTUBE_METADATA_LIMIT,&metadata,error)) {
-        /* Matches Rust's missing/corrupt sidecar admission. Metadata-only
-         * repair/persistence is a separate migration, not a second transfer. */
+        /* A missing or truncated file is recoverable; valid JSON for a
+         * different video is not. */
         if (length==0U || error->code==VR_ERROR_INVALID_ARGUMENT) {
-            vr_error_clear(error); okay=true;
+            vr_error_clear(error);
+            okay=true;
         }
         goto done;
     }
-    const char *id = NULL;
+    if (!metadata_normalize_document(&metadata,error)) goto done;
+    const char *id=NULL;
     size_t id_length=0U;
     if (!vr_json_object_string(metadata,"id",&id,&id_length) ||
         id_length!=11U || memcmp(id,expected,11U)!=0) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"downloaded YouTube metadata ID mismatch");
         goto done;
     }
-    okay=metadata_view(metadata,url,&view,error);
+    if (!metadata_view(metadata,url,&view,error)) goto done;
+    info=calloc(1,sizeof(*info));
+    if (info==NULL) {
+        vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to allocate downloaded metadata");
+        goto done;
+    }
+    (void)snprintf(info->key,sizeof(info->key),"%s",key);
+    (void)snprintf(info->video_id,sizeof(info->video_id),"%s",expected);
+    const char *title=NULL,*page=NULL,*description="";
+    size_t title_length,page_length,description_length=0U;
+    uint64_t duration=0U;
+    (void)vr_json_object_string(metadata,"description",&description,&description_length);
+    if (!vr_json_object_string(view,"title",&title,&title_length) ||
+        !vr_json_object_string(view,"webpage_url",&page,&page_length)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"downloaded metadata view incomplete"); goto done;
+    }
+    if (!downloaded_string(title,title_length,&info->title,error) ||
+        !downloaded_string(description,description_length,&info->description,error) ||
+        !downloaded_string(page,page_length,&info->webpage_url,error) ||
+        !downloaded_trimmed(metadata,"uploader",256U,true,&info->uploader,error) ||
+        (info->uploader==NULL && !downloaded_trimmed(metadata,"channel",256U,false,&info->uploader,error)) ||
+        !downloaded_trimmed(metadata,"upload_date",32U,false,&info->upload_date,error)) goto done;
+    info->has_duration=vr_json_object_u64(view,"duration",&duration) && duration<=INT32_MAX;
+    if (info->has_duration) (void)snprintf(info->duration,sizeof(info->duration),"%" PRIu64,duration);
+    unsigned char digest[32];
+    if (!vr_crypto_sha256((const unsigned char *)data,length,digest)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to hash downloaded metadata"); goto done;
+    }
+    bytes_to_hex(digest,sizeof(digest),info->sha);
+    vr_crypto_clear(digest,sizeof(digest));
+    (void)snprintf(info->bytes,sizeof(info->bytes),"%zu",length);
+    *output=info;
+    info=NULL;
+    okay=true;
 done:
-    free(data);
+    vr_youtube_downloaded_info_free(info);
     vr_json_document_free(metadata);
     vr_json_document_free(view);
+    return okay;
+}
+
+static bool read_downloaded_info(const char *root,const char *key,const char *url,
+                                 const char *expected,vr_youtube_downloaded_info **info,
+                                 vr_error *error) {
+    char *data=NULL;
+    size_t length=0U;
+    *info=NULL;
+    if (!vr_storage_read_file(root,key,VR_YOUTUBE_METADATA_LIMIT,&data,&length,error)) {
+        if (error->code==VR_ERROR_NOT_FOUND) {
+            vr_error_clear(error); return true;
+        }
+        if (error->code==VR_ERROR_INVALID_ARGUMENT)
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"downloaded YouTube metadata invalid");
+        return false;
+    }
+    bool okay=downloaded_info_from_bytes(key,data,length,url,expected,info,error);
+    free(data);
+    return okay;
+}
+
+bool vr_youtube_downloaded_info_prepare(vr_db_pool *database,const vr_config *config,
+                                        const char *media_key,const char *url,
+                                        vr_youtube_downloaded_info **info,vr_error *error) {
+    char sidecar[VR_STORAGE_KEY_LIMIT+1U],expected[12];
+    char *fetched=NULL,*serialized=NULL;
+    size_t fetched_length=0U,serialized_length=0U;
+    vr_json_document *fetched_doc=NULL;
+    vr_youtube_downloaded_info *validation=NULL;
+    bool okay=false;
+    if (info==NULL || config==NULL || media_key==NULL) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid downloaded metadata arguments"); return false;
+    }
+    *info=NULL;
+    if (!vr_storage_key_valid(media_key,strlen(media_key)) ||
+        !vr_youtube_video_id_from_url(url,expected,error)) return false;
+    const char *dot=strrchr(media_key,'.'),*slash=strrchr(media_key,'/');
+    if (dot==NULL || slash==NULL || dot<slash ||
+        (size_t)(dot-media_key)+strlen(".info.json")>=sizeof(sidecar)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid downloaded metadata path"); return false;
+    }
+    (void)snprintf(sidecar,sizeof(sidecar),"%.*s.info.json",(int)(dot-media_key),media_key);
+    if (!read_downloaded_info(config->storage_root,sidecar,url,expected,info,error)) return false;
+    if (*info!=NULL) return true;
+
+    /* The existing extractor uses --skip-download --dump-single-json, so a
+     * failed optional lookup never transfers media or destroys a prior record. */
+    if (!vr_youtube_extract_metadata_json(database,config,url,&fetched,&fetched_length,error) ||
+        !downloaded_info_from_bytes(sidecar,fetched,fetched_length,url,expected,&validation,error) ||
+        validation==NULL) {
+        if (error->code==VR_ERROR_INTERNAL || error->code==VR_ERROR_OUT_OF_MEMORY ||
+            error->code==VR_ERROR_INVALID_CONFIGURATION) goto done;
+        vr_error_clear(error); okay=true; goto done;
+    }
+    if (!vr_json_parse(fetched,fetched_length,VR_YOUTUBE_METADATA_LIMIT,&fetched_doc,error) ||
+        !vr_json_write_canonical(fetched_doc,VR_YOUTUBE_METADATA_LIMIT,&serialized,&serialized_length,error) ||
+        !downloaded_info_from_bytes(sidecar,serialized,serialized_length,url,expected,info,error))
+        goto done;
+    if (*info==NULL) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"recovered YouTube metadata failed read-back validation"); goto done;
+    }
+    /* Delay the atomic staged sidecar repair until the caller owns the final
+     * proof/asset/GC transaction. No metadata record is written for wrong raw
+     * bytes or a lost lease. */
+    (*info)->repair=serialized;
+    (*info)->repair_length=serialized_length;
+    serialized=NULL;
+    okay=true;
+done:
+    free(fetched);
+    free(serialized);
+    vr_json_document_free(fetched_doc);
+    vr_youtube_downloaded_info_free(validation);
+    if (!okay) { vr_youtube_downloaded_info_free(*info); *info=NULL; }
+    return okay;
+}
+
+static bool downloaded_info_command(vr_db_transaction *tx,const char *sql,int count,
+                                     const char *const params[],vr_error *error) {
+    vr_db_result *row=NULL;
+    bool okay=vr_db_transaction_query(tx,sql,count,params,&row,error);
+    vr_db_result_free(row);
+    return okay;
+}
+
+static bool downloaded_info_object(vr_db_transaction *tx,const vr_youtube_downloaded_info *info,
+                                   vr_error *error) {
+    vr_db_result *row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT state,checksum_sha256,size_bytes::text FROM storage_objects"
+        " WHERE storage_key=$1 FOR UPDATE",1,(const char *const[]){info->key},&row,error)) return false;
+    bool okay=vr_db_result_rows(row)==0U;
+    if (!okay && vr_db_result_rows(row)==1U) {
+        const char *state=vr_db_result_value(row,0,0,NULL);
+        const char *sha=vr_db_result_value(row,0,1,NULL);
+        const char *bytes=vr_db_result_value(row,0,2,NULL);
+        okay=state!=NULL && strcmp(state,"live")==0 && sha!=NULL &&
+             strcasecmp(sha,info->sha)==0 && bytes!=NULL && strcmp(bytes,info->bytes)==0;
+    }
+    vr_db_result_free(row);
+    if (!okay) vr_error_set(error,VR_ERROR_CONFLICT,"downloaded metadata storage object changed or deleting");
+    return okay;
+}
+
+bool vr_youtube_downloaded_info_persist(vr_db_transaction *tx,const char *storage_root,
+                                        const char *task_id,const char *url,
+                                        const vr_youtube_downloaded_info *info,vr_error *error) {
+    if (info==NULL) return true;
+    vr_youtube_downloaded_info *current=NULL;
+    vr_db_result *row=NULL;
+    bool okay=false;
+    if (!downloaded_info_object(tx,info,error) ||
+        !read_downloaded_info(storage_root,info->key,url,info->video_id,&current,error)) goto done;
+    if (current==NULL && info->repair!=NULL) {
+        if (!vr_storage_write_atomic(storage_root,info->key,info->repair,info->repair_length,error) ||
+            !read_downloaded_info(storage_root,info->key,url,info->video_id,&current,error)) goto done;
+    }
+    if (current==NULL || strcmp(current->sha,info->sha)!=0 || strcmp(current->bytes,info->bytes)!=0) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"downloaded metadata checkpoint changed"); goto done;
+    }
+    /* Rust persists the full description, not the truncated API view. Use the
+     * prepared sidecar's exact key, size and digest for the task's reference. */
+    if (!downloaded_info_command(tx,
+        "INSERT INTO youtube_video_meta(task_id,source_id,title,description,webpage_url,uploader,upload_date,duration)"
+        " VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8::integer) ON CONFLICT(task_id) DO UPDATE SET"
+        " source_id=EXCLUDED.source_id,title=EXCLUDED.title,description=EXCLUDED.description,"
+        " webpage_url=EXCLUDED.webpage_url,uploader=EXCLUDED.uploader,upload_date=EXCLUDED.upload_date,"
+        " duration=EXCLUDED.duration,updated_at=now()",
+        8,(const char *const[]){task_id,info->video_id,info->title,info->description,info->webpage_url,
+                              info->uploader,info->upload_date,info->has_duration?info->duration:NULL},error) ||
+        !downloaded_info_command(tx,
+        "INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
+        " VALUES($1,$2,$3::bigint,'live',now()+interval '2 days') ON CONFLICT(storage_key) DO NOTHING",
+        3,(const char *const[]){info->key,info->sha,info->bytes},error) ||
+        !downloaded_info_object(tx,info,error) ||
+        !downloaded_info_command(tx,
+        "INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role)"
+        " VALUES($1,'task',$2::uuid,'metadata_json') ON CONFLICT DO NOTHING",
+        2,(const char *const[]){info->key,task_id},error)) goto done;
+    if (!vr_db_transaction_query(tx,
+        "SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='metadata_json'::asset_kind"
+        " AND storage_key=$2 AND (sha256 IS NULL OR lower(sha256)<>lower($3) OR size_bytes IS DISTINCT FROM $4::bigint))",
+        4,(const char *const[]){task_id,info->key,info->sha,info->bytes},&row,error)) goto done;
+    const char *conflict=vr_db_result_value(row,0,0,NULL);
+    if (conflict==NULL || strcmp(conflict,"f")!=0) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"downloaded metadata asset receipt differs"); goto done;
+    }
+    okay=downloaded_info_command(tx,
+        "INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes)"
+        " SELECT gen_random_uuid(),$1::uuid,'metadata_json'::asset_kind,$2,$3,$4::bigint WHERE NOT EXISTS("
+        " SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='metadata_json'::asset_kind AND storage_key=$2)",
+        4,(const char *const[]){task_id,info->key,info->sha,info->bytes},error);
+done:
+    vr_db_result_free(row);
+    vr_youtube_downloaded_info_free(current);
     return okay;
 }
 
@@ -789,8 +1036,7 @@ int vr_task_youtube_metadata(vr_db_pool *database, const char *storage_root,
     }
     const char *fallback_url = vr_db_result_value(task, 0U, 1U, NULL);
     if (fallback_url == NULL) fallback_url = "";
-    vr_db_result_free(task);
-    task = NULL;
+    /* libpq owns fallback_url until the task result is freed at done. */
     if (!vr_db_query_params(database, asset_sql, 1,
             (const char *const[]){task_id}, &asset, error)) goto done;
     if (vr_db_result_rows(asset) == 0U) {
@@ -810,76 +1056,9 @@ int vr_task_youtube_metadata(vr_db_pool *database, const char *storage_root,
         status = 400;
         goto done;
     }
-    const char *raw_title = NULL, *title = NULL;
-    size_t raw_title_length = 0U, title_length = 0U, title_characters = 0U;
-    if (!vr_json_object_string(metadata, "title", &raw_title, &raw_title_length) ||
-        !trim_title(raw_title, raw_title_length, &title, &title_length, &title_characters) ||
-        title_characters == 0U || title_characters > 1000U) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                     "YouTube metadata title missing or too long");
-        status = 400;
-        goto done;
-    }
-    vr_json_value webpage_value = vr_json_object_get_value(
-        metadata, vr_json_root_value(metadata), "webpage_url");
-    const char *webpage_url = fallback_url;
-    size_t webpage_length = strlen(fallback_url);
-    const char *metadata_url = NULL;
-    size_t metadata_url_length = 0U;
-    if (webpage_value != NULL &&
-        vr_json_value_is_string(metadata, webpage_value, &metadata_url, &metadata_url_length) &&
-        metadata_url_length != 0U) {
-        webpage_url = metadata_url;
-        webpage_length = metadata_url_length;
-    }
-    if (memchr(webpage_url, '\0', webpage_length) != NULL) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid URL");
-        status = 400;
-        goto done;
-    }
-    char *url_copy = strndup(webpage_url, webpage_length);
-    if (url_copy == NULL) {
-        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy YouTube metadata URL");
-        goto done;
-    }
-    bool valid_url = allowed_youtube_url(url_copy, error);
-    free(url_copy);
-    if (!valid_url) {
-        status = error_status(error);
-        goto done;
-    }
-    if (!vr_json_parse("{}", 2U, 2U * 1024U * 1024U, &output, error) ||
-        !vr_json_object_set_string(output, "title", title, title_length, error)) goto done;
-    vr_json_value description_value = vr_json_object_get_value(
-        metadata, vr_json_root_value(metadata), "description");
-    const char *description = "";
-    size_t description_length = 0U;
-    const char *metadata_description;
-    size_t metadata_description_length;
-    if (description_value != NULL &&
-        vr_json_value_is_string(metadata, description_value,
-                                &metadata_description, &metadata_description_length)) {
-        description = metadata_description;
-        description_length = metadata_description_length;
-    }
-    size_t description_prefix = 0U;
-    if (!utf8_prefix(description, description_length, VR_YOUTUBE_DESCRIPTION_LIMIT,
-                     &description_prefix) ||
-        !vr_json_object_set_string(output, "description", description,
-                                   description_prefix, error) ||
-        !vr_json_object_set_string(output, "webpage_url", webpage_url,
-                                   webpage_length, error) ||
-        !set_optional_string(output, metadata, "uploader", error) ||
-        !set_optional_string(output, metadata, "upload_date", error)) goto done;
-    vr_json_value duration_value = vr_json_object_get_value(
-        metadata, vr_json_root_value(metadata), "duration");
-    double duration = 0.0;
-    if (duration_value != NULL && vr_json_value_number(metadata, duration_value, &duration) &&
-        isfinite(duration) && duration >= 0.0) {
-        uint64_t seconds = duration >= (double)UINT64_MAX
-            ? UINT64_MAX : (uint64_t)duration;
-        if (!vr_json_object_set_u64(output, "duration", seconds, error)) goto done;
-    } else if (!vr_json_object_set_null(output, "duration", error)) {
+    if (!metadata_normalize_document(&metadata,error) ||
+        !metadata_view(metadata,fallback_url,&output,error)) {
+        status=error_status(error);
         goto done;
     }
     size_t response_length = 0U;

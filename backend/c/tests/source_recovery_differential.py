@@ -687,29 +687,34 @@ def actual_transfer_test(root,db,port,sample,wrong,sha):
     print("PASS in-flight transfer pause, lease loss, no-overwrite historical race and GC fence",flush=True)
 
 
-try:
-    db=initialize()
-    with tempfile.TemporaryDirectory(prefix="videoroll-source-recovery-") as tmp:
-        root=Path(tmp)
-        instances=[]
-        try:
-            for binary in (RUST,C):
-                instances.append(start(binary,root,db))
-            fixtures=[root/"good.mp4",root/"wrong.mp4"]
-            for file,color in zip(fixtures,("blue","red")):
-                subprocess.run(["ffmpeg","-hide_banner","-nostdin","-loglevel","error","-f","lavfi","-i",
-                    f"color=c={color}:s=160x90:r=10","-t","1","-c:v","libx264","-threads","1",
-                    "-pix_fmt","yuv420p","-y",str(file)],check=True)
-            sha=hashlib.sha256(fixtures[0].read_bytes()).hexdigest()
-            admitted=compare(instances[1][2],instances[0][2],root,sha,fixtures[0].stat().st_size)
-            worker_test(root,db,admitted,*fixtures,sha)
-            c_checkpoint_test(root,db,instances[1][2],*fixtures,sha,admitted[0])
-            worker_settlement_test(root,db,instances[1][2],*fixtures,sha)
-            actual_transfer_test(root,db,instances[1][2],*fixtures,sha)
-        finally:
-            for instance in reversed(instances):
-                stop(instance)
-    print("PASS isolated C admission / Rust recovery differential")
-finally:
-    if created:
-        subprocess.run(["docker","rm","-f","-v",CONTAINER],check=True,stdout=subprocess.DEVNULL)
+def main():
+    try:
+        db=initialize()
+        with tempfile.TemporaryDirectory(prefix="videoroll-source-recovery-") as tmp:
+            root=Path(tmp)
+            instances=[]
+            try:
+                for binary in (RUST,C):
+                    instances.append(start(binary,root,db))
+                fixtures=[root/"good.mp4",root/"wrong.mp4"]
+                for file,color in zip(fixtures,("blue","red")):
+                    subprocess.run(["ffmpeg","-hide_banner","-nostdin","-loglevel","error","-f","lavfi","-i",
+                        f"color=c={color}:s=160x90:r=10","-t","1","-c:v","libx264","-threads","1",
+                        "-pix_fmt","yuv420p","-y",str(file)],check=True)
+                sha=hashlib.sha256(fixtures[0].read_bytes()).hexdigest()
+                admitted=compare(instances[1][2],instances[0][2],root,sha,fixtures[0].stat().st_size)
+                worker_test(root,db,admitted,*fixtures,sha)
+                c_checkpoint_test(root,db,instances[1][2],*fixtures,sha,admitted[0])
+                worker_settlement_test(root,db,instances[1][2],*fixtures,sha)
+                actual_transfer_test(root,db,instances[1][2],*fixtures,sha)
+            finally:
+                for instance in reversed(instances):
+                    stop(instance)
+        print("PASS isolated C admission / Rust recovery differential")
+    finally:
+        if created:
+            subprocess.run(["docker","rm","-f","-v",CONTAINER],check=True,stdout=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    main()
