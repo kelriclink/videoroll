@@ -33,6 +33,8 @@
 #include <unistd.h>
 
 #define VR_DOWNLOAD_OUTPUT_LINE_LIMIT 8192U
+#define VR_DOWNLOAD_READ_QUANTUM 4096U
+#define VR_DOWNLOAD_FRAME_QUANTUM 8U
 #define VR_YOUTUBE_SOURCES_JSON_LIMIT (2U * 1024U * 1024U)
 #define VR_YOUTUBE_RESOLVER_OUTPUT_LIMIT (1024U * 1024U)
 #define VR_YOUTUBE_RESOLVER_TIMEOUT_SECONDS 45.0
@@ -1324,7 +1326,7 @@ static void download_attempt_line_error(vr_error *error) {
 static bool download_attempt_record_line(
     vr_db_pool *database, const vr_download_job_lease *lease,
     vr_download_progress_reporter *reporter, const char *line, size_t length,
-    vr_download_attempt_progress *state, vr_error *error) {
+    vr_download_attempt_progress *state, bool live, vr_error *error) {
     vr_download_progress progress;
     bool has_progress = false;
     bool finished = false;
@@ -1332,6 +1334,13 @@ static bool download_attempt_record_line(
     if (!vr_download_progress_reporter_feed(reporter, line, length,
             &progress, &has_progress, &finished, error)) return false;
     if (!has_progress) return true;
+    if (!live) {
+        /* Original successful post-exit drain retains only the last frame;
+         * do not make one synchronous DB write per diagnostic burst. */
+        state->last_progress=progress;
+        state->has_last_progress=true;
+        return true;
+    }
     double now = monotonic_seconds();
     if (!state->saw_progress) {
         state->saw_progress = true;
@@ -1506,6 +1515,9 @@ static bool youtube_download_attempt_internal(
     bool force_stop = false;
     char line[VR_DOWNLOAD_OUTPUT_LINE_LIMIT];
     size_t line_length = 0U;
+    char pending_stdout[VR_DOWNLOAD_READ_QUANTUM];
+    char diagnostic_chunk[VR_DOWNLOAD_READ_QUANTUM];
+    size_t pending_start=0U,pending_end=0U;
     double next_heartbeat;
     double next_pause_poll;
     double drain_deadline = 0.0;
@@ -1609,43 +1621,51 @@ static bool youtube_download_attempt_internal(
             descriptors[descriptor_count].revents = 0;
             ++descriptor_count;
         }
-        int poll_status = poll(descriptors, descriptor_count, 500);
+        /* A ready pipe can remain readable indefinitely. One bounded read
+         * per fd and a bounded number of stdout frames per cycle allow pause,
+         * lease heartbeat, waitpid and post-exit drain deadlines to run even
+         * when both producers flood continuously. Keep unconsumed frame bytes
+         * locally and never wait in poll for already-buffered data. */
+        int poll_timeout=stdout_open && pending_start<pending_end?0:500;
+        if (child_done) {
+            double remaining=(drain_deadline-monotonic_seconds())*1000.0;
+            if (remaining<=0.0) break;
+            if (remaining<(double)poll_timeout) poll_timeout=(int)ceil(remaining);
+        }
+        int poll_status = poll(descriptors, descriptor_count, poll_timeout);
         if (poll_status < 0 && errno != EINTR) {
             vr_error_set(error, VR_ERROR_UNAVAILABLE, "yt-dlp output polling failed");
             force_stop = true;
             break;
         }
         for (nfds_t index = 0U; index < descriptor_count; ++index) {
-            if ((descriptors[index].revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
             bool is_stdout = descriptors[index].fd == stdout_pipe[0];
-            for (;;) {
-                char bytes[4096];
-                ssize_t count = read(descriptors[index].fd, bytes, sizeof(bytes));
-                if (count < 0 && errno == EINTR) continue;
-                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-                if (count < 0) {
+            bool buffered=is_stdout && pending_start<pending_end;
+            if (!buffered && (descriptors[index].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) continue;
+            if (!buffered) {
+                char *bytes=is_stdout?pending_stdout:diagnostic_chunk;
+                ssize_t count=read(descriptors[index].fd,bytes,VR_DOWNLOAD_READ_QUANTUM);
+                /* No spin on EINTR or EAGAIN: return to the control cycle. */
+                if (count<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) continue;
+                if (count<0) {
                     if (is_stdout) {
-                        /* Rust's live framed read error is the same fixed
-                         * Unavailable; known post-exit drain stops quietly. */
                         if (!child_done) {
                             download_attempt_line_error(error);
                             force_stop=true;
                         }
                         stdout_open=false;
                         close(stdout_pipe[0]);stdout_pipe[0]=-1;
-                        line_length=0U;
+                        line_length=0U;pending_start=pending_end=0U;
                     } else {
-                        /* Diagnostics are best effort. Never infer a
-                         * download failure from a stderr read error. */
                         stderr_open=false;
                         close(stderr_pipe[0]);stderr_pipe[0]=-1;
                     }
-                    break;
+                    if (force_stop) break;
+                    continue;
                 }
-                if (count == 0) {
+                if (count==0) {
                     if (is_stdout) {
-                        /* A nonterminated final line is emitted on real EOF,
-                         * even while the child has not exited yet. */
+                        /* Only actual EOF completes a nonterminated frame. */
                         if (line_length>0U) {
                             if (!download_attempt_utf8_line(line,line_length)) {
                                 if (!child_done) {
@@ -1653,45 +1673,31 @@ static bool youtube_download_attempt_internal(
                                     force_stop=true;
                                 }
                             } else if (!download_attempt_record_line(database,lease,reporter,
-                                       line,line_length,&progress_state,error)) force_stop=true;
+                                       line,line_length,&progress_state,!child_done,error)) force_stop=true;
                         }
-                        line_length=0U;
-                        stdout_open = false;
-                        close(stdout_pipe[0]);
-                        stdout_pipe[0] = -1;
+                        line_length=0U;pending_start=pending_end=0U;
+                        stdout_open=false;
+                        close(stdout_pipe[0]);stdout_pipe[0]=-1;
                     } else {
-                        stderr_open = false;
-                        close(stderr_pipe[0]);
-                        stderr_pipe[0] = -1;
+                        stderr_open=false;
+                        close(stderr_pipe[0]);stderr_pipe[0]=-1;
                     }
-                    break;
-                }
-                if (!is_stdout) {
-                    download_diagnostic_append(&diagnostic, bytes, (size_t)count);
+                    if (force_stop) break;
                     continue;
                 }
-                for (ssize_t offset = 0; offset < count; ++offset) {
-                    if (bytes[offset] == '\n') {
-                        if (!download_attempt_utf8_line(line,line_length)) {
-                            if (!child_done) {
-                                download_attempt_line_error(error);
-                                force_stop=true;
-                            } else {
-                                stdout_open=false;
-                                close(stdout_pipe[0]);stdout_pipe[0]=-1;
-                                line_length=0U;
-                            }
-                            break;
-                        }
-                        if (!download_attempt_record_line(database, lease, reporter,
-                                line, line_length, &progress_state, error)) {
-                            force_stop = true;
-                            break;
-                        }
-                        line_length = 0U;
-                    } else if (line_length < sizeof(line)) {
-                        line[line_length++] = bytes[offset];
-                    } else {
+                if (!is_stdout) {
+                    download_diagnostic_append(&diagnostic,bytes,(size_t)count);
+                    continue;
+                }
+                pending_start=0U;
+                pending_end=(size_t)count;
+            }
+            unsigned frames=0U;
+            while (pending_start<pending_end && frames<VR_DOWNLOAD_FRAME_QUANTUM) {
+                char byte=pending_stdout[pending_start++];
+                if (byte=='\n') {
+                    ++frames;
+                    if (!download_attempt_utf8_line(line,line_length)) {
                         if (!child_done) {
                             download_attempt_line_error(error);
                             force_stop=true;
@@ -1702,9 +1708,27 @@ static bool youtube_download_attempt_internal(
                         }
                         break;
                     }
+                    if (!download_attempt_record_line(database,lease,reporter,
+                            line,line_length,&progress_state,!child_done,error)) {
+                        force_stop=true;
+                        break;
+                    }
+                    line_length=0U;
+                } else if (line_length<sizeof(line)) {
+                    line[line_length++]=byte;
+                } else {
+                    if (!child_done) {
+                        download_attempt_line_error(error);
+                        force_stop=true;
+                    } else {
+                        stdout_open=false;
+                        close(stdout_pipe[0]);stdout_pipe[0]=-1;
+                        line_length=0U;
+                    }
+                    break;
                 }
-                if (force_stop || !stdout_open) break;
             }
+            if (pending_start==pending_end || !stdout_open) pending_start=pending_end=0U;
             if (force_stop) break;
         }
         if (force_stop) break;
@@ -1731,7 +1755,7 @@ static bool youtube_download_attempt_internal(
             }
             next_heartbeat = now + 30.0;
         }
-        if (progress_state.saw_progress && !progress_state.transfer_finished) {
+        if (!child_done && progress_state.saw_progress && !progress_state.transfer_finished) {
             bool stalled = now - progress_state.last_useful >= 120.0;
             bool slow = false;
             if (progress_state.has_last_progress &&
@@ -1764,7 +1788,11 @@ static bool youtube_download_attempt_internal(
                 if ((!WIFEXITED(child_status) || WEXITSTATUS(child_status)!=0) && stdout_open) {
                     stdout_open=false;
                     close(stdout_pipe[0]);stdout_pipe[0]=-1;
-                    line_length=0U;
+                    line_length=0U;pending_start=pending_end=0U;
+                } else if (WIFEXITED(child_status) && WEXITSTATUS(child_status)==0 && stderr_open) {
+                    /* Successful original waits drain progress only. */
+                    stderr_open=false;
+                    close(stderr_pipe[0]);stderr_pipe[0]=-1;
                 }
             }
             else if (waited < 0 && errno != EINTR) {

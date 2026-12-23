@@ -34,6 +34,9 @@ elif mode=="nul":
     # NUL is legal UTF-8 but not a numeric field terminator. Rust ignores
     # the malformed reported percent, falls back to total-derived 50.
     os.write(1,b"vr2|123|246|NA|NA|NA|80%\x00suffix\n")
+elif mode=="burst":
+    # More complete frames than a C control-cycle budget, same pipe write.
+    os.write(1,b"vr2|0|246|NA|NA|NA|0%\n"*20+line+b"\n")
 elif mode=="eof":
     os.write(1,line)
     os.close(1)
@@ -62,8 +65,8 @@ def main():
         fake=root/"fake.py";fake.write_text(FAKE);fake.chmod(0o700)
         setting("youtube.settings",{"cookies_enabled":False,"parallel_download_enabled":False})
         setting("workflow.youtube_download_concurrency",{"max_concurrent":1})
-        valid_modes={"exact","crlf","split","nul","eof"}
-        for mode in ("exact","crlf","split","nul","eof","over","over-crlf","bad-utf8","bad-eof"):
+        valid_modes={"exact","crlf","split","nul","burst","eof"}
+        for mode in ("exact","crlf","split","nul","burst","eof","over","over-crlf","bad-utf8","bad-eof"):
             results=[]
             for backend in ("rust","c"):
                 setting("workflow.global_pause",{"paused":False})
