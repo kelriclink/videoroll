@@ -144,6 +144,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_context_memory.c
         src/services/subtitle_context_delta.c
         src/services/agent_verification.c
+        src/services/desktop_grants_policy.c
         src/services/subtitle_request.c
         src/services/subtitle_resume.c
         src/services/subtitle_retranslate.c
@@ -253,6 +254,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_subtitle_embedding_vector_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_embedding_vector_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_desktop_grants_policy_driver tests/desktop_grants_policy_driver.c)
+    target_link_libraries(vr_desktop_grants_policy_driver PRIVATE vr_services)
+    target_compile_options(vr_desktop_grants_policy_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_agent_verification_test tests/agent_verification.c)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
