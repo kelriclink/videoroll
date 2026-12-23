@@ -14,9 +14,12 @@ from uuid import uuid4
 import source_recovery_differential as fixture
 
 
-def request(port, path, authenticated=True, raw_response=False):
+def request(port, path, authenticated=True, raw_response=False, method="GET", payload=None):
     headers = {"x-videoroll-v2-internal-token": fixture.TOKEN} if authenticated else {}
-    req = Request(f"http://127.0.0.1:{port}/api/v1{path}", headers=headers)
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    req = Request(f"http://127.0.0.1:{port}/api/v1{path}", headers=headers,
+                  method=method, data=None if payload is None else json.dumps(payload).encode())
     try:
         response = urlopen(req, timeout=20)
     except HTTPError as error:
@@ -185,13 +188,13 @@ def main():
                     rust,c = [request(p[2],path,False) for p in instances]
                     assert rust == c == (401,"application/json",{"detail":"not authorized"})
                 # Render detail uses a different Path key but the same UUID parser.
-                # Exercise real legacy execution and missing IDs. Timestamp format
-                # of the populated render DTO is independently compared by instant.
+                # Exercise real legacy execution and missing IDs, including
+                # typed UTC dates with precise response equality.
                 render_prefix = "/render-management/executions/"
                 render_job, execution, render_worker = (str(uuid4()) for _ in range(3))
                 fixture.sql(f"""INSERT INTO render_workers(id,worker_key,name,platform,version,protocol_version,
                     render_spec_versions,capabilities,resources,labels,status,enabled,draining,max_concurrency,active_jobs,last_seen_at)
-                  VALUES('{render_worker}','precision-render-worker','Precision Render','linux','1',1,'[1]','{{}}','{{}}','{{}}','online',true,false,1,0,now());
+                  VALUES('{render_worker}','precision-render-worker','Precision Render','linux','1',1,'[1]','{{}}','{{}}','{{}}','online',true,false,1,0,'2099-01-01T08:00:00.010+08:00');
                   INSERT INTO render_jobs(id,task_id,status)
                   VALUES('{render_job}','{task}','running');
                   INSERT INTO render_executions(id,render_job_id,worker_id,attempt,state,
@@ -205,12 +208,53 @@ def main():
                     if status == 200:
                         assert canonical[0][2]["id"] == execution
                         assert canonical[0][2]["progress"] == 47
-                    compare(canonical_path, expected=status, exact_required=status == 404)
+                    compare(canonical_path, expected=status, exact_required=True)
                     for spelling in (target.upper(),target.replace("-",""),"%7B"+target+"%7D",
                                      "URN:UUID:"+target.upper()):
                         path=render_prefix+spelling
                         assert [request(p[2],path) for p in instances] == canonical
-                        compare(path,expected=status,exact_required=status == 404)
+                        compare(path,expected=status,exact_required=True)
+                # Dates are typed Chrono fields; raw DB timestamps still
+                # drive order, and opaque nested fields must stay untouched.
+                second_worker, second_execution, second_job, active_invite, used_invite = (str(uuid4()) for _ in range(5))
+                opaque_date = "2026-01-01T08:00:00.123450+08:00"
+                fixture.sql(f"""INSERT INTO render_workers(id,worker_key,name,platform,last_seen_at,resources,labels)
+                  VALUES('{second_worker}','precision-second-worker','Second','linux','2098-12-31T19:00:00.123450-05:00',
+                    '{{"created_at":"{opaque_date}"}}','{{"last_seen_at":"{opaque_date}"}}');
+                  INSERT INTO render_worker_enrollments(id,token_hash,label,status,expires_at,consumed_at,worker_id,created_at)
+                  VALUES('{active_invite}',repeat('a',64),'active','active','2099-01-01T09:00:00+08:00',NULL,NULL,'2026-01-01T00:00:00.001Z'),
+                    ('{used_invite}',repeat('b',64),'used','consumed','2099-01-01T00:00:00.010Z',
+                     '2025-12-31T19:00:00.123450-05:00','{second_worker}','2026-01-01T00:00:00.001001Z');
+                  INSERT INTO render_jobs(id,task_id,status) VALUES('{second_job}','{task}','succeeded');
+                  INSERT INTO render_executions(id,render_job_id,worker_id,attempt,state,transfer_mode,progress,
+                    render_spec,metrics,log_tail,started_at,finished_at,heartbeat_at,lease_until,created_at)
+                  VALUES('{second_execution}','{second_job}','{second_worker}',1,'succeeded','http',100,
+                    '{{"started_at":"{opaque_date}"}}','{{"finished_at":"{opaque_date}"}}','done',
+                    '2025-12-31T19:00:00-05:00','2026-01-01T08:00:00.010+08:00',
+                    '2026-01-01T00:00:00.123450Z','2026-01-01T08:00:00.123456+08:00','2099-01-01T00:00:00Z')""")
+                workers = compare("/render-management/workers", expected=200, exact_required=True)
+                assert [w["id"] for w in workers] == [second_worker, render_worker]
+                assert workers[0]["last_seen_at"] == "2099-01-01T00:00:00.123450Z"
+                assert workers[1]["last_seen_at"] == "2099-01-01T00:00:00.010Z"
+                assert workers[0]["resources"]["created_at"] == workers[0]["labels"]["last_seen_at"] == opaque_date
+                invites = compare("/render-management/enrollments", expected=200, exact_required=True)
+                assert [i["id"] for i in invites] == [used_invite,active_invite]
+                assert invites[0]["expires_at"] == "2099-01-01T00:00:00.010Z"
+                assert invites[0]["consumed_at"] == "2026-01-01T00:00:00.123450Z"
+                assert invites[0]["created_at"] == "2026-01-01T00:00:00.001001Z"
+                assert invites[1]["consumed_at"] is None and invites[1]["worker_id"] is None
+                assert invites[1]["expires_at"] == "2099-01-01T01:00:00Z"
+                executions = compare(render_prefix[:-1], expected=200, exact_required=True)
+                assert [e["id"] for e in executions] == [second_execution,execution]
+                detail = compare(render_prefix+second_execution, expected=200, exact_required=True)
+                assert detail == executions[0]
+                assert detail["started_at"] == "2026-01-01T00:00:00Z"
+                assert detail["finished_at"] == "2026-01-01T00:00:00.010Z"
+                assert detail["heartbeat_at"] == "2026-01-01T00:00:00.123450Z"
+                assert detail["lease_until"] == "2026-01-01T00:00:00.123456Z"
+                assert detail["render_spec"]["started_at"] == detail["metrics"]["finished_at"] == opaque_date
+                assert all(executions[1][k] is None for k in ("finished_at","heartbeat_at","lease_until"))
+                assert compare(render_prefix[:-1]+"?limit=1", expected=200, exact_required=True) == [detail]
                 for malformed in ("not-a-uuid", "bad", "0"*31, "0"*33, "0"*36,
                                   "00000000-0000-0000-0000-00000000009g",
                                   "00000000-0000-0000-0000-00000000009",
@@ -343,6 +387,63 @@ def main():
                 assert fixture.sql(f"SELECT status FROM tasks WHERE id='{repair}'") == "published"
                 # Compare both runtimes on the now-reconciled DB state.
                 compare("/tasks?limit=500", expected=200, exact_required=True)
+                # Run native management on the same disposable database, with
+                # the legacy services stopped. A real awaiting native render
+                # uses updated_at as its derived heartbeat; opaque values stay literal.
+                for instance in reversed(instances):
+                    fixture.stop(instance)
+                instances.clear()
+                old_env = fixture.env_for
+                try:
+                    fixture.env_for = lambda root, db: dict(old_env(root,db),
+                        VIDEOROLL_V2_RENDER_MANAGEMENT_NATIVE="true")
+                    for binary in (fixture.RUST,fixture.C):
+                        instances.append(fixture.start(binary,directory,db))
+                finally:
+                    fixture.env_for = old_env
+                native_task,native_run,native_render_job,native_execution,native_worker,native_invite = (str(uuid4()) for _ in range(6))
+                fixture.sql(f"""INSERT INTO render_workers(id,worker_key,name,platform,last_seen_at,runtime_engine)
+                  VALUES('{native_worker}','native-precision-worker','Native Precision','linux','2099-01-01T08:00:00.000+08:00','rust-v2');
+                  INSERT INTO render_worker_enrollments(id,token_hash,label,status,expires_at,created_at,runtime_engine)
+                  VALUES('{native_invite}',repeat('c',64),'native','active','2099-01-01T01:00:00.001+01:00','2026-01-01T00:00:00.000Z','rust-v2');
+                  INSERT INTO tasks(id,source_type,source_license,status,runtime_owner) VALUES('{native_task}','local','own','subtitle_ready','rust');
+                  INSERT INTO pipeline_runs(id,task_id,generation,engine,workflow_name,state,current_stage)
+                  VALUES('{native_run}','{native_task}',1,'rust-v2','videoroll.rust.pipeline','running','render');
+                  INSERT INTO operation_inbox(id,operation_key,runtime_engine,task_id,workflow_id,stage,generation,status,external_ticket)
+                  VALUES('{native_render_job}','native-precision:{native_render_job}','rust-v2','{native_task}','{native_run}','render',1,'awaiting','{native_execution}');
+                  INSERT INTO render_executions(id,job_id,task_id,workflow_id,worker_id,runtime_engine,state,attempt,lease_until,started_at,
+                    updated_at,heartbeat_at,created_at,metrics)
+                  VALUES('{native_execution}','{native_render_job}','{native_task}','{native_run}','{native_worker}','rust-v2','running',1,
+                    '2099-01-01T00:00:00.123450Z','2026-01-01T00:00:00.010Z','2026-01-01T08:00:00.123456+08:00',
+                    '2026-01-01T00:00:00Z','2099-01-02T00:00:00Z','{{"heartbeat_at":"{opaque_date}"}}')""")
+                native_workers = compare("/render-management/workers", expected=200, exact_required=True)
+                assert [w["id"] for w in native_workers] == [native_worker]
+                assert native_workers[0]["last_seen_at"] == "2099-01-01T00:00:00Z"
+                native_enrollments = compare("/render-management/enrollments", expected=200, exact_required=True)
+                assert native_enrollments[0]["id"] == native_invite and native_enrollments[0]["expires_at"] == "2099-01-01T00:00:00.001Z"
+                native_detail = compare(render_prefix+native_execution, expected=200, exact_required=True)
+                assert native_detail["heartbeat_at"] == "2026-01-01T00:00:00.123456Z"
+                assert native_detail["metrics"]["heartbeat_at"] == opaque_date and native_detail["finished_at"] is None
+                assert native_detail["lease_until"] == "2099-01-01T00:00:00.123450Z"
+                assert compare(render_prefix[:-1], expected=200, exact_required=True)[0] == native_detail
+                # Mutation responses sharing the same typed DTO projection:
+                # repeated idempotent update/revoke on identical stored values.
+                for path,method,payload in (
+                    ("/render-management/workers/"+native_worker,"PATCH",{"draining":True}),
+                    ("/render-management/enrollments/"+native_invite,"DELETE",None)):
+                    rust,c=[request(p[2],path,method=method,payload=payload) for p in instances]
+                    assert rust==c and rust[0]==200,(path,rust,c)
+                    counts["exact"] += 1
+                # Creation has independent random ID/token/clock on each runtime:
+                # verify its typed timestamp against that runtime's exact DB projection.
+                for p in instances:
+                    status,_,created=request(p[2],"/render-management/enrollments",method="POST",
+                                            payload={"label":"disposable precision","ttl_minutes":30})
+                    assert status==200 and created["expires_at"].endswith("Z")
+                    status,_,rows=request(p[2],"/render-management/enrollments")
+                    item=next(row for row in rows if row["id"]==created["id"])
+                    assert status==200 and created["expires_at"]==item["expires_at"]
+                print("PASS native typed render dates; worker update, revoke and independent invitation creation",flush=True)
             finally:
                 for instance in reversed(instances):
                     fixture.stop(instance)

@@ -174,3 +174,36 @@ checked separately. Previously tested task GET paths remain exact. No writes,
 authorization changes, query extraction changes, runtime flags or DTO
 timestamp rewriting. Original render read regression adapted to another
 random-port disposable PG18. Full Debug build and contract audit pass.
+
+## Typed render-management UTC serialization
+
+Compared full original Rust render_management_read_v1.rs worker_payload,
+enrollments, execution_payload, WORKER_SQL/EXEC_SQL and read endpoints; also
+render_management_control_v1.rs shared worker/execution projections and
+enrollment_json/create typed expiry. Compared their C equivalents, native
+heartbeat derivation, timestamp SQL ordering/filtering, original isolated
+render read/admin tests and frontend render management API/consumers.
+PostgreSQL timestamptz projections now serialize like Chrono serde UTC:
+second-only or exactly three/six fractional digits with Z and SQL NULL
+preserved. Limited to management response fields (worker last_seen_at,
+enrollment expires_at/consumed_at/created_at, execution lease_until,
+heartbeat_at/started_at/finished_at), including shared mutation response
+projections and create/revoke enrollment. No SQL write predicates,
+authorization, routes, native heartbeat logic or worker protocol payloads
+changed. Raw timestamp ORDER BY and filter columns untouched; nested
+resources/labels/render_spec/metrics preserve original opaque JSON strings.
+
+Actual dual runtime disposable PG18/random HTTP ports: 149 paired comparisons,
+all exact. Added populated legacy worker/enrollment/execution lists and detail
+including 0/3/6 digits, offset +08/-05, trailing zeros, NULL and non-NULL values,
+opaque JSON and order/limit boundaries. Prior 5 valid render UUID detail
+comparisons now exactly match. Restarted only isolated API instances with native
+management enabled, seeded a real awaiting native render job/workflow, verified
+native worker and enrollment lists, native and mixed execution list/detail,
+derived updated_at heartbeat, lease and null finish. Exact repeated worker
+PATCH and enrollment revoke; both runtimes' newly created invitation expiration
+matched their own projected database row (random IDs/token/time not compared).
+All previously exact malformed UUID and auth checks pass. Debug C17 build and
+original Rust isolated render management read regression on C pass. Ordinary
+finite four-digit dates tested; exotic years/infinity, unrelated worker wire
+protocol and all possible management mutations remain outside these samples.

@@ -12,6 +12,16 @@
 
 #define VR_RENDER_JSON_LIMIT (4U * 1024U * 1024U)
 
+/* Match Rust Chrono's typed UTC response fields (AutoSi, 0/3/6 digits).
+ * PostgreSQL NULL propagates through the concatenation; opaque JSON and
+ * raw timestamptz ordering/filtering remain untouched. */
+#define VR_UTC_MICROSECONDS(expr) "to_char((" expr ") AT TIME ZONE 'UTC','US')"
+#define VR_UTC_TIMESTAMP(expr) \
+    "(to_char((" expr ") AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') ||" \
+    " CASE WHEN " VR_UTC_MICROSECONDS(expr) "='000000' THEN ''" \
+    " WHEN right(" VR_UTC_MICROSECONDS(expr) ",3)='000' THEN '.'||left(" \
+    VR_UTC_MICROSECONDS(expr) ",3) ELSE '.'||" VR_UTC_MICROSECONDS(expr) " END ||'Z')"
+
 static bool result_json(const vr_db_result *result, bool required,
                         const char *not_found_message,
                         char **json, size_t *json_length, vr_error *error) {
@@ -123,7 +133,7 @@ static const char worker_read_query[] =
         "  'detected_capacity',jsonb_array_length(devices),"
         "  'effective_capacity',max_concurrency,"
         "  'available_slots',GREATEST(max_concurrency-live_active_jobs,0),"
-        "  'last_seen_at',last_seen_at,"
+        "  'last_seen_at'," VR_UTC_TIMESTAMP("last_seen_at") ","
         "  'stale',seconds_since_heartbeat>CASE WHEN $1='rust-v2' THEN 300 ELSE 180 END,"
         "  'seconds_since_heartbeat',seconds_since_heartbeat,"
         "  'credential_active',credential_hash IS NOT NULL AND credential_hash<>''"
@@ -675,8 +685,9 @@ bool vr_render_management_enrollments_json(vr_db_pool *database, bool native,
         "SELECT COALESCE(jsonb_agg(payload ORDER BY created_at DESC),"
         " '[]'::jsonb)::text FROM ("
         " SELECT jsonb_build_object('id',id,'label',label,'status',status,"
-        " 'expires_at',expires_at,'consumed_at',consumed_at,'worker_id',worker_id,"
-        " 'created_at',created_at) AS payload,created_at"
+        " 'expires_at'," VR_UTC_TIMESTAMP("expires_at") ",'consumed_at',"
+        VR_UTC_TIMESTAMP("consumed_at") ",'worker_id',worker_id,"
+        " 'created_at'," VR_UTC_TIMESTAMP("created_at") ") AS payload,created_at"
         " FROM render_worker_enrollments WHERE runtime_engine=$1"
         " ORDER BY created_at DESC LIMIT 100"
         ") enrollments";
@@ -765,7 +776,7 @@ bool vr_render_management_enrollment_create_json(
         " (id,token_hash,label,status,expires_at,runtime_engine)"
         " VALUES ($1::uuid,$2::text,$3::text,'active',"
         " now()+($4::bigint*interval '1 minute'),$5::text)"
-        " RETURNING jsonb_build_object('id',id,'expires_at',expires_at)::text";
+        " RETURNING jsonb_build_object('id',id,'expires_at'," VR_UTC_TIMESTAMP("expires_at") ")::text";
     static const char response_query[] =
         "SELECT ($1::jsonb || jsonb_build_object('token',$2::text,"
         " 'server_url',$3::text))::text";
@@ -898,8 +909,9 @@ bool vr_render_management_enrollment_revoke_json(
         "UPDATE render_worker_enrollments SET status=CASE WHEN status='active'"
         " THEN 'revoked' ELSE status END WHERE id=$1::uuid AND runtime_engine=$2"
         " RETURNING jsonb_build_object('id',id,'label',label,'status',status,"
-        " 'expires_at',expires_at,'consumed_at',consumed_at,'worker_id',worker_id,"
-        " 'created_at',created_at)::text";
+        " 'expires_at'," VR_UTC_TIMESTAMP("expires_at") ",'consumed_at',"
+        VR_UTC_TIMESTAMP("consumed_at") ",'worker_id',worker_id,"
+        " 'created_at'," VR_UTC_TIMESTAMP("created_at") ")::text";
     const char *parameters[2];
     if (!valid_query(database, json, json_length, error)) return false;
     if (enrollment_id == NULL) {
@@ -974,10 +986,11 @@ static const char execution_select[] =
 #define VR_EXEC_PAYLOAD "jsonb_build_object(" \
     "'id',r.id,'render_job_id',r.render_job_id,'worker_id',r.worker_id," \
     "'attempt',r.attempt,'state',r.state,'transfer_mode',r.transfer_mode," \
-    "'progress',r.progress,'lease_until',r.lease_until,'render_spec',r.render_spec," \
+    "'progress',r.progress,'lease_until'," VR_UTC_TIMESTAMP("r.lease_until") ",'render_spec',r.render_spec," \
     "'worker_name',r.worker_name,'task_id',r.task_id,'job_status',r.job_status," \
     "'metrics',r.metrics,'log_tail',r.log_tail,'error_message',r.error_message," \
-    "'heartbeat_at',r.heartbeat_at,'started_at',r.started_at,'finished_at',r.finished_at)"
+    "'heartbeat_at'," VR_UTC_TIMESTAMP("r.heartbeat_at") ",'started_at'," \
+    VR_UTC_TIMESTAMP("r.started_at") ",'finished_at'," VR_UTC_TIMESTAMP("r.finished_at") ")"
 
 static const char executions_query[] =
     "SELECT COALESCE(jsonb_agg(" VR_EXEC_PAYLOAD
