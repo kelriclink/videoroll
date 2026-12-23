@@ -12,6 +12,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <ifaddrs.h>
+#include <fcntl.h>
+extern char **environ;
 
 #define A "11111111-1111-4111-8111-000000000071"
 #define B "11111111-1111-4111-8111-000000000072"
@@ -154,6 +156,20 @@ static bool exact_fixture_url(const char *url,const char *root){
     if(n+6U>=sizeof(path))return false;
     memcpy(path+n,"%2Fpg",6U);return !strcmp(p,path);
 }
+/* libpq environment may alter an otherwise explicit URI (PGHOSTADDR,
+ * PGPORT, service and related defaults). Reject all PG* before DB open. */
+static bool clean_pg_env(void){
+    for(char **e=environ;e&&*e;e++)if(!strncmp(*e,"PG",2))return false;
+    return true;
+}
+static bool private_socket(const char *root){
+    int fd=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)return false;
+    int pg=openat(fd,"pg",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    struct stat st;bool ok=pg>=0&&!fstatat(pg,".s.PGSQL.5432",&st,AT_SYMLINK_NOFOLLOW)&&S_ISSOCK(st.st_mode);
+    if(pg>=0)close(pg);
+    close(fd);return ok;
+}
 static bool private_net(void){
     struct ifaddrs *head=NULL;if(getifaddrs(&head))return false;bool ok=head!=NULL;
     for(struct ifaddrs *i=head;i;i=i->ifa_next)if(!i->ifa_name||strcmp(i->ifa_name,"lo")){ok=false;break;}
@@ -164,7 +180,7 @@ int main(int argc,char **argv){
     struct stat st;vr_db_pool *db=NULL;vr_db_result *r=NULL;vr_error err;unsigned char id[16];
     if(argc!=2||strlen(argv[1])!=36U||!vr_agent_uuid_parse(argv[1],36U,id)||!fixture_root(root)||
        lstat(root,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&077U)||
-       !marker||strlen(marker)!=32||!hex32(marker)||!exact_fixture_url(url,root)||!private_net()||
+       !marker||strlen(marker)!=32||!hex32(marker)||!exact_fixture_url(url,root)||!clean_pg_env()||!private_net()||!private_socket(root)||
        !vr_db_pool_open(url,2,3,&db,&err))return 2;
     const char *p[]={marker};
     bool guard=vr_db_query_params(db,"SELECT 1 FROM sau_mixed_fixture_marker WHERE marker=$1",1,p,&r,&err)&&vr_db_result_rows(r)==1;

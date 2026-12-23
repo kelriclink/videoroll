@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test-only two SAU targets inside original native mixed admission."""
-import argparse,json,hashlib,pathlib,os,subprocess,tempfile,time
+import argparse,json,hashlib,pathlib,os,subprocess,tempfile,time,shutil
+from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 from datetime import datetime,timedelta
@@ -20,6 +21,7 @@ FP=hashlib.sha256(json.dumps({"meta":META,"revision":3,"rules":RULES,"subtitle":
 VIDEO=b"synthetic-sau-mixed-p1\n"
 SHA=hashlib.sha256(VIDEO).hexdigest()
 DRIVER=f.C.parent/"vr_sau_mixed_admission_driver"
+PROBE=f.C.parent/"vr_sau_mixed_fixture_probe"
 
 def body(task):
     return {"platforms":["xiaohongshu","kuaishou"],"account_ids":{"xiaohongshu":A,"kuaishou":B},"video_key":f"v2/render/{task}/fixture.mp4","meta":META}
@@ -87,13 +89,13 @@ def normalize(s):
     for k in ("jobs","events","ops"):out[k].sort(key=lambda v:v["id"])
     return out
 
-def trace_check(path,probe):
+def trace_check(path,probe,root):
     lines=path.read_text(errors="replace").splitlines()
     execs=[l for l in lines if "execve(" in l or "execveat(" in l]
     assert execs and str(f.RUST) in execs[0]
     assert all(f'execve("{probe}"' in l for l in execs[1:]),execs
     conns=[l for l in lines if "connect(" in l]
-    assert conns and all(("AF_UNIX" in l and ".s.PGSQL.5432" in l) or ("AF_UNIX" in l and 'sun_path="/var/run/nscd/socket"' in l and "= -1 ENOENT" in l) for l in conns),conns
+    assert conns and all(("AF_UNIX" in l and f'sun_path="{root}/pg/.s.PGSQL.5432"' in l) or ("AF_UNIX" in l and 'sun_path="/var/run/nscd/socket"' in l and "= -1 ENOENT" in l) for l in conns),conns
 
 def main():
     pa=argparse.ArgumentParser();pa.add_argument("--fixture-netns",action="store_true",required=True);pa.add_argument("--baseline",action="store_true");a=pa.parse_args()
@@ -101,14 +103,25 @@ def main():
     orig=f.env_for;rust=c=None
     with tempfile.TemporaryDirectory(prefix="vr-sau-mixed-") as tmp:
         root=pathlib.Path(tmp);probe=root/"fixture-ffprobe"
-        probe.write_text("""#!/bin/sh
-[ "$#" = 7 ] && [ "$1" = "-v" ] && [ "$2" = "error" ] && [ "$3" = "-show_entries" ] && [ "$5" = "-of" ] && [ "$6" = "json" ] || exit 8
-case "$7" in /tmp/vr-sau-mixed-*/v2/render/*/fixture.mp4) ;; *) exit 9 ;; esac
-IFS= read -r bytes < "$7" || exit 10
-[ "$bytes" = "synthetic-sau-mixed-p1" ] || exit 11
-printf '%s\n' '{"format":{"duration":"1.0"},"streams":[{"codec_type":"video"}]}'
-""");probe.chmod(0o700)
-        f.env_for=lambda rt,db:dict(orig(rt,db),VIDEOROLL_V2_FFPROBE=str(probe),VIDEOROLL_V2_ENABLE_SAU_PUBLISH="true",VIDEOROLL_V2_SOCIAL_PUBLISHER_URL="http://127.0.0.1:9",VIDEOROLL_V2_SAU_STORAGE_ROOT=str(rt),INTERNAL_API_SECRET="synthetic-fixture-secret-only",VIDEOROLL_V2_NATIVE_OUTBOX_ONLY="true",VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH="true",VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH="true")
+        shutil.copyfile(PROBE,probe);probe.chmod(0o700)
+        probe_env={"VR_SAU_FIXTURE_ROOT":str(root)}
+        args=[str(probe),"-v","error","-show_entries","format=duration,format_name,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,bits_per_raw_sample,avg_frame_rate,r_frame_rate,bit_rate","-of","json"]
+        probe_task=str(uuid4());p=root/"v2"/"render"/probe_task/"fixture.mp4";p.parent.mkdir(parents=True)
+        def check_probe(path,ok):
+            result=subprocess.run([*args,str(path)],env=probe_env,capture_output=True,timeout=5)
+            assert (result.returncode==0)==ok,(path,result.returncode)
+        p.write_bytes(VIDEO);check_probe(p,True)
+        for extra in (b"suffix",b"\n",b"\x00",b"suffix\n"):
+            p.write_bytes(VIDEO+extra);check_probe(p,False)
+        p.write_bytes(VIDEO)
+        wrong=p.with_name("wrong.mp4");wrong.write_bytes(VIDEO);check_probe(wrong,False)
+        uppercase=p.parent.with_name(probe_task.upper())/"fixture.mp4";uppercase.parent.mkdir();uppercase.write_bytes(VIDEO);check_probe(uppercase,False)
+        check_probe(p.parent/".."/probe_task/"fixture.mp4",False)
+        link=p.parent/"fixture.mp4";link.unlink();link.symlink_to(wrong);check_probe(link,False)
+        with tempfile.TemporaryDirectory(prefix="vr-sau-mixed-") as alt:
+            wrongroot=pathlib.Path(alt)/"v2"/"render"/probe_task/"fixture.mp4";wrongroot.parent.mkdir(parents=True);wrongroot.write_bytes(VIDEO);check_probe(wrongroot,False)
+        print("PASS exact synthetic probe bytes/EOF including NUL, path/UUID/root/symlink guards",flush=True)
+        f.env_for=lambda rt,db:dict(orig(rt,db),VIDEOROLL_V2_FFPROBE=str(probe),VR_SAU_FIXTURE_ROOT=str(root),VIDEOROLL_V2_ENABLE_SAU_PUBLISH="true",VIDEOROLL_V2_SOCIAL_PUBLISHER_URL="http://127.0.0.1:9",VIDEOROLL_V2_SAU_STORAGE_ROOT=str(rt),INTERNAL_API_SECRET="synthetic-fixture-secret-only",VIDEOROLL_V2_NATIVE_OUTBOX_ONLY="true",VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH="true",VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH="true")
         try:
             db=init(root)
             marker=uuid4().hex;f.sql(f"CREATE TABLE sau_mixed_fixture_marker(marker text PRIMARY KEY);INSERT INTO sau_mixed_fixture_marker VALUES('{marker}')")
@@ -125,6 +138,27 @@ printf '%s\n' '{"format":{"duration":"1.0"},"streams":[{"codec_type":"video"}]}'
             print("PASS original positive two-SAU native mixed fixture / C existing receipt replay; no credentials/model/worker",flush=True)
             if not a.baseline:
                 env=dict(f.env_for(root,db),VR_SAU_FIXTURE_DATABASE_URL=db,VR_SAU_FIXTURE_ROOT=str(root),VR_SAU_FIXTURE_MARKER=marker)
+                # Refuse PG environment steering and alternative/symlink socket
+                # before libpq even attempts a connection.
+                guard_task=seed(root)
+                def guard_denies(extra,label):
+                    trace=root/("guard-"+label+".trace")
+                    p=subprocess.run(["strace","-f","-qq","-e","trace=connect","-o",str(trace),str(DRIVER),guard_task],env=dict(env,**extra),capture_output=True,timeout=8)
+                    assert p.returncode==2,(label,p.returncode)
+                    assert "connect(" not in trace.read_text(),label
+                guard_denies({"PGHOSTADDR":"127.0.0.1"},"host")
+                guard_denies({"PGPORT":"5433"},"port")
+                guard_denies({"PGSERVICE":"fixture"},"service")
+                with tempfile.TemporaryDirectory(prefix="vr-sau-mixed-") as alternate:
+                    alt=pathlib.Path(alternate)
+                    alturl=db.split("?host=")[0]+"?host="+quote(str(alt/"pg"),safe="")
+                    (alt/"pg").symlink_to(root/"pg",target_is_directory=True)
+                    guard_denies({"VR_SAU_FIXTURE_ROOT":alternate,"VR_SAU_FIXTURE_DATABASE_URL":alturl},"pg-link")
+                    (alt/"pg").unlink();(alt/"pg").mkdir()
+                    guard_denies({"VR_SAU_FIXTURE_ROOT":alternate,"VR_SAU_FIXTURE_DATABASE_URL":alturl},"socket-absent")
+                    (alt/"pg"/".s.PGSQL.5432").symlink_to(root/"pg"/".s.PGSQL.5432")
+                    guard_denies({"VR_SAU_FIXTURE_ROOT":alternate,"VR_SAU_FIXTURE_DATABASE_URL":alturl},"socket-link")
+                print("PASS ambient PG and symlink/missing socket rejected before connect",flush=True)
                 def driver_call(task,trace=False):
                     argv=[str(DRIVER),task]
                     if trace:argv=["strace","-f","-qq","-s","256","-e","trace=execve,execveat,connect","-o",str(root/"c.trace"),*argv]
@@ -144,7 +178,7 @@ printf '%s\n' '{"format":{"duration":"1.0"},"streams":[{"codec_type":"video"}]}'
                 execs=[l for l in lines if "execve(" in l or "execveat(" in l]
                 assert len(execs)==1 and str(DRIVER) in execs[0],execs
                 conns=[l for l in lines if "connect(" in l]
-                assert conns and all(("AF_UNIX" in l and ".s.PGSQL.5432" in l) or ("AF_UNIX" in l and 'sun_path="/var/run/nscd/socket"' in l and "= -1 ENOENT" in l) for l in conns),conns
+                assert conns and all(("AF_UNIX" in l and f'sun_path="{root}/pg/.s.PGSQL.5432"' in l) or ("AF_UNIX" in l and 'sun_path="/var/run/nscd/socket"' in l and "= -1 ENOENT" in l) for l in conns),conns
                 print("PASS exact normalized C-first vs original task/batch/jobs/inboxes/outboxes/asset/ref/lease state",flush=True)
                 tc=seed(root)
                 with ThreadPoolExecutor(max_workers=6) as pool:
@@ -187,6 +221,6 @@ printf '%s\n' '{"format":{"duration":"1.0"},"streams":[{"codec_type":"video"}]}'
 
         finally:
             if c:f.stop(c)
-            if rust:stop_trace(rust);trace_check(rust[3],probe)
+            if rust:stop_trace(rust);trace_check(rust[3],probe,root)
             if f.created:subprocess.run(["docker","rm","-f","-v",f.CONTAINER],stdout=subprocess.DEVNULL,check=True)
 if __name__=="__main__":main()

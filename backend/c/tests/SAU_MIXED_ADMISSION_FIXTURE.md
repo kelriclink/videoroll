@@ -29,14 +29,15 @@ provider/model/publisher/worker/process call. Existing replay uses actual
 C guard. New admission is possible solely inside this test-only fixture;
 actual runtime POST still holds501 for new admission.
 
-Original Rust API uses a fixed fixture-only shell ffprobe result that
-accepts exactly the known synthetic file bytes and no network. Private
+Original Rust API uses a fixed fixture-only C ffprobe executable that
+accepts exactly the expected argv, root/canonical UUID and known synthetic
+file bytes followed by EOF; no shell or network. Private
 PG18 is Docker --network none with bind-mounted Unix socket, trace asserts
 only API+fixed probe execs and PG Unix connections (failed NSS absence
 allowed). C driver trace asserts one executable and only PG connections.
 
 ```sh
-cmake --build backend/c/.deps/cmake-debug --target videoroll-c vr_sau_mixed_admission_driver -j1
+cmake --build backend/c/.deps/cmake-debug --target videoroll-c vr_sau_mixed_admission_driver vr_sau_mixed_fixture_probe -j1
 unshare -n -- sh -c 'ip link set lo up; VIDEOROLL_RUST_TEST_BINARY=/path/to/rust-videoroll-v2 python3 backend/c/tests/sau_mixed_admission_fixture.py --fixture-netns'
 ```
 
@@ -54,3 +55,17 @@ immediate second-outbox insert failure and deferred commit failure
 rollback all rows and recover. Unapproved or nonmatching exact fixture
 media C-only held501 (do not invoke original model/probe branch).
 No production or real platform modified; no catalog change.
+
+
+Independent review remediation (actual full fixture exit0): reject every
+ambient PG* environment entry before opening libpq; fd-relative no-follow
+root/pg directory and exact .s.PGSQL.5432 Unix socket check. Negative
+PGHOSTADDR, PGPORT, PGSERVICE, symlink pg directory, absent socket,
+symlink socket all returned2 with zero connect syscalls. Trace matches
+the exact disposable root socket path, not merely a PostgreSQL suffix.
+Probe is an EXCLUDE_FROM_ALL C fixture copied into private root, with
+canonical lower-case UUID path, strict argv, no-follow root/subdirs/file,
+regular exact size and complete bytes plus EOF. Text/extra newline/NUL
+suffix, wrong filename/root, uppercase/traversal path and symlink
+rejected. All prior original/C positive, concurrency, refusal and
+rollback assertions passed. No production or runtime route changes.
