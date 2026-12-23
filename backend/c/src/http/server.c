@@ -3296,6 +3296,118 @@ static int start_task_upload(struct lws *wsi, vr_http_session *session,
     return finish_task_upload(wsi, session);
 }
 
+/* These two retired routes still run Axum's Path<(Uuid, Uuid)> extractor.
+ * Match its accepted UUID spellings and rejection text without parsing
+ * into bytes or consulting task/job state. Restricted to retirement. */
+static bool retired_uuid_valid(const char *value, size_t length,
+                               char reason[128]) {
+    static const size_t expected[] = {8U, 4U, 4U, 4U, 12U};
+    const char *inner = value;
+    size_t width = length;
+    size_t error_offset = 0U;
+    size_t groups[5] = {0};
+    size_t group = 0U;
+    bool hyphenated = length == 36U;
+    if (length > 45U || length == 0U) {
+        (void)snprintf(reason, 128U, "invalid length: found %zu", length);
+        return false;
+    }
+    if (length >= 2U && value[0] == '{' && value[length - 1U] == '}') {
+        inner = value + 1U;
+        width = length - 2U;
+        hyphenated = true;
+        error_offset = length == 38U ? 0U : 1U;
+    } else if (length >= 9U && strncasecmp(value, "urn:uuid:", 9U) == 0) {
+        inner = value + 9U;
+        width = length - 9U;
+        hyphenated = true;
+        error_offset = length == 45U ? 0U : 9U;
+    }
+    for (size_t i = 0U; i < width; ++i) {
+        const unsigned char ch = (unsigned char)inner[i];
+        if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+            (ch >= 'A' && ch <= 'F')) {
+            if (group < 5U) ++groups[group];
+        } else if (ch == '-') {
+            hyphenated = true;
+            ++group;
+        } else {
+            size_t character_width = 1U;
+            if (ch >= 0xc2U && ch <= 0xf4U) {
+                character_width = ch < 0xe0U ? 2U : ch < 0xf0U ? 3U : 4U;
+                if (character_width > width - i) character_width = 1U;
+                for (size_t j = 1U; j < character_width; ++j) {
+                    if (((unsigned char)inner[i + j] & 0xc0U) != 0x80U) {
+                        character_width = 1U;
+                        break;
+                    }
+                }
+            }
+            (void)snprintf(reason, 128U, "invalid character: found `%.*s` at %zu",
+                           (int)character_width, inner + i, i + error_offset);
+            return false;
+        }
+    }
+    if (!hyphenated) {
+        if (width == 32U) return true;
+        (void)snprintf(reason, 128U, "invalid length: found %zu", length);
+        return false;
+    }
+    if (group != 4U) {
+        (void)snprintf(reason, 128U, "invalid group count: expected 5, found %zu", group + 1U);
+        return false;
+    }
+    for (size_t i = 0U; i < 5U; ++i) {
+        if (groups[i] != expected[i]) {
+            (void)snprintf(reason, 128U,
+                           "invalid group length in group %zu: expected %zu, found %zu",
+                           i, expected[i], groups[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
+                                    const char *path) {
+    static const char prefix[] = "/tasks/";
+    static const char middle[] = "/dubbing_jobs/";
+    const char *task;
+    const char *job;
+    const char *end;
+    char reason[128];
+    char body[VR_HTTP_PATH_CAPACITY + 256U];
+    if (strncmp(path, prefix, sizeof(prefix) - 1U) != 0)
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, "{\"detail\":\"invalid UUID\"}");
+    task = path + sizeof(prefix) - 1U;
+    job = strstr(task, middle);
+    if (job == NULL)
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, "{\"detail\":\"invalid UUID\"}");
+    const size_t task_length = (size_t)(job - task);
+    job += sizeof(middle) - 1U;
+    end = strchr(job, '/');
+    if (end == NULL)
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, "{\"detail\":\"invalid UUID\"}");
+    const size_t job_length = (size_t)(end - job);
+    const char *field = NULL;
+    const char *value = NULL;
+    size_t length = 0U;
+    if (!retired_uuid_valid(task, task_length, reason)) {
+        field = "task_id"; value = task; length = task_length;
+    } else if (!retired_uuid_valid(job, job_length, reason)) {
+        field = "job_id"; value = job; length = job_length;
+    }
+    if (field != NULL) {
+        (void)snprintf(body, sizeof(body),
+                       "Invalid URL: Cannot parse `%s` with value `%.*s`: UUID parsing failed: %s",
+                       field, (int)length, value, reason);
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, body,
+                                        "text/plain; charset=utf-8", NULL, NULL);
+    }
+    return queue_response(wsi, session, 410U,
+        "{\"detail\":\"Legacy previews and sentence rewriting have been removed. Create a new native YouDub job.\"}");
+}
+
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
                            const vr_http_context *context) {
     const bool internal_service = strcmp(context->service_role, "orchestrator_api") != 0;
@@ -3718,6 +3830,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "list_converted_videos") == 0) {
         return list_converted_videos(wsi, session, context);
+    }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "retired_legacy_workflow") == 0) {
+        return retired_dubbing_workflow(wsi, session, path);
     }
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "dubbing_history") == 0) {

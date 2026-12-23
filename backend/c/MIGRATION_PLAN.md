@@ -10,19 +10,23 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 83 | 6 | 43 |
+| `orchestrator_api` | 132 | 85 | 6 | 41 |
 | `subtitle_service` | 55 | 9 | 1 | 45 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 3 | 0 | 7 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **104** | **7** | **106** |
+| **合计** | **217** | **106** | **7** | **104** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：停用配音 confirm/rerun
+
+- 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
 
 ### 本次迁移记录：字幕词典更新与删除
 - 编码前逐项核对 Rust `subtitle_dictionary_v1.rs::{allow_write,SourceUpdate,put_source,delete_source,EntryUpdate,put_entry,delete_entry,Source,Entry::value}` 及 router、`legacy_service_v1.rs::guard`、`legacy_contracts.rs::service_router`、`error.rs::AppError`、`migrations/vr_schema/auto_migrate.py` 的 sources/entries/import_batches 级联约束、原 `python_rust_subtitle_render_diff.py` 更新/禁用/删除 fixture、`contract_orchestrator_v6.py`、`DictionaryPage.tsx` 前端。
