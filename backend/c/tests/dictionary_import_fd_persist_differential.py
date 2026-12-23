@@ -120,6 +120,100 @@ def sequence(call,root):
         finally:fixture.sql("DROP TRIGGER vr_dict_stream_fail ON translation_dictionary_entries; DROP FUNCTION vr_dict_stream_fail();")
     return outcomes
 
+
+def xconcept(mode,word,translations):
+    concept,group,term=("tu","tuv","seg") if mode=="tmx" else ("conceptEntry","langSet","term")
+    return (f'<{concept}><{group} xml:lang="en"><{term}>{word}</{term}></{group}>'
+            f'<{group} xml:lang="zh">'+''.join(f'<{term}>{t}</{term}>' for t in translations)+f'</{group}></{concept}>').encode()
+def xdoc(mode,rows):
+    return b"<root>"+b"".join(xconcept(mode,w,t) for w,t in rows)+b"</root>"
+def xml_sequence(call,root):
+    persist.reset();outcomes=[]
+    cap=xdoc("tmx",[("PCB--Trace",["A"]),("pcb_trace",["B"]),("---",["ignored"]),("resistor",["R"])]
+              +[(f"extra{i}",["z"*110]) for i in range(20000)])
+    full=xdoc("tbx",[("PCB trace",["update","alt"]),("new",["new"])]
+              +[(f"next{i}",["q"*2300,"second"]) for i in range(998)])
+    assert len(cap)>2*1024*1024 and len(full)>2*1024*1024
+    late=b"<root>"+xconcept("tmx","first",["x"])+b" "*(70*1024)+b"<broken>"
+    late_utf=b"<root>"+xconcept("tbx","first",["x"])+b" "*(70*1024)+b"\xff</root>"
+    ops=[
+      ("cap.tmx",cap,{"slug":"xml-serial","source_lang":"en","max_entries":"4"},200),
+      ("upload.bin",full,{"slug":"xml-serial","format_name":"tbx","source_lang":"en","full_import":"true","max_entries":"0","name":"full"},200),
+      ("replace.tmx",xdoc("tmx",[("PCB trace",["replacement","ignored"]),("next",["more"])]),
+       {"slug":"xml-serial","source_lang":"en","import_mode":"replace","full_import":"true","max_entries":"0"},200),
+      ("bad.tmx",late,{"slug":"xml-serial","source_lang":"en","import_mode":"replace","max_entries":"1"},400),
+      ("bad.tbx",late_utf,{"slug":"xml-serial","source_lang":"en","import_mode":"replace","max_entries":"1"},400),
+      ("empty.tmx",b"<root/>",{"slug":"xml-empty"},200),
+      ("bad.tbx",b'<!DOCTYPE root SYSTEM "file:///nonexistent"><root/>',{"slug":"xml-serial","import_mode":"replace"},400),
+    ]
+    for i,(filename,raw,fields,wanted) in enumerate(ops):
+        before=persist.raw_state();archives=persist.archive_count(root)
+        status,data=call(filename,raw,fields)
+        after=persist.raw_state()
+        assert status==wanted,(i,status,data)
+        assert persist.archive_count(root)==archives+1
+        if status==200:
+            success_receipt(data,raw,after,root)
+            if i==0:
+                assert data["parsed"]==20004 and data["upserted"]==3 and data["skipped"]==20001,data
+                ids=persist.entry_ids(after,"xml-serial");assert set(ids)=={"pcb trace","resistor"}
+                fixture.sql("UPDATE translation_dictionary_entries SET usage_count=9,enabled=FALSE WHERE id="+fixture.literal(ids["pcb trace"])+"::uuid")
+                after=persist.raw_state()
+            if i==1:
+                assert data["parsed"]==1000 and data["upserted"]==1000 and data["skipped"]==0 and data["full_import"]
+                assert persist.entry_ids(before,"xml-serial")["pcb trace"]==persist.entry_ids(after,"xml-serial")["pcb trace"]
+                pcb=next(x for x in after["entries"] if x["normalized_term"]=="pcb trace")
+                assert pcb["usage_count"]==9 and pcb["enabled"] and pcb["translations"]==["update","alt"] and pcb["quality"]==.82
+            if i==2:
+                assert persist.entry_ids(before,"xml-serial")["pcb trace"]!=persist.entry_ids(after,"xml-serial")["pcb trace"]
+                assert set(persist.entry_ids(after,"xml-serial"))=={"pcb trace","next"}
+                pcb=next(x for x in after["entries"] if x["normalized_term"]=="pcb trace")
+                assert pcb["usage_count"]==0 and pcb["translations"]==["replacement"] and pcb["quality"]==.8
+            if i==5:assert data["parsed"]==data["upserted"]==data["skipped"]==0
+            view={k:v for k,v in data.items() if k not in ("source_id","batch_id")}
+        else:
+            assert before==after,(i,"failed XML changed durable state")
+            view=None
+        outcomes.append((status,view,persist.normalized(after)))
+    return outcomes
+
+def xml_safety(db,root):
+    # Nontransactional sequence proves actual first row reached SQL before
+    # late syntax/UTF8/extra safety quota failure. Business state must roll
+    # back completely; original DOM prevents any first row in syntax cases.
+    fixture.sql("""CREATE SEQUENCE vr_dict_xml_seen;
+      CREATE FUNCTION vr_dict_xml_seen() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.term='first' THEN PERFORM nextval('vr_dict_xml_seen'); END IF; RETURN NEW; END $$;
+      CREATE TRIGGER vr_dict_xml_seen BEFORE INSERT ON translation_dictionary_entries FOR EACH ROW EXECUTE FUNCTION vr_dict_xml_seen();""")
+    before=persist.raw_state();count=persist.archive_count(root)
+    fields={"slug":"xml-serial","source_lang":"en","import_mode":"replace","max_entries":"1"}
+    try:
+        for mode,suffix,status in [
+          ("tmx",b"<bad>",400),
+          ("tbx",b"\xff</root>",400),
+          ("tmx",xconcept("tmx","large",["q"*(4*1024*1024)])+b"</root>",503),
+        ]:
+            fixture.sql("ALTER SEQUENCE vr_dict_xml_seen RESTART WITH 1")
+            raw=b"<root>"+xconcept(mode,"first",["x"])+b" "*(70*1024)+suffix
+            actual,msg=c_call(db,root,"late."+mode,raw,fields)
+            assert actual==status,(mode,actual,msg)
+            assert fixture.sql("SELECT is_called FROM vr_dict_xml_seen")=="t","first row never reached SQL"
+            count+=1;assert persist.archive_count(root)==count and persist.raw_state()==before
+    finally:
+        fixture.sql("DROP TRIGGER vr_dict_xml_seen ON translation_dictionary_entries; DROP FUNCTION vr_dict_xml_seen(); DROP SEQUENCE vr_dict_xml_seen;")
+    raw=xdoc("tmx",[("first",["x"])])
+    for kw,status in [({"sha":"0"*64},409),({"size":len(raw)+1},409),({"size":65*1024*1024},409),
+                      ({"mode":"pre_cancel"},503),({"gate":"false"},409)]:
+        assert c_call(db,root,"receipt.tmx",raw,fields,**kw)[0]==status
+        assert persist.raw_state()==before
+    # Existing size check rejects before hashing or SQL. Sparse synthetic fd
+    # proves the actual 64MiB+1 size, not a manufactured receipt length.
+    path=archived(root,b"")
+    with path.open("r+b") as out:out.truncate(64*1024*1024+1)
+    cmd,env=args(db,root,"huge.tmx",path,b"",fields,sha="0"*64,size=path.stat().st_size)
+    actual,msg=decode(subprocess.check_output(cmd,env=env,timeout=10))
+    assert actual==400 and "64 MiB" in msg and path.stat().st_size==64*1024*1024+1 and persist.raw_state()==before
+
 def wait_for(check,timeout=2.5):
     end=time.monotonic()+timeout
     while time.monotonic()<end:
@@ -144,7 +238,7 @@ def advisory_lock(key):
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
 def waiting():
     return fixture.sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'INSERT INTO translation_dictionary_entries%')")=="t"
-def cancel_or_change(db,root,mutate):
+def cancel_or_change(db,root,mutate,xml=False):
     # Block the second row in a trigger, proving the first INSERT and replace
     # DELETE already executed inside the transaction when cancellation/change
     # happens. Complete rollback must retain the pre-existing source IDs.
@@ -154,8 +248,9 @@ def cancel_or_change(db,root,mutate):
           CREATE TRIGGER vr_dict_stream_wait BEFORE INSERT ON translation_dictionary_entries FOR EACH ROW EXECUTE FUNCTION vr_dict_stream_wait();""")
     proc=None
     try:
-        before=persist.raw_state();raw=b"first,x\nhold,y\nlast,z\n";path=archived(root,raw)
-        cmd,env=args(db,root,"cancel.csv",path,raw,{"slug":"serial","source_lang":"en","import_mode":"replace"},
+        before=persist.raw_state();raw=xdoc("tbx",[("first",["x"]),("hold",["y"]),("last",["z"])]) if xml else b"first,x\nhold,y\nlast,z\n"
+        path=archived(root,raw)
+        cmd,env=args(db,root,"cancel.tbx" if xml else "cancel.csv",path,raw,{"slug":"xml-serial" if xml else "serial","source_lang":"en","import_mode":"replace"},
                      mode="none" if mutate else "wait_cancel")
         with advisory_lock(key):
             proc=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
@@ -191,8 +286,6 @@ def main():
             for kw,status in [({"sha":"0"*64},409),({"size":len(raw)+1},409),({"mode":"pre_cancel"},503),({"gate":"false"},409)]:
                 assert c_call(db,c,"safe.csv",raw,{"slug":"serial","import_mode":"replace"},**kw)[0]==status
                 assert persist.raw_state()==before
-            assert cc("x.tmx",b"<root/>",{"slug":"serial"})[0]==400
-            assert persist.raw_state()==before
             huge=b'first,x\nlate,"'+b"z"*(4*1024*1024)+b'"\n'
             assert cc("x.csv",huge,{"slug":"serial","import_mode":"replace"})[0]==400
             assert persist.raw_state()==before
@@ -211,7 +304,23 @@ def main():
             state=persist.raw_state();assert len(state["sources"])==1 and state["sources"][0]["entry_count"]==2
             assert set(persist.entry_ids(state,"concurrent"))=={"one","two"} and len(state["batches"])==2
             persist.normalized(state)
-            print(f"PASS {len(rust)} actual Rust HTTP/C fd transaction pairs, >2MiB/20005 Draft cap and full import, archive SHA/size, late parse/SQL/COMMIT rollback, cancel/mutation, gate, mixed runtime concurrency")
+            print(f"PASS {len(rust)} actual Rust HTTP/C fd transaction pairs, >2MiB/20005 Draft cap and full import, archive SHA/size, late parse/SQL/COMMIT rollback, cancel/mutation, gate, mixed runtime concurrency",flush=True)
+            # All ten streaming formats now use the same transactional receiver.
+            rust_xml=xml_sequence(rc,r);native_xml=xml_sequence(cc,c)
+            for i,(a,b) in enumerate(zip(rust_xml,native_xml)):assert a==b,(i,str(a)[:1000],str(b)[:1000])
+            xml_safety(db,c);cancel_or_change(db,c,False,xml=True);cancel_or_change(db,c,True,xml=True)
+            persist.reset();fields={"slug":"xml-concurrent","source_lang":"en","max_entries":"1"}
+            large=xdoc("tmx",[("one",["x"])] +[(f"ignored{i}",["z"*110]) for i in range(20000)])
+            assert len(large)>2*1024*1024
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                p=pool.submit(rc,"r.tmx",large,fields);q=pool.submit(cc,"c.tbx",xdoc("tbx",[("two",["y"])]),fields)
+                a,b=p.result(),q.result()
+            assert a[0]==b[0]==200,(a,b)
+            assert a[1]["source_id"]==b[1]["source_id"] and a[1]["batch_id"]!=b[1]["batch_id"]
+            state=persist.raw_state();assert len(state["sources"])==1 and state["sources"][0]["entry_count"]==2
+            assert set(persist.entry_ids(state,"xml-concurrent"))=={"one","two"} and len(state["batches"])==2
+            persist.normalized(state)
+            print(f"PASS {len(rust_xml)} actual Rust HTTP/C FD XML transaction pairs, both >2MiB, cap/full/stable IDs, late syntax/UTF8/quota rollback after actual SQL insert, retained archives, receipt/gate/cancel/identity/64MiB cap and mixed runtime concurrency")
     finally:
         if instance:fixture.stop(instance)
         if fixture.created:subprocess.run(["docker","rm","-f","-v",fixture.CONTAINER],stdout=subprocess.DEVNULL,check=True)

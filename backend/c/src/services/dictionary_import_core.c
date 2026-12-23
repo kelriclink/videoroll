@@ -1138,12 +1138,23 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
      * the internally chosen path. This function never opens, deletes,
      * renames, or archives a path and never repairs uncertain COMMIT. */
     bool delimited_stream=streaming&&keys_has(literal(format),(const char*const[]){"csv","ecdict","tsv","tab",NULL});
+    bool xml_stream=streaming&&keys_has(literal(format),(const char*const[]){"tmx","tbx",NULL});
     if(streaming){
-        if(!delimited_stream&&!keys_has(literal(format),(const char*const[]){"cedict","cc-cedict","jsonl","wiktextract",NULL})){
+        if(!xml_stream&&!delimited_stream&&!keys_has(literal(format),(const char*const[]){"cedict","cc-cedict","jsonl","wiktextract",NULL})){
             vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unsupported dictionary streaming format");goto done;
         }
         if(fstat(archive_fd,&archive_identity)!=0||!S_ISREG(archive_identity.st_mode)||archive_identity.st_size<0){
             vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream requires regular archive fd");goto done;
+        }
+        /* Original XML parser has a stricter 64MiB bound than raw upload.
+         * Reject oversized XML before hashing/transaction; caller retains archive. */
+        if(xml_stream){
+            if((uint64_t)archive_identity.st_size!=expected_size){
+                vr_error_set(error,VR_ERROR_CONFLICT,"dictionary archive size does not match receipt");goto done;
+            }
+            if(expected_size>VR_DICTIONARY_STREAM_XML_MAX){
+                vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"XML dictionary exceeds 64 MiB safe parsing limit");goto done;
+            }
         }
         if(expected_size>VR_DICTIONARY_STREAM_FILE_MAX||(uint64_t)archive_identity.st_size>VR_DICTIONARY_STREAM_FILE_MAX){
             vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary upload exceeds 512 MiB");goto done;
@@ -1205,7 +1216,9 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
                                            1,(const char*const[]){s.source_id},error))goto done;
     if(streaming){
         uint64_t emitted=0;
-        bool received=delimited_stream?
+        bool received=xml_stream?
+            vr_dictionary_import_stream_xml_fd(archive_fd,format,source_params[3],source_params[4],source_params[11],
+                                               persist_stream_visit,&s,cancelled,&emitted,error):delimited_stream?
             vr_dictionary_import_stream_delimited_fd(archive_fd,format,source_params[3],source_params[4],source_params[11],
                                                     persist_stream_visit,&s,cancelled,&emitted,error):
             vr_dictionary_import_stream_lines_fd(archive_fd,format,source_params[3],source_params[4],source_params[11],
@@ -1814,7 +1827,8 @@ static bool stream_identity(const struct stat *a,const struct stat *b){
         a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
         a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
 }
-static bool stream_ready(parser *p,int fd,struct stat *before,const atomic_bool *cancelled){
+static bool stream_ready_limit(parser *p,int fd,struct stat *before,const atomic_bool *cancelled,
+                               uint64_t limit,vr_error_code code,const char *message){
     if(p->source.n>CORE_FORM_MAX||p->target.n>CORE_FORM_MAX||p->domain.n>CORE_FORM_MAX||
        !utf8(p->source)||!utf8(p->target)||!utf8(p->domain)){
         vr_error_set(p->error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream defaults exceed bound");return false;
@@ -1822,10 +1836,13 @@ static bool stream_ready(parser *p,int fd,struct stat *before,const atomic_bool 
     if(fstat(fd,before)!=0||!S_ISREG(before->st_mode)||before->st_size<0){
         vr_error_set(p->error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream requires regular archive fd");return false;
     }
-    if((uint64_t)before->st_size>VR_DICTIONARY_STREAM_FILE_MAX){
-        vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary upload exceeds 512 MiB");return false;
+    if((uint64_t)before->st_size>limit){
+        vr_error_set(p->error,code,message);return false;
     }
     return !stream_cancelled(cancelled,p->error);
+}
+static bool stream_ready(parser *p,int fd,struct stat *before,const atomic_bool *cancelled){
+    return stream_ready_limit(p,fd,before,cancelled,VR_DICTIONARY_STREAM_FILE_MAX,VR_ERROR_UNAVAILABLE,"dictionary upload exceeds 512 MiB");
 }
 static bool stream_finish(int fd,const struct stat *before,const atomic_bool *cancelled,vr_error *error){
     if(stream_cancelled(cancelled,error))return false;
@@ -2008,10 +2025,8 @@ bool vr_dictionary_import_stream_xml_fd(int fd,const char *format,const char *so
     }
     parser p={.source=literal(source_lang),.target=literal(target_lang),.domain=literal(domain),.error=error};
     struct stat before;
-    if(!stream_ready(&p,fd,&before,cancelled))return false;
-    if((uint64_t)before.st_size>VR_DICTIONARY_STREAM_XML_MAX){
-        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"XML dictionary exceeds 64 MiB safe parsing limit");return false;
-    }
+    if(!stream_ready_limit(&p,fd,&before,cancelled,VR_DICTIONARY_STREAM_XML_MAX,VR_ERROR_INVALID_ARGUMENT,
+                           "XML dictionary exceeds 64 MiB safe parsing limit"))return false;
     UErrorCode e=U_ZERO_ERROR;p.cm=ucasemap_open("",0,&e);
     xml_fd_state s={.x={.p=&p,.capacity=VR_XML_STREAM_TEXT_MAX,.visitor=visitor,.context=context,
                         .cancelled=cancelled,.emitted=emitted},.tmx=tmx};
