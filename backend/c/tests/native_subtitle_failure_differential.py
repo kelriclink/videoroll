@@ -129,6 +129,40 @@ def main():
             before=snapshot_exact(x);p=fail(db,x,token,message)
             assert p.returncode!=0 and "stale stage failure ignored" in p.stderr and snapshot_exact(x)==before,(mode,p.stderr)
             release(x)
+        # A holder takes only a Job row lock (no UPDATE), preserving the
+        # original row and snapshot. The failing caller's SELECT reaches
+        # that lock while the lease is active and resumes after expiry.
+        x=seed();setup(x);token=claim(db,x)["lease_token"]
+        sql(f"UPDATE vr2_jobs SET lease_until=clock_timestamp()+interval '8 seconds' WHERE id='{x[2]}'")
+        before=snapshot_exact(x)
+        holder=subprocess.Popen(["docker","exec","-i",f.CONTAINER,"psql","-U","postgres","-Atq","-v","ON_ERROR_STOP=1"],
+                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+        pending=None
+        try:
+            holder.stdin.write(f"BEGIN; SELECT id FROM operation_inbox WHERE id='{x[2]}' FOR UPDATE; SELECT 'LOCKED';\n")
+            holder.stdin.flush()
+            assert holder.stdout.readline().strip()==x[2]
+            assert holder.stdout.readline().strip()=="LOCKED"
+            pending=subprocess.Popen([str(BINARY),"fail",db,*x,token,"1",op(x),message],
+                                     stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            for _ in range(40):
+                if sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock'"
+                       " AND query LIKE 'SELECT attempts::text,max_attempts::text FROM vr2_jobs WHERE%')")=="t":break
+                assert pending.poll() is None
+                time.sleep(.1)
+            else:raise AssertionError("failure caller never waited on claimed row")
+            assert sql(f"SELECT lease_until>clock_timestamp() FROM vr2_jobs WHERE id='{x[2]}'")=="t"
+            while sql(f"SELECT lease_until>clock_timestamp() FROM vr2_jobs WHERE id='{x[2]}'")=="t":
+                time.sleep(.1)
+            holder.stdin.write("COMMIT;\\q\n");holder.stdin.flush()
+            holder.wait(timeout=5);assert holder.returncode==0
+            out,err=pending.communicate(timeout=10)
+            assert pending.returncode!=0 and "stale stage failure ignored" in err,(out,err)
+            assert snapshot_exact(x)==before,"expired lock waiter mutated job, mirror, event or circuit"
+        finally:
+            if holder.poll() is None:holder.terminate();holder.wait(timeout=5)
+            if pending and pending.poll() is None:pending.kill();pending.communicate(timeout=5)
+        print("PASS unchanged job row-lock waiter crosses lease expiry, rejects with no mutation",flush=True)
         x=seed();setup(x);token=claim(db,x)["lease_token"]
         before=snapshot_exact(x)
         sql(f"""CREATE FUNCTION reject_failure() RETURNS trigger LANGUAGE plpgsql AS $$

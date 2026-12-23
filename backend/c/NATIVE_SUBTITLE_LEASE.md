@@ -64,8 +64,11 @@ now captures the immutable operation key with space for all 255 UTF-8
 characters. Failure revalidates the exact Task/Workflow/Job/current stage,
 generation, lease token and operation key under original lock order (blocking
 advisory first, then Task → Workflow → Job), reads actual attempt budget,
-and uses the existing stage-specific repeated-error circuit breaker under the
-same transaction. Preserves checkpoint payload/result, clears native lease,
+and rechecks the live lease with clock_timestamp() after acquiring the Job
+row lock, before any circuit/state change. A lock-only holder may push an
+otherwise valid predicate past expiry, so this explicit second check prevents
+late mutation even without a row update. Uses the existing stage-specific
+repeated-error circuit breaker under the same transaction. Preserves checkpoint payload/result, clears native lease,
 records bounded retry delay or terminal failure, protects published Task
 status, updates matching original subtitle mirror (including previous
 non-running status, as Rust does) while retaining progress/artifacts/heartbeat,

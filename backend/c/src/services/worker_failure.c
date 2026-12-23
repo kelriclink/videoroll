@@ -408,6 +408,15 @@ bool vr_native_subtitle_fail(vr_db_pool *database,const vr_native_subtitle_lease
     if (ae==a||me==m||*ae||*me||attempts<1||attempts>INT32_MAX||max<1||max>INT32_MAX)goto stale;
     snprintf(attempt,sizeof(attempt),"%ld",attempts);
     vr_db_result_free(row);row=NULL;
+    /* PostgreSQL can evaluate the first WHERE predicate before waiting on
+     * an unrelated FOR UPDATE row lock. Check the clock again after the
+     * selected job lock is owned, before any circuit or state mutation. */
+    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_jobs WHERE"
+        " task_id=$1::uuid AND workflow_id=$2::uuid AND id=$3::uuid AND lease_token=$4::uuid"
+        " AND generation=$5::integer AND stage='subtitle' AND operation_key=$6 AND state='running'"
+        " AND lease_until>clock_timestamp()",6,p,&row,error))goto done;
+    if (vr_db_result_rows(row)!=1U)goto stale;
+    vr_db_result_free(row);row=NULL;
     if (!failure_record_queue_error(tx,task_id,"subtitle",message,strlen(message),&triggered)) {
         vr_error_set(error,VR_ERROR_INTERNAL,"unable to record subtitle queue failure");goto done;
     }
