@@ -344,6 +344,9 @@ struct vr_http_queue_job {
     uint32_t worker_count;
     bool write,embedding,task_queue,translate_settings,auto_profile,provider_catalog,translate_test,plain_error;
     int64_t task_queue_limit;
+    bool agent_videos;
+    int64_t video_limit,video_offset;
+    char video_search[513];
     const char *storage_root;
     bool provider_update,provider_delete;char provider_id[VR_HTTP_PATH_CAPACITY];
     char *request;
@@ -373,7 +376,11 @@ static void *queue_job_run(void *argument) {
     if (pthread_mutex_lock(&state->db_lane)==0) {
         if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
             vr_error error;
-            if(job->translate_test){
+            if(job->agent_videos){
+                job->status=vr_subtitle_agent_videos(job->database,job->video_search[0]?job->video_search:NULL,
+                    job->video_limit,job->video_offset,&job->response,&error)?200:500;
+                job->detail="internal server error";
+            }else if(job->translate_test){
                 job->status=vr_translate_test_validate(job->database,job->request,job->length,&job->detail,&job->plain_error,&error);
             }else if(job->provider_catalog){
                 job->status=job->provider_delete?
@@ -2773,9 +2780,86 @@ static bool subtitle_broker_route(const vr_route_contract *route) {
          strcmp(route->handler,"update_task_queue_settings")==0 ||
          strcmp(route->handler,"get_embedding_runtime_status")==0);
 }
+/* Query<AgentVideoQuery> rejects a known duplicate at its position, and
+ * performs typed integer extraction before business validation of search. */
+static const char *agent_video_integer(const char *raw,size_t n,int64_t *out){
+    if(!n)return "cannot parse integer from empty string";
+    size_t i=0;bool negative=false;
+    if(raw[i]=='+'||raw[i]=='-'){negative=raw[i]=='-';i++;}
+    if(i==n)return "invalid digit found in string";
+    uint64_t v=0,maximum=negative?(uint64_t)INT64_MAX+1U:(uint64_t)INT64_MAX;
+    for(;i<n;i++){
+        if(raw[i]<'0'||raw[i]>'9')return "invalid digit found in string";
+        unsigned digit=(unsigned)(raw[i]-'0');
+        if(v>(maximum-digit)/10U)return negative?"number too small to fit in target type":"number too large to fit in target type";
+        v=v*10U+digit;
+    }
+    *out=negative?(v==maximum?INT64_MIN:-(int64_t)v):(int64_t)v;
+    return NULL;
+}
+static int agent_video_query(struct lws *wsi,char output[513],int64_t *limit,int64_t *offset,char error[160]){
+    static const char *const keys[]={"limit","offset","search"};
+    char raw_search[VR_HTTP_HEADER_CAPACITY];size_t search_len=0;
+    bool found[3]={false,false,false};
+    output[0]='\0';*limit=30;*offset=0;
+    for(int index=0;;index++){
+        char fragment[VR_HTTP_HEADER_CAPACITY];
+        int len=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_URI_ARGS,index);
+        if(len<0){
+            if(lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_URI_ARGS,index)>0)goto malformed;
+            break;
+        }
+        size_t n=(size_t)len;
+        const char *eq=memchr(fragment,'=',n);
+        size_t name_len=eq?(size_t)(eq-fragment):n;
+        for(size_t k=0;k<3;k++){
+            if(name_len!=strlen(keys[k])||memcmp(fragment,keys[k],name_len))continue;
+            if(found[k]){
+                (void)snprintf(error,160,"Failed to deserialize query string: duplicate field `%s`",keys[k]);
+                return 400;
+            }
+            found[k]=true;
+            const char *value=eq?eq+1:fragment+n;
+            size_t vlen=n-(size_t)(value-fragment);
+            if(k==2){
+                memcpy(raw_search,value,vlen);search_len=vlen;
+            }else{
+                const char *why=agent_video_integer(value,vlen,k==0?limit:offset);
+                if(why){(void)snprintf(error,160,"Failed to deserialize query string: %s: %s",keys[k],why);return 400;}
+            }
+            break;
+        }
+    }
+    if(found[2]){
+        size_t start=0,trimmed=0;
+        if(!vr_management_trim_unicode_space(raw_search,search_len,&start,&trimmed)||trimmed>512U)goto search_invalid;
+        for(int32_t i=0;i<(int32_t)trimmed;){
+            UChar32 cp;U8_NEXT((const uint8_t*)raw_search+start,i,(int32_t)trimmed,cp);
+            if(cp<0||u_charType(cp)==U_CONTROL_CHAR)goto search_invalid;
+        }
+        memcpy(output,raw_search+start,trimmed);output[trimmed]='\0';
+    }
+    if(*limit<1)*limit=1;
+    if(*limit>50)*limit=50;
+    if(*offset<0)*offset=0;
+    if(*offset>100000)*offset=100000;
+    return 200;
+search_invalid:
+    return 422; /* internal classification: HTTP 400 JSON business error */
+malformed:
+    (void)snprintf(error,160,"Failed to deserialize query string");return 400;
+}
 static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
                                    const vr_http_context *context,const char *handler) {
     const bool translate_test=strcmp(handler,"translate_test")==0;
+    const bool agent_videos=strcmp(handler,"agent_videos")==0;
+    char video_search[513]={0},video_error[160];
+    int64_t video_limit=30,video_offset=0;
+    if(agent_videos){
+        int result=agent_video_query(wsi,video_search,&video_limit,&video_offset,video_error);
+        if(result==422)return queue_render_management_detail(wsi,session,400U,"invalid input: invalid video search");
+        if(result!=200)return queue_response_with_type(wsi,session,400U,video_error,"text/plain; charset=utf-8",NULL,NULL);
+    }
     bool write=strcmp(session->method,"PUT")==0||strcmp(handler,"create_model_provider")==0||translate_test;
     bool task_queue=strcmp(handler,"get_task_queue")==0;
     int64_t limit=200;
@@ -2858,6 +2942,8 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
     job->task_queue=task_queue;job->task_queue_limit=limit;job->storage_root=context->config->storage_root;
+    job->agent_videos=agent_videos;job->video_limit=video_limit;job->video_offset=video_offset;
+    if(agent_videos)memcpy(job->video_search,video_search,sizeof(job->video_search));
     job->translate_settings=translation;job->auto_profile=auto_profile;job->provider_catalog=provider_catalog;job->provider_update=provider_update;job->provider_delete=provider_delete;job->translate_test=translate_test;
     if(provider_id)snprintf(job->provider_id,sizeof(job->provider_id),"%s",provider_id);
     job->worker_count=context->config->worker_count;
@@ -5627,6 +5713,13 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         !subtitle_browser_get_allowed(path))
         return queue_response(wsi,session,404U,
             "{\"detail\":\"subtitle browser operation not found\"}");
+
+    /* Native browser extension intentionally absent from the original
+     * standalone HMAC adapter allow-list and original route inventory. */
+    if (!strcmp(route->service,"orchestrator_api") &&
+        !strcmp(route->handler,"proxy_subtitle_browser_operation") &&
+        !strcmp(session->method,"GET") && !strcmp(path,"/subtitle/agents/videos"))
+        return subtitle_broker_handler(wsi,session,context,"agent_videos");
 
     if (subtitle_browser_mutation_denied(route,session->method,path))
         return queue_response(wsi,session,404U,

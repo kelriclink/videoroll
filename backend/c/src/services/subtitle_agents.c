@@ -1,6 +1,7 @@
 #include "videoroll/subtitle_agents.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #define AGENT_UTC(column) \
@@ -69,4 +70,61 @@ int vr_subtitle_agent_runs(vr_db_pool *db,const char *const filters[6],
         return 500;
     }
     return 200;
+}
+
+bool vr_subtitle_agent_videos(vr_db_pool *db,const char *search,int64_t limit,int64_t offset,
+                               char **response,vr_error *error) {
+    /* Exact original AGENT_VIDEO_GROUP_SQL. The timestamp belongs to a
+     * PostgreSQL JSONB object (not a Rust typed Chrono DTO); retain +00:00. */
+    static const char sql[]=
+        "WITH grouped AS ("
+        " SELECT r.task_id,count(*) AS total,max(r.updated_at) AS updated_at,"
+        " count(*) FILTER(WHERE r.status='running' AND r.finished_at IS NULL"
+        " AND (r.subtitle_job_id IS NULL OR j.status IS NULL OR j.status::text='running')) AS running,"
+        " count(*) FILTER(WHERE r.status='succeeded') AS succeeded,"
+        " count(*) FILTER(WHERE r.status IN ('failed','interrupted','error','canceled','cancelled','skipped','partial')"
+        " OR (r.status='running' AND (r.finished_at IS NOT NULL OR (r.subtitle_job_id IS NOT NULL AND j.status IS NOT NULL AND j.status::text<>'running')))) AS issues"
+        " FROM translation_agent_runs r LEFT JOIN subtitle_jobs j ON j.id=r.subtitle_job_id GROUP BY r.task_id"
+        "), named AS ("
+        " SELECT g.*,t.source_url,"
+        " COALESCE(NULLIF(trim(a.value_json->>'translated_title'),''),"
+        " NULLIF(trim(a.value_json->>'source_title'),''),NULLIF(trim(t.publish_meta_json->>'title'),''),"
+        " NULLIF(trim(t.publish_meta_json#>>'{meta,title}'),''),"
+        " t.source_url,CASE WHEN g.task_id IS NULL THEN '独立调用' ELSE '任务 '||left(g.task_id::text,8) END) AS title"
+        " FROM grouped g LEFT JOIN tasks t ON t.id=g.task_id LEFT JOIN app_settings a ON a.key='task.title.'||g.task_id::text"
+        "), filtered AS ("
+        " SELECT * FROM named WHERE $1::text IS NULL OR strpos(lower(title),lower($1))>0"
+        " OR strpos(lower(COALESCE(source_url,'')),lower($1))>0"
+        " OR strpos(COALESCE(task_id::text,''),lower($1))>0"
+        "), projection AS ("
+        " SELECT jsonb_build_object('total',(SELECT count(*) FROM filtered),"
+        " 'videos',COALESCE((SELECT jsonb_agg(to_jsonb(v) ORDER BY v.updated_at DESC,v.task_id NULLS LAST)"
+        " FROM (SELECT * FROM filtered ORDER BY updated_at DESC,task_id NULLS LAST LIMIT $2::bigint OFFSET $3::bigint) v),'[]'::jsonb))::text AS body"
+        ") SELECT CASE WHEN octet_length(body)<=4194304 THEN body ELSE NULL END FROM projection";
+    vr_db_transaction *tx=NULL;
+    vr_db_result *set=NULL,*result=NULL;
+    char l[32],o[32];
+    *response=NULL;
+    if(limit<1||limit>50||offset<0||offset>100000||(search&&strlen(search)>512U)){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid grouped agent video query");return false;
+    }
+    (void)snprintf(l,sizeof(l),"%lld",(long long)limit);
+    (void)snprintf(o,sizeof(o),"%lld",(long long)offset);
+    const char *params[]={search,l,o};
+    /* Off-loop caller uses existing bounded DB lane. Read-only transaction
+     * scope avoids changing global session settings or business rows. */
+    if(!vr_db_transaction_begin(db,&tx,error))return false;
+    if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&set,error))goto done;
+    if(!vr_db_transaction_query(tx,sql,3,params,&result,error))goto done;
+    size_t n=0;
+    const char *body=vr_db_result_rows(result)==1?vr_db_result_value(result,0,0,&n):NULL;
+    if(body&&n<=4194304U){
+        *response=malloc(n+1U);
+        if(*response)memcpy(*response,body,n+1U);
+    }
+    if(!*response)vr_error_set(error,VR_ERROR_INTERNAL,"grouped agent video projection unavailable");
+done:
+    vr_db_result_free(set);vr_db_result_free(result);
+    vr_db_transaction_rollback(tx);
+    return *response!=NULL;
 }
