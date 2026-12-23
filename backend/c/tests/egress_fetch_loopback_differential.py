@@ -58,6 +58,7 @@ class Mock(BaseHTTPRequestHandler):
         elif self.path=="/redirect-missing":code=302;data=b"ignored";mime="image/png"
         elif self.path=="/slow-redirect":time.sleep(.08);code=302;location="/slow-body";data=b""
         elif self.path=="/slow-body":data=b"12345"
+        elif self.path=="/slow-hold":time.sleep(2.0);data=b"synthetic hold"
         self.send_response_only(code)
         self.send_header("Date","Wed, 23 Dec 2026 00:00:00 GMT")
         self.send_header("Server","Synthetic-only")

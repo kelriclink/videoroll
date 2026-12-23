@@ -246,3 +246,71 @@ verified address lists, arbitrary safe URL join and per-hop target
 revalidation, actual TLS store/SNI/IPv6/HTTP2/compression protocol
 parity, deadline/cancel integration with HTTP body admission and
 resolver lifetime. No activation and no public dialing here.
+
+### Standalone private HTTP ingress fixture (not production /fetch)
+
+The fourth OFF-default, noninstalled test target
+`vr_egress_fetch_ingress_test` compiles the test-only fixed numeric
+HTTP adapter as a helper with no standalone main. It refuses default,
+live or missing fixture flags and mismatched private net namespace
+before curl/listener creation. Only fixed 127.0.0.1:18198 in a new
+user/net namespace whose sole interface is lo; synthetic upstream
+remains exactly 127.0.0.1:18098. No DB/config/real secret read.
+OpenSSL HMAC derives the original token of one hardcoded synthetic
+test secret and exact context; custom header length/copy, embedded
+NUL rejection, ASCII OWS trim, constant-time compare with exact
+67 bytes. Auth precedes all body/admission work, absent401,
+invalid/empty403. Body bounded 32768 bytes, no incoming MIME
+requirement (original fetch_http uses Request<Body>), empty422,
+oversized413, actual absolute body deadline timer10s ->408.
+Eight body slots and four real asynchronous worker slots intentionally
+tighten original concurrency; excess synthetic503. No blocking curl
+in lws_service; detached worker owns body/result ref and cancel flag,
+session disconnect drops ref and signals cancel, worker uses progress
+and pre-dial checks; event-loop timer polls retained job, no worker
+wsi pointer. Process drains workers before curl global cleanup, exits
+failure rather than cleaning up live worker. Fixed synthetic mock
+response wrapper is converted to original Axum HTTP JSON result,
+original methods and HEAD/health status, errors remain detail-only.
+
+Actual original full Rust egress_gateway_v1 router, EgressState,
+fetch_http, target/endpoint/fetch compiled with existing Axum,
+reqwest and original egress-test-loopback guards, using the exact
+test-only secret. Both listeners and synthetic upstream run in same
+private namespace and use no real outside network. 25 paired exact
+HTTP status/body and upstream visits: methods/health/auth, whitespace/
+empty/missing/wrong auth, arbitrary incoming MIME, binary upstream
+denial, headers stripping, truncation/redirect, malformed JSON,
+duplicate field, invalid limit/header, exact 32768/32769 byte size
+and auth-before-oversize. Raw embedded NUL/obs-text/invalid-first
+duplicate never auth or dial; original valid-first duplicate behavior
+exact. Both actual 10-second incomplete body deadlines return 408
+with matching detail and no upstream visit. C-specific eight body
+slot release and four active worker limit, responsive health,
+disconnect and active shutdown/drain passed. Default/live/bad
+namespace flags refuse. ASan/UBSan/LSan fixture/helper (prebuilt
+vendor deps) passed; prior 17 HTTP and 13 TLS paired regressions
+passed after helper/cancellation refactor; full C build and no
+production linkage.
+
+**Verified cutover blockers, not hidden by fixture tests:**
+- Original valid chunked transfer-encoding POST returns 200; LWS
+  installed body callback never delivers completion, initially
+  timed out 408. This fixture now explicitly fails closed 501
+  for any transfer-encoding, no transport. A trustworthy raw
+  body/framing admission layer is required before live parity.
+- Original /%66etch and /bogus/../fetch return 404. Installed LWS
+  normalizes before callback to /fetch, fixture intentionally invalid
+  request body returns 422. /fetch%3Fanything remains404 in both.
+  Probes used invalid body and made no upstream calls. Raw path
+  normalization remains cutover blocker; do not expose live route.
+
+Ingress Rust oracle requires Axum's matching serde variants, not
+the pure helper oracle pair: serde_json-a8f023c86f47a11a.rlib and
+serde-392d47d40ace0db0.rlib (same release dependency directory).
+Additional axum-4ff9844633d3e2c1, hmac-1760ab5e7983a0aa,
+sha2-0a286022baa81d2d, subtle-c1eb0cc7fda245af,
+hex-4dc0c9f3bcb01a01 rlibs. Earlier pure/transport oracles keep
+their verified compatible serde pair. No route inventory increase,
+default production /fetch remains 501. General DNS/pin/TLS transport,
+raw ingress and full original concurrency/lifecycle still gated.

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/egress_fetch_contract.h"
+#include "egress_fetch_fixture.h"
 #include "videoroll/egress_fetch_response.h"
 #include "yyjson.h"
 #include <arpa/inet.h>
@@ -32,12 +33,13 @@ typedef struct {
     unsigned sockets,code,hop,redirects;
     uint16_t port;
     const char *url;
+    const atomic_bool *cancel;
 } fixture;
 static int64_t now_ms(void){
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;
     return (int64_t)t.tv_sec*1000LL+t.tv_nsec/1000000L;
 }
-static bool private_net(const char *parent,const char *expected){
+bool vr_egress_fixture_private_net(const char *parent,const char *expected){
     char actual[128];ssize_t n=readlink("/proc/self/ns/net",actual,sizeof(actual)-1U);
     if(n<=0)return false;
     actual[n]=0;if(!strcmp(actual,parent)||strcmp(actual,expected))return false;
@@ -50,7 +52,7 @@ static bool allowed_path(const char *p){
     static const char *const paths[]={"/plain","/echo","/long","/exact","/binary","/rate-limit","/redirect",
         "/redirect-private","/redirect-loop","/redirect-missing","/redirect-absolute","/slow-redirect","/slow-body",
         "/redirect-slow-payload","/binary-slow","/redirect-tls-wrong","/redirect-tls-port",
-        "/redirect-tls-scheme","/redirect-tls-other","/redirect-tls-valid"};
+        "/redirect-tls-scheme","/redirect-tls-other","/redirect-tls-valid","/slow-hold"};
     for(size_t i=0;i<sizeof(paths)/sizeof(paths[0]);++i)if(!strcmp(p,paths[i]))return true;
     return false;
 }
@@ -64,6 +66,7 @@ static const char *url_prefix(const char *s,size_t n,bool tls){
     }
     return NULL;
 }
+#ifndef VR_EGRESS_FIXTURE_LIBRARY
 static bool read_fixture_file(int dir,const char *name,unsigned char *bytes,size_t cap,size_t *length){
     int fd=openat(dir,name,O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW);
     if(fd<0)return false;
@@ -93,9 +96,10 @@ static bool fixture_ca(const char *root,const char *name,fixture_config *config)
     if(!ok){free(ca);return false;}
     config->ca=(struct curl_blob){ca,len,CURL_BLOB_COPY};return true;
 }
+#endif
 static curl_socket_t open_socket(void *arg,curlsocktype purpose,struct curl_sockaddr *address){
     fixture *f=arg;
-    if(!address||purpose!=CURLSOCKTYPE_IPCXN||address->family!=AF_INET||address->socktype!=SOCK_STREAM||
+    if((f->cancel&&atomic_load(f->cancel))||!address||purpose!=CURLSOCKTYPE_IPCXN||address->family!=AF_INET||address->socktype!=SOCK_STREAM||
        address->protocol!=IPPROTO_TCP||address->addrlen!=sizeof(struct sockaddr_in))return CURL_SOCKET_BAD;
     struct sockaddr_in in;memcpy(&in,&address->addr,sizeof(in));
     if(in.sin_family!=AF_INET||ntohl(in.sin_addr.s_addr)!=INADDR_LOOPBACK||ntohs(in.sin_port)!=f->port)return CURL_SOCKET_BAD;
@@ -167,12 +171,16 @@ static bool append_header(struct curl_slist **list,const char *name,const char *
     if(!next)return false;
     *list=next;return true;
 }
-static bool one_hop(const fixture_config *config,const vr_egress_fetch_payload *req,const char *url,unsigned hop,int64_t deadline,
+static int poll_cancel(void *arg,curl_off_t a,curl_off_t b,curl_off_t c,curl_off_t d){
+    (void)a;(void)b;(void)c;(void)d;
+    fixture *f=arg;return f->cancel&&atomic_load(f->cancel)?1:0;
+}
+static bool one_hop(const fixture_config *config,const vr_egress_fetch_payload *req,const char *url,unsigned hop,int64_t deadline,const atomic_bool *cancel,
     char **out,vr_egress_fetch_error *e){
     *out=NULL;*e=(vr_egress_fetch_error){502,"egress fetch failed"};
-    fixture f={.url=url,.hop=hop,.redirects=req->redirects,.port=config->tls?443U:18098U};CURL *curl=NULL;struct curl_slist *headers=NULL,*resolve=NULL;bool ok=false;
+    fixture f={.url=url,.hop=hop,.redirects=req->redirects,.port=config->tls?443U:18098U,.cancel=cancel};CURL *curl=NULL;struct curl_slist *headers=NULL,*resolve=NULL;bool ok=false;
     const char *prefix=url_prefix(url,strlen(url),config->tls);
-    if(!prefix||!vr_egress_response_body_init(&f.body,(size_t)req->max_bytes))goto done;
+    if((cancel&&atomic_load(cancel))||!prefix||!vr_egress_response_body_init(&f.body,(size_t)req->max_bytes))goto done;
     int64_t now=now_ms();if(now<0||now>=deadline)goto done;
     curl=curl_easy_init();if(!curl)goto done;
     const char *pin=!config->tls?"127.0.0.1:18098:127.0.0.1":
@@ -200,9 +208,10 @@ static bool one_hop(const fixture_config *config,const vr_egress_fetch_payload *
     SET(CURLOPT_OPENSOCKETFUNCTION,open_socket);SET(CURLOPT_OPENSOCKETDATA,&f);
     SET(CURLOPT_HTTPHEADER,headers);SET(CURLOPT_HEADERFUNCTION,header_cb);SET(CURLOPT_HEADERDATA,&f);
     SET(CURLOPT_WRITEFUNCTION,body_cb);SET(CURLOPT_WRITEDATA,&f);
+    SET(CURLOPT_NOPROGRESS,0L);SET(CURLOPT_XFERINFOFUNCTION,poll_cancel);SET(CURLOPT_XFERINFODATA,&f);
 #undef SET
     CURLcode code=curl_easy_perform(curl);
-    if(f.failed||!f.headers_done||f.sockets!=1U||
+    if((cancel&&atomic_load(cancel))||f.failed||!f.headers_done||f.sockets!=1U||
        (code!=CURLE_OK&&!(code==CURLE_WRITE_ERROR&&(f.stop_head||(f.stop_body&&f.body.truncated)))))goto done;
     char *ip=NULL;long port=0,http=0;
     if(curl_easy_getinfo(curl,CURLINFO_PRIMARY_IP,&ip)!=CURLE_OK||!ip||strcmp(ip,"127.0.0.1")||
@@ -213,39 +222,56 @@ done:
     if(curl)curl_easy_cleanup(curl);
     curl_slist_free_all(headers);curl_slist_free_all(resolve);clear(&f);return ok;
 }
-static void print_error(vr_egress_fetch_error e){printf("{\"status\":%u,\"detail\":\"%s\"}\n",e.status,e.detail);}
+static char *error_json(vr_egress_fetch_error e){
+    char buf[256];int n=snprintf(buf,sizeof(buf),"{\"status\":%u,\"detail\":\"%s\"}",e.status,e.detail);
+    if(n<0||(size_t)n>=sizeof(buf))return NULL;
+    char *out=malloc((size_t)n+1U);if(out)memcpy(out,buf,(size_t)n+1U);return out;
+}
+static char *execute_fixture(const fixture_config *config,const char *raw,size_t n,const atomic_bool *cancel){
+    vr_egress_fetch_payload req;vr_egress_fetch_error e;char *result=NULL;
+    if(!vr_egress_fetch_parse(raw,n,&req,&e))return error_json(e);
+    vr_egress_fetch_safe_headers(&req);
+    if(!url_prefix(req.url,req.url_len,config->tls)){
+        result=error_json((vr_egress_fetch_error){403,"egress URL is invalid"});goto done;
+    }
+    char current[128];memcpy(current,req.url,req.url_len+1U);
+    int64_t start=now_ms();int64_t deadline=start+(int64_t)(req.timeout*1000.0);
+    if(start<0){result=error_json((vr_egress_fetch_error){502,"egress fetch failed"});goto done;}
+    for(unsigned hop=0;hop<=req.redirects;++hop){
+        char *out=NULL;
+        if(!one_hop(config,&req,current,hop,deadline,cancel,&out,&e)){result=error_json(e);break;}
+        yyjson_doc *d=yyjson_read(out,strlen(out),0);yyjson_val *root=d?yyjson_doc_get_root(d):NULL;
+        if(!root){free(out);result=error_json((vr_egress_fetch_error){502,"egress fetch failed"});break;}
+        if(yyjson_get_uint(yyjson_obj_get(root,"status"))==200U){yyjson_doc_free(d);result=out;break;}
+        yyjson_val *location=yyjson_obj_get(root,"location");const char *s=yyjson_get_str(location);size_t len=yyjson_get_len(location);
+        bool permitted=false;
+        if(s&&strlen(s)==len){
+            if(allowed_path(s)){const char *prefix=url_prefix(current,strlen(current),config->tls);
+                if(prefix){snprintf(current,sizeof(current),"%s%s",prefix,s);permitted=true;}}
+            else if(url_prefix(s,len,config->tls)){snprintf(current,sizeof(current),"%s",s);permitted=true;}
+        }
+        yyjson_doc_free(d);free(out);
+        if(!permitted){result=error_json((vr_egress_fetch_error){403,"egress URL port is not allowed"});break;}
+    }
+done:
+    vr_egress_fetch_clear(&req);return result;
+}
+char *vr_egress_fixture_http(const char *raw,size_t n,const atomic_bool *cancel){
+    const fixture_config config={0};
+    return execute_fixture(&config,raw,n,cancel);
+}
+#ifndef VR_EGRESS_FIXTURE_LIBRARY
 int main(int argc,char **argv){
     /* No socket-open callback can execute outside the verified private
      * loopback-only namespace created by the fixture harness. */
     bool tls=argc==6&&!strcmp(argv[1],"--tls-fixture-only");
-    if((!tls&&(argc!=4||strcmp(argv[1],"--fixture-only")))||!private_net(argv[2],argv[3]))return 2;
+    if((!tls&&(argc!=4||strcmp(argv[1],"--fixture-only")))||!vr_egress_fixture_private_net(argv[2],argv[3]))return 2;
     fixture_config config={.tls=tls};
     if(tls&&!fixture_ca(argv[4],argv[5],&config))return 2;
     char raw[32769];size_t n=fread(raw,1,sizeof(raw),stdin);
-    vr_egress_fetch_payload req;vr_egress_fetch_error e;
-    if(!vr_egress_fetch_parse(raw,n,&req,&e)){print_error(e);free(config.ca.data);return 0;}
-    vr_egress_fetch_safe_headers(&req);
-    if(!url_prefix(req.url,req.url_len,tls)){print_error((vr_egress_fetch_error){403,"egress URL is invalid"});vr_egress_fetch_clear(&req);free(config.ca.data);return 0;}
-    if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK){vr_egress_fetch_clear(&req);free(config.ca.data);return 2;}
-    char current[128];memcpy(current,req.url,req.url_len+1U);
-    int64_t start=now_ms();int64_t deadline=start+(int64_t)(req.timeout*1000.0);
-    if(start<0){print_error((vr_egress_fetch_error){502,"egress fetch failed"});curl_global_cleanup();vr_egress_fetch_clear(&req);free(config.ca.data);return 0;}
-    for(unsigned hop=0;hop<=req.redirects;++hop){
-        char *out=NULL;
-        if(!one_hop(&config,&req,current,hop,deadline,&out,&e)){print_error(e);break;}
-        yyjson_doc *d=yyjson_read(out,strlen(out),0);
-        yyjson_val *root=d?yyjson_doc_get_root(d):NULL;
-        if(!root){free(out);print_error((vr_egress_fetch_error){502,"egress fetch failed"});break;}
-        if(yyjson_get_uint(yyjson_obj_get(root,"status"))==200U){puts(out);yyjson_doc_free(d);free(out);break;}
-        yyjson_val *location=yyjson_obj_get(root,"location");const char *s=yyjson_get_str(location);size_t len=yyjson_get_len(location);
-        bool permitted=false;
-        if(s&&strlen(s)==len){
-            if(allowed_path(s)){const char *prefix=url_prefix(current,strlen(current),tls);
-                if(prefix){snprintf(current,sizeof(current),"%s%s",prefix,s);permitted=true;}}
-            else if(url_prefix(s,len,tls)){snprintf(current,sizeof(current),"%s",s);permitted=true;}
-        }
-        yyjson_doc_free(d);free(out);
-        if(!permitted){print_error((vr_egress_fetch_error){403,"egress URL port is not allowed"});break;}
-    }
-    curl_global_cleanup();vr_egress_fetch_clear(&req);free(config.ca.data);return 0;
+    if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK){free(config.ca.data);return 2;}
+    char *result=execute_fixture(&config,raw,n,NULL);
+    bool ok=result!=NULL;if(result)puts(result);
+    free(result);curl_global_cleanup();free(config.ca.data);return ok?0:2;
 }
+#endif
