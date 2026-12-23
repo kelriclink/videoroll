@@ -4598,6 +4598,61 @@ static bool subtitle_browser_get_allowed(const char *path) {
     return false;
 }
 
+/* Mutation gateway allow-list, used ONLY for unresolved wildcard refusal.
+ * Genuine allowed operations retain their existing handler/status. */
+static bool subtitle_browser_mutation_allowed(const char *method,const char *path) {
+    if(!strcmp(method,"POST")) {
+        static const char *const allowed[]={
+            "/subtitle/translate/model-providers","/subtitle/translate/test",
+            "/subtitle/models/download","/subtitle/models/upload","/subtitle/models/proxy/test",
+            "/subtitle/asr/external/test","/subtitle/asr/groq/test","/subtitle/asr/cloudflare/test",
+            "/subtitle/embedding/models/list","/subtitle/embedding/models/download",
+            "/subtitle/embedding/test","/subtitle/knowledge/items","/subtitle/knowledge/rebuild-embeddings",
+            "/subtitle/dictionaries/import","/subtitle/dictionaries/lookup","/subtitle/dictionaries/promote",
+            "/subtitle/jobs","/subtitle/knowledge/import"
+        };
+        for(size_t i=0;i<sizeof(allowed)/sizeof(allowed[0]);i++)if(!strcmp(path,allowed[i]))return true;
+        return false;
+    }
+    bool put=!strcmp(method,"PUT"),del=!strcmp(method,"DELETE");
+    if(!put&&!del)return false;
+    if(put) {
+        static const char *const allowed[]={
+            "/subtitle/asr/settings","/subtitle/translate/settings","/subtitle/task_queue/settings",
+            "/subtitle/task_queue/pause","/subtitle/auto/profile"
+        };
+        for(size_t i=0;i<sizeof(allowed)/sizeof(allowed[0]);i++)if(!strcmp(path,allowed[i]))return true;
+        if(vr_route_path_matches("/subtitle/tasks/{task_id}/translation-context",path)) {
+            char id[37],message[VR_HTTP_PATH_CAPACITY+256U];
+            return read_uuid_from_path(path,"/subtitle/tasks/","task_id","/translation-context",id,message);
+        }
+    }
+    if(vr_route_path_matches("/subtitle/translate/model-providers/{provider_id}",path)) {
+        const char prefix[]="/subtitle/translate/model-providers/";
+        const char *id=path+sizeof(prefix)-1U;
+        size_t n=strlen(id);
+        if(!n||n>128U)return false;
+        for(size_t i=0;i<n;i++) {
+            unsigned char c=(unsigned char)id[i];
+            if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'))
+                return false;
+        }
+        return true;
+    }
+    return vr_route_path_matches("/subtitle/models/{name}",path) ||
+           vr_route_path_matches("/subtitle/dictionaries/sources/{name}",path) ||
+           vr_route_path_matches("/subtitle/dictionaries/entries/{name}",path) ||
+           vr_route_path_matches("/subtitle/knowledge/items/{name}",path) ||
+           (del&&vr_route_path_matches("/subtitle/embedding/models/{name}",path));
+}
+
+static bool subtitle_browser_mutation_denied(const vr_route_contract *route,const char *method,const char *path) {
+    return route && path && (!strcmp(method,"POST")||!strcmp(method,"PUT")||!strcmp(method,"DELETE")) &&
+        !strcmp(route->service,"orchestrator_api") &&
+        !strcmp(route->handler,"proxy_subtitle_browser_operation") &&
+        !subtitle_browser_mutation_allowed(method,path);
+}
+
 static int remote_models_handler(struct lws *wsi,vr_http_session *session,
                                   vr_http_context *context,const char *path) {
     static const char prefix[]="/subtitle/translate/model-providers/";
@@ -5448,6 +5503,10 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         !strcmp(route->service,"orchestrator_api") &&
         !strcmp(route->handler,"proxy_subtitle_browser_operation") &&
         !subtitle_browser_get_allowed(path))
+        return queue_response(wsi,session,404U,
+            "{\"detail\":\"subtitle browser operation not found\"}");
+
+    if (subtitle_browser_mutation_denied(route,session->method,path))
         return queue_response(wsi,session,404U,
             "{\"detail\":\"subtitle browser operation not found\"}");
 

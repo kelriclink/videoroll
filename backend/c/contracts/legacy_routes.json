@@ -1145,7 +1145,7 @@
       "handler": "proxy_subtitle_browser_operation",
       "operation_id": "proxy_subtitle_browser_delete",
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1171,7 +1171,7 @@
       "handler": "proxy_subtitle_browser_operation",
       "operation_id": "proxy_subtitle_browser_post",
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1184,7 +1184,7 @@
       "handler": "proxy_subtitle_browser_operation",
       "operation_id": "proxy_subtitle_browser_put",
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
