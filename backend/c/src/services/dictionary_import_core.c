@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <string.h>
 
 #define CORE_OUTPUT_MAX (8U*1024U*1024U)
@@ -26,7 +28,7 @@ typedef struct {char *text,*lower;size_t n,lower_n;} compact_item;
 typedef struct {compact_item items[COMPACT_MAX];size_t count,limit;UCaseMap *cm;bool failed;} compact_list;
 typedef struct {
     yyjson_mut_doc *doc;yyjson_mut_val *array;
-    size_t count,charged;UCaseMap *cm;locale_t numeric_locale;
+    size_t count,charged,jsonl_max_bytes;UCaseMap *cm;locale_t numeric_locale;
     piece source,target,domain;
     vr_error *error;
 } parser;
@@ -131,6 +133,11 @@ static bool draft(parser *p,piece term,piece source,piece target,piece definitio
         vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary parser exceeds draft limit");return false;
     }
     if (!charge(p,512U)) return false;
+    if(!p->doc){ /* dormant streaming line consumer only allocates on emission */
+        p->doc=yyjson_mut_doc_new(NULL);p->array=p->doc?yyjson_mut_arr(p->doc):NULL;
+        if(!p->array)return false;
+        yyjson_mut_doc_set_root(p->doc,p->array);
+    }
     yyjson_mut_val *row=yyjson_mut_obj(p->doc);
     if (row==NULL || !add_string(p,row,"term",term) || !add_string(p,row,"source_lang",source) ||
         !add_string(p,row,"target_lang",target) || !add_string(p,row,"definition",definition) ||
@@ -251,7 +258,7 @@ static bool jsonl_line(parser *p,piece line) {
     /* Original malformed/invalid-UTF8/non-object JSONL is skipped, unlike CEDICT. */
     if (!jsonl_depth_ok(line)) return true;
     vr_json_document *doc=NULL;vr_error parse_error;
-    if (!vr_json_parse(line.s,line.n,VR_DICTIONARY_CORE_FILE_MAX,&doc,&parse_error)) {
+    if (!vr_json_parse(line.s,line.n,p->jsonl_max_bytes?p->jsonl_max_bytes:VR_DICTIONARY_CORE_FILE_MAX,&doc,&parse_error)) {
         if (parse_error.code==VR_ERROR_OUT_OF_MEMORY) {
             vr_error_set(p->error,VR_ERROR_OUT_OF_MEMORY,"dictionary JSONL parser allocation failed");return false;
         }
@@ -1353,6 +1360,110 @@ int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const ch
 done:
     multipart_free(&upload);
     return import_detail(status,error,response);
+}
+
+
+/* Dormant streaming line formats: one bounded Draft at a time, no growing
+ * JSON aggregate. Consumer must discard/roll back all rows on any false
+ * result: the original blocking Rust parser/channel also emits rows before
+ * a later malformed line or I/O failure. Never activates HTTP/DB. */
+static bool stream_cancelled(const atomic_bool *cancelled,vr_error *error){
+    if(cancelled&&atomic_load(cancelled)){
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary parsing worker interrupted");return true;
+    }
+    return false;
+}
+static bool stream_line(parser *p,piece line,bool cedict,vr_dictionary_draft_visitor visitor,
+                        void *context,uint64_t *emitted,const atomic_bool *cancelled){
+    if(stream_cancelled(cancelled,p->error))return false;
+    bool okay=cedict?cedict_line(p,line):jsonl_line(p,line);
+    if(okay&&p->count>1U){vr_error_set(p->error,VR_ERROR_INTERNAL,"dictionary streaming line emitted multiple drafts");okay=false;}
+    if(okay&&p->count){
+        yyjson_mut_val *row=yyjson_mut_arr_get(p->array,0U);size_t length=0;
+        char *json=row?yyjson_mut_val_write(row,0U,&length):NULL;
+        if(!json)okay=false;
+        else if(length>CORE_OUTPUT_MAX){
+            vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary parser output exceeds bounded core budget");okay=false;
+        }else if(!visitor(json,length,context,p->error)){
+            if(p->error&&p->error->code==VR_ERROR_NONE)
+                vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary parser receiver closed");
+            okay=false;
+        }else ++*emitted;
+        free(json);
+    }
+    yyjson_mut_doc_free(p->doc);p->doc=NULL;p->array=NULL;p->count=0;p->charged=0;
+    return okay;
+}
+static bool stream_identity(const struct stat *a,const struct stat *b){
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_size==b->st_size&&
+        a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
+        a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+bool vr_dictionary_import_stream_lines_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
+                         const char *domain,vr_dictionary_draft_visitor visitor,void *context,
+                         const atomic_bool *cancelled,uint64_t *emitted,vr_error *error){
+    vr_error_clear(error);if(emitted)*emitted=0;
+    if(fd<0||!format||!source_lang||!target_lang||!domain||!visitor||!emitted){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid dictionary stream arguments");return false;
+    }
+    bool cedict=strcmp(format,"cedict")==0||strcmp(format,"cc-cedict")==0;
+    if(!cedict&&strcmp(format,"jsonl")!=0&&strcmp(format,"wiktextract")!=0){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unsupported dictionary streaming format");return false;
+    }
+    parser p={.source=literal(source_lang),.target=literal(target_lang),.domain=literal(domain),
+              .error=error,.jsonl_max_bytes=VR_DICTIONARY_STREAM_LINE_MAX};
+    if(p.source.n>CORE_FORM_MAX||p.target.n>CORE_FORM_MAX||p.domain.n>CORE_FORM_MAX||
+       !utf8(p.source)||!utf8(p.target)||!utf8(p.domain)){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream defaults exceed bound");return false;
+    }
+    struct stat before,after;
+    if(fstat(fd,&before)!=0||!S_ISREG(before.st_mode)||before.st_size<0){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary stream requires regular archive fd");return false;
+    }
+    if((uint64_t)before.st_size>VR_DICTIONARY_STREAM_FILE_MAX){
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary upload exceeds 512 MiB");return false;
+    }
+    if(stream_cancelled(cancelled,error))return false;
+    UErrorCode e=U_ZERO_ERROR;p.cm=ucasemap_open("",0,&e);
+    char *line=malloc(VR_DICTIONARY_STREAM_LINE_MAX);
+    unsigned char *chunk=malloc(64U*1024U);
+    bool okay=false;off_t offset=0;size_t line_n=0;
+    if(!p.cm||U_FAILURE(e)||!line||!chunk)goto done;
+    while(offset<before.st_size){
+        if(stream_cancelled(cancelled,error))goto done;
+        off_t remaining=before.st_size-offset;
+        size_t want=remaining<(off_t)(64U*1024U)?(size_t)remaining:64U*1024U;
+        ssize_t got=pread(fd,chunk,want,offset);
+        if(got<0&&errno==EINTR)continue;
+        if(got<=0){
+            vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary archive changed or read failed");goto done;
+        }
+        offset+=(off_t)got;
+        for(size_t at=0;at<(size_t)got;){
+            const unsigned char *newline=memchr(chunk+at,'\n',(size_t)got-at);
+            size_t n=newline?(size_t)(newline-(chunk+at))+1U:(size_t)got-at;
+            if(n>VR_DICTIONARY_STREAM_LINE_MAX-line_n){
+                vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,cedict?"dictionary CEDICT line exceeds 4 MiB bounded streaming limit":
+                    "dictionary JSONL line exceeds 4 MiB");goto done;
+            }
+            memcpy(line+line_n,chunk+at,n);line_n+=n;at+=n;
+            if(newline){
+                if(!stream_line(&p,(piece){line,line_n},cedict,visitor,context,emitted,cancelled))goto done;
+                line_n=0;
+            }
+        }
+    }
+    if(line_n&&!stream_line(&p,(piece){line,line_n},cedict,visitor,context,emitted,cancelled))goto done;
+    if(stream_cancelled(cancelled,error))goto done;
+    if(fstat(fd,&after)!=0||!stream_identity(&before,&after)){
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary archive changed during parsing");goto done;
+    }
+    okay=true;
+done:
+    yyjson_mut_doc_free(p.doc);if(p.cm)ucasemap_close(p.cm);
+    free(line);free(chunk);
+    if(!okay&&error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary streaming allocation failed");
+    return okay;
 }
 
 bool vr_dictionary_import_parse_core(const char *format,const unsigned char *bytes,size_t length,

@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #define VR_DICTIONARY_MULTIPART_MAX (3U*1024U*1024U)
 
 #define VR_DICTIONARY_CORE_FILE_MAX (2U*1024U*1024U)
@@ -33,4 +34,13 @@ bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t 
 bool vr_dictionary_import_boundary(const char *media,char boundary[71]);
 int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const char *boundary,
                                    const char *body,size_t length,const atomic_bool *cancelled,char **response,vr_error *error);
+/* Dormant caller-owned regular archive fd, no path or DB. Sequential row
+ * callback is borrowed for call only; false after earlier rows requires
+ * caller rollback, not a partial successful import. fd offset unchanged. */
+#define VR_DICTIONARY_STREAM_FILE_MAX (512ULL*1024ULL*1024ULL)
+#define VR_DICTIONARY_STREAM_LINE_MAX (4U*1024U*1024U)
+typedef bool (*vr_dictionary_draft_visitor)(const char *json,size_t length,void *context,vr_error *error);
+bool vr_dictionary_import_stream_lines_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
+                         const char *domain,vr_dictionary_draft_visitor visitor,void *context,
+                         const atomic_bool *cancelled,uint64_t *emitted,vr_error *error);
 #endif
