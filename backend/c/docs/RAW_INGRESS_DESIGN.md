@@ -200,3 +200,104 @@ proof; recommend first evaluate supported MHD URI and length-aware
 header APIs after dependency approval, or offline llhttp byte-span
 parser capability if needed. No production route, dependency or
 server changes, no package installation.
+
+## Offline dependency recheck and repository binding boundary (2ecad517)
+
+Local read-only checks: neither libmicrohttpd-dev nor libmicrohttpd12t64
+installed; no microhttpd.h in installed include paths, no pkg-config
+entry, no matching cached apt archive. Existing Debian trixie apt
+metadata offers both version 1.0.1-4, but metadata is not an offline
+dependency. No network/apt install/download authorized, so MHD
+capability experiment is blocked.
+
+Caddy also not installed or cached locally. Prior independent Caddy
+2.11.2 (trixie-backports) package was extracted into a disposable
+directory and removed after test. Its recorded package hash
+e11c13b0e0e62ec7b28a04add94b9af276c27fa8e7ee6c0da6165fb7cb8c3989
+is historical evidence, not a currently available binary. Do not
+download/install without separate approval. A narrow future encoded
+slash exception is only a proposal: exact PATCH literal
+/api/v1/render-management/workers/<canonical UUID>/devices/ prefix,
+then the previously synthetic advertised Linux-shaped tail
+linux:/dev/dri/renderD128 (literal colon/slashes or exact %3A/%2F
+spellings, either hex case; for broader numeric suffix, test actual
+advertised matching first). No encoded static prefixes, arbitrary
+slash, dot/empty segment, double-escaped separator, backslash/control,
+or query-derived route data. Existing general/device/artifact gate
+unchanged. Require actual Caddy H1/H2, synthetic PostgreSQL exact
+original Rust/C label update, unadvertised ID, native/V1 gate, auth,
+wrong method and unchanged snapshot on rejected variants. Cannot
+claim without binary and actual test. Known literal tail fixture is
+not proof of deployed Linux device IDs.
+
+### Repository deployment boundary (tracked templates only)
+
+No production service configuration or runtime secrets inspected.
+deploy/rust-native/run-role.sh fixes TCP loopback on 18080 (API),
+18082 (Bili), 18083 (subtitle), 18084 (YouTube), 18086 (egress),
+18087 (SAU); web via Nginx on loopback13001. systemd/videoroll-rust@
+and Web service use same videoroll user/group; no PrivateNetwork,
+JoinsNamespaceOf, IPAddressDeny/Allow or socket ACL separating
+callers. C config/LWS context use TCP host/port. Egress/SAU default
+loopback unless explicit container-bind opt-in, but loopback is not
+an exclusive trusted gate. Host-local processes/host-network
+containers can still reach loopback. Env example trusts loopback
+proxy CIDRs, not unique ingress identity. Template is not proof of
+actual deployed runtime state.
+
+Nginx template passes matching /api/v1 and render-workers/v1 with
+no replacement URI, but /api/ and /api/ws/ aliases use proxy_pass
+with replacement URI; /playout/ rewrite and internal desktop grant
+subrequest construct paths. Nginx official docs state location
+matching uses normalized URI and proxy_pass with URI replaces
+matching normalized part. Upstream raw gate after transformations
+cannot recover wire target identity. Any Nginx-based raw gate must
+use original $request_uri before normalized location/rewrites,
+scoped for every API/worker alias while retaining separate desktop
+auth, ffplayout and static paths. Existing Caddy orig_uri proof
+must occur at first proxy hop, not downstream of URI-changing
+proxy; no config change. References:
+https://nginx.org/en/docs/http/ngx_http_core_module.html
+https://nginx.org/en/docs/http/ngx_http_proxy_module.html
+Caddy Unix upstream and method/URI behavior:
+https://caddyserver.com/docs/caddyfile/directives/reverse_proxy
+
+### Actual installed LWS filesystem Unix socket boundary capability
+
+tests/raw_ingress_uds_probe.py compiles separate read-only fixture
+with installed LWS public API, no project dependency or production
+server. In disposable net namespace sole lo, invokes documented
+LWS_SERVER_OPTION_UNIX_SOCK with filesystem iface and
+unix_socket_perms owner:group. Installed header states mode0660.
+Root fixture temp dir mode0711, socket actual0660 daemon:nogroup;
+no TCP listener at all (ss -H -ltn inside only private namespace).
+Distinct nonroot gate-like child with permitted group connects from
+outside namespace over filesystem UDS and gets synthetic /health200;
+other UID/group and same gate UID with wrong group fail EACCES
+while directory searchable. Default/same namespace invocation
+refused. Numeric child credentials set via setpriv only, no user/
+group/account configuration modified. Normal and ASan/UBSan/LSan
+fixture passes (prebuilt installed LWS), rerun on exact detached
+worktree after connector session recovery. This proves socket
+capability, not application raw gate or production deployment.
+Root, owner/authorized group or compromised gate can bypass.
+
+Preferred future boundary with explicit review: per-role filesystem
+Unix listeners only, no simultaneous direct TCP backend. Distinct
+gate and service UID/GID, dedicated socket group containing only
+those identities, parent directory not writable by clients/gate,
+neither abstract socket nor world-writable socket. Gate receives all
+external AND internal HTTP callers needing raw routing; existing TCP
+port callers can point to gated listener instead of direct backend,
+with original auth. Do not grant every same-UID service/worker/host
+container direct socket access or treat loopback as exclusive gate.
+Existing CLI supports host:port only; actual UDS config, path/
+ownership lifecycle, role call sites/health checks and proxy
+integration require separate source-first implementation.
+Full PrivateNetwork switch would break existing DB/internal/model/
+egress TCP dependencies unless redesigned; UDS-only ingress would
+not remove legitimate outbound access. Acceptance: gate alone can
+reach protected backend; remote, other local UID/group/container
+and direct TCP cannot; actual H1/H2 malformed requests via every
+public/internal alias cause no mutation and valid authorized
+requests preserve original behavior. Production unchanged.
