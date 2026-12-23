@@ -261,6 +261,9 @@
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
 
+### 本次迁移记录：PostgreSQL COMMIT 命令标签安全修复
+- 现有 C libpq commit wrapper 以前将任意 PGRES_COMMAND_OK 判断为提交成功；真实 PG18 已 abort transaction 后 COMMIT 可返回成功协议状态但命令标签 ROLLBACK。现在同时要求 PQcmdStatus == COMMIT，不变其他事务接口/生产配置。`db_commit_differential.py` 实际隔离 PG18 psql 证明 ROLLBACK tag，C 成功提交/abort COMMIT false/已提交行仍正确；原 `subtitle_queue_settings_differential.py` 双入口、版本/并发/回滚/提交后查询回归通过。为后续 context 写入文件/DB 一致性基础；commit false 不应被当作可安全删除已安装文件（网络结果可能不确定）。
+
 ### 本次迁移记录：手工 translation-context PUT 前置纯 delta/affected indices（未接入写路由）
 - 编码前完整读 Rust `subtitle_context_write_v1.rs::{term_map,changed_source_terms,contains_term,affected_indices,save_context}`、原 `subtitle_management_v1::context_memory/read_job_report`、原 manual context fixture/前端。写语义：latest original subtitle_job FOR UPDATE；旧 key missing 容忍但 malformed/path fail，规范化 memory 非空、summary trim/truncate/fallback，latest segments_json asset 仅按 created_at/id，原 cue filter secondary-only 行仍计编号但只匹配 primary text；生成 sub/task/translation_context/manual-uuid.json、atomic rename、同事务更新 pointer/updated_at，写失败/commit 回滚文件。真实 PUT 尚未激活，下一批须保留行锁/不可覆盖写/失败清理、commit outcome unknown 的安全边界、body/auth/FS lane。
 - C 暴露原 GET 共用 memory normalizer（不是复制），纯 `subtitle_context_delta` 规范化输入上限 32*9+64+32 条每边、ICU root lowercase（非 NFKC/casefold），按原 UTF8 key lexicographic/order + last duplicate，比较完整 trimmed record，union key sorted 后新值优先、exact name 去重保序；原 ASCII latin/digit 边界/nonoverlap 与非 Latin substring、only primary 匹配，secondary-only 计 cue index、1-based。线性扫描 segments，预 lower 每个 term/行，匹配 aggregate bytes 128MiB 超限 fail closed（原 Rust 无此限；未来不在 row lock 持有期间无限处理）。没有读取/writes 真实 artifact、DB/HTTP 或 runtime。

@@ -215,6 +215,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_egress_resolver_stage_test PRIVATE vr_egress_policy)
     target_compile_options(vr_egress_resolver_stage_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_db_commit_test tests/db_commit.c)
+    target_link_libraries(vr_db_commit_test PRIVATE vr_db vr_app)
+    target_compile_options(vr_db_commit_test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_subtitle_context_delta_test tests/subtitle_context_delta.c)
     target_link_libraries(vr_subtitle_context_delta_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_context_delta_test PRIVATE

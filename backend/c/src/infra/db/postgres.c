@@ -343,7 +343,10 @@ bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error) {
     }
     result = PQexec(transaction->pool->connections[transaction->connection_index].connection,
                     "COMMIT");
-    succeeded = result != NULL && PQresultStatus(result) == PGRES_COMMAND_OK;
+    /* PostgreSQL COMMIT on an already aborted transaction can succeed at
+     * protocol level with command tag ROLLBACK. Never report that as a commit. */
+    succeeded = result != NULL && PQresultStatus(result) == PGRES_COMMAND_OK &&
+                strcmp(PQcmdStatus(result),"COMMIT")==0;
     if (result != NULL) {
         PQclear(result);
     }
