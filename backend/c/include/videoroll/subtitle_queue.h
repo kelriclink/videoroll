@@ -8,4 +8,6 @@ bool vr_subtitle_queue_settings_snapshot(vr_db_pool *db,uint32_t worker_count,
 int vr_subtitle_queue_settings_write(vr_db_pool *db,uint32_t worker_count,
                                      const char *body,size_t length,char **response,
                                      const char **detail,vr_error *error);
+bool vr_subtitle_task_queue_read(vr_db_pool *db,uint32_t worker_count,int64_t limit,
+                                  char **response,vr_error *error);
 #endif

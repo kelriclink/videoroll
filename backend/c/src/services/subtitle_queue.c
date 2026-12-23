@@ -232,3 +232,236 @@ int vr_subtitle_queue_settings_write(vr_db_pool *db,uint32_t worker_count,
     vr_db_result_free(result);
     return vr_subtitle_queue_settings_snapshot(db,worker_count,response,e)?200:500;
 }
+
+/* Read-only task queue: original SQL candidate selection and event history.
+ * Native vs legacy precedence is projected explicitly. ASR live-broker waits
+ * are not synthesized; until the local framed-status adapter is migrated,
+ * this route is partial. */
+bool vr_subtitle_task_queue_read(vr_db_pool *db,uint32_t worker_count,int64_t limit,char **response,vr_error *e) {
+    static const char *const sql_parts[]={
+        "WITH selected AS (WITH candidates AS ( "
+        "        SELECT j.task_id FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id "
+        "          WHERE w.state='running' AND w.current_stage=j.stage AND w.generation=j.generation "
+        "            AND j.state IN ('pending','running','awaiting') "
+        "        UNION "
+        "        SELECT task_id FROM render_jobs WHERE status::text IN('queued','running') "
+        "        UNION "
+        "        SELECT task_id FROM subtitle_jobs WHERE status::text IN('queued','running') "
+        "        UNION "
+        "        SELECT task_id FROM pipeline_runs "
+        "          WHERE workflow_name='VideoPipelineV1' "
+        "          AND state IN('submitting','submitted','running','cancel_requested','launch_failed') "
+        "        UNION "
+        "        SELECT (substring(operation_key from 18))::uuid AS task_id FROM operation_inbox "
+        "          WHERE operation_key ~ '^youtube-download:[0-9a-fA-F-]{36}$' "
+        "          AND status IN ('pending','processing') "
+        "      ) "
+        "      SELECT t.id AS task_id,t.priority,t.created_at AS task_created,t.updated_at AS task_updated, "
+        "             t.error_message AS task_error,t.status::text AS task_status,COALESCE(t.publish_meta_json->>'title',t.publish_meta_json#>>'{meta,title}',t.source_url) AS task_title, "
+        "             v.result AS v_result,v.id AS v_id,v.stage AS v_stage,v.state AS v_state, "
+        "             v.lease_until AS v_lease,v.last_error AS v_error,v.attempts AS v_attempts,v.max_attempts AS v_max_attempts,v.available_at AS v_available, "
+        "             v.created_at AS v_created,v.updated_at AS v_updated, "
+        "             sv.id AS subtitle_id,sv.status::text AS subtitle_state, "
+        "             sv.progress AS subtitle_progress,sv.error_message AS subtitle_error, "
+        "             sv.created_at AS subtitle_created,sv.updated_at AS subtitle_updated, "
+        "             rj.id AS render_id,rj.subtitle_job_id AS render_subtitle_id, "
+        "             rj.status::text AS render_state,rj.progress AS render_progress, "
+        "             rj.error_message AS render_error,rj.created_at AS render_created, ",
+        "             rj.updated_at AS render_updated, "
+        "             p.state AS pipeline_state,p.error_message AS pipeline_error, "
+        "             p.created_at AS pipeline_created,p.updated_at AS pipeline_updated, "
+        "             d.status AS download_state,d.lease_until AS download_lease, "
+        "             d.last_error AS download_error,d.created_at AS download_created, "
+        "             d.updated_at AS download_updated, "
+        "             prog.percent AS download_progress "
+        "      FROM tasks t JOIN candidates c ON c.task_id=t.id "
+        "      LEFT JOIN LATERAL ( "
+        "         SELECT j.id,j.stage,j.state,j.lease_until,j.last_error,j.created_at,j.updated_at,j.attempts,j.max_attempts,j.available_at,j.result "
+        "         FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id "
+        "         WHERE j.task_id=t.id AND t.runtime_owner='rust' AND w.state='running' "
+        "             AND w.current_stage=j.stage AND w.generation=j.generation "
+        "             AND j.state IN ('pending','running','awaiting') "
+        "         ORDER BY w.generation DESC,j.created_at DESC LIMIT 1 "
+        "      ) v ON TRUE "
+        "      LEFT JOIN LATERAL ( "
+        "         SELECT sj.id,sj.status,sj.progress,sj.error_message,sj.created_at,sj.updated_at "
+        "         FROM subtitle_jobs sj "
+        "         WHERE sj.task_id=t.id AND sj.status::text IN ('queued','running') "
+        "           AND ( "
+        "             (v.stage='subtitle' AND sj.id=v.id) "
+        "             OR (sj.status::text='running' AND sj.lease_owner IS NOT NULL AND "
+        "                sj.lease_owner<>'' AND sj.lease_until>now()) "
+        "             OR EXISTS ( "
+        "                SELECT 1 FROM pipeline_runs q "
+        "                WHERE q.task_id=t.id AND q.workflow_name='SubtitleJobV1' "
+        "                  AND q.state IN ('submitting','submitted','running','cancel_requested') "
+        "                  AND q.request_json->>'job_id'=sj.id::text) "
+        "           ) "
+        "         ORDER BY (sj.id=v.id) DESC NULLS LAST,sj.updated_at DESC,sj.created_at DESC LIMIT 1 "
+        "      ) sv ON TRUE "
+        "      LEFT JOIN LATERAL ( ",
+        "         SELECT r.id,r.subtitle_job_id,r.status,r.progress,r.error_message, "
+        "           r.created_at,r.updated_at "
+        "         FROM render_jobs r "
+        "         WHERE r.task_id=t.id AND "
+        "           (r.status::text='queued' OR "
+        "             (r.status::text='running' AND r.lease_owner IS NOT NULL AND "
+        "              r.lease_owner<>'' AND r.lease_until>now())) "
+        "         ORDER BY r.updated_at DESC,r.created_at DESC LIMIT 1 "
+        "      ) rj ON TRUE "
+        "      LEFT JOIN LATERAL ( "
+        "         SELECT state,error_message,created_at,updated_at FROM pipeline_runs p "
+        "         WHERE p.task_id=t.id AND p.workflow_name='VideoPipelineV1' "
+        "         AND p.state IN ('submitting','submitted','running','cancel_requested','launch_failed') "
+        "         ORDER BY p.created_at DESC LIMIT 1 "
+        "      ) p ON TRUE "
+        "      LEFT JOIN LATERAL ( "
+        "         SELECT status,lease_until,last_error,created_at,updated_at FROM operation_inbox op "
+        "         WHERE op.operation_key='youtube-download:'||t.id::text "
+        "           AND op.status IN ('pending','processing') "
+        "         ORDER BY op.created_at ASC LIMIT 1 "
+        "      ) d ON TRUE "
+        "      LEFT JOIN LATERAL ( "
+        "         SELECT percent FROM vr2_download_progress dp "
+        "         WHERE dp.task_id=t.id AND dp.job_id=v.id LIMIT 1 "
+        "      ) prog ON TRUE "
+        "      WHERE t.status::text<>'canceled' "
+        "        AND (v.id IS NOT NULL OR (t.runtime_owner<>'rust' AND t.status::text<>'published' AND (sv.id IS NOT NULL OR "
+        "             rj.id IS NOT NULL OR p.state IS NOT NULL OR d.status IS NOT NULL))) "
+        "      ORDER BY t.priority DESC,t.created_at ASC "
+        "      LIMIT $1), "
+        "classified AS ( "
+        " SELECT *, row_number() OVER (ORDER BY priority DESC,task_created ASC) AS selection_order, "
+        "   CASE WHEN v_id IS NOT NULL THEN v_state='awaiting' OR (v_state='running' AND COALESCE(extract(epoch FROM v_lease)>$2::numeric+$3::numeric/1000000000,false)) "
+        "      WHEN render_id IS NOT NULL THEN render_state='running' "
+        "      WHEN subtitle_id IS NOT NULL THEN subtitle_state='running' ",
+        "      WHEN download_state IS NOT NULL THEN download_state='processing' AND COALESCE(extract(epoch FROM download_lease)>$2::numeric+$3::numeric/1000000000,false) "
+        "      ELSE COALESCE(pipeline_state='running',false) END AS live, "
+        "   CASE WHEN v_id IS NOT NULL THEN v_created WHEN render_id IS NOT NULL THEN render_created WHEN subtitle_id IS NOT NULL THEN subtitle_created "
+        "      WHEN download_state IS NOT NULL THEN download_created WHEN pipeline_state IS NOT NULL THEN pipeline_created ELSE task_created END AS created, "
+        "   CASE WHEN v_id IS NOT NULL THEN v_updated WHEN render_id IS NOT NULL THEN render_updated WHEN subtitle_id IS NOT NULL THEN subtitle_updated "
+        "      WHEN download_state IS NOT NULL THEN download_updated WHEN pipeline_state IS NOT NULL THEN pipeline_updated ELSE task_updated END AS updated "
+        " FROM selected "
+        "), projected AS ( "
+        " SELECT *, CASE WHEN v_id IS NOT NULL THEN CASE WHEN NOT live AND v_stage IN ('download','render','publish','dubbing') THEN 'waiting_'||v_stage ELSE v_stage END "
+        "    WHEN render_id IS NOT NULL THEN CASE WHEN live THEN 'render' ELSE 'waiting_render' END "
+        "    WHEN subtitle_id IS NOT NULL THEN 'subtitle' WHEN download_state IS NOT NULL THEN 'waiting_download' "
+        "    WHEN pipeline_state='launch_failed' THEN 'workflow_retry' ELSE 'workflow' END AS stage, "
+        " CASE WHEN v_id IS NOT NULL THEN CASE WHEN live THEN NULL "
+        "    WHEN v_state='running' AND v_stage='publish' THEN '投稿租约已失效，等待未知回执核对' "
+        "    WHEN v_attempts>=v_max_attempts THEN '阶段尝试次数已耗尽，等待恢复结算' "
+        "    WHEN v_state='pending' AND extract(epoch FROM v_available)<=$2::numeric+$3::numeric/1000000000 THEN NULL "
+        "    ELSE v_error END "
+        "    WHEN render_id IS NOT NULL THEN render_error WHEN subtitle_id IS NOT NULL THEN subtitle_error WHEN download_state IS NOT NULL THEN download_error "
+        "    WHEN pipeline_state='launch_failed' THEN 'Waiting to retry Hatchet launch: '||COALESCE(NULLIF(pipeline_error,''),'workflow service unavailable') "
+        "    ELSE task_error END AS error, "
+        " CASE WHEN v_id IS NOT NULL AND NOT live AND v_state='pending' THEN CASE WHEN extract(epoch FROM v_available)<=$2::numeric+$3::numeric/1000000000 THEN '等待调度槽位' ELSE '等待延迟重试或资源恢复' END END AS waiting, ",
+        " CASE WHEN v_id IS NOT NULL THEN CASE WHEN v_stage='download' THEN COALESCE(download_progress,0) "
+        "    WHEN v_stage='subtitle' AND subtitle_id=v_id THEN COALESCE(subtitle_progress,0) "
+        "    WHEN v_stage='dubbing' AND live AND jsonb_typeof(v_result#>'{dubbing_progress,progress}')='number' "
+        "      AND v_result#>>'{dubbing_progress,progress}' ~ '^-?[0-9]+$' THEN CASE WHEN (v_result#>>'{dubbing_progress,progress}')::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN LEAST(99,GREATEST(0,(v_result#>>'{dubbing_progress,progress}')::numeric))::int ELSE 0 END "
+        "    WHEN v_stage='render' AND jsonb_typeof(v_result#>'{render_progress,progress}')='number' "
+        "      THEN trunc(LEAST(99,GREATEST(0,(v_result#>>'{render_progress,progress}')::numeric)))::int ELSE 0 END "
+        "    WHEN render_id IS NOT NULL THEN render_progress WHEN subtitle_id IS NOT NULL THEN subtitle_progress ELSE 0 END AS progress, "
+        " to_char(created AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS')||CASE WHEN extract(microseconds FROM created)::bigint%1000000=0 THEN '' WHEN extract(microseconds FROM created)::bigint%1000=0 THEN '.'||to_char(created AT TIME ZONE 'UTC','MS') ELSE '.'||to_char(created AT TIME ZONE 'UTC','US') END||'Z' AS created_iso, "
+        " to_char(updated AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS')||CASE WHEN extract(microseconds FROM updated)::bigint%1000000=0 THEN '' WHEN extract(microseconds FROM updated)::bigint%1000=0 THEN '.'||to_char(updated AT TIME ZONE 'UTC','MS') ELSE '.'||to_char(updated AT TIME ZONE 'UTC','US') END||'Z' AS updated_iso "
+        " FROM classified "
+        "), items AS ( "
+        " SELECT v_id AS id, row_number() OVER (ORDER BY live DESC,priority DESC,created_iso COLLATE \"C\",selection_order) AS ord, "
+        " jsonb_build_object('task_id',task_id,'state',CASE WHEN live THEN 'running' ELSE 'queued' END,'stage',stage, "
+        " 'task_status',task_status,'task_title',task_title,'dubbing_progress',CASE WHEN v_stage='dubbing' THEN v_result->'dubbing_progress' END, "
+        " 'render_progress',CASE WHEN v_stage IN ('dubbing','render') THEN v_result->'render_progress' END,'native_job_id',v_id, "
+        " 'local_render_ready',COALESCE(v_stage='dubbing' AND v_result->'local_render_ready'='true'::jsonb,false), ",
+        " 'estimated_render_seconds',CASE WHEN v_stage='dubbing' AND jsonb_typeof(v_result->'estimated_render_seconds')='number' "
+        " AND v_result->>'estimated_render_seconds' ~ '^[0-9]+$' THEN CASE WHEN (v_result->>'estimated_render_seconds')::numeric<=18446744073709551615 THEN v_result->'estimated_render_seconds' END END, "
+        " 'priority',priority,'subtitle_job_id',CASE WHEN v_stage='subtitle' THEN v_id WHEN v_id IS NULL AND render_id IS NOT NULL THEN COALESCE(render_subtitle_id,subtitle_id) ELSE subtitle_id END, "
+        " 'render_job_id',CASE WHEN v_stage='render' THEN v_id ELSE render_id END, "
+        " 'progress',LEAST(100,GREATEST(0,progress)), 'stage_elapsed_seconds',GREATEST(0,trunc($2::numeric+$3::numeric/1000000000-extract(epoch FROM created)))::bigint, "
+        " 'error_message',error,'historical_error',v_error,'waiting_reason',waiting,'created_at',created_iso,'updated_at',updated_iso) AS value "
+        " FROM projected "
+        "), dubbing AS (SELECT j.id AS id, row_number() OVER (ORDER BY (j.state='running' AND j.lease_until>now()) DESC NULLS LAST,t.priority DESC,j.created_at) AS ord,jsonb_build_object( "
+        "        'task_id',t.id,'dubbing_job_id',j.id,'native_job_id',j.id, "
+        "        'task_title',COALESCE(NULLIF(title.value_json->>'translated_title',''),NULLIF(title.value_json->>'source_title',''),t.publish_meta_json->>'title',t.source_url), "
+        "        'task_status',t.status::text,'priority',t.priority, "
+        "        'state',CASE WHEN j.state='awaiting' OR (j.state='running' AND j.lease_until>now()) THEN 'running' ELSE 'queued' END, "
+        "        'stage',CASE WHEN j.state='awaiting' OR (j.state='running' AND j.lease_until>now()) THEN 'dubbing' ELSE 'waiting_dubbing' END, "
+        "        'progress',CASE WHEN jsonb_typeof(j.result#>'{dubbing_progress,progress}')='number' THEN LEAST(99,GREATEST(0,(j.result#>>'{dubbing_progress,progress}')::int)) ELSE 0 END, "
+        "        'attempt',j.attempts,'max_attempts',j.max_attempts, "
+        "        'dubbing_progress',j.result->'dubbing_progress','render_progress',j.result->'render_progress', "
+        "        'local_render_ready',COALESCE(j.result->'local_render_ready'='true'::jsonb,false), ",
+        "        'estimated_render_seconds',j.result->'estimated_render_seconds', "
+        "        'stage_elapsed_seconds',GREATEST(0,EXTRACT(EPOCH FROM now()-j.created_at)::bigint), "
+        "        'error_message',j.last_error,'created_at',j.created_at,'updated_at',j.updated_at) AS value "
+        "        FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id "
+        "        LEFT JOIN app_settings title ON title.key='task.title.'||t.id::text "
+        "        WHERE j.stage='dubbing' AND j.state IN ('pending','running','awaiting') "
+        "          AND w.state='running' AND w.generation=j.generation "
+        "          AND (w.current_stage=j.stage OR (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb)) "
+        "          AND t.runtime_owner='rust' AND t.status::text<>'canceled' "
+        "        ORDER BY (j.state='running' AND j.lease_until>now()) DESC NULLS LAST,t.priority DESC,j.created_at LIMIT $1), "
+        "ids AS (SELECT id FROM items WHERE id IS NOT NULL UNION SELECT id FROM dubbing), "
+        "events AS ( "
+        "        SELECT e.job_id,e.kind,e.created_at,e.details, "
+        "          lead(e.kind) OVER part AS next_kind,lead(e.created_at) OVER part AS next_at,lead(e.details) OVER part AS next_details "
+        "        FROM workflow_events e WHERE e.workflow_id IN (SELECT workflow_id FROM vr2_jobs WHERE id IN (SELECT id FROM ids)) AND e.job_id IN (SELECT id FROM ids) AND e.kind IN ('job.claimed','job.succeeded','job.failed_attempt','job.global_paused','job.infrastructure_deferred','job.local_render_ready','job.awaiting','job.operator_recovered','job.reboot_recovered') "
+        "        WINDOW part AS(PARTITION BY e.job_id ORDER BY e.created_at,e.id) "
+        "      ), observed AS ( "
+        "        SELECT job_id,min(created_at) FILTER(WHERE kind='job.claimed') AS first_claim, "
+        "          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.claimed' AND (next_kind IN ('job.succeeded','job.failed_attempt','job.global_paused','job.infrastructure_deferred','job.local_render_ready','job.awaiting') OR next_kind IS NULL) AND COALESCE(next_details->>'reason','')<>'lease_attempt_budget_exhausted') AS execution, ",
+        "          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.failed_attempt' AND details->>'state'='pending') AS retry_wait, "
+        "          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.infrastructure_deferred') AS infrastructure_wait, "
+        "          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.global_paused') AS pause_wait, "
+        "          sum(extract(epoch from COALESCE(next_at,now())-created_at)) FILTER(WHERE kind='job.local_render_ready') AS render_wait, "
+        "          sum(extract(epoch from next_at-created_at)) FILTER(WHERE kind='job.claimed' AND (next_kind IN ('job.claimed','job.reboot_recovered') OR next_details->>'reason'='lease_attempt_budget_exhausted')) AS interrupted_unknown, "
+        "          count(*) FILTER(WHERE kind='job.claimed') AS claims "
+        "        FROM events GROUP BY job_id "
+        "      ), "
+        "      timing AS (SELECT j.id,jsonb_build_object( "
+        "        'initial_queue_seconds',GREATEST(0,extract(epoch from COALESCE(j.started_at,now())-j.created_at)::bigint), "
+        "        'observed_execution_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.execution,0)::bigint END, "
+        "        'observed_retry_wait_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.retry_wait,0)::bigint END, "
+        "        'observed_infrastructure_wait_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.infrastructure_wait,0)::bigint END, "
+        "        'observed_pause_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.pause_wait,0)::bigint END, "
+        "        'observed_render_queue_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.render_wait,0)::bigint END, "
+        "        'interrupted_unattributed_seconds',CASE WHEN o.claims>0 THEN COALESCE(o.interrupted_unknown,0)::bigint END, "
+        "        'partial_history',o.first_claim IS NULL OR j.started_at<o.first_claim-interval '1 second') AS value "
+        "      FROM vr2_jobs j LEFT JOIN observed o ON o.job_id=j.id WHERE j.id IN (SELECT id FROM ids)) "
+        "SELECT jsonb_build_object('running_count',(SELECT count(*) FROM items WHERE value->>'state'='running'), "
+        " 'queued_count',(SELECT count(*) FROM items WHERE value->>'state'='queued'), ",
+        " 'tasks',COALESCE((SELECT jsonb_agg(i.value||CASE WHEN t.id IS NOT NULL THEN jsonb_build_object('timing',t.value) ELSE '{}'::jsonb END ORDER BY i.ord) FROM items i LEFT JOIN timing t ON t.id=i.id),'[]'::jsonb), "
+        " 'dubbing_tasks',COALESCE((SELECT jsonb_agg(i.value||CASE WHEN t.id IS NOT NULL THEN jsonb_build_object('timing',t.value) ELSE '{}'::jsonb END ORDER BY i.ord) FROM dubbing i LEFT JOIN timing t ON t.id=i.id),'[]'::jsonb))::text, "
+        " EXISTS(SELECT 1 FROM projected WHERE v_state='pending' AND NOT live AND v_available IS NULL)::text ",
+    };
+    char timestamp[64],seconds[32],nanos[16],count[32];
+    vr_db_result *result=NULL;
+    char *settings=NULL,*queue=NULL;
+    *response=NULL;
+    if (!observed_time(timestamp,seconds,nanos,e)) return false;
+    (void)snprintf(count,sizeof(count),"%lld",(long long)limit);
+    size_t sql_length=1U;
+    for(size_t i=0;i<sizeof(sql_parts)/sizeof(sql_parts[0]);++i) sql_length+=strlen(sql_parts[i]);
+    char *sql=malloc(sql_length);
+    if (!sql) {vr_error_set(e,VR_ERROR_INTERNAL,"task queue SQL allocation failed");return false;}
+    char *cursor=sql;
+    for(size_t i=0;i<sizeof(sql_parts)/sizeof(sql_parts[0]);++i) {
+        size_t n=strlen(sql_parts[i]); memcpy(cursor,sql_parts[i],n);cursor+=n;
+    }
+    *cursor='\0';
+    bool queried=queue_query(db,sql,3,(const char *const[]){count,seconds,nanos},false,&result,e);
+    free(sql);
+    if (!queried) return false;
+    size_t length=0;
+    const char *invalid=vr_db_result_value(result,0,1,NULL);
+    const char *value=vr_db_result_value(result,0,0,&length);
+    if (value && invalid && strcmp(invalid,"false")==0 && length<=QUEUE_JSON_MAX) queue=strdup(value);
+    vr_db_result_free(result);
+    if (!queue) {vr_error_set(e,VR_ERROR_INTERNAL,"task queue projection unavailable");return false;}
+    if (!vr_subtitle_queue_settings_snapshot(db,worker_count,&settings,e)) {free(queue);return false;}
+    size_t n=strlen(queue)+strlen(settings)+16U;
+    if (n<=QUEUE_JSON_MAX) {
+        *response=malloc(n);
+        if (*response) (void)snprintf(*response,n,"{\"settings\":%s,%s",settings,queue+1);
+    }
+    free(queue);free(settings);
+    return *response!=NULL;
+}

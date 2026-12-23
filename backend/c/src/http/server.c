@@ -287,7 +287,8 @@ struct vr_http_queue_job {
     vr_http_queue_state *state;
     vr_db_pool *database;
     uint32_t worker_count;
-    bool write,embedding;
+    bool write,embedding,task_queue;
+    int64_t task_queue_limit;
     char *request;
     size_t length;
     int status;
@@ -320,7 +321,8 @@ static void *queue_job_run(void *argument) {
             } else {
                 job->status=(job->embedding?
                     vr_subtitle_embedding_runtime_read(job->database,&job->response,&error):
-                    vr_subtitle_broker_snapshot(job->database,&job->response,&error))?200:500;
+                    (job->task_queue?vr_subtitle_task_queue_read(job->database,job->worker_count,job->task_queue_limit,&job->response,&error):
+                     vr_subtitle_broker_snapshot(job->database,&job->response,&error)))?200:500;
                 job->detail="internal server error";
             }
         }
@@ -2681,13 +2683,51 @@ static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
 
 static bool subtitle_broker_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
-        (strcmp(route->handler,"get_task_queue_broker")==0 ||
+        (strcmp(route->handler,"get_task_queue")==0 ||
+         strcmp(route->handler,"get_task_queue_broker")==0 ||
          strcmp(route->handler,"update_task_queue_settings")==0 ||
          strcmp(route->handler,"get_embedding_runtime_status")==0);
 }
 static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
                                    const vr_http_context *context,const char *handler) {
     bool write=strcmp(session->method,"PUT")==0;
+    bool task_queue=strcmp(handler,"get_task_queue")==0;
+    int64_t limit=200;
+    if (task_queue) {
+        char fragment[VR_HTTP_HEADER_CAPACITY],raw[64];
+        unsigned int count=0;
+        for (int i=0;;++i) {
+            int len=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_URI_ARGS,i);
+            if (len<0) {
+                if (lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_URI_ARGS,i)>0)
+                    return queue_response_with_type(wsi,session,400U,"Failed to deserialize query string","text/plain; charset=utf-8",NULL,NULL);
+                break;
+            }
+            if (len>=5 && !memcmp(fragment,"limit",5U) && (len==5 || fragment[5]=='=')) ++count;
+        }
+        const char *invalid=NULL;
+        if (count>1U) invalid="duplicate field `limit`";
+        else if (count==1U) {
+            int len=lws_get_urlarg_by_name_safe(wsi,"limit",raw,(int)sizeof(raw));
+            char *end=NULL;
+            errno=0;
+            if (len<=0) invalid="limit: cannot parse integer from empty string";
+            else if ((size_t)len>=sizeof(raw)-1U || memchr(raw,'\0',(size_t)len) ||
+                     (raw[0]!='+' && raw[0]!='-' && (raw[0]<'0'||raw[0]>'9')))
+                invalid="limit: invalid digit found in string";
+            else {
+                long long parsed=strtoll(raw,&end,10);
+                if (!end || end==raw || *end!='\0') invalid="limit: invalid digit found in string";
+                else if (errno==ERANGE) invalid=raw[0]=='-'?"limit: number too small to fit in target type":"limit: number too large to fit in target type";
+                else limit=parsed==0?200:parsed<1?1:parsed>2000?2000:parsed;
+            }
+        }
+        if (invalid) {
+            char message[160];
+            (void)snprintf(message,sizeof(message),"Failed to deserialize query string: %s",invalid);
+            return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
+        }
+    }
     if (write && !bilibili_auth_json_content_type(wsi))
         return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
     vr_http_queue_state *state=context->queue_state;
@@ -2705,6 +2745,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     atomic_init(&job->references,2U);atomic_init(&job->cancelled,false);atomic_init(&job->done,false);
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
+    job->task_queue=task_queue;job->task_queue_limit=limit;
     job->worker_count=context->config->worker_count;
     if (write && session->request_body_length) {
         job->length=session->request_body_length;
