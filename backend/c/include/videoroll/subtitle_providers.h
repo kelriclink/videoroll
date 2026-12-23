@@ -1,0 +1,8 @@
+#ifndef VIDEOROLL_SUBTITLE_PROVIDERS_H
+#define VIDEOROLL_SUBTITLE_PROVIDERS_H
+#include "videoroll/db.h"
+
+/* Read-only native V1 provider catalog; never returns stored key material. */
+int vr_subtitle_provider_catalog(vr_db_pool *db,char **response,
+                                const char **detail,vr_error *error);
+#endif

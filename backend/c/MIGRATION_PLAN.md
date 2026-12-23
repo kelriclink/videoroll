@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 85 | 6 | 41 |
-| `subtitle_service` | 55 | 12 | 1 | 42 |
+| `subtitle_service` | 55 | 13 | 1 | 41 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 6 | 0 | 4 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **112** | **7** | **98** |
+| **合计** | **217** | **113** | **7** | **97** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -39,6 +39,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕翻译模型服务目录读取
+- 编码前逐项核对 Rust `subtitle_providers_v1.rs::{text_or,float_or,number_or,bool_or,public_models,catalog,get_catalog,router}`、`providers.rs::read_catalog`、`settings.rs::effective`、`legacy_service_v1.rs::Boundary/guard`、`legacy_contracts.rs::service_router`、`error.rs::AppError`、原 app_settings schema，和 `python_rust_subtitle_render_diff.py` 的 provider list fixture、`src/web/src/api/translate.ts::modelProviders`。GET 只读取原 settings keys `subtitle.translate` 与 `subtitle.model_providers`，不解析或调用真实 provider，不解密 key。
+- C 显式白名单 DTO，原 Index-Translate builtin 默认/选项、旧数值/default 型别行为、custom顺序与各字段限制/默认、UTF-8 model ID trim+字节长度、200 provider/model limit、token安全整数/上下文约束、temperature数值校验、reasoning mode。原非数值 temperature 字段按 Rust opaque JSON 保留；api_key_enc 只转 boolean api_key_set，未知字段剔除，未添加任何真实凭据或出站操作。
+- 实际 Rust/C `subtitle_provider_catalog_differential.py`：隔离 PG18、随机 API/standalone 端口，26 组正负向 case 两种入口 status+完整 JSON 精确相等，覆盖 malformed legacy/default/custom、fake key sentinel不输出、limit/invalid/errors、anonymous/wrong HMAC、DB snapshot 不变。Debug 构建通过。C 既有4MiB输出边界、全部极端 legacy JSON 及服务契约整体未验收，保留 inventory_only；provider 写入、remote catalog、调用和 inference 不在本次范围。
 
 ### 本次迁移记录：字幕知识条目列表及删除
 - 补充 Chrono DTO 精度：Rust `Knowledge` 的三个顶层 `DateTime<Utc>` serde 输出对齐 UTC Z/0、3、6 位精度（参照 C `subtitle_jobs.c::UTC_TIMESTAMP`）；排序继续使用原 timestamptz，last_verified_at NULL 原样保留，不触及 aliases/sources 中同名任意 JSON。实际 Rust/C list 回归改为精确 response JSON 比较，覆盖带时区输入、0/3/6位、细微小数时间排序以及 opaque JSON。

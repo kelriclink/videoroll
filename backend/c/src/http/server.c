@@ -25,6 +25,7 @@
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/subtitle_dictionary.h"
 #include "videoroll/subtitle_knowledge.h"
+#include "videoroll/subtitle_providers.h"
 #include "videoroll/task_read.h"
 #include "videoroll/task_playout.h"
 #include "videoroll/task_create.h"
@@ -2168,6 +2169,22 @@ static bool subtitle_knowledge_route(const vr_route_contract *route) {
          strcmp(route->handler,"delete_knowledge_item_view")==0);
 }
 
+static bool subtitle_provider_catalog_route(const vr_route_contract *route) {
+    return strcmp(route->service,"subtitle_service")==0 &&
+        strcmp(route->handler,"get_model_providers")==0;
+}
+static int subtitle_provider_catalog_handler(struct lws *wsi,vr_http_session *session,
+                                              const vr_http_context *context) {
+    char *payload=NULL;
+    const char *detail=NULL;
+    vr_error error;
+    int status=vr_subtitle_provider_catalog(context->database,&payload,&detail,&error);
+    if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
+    int result=queue_response(wsi,session,200,payload);
+    free(payload);
+    return result;
+}
+
 static bool execution_uuid_from_path(const char *path, char output[37]) {
     static const char prefix[] = "/render-management/executions/";
     const char *segment;
@@ -3760,6 +3777,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
                                   "{\"detail\":\"Not Found\"}");
         }
+        if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
         if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
         if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
@@ -3958,6 +3976,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
     if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
     if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);

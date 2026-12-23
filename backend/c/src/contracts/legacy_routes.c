@@ -203,7 +203,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"subtitle_service", "GET", "/subtitle/tasks/{task_id}/quality", "get_task_subtitle_quality", NULL, "not_started", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/tasks/{task_id}/translation-context", "get_task_translation_context", NULL, "not_started", "inventory_only", true},
     {"subtitle_service", "PUT", "/subtitle/tasks/{task_id}/translation-context", "put_task_translation_context", NULL, "not_started", "inventory_only", true},
-    {"subtitle_service", "GET", "/subtitle/translate/model-providers", "get_model_providers", NULL, "not_started", "inventory_only", true},
+    {"subtitle_service", "GET", "/subtitle/translate/model-providers", "get_model_providers", NULL, "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/translate/model-providers", "create_model_provider", NULL, "not_started", "inventory_only", true},
     {"subtitle_service", "DELETE", "/subtitle/translate/model-providers/{provider_id}", "remove_model_provider", NULL, "not_started", "inventory_only", false},
     {"subtitle_service", "PUT", "/subtitle/translate/model-providers/{provider_id}", "update_model_provider", NULL, "not_started", "inventory_only", true},
