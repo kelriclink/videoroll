@@ -27,4 +27,7 @@ bool vr_terminal_pending_identity(const char *setting,size_t setting_len,
 bool vr_terminal_pending_inspect(vr_db_pool *database,int64_t limit,
                                  const atomic_bool *cancelled,
                                  vr_terminal_pending_report *report,vr_error *error);
+/* Shared original unsafe_to_delete DB predicate; caller holds only a
+ * snapshot or appropriate original transaction, never authorization. */
+bool vr_terminal_task_busy_snapshot(vr_db_transaction *tx,const char *task,bool *busy,vr_error *error);
 #endif

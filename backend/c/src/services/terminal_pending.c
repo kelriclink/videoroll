@@ -95,6 +95,11 @@ static bool bool_query(vr_db_transaction *tx,const char *sql,const char *param,b
     bool okay=vr_db_transaction_query(tx,sql,1,(const char *const[]){param},&r,error)&&bool_result(r,value);
     vr_db_result_free(r);return okay;
 }
+bool vr_terminal_task_busy_snapshot(vr_db_transaction *tx,const char *task,bool *busy,vr_error *error){
+    if(!tx||!task||!busy)return false;
+    if(!vr_task_publication_cleanup_blocked(tx,task,busy,error))return false;
+    return *busy||bool_query(tx,busy_sql,task,busy,error);
+}
 static bool active(const atomic_bool *cancelled,const struct timespec *until){
     struct timespec now;
     return (!cancelled||!atomic_load(cancelled))&&clock_gettime(CLOCK_MONOTONIC,&now)==0&&
@@ -139,8 +144,7 @@ bool vr_terminal_pending_inspect(vr_db_pool *database,int64_t limit,
             }
             vr_db_result_free(r);r=NULL;
             if(cls==VR_PENDING_UNREFERENCED_SNAPSHOT){
-                if(!vr_task_publication_cleanup_blocked(tx,task,&flag,error))goto done;
-                if(!flag&&!bool_query(tx,busy_sql,task,&flag,error))goto done;
+                if(!vr_terminal_task_busy_snapshot(tx,task,&flag,error))goto done;
                 if(flag)cls=VR_PENDING_BUSY;
                 else {
                     if(!bool_query(tx,refs_sql,v[1],&flag,error))goto done;

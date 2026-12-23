@@ -83,6 +83,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/workdir_maintenance.c
         src/services/workdir_cleanup_lock.c
         src/services/terminal_pending.c
+        src/services/terminal_native.c
         src/services/dubbing_status.c
         src/services/index_echo_status.c
         src/services/render_management.c
@@ -181,6 +182,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_translation_prompt_core_test PRIVATE vr_services)
     add_executable(vr_translate_test_core_test tests/translate_test_core.c)
     target_link_libraries(vr_translate_test_core_test PRIVATE vr_services)
+    add_executable(vr_terminal_native_core_test tests/terminal_native_core.c)
+    target_link_libraries(vr_terminal_native_core_test PRIVATE vr_services)
+    target_compile_options(vr_terminal_native_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_terminal_pending_core_test tests/terminal_pending_core.c)
     target_link_libraries(vr_terminal_pending_core_test PRIVATE vr_services)
     target_compile_options(vr_terminal_pending_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
