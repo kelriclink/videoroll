@@ -161,6 +161,22 @@ static bool context_memory(yyjson_mut_doc *out,yyjson_mut_val *memory,
     return true;
 }
 
+bool vr_subtitle_context_memory_normalize(const vr_json_document *doc,vr_json_value value,
+                                          char **out,vr_error *error) {
+    vr_error_clear(error);
+    if (out==NULL) {vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid context memory arguments");return false;}
+    *out=NULL;
+    yyjson_mut_doc *result=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *memory=result==NULL?NULL:yyjson_mut_obj(result);
+    if (memory!=NULL) {
+        yyjson_mut_doc_set_root(result,memory);
+        if (context_memory(result,memory,doc,value)) *out=yyjson_mut_write(result,0U,NULL);
+    }
+    yyjson_mut_doc_free(result);
+    if (*out!=NULL) return true;
+    vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"subtitle context memory allocation failed");return false;
+}
+
 bool vr_subtitle_context_response(const vr_json_document *report,
                                   const char *job_id,const char *key,
                                   char **out,vr_error *error) {
