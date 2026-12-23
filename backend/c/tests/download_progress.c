@@ -45,12 +45,15 @@ static int claim_manual_download(int argc, char **argv) {
     vr_error error;
     bool claimed = false;
     unsigned int seconds;
-    if (argc != 6 || !parse_u32(argv[5], &seconds)) return 2;
+    const bool next = strcmp(argv[1], "claim-ordinary-next") == 0;
+    if ((next && argc != 4) || (!next && argc != 6) ||
+        !parse_u32(argv[next ? 3 : 5], &seconds)) return 2;
     if (!vr_db_pool_open(argv[2], 1U, 10U, &database, &error)) {
         (void)fprintf(stderr, "test DB setup failed: %s\n", error.message);
         return 1;
     }
-    bool okay = strcmp(argv[1], "claim-ordinary") == 0
+    bool okay = next ? vr_download_claim_ordinary_next(database, seconds, &lease, &claimed, &error)
+        : strcmp(argv[1], "claim-ordinary") == 0
         ? vr_download_claim_ordinary(database, argv[3], argv[4], seconds, &lease, &claimed, &error)
         : vr_download_claim_manual(database, argv[3], argv[4], seconds, &lease, &claimed, &error);
     vr_db_pool_close(database);
@@ -272,7 +275,7 @@ static void test_controlled_digest(void) {
 int main(int argc, char **argv) {
     if (argc > 1 && (strcmp(argv[1],"fail")==0 || strcmp(argv[1],"defer")==0)) return settle_download(argc,argv);
     if (argc > 1 && strcmp(argv[1], "record") == 0) return record_progress(argc, argv);
-    if (argc > 1 && (strcmp(argv[1], "claim") == 0 || strcmp(argv[1], "claim-ordinary") == 0)) return claim_manual_download(argc, argv);
+    if (argc > 1 && (strcmp(argv[1], "claim") == 0 || strcmp(argv[1], "claim-ordinary") == 0 || strcmp(argv[1], "claim-ordinary-next") == 0)) return claim_manual_download(argc, argv);
     if (argc > 1 && strcmp(argv[1], "heartbeat") == 0) return heartbeat_download(argc, argv);
     if (argc > 1 && strcmp(argv[1], "attempt") == 0) return run_youtube_attempt(argc, argv);
     if (argc > 1 && strcmp(argv[1], "run") == 0) return run_youtube_download(argc, argv);

@@ -670,7 +670,7 @@ static bool runtime_identity(char *host, size_t host_capacity,
 
 static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
                               const char *workflow_id, unsigned int lease_seconds, const char *claim_kind,
-                              vr_download_job_lease *lease, bool *claimed,
+                              bool unscoped, vr_download_job_lease *lease, bool *claimed,
                               vr_error *error) {
     static const char admission_lock_sql[] =
         "SELECT pg_try_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))";
@@ -693,7 +693,7 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         " SELECT j.id,j.state AS prior_state,j.lease_until AS prior_lease_until"
         " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
         " JOIN tasks t ON t.id=j.task_id"
-        " WHERE j.task_id=$1::uuid AND j.workflow_id=$2::uuid"
+        " WHERE ($1::uuid IS NULL OR (j.task_id=$1::uuid AND j.workflow_id=$2::uuid))"
         " AND j.stage='download' AND j.attempts<j.max_attempts"
         " AND w.state='running' AND w.current_stage=j.stage"
         " AND w.generation=j.generation AND t.runtime_owner='rust'"
@@ -741,7 +741,9 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
 
     if (claimed != NULL) *claimed = false;
     if (lease != NULL) memset(lease, 0, sizeof(*lease));
-    if (database == NULL || !uuid_text(task_id) || !uuid_text(workflow_id) ||
+    if (database == NULL ||
+        (unscoped ? (task_id != NULL || workflow_id != NULL || strcmp(claim_kind,"ordinary") != 0)
+                  : (!uuid_text(task_id) || !uuid_text(workflow_id))) ||
         lease_seconds < 30U || lease_seconds > 3600U || lease == NULL ||
         claimed == NULL || error == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
@@ -749,6 +751,8 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         return false;
     }
     vr_error_clear(error);
+    const char *backend = getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+    if (unscoped && backend && strcmp(backend,"index-echo")==0) return true;
     if (!runtime_identity(host, sizeof(host), boot_id, sizeof(boot_id),
                           &has_boot_id, error) ||
         !vr_db_transaction_begin(database, &transaction, error)) goto done;
@@ -879,7 +883,7 @@ bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
                               vr_download_job_lease *lease, bool *claimed,
                               vr_error *error) {
     return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
-                                 "manual", lease, claimed, error);
+                                 "manual", false, lease, claimed, error);
 }
 
 bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
@@ -887,7 +891,7 @@ bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
                                 vr_download_job_lease *lease, bool *claimed,
                                 vr_error *error) {
     return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
-                                 "recovery", lease, claimed, error);
+                                 "recovery", false, lease, claimed, error);
 }
 
 bool vr_download_claim_ordinary(vr_db_pool *database, const char *task_id,
@@ -895,7 +899,14 @@ bool vr_download_claim_ordinary(vr_db_pool *database, const char *task_id,
                                 vr_download_job_lease *lease, bool *claimed,
                                 vr_error *error) {
     return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
-                                 "ordinary", lease, claimed, error);
+                                 "ordinary", false, lease, claimed, error);
+}
+
+bool vr_download_claim_ordinary_next(vr_db_pool *database, unsigned int lease_seconds,
+                                     vr_download_job_lease *lease, bool *claimed,
+                                     vr_error *error) {
+    return download_claim_scoped(database, NULL, NULL, lease_seconds,
+                                 "ordinary", true, lease, claimed, error);
 }
 
 bool vr_download_queue_paused(vr_db_pool *database, bool *paused, vr_error *error) {

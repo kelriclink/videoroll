@@ -73,6 +73,13 @@ bool vr_download_claim_ordinary(vr_db_pool *database, const char *task_id,
                                 const char *workflow_id, unsigned int lease_seconds,
                                 vr_download_job_lease *lease, bool *claimed,
                                 vr_error *error);
+/* Atomically select and claim the next ordinary download across all tasks.
+ * Admission-only primitive: caller must execute this exact returned lease,
+ * never invoke an entrypoint that claims it again. Does not claim other
+ * stages, manual/recovery workflows or an Index-Echo configuration. */
+bool vr_download_claim_ordinary_next(vr_db_pool *database, unsigned int lease_seconds,
+                                     vr_download_job_lease *lease, bool *claimed,
+                                     vr_error *error);
 /* Native Worker settlement, not the synchronous HTTP one-shot failure policy.
  * A failure uses the Rust retry budget/circuit breaker. The two known download
  * infrastructure reasons defer without a retry; NULL suspend refunds the attempt.
