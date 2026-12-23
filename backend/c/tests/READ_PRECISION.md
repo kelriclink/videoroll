@@ -686,3 +686,33 @@ Standalone expanded extraction check passed 36 exact malformed diagnostics
 fixture UUIDs with encoded question/hash suffix rejected unchanged),
 16 legacy alternate-form refusals 401 unchanged, both aliases. Debug C17,
 download progress unit and 217-route audit passed.
+
+### Failure callback UUID extraction (separate narrow follow-up)
+
+After original failure fence/settlement qualification and separate
+completion receipt matrix, pre-edit actual stop acknowledgment confirmed
+simple/braced/URN execution IDs: Rust200 cleared owned stopped lease,
+C400 left it active; malformed UUID/invalid UTF-8 Rust exact Path text,
+C generic JSON. Original `execution_failed` extracts `Path<Uuid>` before
+`Json<ExecutionFail>` and native owner/fence/lease checks. The GET/POST
+worker dispatcher now applies the same existing `read_uuid_from_path`
+only to `fail` as well. No changes to `worker_failure.c` empty fence guard,
+body parser, bearer, row locks/receipt protection, retry/terminal settlement,
+legacy control restriction or raw URI routing. Alternate fixture exercises
+real query, empty/stale/expired fence, wrong/no owner, both stop states,
+retry/explicit/max-attempt terminal failure, committed uploaded asset
+refusal, malformed UUID/UTF-8 before invalid JSON/auth, valid fixture UUID
+with encoded question/hash suffix, and legacy credential refusal. All
+semantic body-status/detail and Rust post-commit retry500 vs safe C200
+intentional difference are separate from this path scope. Production
+raw-path separator/dot normalization blocker unchanged.
+
+Actual expanded `worker_failure_fence_differential.py` passed 104 alternate
+UUID + 76 canonical paired cases (both worker URL roots), and 36 exact
+malformed path diagnostics before auth/body; full execution/job/workflow/
+task/event/asset snapshots unchanged on denied paths. All eight alternate
+UUID spellings exercised by valid acknowledgments/settlements, plus
+wrong/no owner, empty/nonmatching/expired fence and immutable uploaded
+asset refusal. Legacy credential native fail/complete refusal under
+explicit legacy write opt-in remains. Debug C17, unit and contract audit
+passed; no migration count change.
