@@ -519,6 +519,23 @@ vr_json_value vr_json_object_get_value(const vr_json_document *document,
     return yyjson_obj_get(node, key);
 }
 
+vr_json_value vr_json_object_get_last_value(const vr_json_document *document,
+                                            vr_json_value object, const char *key) {
+    const yyjson_val *node = immutable_value(document, object);
+    yyjson_obj_iter iterator;
+    if (key == NULL || !yyjson_obj_iter_init(node, &iterator)) return NULL;
+    size_t length = strlen(key);
+    yyjson_val *item_key;
+    vr_json_value last = NULL;
+    while ((item_key = yyjson_obj_iter_next(&iterator)) != NULL) {
+        if (yyjson_get_len(item_key) == length &&
+            memcmp(yyjson_get_str(item_key), key, length) == 0) {
+            last = yyjson_obj_iter_get_val(item_key);
+        }
+    }
+    return last;
+}
+
 vr_json_value vr_json_array_get_value(const vr_json_document *document,
                                       vr_json_value array, size_t index) {
     const yyjson_val *node = immutable_value(document, array);

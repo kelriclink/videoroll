@@ -61,6 +61,10 @@ bool vr_json_value_u64(const vr_json_document *document, vr_json_value value,
 size_t vr_json_value_size(const vr_json_document *document, vr_json_value value);
 vr_json_value vr_json_object_get_value(const vr_json_document *document,
                                        vr_json_value object, const char *key);
+/* For fields originally decoded through serde_json::Value (last duplicate
+ * wins), use length-aware sequential lookup. */
+vr_json_value vr_json_object_get_last_value(const vr_json_document *document,
+                                            vr_json_value object, const char *key);
 vr_json_value vr_json_array_get_value(const vr_json_document *document,
                                       vr_json_value array, size_t index);
 /* Immutable sequential walk; callback false aborts immediately. O(n) even
