@@ -27,6 +27,9 @@
 #include "videoroll/subtitle_dictionary.h"
 #include "videoroll/subtitle_knowledge.h"
 #include "videoroll/subtitle_providers.h"
+#include "videoroll/subtitle_agents.h"
+#include <unicode/utf8.h>
+#include <unicode/uchar.h>
 #include "videoroll/task_read.h"
 #include "videoroll/task_playout.h"
 #include "videoroll/task_create.h"
@@ -2336,6 +2339,77 @@ static bool subtitle_knowledge_route(const vr_route_contract *route) {
          strcmp(route->handler,"delete_knowledge_item_view")==0);
 }
 
+static bool agent_bool_query(struct lws *wsi,const char *name,bool *out) {
+    char raw[128];
+    int n=lws_get_urlarg_by_name_safe(wsi,name,raw,sizeof(raw));
+    *out=false;
+    if (n<0) return true;
+    if (strcmp(raw,"true")==0) { *out=true; return true; }
+    return strcmp(raw,"false")==0;
+}
+
+static bool subtitle_agent_route(const vr_route_contract *route) {
+    return strcmp(route->service,"subtitle_service")==0 &&
+        (strcmp(route->handler,"list_agent_runs_view")==0 ||
+         strcmp(route->handler,"get_agent_run_view")==0);
+}
+static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
+                                  const vr_http_context *context,const char *path,
+                                  const char *handler) {
+    char status[2048],task_id[64],limit_s[32],offset_s[32];
+    const char *filters[6]={NULL};
+    const char *id=NULL,*detail=NULL;
+    bool descendants=false,unassigned=false,summary=false;
+    int64_t limit=30,offset=0;
+    if (strcmp(handler,"get_agent_run_view")==0) {
+        const char prefix[]="/subtitle/agents/runs/";
+        if (strncmp(path,prefix,sizeof(prefix)-1)!=0 ||
+            !valid_uuid_text(path+sizeof(prefix)-1)) {
+            if (strcmp(context->service_role,"orchestrator_api")==0)
+                return queue_response(wsi,session,404,"{\"detail\":\"subtitle browser operation not found\"}");
+            return queue_response(wsi,session,400,"{\"detail\":\"invalid UUID\"}");
+        }
+        id=path+sizeof(prefix)-1;
+    } else {
+        if (!dictionary_query_text(wsi,"status",status,&filters[0]) ||
+            !query_optional_uuid(wsi,"task_id",task_id,&filters[2]) ||
+            !query_bounded_i64(wsi,"limit",30,INT64_MIN,INT64_MAX,&limit) ||
+            !query_bounded_i64(wsi,"offset",0,INT64_MIN,INT64_MAX,&offset) ||
+            !agent_bool_query(wsi,"include_descendants",&descendants) ||
+            !agent_bool_query(wsi,"unassigned",&unassigned) ||
+            !agent_bool_query(wsi,"summary",&summary))
+            return queue_response(wsi,session,400,"{\"detail\":\"invalid agent query\"}");
+        if (filters[0] && !*filters[0]) filters[0]=NULL;
+        if (filters[0]) {
+            int32_t n=(int32_t)strlen(status);
+            bool invalid=n>64;
+            for (int32_t i=0;i<n;) {
+                UChar32 cp;
+                U8_NEXT((const uint8_t *)status,i,n,cp);
+                if (cp<0 || u_charType(cp)==U_CONTROL_CHAR) invalid=true;
+            }
+            if (invalid) return queue_render_management_detail(wsi,session,400,"invalid input: invalid agent status filter");
+        }
+        if (limit<1) limit=1;
+        if (limit>100) limit=100;
+        if (offset<0) offset=0;
+        if (offset>1000000) offset=1000000;
+        if ((unassigned && filters[2]) || (descendants && (unassigned || filters[2] || offset>0 || summary)))
+            return queue_render_management_detail(wsi,session,400,"invalid input: incompatible agent list filters");
+        (void)snprintf(limit_s,sizeof(limit_s),"%lld",(long long)limit);
+        (void)snprintf(offset_s,sizeof(offset_s),"%lld",(long long)offset);
+        filters[1]=limit_s; filters[3]=unassigned?"true":"false";
+        filters[4]=offset_s; filters[5]=summary?"true":"false";
+    }
+    char *payload=NULL;
+    vr_error error;
+    int result=vr_subtitle_agent_runs(context->database,filters,descendants,id,&payload,&detail,&error);
+    if (result!=200) return queue_render_management_detail(wsi,session,(unsigned)result,detail);
+    result=queue_response(wsi,session,200,payload);
+    free(payload);
+    return result;
+}
+
 static bool subtitle_provider_catalog_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
         strcmp(route->handler,"get_model_providers")==0;
@@ -3989,6 +4063,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
                                   "{\"detail\":\"Not Found\"}");
         }
+        if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
         if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
         if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
@@ -4191,6 +4266,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
     if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);

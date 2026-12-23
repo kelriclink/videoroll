@@ -104,6 +104,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_dictionary.c
         src/services/subtitle_knowledge.c
         src/services/subtitle_providers.c
+        src/services/subtitle_agents.c
         src/services/subtitle_request.c
         src/services/subtitle_resume.c
         src/services/subtitle_retranslate.c

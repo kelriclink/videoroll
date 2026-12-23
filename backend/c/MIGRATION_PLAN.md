@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 86 | 6 | 40 |
-| `subtitle_service` | 55 | 13 | 1 | 41 |
+| `subtitle_service` | 55 | 15 | 1 | 39 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 0 | 2 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **116** | **7** | **94** |
+| **合计** | **217** | **118** | **7** | **92** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -56,6 +56,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕 Agent 历史读接口
+- 编码前逐项核对 Rust `subtitle_remaining_v1.rs::{AgentQuery,agent_runs,agent_run,agent_row,hydrate_empty_steps,router}`、`legacy_contracts.rs::service_router`、`legacy_service_v1.rs::Boundary/guard`、`error.rs`、原 `20261123000034_original_agent_history.sql`、`subtitle_remaining_v1_focused.py` 及 AgentMonitorPanel 前端调用，包括 summary 分页/分组、详情。仅原合同中两条 runs 路由，非原清单的 agents/videos 不在本次范围。
+- C 原表只读 DTO、状态过滤与上下限、任务/未分配互斥、递归 roots/子孙、summary 跳过 steps/result、原类型校验与 event object-only hydration/order、subtitle job status 子查询、Chrono UTC 0/3/6 digits，只格式化 typed timestamps。C 单次 SQL 一致快照，Rust 多语句分步读取，并发变更读快照可能不同；未验证百万条历史、4MiB 响应上限或全部 Axum extractor/noncanonical UUID；LWS URL parser 对 percent-encoded ASCII 控制字符存在差别（%0A Rust 400，C 200 空数据），保留 inventory_only。
+- 实际 Rust/C 隔离 PG18 随机 API/standalone 双入口 `subtitle_agent_runs_differential.py` 验证 list/detail 分页、递归/孤儿、过滤互斥、事件顺序/原步骤、异常 JSON 形状、时间戳、HMAC/auth 与 DB 未改变。
 
 ### 本次迁移记录：字幕翻译模型服务目录读取
 - 编码前逐项核对 Rust `subtitle_providers_v1.rs::{text_or,float_or,number_or,bool_or,public_models,catalog,get_catalog,router}`、`providers.rs::read_catalog`、`settings.rs::effective`、`legacy_service_v1.rs::Boundary/guard`、`legacy_contracts.rs::service_router`、`error.rs::AppError`、原 app_settings schema，和 `python_rust_subtitle_render_diff.py` 的 provider list fixture、`src/web/src/api/translate.ts::modelProviders`。GET 只读取原 settings keys `subtitle.translate` 与 `subtitle.model_providers`，不解析或调用真实 provider，不解密 key。

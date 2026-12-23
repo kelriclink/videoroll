@@ -2029,7 +2029,7 @@
       "handler": "list_agent_runs_view",
       "operation_id": null,
       "response_model": "list[AgentRunRead]",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -2042,7 +2042,7 @@
       "handler": "get_agent_run_view",
       "operation_id": null,
       "response_model": "AgentRunRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
