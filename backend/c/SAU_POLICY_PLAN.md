@@ -49,5 +49,39 @@ length and validates ASCII after Unicode trim.
 LoginConfig function excerpts with a minimal standalone test shim (no app,
 DB, browser), then compares all C and Rust outputs on synthetic vectors.
 The C policy is linked only to `vr_sau_config_policy_test`; no active handler
-uses it and no route count changes. No credential storage-state parsing,
-decryption or account operations are implemented in this stage.
+uses it and no route count changes. No credential decryption or account operations are implemented in this stage.
+
+
+
+## Dormant import shape decision
+
+`sau_import_policy.c` is a second standalone test-only helper. Source contract:
+`rust/src/sau_check_native_v1.rs::canonical` is invoked by import and by the
+login/check execution path. Raw size >1 MiB is rejected first; strict JSON
+and UTF-8 validation precede root/type checks; root must be object; the
+last occurrence of decoded `cookies` must be an array, and the last
+`origins` must be an array or be absent. Absence is accepted here without
+creating any string. A quote/escape-aware pre-scan bounds nesting to the
+original serde_json default 127 open containers, root counted. yyjson
+validates JSON without permissive flags; exact decoded byte lengths prevent
+an embedded NUL key from becoming a recognized key. All contents remain
+synthetic; the helper returns only decisions/error text, never the input,
+canonical credentials, keys or values.
+
+`sau_import_policy_differential.py` links the exact original Rust canonical
+function to an explicitly supplied locally compiled compatible serde_json
+rlib. The oracle executes only in a temporary process, and prints only
+OK/error, discarding the resulting string. 135 synthetic original-Rust/C
+vectors covered shape, duplicate-last, unknown keys, origins absence,
+UTF-8/surrogate errors, JSON strict syntax, numeric boundaries, escaped
+keys/NUL/quotes, nesting threshold and raw 1 MiB boundary. No real cookies,
+account data, decryption, DB, credential storage, filesystem state or
+network. Build target `vr_sau_import_policy_test` only; `nm` confirms
+no helper symbols in the active server. Sanitizer-tested separately.
+Canonical JSON byte ordering/number serialization and origins insertion for
+dedupe, exact multipart extractor errors/body caps, credential-memory
+zeroing and privilege boundaries, transactional account rotation,
+runtime-enabled gate and all worker duties are still required before
+activation. In particular this helper does not authorize reading any
+real credential payload; the test-only parser does not promise secure
+zeroization of parser allocations.
