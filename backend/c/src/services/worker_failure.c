@@ -448,6 +448,100 @@ done:
     return okay;
 }
 
+/* One atomic PostgreSQL CTE under the same transaction-level advisory
+ * lock as admission. The result is consumed before commit frees the tx. */
+static bool worker_requeue_lease(vr_db_pool *database,const char *sql,
+                                 unsigned long *changed,vr_error *error) {
+    vr_db_transaction *tx=NULL;
+    vr_db_result *result=NULL;
+    char count[16],*end=NULL;
+    bool is_null=false,okay=false;
+    unsigned long total=0;
+    if (!database || !changed || !error) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid lease maintenance arguments");
+        return false;
+    }
+    *changed=0;
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,
+            "SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",
+            0,NULL,&result,error)) goto done;
+    vr_db_result_free(result);result=NULL;
+    if (!vr_db_transaction_query(tx,sql,0,NULL,&result,error)) goto done;
+    if (vr_db_result_rows(result)!=1U || vr_db_result_columns(result)!=1U ||
+        !failure_cell_copy(result,0U,0U,count,sizeof(count),false,&is_null)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"invalid lease maintenance count");goto done;
+    }
+    errno=0;
+    total=strtoul(count,&end,10);
+    if (errno || end==count || *end || total>100UL) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"invalid lease maintenance count");goto done;
+    }
+    vr_db_result_free(result);result=NULL;
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;
+    if (okay) *changed=total;
+done:
+    vr_db_result_free(result);
+    if (tx) vr_db_transaction_rollback(tx);
+    return okay;
+}
+
+bool vr_worker_requeue_expired_subtitles(vr_db_pool *database,unsigned long *changed,vr_error *error) {
+    static const char query[] =
+        "WITH candidates AS ("
+        " SELECT j.id,j.operation_key FROM operation_inbox j"
+        " JOIN pipeline_runs w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
+        " WHERE j.runtime_engine='rust-v2' AND j.stage='subtitle' AND j.status='running'"
+        " AND j.lease_until<=clock_timestamp() AND j.attempt_count<j.max_attempts"
+        " AND w.state='running' AND w.generation=j.generation AND w.current_stage=j.stage"
+        " AND t.runtime_owner='rust' AND t.status<>'canceled'"
+        " ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE OF j SKIP LOCKED"
+        " ), reset AS ("
+        " UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_until=NULL,"
+        " available_at=now(),updated_at=now()"
+        " FROM candidates c WHERE j.id=c.id RETURNING j.id,j.operation_key"
+        " ), mirrored AS ("
+        " UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,"
+        " heartbeat_at=NULL,updated_at=now()"
+        " FROM reset r WHERE s.id=r.id AND s.operation_key=r.operation_key"
+        " AND s.status='running' RETURNING s.id"
+        " ) SELECT count(*) FROM reset";
+    return worker_requeue_lease(database,query,changed,error);
+}
+
+bool vr_worker_reclaim_paused_media(vr_db_pool *database,unsigned long *changed,vr_error *error) {
+    static const char query[] =
+        "WITH candidates AS ("
+        " SELECT j.id,j.workflow_id,j.operation_key,j.lease_until,j.attempt_count"
+        " FROM operation_inbox j JOIN pipeline_runs w ON w.id=j.workflow_id"
+        " JOIN tasks t ON t.id=j.task_id"
+        " WHERE j.runtime_engine='rust-v2' AND j.stage IN ('download','subtitle','render','dubbing')"
+        " AND j.status='running' AND j.lease_until<=clock_timestamp()"
+        " AND w.state='paused' AND w.generation=j.generation AND t.runtime_owner='rust'"
+        " AND (w.current_stage=j.stage OR (j.stage='dubbing' AND"
+        " (w.request_json->'parallel_youdub'='true'::jsonb OR w.request_json->'parallel_echo'='true'::jsonb)))"
+        " AND NOT EXISTS(SELECT 1 FROM render_executions e WHERE e.job_id=j.id"
+        " AND e.state IN ('running','uploading') AND e.lease_until>now())"
+        " ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE OF j SKIP LOCKED"
+        " ), reset AS ("
+        " UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_owner=NULL,"
+        " lease_until=NULL,heartbeat_at=NULL,available_at=now(),updated_at=now()"
+        " FROM candidates c WHERE j.id=c.id"
+        " RETURNING j.id,j.workflow_id,j.operation_key,c.lease_until,c.attempt_count"
+        " ), mirrored AS ("
+        " UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,"
+        " heartbeat_at=NULL,updated_at=now()"
+        " FROM reset r WHERE s.id=r.id AND s.operation_key=r.operation_key"
+        " AND s.status='running' RETURNING s.id"
+        " ), audit AS ("
+        " INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),workflow_id,id,'job.paused_lease_reclaimed',"
+        " jsonb_build_object('previous_lease_until',lease_until,'attempts_preserved',attempt_count)"
+        " FROM reset RETURNING id"
+        " ) SELECT count(*) FROM reset";
+    return worker_requeue_lease(database,query,changed,error);
+}
+
 bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,vr_error *error) {
     vr_db_result *candidates=NULL;
     bool okay=false;

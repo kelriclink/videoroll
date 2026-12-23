@@ -224,7 +224,11 @@ static int reconcile_exhausted(int argc,char **argv) {
     unsigned long changed=0;
     if (argc!=3) return 2;
     if (!vr_db_pool_open(argv[2],1U,10U,&database,&error)) return 1;
-    bool okay=vr_worker_reconcile_exhausted(database,&changed,&error);
+    bool okay=strcmp(argv[1],"requeue-expired-subtitles")==0
+        ? vr_worker_requeue_expired_subtitles(database,&changed,&error)
+        : strcmp(argv[1],"reclaim-paused-media")==0
+        ? vr_worker_reclaim_paused_media(database,&changed,&error)
+        : vr_worker_reconcile_exhausted(database,&changed,&error);
     vr_db_pool_close(database);
     if (!okay) {
         (void)fprintf(stderr,"exhausted reconciliation failed: %s\n",error.message);
@@ -290,7 +294,9 @@ static void test_controlled_digest(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1],"reconcile-exhausted")==0) return reconcile_exhausted(argc,argv);
+    if (argc > 1 && (strcmp(argv[1],"reconcile-exhausted")==0 ||
+                     strcmp(argv[1],"requeue-expired-subtitles")==0 ||
+                     strcmp(argv[1],"reclaim-paused-media")==0)) return reconcile_exhausted(argc,argv);
     if (argc > 1 && (strcmp(argv[1],"fail")==0 || strcmp(argv[1],"defer")==0)) return settle_download(argc,argv);
     if (argc > 1 && strcmp(argv[1], "record") == 0) return record_progress(argc, argv);
     if (argc > 1 && (strcmp(argv[1], "claim") == 0 || strcmp(argv[1], "claim-ordinary") == 0 || strcmp(argv[1], "claim-ordinary-next") == 0)) return claim_manual_download(argc, argv);

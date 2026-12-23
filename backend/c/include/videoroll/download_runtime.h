@@ -95,6 +95,8 @@ bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_
 /* Bound global reversible-stage maintenance to 100 candidates. DB-only;
  * does not claim jobs, quarantine publish, or start a Worker loop. */
 bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,vr_error *error);
+bool vr_worker_requeue_expired_subtitles(vr_db_pool *database,unsigned long *changed,vr_error *error);
+bool vr_worker_reclaim_paused_media(vr_db_pool *database,unsigned long *changed,vr_error *error);
 /* Read the original durable global queue pause gate. */
 bool vr_download_queue_paused(vr_db_pool *database, bool *paused, vr_error *error);
 /* Renew only a live, current-generation YouTube download lease. */
