@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 89 | 6 | 37 |
-| `subtitle_service` | 55 | 21 | 1 | 33 |
+| `subtitle_service` | 55 | 22 | 1 | 32 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **127** | **9** | **81** |
+| **合计** | **217** | **128** | **9** | **80** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -134,6 +134,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕队列下载并发设置
+- 编码前核对 Rust `subtitle_queue_v1.rs::{DownloadUpdate,write_enabled,read_concurrency,settings_snapshot,queue_settings_put,router}`、`scheduler.rs::{queue_pause_info,claim_scoped}` 原配置消费与有效租约、`media/dubbing.rs::{parallel_phases_enabled,cpu_extra_slots,echo_selected}` 环境分支、`config.rs::worker_count`、原 app_settings 与 unified pipeline/op ledger、`python_rust_subtitle_render_diff.py`、`realtime.rs` 原 fixture、前端 RenderQueuePage settings/save 与 auth。与 download worker agent 确认不改其 concurrency parser 或 Worker 代码。
+- C typed Json<DownloadUpdate> 正常 field/位置数组，拒绝缺失、重复 decoded field、错误型别，未知 field 忽略；JSON/MIME extractor 优先于原 write gate true|1，再校验 1..16。原独立已提交 UPSERT 替换整项 max_concurrent，初次 version=1、更新保持旧 version，之后只读 snapshot。snapshot 错误不撤销已提交设置；并发 last-writer-wins。C 用同一 SQL snapshot 读取原 legacy/native 租约统计含未来/耗尽、pause_info 去 samples、原环境 slots/cpu extra、实际 C worker count，不调用真实服务或更改 job/pause。Rust 多 SQL snapshot 并发瞬时读取可能不同；C worker_count 非标准 +signed env parsing 与原 worker parser 极端值及 extractor 文本/MIME 仍未全验收。
+- `subtitle_queue_settings_differential.py` 实际隔离 PG18 API/standalone、空/已有行与原 version、typed array/重复/unknown/边界/gate/auth、真实 legacy/native 2 active/8 pending、pause_info 空/数组/异常标量及 committed-on-snapshot-error、模拟环境与双并发 update，无其他 DB 状态变化。**验收阻塞项：当前 broker/settings aggregate 与写入仍同步 libpq 在 LWS reactor；慢 SQL/锁竞争可暂停其他请求。后续必须 off-loop 有界队列与 SQL timeout 通过并发 health 验证，未完成前禁止生产切换。** `inventory_only`。
 
 ### 本次迁移记录：字幕原生 Broker 队列快照
 - 编码前核对 Rust `subtitle_queue_v1.rs::{broker_snapshot,queue_broker,secs_since,router}`、`scheduler.rs::claim_scoped` stage/owner/generation/lease 前提、`realtime.rs` 原 WS 调用与 PG fixture、原 unified `20261123000022/23` pipeline/operation views、`python_rust_subtitle_render_diff.py` 原待领取/租约测试、前端 RenderQueuePage broker DTO、browser/standalone auth/route。仅原 GET /subtitle/task_queue/broker，未迁移 WebSocket/队列写入、claim 或实际推理。
