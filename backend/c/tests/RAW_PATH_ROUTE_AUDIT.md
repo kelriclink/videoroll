@@ -136,12 +136,26 @@ namespace, H1 and H2 results:
   bilibili/douyin/xiaohongshu/kuaishou; sidecar social routes exclude
   bilibili. Actual original Rust PUT /settings/publish/platforms/bilibili
   and /%62ilibili both returned 200 in isolated PG fixture. Our current
-  raw proof admits literal ordinary platform names but rejects encoded
-  letters in non-UUID segments. Frontend uses literal values. A future
-  narrowly typed enum exception could allow only complete encoded
-  equivalent platform names at exact literal route prefixes/methods;
-  no encoded static segment can become a handler. This is a documented
-  compatibility gap, not an accepted production deviation.
+  raw base proof admits literal ordinary platform names but rejects encoded
+  letters in non-UUID segments. Frontend `SettingsPublishPage.tsx` uses
+  literal values. The extended experiment provides a narrowly typed
+  exception at exact literal PUT `/api/v1/settings/publish/platforms/`
+  and only the four complete enum values, with each exact lowercase
+  letter allowed literal or its percent-encoded ASCII octet (upper or
+  lower hex digits). No slash/dot/alias or encoded static segment can
+  become a handler. The Rust `safe_platform` checks exact string after
+  Path extraction, checks SAU opt-in, then locks and increments settings
+  version transactionally; C `known_platform` and the service advisory
+  lock preserve this behavior. `publish_platforms_differential.py`
+  covers the admitted URI forms and database versions in both SAU gate
+  modes. Actual Caddy 2.11.2 HTTP/1.1 and HTTP/2 h2c each passed
+  all 16 literal/partially/fully encoded forms, eight malformed paths,
+  encoded static prefix and wrong method rejection, unchanged full
+  persisted row (including update clock) on rejection, unauthorized
+  request and SAU conflict. The preceding UUID/device/namespace tests
+  also passed. This exception is not a blanket policy for the three other
+  platform path handlers; each route and authenticated side effect
+  still needs its own audit and proof.
 - Worker artifact role: Rust remote_render routes use
   `Path<(Uuid,String)>`, check authenticated enrolled execution/lease,
   then exact role from committed RenderSpec. Original generated roles

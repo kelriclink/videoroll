@@ -132,6 +132,25 @@ def exercise(c, rust, enabled_gate):
         assert outputs[1][2][0][0] == (200 if enabled_gate else 409)
         assert outputs[1][4][0][0] == 400
         assert outputs[1][5][0][0] == outputs[1][6][0][0] == 401
+    # Path<String> accepts exact enum values after one percent decode. Test
+    # the raw lexical forms admitted by the conservative Caddy experiment.
+    encoded_results = []
+    for port in (rust, c):
+        reset(None)
+        results = []
+        for platform in DEFAULTS:
+            for form in (platform, f"%{ord(platform[0]):02x}" + platform[1:],
+                         "".join(f"%{ord(c):02x}" for c in platform),
+                         "".join(f"%{ord(c):02X}" for c in platform)):
+                response = call(port, "PUT", PATH + "/" + form + "?probe=%2F..%2F%3F", {"enabled": False})
+                assert response[0] == 200, (platform, form, response)
+                results.append((response, state()))
+        before = state()
+        unauthorized = call(port, "PUT", PATH + "/%62ilibili", {"enabled": True}, False)
+        assert unauthorized[0] == 401 and state() == before
+        results.append((unauthorized, state()))
+        encoded_results.append(results)
+    assert encoded_results[0] == encoded_results[1], encoded_results
     # Serde/Axum body errors differ in formatting; compare status only.
     for payload in ({}, {"enabled": None}, {"enabled": "true"}, []):
         reset(None)

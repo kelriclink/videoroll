@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test-only scoped Caddy ingress exception for encoded single device segments.
+"""Test-only scoped Caddy ingress exceptions for device and platform parameters.
 
 Requires the separately reviewed caddy_raw_path_ingress_experiment.py from
 f14cf1d and once-decoded device handler from 24a5cd7. Reuses private namespace,
@@ -15,6 +15,16 @@ from uuid import uuid4
 
 import caddy_raw_path_ingress_experiment as base
 import source_recovery_differential as fixture
+
+
+def platform_policy():
+    # Each case-sensitive enum letter can be literal or its exact escaped
+    # ASCII octet. This cannot introduce any separator, dot or static alias.
+    def escaped_word(word):
+        return "".join("(?:"+c+"|%"+"".join(f"[{x}{x.upper()}]" if x.isalpha() else x for x in f"{ord(c):02x}")+")" for c in word)
+    words="|".join(escaped_word(p) for p in ("bilibili","douyin","xiaohongshu","kuaishou"))
+    pattern=r"^/api/v1/settings/publish/platforms/(?:(?:"+words+r"))(?:\?.*)?$"
+    return '{method} == "PUT" && {http.request.orig_uri}.matches(r"'+pattern+'")'
 
 
 def caddyfile(socket_path, upstream_port):
@@ -38,7 +48,7 @@ def caddyfile(socket_path, upstream_port):
         '!{http.request.orig_uri}.matches(r"(?i)^[^?]*(?:%2f|%5c|%0[0-9a-f]|%1[0-9a-f]|%7f)") && '
         '!{http.request.orig_uri}.matches(r"(?i)'+prefix+'%2e")'
     )
-    policy="("+general+") && !("+device+")"
+    policy="("+general+") && !("+device+") && !("+platform_policy()+")"
     return f"""{{
  admin off
  auto_https off
@@ -119,6 +129,51 @@ def run_device_cases(root):
         print(f"PASS HTTP/{protocol} scoped device gate: 8 encoded single-segment IDs exact, percent distinction, real raw catchall slash, all 11 encoded separator/control/dot cases fail closed; prefix/method/auth fenced",flush=True)
 
 
+def run_platform_cases(root):
+    sock=root/"gate.sock"
+    prefix="/api/v1/settings/publish/platforms/"
+    platforms=("bilibili","douyin","xiaohongshu","kuaishou")
+    def snapshot():
+        return fixture.sql("SELECT to_jsonb(s)::text FROM app_settings s WHERE key='publish.platforms'")
+    def put(protocol, path, enabled=False, auth=True, method="PUT"):
+        cmd=["curl","--noproxy","*","--silent","--show-error","--max-time","8","--globoff","--path-as-is",
+             "--unix-socket",str(sock),"--http2-prior-knowledge" if protocol=="2" else "--http1.1",
+             "--request",method,"--header","Content-Type: application/json","--data-binary",json.dumps({"enabled":enabled}),
+             "--write-out","\n%{http_code} %{http_version}"]
+        if auth:
+            cmd += ["--header","x-videoroll-v2-internal-token: "+fixture.TOKEN]
+        raw=subprocess.check_output(cmd+["http://localhost"+path],text=True)
+        body,status=raw.rsplit("\n",1)
+        code,http_version=status.split()
+        assert http_version==("2" if protocol=="2" else "1.1")
+        return int(code),body
+    for protocol in ("1.1","2"):
+        fixture.sql("DELETE FROM app_settings WHERE key='publish.platforms'")
+        version=0
+        for platform in platforms:
+            for raw in (platform, f"%{ord(platform[0]):02x}"+platform[1:],
+                        "".join(f"%{ord(c):02x}" for c in platform),
+                        "".join(f"%{ord(c):02X}" for c in platform)):
+                code,body=put(protocol,prefix+raw+"?ignored=%2F..%2F%3F")
+                assert code==200,(protocol,raw,code,body)
+                version+=1
+                expected={p:False for p in platforms}
+                assert json.loads(body)=={"platforms":expected},(protocol,raw,body)
+                stored=json.loads(snapshot())
+                assert stored["version"]==version and stored["value_json"]==expected,stored
+        before=snapshot()
+        for invalid in ("%42ilibili","%62ili%2562ili","%62ilibili%2F","%2e%2e/bilibili","%62ilibili%3Fignored","%62ilibili%00","%62ilibili%5c","%62ilibili/../bilibili"):
+            code,body=put(protocol,prefix+invalid)
+            assert code==400,(protocol,invalid,code,body)
+            assert snapshot()==before
+        assert put(protocol,"/api/v1/settings/publish/%70latforms/%62ilibili")[0]==400
+        assert put(protocol,prefix+"%62ilibili",method="POST")[0]==400
+        assert put(protocol,prefix+"%62ilibili",auth=False)[0]==401
+        assert put(protocol,prefix+"%64ouyin",enabled=True)[0]==409
+        assert snapshot()==before
+        print(f"PASS HTTP/{protocol} typed platform gate: 16 allowed forms, 8 malformed paths, encoded static prefix, wrong method, auth and SAU conflict; exact persisted versions",flush=True)
+
+
 def main():
     # Base experiment's main starts its own helper file in a new network
     # namespace; env is passed to that C backend. Enable only disposable
@@ -130,6 +185,7 @@ def main():
     def both(root,task):
         orig_gateway(root,task)
         run_device_cases(root)
+        run_platform_cases(root)
     base.assert_gateway=both
     try:
         base.main()
