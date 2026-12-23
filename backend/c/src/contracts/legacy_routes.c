@@ -3,7 +3,7 @@
 #include "videoroll/contracts.h"
 
 const vr_route_contract vr_legacy_routes[] = {
-    {"bilibili_publisher", "POST", "/bilibili/archive/type/recommend", "recommend_archive_type", "BilibiliTypeRecommendResponse", "not_started", "inventory_only", true},
+    {"bilibili_publisher", "POST", "/bilibili/archive/type/recommend", "recommend_archive_type", "BilibiliTypeRecommendResponse", "partial", "inventory_only", true},
     {"bilibili_publisher", "GET", "/bilibili/archive/types", "get_archive_types", "BilibiliArchiveTypesRead", "implemented", "inventory_only", true},
     {"bilibili_publisher", "GET", "/bilibili/auth/me", "get_auth_me", "BilibiliMeRead", "implemented", "inventory_only", true},
     {"bilibili_publisher", "GET", "/bilibili/auth/settings", "get_auth_settings", "BilibiliAuthSettingsRead", "implemented", "inventory_only", true},

@@ -13,10 +13,10 @@
 | `orchestrator_api` | 132 | 87 | 6 | 39 |
 | `subtitle_service` | 55 | 17 | 1 | 37 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
-| `bilibili_publisher` | 10 | 8 | 0 | 2 |
+| `bilibili_publisher` | 10 | 8 | 1 | 1 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **121** | **7** | **89** |
+| **合计** | **217** | **121** | **8** | **88** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -29,6 +29,13 @@
 - 编码前完整对照 Rust `social_accounts.rs::{accounts,call,service_token,trusted_sidecar,sidecar_resource,social_platform}`、route/鉴权、`config.rs`、`error.rs`、原 `sau_publish_isolated.sh`、契约及 Rust unit 测试，及 React SettingsPublishPage / api/publish.ts。仅实现 orchestrator GET 账户列表，不增加账号、登录、检查或发布。
 - `social_accounts.c` 使用原 HMAC 标签、配置原始 secret 字节、固定 /accounts 路径及平台白名单，支持可信 HTTPS 根或 loopback HTTP、禁止 credentials/query/fragment/path，30s curl 超时、256KiB 上限、无重定向；明确禁止 ambient HTTP proxy 避免泄露 HMAC（安全策略差异）。保持原错误映射、JSON duplicate-last、Unicode detail 上限及前置 query/auth 规则；不修改数据库。
 - 与 workdir 共用安全 timer 回传机制但独立两 worker 上限；Bili worker 保持原独立状态，reset 取消两种 job 类型，关机等待三类计数。实际 `social_accounts_differential.py` 隔离 PG18、真实 Rust/C + 本机 mock 验证 HMAC、平台、鉴权、错误、JSON/大小边界、拒绝 origin、无重定向、DB 不变及并发/取消/退出；`async_http_workers_differential.py` 验证三个异步模块交叉运行、独立饱和、响应与取消回收。真实 HTTPS/SAU 外部、极端 URL/JSON 未验收，仍为 inventory_only；未部署。
+
+### 本次迁移记录：B 站 AI 分区推荐纯核心（partial，不启用入口）
+
+- 原 Rust 完整调用链：`bilibili_account_v1.rs::{TypeRecommendRequest,recommend_archive_type,recommend_type_impl,type_options,type_choice,bili_get_from,api_url}`、`settings.rs::effective`、`providers.rs::{selected_model,resolve,endpoint,decode_secret,TranslationProvider::apply_openai_options}`、`ai_usage.rs::{chat_json,chat_json_inner,decode_chat_envelope,save,counts,estimated_cost}`、旧 app_settings / ai_usage_events schema 及 `legacy_service_v1.rs` 授权边界；原 `rust/tests/bilibili_account_v1_isolated.py` 模型/分区 mock，前端 `api/publish.ts` 和 `useTaskPublish.ts::recommendBilibiliTypeid`。
+- 新增不联网的 `bilibili_type.c` 纯逻辑：同一原始旧分区快照递归提取叶节点、深度 12/每名 Unicode 100 字/1000 候选上限、保留首个 ID、字符串/整型 ID、按原 summary 优先及文本 2000 字截断，原样构造模型 system/user prompt 和 fast/reasoning/max token 请求配置，保留同一 snapshot 验证模型返回、无效/不可用/候选外软失败 DTO。纯核心不解密模型密钥、不记录用量、不连接 API，不提供新的 C HTTP handler。
+- `bilibili_type_core_differential.py` 在隔离 PG18 实际 Rust route + 本地 B 站和本地模型 mock 与 C test harness 对照两入口，20 类请求/结果：原 prompt/模型参数完全一致（包括 Cerebras 不加 OpenAI options、reasoning token 切换）、候选 ID 防模型编造、重复/深度/数量/Unicode/summary、错误状态和软失败。没有生产数据或真实平台调用。
+- 全路由仍 partial/inventory_only，`POST /bilibili/archive/type/recommend` C 继续 501：未迁移共享 provider resolver/secret catalog、异步模型请求、SSE/用量精确入账、事务读取 summary；不能复制现有偏标题翻译的私有模型客户端冒充完整原契约。此单元不更改其他模型或发布行为。
 
 ### 本次迁移记录：只读工作目录报告与异步扫描
 
