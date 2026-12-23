@@ -25,7 +25,17 @@ static int settle(int argc,char **argv) {
     if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
     puts(deferring?"{\"deferred\":true}":"{\"failed_attempt_settled\":true}");return 0;
 }
+static int interrupt_trace(int argc,char **argv) {
+    if(argc!=6||strlen(argv[3])!=36U||strlen(argv[4])!=36U||strlen(argv[5])!=36U)return 2;
+    vr_native_subtitle_lease lease={0};vr_db_pool *db=NULL;vr_error e;uint64_t changed=0;
+    memcpy(lease.task_id,argv[3],37U);memcpy(lease.job_id,argv[4],37U);memcpy(lease.lease_token,argv[5],37U);
+    if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
+    bool okay=vr_native_subtitle_interrupt_trace(db,&lease,&changed,&e);vr_db_pool_close(db);
+    if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
+    printf("%llu\n",(unsigned long long)changed);return 0;
+}
 int main(int argc,char **argv) {
+    if(argc>1&&!strcmp(argv[1],"interrupt-trace"))return interrupt_trace(argc,argv);
     if(argc>1&&(!strcmp(argv[1],"fail")||!strcmp(argv[1],"defer")))return settle(argc,argv);
     if(argc==6&&!strcmp(argv[1],"claim-fail")) {
         vr_db_pool *db=NULL;vr_error e;vr_native_subtitle_lease lease;bool claimed=false;

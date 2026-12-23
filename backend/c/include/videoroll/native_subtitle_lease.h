@@ -25,4 +25,9 @@ typedef enum {
 } vr_native_subtitle_defer_reason;
 bool vr_native_subtitle_defer(vr_db_pool *db,const vr_native_subtitle_lease *lease,
     vr_native_subtitle_defer_reason reason,vr_error *error);
+/* Best-effort telemetry cleanup after a local stage exits, even if its
+ * native lease has expired. The caller must continue scheduler settlement
+ * after a false result and must not refund or fail work because of it. */
+bool vr_native_subtitle_interrupt_trace(vr_db_pool *db,const vr_native_subtitle_lease *lease,
+    uint64_t *changed,vr_error *error);
 #endif

@@ -125,3 +125,36 @@ reasons are C settlement-boundary fixtures only, no actual GPU or network
 provider invocation. Includes both old lease and post-lock expiry, operation/
 generation/owner fences, atomic failure rollback and competing settlement
 tests. No production activation.
+
+## Per-attempt trace interruption (partial, best effort)
+
+The original `rust/src/media/translation_trace.rs` uses the same existing
+`translation_agent_runs` / `translation_agent_events` ledgers (migration
+`20261123000034_original_agent_history.sql` and original trace tests).
+`Executor::worker_loop_inner` drops its stage future then calls
+`translation_trace::interrupt` before suspend/success/failure. This is
+best-effort telemetry; a DB error is ignored and scheduler settlement
+continues. The native C `vr_native_subtitle_interrupt_trace` is its separate
+dormant primitive. The future caller must log/ignore a false result and
+continue with the original scheduler outcome. It may be invoked when native
+lease is expired/superseded because its old traces still need closure.
+
+Matches running subtitle_translation_thinking rows with exact canonical
+native job ID and lease_owner token (NOT the checkpoint native_lease field,
+matching Rust). Also requires matching task identity as a deliberate safety
+fence against corrupt cross-task rows. Closes all sibling requests owned by
+this lease, preserving checkpoint, lease fields, result, steps, existing
+events and other metadata; changes only status, error, finish/update times.
+No added trace event, no global reaping/scheduler, no trace-start/stream/
+finish path or media/provider calls.
+
+`native_subtitle_trace_differential.py` uses actual guarded scoped Rust
+trial missing-raw stage error; synthetic stored trace rows are attached to
+actual claimed token by a fixture-only trigger. Exact existing history
+comparison across Rust and C, same owner siblings, different checkpoint
+lease, other type/job/owner and completed rows; trigger-rejected telemetry
+in real Rust still settles the stage, C separately fails telemetry and
+settles stage, no false failure or rollback of unrelated work. C-only stale
+old token, successor and corrupt foreign task fence, concurrent idempotent
+interruption and native state/event/circuit unchanged. No model or SSE
+requests, no automatic worker activation.

@@ -166,3 +166,28 @@ bool vr_native_subtitle_heartbeat(vr_db_pool *db,const char *job,const char *tok
     if (!vr_db_query_params(db,mirror,2,(const char *const[]){job,lower},&r,error)) return false;
     vr_db_result_free(r);*held=true;vr_error_clear(error);return true;
 }
+
+/* Rust media::translation_trace::interrupt: telemetry is independent of
+ * stage settlement. Do not require a live native lease; old traces must
+ * still close after lease loss. The old token cannot close its successor. */
+bool vr_native_subtitle_interrupt_trace(vr_db_pool *db,const vr_native_subtitle_lease *lease,
+    uint64_t *changed,vr_error *error) {
+    static const char sql[]=
+        "UPDATE translation_agent_runs SET status='interrupted',finished_at=now(),updated_at=now(),"
+        " error='worker interrupted' WHERE agent_type='subtitle_translation_thinking' AND status='running'"
+        " AND checkpoint->>'native_job_id'=$1::uuid::text AND lease_owner=$2::uuid::text"
+        " AND task_id=$3::uuid";
+    if(changed)*changed=0;
+    if(!db||!lease||!changed||!error||
+       !memchr(lease->job_id,'\0',sizeof(lease->job_id))||
+       !memchr(lease->lease_token,'\0',sizeof(lease->lease_token))||
+       !memchr(lease->task_id,'\0',sizeof(lease->task_id))||
+       !uuid_text(lease->job_id)||!uuid_text(lease->lease_token)||!uuid_text(lease->task_id)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native subtitle trace identity");return false;
+    }
+    vr_db_result *r=NULL;unsigned long n=0;
+    if(!vr_db_query_params(db,sql,3,(const char *const[]){lease->job_id,lease->lease_token,lease->task_id},&r,error))return false;
+    bool okay=vr_db_result_affected_rows(r,&n);vr_db_result_free(r);
+    if(!okay){vr_error_set(error,VR_ERROR_INTERNAL,"invalid native subtitle trace update count");return false;}
+    *changed=(uint64_t)n;vr_error_clear(error);return true;
+}
