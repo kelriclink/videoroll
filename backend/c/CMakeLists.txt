@@ -267,6 +267,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_desktop_grants_transaction_driver tests/desktop_grants_transaction_driver.c)
     target_link_libraries(vr_desktop_grants_transaction_driver PRIVATE vr_services)
     target_compile_options(vr_desktop_grants_transaction_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Debug-only explicit target; validation of fixture HTTP headers only.
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        add_executable(vr_desktop_grants_headers_fixture EXCLUDE_FROM_ALL tests/desktop_grants_headers_fixture.c)
+        target_link_libraries(vr_desktop_grants_headers_fixture PRIVATE vr_services vr_external_deps)
+        target_compile_options(vr_desktop_grants_headers_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    endif()
     add_executable(vr_agent_verification_test tests/agent_verification.c)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
