@@ -2144,7 +2144,9 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
                                   detail);
         }
         if (error.code == VR_ERROR_NOT_FOUND) {
-            const char *detail = "{\"detail\":\"render execution not found\"}";
+            const char *detail = strcmp(handler, "execution") == 0
+                ? "{\"detail\":\"resource not found: render execution not found\"}"
+                : "{\"detail\":\"render execution not found\"}";
             if (strcmp(handler, "revoke_enrollment") == 0) {
                 detail = "{\"detail\":\"render worker enrollment not found\"}";
             } else if (strcmp(handler, "control_worker") == 0 ||

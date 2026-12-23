@@ -27,3 +27,23 @@ No schema, frontend, Rust, production, or registry status changes. This sample d
 all populated cases, exact error envelopes, authentication variants or persistent DB effects;
 no contract_verified claim. Invalid UUID error media type/details and exact UTC formatting
 remain different. Mixed/real-platform publish histories require their own differential suite.
+
+## Localized not-found envelopes
+
+Reviewed `youtube_meta.rs::{read_metadata,latest_info,progress,historical_progress}`,
+`legacy_contracts.rs::read_visible_task`, `render_management_read_v1.rs::{execution,executions,execution_payload}`,
+`error.rs::AppError::into_response`, API authorization and route dispatch, read-only frontend
+`tasks.ts` and `renderManagement.ts`, C `vr_task_youtube_metadata`,
+`vr_task_youtube_download_progress`, and render management detail dispatch.
+The two missing-task YouTube GETs and missing render execution GET now return the
+Rust 404 envelope, including "resource not found:" prefix. Render write actions and shared
+HTTP error handling remain unchanged.
+
+The extended read differential passed 38 compared cases: 30 exact, 7 timestamps equivalent,
+1 known invalid UUID format difference. Additional three missing-resource auth statuses and
+three invalid UUID checks confirmed 401 and 400 respectively; invalid UUID body/media type
+still differs. All 3 prior affected workflows retained their positive read behavior:
+original youtube_download_progress.py, youtube_metadata.py, and Rust's
+render_management_read_v1_isolated.py ran against C in an isolated PG18 and a random API port.
+Debug build, assertion-enabled download progress unit and route audit passed. No full contract
+verification claim.

@@ -1382,7 +1382,7 @@ int vr_task_youtube_metadata(vr_db_pool *database, const char *storage_root,
     if (!vr_db_query_params(database, task_sql, 1,
             (const char *const[]){task_id}, &task, error)) goto done;
     if (vr_db_result_rows(task) == 0U) {
-        vr_error_set(error, VR_ERROR_NOT_FOUND, "task not found");
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "resource not found: task not found");
         status = 404;
         goto done;
     }
@@ -1509,7 +1509,7 @@ int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_
     if (!vr_db_query_params(database, task_exists_sql, 1,
             (const char *const[]){task_id}, &row, error)) goto done;
     if (strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") != 0) {
-        vr_error_set(error, VR_ERROR_NOT_FOUND, "task not found");
+        vr_error_set(error, VR_ERROR_NOT_FOUND, "resource not found: task not found");
         status = 404;
         goto done;
     }

@@ -90,6 +90,29 @@ def main():
                 for path in paths:
                     compare(path)
 
+                # Localized missing-resource envelopes, with no global HTTP
+                # reformatting or change to access-control behavior.
+                missing_errors = (
+                    (missing + "/youtube_meta", "task not found"),
+                    (missing + "/youtube_download_progress", "task not found"),
+                    ("/render-management/executions/00000000-0000-0000-0000-000000000099",
+                     "render execution not found"),
+                )
+                for path, detail in missing_errors:
+                    assert compare(path, expected=404) == {"detail": "resource not found: " + detail}
+                    rust, c = [request(p[2], path, False) for p in instances]
+                    assert rust[0] == c[0] == 401, (path, rust, c)
+                    print("PASS missing-resource auth status", path)
+
+                for path in ("/tasks/not-a-uuid/youtube_meta",
+                             "/tasks/not-a-uuid/youtube_download_progress",
+                             "/render-management/executions/not-a-uuid"):
+                    rust, c = [request(p[2], path) for p in instances]
+                    assert rust[0] == c[0] == 400, (path, rust, c)
+                    assert rust[1] == "text/plain" and c[1] == "application/json"
+                    assert c[2] == {"detail": "invalid UUID"}
+                    print("PASS known invalid-UUID media/detail-format difference", path)
+
                 # Nonempty real rows exercise actual implementation, not simply
                 # an empty response from a handler.
                 final = uuid4()
