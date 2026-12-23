@@ -31,6 +31,7 @@
 #include "videoroll/subtitle_auto_profile.h"
 #include "videoroll/subtitle_asr_settings.h"
 #include "videoroll/subtitle_queue.h"
+#include "videoroll/subtitle_embedding_runtime.h"
 #include "videoroll/subtitle_agents.h"
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
@@ -240,7 +241,7 @@ struct vr_http_queue_job {
     vr_http_queue_state *state;
     vr_db_pool *database;
     uint32_t worker_count;
-    bool write;
+    bool write,embedding;
     char *request;
     size_t length;
     int status;
@@ -271,7 +272,9 @@ static void *queue_job_run(void *argument) {
                 job->status=vr_subtitle_queue_settings_write(job->database,job->worker_count,
                                 job->request,job->length,&job->response,&job->detail,&error);
             } else {
-                job->status=vr_subtitle_broker_snapshot(job->database,&job->response,&error)?200:500;
+                job->status=(job->embedding?
+                    vr_subtitle_embedding_runtime_read(job->database,&job->response,&error):
+                    vr_subtitle_broker_snapshot(job->database,&job->response,&error))?200:500;
                 job->detail="internal server error";
             }
         }
@@ -2515,10 +2518,11 @@ static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
 static bool subtitle_broker_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
         (strcmp(route->handler,"get_task_queue_broker")==0 ||
-         strcmp(route->handler,"update_task_queue_settings")==0);
+         strcmp(route->handler,"update_task_queue_settings")==0 ||
+         strcmp(route->handler,"get_embedding_runtime_status")==0);
 }
 static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
-                                   const vr_http_context *context) {
+                                   const vr_http_context *context,const char *handler) {
     bool write=strcmp(session->method,"PUT")==0;
     if (write && !bilibili_auth_json_content_type(wsi))
         return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
@@ -2536,6 +2540,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     }
     atomic_init(&job->references,2U);atomic_init(&job->cancelled,false);atomic_init(&job->done,false);
     job->state=state;job->database=context->database;job->write=write;
+    job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
     job->worker_count=context->config->worker_count;
     if (write && session->request_body_length) {
         job->length=session->request_body_length;
@@ -4320,7 +4325,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"Not Found\"}");
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
-        if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context);
+        if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
         if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
         if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
@@ -4527,7 +4532,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
     }
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
-    if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context);
+    if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context,route->handler);
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
     if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);

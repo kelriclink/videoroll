@@ -279,6 +279,17 @@ static bool selected_view(vr_json_document *out,const vr_json_document *profile,
     }
     return true;
 }
+/* Local embedding diagnostics use the base view, not selected provider
+ * readback (which would unnecessarily touch catalog or reject oversized
+ * catalogs). Preserve exactly the shared default/fallback rules. */
+bool vr_subtitle_translate_base_view_json(const char *raw,size_t length,char **response,vr_error *e) {
+    vr_json_document *in=NULL,*out=NULL;
+    *response=NULL;size_t n;
+    bool okay=vr_json_parse(raw,length,SETTINGS_MAX,&in,e) &&
+        vr_json_parse(defaults,strlen(defaults),SETTINGS_MAX,&out,e) &&
+        base_view(out,in,e) && vr_json_write(out,response,&n,e);
+    vr_json_document_free(in);vr_json_document_free(out);return okay;
+}
 int vr_subtitle_translate_settings_read(vr_db_pool *db,char **response,const char **detail,vr_error *e) {
     vr_db_result *res=NULL;
     vr_json_document *in[3]={NULL},*out=NULL;

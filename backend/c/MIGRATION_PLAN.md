@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 89 | 6 | 37 |
-| `subtitle_service` | 55 | 22 | 1 | 32 |
+| `subtitle_service` | 55 | 23 | 1 | 31 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **128** | **9** | **80** |
+| **合计** | **217** | **129** | **9** | **79** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -134,6 +134,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕 embedding PostgreSQL runtime 诊断
+- 编码前核对 Rust `subtitle_embedding_v1.rs::{config,runtime,router}`、`subtitle_translate_settings_v1.rs::view/defaults/pick`、`settings.rs::effective` 原调用、pgvector 原 `translation_knowledge_items` bootstrap 与 unify/RAG migration、`embedding_v1_focused_diff.py`、`src/web/src/api/translate.ts::EmbeddingRuntimeStatus` 与 browser/standalone auth。仅 GET runtime，非模型目录/下载、重建、向量推理或真实服务调用。
+- C 复用 base subtitle.translate view（不读 selected catalog/fail 因无关 provider），trim/opaque non-string 舍空/dims.max(1)，libpq pg_extension/pg_attribute/pg_indexes 查询、按原 count/model/dims 排序和向量维度/model 精确/colon suffix 匹配，正确 total/active、variable/fixed vector HNSW 与 exact_scan。仅本路由事务 SET LOCAL statement_timeout 3s，聚合 off-loop 复用有界单 DB lane，避免 reactor 阻塞；DB error 保持 HTTP200 unavailable 初始 DTO，已知 missing relation/column 静态与原相等，其他错误返回安全通用 detail 而非暴露原 DB internals。额外超时/503 是安全边界，4MiB、极端 DB error detail/access/search_path 与整体契约不标 verified。
+- `subtitle_embedding_runtime_differential.py` 实际隔离 PG18 Rust/C 双入口：空/混合向量、model/dims/suffix、trim/legacy malformed、无关 201 provider catalog、variable expression HNSW 不可用、fixed vector HNSW 可用/尺寸错/no index、缺列/表/extension 与异常 type（仅错误 detail 有意脱敏，其余一致），auth/DB snapshot 不变；实际 C table lock 3s SQL timeout、health<1s、恢复。未执行任何模型，未接触真实队列/生产。
 
 ### 本次迁移记录：字幕 Broker/下载并发配置 HTTP 非阻塞验收修复
 - 原 Rust broker 与 settings SQL/写后快照语义保持；C 专用 worker 不持有 wsi/session，独立 refs/cancel/done，事件循环 timer 取回响应；每 listener 单 DB lane（standalone pool 2 保留另一个连接），最多一运行一等待，超额 503 明确安全边界。仅原授权路由 dispatch 后复制请求，释放/关闭取消尚未开始的 PUT，已开始写遵循原 committed-before-snapshot；关机停止接单、context 清理后 drain，再释放 DB/state/mutex。使用 POSIX pthread 与现有 libpq 事务原语，无全局 DB/连接配置变更。

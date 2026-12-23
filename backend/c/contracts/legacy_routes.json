@@ -2328,7 +2328,7 @@
       "handler": "get_embedding_runtime_status",
       "operation_id": null,
       "response_model": "EmbeddingRuntimeStatusRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },

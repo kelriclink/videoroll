@@ -23,7 +23,7 @@ def wait_for(fn,seconds=4):
     raise AssertionError("condition timed out")
 @contextlib.contextmanager
 def locked(table):
-    assert table in ("operation_inbox","app_settings")
+    assert table in ("operation_inbox","app_settings","translation_knowledge_items")
     label="vr-queue-lock-"+uuid4().hex
     proc=subprocess.Popen(["docker","exec","-e","PGAPPNAME="+label,fixture.CONTAINER,"psql","-U","postgres",
         "-Atq","-v","ON_ERROR_STOP=1","-c",f"BEGIN;LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60);COMMIT;"],
