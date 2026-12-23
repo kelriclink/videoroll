@@ -117,6 +117,9 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### System resources 有界 native local FD collector
+- 原 `cpu_sample/cgroup_memory/cpu_cores` fixed paths 原始逻辑，test-only fd-relative native collector（trusted injected proc/cgroup FD、nofollow regular/nonblocking、v1 parent guard、cap+1、valid first stat 后 50ms、monotonic deadline/cancel、v2 valid skip v1、missing null/fallback）。5 actual Rust/C private synthetic mount snapshots incl inotify-coordinated dynamic CPU exact，cancel/deadline/FIFO/symlink/oversize/missing 安全，ASan/UBSan 通过，复用到 prior envelope/API fixture 全回归。原 available_parallelism 注入，live kernel FS trust+native affinity/真实 parallel collectors/PMU/WS blockers，仍未接入 production route，不读真实 host proc/GPU 或实际磁盘命令。
+
 ### System resources 独立 test-only LWS API fixture
 - 独立测试 binary 在新 private user/mount/PID/network namespace，仅 lo 随机端口，synthetic marker/token，reviewed cache worker off-loop 实际读 mounted synthetic proc/cgroup（50ms CPU pair）和 fake df/NVIDIA。原 Rust full synthetic oracle 精确 JSON/event，4 concurrent caller 共用一次 delayed sample，第5个503，health <0.5s，fixture auth401/404，TTL 后断连 discard/retry、新活跃采样 shutdown/drain；ASan/UBSan 通过，原7 full envelope 重跑精确。实际 production server/registry 未修改，仍 not_started/501，不以伪造 GPU null 成功代替。真实可信 adapter/parallel probes/PMU incremental/ordinary auth+real WS lifecycle 等 blockers 仍保留，见 SYSTEM_RESOURCES_PLAN。
 

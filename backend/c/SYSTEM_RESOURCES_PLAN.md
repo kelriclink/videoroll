@@ -414,3 +414,50 @@ subscriber cache (not fixture token/event HTTP alias). Verify using
 separate synthetic API fixtures, then only separately authorized read-only
 host metrics acceptance. Keep 501 if any mandatory sampler or lifecycle
 gate is missing; never allow test-only adapter as a production fallback.
+
+## Eighth stage: bounded native local FD collection adapter
+
+`system_resource_local_collect.c` is a reusable **dormant** CPU/memory/
+cgroup collector, extracted from the actual private fixture adapter. It
+takes caller-owned already-trusted proc/cgroup directory FDs, or -1 for
+unavailable root, never opens a host root path itself. It acquires only
+fixed known filenames via openat with CLOEXEC/O_NOFOLLOW/O_NONBLOCK and
+regular fd check; v1 memory/cpu parent opened separately as nofollow
+directory, no arbitrary path. Text cap+1 detects truncation (512KiB proc
+stat/meminfo, 4KiB load/cgroup); NUL or unreadable/oversize inputs are
+unavailable rather than prefixes. Original first valid CPU snapshot
+required before 50ms absolute monotonic delay, checks cancellation and
+absolute deadline throughout wait and between operations. First invalid
+skips second read. Original cgroup v2 valid memory or parsed cpu quota
+pair (including zero quota/period) skips respective v1 reads; fallback
+only when needed. Caller provides native available_parallelism result;
+native Rust std-equivalent affinity/cgroup hierarchy computation still
+not implemented. Caller attaches separately bounded df stdout/configured
+media path, no actual disk command in this module.
+
+Absolute CLOCK_MONOTONIC deadline max10s, same clock used by future
+worker; on cancel/timeout/allocation/resource failure owned partial
+snapshot freed, no success. Ordinary missing data yields original pure
+projection fallbacks. Returned snapshot owns raw strings, explicit clear
+required; caller keeps FDs alive for synchronous collector call.
+O_NONBLOCK is not a hard bound for arbitrary regular filesystem (e.g.
+remote mount or D-state), so future live production adapter must verify
+trusted kernel proc/cgroup FS and approve FD acquisition; this helper
+cannot authorize live path or arbitrary reads. It is compiled only into
+test targets, not production server. Previously reviewed fake command
+adapter remains synthetic-only.
+
+`system_resource_local_collect_differential.py` runs five actual Rust
+source-extracted async CPU/mem/cgroup snapshots against native C collector
+in new private synthetic mount namespaces. Dynamic CPU case uses inotify
+on synthetic stat inode to update same-length A->B after actual first
+read; both original 50ms sample and C exact nonnull delta, static sample
+null, first-invalid skips second, UTF8/overflow/zero/quota/cgroup fallback.
+C safety tests pre/during cancel, deadline expiry, nofollow file and
+v1 parent symlink, FIFO, oversize cap+1, v2 success skips v1, missing root
+fallback; no real proc data outside synthetic fixtures, no GPU/user
+cmdline/actual disk/readiness. ASan/UBSan/leak pass. Reused by the
+reviewed synthetic envelope/LWS fixture, prior seven full envelope,
+private API concurrency/health/disconnect/shutdown and eleven local
+projection cases rerun. Default production route unchanged 501,
+no fabricated GPU availability.

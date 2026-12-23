@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "system_resource_fixture.h"
+#include "videoroll/system_resource_local_collect.h"
 #include "videoroll/system_resource_probe.h"
 #include "videoroll/system_resource_cache.h"
 #include <assert.h>
@@ -59,29 +60,21 @@ static bool nv_collect(void *arg,const atomic_bool *cancel,vr_resource_nvidia_to
 static bool full_collect(void *arg,const char *device,const atomic_bool *cancel,vr_resource_nvidia_token nv,uint64_t *out){
     fixture *f=arg;
     if(f->full_calls>=3U)return false;
-    /* Actual fixed file reads only after private synthetic proc/cgroup
-     * marker verified at construction. Off-loop in cache worker. */
-    bytes snapshots[11]={0};
-    snapshots[0]=file(f->proc,"stat",CAP);
-    for(unsigned int i=0;i<10U&&!atomic_load(cancel);++i){
-        struct timespec delay={.tv_nsec=5000000L};(void)nanosleep(&delay,NULL);
-    }
-    snapshots[1]=file(f->proc,"stat",CAP);
-    snapshots[2]=file(f->proc,"meminfo",CAP);snapshots[3]=file(f->proc,"loadavg",CAP);
-    static const char *cg_names[]={"memory.max","memory.current","memory/memory.limit_in_bytes","memory/memory.usage_in_bytes",
-        "cpu.max","cpu/cpu.cfs_quota_us","cpu/cpu.cfs_period_us"};
-    for(size_t i=0;i<7U;++i)snapshots[i+4U]=file(f->cg,cg_names[i],4097U);
-    f->local.cpu_start=text(snapshots[0]);f->local.cpu_end=text(snapshots[1]);f->local.meminfo=text(snapshots[2]);f->local.loadavg=text(snapshots[3]);
-    f->local.mem_v2_max=text(snapshots[4]);f->local.mem_v2_current=text(snapshots[5]);f->local.mem_v1_max=text(snapshots[6]);f->local.mem_v1_current=text(snapshots[7]);
-    f->local.cpu_v2_max=text(snapshots[8]);f->local.cpu_v1_quota=text(snapshots[9]);f->local.cpu_v1_period=text(snapshots[10]);
+    /* Trusted private synthetic directory FDs, native bounded collector;
+     * no host path acquisition or LWS event-loop blocking. */
+    int64_t now=vr_resource_local_monotonic_ms();
+    if(now<0||now>INT64_MAX-10000LL)return false;
+    vr_resource_local_snapshot snapshot;
+    uint64_t cores=f->local.parallelism;
+    if(vr_resource_local_collect(f->proc,f->cg,cores,now+10000LL,cancel,&snapshot)!=VR_LOCAL_COLLECT_OK)return false;
+    f->local=snapshot.input;f->local.media_path="/synthetic media;not-a-shell";
     bytes root=command(f->bin,f->ns,VR_PROBE_DF,"/",cancel),media=command(f->bin,f->ns,VR_PROBE_DF,f->local.media_path,cancel);
     f->local.df_root=text(root);f->local.df_media=text(media);
     f->in.device_key=device;f->in.gpu=nv.is_null?NULL:f->gpu.p;f->in.gpu_len=f->gpu.n;
     f->in.procs=f->procs.p;f->in.procs_len=f->procs.n;
     bool ok=vr_resource_envelope_project(&f->in,&f->snapshots[f->full_calls]);
     free(root.p);free(media.p);
-    for(size_t i=0;i<11U;++i)free(snapshots[i].p);
-    uint64_t cores=f->local.parallelism;
+    vr_resource_local_snapshot_clear(&snapshot);
     f->local=(vr_resource_local_input){.media_path="/synthetic media;not-a-shell",.parallelism=cores};
     if(ok)*out=++f->full_calls;
     return ok;

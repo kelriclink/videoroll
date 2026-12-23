@@ -77,6 +77,9 @@ static bool parse_cpu(const char *raw,cpu_counters *out){
     if(!checked_add(values[3],values[4],&idle))return false;
     *out=(cpu_counters){total,idle};return true;
 }
+bool vr_resource_local_cpu_valid(const char *raw){
+    cpu_counters value;return parse_cpu(raw,&value);
+}
 static bool percent_cpu(const char *start,const char *end,double *out){
     cpu_counters a,b;
     if(!parse_cpu(start,&a)||!parse_cpu(end,&b)||b.total<a.total||b.idle<a.idle)return false;
@@ -105,10 +108,19 @@ static bool cgroup_memory(const char *max,const char *current,bool v1,memory_cou
     if(used>total)used=total;
     *out=(memory_counters){total,used,total-used};return true;
 }
+bool vr_resource_local_cgroup_v2_valid(const char *max,const char *current){
+    memory_counters m;return cgroup_memory(max,current,false,&m);
+}
+static bool cpu_v2_quota(const char *raw,uint64_t *quota,uint64_t *period){
+    span s,a,b;return text_view(raw,SMALL_CAP,&s)&&next_token(&s,&a)&&next_token(&s,&b)&&
+                     parse_u64(a,quota)&&parse_u64(b,period);
+}
+bool vr_resource_local_cpu_v2_quota_valid(const char *raw){
+    uint64_t q,p;return cpu_v2_quota(raw,&q,&p);
+}
 static uint64_t core_count(const vr_resource_local_input *in){
     uint64_t quota=0,period=0;
-    span s,a,b;bool found=text_view(in->cpu_v2_max,SMALL_CAP,&s)&&next_token(&s,&a)&&next_token(&s,&b)&&
-                           parse_u64(a,&quota)&&parse_u64(b,&period);
+    bool found=cpu_v2_quota(in->cpu_v2_max,&quota,&period);
     if(!found)found=trimmed_u64(in->cpu_v1_quota,&quota)&&trimmed_u64(in->cpu_v1_period,&period);
     if(found&&quota&&period){
         uint64_t q=quota/period;if(!q)q=1;

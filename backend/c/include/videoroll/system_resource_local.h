@@ -14,5 +14,9 @@ typedef struct {
     const char *df_root,*df_media,*media_path;
     uint64_t parallelism;
 } vr_resource_local_input;
+/* Original first CPU snapshot validity (no sample delay on failure). */
+bool vr_resource_local_cpu_valid(const char *raw);
+bool vr_resource_local_cgroup_v2_valid(const char *max,const char *current);
+bool vr_resource_local_cpu_v2_quota_valid(const char *raw);
 bool vr_resource_local_json(const vr_resource_local_input *input,char **body);
 #endif
