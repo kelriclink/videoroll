@@ -154,6 +154,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/download_recovery.c
         src/services/download_reuse.c
         src/services/download_progress.c
+        src/services/native_subtitle_lease.c
         src/services/worker_claim.c
         src/services/worker_completion.c
         src/services/worker_failure.c
@@ -343,6 +344,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_system_resource_parallelism_test PRIVATE include)
     target_link_libraries(vr_system_resource_parallelism_test PRIVATE PkgConfig::ICU_UC)
     target_compile_options(vr_system_resource_parallelism_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+    add_executable(vr_native_subtitle_lease_test tests/native_subtitle_lease.c)
+    target_link_libraries(vr_native_subtitle_lease_test PRIVATE vr_services)
+    target_compile_options(vr_native_subtitle_lease_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     add_executable(vr_download_progress_test tests/download_progress.c)
     target_link_libraries(vr_download_progress_test PRIVATE vr_services)
     target_compile_options(vr_download_progress_test PRIVATE
