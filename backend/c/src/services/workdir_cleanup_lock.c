@@ -178,7 +178,8 @@ done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 bool vr_workdir_cleanup_release(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *e){
     if(!lease)return true;
     lease->held=false;
-    if(!lease->owner[0])return true;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
+    if(!lease->owner[0])return true;
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
     if(!tx_setup(db,&tx,&r,e)||!query(tx,"UPDATE app_settings SET value_json=value_json-'lock_owner'-'lock_until',updated_at=now() WHERE key=$1 AND value_json->>'lock_owner'=$2",
        2,(const char *const[]){lock_key,lease->owner},&r,e))goto done;
     vr_db_result_free(r);r=NULL;ok=vr_db_transaction_commit(tx,e);tx=NULL;
