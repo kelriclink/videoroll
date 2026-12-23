@@ -11,6 +11,7 @@
 #include "videoroll/storage.h"
 
 #include <curl/curl.h>
+#include <unicode/utf8.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -31,6 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#define VR_DOWNLOAD_OUTPUT_LINE_LIMIT 8192U
 #define VR_YOUTUBE_SOURCES_JSON_LIMIT (2U * 1024U * 1024U)
 #define VR_YOUTUBE_RESOLVER_OUTPUT_LIMIT (1024U * 1024U)
 #define VR_YOUTUBE_RESOLVER_TIMEOUT_SECONDS 45.0
@@ -1299,6 +1301,26 @@ static vr_download_failure_kind download_diagnostic_classify(
     return VR_DOWNLOAD_FAILURE_OTHER;
 }
 
+/* LinesCodec decodes UTF-8 only after LF/EOF, so split multibyte
+ * sequences are buffered; use the bounded ICU safe iterator, not C strings. */
+static bool download_attempt_utf8_line(const char *line, size_t length) {
+    if (length>VR_DOWNLOAD_OUTPUT_LINE_LIMIT) return false;
+    int32_t offset=0;
+    const int32_t limit=(int32_t)length;
+    while (offset<limit) {
+        UChar32 codepoint;
+        U8_NEXT((const uint8_t *)line,offset,limit,codepoint);
+        if (codepoint<0) return false;
+    }
+    return true;
+}
+
+static void download_attempt_line_error(vr_error *error) {
+    /* Never persist raw untrusted stdout, including malformed frames. */
+    vr_error_set(error,VR_ERROR_UNAVAILABLE,
+                 "yt-dlp exceeded bounded progress output line");
+}
+
 static bool download_attempt_record_line(
     vr_db_pool *database, const vr_download_job_lease *lease,
     vr_download_progress_reporter *reporter, const char *line, size_t length,
@@ -1482,7 +1504,7 @@ static bool youtube_download_attempt_internal(
     bool compatibility = false;
     bool succeeded = false;
     bool force_stop = false;
-    char line[8193];
+    char line[VR_DOWNLOAD_OUTPUT_LINE_LIMIT];
     size_t line_length = 0U;
     double next_heartbeat;
     double next_pause_poll;
@@ -1602,12 +1624,38 @@ static bool youtube_download_attempt_internal(
                 if (count < 0 && errno == EINTR) continue;
                 if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
                 if (count < 0) {
-                    vr_error_set(error, VR_ERROR_UNAVAILABLE, "yt-dlp output read failed");
-                    force_stop = true;
+                    if (is_stdout) {
+                        /* Rust's live framed read error is the same fixed
+                         * Unavailable; known post-exit drain stops quietly. */
+                        if (!child_done) {
+                            download_attempt_line_error(error);
+                            force_stop=true;
+                        }
+                        stdout_open=false;
+                        close(stdout_pipe[0]);stdout_pipe[0]=-1;
+                        line_length=0U;
+                    } else {
+                        /* Diagnostics are best effort. Never infer a
+                         * download failure from a stderr read error. */
+                        stderr_open=false;
+                        close(stderr_pipe[0]);stderr_pipe[0]=-1;
+                    }
                     break;
                 }
                 if (count == 0) {
                     if (is_stdout) {
+                        /* A nonterminated final line is emitted on real EOF,
+                         * even while the child has not exited yet. */
+                        if (line_length>0U) {
+                            if (!download_attempt_utf8_line(line,line_length)) {
+                                if (!child_done) {
+                                    download_attempt_line_error(error);
+                                    force_stop=true;
+                                }
+                            } else if (!download_attempt_record_line(database,lease,reporter,
+                                       line,line_length,&progress_state,error)) force_stop=true;
+                        }
+                        line_length=0U;
                         stdout_open = false;
                         close(stdout_pipe[0]);
                         stdout_pipe[0] = -1;
@@ -1624,22 +1672,38 @@ static bool youtube_download_attempt_internal(
                 }
                 for (ssize_t offset = 0; offset < count; ++offset) {
                     if (bytes[offset] == '\n') {
+                        if (!download_attempt_utf8_line(line,line_length)) {
+                            if (!child_done) {
+                                download_attempt_line_error(error);
+                                force_stop=true;
+                            } else {
+                                stdout_open=false;
+                                close(stdout_pipe[0]);stdout_pipe[0]=-1;
+                                line_length=0U;
+                            }
+                            break;
+                        }
                         if (!download_attempt_record_line(database, lease, reporter,
                                 line, line_length, &progress_state, error)) {
                             force_stop = true;
                             break;
                         }
                         line_length = 0U;
-                    } else if (line_length < sizeof(line) - 1U) {
+                    } else if (line_length < sizeof(line)) {
                         line[line_length++] = bytes[offset];
                     } else {
-                        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                                     "yt-dlp progress output line exceeds 8 KiB");
-                        force_stop = true;
+                        if (!child_done) {
+                            download_attempt_line_error(error);
+                            force_stop=true;
+                        } else {
+                            stdout_open=false;
+                            close(stdout_pipe[0]);stdout_pipe[0]=-1;
+                            line_length=0U;
+                        }
                         break;
                     }
                 }
-                if (force_stop) break;
+                if (force_stop || !stdout_open) break;
             }
             if (force_stop) break;
         }
@@ -1695,6 +1759,13 @@ static bool youtube_download_attempt_internal(
             if (waited == child) {
                 child_done = true;
                 drain_deadline = monotonic_seconds() + 2.0;
+                /* Rust drains only diagnostics once known failed; already
+                 * received live progress is retained. */
+                if ((!WIFEXITED(child_status) || WEXITSTATUS(child_status)!=0) && stdout_open) {
+                    stdout_open=false;
+                    close(stdout_pipe[0]);stdout_pipe[0]=-1;
+                    line_length=0U;
+                }
             }
             else if (waited < 0 && errno != EINTR) {
                 vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to wait for yt-dlp");
@@ -1728,8 +1799,8 @@ static bool youtube_download_attempt_internal(
         succeeded = *failure == VR_DOWNLOAD_FAILURE_STALLED;
         goto done;
     }
-    if (line_length > 0U && !download_attempt_record_line(database, lease,
-            reporter, line, line_length, &progress_state, error)) goto done;
+    /* Do not turn a descendant-held pipe timeout into EOF. A trailing
+     * unterminated frame is emitted only by an observed read()==0. */
     if (child_status != 0 && !WIFEXITED(child_status)) {
         *failure = VR_DOWNLOAD_FAILURE_OTHER;
     } else if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {

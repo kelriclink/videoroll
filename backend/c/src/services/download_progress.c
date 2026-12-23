@@ -520,9 +520,12 @@ bool vr_download_progress_reporter_feed(vr_download_progress_reporter *reporter,
         vr_error_clear(error);
         return true;
     }
-    if (line_length > 0U && line_length < VR_DOWNLOAD_LINE_LIMIT) {
+    if (line_length > 0U && line_length <= VR_DOWNLOAD_LINE_LIMIT) {
         char buffer[VR_DOWNLOAD_LINE_LIMIT + 1U];
-        memcpy(buffer, line, line_length);
+        /* Rust strings may contain NUL. Preserve its non-numeric/non-space
+         * meaning for the legacy C tokenizer, never truncate at an untrusted
+         * embedded NUL before inspecting the full bounded span. */
+        for (size_t i=0U;i<line_length;++i) buffer[i]=line[i]=='\0'?'\x01':line[i];
         buffer[line_length] = '\0';
         if (parse_legacy_progress(buffer, progress)) {
             if (progress->percent > 95) progress->percent = 95;
