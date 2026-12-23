@@ -99,6 +99,11 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### Egress SSRF 基础策略（纯离线，未启用 fetch）
+
+- `EGRESS_POLICY_PLAN.md` 记录原 Rust 从鉴权、JSON、URL、IP/all-DNS、pinned dial、跳转、body/headers 到 research adapter 的完整行为与剩余 transport 安全门槛。C `egress_policy.c` 只进入独立测试库/程序，不链接服务或 HTTP，不含 DNS/socket/curl_easy transport；仅语法候选、纯 IP/all-answer 校验和保守 header/JSON 限额。
+- 实际 `vr_egress_policy_test` 私有 network namespace 通过；nm 检查无 socket/getaddrinfo/connect/curl_easy 引用。比 Rust 更严格的 URL/header/IP policy 明确列出；非实际 Rust/C transport 差分。POST /fetch 仍 not_started / 501，不增加路由计数或对外开放、不部署。启用前必须独立验证 DNS pinning、socket peer/TLS、代理/redirect/总截止/流式截断及完整 SSRF 边界。
+
 ### 本次迁移记录：独立 Egress 健康与启动边界
 
 - 编码前对照 Rust `rust/src/bin/videoroll-egress.rs` 独立启动、`egress_gateway_v1.rs::{EgressState::from_secret,EgressState::check,health,fetch_http,router}`、原 `egress_gateway_prod_guard.py`、`egress_gateway_v1_isolated.py` 和 native deployment health 验收。该服务没有前端直连、无 DB/admin API 依赖，只迁移启动/GET health；不迁移 generic fetch、DNS/SSRF 等。
