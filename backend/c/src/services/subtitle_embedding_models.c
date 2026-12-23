@@ -217,8 +217,9 @@ done:
     for (size_t i=0;i<count;i++) {free(rows[i].name);free(rows[i].path);free(rows[i].key);}
     free(rows);if (cm) ucasemap_close(cm);closedir(dir);return status;
 }
-int vr_subtitle_embedding_models_read(vr_db_pool *db,pthread_mutex_t *config_lane,
-                                       const atomic_bool *cancelled,char **response,vr_error *e) {
+static int embedding_inventory(vr_db_pool *db,pthread_mutex_t *config_lane,
+                               const char *supplied,size_t supplied_len,
+                               const atomic_bool *cancelled,char **response,vr_error *e) {
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
     vr_json_document *cfg=NULL;char *base=NULL,*root=NULL;
     *response=NULL;int status=500;size_t n;
@@ -241,7 +242,14 @@ int vr_subtitle_embedding_models_read(vr_db_pool *db,pthread_mutex_t *config_lan
     vr_db_transaction_rollback(tx);tx=NULL;
     (void)pthread_mutex_unlock(config_lane);lane_held=false;
     const char *s;size_t len,start,trimmed;
-    if (!vr_json_object_string(cfg,"rag_embedding_model_dir",&s,&len) ||
+    if (supplied && vr_management_trim_unicode_space(supplied,supplied_len,&start,&trimmed) && trimmed) {
+        /* Rust PathBuf with embedded NUL cannot exist; never truncate it
+         * to a different directory that may disclose its inventory. */
+        if (memchr(supplied,0,supplied_len)) {
+            *response=strdup("[]");status=*response?200:500;goto done;
+        }
+        root=strndup(supplied,supplied_len);
+    } else if (!vr_json_object_string(cfg,"rag_embedding_model_dir",&s,&len) ||
         !vr_management_trim_unicode_space(s,len,&start,&trimmed) || !trimmed)
         root=strdup("/models/embeddings");
     else root=strndup(s,len); /* Trim is presence test only; preserve path bytes. */
@@ -252,6 +260,43 @@ done:
     vr_json_document_free(cfg);free(base);free(root);return status;
 }
 
+int vr_subtitle_embedding_models_read(vr_db_pool *db,pthread_mutex_t *config_lane,
+                                       const atomic_bool *cancelled,char **response,vr_error *e) {
+    return embedding_inventory(db,config_lane,NULL,0U,cancelled,response,e);
+}
+int vr_subtitle_embedding_models_list(vr_db_pool *db,pthread_mutex_t *config_lane,
+                                       const char *body,size_t length,const atomic_bool *cancelled,
+                                       char **response,vr_error *e) {
+    *response=NULL;
+    if(cancelled&&atomic_load(cancelled))return 503;
+    vr_json_document *doc=NULL;
+    if(!body||!vr_json_parse(body,length,2U*1024U*1024U,&doc,e)){
+        *response=strdup("Failed to parse the request body as JSON");
+        return *response?400:500;
+    }
+    vr_json_value root=vr_json_root_value(doc),field=NULL;
+    bool valid=false,extra=false;
+    if(vr_json_value_is_object(doc,root)&&vr_json_object_key_count(doc,"model_dir")<=1U){
+        field=vr_json_object_get_value(doc,root,"model_dir");valid=true;
+    }else if(vr_json_value_is_array(doc,root)&&vr_json_value_size(doc,root)>=1U){
+        field=vr_json_array_get_value(doc,root,0U);valid=true;extra=vr_json_value_size(doc,root)>1U;
+    }
+    const char *supplied=NULL;size_t supplied_len=0;
+    if(valid&&field&&!vr_json_value_is_null(doc,field)&&
+       !vr_json_value_is_string(doc,field,&supplied,&supplied_len))valid=false;
+    int status;
+    if(valid&&extra){
+        /* Serde tuple deserializes the first field then rejects a trailing
+         * sequence element as bad JSON, not a data type error. */
+        *response=strdup("Failed to parse the request body as JSON: trailing characters");
+        status=*response?400:500;
+    }else if(valid)status=embedding_inventory(db,config_lane,supplied,supplied_len,cancelled,response,e);
+    else{
+        *response=strdup("Failed to deserialize the JSON body into the target type");
+        status=*response?422:500;
+    }
+    vr_json_document_free(doc);return status;
+}
 int vr_subtitle_whisper_models_read(const atomic_bool *cancelled,char **response,vr_error *e) {
     const char *root=getenv("SUBTITLE_WHISPER_MODEL_DIR");
     *response=NULL;

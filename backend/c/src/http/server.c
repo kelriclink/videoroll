@@ -94,7 +94,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -293,6 +293,9 @@ static void *workdir_job_run(void *argument) {
             : job->kind == VR_FS_AGENT_SKILLS
               ? vr_subtitle_agent_skills_read(context->database, &context->queue_state->db_lane,
                                               &job->cancelled, &job->body, &error)
+              : job->kind == VR_FS_EMBEDDING_MODELS_LIST
+              ? vr_subtitle_embedding_models_list(context->database,&context->queue_state->db_lane,
+                    job->request_body,job->request_length,&job->cancelled,&job->body,&error)
               : vr_subtitle_embedding_models_read(context->database, &context->queue_state->db_lane,
                                                 &job->cancelled, &job->body, &error));
     } else {
@@ -4627,7 +4630,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST) {
         job->request_body=session->request_body;job->request_length=session->request_body_length;
         if(kind==VR_FS_DICTIONARY_IMPORT)memcpy(job->dictionary_boundary,session->dictionary_boundary,sizeof(job->dictionary_boundary));
     }
@@ -4640,10 +4643,10 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         (void)pthread_attr_destroy(&attributes);
     }
     if (rc != 0) {
-        /* Context PUT/dictionary import still belong to session when no worker
+        /* Context PUT/dictionary import/embedding list body still belongs to session when no worker
          * starts; dictionary reservation is also still session-owned. Manual
          * dubbing/publish own a copy instead, which the job must release. */
-        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT) {
+        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST) {
             job->request_body=NULL;job->request_length=0U;
         }
         workdir_job_unref(job);workdir_job_unref(job); /* no thread was started */
@@ -4652,7 +4655,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
             queue_response(wsi,session,500U,body);
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST) {
         session->request_body=NULL;session->request_body_length=0U;
         if(kind==VR_FS_DICTIONARY_IMPORT)session->dictionary_busy_owner=NULL;
     }
@@ -4682,6 +4685,12 @@ static int start_workdir_job_with_task(struct lws *wsi, vr_http_session *session
 static int start_workdir_job(struct lws *wsi, vr_http_session *session,
                              vr_http_context *context, vr_http_fs_kind kind) {
     return start_workdir_job_with_task(wsi, session, context, kind, NULL);
+}
+
+static int embedding_models_list_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context) {
+    if(!worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
+    return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS_LIST);
 }
 
 
@@ -4919,7 +4928,7 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
     const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
         ? queue_header_only(wsi,status,strlen(body),"application/json",NULL)
-        : job->plain_error&&job->body?queue_response_with_type(wsi,session,status,body,"text/plain; charset=utf-8",NULL,NULL):queue_response(wsi,session,status,body);
+        : (job->plain_error&&job->body)||(job->kind==VR_FS_EMBEDDING_MODELS_LIST && (status==400U||status==422U))?queue_response_with_type(wsi,session,status,body,"text/plain; charset=utf-8",NULL,NULL):queue_response(wsi,session,status,body);
     workdir_job_unref(job);
     return queued;
 }
@@ -5251,6 +5260,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_subtitle_quality")!=0);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_intel_hardware_view")==0)
             return start_workdir_job(wsi,session,context,VR_FS_INTEL_HARDWARE);
+        if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models_for_dir")==0)
+            return embedding_models_list_handler(wsi,session,context);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
             return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
         if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)
@@ -5782,6 +5793,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return subtitle_report_handler(wsi,session,context,path,strcmp(route->handler,"get_task_subtitle_quality")!=0);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"get_intel_hardware_view")==0)
         return start_workdir_job(wsi,session,context,VR_FS_INTEL_HARDWARE);
+    if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models_for_dir")==0)
+        return embedding_models_list_handler(wsi,session,context);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
         return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_whisper_models")==0)

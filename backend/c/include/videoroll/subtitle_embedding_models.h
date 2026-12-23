@@ -3,9 +3,14 @@
 #include "videoroll/db.h"
 #include <stdatomic.h>
 #include <pthread.h>
-/* Read only server-configured root. No user-supplied path, mkdir, or delete. */
+/* GET read-only server-configured root; no mkdir or delete. */
 int vr_subtitle_embedding_models_read(vr_db_pool *db,pthread_mutex_t *config_lane,
                                        const atomic_bool *cancelled,char **response,vr_error *error);
+/* POST accepts an authenticated user-supplied root like original
+ * ModelDirRequest. Input length-aware; no filesystem mutation/load. */
+int vr_subtitle_embedding_models_list(vr_db_pool *db,pthread_mutex_t *config_lane,
+                                       const char *body,size_t length,const atomic_bool *cancelled,
+                                       char **response,vr_error *error);
 /* Original Whisper list initializes the operator-configured directory only
  * when missing, filters dot directories, and sorts without case folding. */
 int vr_subtitle_whisper_models_read(const atomic_bool *cancelled,char **response,vr_error *error);
