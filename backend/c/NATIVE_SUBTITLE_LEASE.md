@@ -395,7 +395,9 @@ Shared startup settings lock returns only setting keys; exact JSONB equality
 predicates remain in PostgreSQL, no raw provider configuration is transferred.
 The new CLI command refuses before libpq unless the exact disposable loopback
 PG URI shape, explicit dummy environment and literal existing fixture temp
-root match. Rejects URI connection options, inherited libpq address/service/
-options overrides, alternate root or missing markers; this is defense in
-depth, not DB identity attestation. Existing CLI modes
-are unchanged.
+root match. Existing root must be a non-symlink directory owned by the
+current effective UID with mode 0700. Rejects URI options and all inherited
+PG* variable names, alternate root/symlink/mode or missing markers. The
+no-connect guard verifies rejected fixture CLI calls never reach libpq's
+connect path; this is defense in depth, not DB identity attestation. Existing
+CLI modes are unchanged.

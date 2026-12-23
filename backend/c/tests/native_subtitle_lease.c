@@ -4,6 +4,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <unistd.h>
+extern char **environ;
 static int settle(int argc,char **argv) {
     if(argc!=10)return 2;
     vr_native_subtitle_lease lease={0};
@@ -77,10 +79,11 @@ static bool new_start_fixture_boundary(const char *dsn,const char *root) {
     const char *endpoint=getenv("VIDEOROLL_V2_ASR_ENDPOINT"),*model=getenv("VIDEOROLL_V2_ASR_MODEL");
     if(!endpoint||strcmp(endpoint,"http://127.0.0.1:1/audio/transcriptions")||
        !model||strcmp(model,"synthetic-subtitle-start-v1")||
-       /* An inherited libpq hostaddr/service can redirect missing URI
-        * options despite the explicit host. Never consult these values. */
-       getenv("PGHOSTADDR")||getenv("PGSERVICE")||getenv("PGSERVICEFILE")||getenv("PGOPTIONS")||
        strncmp(dsn,prefix,sizeof(prefix)-1U))return false;
+    /* Explicit disposable URI only. No inherited PG* libpq options,
+     * including hostaddr/service/passfile; inspect names, not values. */
+    for(char **entry=environ;entry&&*entry;++entry)
+        if((*entry)[0]=='P'&&(*entry)[1]=='G')return false;
     const char *p=dsn+sizeof(prefix)-1U;
     if(strlen(p)<32U||strspn(p,"0123456789abcdef")!=32U)return false;
     p+=32U;
@@ -94,7 +97,8 @@ static bool new_start_fixture_boundary(const char *dsn,const char *root) {
     const char *name=root+sizeof(path)-1U;
     if(!*name||strspn(name,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")!=strlen(name))return false;
     struct stat st;
-    return lstat(root,&st)==0&&S_ISDIR(st.st_mode);
+    return lstat(root,&st)==0&&S_ISDIR(st.st_mode)&&st.st_uid==geteuid()&&
+        (st.st_mode&07777)==0700;
 }
 static int complete_snapshot(int argc,char **argv) {
     if(argc!=10||strlen(argv[3])!=36U||strlen(argv[4])!=36U||strlen(argv[5])!=36U||strlen(argv[6])!=36U||

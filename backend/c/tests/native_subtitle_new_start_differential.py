@@ -60,13 +60,29 @@ def main():
         # only the local fixture address in negatives, no external probes.
         before=old.frozen(c)
         bad_root=root/"child";bad_root.mkdir()
-        for reject in (start(db+"?connect_timeout=1",c,token),
-                       start(db,dict(c,root=bad_root),token),
-                       start(db,c,token,env=dict(env_for(root,db),PGHOSTADDR="127.0.0.1")),
-                       start(db,c,token,env=f.env_for(root,db))):
-            assert reject.returncode==2 and "fixture connection/root marker" in reject.stderr,reject.stderr
+        # LD_PRELOAD guard logs every successful/denied connection from the
+        # test binary. All preflight negatives must leave its log absent.
+        rejection_log=root/"reject-connect.log"
+        re=dict(env_for(root,db),LD_PRELOAD=str(so),GUARD_PG_PORT=str(urlparse(db).port),GUARD_LOG=str(rejection_log))
+        def reject(p):
+            assert p.returncode==2 and "fixture connection/root marker" in p.stderr,p.stderr
             assert old.frozen(c)==before
-        p=start(db,c,token);assert p.returncode==0,p.stderr
+            assert not rejection_log.exists() or not rejection_log.read_bytes()
+        for result in (start(db+"?connect_timeout=1",c,token,env=re),
+                       start(db,dict(c,root=bad_root),token,env=re),
+                       start(db,c,token,env=dict(re,PGHOSTADDR="127.0.0.1")),
+                       start(db,c,token,env=dict(re,PGAPPNAME="fixture-reject")),
+                       start(db,c,token,env={k:v for k,v in re.items() if k!="VIDEOROLL_V2_ASR_MODEL"})):
+            reject(result)
+        symlink=root.with_name(root.name+"_link")
+        symlink.symlink_to(root,target_is_directory=True)
+        try:reject(start(db,dict(c,root=symlink),token,env=re))
+        finally:symlink.unlink()
+        root.chmod(0o755)
+        try:reject(start(db,c,token,env=re))
+        finally:root.chmod(0o700)
+        p=start(db,c,token,env=re);assert p.returncode==0,p.stderr
+        assert "allow-pg" in rejection_log.read_text() and "deny-" not in rejection_log.read_text()
         a,b=capture(r),capture(c)
         assert a==b,(a,b)
         assert a["status"]=="running" and a["progress"]==0 and a["created_exact"] and a["same_lease"]
