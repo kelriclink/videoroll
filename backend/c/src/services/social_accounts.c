@@ -49,7 +49,7 @@ static unsigned int error_response(unsigned int code, const char *prefix,
  * does not admit an IPv6 HTTP origin; preserve this measured behavior.
  * External HTTP is rejected before adding the HMAC or making any request. */
 static unsigned int sau_url(const char *base, const char *platform,
-                                 const char *session_id,
+                                 const char *session_id, bool health,
                                  CURLU **result, char **body) {
     CURLU *url = curl_url();
     if (url == NULL) return 500U;
@@ -77,7 +77,8 @@ static unsigned int sau_url(const char *base, const char *platform,
                                 "SAU sidecar must be an HTTPS origin or a local HTTP origin", body);
         goto done;
     }
-    char resource[64] = "/accounts";
+    char resource[64];
+    (void)snprintf(resource,sizeof(resource),"%s",health?"/health":"/accounts");
     if (session_id != NULL) {
         /* Only canonical lowercase UUID is admitted, not arbitrary path text. */
         if (strlen(session_id) != 36U) {
@@ -218,7 +219,7 @@ static unsigned int parsed_response(long status, vr_json_document *doc,
 }
 
 static unsigned int social_request(const vr_config *config, const char *platform,
-                                   const char *session_id, bool cancel_session,
+                                   const char *session_id, bool cancel_session, bool health,
                                    const atomic_bool *cancelled, char **body) {
     CURLU *url = NULL;
     CURL *client = NULL;
@@ -233,7 +234,7 @@ static unsigned int social_request(const vr_config *config, const char *platform
         return error_response(400U, "invalid input: ", "unsupported SAU platform", body);
     if (config->social_publisher_url == NULL || !vr_curl_runtime_init(&error))
         return error_response(502U, "", "upstream temporarily unavailable", body);
-    unsigned int result = sau_url(config->social_publisher_url, platform, session_id, &url, body);
+    unsigned int result = sau_url(config->social_publisher_url, platform, session_id, health, &url, body);
     if (result != 200U) return result;
     result = 502U;
     if (!sau_header(config->legacy_internal_secret, header)) goto done;
@@ -282,19 +283,23 @@ done:
 
 unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
                                     const atomic_bool *cancelled, char **body) {
-    return social_request(config, platform, NULL, false, cancelled, body);
+    return social_request(config, platform, NULL, false, false, cancelled, body);
 }
 
 unsigned int vr_social_login_session_get(const vr_config *config, const char *session_id,
                                          const atomic_bool *cancelled, char **body) {
     if (session_id == NULL)
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
-    return social_request(config, NULL, session_id, false, cancelled, body);
+    return social_request(config, NULL, session_id, false, false, cancelled, body);
 }
 
 unsigned int vr_social_login_session_cancel(const vr_config *config, const char *session_id,
                                             const atomic_bool *cancelled, char **body) {
     if (session_id == NULL)
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
-    return social_request(config, NULL, session_id, true, cancelled, body);
+    return social_request(config, NULL, session_id, true, false, cancelled, body);
+}
+
+unsigned int vr_social_health_get(const vr_config *config,const atomic_bool *cancelled,char **body) {
+    return social_request(config,NULL,NULL,false,true,cancelled,body);
 }

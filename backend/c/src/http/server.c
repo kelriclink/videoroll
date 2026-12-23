@@ -143,6 +143,7 @@ struct vr_http_workdir_job {
     atomic_bool done;
     vr_http_context *context;
     bool social_accounts;
+    bool social_health;
     bool dubbing_status;
     bool dubbing_summary;
     bool discovery;
@@ -185,7 +186,9 @@ static void *workdir_job_run(void *argument) {
         job->status = vr_dubbing_status(context->config, context->database, job->dubbing_summary,
                                         &job->cancelled, &job->body);
     } else if (job->social_accounts) {
-        if (job->cancel_session)
+        if (job->social_health)
+            job->status = vr_social_health_get(context->config, &job->cancelled, &job->body);
+        else if (job->cancel_session)
             job->status = vr_social_login_session_cancel(context->config, job->session_id,
                                                          &job->cancelled, &job->body);
         else if (job->session_id[0])
@@ -4138,7 +4141,7 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id,
                           bool dubbing_status, bool dubbing_summary,
-                          bool discovery, bool discovery_refresh) {
+                          bool discovery, bool discovery_refresh, bool social_health) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
         : discovery ? &context->discovery_inflight : &context->workdir_inflight;
@@ -4163,6 +4166,7 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
     atomic_init(&job->done, false);
     job->context = context;
     job->social_accounts = social_accounts;
+    job->social_health = social_health;
     job->dubbing_status = dubbing_status;
     job->dubbing_summary = dubbing_summary;
     job->discovery = discovery;
@@ -4235,7 +4239,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
                     "text/plain; charset=utf-8", NULL, NULL);
         }
     }
-    if (count == 0U) return start_deferred_job(wsi, session, context, true, NULL, NULL, false, false, false, false);
+    if (count == 0U) return start_deferred_job(wsi, session, context, true, NULL, NULL, false, false, false, false, false);
     const int length = lws_get_urlarg_by_name_safe(wsi, key, value, (int)sizeof(value));
     const char *platform = NULL;
     if (length >= 0 && (size_t)length < sizeof(value) &&
@@ -4247,7 +4251,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
     if (platform == NULL)
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid input: unsupported SAU platform\"}");
-    return start_deferred_job(wsi, session, context, true, platform, NULL, false, false, false, false);
+    return start_deferred_job(wsi, session, context, true, platform, NULL, false, false, false, false, false);
 }
 
 static int social_login_session_handler(struct lws *wsi, vr_http_session *session,
@@ -4269,7 +4273,7 @@ static int social_login_session_handler(struct lws *wsi, vr_http_session *sessio
         return queue_response_with_type(wsi, session, 400U, message,
                                         "text/plain; charset=utf-8", NULL, NULL);
     }
-    return start_deferred_job(wsi, session, context, true, NULL, id, false, false, false, false);
+    return start_deferred_job(wsi, session, context, true, NULL, id, false, false, false, false, false);
 }
 
 static int discovery_handler(struct lws *wsi, vr_http_session *session, vr_http_context *context) {
@@ -4298,7 +4302,7 @@ static int discovery_handler(struct lws *wsi, vr_http_session *session, vr_http_
             return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
         }
     }
-    return start_deferred_job(wsi,session,context,false,NULL,NULL,false,false,true,refresh);
+    return start_deferred_job(wsi,session,context,false,NULL,NULL,false,false,true,refresh,false);
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -4309,6 +4313,15 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         (internal_service
              ? vr_legacy_route_find_in_service(context->service_role, session->method, path)
              : vr_legacy_route_find(session->method, path));
+    /* Rust native extension, intentionally outside the 217 Python legacy
+     * route inventory. Feed it through the same orchestrator auth boundary. */
+    static const vr_route_contract sau_health_route = {
+        .service="orchestrator_api", .method="GET", .path="/settings/publish/social/health",
+        .handler="social_health", .c_migration_status="implemented", .contract_status="inventory_only"
+    };
+    if (!internal_service && route==NULL && path!=NULL &&
+        !strcmp(session->method,"GET") && !strcmp(path,sau_health_route.path))
+        route=&sau_health_route;
     char authorization[VR_HTTP_HEADER_CAPACITY];
     char internal_token[VR_HTTP_HEADER_CAPACITY];
     char cookie[VR_HTTP_HEADER_CAPACITY];
@@ -4588,6 +4601,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
     if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
+    if (route == &sau_health_route)
+        return start_deferred_job(wsi,session,context,true,NULL,NULL,false,false,false,false,true);
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "bilibili_discovery") == 0)
@@ -4596,7 +4611,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(session->method, "GET") == 0 &&
         (strcmp(path, "/settings/dubbing") == 0 || strcmp(path, "/settings/dubbing/native") == 0)) {
         return start_deferred_job(wsi, session, context, false, NULL, NULL, true,
-                                  strcmp(path, "/settings/dubbing") == 0, false, false);
+                                  strcmp(path, "/settings/dubbing") == 0, false, false, false);
     }
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
@@ -4606,7 +4621,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_workdir_maintenance") == 0) {
-        return start_deferred_job(wsi, session, context, false, NULL, NULL, false, false, false, false);
+        return start_deferred_job(wsi, session, context, false, NULL, NULL, false, false, false, false, false);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&

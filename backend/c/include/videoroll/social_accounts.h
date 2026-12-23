@@ -11,4 +11,6 @@ unsigned int vr_social_login_session_get(const vr_config *config, const char *se
 /* Fixed SAU login-sessions DELETE by canonical lowercase UUID only. */
 unsigned int vr_social_login_session_cancel(const vr_config *config, const char *session_id,
                                             const atomic_bool *cancelled, char **body);
+/* Fixed SAU health GET; caller owns body, not orchestrator readiness. */
+unsigned int vr_social_health_get(const vr_config *config, const atomic_bool *cancelled, char **body);
 #endif

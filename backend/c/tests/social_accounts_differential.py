@@ -26,6 +26,7 @@ from http_read_contract_differential import AUTH, Response, compare, exact, json
 
 
 PATH = "/api/v1/settings/publish/social/accounts"
+HEALTH = "/api/v1/settings/publish/social/health"
 SECRET = "  Local-sau-differential-fake-secret  "
 TOKEN = "v1." + hmac.new(SECRET.encode(), b"videoroll-internal-service:v1",
                          hashlib.sha256).hexdigest()
@@ -257,6 +258,42 @@ def cancel_cases(sidecar, ports):
     print("PASS DELETE login-session exact cancel method/path/no body, UUID/auth/errors, malformed path rejected, no retry/redirect", flush=True)
 
 
+def health_cases(sidecar,ports):
+    before=len(calls(sidecar))
+    exact(ports,HEALTH,json_response(401,{"detail":"not authorized"}),{})
+    exact(ports,HEALTH,json_response(401,{"detail":"not authorized"}),{"x-videoroll-v2-internal-token":"wrong"})
+    assert len(calls(sidecar))==before
+    expected_wire=("GET","/health",TOKEN,b"")
+    health={"status":"ok","driver":"sau"}
+    mode(sidecar,200,health)
+    for suffix in ("","?platform=wrong&path=/accounts"):
+        before=len(calls(sidecar))
+        exact(ports,HEALTH+suffix,json_response(200,health),AUTH)
+        assert sidecar.wire_requests[before:]==[expected_wire]*2
+    unavailable=json_response(502,{"detail":"upstream temporarily unavailable"})
+    for code,value,expected in (
+        (400,{"detail":"invalid"},json_response(400,{"detail":"invalid input: invalid"})),
+        (403,{},json_response(401,{"detail":"not authorized"})),
+        (404,{"detail":"missing"},json_response(404,{"detail":"resource not found: missing"})),
+        (409,{"detail":"busy"},json_response(409,{"detail":"conflict: busy"})),
+        (302,{"detail":"redirect"},unavailable),
+        (503,{"detail":"offline"},unavailable),
+    ):
+        before=len(calls(sidecar));mode(sidecar,code,value)
+        exact(ports,HEALTH,expected,AUTH)
+        assert sidecar.wire_requests[before:]==[expected_wire]*2
+    for payload in (b"{bad",b" "*(256*1024+1)):
+        before=len(calls(sidecar));mode(sidecar,200,payload,raw=True)
+        exact(ports,HEALTH,unavailable,AUTH)
+        assert sidecar.wire_requests[before:]==[expected_wire]*2
+    # Orchestrator readiness is not a sidecar probe and stays independently
+    # available when the synthetic SAU health is unavailable.
+    before=len(calls(sidecar))
+    for port in ports:assert request(port,"/health").status==200
+    assert len(calls(sidecar))==before
+    print("PASS Rust-native SAU health extension auth, fixed GET/HMAC, query bounds and errors versus own readiness",flush=True)
+
+
 def main():
     sidecar = Sidecar()
     thread = threading.Thread(target=sidecar.serve_forever, daemon=True)
@@ -323,6 +360,7 @@ def main():
                     mode(sidecar, status, raw, raw=True)
                     check(sidecar, ports, "", unavailable, "/accounts")
 
+                health_cases(sidecar, ports)
                 session_cases(sidecar, ports)
                 cancel_cases(sidecar, ports)
                 mode(sidecar, 200, ROWS, delay=3.0)
@@ -338,10 +376,11 @@ def main():
                     assert get(c_port, "/api/v1/maintenance/workdir")[0] == 200
                     assert get(c_port) == get(c_port, SESSION_PATH + SESSION_ID) == (503, {"detail": "social account service busy"})
                     assert cancel_request(c_port, SESSION_PATH + SESSION_ID) == json_response(503, {"detail": "social account service busy"})
+                    assert get(c_port,HEALTH)==(503,{"detail":"social account service busy"})
                     assert all(x.result(timeout=8) == (200, ROWS) for x in slow)
                     before = len(calls(sidecar))
                     in_flight = pool.submit(retry_busy, c_port)
-                    abandoned_socket = abandoned(c_port, SESSION_PATH + SESSION_ID)
+                    abandoned_socket = abandoned(c_port, HEALTH)
                     try:
                         wait_calls(sidecar, before + 2)
                     finally:
@@ -391,6 +430,7 @@ def main():
                     check(sidecar, [x[2] for x in pair], "", expected)
                     before = len(calls(sidecar))
                     assert [cancel_request(x[2], SESSION_PATH + SESSION_ID) for x in pair] == [expected] * 2
+                    exact([x[2] for x in pair],HEALTH,expected,AUTH)
                     assert len(calls(sidecar)) == before
                 finally:
                     for instance in reversed(pair):

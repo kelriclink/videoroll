@@ -78,6 +78,12 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### Rust 原生扩展：SAU 健康代理（不计入 217 条 Python 旧清单）
+
+- 原 Rust `social_accounts.rs::health` 由 `router/core_router` 同一鉴权路径提供 `GET /api/v1/settings/publish/social/health`，固定 GET SAU /health，不是本机 /health 或独立 social_publisher 服务；完整原 `call/trusted_sidecar/sidecar_resource/service_token`、config/error、`sau_publish_isolated.sh` 特定测试已核对。前端当前无直接调用该健康端点。
+- C 仅精确 orchestrator GET native descriptor（同一 auth，不添加 legacy 清单、不开放其他 method 或独立 sidecar），专用固定 health wrapper，使用已验证的 SAU origin/HMAC/30s/256KiB/no proxy/no redirect 和两 slot 异步 worker；不透传 query、不改数据库。真正 /health 仍独立非 SAU 探测。
+- `social_accounts_differential.py` 实际 Rust/C PG18 + 本地 fake SAU 比较健康成功/权限错误/404/409/302/503/损坏及超限 JSON、固定 GET+HMAC+无 body、恶意 query 不转发、错误配置无 call、相同 quota/连接关闭回收、本机 readiness 独立；无真实 SAU/账号，未部署。此扩展单独记录，不增加 217 的分母或已实现条数，不宣称全契约验证。
+
 ### 本次迁移记录：B 站公开热点和活动发现
 
 - 编码前逐项阅读 Rust `bilibili_discovery_v1.rs::{QueryArgs,upstream_base,client,upstream,ranking,activities,label,n,public_link,image_link,fetch_ranking,fetch_activities,cached_value,old_value,feed,read,router}` 和 `bili_activity.rs::{positive_id,bounded,active_public,get_json,public_catalog}` 的原共享缓存/SQL、认证/配置、原 `bilibili_discovery_v1_isolated.py`/Rust parser tests 及 React BilibiliDiscoveryView DTO/refresh；发现页公开目录不建立账号投稿资格，不将目录 id 用作 mission/topic。
