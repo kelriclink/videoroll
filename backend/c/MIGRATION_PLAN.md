@@ -24,6 +24,14 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：共享模型 HTTP/SSE transport 核心（仅隔离 loopback，不启用入口）
+
+- 对照原 Rust `ai_usage.rs::{chat_json,chat_json_observed,chat_json_traced,chat_json_inner,decode_chat_envelope,rejected_field,bounded_error,numeric_retry_after,provider_name,counts,estimated_cost,reported_cost,save}`、`media/translation_trace.rs` 全部 trace/lease fence/16k 字边界、`subtitle_translate_test_v1.rs`、`error.rs` 的 502 脱敏及原 ai_usage_events schema/unit tests。C 按原内容/状态语义设计，不照搬 Rust 实现。
+- 按官方 [libcurl multi](https://curl.se/libcurl/c/libcurl-multi.html)、[bounded write callback](https://curl.se/libcurl/c/CURLOPT_WRITEFUNCTION.html)、[timeout](https://curl.se/libcurl/c/CURLOPT_TIMEOUT_MS.html)、[protocol allowlist](https://curl.se/libcurl/c/CURLOPT_PROTOCOLS_STR.html)、[security](https://curl.se/libcurl/security.html) 使用单请求 multi handle：caller-owned 非阻塞 poll(0) 或最多 100ms 等待、总截止时间、取消主动移除 handle、清理认证 header 与请求缓冲；初始 scope 强制 numeric HTTP 127.0.0.1:port，不连接真实 HTTPS/其他地址、不走 proxy 或 redirect。请求/响应 hard cap 16MiB，调用者可设更低预算；400 错误 body ≤16KiB，其余非成功及超大声明 Content-Length 在 header 结束时即停止。
+- 纯解析原 OpenAI line-oriented SSE 约定（不宣称完整浏览器 [EventSource](https://html.spec.whatwg.org/multipage/server-sent-events.html)）：UTF-8、CRLF、逐行 data、最后 usage、text string/array、stop/DONE、拒绝 incomplete/tool_calls/content_filter/length/error，略过无效 event/心跳，保留 final content 不输出 reasoning；普通 JSON 使用现有 canonical parser（重复键最后值），SSE usage 同样规范化。typed 结果区分 Transport/Http/Oversized/Read/InvalidJSON/Cancel/Local；仅暴露 status/retry-after/typed rejection，不输出原上游错误文本。非流式 envelope 仍是内部值；严禁直接透传外部。
+- `model_client_core_differential.py` 隔离 PG18、实际 Rust orchestrator 与 Subtitle HMAC 各 25 类真实 HTTP 请求/状态/usage counter 对照，mock Bounded JSON、split SSE、stop/DONE、错误/超大/截断/redirect、重复键以及 synthetic Authorization 一致，无真实模型 API。独立 C loopback 验证 timeout、cancel、连接拒绝、非法 endpoint 和同一 caller thread 下快慢两请求互不阻塞/取消。Rust 502 公共响应保持脱敏，C typed 400 classification 对应原 Rust unit tests。Python mock 端不显示取消造成的预期 socket reset。
+- 路由清单未变化；尚未迁移共享 DB 用量写入/定价、带 lease 的 reasoning trace、外部 HTTPS/真实异步 resolver 安全策略及服务级 in-flight cap/shutdown，不能挂载生产 HTTP 或 worker。canonical serializer 深度/输出限额和极端 URL 差异之前必须复核，caller integration 必须保持取消和脱敏。
+
 ### 本次迁移记录：共享模型 provider resolver 核心（不启用入口）
 
 - 完整对照 Rust `providers.rs::{read_catalog,selected_model,validate_selection,resolve,endpoint,decode_secret,TranslationProvider::apply_openai_options}`、`settings.rs::effective`、`secret_compat.rs`、`subtitle_translate_test_v1.rs::{validate,test,message_text}`、原 provider unit tests、`subtitle_translate_settings_v1.rs`、`subtitle_management_v1.rs` 的调用与原 app_settings schema、前端 `src/web/src/api/translate.ts`、`SettingsAutoPage.tsx`、`ModelChoiceSelect.tsx`。原 C `publish_draft.c::load_provider` 为标题专用，缺少全局继承、字符串精确 token 数、完整 provider fields，暂不切换已部署兼容入口。
