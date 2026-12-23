@@ -20,4 +20,14 @@ bool vr_workdir_candidate_recheck(vr_db_pool *database, vr_workdir_cleanup_lease
                                   const vr_workdir_candidate *candidate,
                                   const atomic_bool *cancelled, vr_error *error);
 void vr_workdir_candidate_free(vr_workdir_candidate *candidate);
+/* Dormant dry run only. Original before/after read report DTOs retain
+ * zero deletion fields. Counts represent proofs, never deletion permission.
+ * Caller clears result; failed calls return an empty result. */
+typedef struct {
+    char *before_json, *after_json;
+    size_t considered, verified, retained, limited;
+} vr_workdir_cleanup_dry_result;
+bool vr_workdir_cleanup_dry_run(vr_db_pool *database,const atomic_bool *cancelled,
+                                vr_workdir_cleanup_dry_result *result,vr_error *error);
+void vr_workdir_cleanup_dry_clear(vr_workdir_cleanup_dry_result *result);
 #endif

@@ -630,3 +630,101 @@ bool vr_workdir_candidate_recheck(vr_db_pool *database,vr_workdir_cleanup_lease 
                                   vr_error *error) {
     return candidate_verify(database,lease,c,cancelled,NULL,error);
 }
+
+#define WORKDIR_DRY_CAP 50U
+#define WORKDIR_DRY_SECONDS 60
+
+void vr_workdir_cleanup_dry_clear(vr_workdir_cleanup_dry_result *r) {
+    if(r==NULL)return;
+    free(r->before_json);free(r->after_json);memset(r,0,sizeof(*r));
+}
+static bool equal_entry_field(const vr_json_document *a,vr_json_value av,
+                              vr_json_document *b,vr_json_value bv,const char *key) {
+    const char *as,*bs;size_t an,bn;
+    return vr_json_value_is_string(a,vr_json_object_get_value(a,av,key),&as,&an)&&
+           vr_json_value_is_string(b,vr_json_object_get_value(b,bv,key),&bs,&bn)&&an==bn&&!memcmp(as,bs,an);
+}
+static bool matches_initial(const vr_json_document *before,vr_json_value entry,const char *initial) {
+    vr_error error;vr_json_document *doc=NULL;
+    if(!initial||!vr_json_parse(initial,strlen(initial),16384U,&doc,&error))return false;
+    vr_json_value entries=vr_json_object_get_value(doc,vr_json_root_value(doc),"entries");
+    bool same=false;uint64_t asize,bsize;
+    if(vr_json_value_is_array(doc,entries)&&vr_json_value_size(doc,entries)==1U){
+        vr_json_value current=vr_json_array_get_value(doc,entries,0U);
+        same=equal_entry_field(before,entry,doc,current,"rel_path")&&
+             equal_entry_field(before,entry,doc,current,"modified_at")&&
+             vr_json_value_u64(before,vr_json_object_get_value(before,entry,"size_bytes"),&asize)&&
+             vr_json_value_u64(doc,vr_json_object_get_value(doc,current,"size_bytes"),&bsize)&&asize==bsize;
+    }
+    vr_json_document_free(doc);return same;
+}
+typedef struct {
+    vr_db_pool *database;
+    vr_workdir_cleanup_lease *lease;
+    scan_result *budget;
+    const atomic_bool *cancelled;
+    const char *root;
+    vr_workdir_cleanup_dry_result *out;
+} dry_visit_context;
+static bool dry_visit(const vr_json_document *before,vr_json_value entry,size_t index,void *opaque) {
+    (void)index;
+    dry_visit_context *ctx=opaque;
+    if(!scan_active(ctx->budget)||!ctx->lease->held)return false;
+    bool reclaimable=false;
+    if(!vr_json_value_is_bool(before,vr_json_object_get_value(before,entry,"reclaimable"),&reclaimable))return false;
+    if(!reclaimable)return true;
+    if(ctx->out->considered>=WORKDIR_DRY_CAP){ctx->out->limited++;return true;}
+    ctx->out->considered++;
+    const char *path=NULL;size_t length=0U;
+    vr_workdir_candidate *candidate=NULL;char *initial=NULL;
+    vr_error item;vr_error_clear(&item);
+    bool verified=vr_json_value_is_string(before,vr_json_object_get_value(before,entry,"rel_path"),&path,&length)&&
+        length<=265U&&!memchr(path,0,length)&&
+        vr_workdir_candidate_begin(ctx->database,ctx->lease,ctx->root,path,ctx->cancelled,&candidate,&initial,&item)&&
+        matches_initial(before,entry,initial)&&
+        vr_workdir_candidate_recheck(ctx->database,ctx->lease,candidate,ctx->cancelled,&item);
+    if(verified)ctx->out->verified++;else ctx->out->retained++;
+    vr_workdir_candidate_free(candidate);free(initial);
+    if(!ctx->lease->held||!scan_active(ctx->budget))return false;
+    return true;
+}
+bool vr_workdir_cleanup_dry_run(vr_db_pool *database,const atomic_bool *cancelled,
+                                vr_workdir_cleanup_dry_result *out,vr_error *error) {
+    if(!out)return false;
+    memset(out,0,sizeof(*out));
+    if(!database)return false;
+    scan_result budget={0};
+    if(!begin_candidate_scan(&budget,cancelled))return false;
+    budget.deadline.tv_sec+=WORKDIR_DRY_SECONDS-WORKDIR_SCAN_SECONDS;
+    vr_workdir_cleanup_lease lease={0};
+    const char *detail=NULL;
+    if(vr_workdir_cleanup_acquire(database,&lease,&detail,error)!=200)return false;
+    vr_json_document *before=NULL;
+    bool okay=false;
+    const char *root=getenv("VIDEOROLL_V2_WORK_DIR");
+    if(root==NULL)root=getenv("WORK_DIR");
+    if(root==NULL)root="/tmp/videoroll";
+    if(!scan_active(&budget)||!vr_workdir_maintenance_json(database,cancelled,&out->before_json,error)||
+       !vr_json_parse(out->before_json,strlen(out->before_json),WORKDIR_MAX_JSON,&before,error))goto done;
+    vr_json_value entries=vr_json_object_get_value(before,vr_json_root_value(before),"entries");
+    if(!vr_json_value_is_array(before,entries)||vr_json_value_size(before,entries)>WORKDIR_MAX_DIRS)goto done;
+    dry_visit_context ctx={database,&lease,&budget,cancelled,root,out};
+    if(!vr_json_array_visit(before,entries,dry_visit,&ctx))goto done;
+    /* No disk effects; after-report may legitimately differ if scheduler
+     * writes occurred. Never label verified candidates deleted. */
+    if(!vr_workdir_cleanup_renew(database,&lease,error)||!scan_active(&budget)||
+       !vr_workdir_maintenance_json(database,cancelled,&out->after_json,error)||
+       !scan_active(&budget)||!vr_workdir_cleanup_renew(database,&lease,error))goto done;
+    okay=true;
+done:
+    vr_json_document_free(before);
+    vr_error release;vr_error_clear(&release);
+    if(!vr_workdir_cleanup_release(database,&lease,&release)&&okay){
+        *error=release;okay=false;
+    }
+    if(!okay){
+        vr_workdir_cleanup_dry_clear(out);
+        if(error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_CONFLICT,"workdir dry-run canceled or lease lost; retained");
+    }
+    return okay;
+}
