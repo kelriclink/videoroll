@@ -105,7 +105,7 @@
       "handler": "get_publish_settings",
       "operation_id": null,
       "response_model": "BilibiliPublishSettingsRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -118,7 +118,7 @@
       "handler": "put_publish_settings",
       "operation_id": null,
       "response_model": "BilibiliPublishSettingsRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },

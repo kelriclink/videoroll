@@ -16,6 +16,7 @@
 #include "videoroll/settings_youtube.h"
 #include "videoroll/settings_write.h"
 #include "videoroll/publish_platforms.h"
+#include "videoroll/bilibili_settings.h"
 #include "videoroll/publish_meta.h"
 #include "videoroll/publish_draft.h"
 #include "videoroll/publish_review.h"
@@ -1115,6 +1116,29 @@ static int publish_platform_settings(struct lws *wsi, vr_http_session *session,
     result = queue_response(wsi, session, HTTP_STATUS_OK, response);
     free(response);
     return result;
+}
+
+static int bilibili_settings_handler(struct lws *wsi, vr_http_session *session,
+                                     const vr_http_context *context) {
+    char *payload=NULL;
+    char error_body[384];
+    vr_error error;
+    const bool write=strcmp(session->method,"PUT")==0;
+    int status=vr_bilibili_settings(context->database,
+             write?(session->request_body?session->request_body:""):NULL,
+             write?session->request_body_length:0,&payload,&error);
+    if(status!=200){
+        if(status==400 || status==409){
+            (void)snprintf(error_body,sizeof(error_body),"{\"detail\":\"%s%s\"}",
+                           status==400?"invalid input: ":"conflict: ",error.message);
+            return queue_response(wsi,session,(unsigned int)status,error_body);
+        }
+        return queue_response(wsi,session,(unsigned int)status,status==422?
+                              "{\"detail\":\"invalid request body\"}":
+                              "{\"detail\":\"internal server error\"}");
+    }
+    int result=queue_response(wsi,session,200,payload);
+    free(payload);return result;
 }
 
 static int get_publish_review_settings(struct lws *wsi, vr_http_session *session,
@@ -3265,6 +3289,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"Not Found\"}");
         }
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
+        if (strcmp(route->service, "bilibili_publisher") == 0 && strcmp(path,"/bilibili/publish/settings")==0)
+            return bilibili_settings_handler(wsi,session,context);
         if (strcmp(route->service, "subtitle_service") == 0 &&
             (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
             return subtitle_job_handler(wsi, session, context, path);
@@ -3640,6 +3666,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "generate_task_publish_meta_draft") == 0) {
         return post_task_publish_meta_draft(wsi, session, context, path);
     }
+    if (strcmp(path,"/bilibili/publish/settings")==0)
+        return bilibili_settings_handler(wsi,session,context);
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "read_publish_platform_settings") == 0) {
         return publish_platform_settings(wsi, session, context, path, false);
