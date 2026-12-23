@@ -13,16 +13,22 @@
 | `orchestrator_api` | 132 | 85 | 6 | 41 |
 | `subtitle_service` | 55 | 12 | 1 | 42 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
-| `bilibili_publisher` | 10 | 5 | 0 | 5 |
+| `bilibili_publisher` | 10 | 6 | 0 | 4 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **111** | **7** | **99** |
+| **合计** | **217** | **112** | **7** | **98** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：B 站投稿回执查询
+
+- 对照 Rust `bilibili_account_v1.rs::{publish_job,router}`、`legacy_contracts.rs::service_router`、`legacy_service_v1.rs::{Boundary,guard,router}` / `main.rs::Service`、`error.rs`、原 `publish_jobs` schema / `rust/tests/bootstrap_legacy_for_integration.sql` 与统一 migration，以及 `rust/tests/bilibili_account_v1_isolated.py` / `bilibili_publish_direct_v1_isolated.py` 的实际路径。检查 `src/web/src/api/publish.ts` ，当前主要使用任务层投稿路由，未改前端。
+- C `bilibili_job.c` 精确复用旧 publish_jobs 行（原 Rust 查询不按 platform 追加筛选），仅输出 id/task_id/state/aid/bvid/created_at/updated_at；Postgres UTC 输出对齐 chrono 0/3/6 小数位和 Z。两个入口保留授权和已知/未知 job/UUID 状态，未查询凭证或改数据库。
+- `bilibili_job_differential.py` 使用独立 PG18 全 schema、实际 Rust/C API 与 HMAC standalone，两者均通过：跨平台旧行、不同时区输入与精确 timestamp/null 内容、标准/紧凑/URN UUID、不存在与未授权检查；非法 UUID 的 400 状态对齐但文本/媒体类型仍未逐字一致，不标 contract_verified。
 
 ### 本次迁移记录：B 站认证请求边界审查修复
 

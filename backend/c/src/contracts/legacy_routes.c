@@ -9,7 +9,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"bilibili_publisher", "GET", "/bilibili/auth/settings", "get_auth_settings", "BilibiliAuthSettingsRead", "implemented", "inventory_only", true},
     {"bilibili_publisher", "PUT", "/bilibili/auth/settings", "put_auth_settings", "BilibiliAuthSettingsRead", "implemented", "inventory_only", true},
     {"bilibili_publisher", "POST", "/bilibili/publish", "publish", "PublishResponse", "not_started", "inventory_only", true},
-    {"bilibili_publisher", "GET", "/bilibili/publish/jobs/{job_id}", "get_job", "PublishJobRead", "not_started", "inventory_only", true},
+    {"bilibili_publisher", "GET", "/bilibili/publish/jobs/{job_id}", "get_job", "PublishJobRead", "implemented", "inventory_only", true},
     {"bilibili_publisher", "GET", "/bilibili/publish/settings", "get_publish_settings", "BilibiliPublishSettingsRead", "implemented", "inventory_only", true},
     {"bilibili_publisher", "PUT", "/bilibili/publish/settings", "put_publish_settings", "BilibiliPublishSettingsRead", "implemented", "inventory_only", true},
     {"bilibili_publisher", "GET", "/health", "health", NULL, "implemented", "inventory_only", true},

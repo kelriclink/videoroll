@@ -18,6 +18,7 @@
 #include "videoroll/publish_platforms.h"
 #include "videoroll/bilibili_settings.h"
 #include "videoroll/bilibili_auth.h"
+#include "videoroll/bilibili_job.h"
 #include "videoroll/publish_meta.h"
 #include "videoroll/publish_draft.h"
 #include "videoroll/publish_review.h"
@@ -1170,6 +1171,30 @@ static bool bilibili_auth_json_content_type(struct lws *wsi) {
         }
     }
     return true;
+}
+
+static int bilibili_job_handler(struct lws *wsi,vr_http_session *session,
+                                const vr_http_context *context,const char *path) {
+    static const char prefix[]="/bilibili/publish/jobs/";
+    if(strncmp(path,prefix,sizeof(prefix)-1U))return queue_response(wsi,session,404U,"{\"detail\":\"Not Found\"}");
+    const char *raw=path+sizeof(prefix)-1U;
+    size_t len=strlen(raw);
+    char id[37];
+    if(len==45U&&!memcmp(raw,"urn:uuid:",9U)){raw+=9U;len-=9U;}
+    else if(len==38U&&raw[0]=='{'&&raw[37]=='}'){raw++;len-=2U;}
+    if(len==36U){memcpy(id,raw,36U);id[36]=0;}
+    else if(len==32U){
+        size_t j=0;
+        for(size_t i=0;i<36U;i++)id[i]=(i==8U||i==13U||i==18U||i==23U)?'-':raw[j++];
+        id[36]=0;
+    }else return queue_response(wsi,session,400U,"{\"detail\":\"invalid UUID\"}");
+    if(!valid_uuid_text(id))return queue_response(wsi,session,400U,"{\"detail\":\"invalid UUID\"}");
+    char *payload=NULL;vr_error error;
+    int status=vr_bilibili_job_read(context->database,id,&payload,&error);
+    if(status!=200)return queue_response(wsi,session,(unsigned int)status,status==404?
+                       "{\"detail\":\"resource not found: job not found\"}":
+                       "{\"detail\":\"internal server error\"}");
+    int result=queue_response(wsi,session,200,payload);free(payload);return result;
 }
 
 static int bilibili_settings_handler(struct lws *wsi, vr_http_session *session,
@@ -3618,6 +3643,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
         if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
+        if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
+            return bilibili_job_handler(wsi,session,context,path);
         if (strcmp(route->service, "bilibili_publisher") == 0 &&
             (strcmp(path,"/bilibili/publish/settings")==0||strcmp(path,"/bilibili/auth/settings")==0))
             return bilibili_settings_handler(wsi,session,context,path);
@@ -4003,6 +4030,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "generate_task_publish_meta_draft") == 0) {
         return post_task_publish_meta_draft(wsi, session, context, path);
     }
+    if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
+        return bilibili_job_handler(wsi,session,context,path);
     if (strcmp(path,"/bilibili/publish/settings")==0||strcmp(path,"/bilibili/auth/settings")==0)
         return bilibili_settings_handler(wsi,session,context,path);
     if (strcmp(session->method, "GET") == 0 &&
