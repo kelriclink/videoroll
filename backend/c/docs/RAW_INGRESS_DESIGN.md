@@ -301,3 +301,28 @@ reach protected backend; remote, other local UID/group/container
 and direct TCP cannot; actual H1/H2 malformed requests via every
 public/internal alias cause no mutation and valid authorized
 requests preserve original behavior. Production unchanged.
+
+### Distinct worker-facing and backend-only Unix ACL capability
+
+Follow-up private probe adds a second filesystem socket using the
+already installed socat, running in a separate isolated net namespace
+as a dropped synthetic gate UID. This is a byte relay **only** for
+the /health capability test, not a raw-aware gateway or authentication
+implementation and never a production option. Backend socket remains
+root-owned parent directory, daemon:nogroup 0660; relay has a distinct
+primary worker-facing group and supplementary backend-only group,
+worker-facing socket mode0660 in gate-owned 0710 directory. Distinct
+synthetic worker UID/group can reach /health through relay, but
+cannot connect directly to backend; unrelated identity denied both.
+Gate can connect backend via supplemental group, not shared worker
+gid. Worker cannot unlink/replace gate socket or backend socket;
+gate cannot unlink backend socket in root-owned directory. After
+relay bind, ss inside its exact disposable namespace confirms no TCP
+listener, just as for backend. Normal and ASan/UBSan/LSan fixture
+runs pass; no groups/users changed (setpriv child identities only),
+no listener outside temp filesystem, no package install.
+This demonstrates concrete group separation even for worker callers.
+It does NOT give a security boundary if gate and backend share the
+same broad videoroll uid/group, or if worker is granted backend group.
+Future real gate must enforce raw route and original auth before
+forwarding; socat proof is intentionally no such gate.
