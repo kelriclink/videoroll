@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 from uuid import uuid4
 import worker_report_uuid_differential as report
 
@@ -75,8 +76,16 @@ def normalized(v,obj):
     return obj
 
 
-def exercise(port,root,mode,alias):
-    v=seed(root,mode); e=v['e']; j=v['j']; token=v['token']; path=f'{alias}/executions/{e}/complete'
+def spellings(e):
+    return (e.replace('-',''), '%7B'+e+'%7D', 'urn%3Auuid%3A'+e, e.upper(),
+            e.replace('-','').upper(), 'URN%3AUUID%3A'+e.upper(),
+            ''.join(f'%{ord(c):02X}' for c in e), ''.join(f'%{ord(c):02x}' for c in 'urn:uuid:'+e))
+
+
+def exercise(port,root,mode,alias,alternate=None):
+    v=seed(root,mode); e=v['e']; j=v['j']; token=v['token']
+    form=e if alternate is None else spellings(e)[alternate]
+    path=f'{alias}/executions/{form}/complete?ignored=%2F..%2F%3F'
     body=dict(fence_token=FENCE,output={})
     if mode!='noop': body['output_asset_id']=v['asset']
     def call(credential=token,payload=body): return report.call(port,path,credential,payload)
@@ -144,18 +153,45 @@ def exercise(port,root,mode,alias):
     return normalized(v,dict(partial=partial,settled=settled,response=completed[2],retired=retired))
 
 
+def check_path_errors(ports):
+    for alias in ('/render-workers/v1','/api/render-workers/v1'):
+        for raw in ('bad','%FF','%E4%B8%AD','abc-def','a'*46,'12345678-1234-1234-1234-123456789abz','%7Bbad%7D','urn%3Auuid%3Abad'):
+            for token in ('','0'*64):
+                path=f'{alias}/executions/{raw}/complete'
+                results=[report.call(port,path,token,raw_body=b'{') for port in ports]
+                assert results[0]==results[1] and results[0][:2]==(400,'text/plain; charset=utf-8'),(path,results)
+        e,j,token,_=report.seed(False)
+        before=f.sql(f"SELECT to_jsonb(x)::text FROM render_executions x WHERE id='{e}'")
+        for suffix in ('%3Fjunk','%23junk'):
+            path=f'{alias}/executions/{e}{suffix}/complete'
+            results=[report.call(port,path,token,dict(fence_token=FENCE,output={})) for port in ports]
+            assert results[0]==results[1] and results[0][:2]==(400,'text/plain; charset=utf-8'),(path,results)
+        assert before==f.sql(f"SELECT to_jsonb(x)::text FROM render_executions x WHERE id='{e}'")
+        e,j,token,_=report.seed(True)
+        before=f.sql(f"SELECT jsonb_build_array((SELECT to_jsonb(x) FROM render_executions x WHERE id='{e}'),(SELECT to_jsonb(x) FROM render_jobs x WHERE id='{j}'))::text")
+        for form in spellings(e):
+            results=[report.call(port,f'{alias}/executions/{form}/complete',token,dict(fence_token=FENCE,output={})) for port in ports]
+            assert results[0]==results[1] and results[0][0]==401,results
+        assert before==f.sql(f"SELECT jsonb_build_array((SELECT to_jsonb(x) FROM render_executions x WHERE id='{e}'),(SELECT to_jsonb(x) FROM render_jobs x WHERE id='{j}'))::text")
+    print('PASS 36 exact malformed complete UUID diagnostics before malformed body and bearer, 16 legacy alternate-form authorization refusals unchanged',flush=True)
+
+
 def main():
+    alternate=sys.argv[1:]==['--alternate-uuid']
     try:
         db=f.initialize()
         with tempfile.TemporaryDirectory(prefix='vr-completion-receipt-') as d:
             root=Path(d); instances=[]
             try:
                 for binary in (f.RUST,f.C): instances.append(f.start(binary,root,db))
+                n=0
                 for alias in ('/render-workers/v1','/api/render-workers/v1'):
                     for mode in ('noop','burn_in','soft_sub','dub_burn_in'):
-                        results=[exercise(i[2],root,mode,alias) for i in instances]
+                        results=[exercise(i[2],root,mode,alias,n if alternate else None) for i in instances]
+                        n+=1
                         assert results[0]==results[1],(alias,mode,results)
-                        print(f'PASS {alias} {mode} canonical completion, post-commit scheduler failure, recovery/replay, owner/lease/asset/parent gates and retirement',flush=True)
+                        print(f'PASS {alias} {mode} {"alternate UUID" if alternate else "canonical"} completion, post-commit scheduler failure, recovery/replay, owner/lease/asset/parent gates and retirement',flush=True)
+                if alternate: check_path_errors([i[2] for i in instances])
             finally:
                 for instance in reversed(instances):f.stop(instance)
     finally:

@@ -4624,11 +4624,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         char *response = NULL;
         const char *report_suffix = !strcmp(route->handler, "execution_heartbeat") ? "/heartbeat" :
                                     !strcmp(route->handler, "execution_progress") ? "/progress" :
-                                    !strcmp(route->handler, "execution_cancel") ? "/cancel" : NULL;
+                                    !strcmp(route->handler, "execution_cancel") ? "/cancel" :
+                                    !strcmp(route->handler, "complete") ? "/complete" : NULL;
         if (report_suffix) {
             /* Path<Uuid> runs before Json and bearer checks in the original
-             * execution reporting/cancel routes. Do not widen other worker
-             * writes (claim, complete, fail, logs, worker heartbeat). */
+             * execution reporting/cancel/complete routes. Do not widen other
+             * worker writes (claim, fail, logs, worker heartbeat). */
             char invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
             if (!read_uuid_from_path(path, "/render-workers/v1/executions/", "id",
                                     report_suffix, id, invalid_uuid))

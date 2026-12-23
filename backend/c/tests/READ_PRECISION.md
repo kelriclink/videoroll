@@ -663,3 +663,26 @@ without bytes, reject wrong asset and unequal stored job receipt unchanged.
 This tests callback against simulated retired evidence, not physical GC
 itself. HTTP malformed-body status/ordering and unknown role/raw ingress
 blockers remain separate and production cutover remains unapproved.
+
+### Complete callback UUID extraction (separate narrow follow-up)
+
+After the canonical receipt matrix passed, route-scoped C change extends
+existing `read_uuid_from_path` to `complete` only; original
+`execution_completed` Path<Uuid> is extracted before JSON/owner. No
+changes to `vr_worker_execution_complete`, upload, settlement, body,
+credential or lease validation. Alternate forms run the identical receipt
+matrix (`--alternate-uuid`): simple/braced/URN/uppercase/fully escaped
+canonical and URN forms, real query ignored, and exact plain text on
+malformed UTF-8/UUID before malformed body or bearer. Other legacy auth
+refusals remain, failure/claim/log/worker heartbeat routes not widened.
+Canonical/raw decoded separator and ambiguous dot path blocker remains;
+this is typed parameter fidelity, not raw ingress qualification.
+
+All eight alternate-form completion receipt/replay matrices passed actual
+Rust/C, including fully escaped URN P2 under `/api/render-workers/v1`;
+identical normalized receipts/results and no rejected row mutations.
+Standalone expanded extraction check passed 36 exact malformed diagnostics
+(32 malformed UTF-8/UUID before malformed body/bearer plus four valid
+fixture UUIDs with encoded question/hash suffix rejected unchanged),
+16 legacy alternate-form refusals 401 unchanged, both aliases. Debug C17,
+download progress unit and 217-route audit passed.
