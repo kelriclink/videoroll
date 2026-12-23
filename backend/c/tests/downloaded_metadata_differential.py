@@ -33,13 +33,22 @@ OLD_ROW=dict(source_id="0123456789A",title=OLD["title"],description=OLD["descrip
              webpage_url="https://youtu.be/0123456789A",uploader=None,upload_date=None,duration=5)
 
 FAKE="""#!/usr/bin/env python3
-import json,os,pathlib,sys,time
+import json,os,pathlib,subprocess,sys,time
 args=sys.argv[1:]
 assert "-o" not in args and "--skip-download" in args and "--dump-single-json" in args,args
 with open(os.environ["INFO_CALLS"],"a") as log:
     log.write("metadata-only\\n")
 mode=os.environ["INFO_MODE"]
 if mode=="fail": sys.exit(1)
+if mode in ("hold-long","hold-tree","hold-closed"):
+    p=subprocess.Popen(["sleep","90"]) if mode=="hold-tree" else None
+    pathlib.Path(os.environ["INFO_READY"]).write_text(json.dumps([os.getpid()]+([p.pid] if p else [])))
+    if mode=="hold-closed": os.close(1)
+    for _ in range(900):
+        if pathlib.Path(os.environ["INFO_RELEASE"]).exists(): break
+        time.sleep(.1)
+    if p: p.terminate();p.wait()
+    if mode=="hold-closed": sys.exit(0)
 if mode=="hold":
     pathlib.Path(os.environ["INFO_READY"]).touch()
     for _ in range(200):
@@ -177,6 +186,8 @@ def main():
                 (root/"metadata-ytdlp.py").write_text(FAKE); (root/"metadata-ytdlp.py").chmod(0o700)
                 (root/"info.json").write_text(json.dumps(INFO,ensure_ascii=False,indent=2))
                 (root/"wrong.json").write_text(json.dumps(WRONG,ensure_ascii=False))
+                (root/"duplicate.json").write_text('{"id":"abcdefghijk",'+json.dumps(INFO,ensure_ascii=False)[1:])
+                (root/"duplicate-wrong.json").write_text(json.dumps(INFO,ensure_ascii=False)[:-1]+',"id":"abcdefghijk"}')
                 f.sql("INSERT INTO app_settings(key,value_json) VALUES('youtube.settings',"
                       "'{\"cookies_enabled\":false,\"parallel_download_enabled\":false}')"
                       " ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json")
@@ -187,6 +198,8 @@ def main():
                     ("empty",b'',"valid",True,1,None,False,False),
                     ("unavailable",None,"fail",False,1,None,False,False),
                     ("wrong fallback",None,"wrong",False,1,None,False,False),
+                    ("duplicate fallback last valid",None,"duplicate",True,1,None,False,False),
+                    ("duplicate fallback last wrong",None,"duplicate-wrong",False,1,None,False,False),
                     ("wrong local",WRONG,"valid",False,0,"metadata ID mismatch",False,False),
                     ("duplicate wrong ID",b'{"id":"0123456789A","title":"valid","id":"abcdefghijk"}',"valid",False,0,"metadata ID mismatch",False,False),
                     ("bad title",dict(INFO,title="  "),"valid",False,0,"metadata title missing",False,False),
@@ -196,6 +209,7 @@ def main():
                     records=[]
                     for backend,port in (("rust",port_r),("c",port_c)):
                         entry=setup(root,db,port_c,*fixtures,sha,backend+" "+label,sidecar,mode,raw_bad,existing)
+                        if mode.startswith("duplicate"): entry["env"]["INFO_FIXTURE"]=str(root/(mode+".json"))
                         if backend=="rust": run_rust(root,entry)
                         else:
                             result=run_c(entry)
@@ -240,6 +254,78 @@ def main():
                         try: proc.communicate(timeout=5)
                         except subprocess.TimeoutExpired: proc.kill();proc.communicate()
                 print("PASS metadata repair stale token and wrong-ID sidecar race",flush=True)
+                # Real worker pauses while metadata-only stdout is blocked, not
+                # after the fake extractor is released. C also checks the
+                # separate process group and stdout-closed exit wait.
+                def waiting(entry,proc):
+                    marker=Path(entry["env"]["INFO_READY"])
+                    for _ in range(100):
+                        if marker.exists() and marker.stat().st_size: return json.loads(marker.read_text())
+                        assert proc.poll() is None
+                        time.sleep(.1)
+                    raise AssertionError("metadata process did not start")
+                def dead(pid):
+                    stat=Path(f"/proc/{pid}/stat")
+                    return not stat.exists() or stat.read_text().rsplit(")",1)[1].split()[0]=="Z"
+                def unchanged(entry):
+                    task=entry["case"]["task"]
+                    assert metadata_row(task)==OLD_ROW and metadata_assets(task)==[entry["old"]]
+                    assert not (root/entry["case"]["key"]).exists() and not entry["info"].exists()
+                for backend,mode in (("rust","hold-long"),("c","hold-tree"),("c","hold-closed")):
+                    entry=setup(root,db,port_c,*fixtures,sha,backend+" "+mode,None,mode)
+                    task=entry["case"]["task"]
+                    args=[str(f.RUST),"trial-worker","--task",task,"--workflow",entry["flow"]] if backend=="rust" else [str(f.C),"download-recovery-run",task,entry["flow"]]
+                    proc=subprocess.Popen(args,env=entry["env"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                    pids=[]
+                    try:
+                        pids=waiting(entry,proc)
+                        f.sql("INSERT INTO app_settings(key,value_json) VALUES('workflow.global_pause','{\"paused\":true}')")
+                        for _ in range(100):
+                            state=settled(entry)
+                            if state["state"]=="pending" and state["attempts"]==0 and state["released"]: break
+                            time.sleep(.1)
+                        else: raise AssertionError((backend,mode,state))
+                        unchanged(entry)
+                        assert all(dead(pid) for pid in pids),(backend,mode,pids)
+                    finally:
+                        Path(entry["env"]["INFO_RELEASE"]).touch()
+                        if proc.poll() is None: proc.terminate()
+                        try: proc.communicate(timeout=5)
+                        except subprocess.TimeoutExpired: proc.kill();proc.communicate()
+                        for pid in pids:
+                            if not dead(pid): os.kill(pid,9)
+                        f.sql("DELETE FROM app_settings WHERE key='workflow.global_pause'")
+                    print("PASS metadata blocked process cooperative pause",backend,mode,flush=True)
+                # Observe a real 30-second lease renewal while no output is
+                # produced, then revoke the token; no metadata/raw mutation.
+                entry=setup(root,db,port_c,*fixtures,sha,"metadata heartbeat and lost lease",None,"hold-tree")
+                task=entry["case"]["task"];job=entry["job"]
+                proc=subprocess.Popen([str(f.C),"download-recovery-run",task,entry["flow"]],
+                    env=entry["env"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                pids=[]
+                try:
+                    pids=waiting(entry,proc)
+                    lease_before=f.sql(f"SELECT lease_until::text FROM vr2_jobs WHERE id='{job}'")
+                    for _ in range(75):
+                        time.sleep(.5)
+                        lease_after=f.sql(f"SELECT lease_until::text FROM vr2_jobs WHERE id='{job}'")
+                        if lease_before!=lease_after: break
+                    else: raise AssertionError("metadata lease not renewed")
+                    token=str(uuid4())
+                    f.sql(f"UPDATE vr2_jobs SET lease_token='{token}' WHERE id='{job}'")
+                    out,err=proc.communicate(timeout=40)
+                    assert proc.returncode!=0,(out,err)
+                    unchanged(entry)
+                    assert all(dead(pid) for pid in pids),pids
+                    assert f.sql(f"SELECT lease_token::text FROM vr2_jobs WHERE id='{job}'")==token
+                finally:
+                    Path(entry["env"]["INFO_RELEASE"]).touch()
+                    if proc.poll() is None: proc.terminate()
+                    try: proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired: proc.kill();proc.communicate()
+                    for pid in pids:
+                        if not dead(pid): os.kill(pid,9)
+                print("PASS metadata in-flight heartbeat, revoked lease, process group cleanup",flush=True)
                 entry=setup(root,db,port_c,*fixtures,sha,"GC fence metadata",INFO,"fail")
                 path=entry["info"];data=path.read_bytes();key=str(path.relative_to(root))
                 f.sql(f"INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"

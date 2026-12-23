@@ -597,6 +597,7 @@ static bool read_downloaded_info(const char *root,const char *key,const char *ur
 
 bool vr_youtube_downloaded_info_prepare(vr_db_pool *database,const vr_config *config,
                                         const char *media_key,const char *url,
+                                        const vr_download_job_lease *lease,bool *suspended,
                                         vr_youtube_downloaded_info **info,vr_error *error) {
     char sidecar[VR_STORAGE_KEY_LIMIT+1U],expected[12];
     char *fetched=NULL,*serialized=NULL;
@@ -621,11 +622,11 @@ bool vr_youtube_downloaded_info_prepare(vr_db_pool *database,const vr_config *co
 
     /* The existing extractor uses --skip-download --dump-single-json, so a
      * failed optional lookup never transfers media or destroys a prior record. */
-    if (!vr_youtube_extract_metadata_json(database,config,url,&fetched,&fetched_length,error) ||
+    if (!vr_youtube_extract_metadata_json_worker(database,config,lease,suspended,url,&fetched,&fetched_length,error) ||
         !downloaded_info_from_bytes(sidecar,fetched,fetched_length,url,expected,&validation,error) ||
         validation==NULL) {
-        if (error->code==VR_ERROR_INTERNAL || error->code==VR_ERROR_OUT_OF_MEMORY ||
-            error->code==VR_ERROR_INVALID_CONFIGURATION) goto done;
+        if (*suspended || error->code==VR_ERROR_CONFLICT || error->code==VR_ERROR_INTERNAL ||
+            error->code==VR_ERROR_OUT_OF_MEMORY || error->code==VR_ERROR_INVALID_CONFIGURATION) goto done;
         vr_error_clear(error); okay=true; goto done;
     }
     if (!vr_json_parse(fetched,fetched_length,VR_YOUTUBE_METADATA_LIMIT,&fetched_doc,error) ||

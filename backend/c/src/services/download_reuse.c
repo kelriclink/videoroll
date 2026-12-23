@@ -594,8 +594,8 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
             bool held=false;
             if (!vr_download_lease_heartbeat(database,lease.job_id,lease.lease_token,config->job_lease_seconds,&held,error)) goto done;
             if (!held) { vr_error_set(error,VR_ERROR_CONFLICT,"download lease lost before metadata"); goto done; }
-            if (!vr_youtube_downloaded_info_prepare(database,config,stage,fields[URL],&downloaded_info,error)) goto done;
-            if (!vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
+            if (!vr_youtube_downloaded_info_prepare(database,config,stage,fields[URL],&lease,&suspended,&downloaded_info,error)) goto done;
+            if (suspended || !vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
             held=false;
             if (!vr_download_lease_heartbeat(database,lease.job_id,lease.lease_token,config->job_lease_seconds,&held,error)) goto done;
             if (!held) { vr_error_set(error,VR_ERROR_CONFLICT,"download lease lost before metadata settlement"); goto done; }

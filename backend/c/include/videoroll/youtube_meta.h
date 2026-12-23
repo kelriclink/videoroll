@@ -21,6 +21,7 @@ int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_
 typedef struct vr_youtube_downloaded_info vr_youtube_downloaded_info;
 bool vr_youtube_downloaded_info_prepare(vr_db_pool *database,const vr_config *config,
                                         const char *media_key,const char *url,
+                                        const vr_download_job_lease *lease,bool *suspended,
                                         vr_youtube_downloaded_info **info,vr_error *error);
 bool vr_youtube_downloaded_info_persist(vr_db_transaction *tx,const char *storage_root,
                                         const char *task_id,const char *url,

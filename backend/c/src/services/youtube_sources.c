@@ -859,13 +859,50 @@ static bool append_capture(vr_source_buffer *output, const char *data,
     return true;
 }
 
-static bool run_source_process(vr_source_args *arguments, size_t output_limit,
+typedef struct {
+    vr_db_pool *database;
+    const vr_config *config;
+    const vr_download_job_lease *lease;
+    bool *suspended;
+    double pause_at, heartbeat_at;
+} metadata_process_control;
+
+static bool metadata_process_active(metadata_process_control *control,vr_error *error) {
+    if (control==NULL) return true;
+    const double now=monotonic_seconds();
+    if (now>=control->pause_at) {
+        if (!vr_download_queue_paused(control->database,control->suspended,error)) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"metadata worker pause check failed");return false;
+        }
+        if (*control->suspended) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"global queue paused");
+            return false;
+        }
+        control->pause_at=now+5.0;
+    }
+    if (now>=control->heartbeat_at) {
+        bool held=false;
+        if (!vr_download_lease_heartbeat(control->database,control->lease->job_id,
+                control->lease->lease_token,control->config->job_lease_seconds,&held,error)) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"metadata worker heartbeat failed");return false;
+        }
+        if (!held) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"download lease lost during metadata extraction");
+            return false;
+        }
+        control->heartbeat_at=now+30.0;
+    }
+    return true;
+}
+
+static bool run_source_process_controlled(vr_source_args *arguments, size_t output_limit,
                                double timeout_seconds, const char *timeout_message,
                                vr_error_code size_code, const char *size_message,
                                char **output,
                                size_t *output_length, int *exit_code,
-                               vr_error *error) {
+                               metadata_process_control *control, vr_error *error) {
     posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
     int output_pipe[2] = {-1, -1};
     int spawn_error;
     int child_status = 0;
@@ -877,11 +914,14 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
     bool timed_out = false;
     bool too_large = false;
     bool capture_failed = false;
+    bool interrupted = false;
+    bool attr_initialized = false;
     vr_source_buffer captured = {0};
-    const double deadline = monotonic_seconds() + timeout_seconds;
+    double deadline = monotonic_seconds() + timeout_seconds;
     *output = NULL;
     *output_length = 0U;
     *exit_code = -1;
+    if (!metadata_process_active(control,error)) return false;
     if (pipe(output_pipe) != 0) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
         return false;
@@ -913,8 +953,18 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
         return false;
     }
-    spawn_error = posix_spawnp(&child, arguments->items[0], &actions, NULL,
-                               arguments->items, environ);
+    if (control!=NULL) {
+        spawn_error=posix_spawnattr_init(&attr);
+        if (spawn_error==0) {
+            attr_initialized=true;
+            spawn_error=posix_spawnattr_setpgroup(&attr,0);
+            if (spawn_error==0) spawn_error=posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP);
+        }
+    }
+    if (spawn_error==0)
+        spawn_error = posix_spawnp(&child, arguments->items[0], &actions,
+                                   control!=NULL?&attr:NULL,arguments->items,environ);
+    if (attr_initialized) posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     actions_initialized = false;
     close(output_pipe[1]);
@@ -927,7 +977,8 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
     while (!(child_done && pipe_done)) {
         char chunk[8192];
         ssize_t bytes_read;
-        while (!pipe_done) {
+        /* Bound each drain turn so continuous stdout cannot starve pause/lease checks. */
+        for (unsigned reads=0; !pipe_done && reads<32U; ++reads) {
             bytes_read = read(output_pipe[0], chunk, sizeof(chunk));
             if (bytes_read > 0) {
                 if (!append_capture(&captured, chunk, (size_t)bytes_read,
@@ -937,6 +988,7 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
                 }
             } else if (bytes_read == 0) {
                 pipe_done = true;
+                if (control!=NULL) deadline=monotonic_seconds()+30.0;
             } else if (errno == EINTR) {
                 continue;
             } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -947,6 +999,7 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
             }
         }
         if (too_large || capture_failed) break;
+        if (!metadata_process_active(control,error)) { interrupted=true; break; }
         if (!child_done) {
             pid_t waited = waitpid(child, &child_status, WNOHANG);
             if (waited == child) child_done = true;
@@ -962,7 +1015,7 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
         }
         {
             struct pollfd descriptor;
-            descriptor.fd = output_pipe[0];
+            descriptor.fd = pipe_done?-1:output_pipe[0];
             descriptor.events = POLLIN | POLLHUP;
             descriptor.revents = 0;
             if (poll(&descriptor, 1U, 100) < 0 && errno != EINTR) {
@@ -971,9 +1024,14 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
             }
         }
     }
-    if (timed_out || too_large || capture_failed) {
-        (void)kill(child, SIGKILL);
-        while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+    if (timed_out || too_large || capture_failed || interrupted) {
+        /* The scoped metadata child owns its process group; descendants may
+         * have inherited stdout, even when the leader has already exited. */
+        if (control!=NULL) (void)kill(-child,SIGKILL);
+        if (!child_done) {
+            (void)kill(child,SIGKILL);
+            while (waitpid(child,&child_status,0)<0 && errno==EINTR) {}
+        }
         child_done = true;
     } else if (!child_done) {
         while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
@@ -981,9 +1039,10 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
     }
     close(output_pipe[0]);
     if (actions_initialized) posix_spawn_file_actions_destroy(&actions);
+    if (interrupted) { source_buffer_clear(&captured); return false; }
     if (timed_out) {
         source_buffer_clear(&captured);
-        vr_error_set(error, VR_ERROR_UNAVAILABLE, "%s", timeout_message);
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "%s", control!=NULL && pipe_done?"yt-dlp metadata process did not exit":timeout_message);
         return false;
     }
     if (too_large) {
@@ -993,6 +1052,9 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
     }
     if (capture_failed || !WIFEXITED(child_status)) {
         source_buffer_clear(&captured);
+        if (!capture_failed && control!=NULL) {
+            vr_error_set(error,VR_ERROR_UNAVAILABLE,"yt-dlp failed to extract metadata");return false;
+        }
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to read YouTube source resolver output");
         return false;
     }
@@ -1007,6 +1069,13 @@ static bool run_source_process(vr_source_args *arguments, size_t output_limit,
     }
     captured.data = NULL;
     return true;
+}
+
+static bool run_source_process(vr_source_args *arguments,size_t output_limit,double timeout_seconds,
+        const char *timeout_message,vr_error_code size_code,const char *size_message,
+        char **output,size_t *output_length,int *exit_code,vr_error *error) {
+    return run_source_process_controlled(arguments,output_limit,timeout_seconds,timeout_message,
+        size_code,size_message,output,output_length,exit_code,NULL,error);
 }
 
 static bool ensure_private_cookie_directory(const vr_config *config,
@@ -2153,10 +2222,8 @@ static bool metadata_string(const vr_json_document *document, const char *key,
     return vr_json_object_string(document, key, value, length);
 }
 
-bool vr_youtube_extract_metadata_json(vr_db_pool *database,
-                                      const vr_config *config,
-                                      const char *url, char **json,
-                                      size_t *json_length, vr_error *error) {
+static bool extract_metadata_json(vr_db_pool *database,const vr_config *config,
+        const char *url,char **json,size_t *json_length,metadata_process_control *control,vr_error *error) {
     char expected_id[12];
     char *cookies = NULL;
     size_t cookies_length = 0U;
@@ -2211,12 +2278,12 @@ bool vr_youtube_extract_metadata_json(vr_db_pool *database,
                      source_args_add_cstr(&arguments, "--", error) &&
                      source_args_add_cstr(&arguments, url, error);
     if (!args_ready ||
-        !run_source_process(&arguments, VR_YOUTUBE_METADATA_OUTPUT_LIMIT,
+        !run_source_process_controlled(&arguments, VR_YOUTUBE_METADATA_OUTPUT_LIMIT,
                             VR_YOUTUBE_METADATA_TIMEOUT_SECONDS,
                             "yt-dlp metadata extraction timed out",
                             VR_ERROR_INVALID_ARGUMENT,
                             "yt-dlp metadata is too large",
-                            &output, &output_length, &exit_code, error)) {
+                            &output, &output_length, &exit_code, control,error)) {
         source_args_clear(&arguments);
         goto done;
     }
@@ -2230,6 +2297,17 @@ bool vr_youtube_extract_metadata_json(vr_db_pool *database,
         vr_error_set(error, VR_ERROR_UNAVAILABLE, "yt-dlp returned invalid JSON metadata");
         goto done;
     }
+    /* serde_json keeps the last duplicate object key. Validate the same
+     * canonical view without changing the exact bytes returned to callers. */
+    char *canonical=NULL;
+    size_t canonical_length=0;
+    vr_json_document *normalized=NULL;
+    bool normalized_ok=vr_json_write_canonical(metadata,VR_YOUTUBE_METADATA_OUTPUT_LIMIT,
+        &canonical,&canonical_length,error) &&
+        vr_json_parse(canonical,canonical_length,VR_YOUTUBE_METADATA_OUTPUT_LIMIT,&normalized,error);
+    free(canonical);
+    if (!normalized_ok) { vr_json_document_free(normalized);goto done; }
+    vr_json_document_free(metadata);metadata=normalized;
     if (!vr_json_object_string(metadata, "id", &actual_id, &actual_id_length) ||
         actual_id_length != 11U || memcmp(actual_id, expected_id, 11U) != 0) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "yt-dlp video ID mismatch");
@@ -2250,6 +2328,19 @@ done:
     return succeeded;
 }
 
+bool vr_youtube_extract_metadata_json(vr_db_pool *database,const vr_config *config,
+        const char *url,char **json,size_t *json_length,vr_error *error) {
+    return extract_metadata_json(database,config,url,json,json_length,NULL,error);
+}
+bool vr_youtube_extract_metadata_json_worker(vr_db_pool *database,const vr_config *config,
+        const vr_download_job_lease *lease,bool *suspended,const char *url,
+        char **json,size_t *json_length,vr_error *error) {
+    if (!lease || !suspended) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"metadata worker lease required");return false;
+    }
+    metadata_process_control control={.database=database,.config=config,.lease=lease,.suspended=suspended};
+    return extract_metadata_json(database,config,url,json,json_length,&control,error);
+}
 static bool resolve_alias(const vr_config *config, vr_db_pool *database,
                           const char *raw, vr_resolved_source *resolved,
                           vr_error *error) {
