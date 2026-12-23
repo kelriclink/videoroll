@@ -17,11 +17,11 @@ static bool digits(const char *s,size_t n,int *value){
     for(size_t i=0;i<n;i++){if(s[i]<'0'||s[i]>'9')return false;v=v*10+(s[i]-'0');}
     *value=v;return true;
 }
-static bool parse_instant(const char *s,size_t n,int64_t *seconds,uint32_t *nano){
+bool vr_workdir_cleanup_parse_instant(const char *s,size_t n,int64_t *seconds,uint32_t *nano){
     /* Match chrono 0.4 parse_rfc3339: exact calendar, T/t/space, Z/z or
      * ±HH:MM (U+2212 minus accepted), arbitrary fractional digits truncated
      * to nanoseconds and leap-second ordering within the prior second. */
-    if(!s||n<20U||s[4]!='-'||s[7]!='-'||(s[10]!='T'&&s[10]!='t'&&s[10]!=' ')||
+    if(!s||!seconds||!nano||n<20U||s[4]!='-'||s[7]!='-'||(s[10]!='T'&&s[10]!='t'&&s[10]!=' ')||
        s[13]!=':'||s[16]!=':')return false;
     int year,month,day,hour,minute,second;
     if(!digits(s,4,&year)||!digits(s+5,2,&month)||!digits(s+8,2,&day)||
@@ -59,7 +59,7 @@ static bool parse_instant(const char *s,size_t n,int64_t *seconds,uint32_t *nano
 }
 bool vr_workdir_cleanup_lock_active(const char *until,size_t length,int64_t now_seconds,uint32_t now_nanoseconds){
     int64_t epoch;uint32_t nano;
-    return parse_instant(until,length,&epoch,&nano)&&
+    return vr_workdir_cleanup_parse_instant(until,length,&epoch,&nano)&&
         (epoch>now_seconds||(epoch==now_seconds&&nano>now_nanoseconds));
 }
 static int64_t ttl_seconds(void){

@@ -10,6 +10,8 @@ typedef struct {
     int64_t ttl_seconds;
     bool held;
 } vr_workdir_cleanup_lease;
+/* Shared exact Chrono RFC3339 parser (also used by terminal pending ledger). */
+bool vr_workdir_cleanup_parse_instant(const char *until,size_t length,int64_t *seconds,uint32_t *nanoseconds);
 /* Original chrono RFC3339 expiry predicate, length aware. */
 bool vr_workdir_cleanup_lock_active(const char *until,size_t length,int64_t now_seconds,uint32_t now_nanoseconds);
 /* 200 acquired; 409 disabled/live owner; 500 DB/time/resource failure.
