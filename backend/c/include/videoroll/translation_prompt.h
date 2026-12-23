@@ -12,6 +12,8 @@ typedef struct {
     const char *target_lang,*style;
     size_t target_lang_length,style_length;
 } vr_translation_prompt_profile;
+/* Original style preset expansion, borrowed input or static preset. */
+const char *vr_translation_style_instruction(const char *style,size_t length,size_t *out_length);
 /* Pure original estimate: max(Unicode scalars, ceil(UTF8 bytes/2)) per
  * string message content; nonstring content ignored. */
 bool vr_translation_prompt_tokens(yyjson_val *messages,uint64_t *tokens,vr_error *error);

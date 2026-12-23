@@ -136,10 +136,15 @@ static bool row_cost(const vr_translation_row *row,size_t *total){
     return charge(total,64U,PROMPT_MAX)&&escaped_cost(row->text?row->text:"",row->length,total,PROMPT_MAX);
 }
 static segment lit(const char *s){return (segment){s,strlen(s)};}
+const char *vr_translation_style_instruction(const char *s,size_t n,size_t *out_length){
+    if(s&&n==sizeof(meme_style)-1U&&!memcmp(s,meme_style,sizeof(meme_style)-1U)){
+        *out_length=sizeof(meme_rules)-1U;return meme_rules;
+    }
+    *out_length=n;return s;
+}
 static segment style(const vr_translation_prompt_profile *p){
-    if(p->style_length==sizeof(meme_style)-1U&&!memcmp(p->style,meme_style,sizeof(meme_style)-1U))
-        return (segment){meme_rules,sizeof(meme_rules)-1U};
-    return (segment){p->style,p->style_length};
+    size_t n=0;const char *s=vr_translation_style_instruction(p->style,p->style_length,&n);
+    return (segment){s,n};
 }
 static bool insert_message(yyjson_mut_doc *doc,yyjson_mut_val *messages,size_t index,const char *role,const segment parts[],size_t count,vr_error *e){
     size_t n=0;

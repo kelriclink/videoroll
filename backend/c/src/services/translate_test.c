@@ -1,0 +1,190 @@
+#include "videoroll/translate_test.h"
+#include "videoroll/translation_prompt.h"
+#include "videoroll/management.h"
+#include "videoroll/json.h"
+#include <curl/curl.h>
+#include <unicode/uchar.h>
+#include <unicode/utf8.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#define REQUEST_MAX (2U*1024U*1024U)
+#define RESPONSE_MAX (256U*1024U)
+static const char index_model[]="Index-Translate-35B-A3B";
+static const char index_default_url[]="https://index-translate.bilibili.com/v1/chat/completions";
+typedef struct {const char *s;size_t n;} text;
+static text lit(const char *s){return (text){s,strlen(s)};}
+static bool fail(vr_error *e,vr_error_code code,const char *message){vr_error_set(e,code,"%s",message);return false;}
+static text get_text(yyjson_val *v,const char *fallback){
+    const char *s=yyjson_get_str(v);return s?(text){s,yyjson_get_len(v)}:lit(fallback);
+}
+static bool same(text s,const char *v){return s.n==strlen(v)&&!memcmp(s.s,v,s.n);}
+static bool trim(text *s){
+    size_t at,n;
+    if(!vr_management_trim_unicode_space(s->s,s->n,&at,&n))return false;
+    s->s+=at;s->n=n;return true;
+}
+static bool valid_chars(text s,size_t max,bool controls){
+    if(s.n>INT32_MAX)return false;
+    int32_t at=0;size_t count=0;
+    while(at<(int32_t)s.n){
+        UChar32 cp;U8_NEXT((const uint8_t*)s.s,at,(int32_t)s.n,cp);
+        if(cp<0||++count>max||(controls&&u_charType(cp)==U_CONTROL_CHAR))return false;
+    }
+    return true;
+}
+static char *copy_text(text s){
+    char *v=malloc(s.n+1U);
+    if(v){memcpy(v,s.s,s.n);v[s.n]=0;}return v;
+}
+void vr_translate_test_input_clear(vr_translate_test_input *i){
+    if(!i)return;
+    free(i->source);free(i->target);free(i->style);memset(i,0,sizeof(*i));
+}
+int vr_translate_test_parse(const char *body,size_t length,vr_translate_test_input *out,vr_error *e){
+    memset(out,0,sizeof(*out));
+    yyjson_doc *d=length<=REQUEST_MAX&&body?yyjson_read(body,length,0):NULL;
+    if(!d){fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid JSON body");return 400;}
+    yyjson_val *root=yyjson_doc_get_root(d),*key,*v;
+    text parts[]={lit("Hello world."),lit("zh"),lit("口语自然")};
+    const char *const keys[]={"text","target_lang","style"};
+    bool seen[3]={0};size_t i,n;int code=422;
+    if(yyjson_is_obj(root)){
+        yyjson_obj_foreach(root,i,n,key,v){
+            for(size_t j=0;j<3;j++)if(same(get_text(key,""),keys[j])){
+                if(seen[j]||!yyjson_is_str(v))goto typed;
+                seen[j]=true;parts[j]=get_text(v,"");break;
+            }
+        }
+    }else if(yyjson_is_arr(root)){
+        yyjson_arr_foreach(root,i,n,v){
+            if(i>=3U){code=400;fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid JSON body");goto done;}
+            if(!yyjson_is_str(v))goto typed;
+            parts[i]=get_text(v,"");
+        }
+    }else goto typed;
+    code=400;
+    for(i=0;i<3;i++)if(!trim(&parts[i]))goto typed;
+    if(!parts[0].n){fail(e,VR_ERROR_INVALID_ARGUMENT,"text is required");goto done;}
+    if(!valid_chars(parts[0],2000,false)){fail(e,VR_ERROR_INVALID_ARGUMENT,"text too long (max 2000 chars)");goto done;}
+    if(parts[1].n>80U||parts[2].n>200U||!valid_chars(parts[1],SIZE_MAX,true)||!valid_chars(parts[2],SIZE_MAX,true)){
+        fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid translation test language or style");goto done;
+    }
+    if(!parts[1].n)parts[1]=lit("zh");
+    if(!parts[2].n)parts[2]=lit("口语自然");
+    out->source=copy_text(parts[0]);out->target=copy_text(parts[1]);out->style=copy_text(parts[2]);
+    out->source_length=parts[0].n;out->target_length=parts[1].n;out->style_length=parts[2].n;
+    if(!out->source||!out->target||!out->style){vr_translate_test_input_clear(out);fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate test input");code=500;goto done;}
+    code=200;goto done;
+typed:
+    fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid translation test request fields");
+done:yyjson_doc_free(d);return code;
+}
+void vr_translate_test_plan_clear(vr_translate_test_plan *p){
+    if(!p)return;
+    vr_model_provider_clear(&p->provider);yyjson_mut_doc_free(p->body);memset(p,0,sizeof(*p));
+}
+static char *index_url(const char *raw,vr_error *e){
+    CURLU *url=curl_url();char *scheme=NULL,*host=NULL,*user=NULL,*password=NULL,*normalized=NULL,*out=NULL;
+    if(!url){fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to parse Index URL");return NULL;}
+    if(curl_url_set(url,CURLUPART_URL,raw,CURLU_NON_SUPPORT_SCHEME)!=CURLUE_OK||
+       curl_url_get(url,CURLUPART_SCHEME,&scheme,0)!=CURLUE_OK){fail(e,VR_ERROR_INVALID_ARGUMENT,"Index URL invalid");goto done;}
+    (void)curl_url_get(url,CURLUPART_HOST,&host,0);(void)curl_url_get(url,CURLUPART_USER,&user,0);(void)curl_url_get(url,CURLUPART_PASSWORD,&password,0);
+    bool official=host&&!strcasecmp(scheme,"https")&&!strcasecmp(host,"index-translate.bilibili.com");
+    bool local=host&&!strcasecmp(scheme,"http")&&(!strcmp(host,"127.0.0.1")||!strcasecmp(host,"localhost"));
+    if((!official&&!local)||(user&&*user)||password){fail(e,VR_ERROR_INVALID_ARGUMENT,"Index endpoint must be official HTTPS or local loopback");goto done;}
+    if(curl_url_get(url,CURLUPART_URL,&normalized,CURLU_NO_DEFAULT_PORT)!=CURLUE_OK){fail(e,VR_ERROR_INVALID_ARGUMENT,"Index URL invalid");goto done;}
+    out=copy_text(lit(normalized));if(!out)fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to copy Index URL");
+done:curl_free(scheme);curl_free(host);curl_free(user);curl_free(password);curl_free(normalized);curl_url_cleanup(url);return out;
+}
+static uint64_t bounded(yyjson_val *v,uint64_t fallback,uint64_t min,uint64_t max){
+    uint64_t n=yyjson_is_uint(v)?yyjson_get_uint(v):fallback;
+    return n<min?min:n>max?max:n;
+}
+static bool add_message(yyjson_mut_doc *d,yyjson_mut_val *messages,const char *role,const text *parts,size_t count){
+    size_t n=0;
+    for(size_t i=0;i<count;i++){if(parts[i].n>RESPONSE_MAX-n)return false;n+=parts[i].n;}
+    char *raw=malloc(n+1U);if(!raw)return false;
+    size_t at=0;for(size_t i=0;i<count;i++){memcpy(raw+at,parts[i].s,parts[i].n);at+=parts[i].n;}raw[n]=0;
+    yyjson_mut_val *obj=yyjson_mut_obj(d),*content=yyjson_mut_strncpy(d,raw,n);free(raw);
+    return obj&&content&&yyjson_mut_obj_add_strcpy(d,obj,"role",role)&&yyjson_mut_obj_add_val(d,obj,"content",content)&&yyjson_mut_arr_append(messages,obj);
+}
+bool vr_translate_test_prepare(const vr_translate_test_input *in,yyjson_val *settings,yyjson_val *profile,
+                               yyjson_val *catalog,const char *endpoint,vr_translate_test_plan *out,vr_error *e){
+    memset(out,0,sizeof(*out));
+    if(!in||!in->source||!in->target||!in->style||in->source_length>8000U||in->target_length>80U||in->style_length>200U)
+        return fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid translation test input");
+    text mode=get_text(yyjson_obj_get(profile,"translate_provider"),"");
+    if(!mode.n)mode=get_text(yyjson_obj_get(settings,"default_provider"),"openai");
+    out->index_translate=same(mode,"index_translate");
+    vr_model_provider *p=&out->provider;bool ok=false;
+    if(same(mode,"openai")){
+        /* Resolver uses same inherited provider/model fields as Rust; the
+         * explicit profile values cannot broaden the URL allowlist. */
+        if(!vr_model_provider_resolve(profile,catalog,"","",p,e))goto done;
+        out->operation="subtitle_translate_test";
+    }else if(out->index_translate){
+        p->endpoint=index_url(endpoint?endpoint:index_default_url,e);if(!p->endpoint)goto done;
+        p->model=copy_text(lit(index_model));p->api_type=copy_text(lit("index_translate"));
+        if(!p->model||!p->api_type){fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate Index test plan");goto done;}
+        p->max_output_tokens=bounded(yyjson_obj_get(settings,"index_max_tokens"),4096,128,8192);
+        p->timeout_seconds=bounded(yyjson_obj_get(settings,"index_timeout_seconds"),120,15,300);
+        yyjson_val *t=yyjson_obj_get(settings,"index_temperature");
+        double temp=yyjson_is_num(t)?yyjson_get_num(t):0.0;p->temperature=temp<0?0:temp>2?2:temp;
+        out->operation="index_translate_test";out->user_agent="Index-Translate-Client/1.0";
+    }else{fail(e,VR_ERROR_UNAVAILABLE,"unsupported automatic translation test provider");goto done;}
+    if(p->timeout_seconds>300)p->timeout_seconds=300;
+    if(p->timeout_seconds<5)p->timeout_seconds=5;
+    size_t style_n=0;const char *style=vr_translation_style_instruction(in->style,in->style_length,&style_n);
+    text source={in->source,in->source_length},target={in->target,in->target_length},expanded={style,style_n};
+    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);out->body=d;
+    yyjson_mut_val *body=d?yyjson_mut_obj(d):NULL,*messages=d?yyjson_mut_arr(d):NULL;
+    if(!body||!messages||!yyjson_mut_obj_add_strcpy(d,body,"model",p->model)||
+       !yyjson_mut_obj_add_real(d,body,"temperature",p->temperature)||!yyjson_mut_obj_add_val(d,body,"messages",messages))goto oom;
+    yyjson_mut_doc_set_root(d,body);
+    if(out->index_translate){
+        yyjson_mut_val *kwargs=yyjson_mut_obj(d);
+        text parts[]={lit("请将以下文本翻译为"),target,lit("，风格为"),expanded,lit("，只输出译文，不要解释。\n\n"),source};
+        if(!kwargs||!yyjson_mut_obj_add_bool(d,kwargs,"enable_thinking",false)||
+           !yyjson_mut_obj_add_val(d,body,"chat_template_kwargs",kwargs)||!yyjson_mut_obj_add_bool(d,body,"stream",false)||
+           !yyjson_mut_obj_add_uint(d,body,"max_tokens",p->max_output_tokens)||
+           !add_message(d,messages,"user",parts,sizeof(parts)/sizeof(*parts)))goto oom;
+    }else{
+        yyjson_mut_val *format=yyjson_mut_obj(d);
+        if(!format||!yyjson_mut_obj_add_str(d,format,"type","json_object")||!yyjson_mut_obj_add_val(d,body,"response_format",format))goto oom;
+        text system=lit("You are a professional translator. Return ONLY valid JSON.");
+        text parts[]={lit("请翻译下面这段文本。\n要求：\n- 只输出 JSON 对象，不要输出解释；\n- 只翻译内容本身，不要补充；\n- 目标语言："),target,lit("\n- 风格："),expanded,
+                      lit("\n\n输入文本：\n"),source,lit("\n\n输出 JSON：{\"translation\":\"\"}")};
+        if(!add_message(d,messages,"system",&system,1)||!add_message(d,messages,"user",parts,sizeof(parts)/sizeof(*parts)))goto oom;
+        if(p->enable_thinking){
+            yyjson_mut_val *kwargs=yyjson_mut_obj(d);
+            if(!kwargs||!yyjson_mut_obj_add_bool(d,kwargs,"enable_thinking",true)||!yyjson_mut_obj_add_val(d,body,"chat_template_kwargs",kwargs))goto oom;
+        }
+        if(p->max_output_tokens&&!yyjson_mut_obj_add_uint(d,body,"max_tokens",p->max_output_tokens<8192U?p->max_output_tokens:8192U))goto oom;
+        if(!vr_model_provider_apply_openai_options(p,d,body,e))goto done;
+    }
+    ok=true;goto done;
+oom:fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate translation test payload");
+done:if(!ok)vr_translate_test_plan_clear(out);return ok;
+}
+bool vr_translate_test_response(const vr_translate_test_input *in,bool index,yyjson_val *envelope,yyjson_mut_doc **out,vr_error *e){
+    *out=NULL;
+    if(!in||!in->source||in->source_length>8000U)return fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid translation test input");
+    yyjson_val *first=yyjson_arr_get_first(yyjson_obj_get(envelope,"choices"));
+    text raw=get_text(yyjson_obj_get(yyjson_obj_get(first,"message"),"content"),"");
+    if(raw.n>RESPONSE_MAX||!trim(&raw)||!raw.n)return fail(e,VR_ERROR_UNAVAILABLE,"translation model returned empty content");
+    text translated=raw;vr_json_document *parsed=NULL;char *canonical=NULL;size_t n=0;yyjson_doc *doc=NULL;bool ok=false;
+    if(!index){
+        if(!vr_json_parse(raw.s,raw.n,RESPONSE_MAX,&parsed,e)||!vr_json_write_canonical(parsed,RESPONSE_MAX,&canonical,&n,e)||
+           !(doc=yyjson_read(canonical,n,0))){fail(e,VR_ERROR_UNAVAILABLE,"translation response is not JSON");goto done;}
+        translated=get_text(yyjson_obj_get(yyjson_doc_get_root(doc),"translation"),"");
+        if(!trim(&translated)||!translated.n)translated=(text){in->source,in->source_length};
+    }
+    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);yyjson_mut_val *obj=d?yyjson_mut_obj(d):NULL;
+    if(!obj||!yyjson_mut_obj_add_val(d,obj,"translated_text",yyjson_mut_strncpy(d,translated.s,translated.n))){
+        yyjson_mut_doc_free(d);fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate translation test response");goto done;
+    }
+    yyjson_mut_doc_set_root(d,obj);*out=d;ok=true;
+done:vr_json_document_free(parsed);free(canonical);yyjson_doc_free(doc);return ok;
+}
