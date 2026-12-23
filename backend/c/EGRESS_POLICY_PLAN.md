@@ -48,3 +48,47 @@ The standalone C Egress health role is implemented. **POST /fetch remains not_st
 `vr_egress_resolver_stage_test` deterministic gates exercise two blocked callbacks, caller cancel/release, deadline expiry, third admission refusal until a real callback returns, resolver preference, literal shortcut, mixed/private/wrong-port/empty/excess/failure and tampered target rejection, stop/drain/destroy and caller handle after pool destruction. It additionally fills all 16 slots, refuses the 17th and proves shutdown keeps all 16 reserved until unblock. The tests pass in a private network namespace, five repeated lifecycle runs, and separate GCC ASan/UBSan/leak checks of policy/resolver/test source (existing yyjson library dependency). nm confirms no socket/getaddrinfo/connect/curl_easy in dormant library and no policy/resolver symbols in server.
 
 This does **not** test actual libc DNS cancellation, address gathering, real pinning or curl transport. Callback storage and pool destruction are owned by a single lifecycle coordinator; the future worker must hold its actual DNS permit through an uninterruptible libc resolver even if the HTTP thread expires. If that resolver cannot drain, a controlled process-level shutdown policy is needed; do not promise in-process forced interruption. No test-loopback escape is added to production policy. No route state change.
+
+## Offline original typed fetch/header contract (separate OFF-default target)
+
+The original standalone path calls EgressState::check before reading the
+32768-byte body with 10-second deadline, then serde FetchRequest, URL
+length, total timeout/fetch limit, request_headers, target and endpoint
+per redirect. Source checked against egress_gateway_v1_isolated.py and
+EGRESS_GATEWAY_NATIVE_V1.md. This batch adds only the typed and header
+stage in `VR_WITH_EGRESS_FETCH_CONTRACT_TEST=ON` (default OFF). The
+noninstallable executable has no live ingress, resolver, socket or
+transport functions; it never links into videoroll-c. Original strict
+egress_policy and resolver stage remain unchanged.
+
+`vr_egress_fetch_parse` bounds input at 32768 bytes, uses vendored
+yyjson raw numeric lexemes to preserve unsigned serde types (including
+negative zero rejection), exact known-field duplicate/type/default
+semantics, struct sequence semantics, byte-counted URL (not target
+authorization), original max_bytes/timeout/redirect limit ordering.
+Unicode trim is ICU, ASCII header-name fold/token checks, original
+BTreeMap sorted exact key duplicate-last before first16, Unicode scalar
+value limit1024, forbidden-header skip priority and normalized
+last-write. Original projection may include arbitrary custom headers:
+it is explicitly offline comparison-only and must never be passed to
+transport. Unknown input URL/headers are synthetic, no credentials.
+
+Separate conservative output projection uses only accept, user-agent
+and accept-language, max1024 UTF-8 bytes, strips all other fields and
+every name nominated (case insensitive, comma-separated) by *any*
+raw Connection value, including overwritten duplicate or out-of-first16
+values. This intentionally differs from original which ignores only
+literal forbidden header names, not Connection nominations. It does
+not replace full strict request/target admission, DNS/IP validation,
+pinning, deadlines or redirect checks.
+
+`egress_fetch_contract_differential.py` compiles exact original
+FetchRequest, request_headers, URL and limit check excerpts with
+installed Rust serde/http/serde_json and executes 79 exact input
+vectors in isolated net namespace, plus four conservative header
+guards. Test inputs include duplicate known fields, BTreeMap order,
+unicode values/truncation, invalid CRLF/NUL/control, ignored invalid
+forbidden values, >16 headers, scalar vs byte sizes, unsigned -0,
+overflow and request size. No handler/route inventory increase.
+Future response data and HTTP adapter stages require independent
+review before any dial, remain test-only and default OFF.

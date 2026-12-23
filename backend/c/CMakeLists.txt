@@ -11,6 +11,7 @@ option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model 
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     message(FATAL_ERROR "Model catalog loopback fixture is Debug-only and must not be installed")
 endif()
+option(VR_WITH_EGRESS_FETCH_CONTRACT_TEST "Build offline noninstallable egress fetch contract test" OFF)
 
 include(cmake/Dependencies.cmake)
 
@@ -261,6 +262,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    if(VR_WITH_EGRESS_FETCH_CONTRACT_TEST)
+        add_executable(vr_egress_fetch_contract_test tests/egress_fetch_contract.c src/services/egress_fetch_contract.c)
+        target_include_directories(vr_egress_fetch_contract_test PRIVATE include)
+        target_link_libraries(vr_egress_fetch_contract_test PRIVATE vr_yyjson PkgConfig::ICU_UC m)
+        target_compile_options(vr_egress_fetch_contract_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+    endif()
     # Standalone SAU input policy: test-only, never linked into live server.
     add_executable(vr_sau_config_policy_test tests/sau_config_policy.c src/services/sau_config_policy.c)
     target_include_directories(vr_sau_config_policy_test PRIVATE include)
