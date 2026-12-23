@@ -337,3 +337,33 @@ fail closed without any visit. Normal 25 original paired cases,
 10s timer, body/worker caps, active drain rerun; ASan/UBSan/LSan
 fixture/helpers pass. Raw URI normalization and unsupported chunked
 body remain explicit cutover blockers; shared server is unchanged.
+
+### Offline validation-only decision (not default route)
+
+`vr_egress_fetch_validate_only` composes the reviewed exact typed
+request/limits/header parser and existing conservative CURLU target/
+literal public-IP policy. Returns only a static error or explicit
+501 "C egress fetch is not migrated yet" for syntactic candidate.
+Never returns normalized target, header data, or network capability,
+does not call resolver/address list, curl easy, socket, HTTP or DNS.
+OFF-default noninstalled test target only; production `server.c`
+unchanged. This helper assumes a bounded complete body already
+admitted by future trusted ingress; no real credentials are inspected
+or stored by the test. Before any real use, review parser allocation
+zeroization and raw body/framing trust.
+
+Actual original typed/headers and target/public_ip source excerpts,
+numeric literal parsing only (not endpoint/to_socket_addrs): 51 exact
+validation outcomes for malformed/duplicate/type/limit/size/header
+body, HTTP/HTTPS/default ports, non-global IPv4/v6/mapped/transition
+and public literal or synthetic hostname. Eight explicit conservative
+differences with exact asserted statuses/details: localhost/ambiguous
+numeric aliases, leading-zero port, Unicode/space/escaped authority,
+additional IPv6 documentation range. Source oracle injects only
+the explicit 501 after syntactic parse/IP check because original
+would otherwise proceed to DNS/transport (not exercised).
+No successful fetch, no public DNS or dial. ASan/UBSan/LSan pass;
+exact undefined API check shows no socket/connect/getaddrinfo/
+curl_easy dependency, production binary no helper symbol. Full C
+build and 217-route audit unchanged. Default route remains 501 until
+raw ingress/frame, actual DNS/pin and transport acceptance.
