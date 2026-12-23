@@ -97,6 +97,9 @@ bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_
 bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,vr_error *error);
 bool vr_worker_requeue_expired_subtitles(vr_db_pool *database,unsigned long *changed,vr_error *error);
 bool vr_worker_reclaim_paused_media(vr_db_pool *database,unsigned long *changed,vr_error *error);
+/* No batch reconciliation: eligible batch-linked receipts roll back and count deferred. */
+bool vr_worker_quarantine_publish_scoped(vr_db_pool *database,unsigned long *changed,
+                                         unsigned long *deferred,vr_error *error);
 /* Read the original durable global queue pause gate. */
 bool vr_download_queue_paused(vr_db_pool *database, bool *paused, vr_error *error);
 /* Renew only a live, current-generation YouTube download lease. */

@@ -218,6 +218,22 @@ static int record_progress(int argc, char **argv) {
 }
 
 /* Test-only global DB maintenance, no execution or external actions. */
+static int quarantine_publish(int argc,char **argv) {
+    vr_db_pool *database=NULL;
+    vr_error error;
+    unsigned long changed=0,deferred=0;
+    if (argc!=3) return 2;
+    if (!vr_db_pool_open(argv[2],1U,10U,&database,&error)) return 1;
+    bool okay=vr_worker_quarantine_publish_scoped(database,&changed,&deferred,&error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr,"publish quarantine failed: %s\n",error.message);
+        return 1;
+    }
+    (void)printf("%lu %lu\n",changed,deferred);
+    return 0;
+}
+
 static int reconcile_exhausted(int argc,char **argv) {
     vr_db_pool *database=NULL;
     vr_error error;
@@ -294,6 +310,7 @@ static void test_controlled_digest(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1],"quarantine-publish-scoped")==0) return quarantine_publish(argc,argv);
     if (argc > 1 && (strcmp(argv[1],"reconcile-exhausted")==0 ||
                      strcmp(argv[1],"requeue-expired-subtitles")==0 ||
                      strcmp(argv[1],"reclaim-paused-media")==0)) return reconcile_exhausted(argc,argv);

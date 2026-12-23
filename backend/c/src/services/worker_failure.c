@@ -542,6 +542,144 @@ bool vr_worker_reclaim_paused_media(vr_db_pool *database,unsigned long *changed,
     return worker_requeue_lease(database,query,changed,error);
 }
 
+/* Scoped irreversible-stage quarantine. A batch-linked changed receipt
+ * requires the original batch reconciler/outbox/parent transition, not yet
+ * available here. Roll back the WHOLE candidate and report deferred. */
+static bool worker_quarantine_publish_one(vr_db_pool *database,const char *id,
+    const char *task,const char *flow,bool *changed,bool *deferred,vr_error *error) {
+    static const char details[] =
+        "{\"recovery\":\"unknown\",\"error\":\"native publish lease expired; confirm external Bilibili archive manually\","
+        "\"native_bilibili\":true,\"confirmed\":false,\"verify_platform_before_retry\":true}";
+    vr_db_transaction *tx=NULL;
+    vr_db_result *row=NULL;
+    char receipt[37];
+    bool okay=false,is_null=false;
+    *changed=false;*deferred=false;
+    if (!vr_db_transaction_begin(database,&tx,error)) goto done;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE",
+        1,(const char *const[]){task},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto missing;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid FOR UPDATE",
+        1,(const char *const[]){flow},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto missing;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "UPDATE vr2_jobs SET state='unknown',lease_token=NULL,lease_until=NULL,"
+        " last_error='publish ownership expired; external outcome must be verified',updated_at=now()"
+        " WHERE id=$1::uuid AND stage='publish' AND ((state='running' AND lease_until<now())"
+        " OR (state='awaiting' AND COALESCE(external_ticket,'') NOT LIKE 'native-batch:%'"
+        " AND updated_at<now()-interval '48 hours')) RETURNING id",
+        1,(const char *const[]){id},&row,error)) goto done;
+    if (vr_db_result_rows(row)==0U) {okay=true;goto done;}
+    vr_db_result_free(row);row=NULL;
+    /* Exact optional UUID cast (including precedence and malformed ID
+     * error). Fence the original mapped receipt after the Job. Defer any
+     * batch link, even a receipt that currently needs no update. */
+    if (!vr_db_transaction_query(tx,
+        "SELECT batch_id::text FROM publish_jobs"
+        " WHERE id=(SELECT COALESCE(configuration->'bilibili_direct_v1'->>'publish_job_id',"
+        " configuration->>'bilibili_auto_job_id')::uuid FROM vr2_workflows WHERE id=$1::uuid)"
+        " AND platform::text='bilibili' AND task_id=(SELECT task_id FROM vr2_workflows WHERE id=$1::uuid)"
+        " FOR UPDATE",1,(const char *const[]){flow},&row,error)) goto done;
+    if (vr_db_result_rows(row)>0U && !vr_db_result_is_null(row,0U,0U)) {
+        *deferred=true;okay=true;goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "UPDATE publish_jobs SET state='unknown',upload_active=false,lease_owner=NULL,lease_until=NULL,"
+        " heartbeat_at=now(),finished_at=COALESCE(finished_at,now()),"
+        " response_json=CASE WHEN response_json IS NULL THEN $2::jsonb"
+        " WHEN jsonb_typeof(response_json)='object' THEN response_json||jsonb_build_object('previous_response',response_json)||$2::jsonb"
+        " ELSE jsonb_build_object('previous_response',response_json)||$2::jsonb END,updated_at=now()"
+        " WHERE id=(SELECT COALESCE(configuration->'bilibili_direct_v1'->>'publish_job_id',"
+        " configuration->>'bilibili_auto_job_id')::uuid FROM vr2_workflows WHERE id=$1::uuid)"
+        " AND state='submitting' AND platform::text='bilibili'"
+        " AND task_id=(SELECT task_id FROM vr2_workflows WHERE id=$1::uuid)"
+        " RETURNING id::text,batch_id::text",
+        2,(const char *const[]){flow,details},&row,error)) goto done;
+    if (vr_db_result_rows(row)>0U) {
+        if (vr_db_result_rows(row)!=1U ||
+            !failure_cell_copy(row,0U,0U,receipt,sizeof(receipt),false,&is_null)) goto missing;
+        if (!vr_db_result_is_null(row,0U,1U)) {
+            /* No durable Job/receipt/batch/event changes at all. */
+            *deferred=true;okay=true;goto done;
+        }
+        vr_db_result_free(row);row=NULL;
+        if (!download_settlement_command(tx,
+            "UPDATE operation_inbox SET status='completed',"
+            " result_json=CASE WHEN result_json IS NULL THEN $2::jsonb"
+            " ELSE jsonb_build_object('previous_result',result_json)||$2::jsonb END,"
+            " completed_at=now(),lease_owner=NULL,lease_until=NULL,updated_at=now()"
+            " WHERE operation_key='publish-job:'||$1 AND runtime_engine='python'"
+            " AND status='processing' AND lease_owner='rust-v2'",
+            2,(const char *const[]){receipt,details},false,error) ||
+            !download_settlement_command(tx,
+            "UPDATE tasks SET status='failed'::task_status,error_code='PUBLISH_OUTCOME_UNKNOWN',"
+            " error_message='Bilibili outcome uncertain: verify the archive on the platform before retry',updated_at=now()"
+            " WHERE id=(SELECT task_id FROM publish_jobs WHERE id=$1::uuid)"
+            " AND runtime_owner='rust' AND status='publishing'::task_status",
+            1,(const char *const[]){receipt},false,error)) goto done;
+    } else {vr_db_result_free(row);row=NULL;}
+    if (!download_settlement_command(tx,
+        "UPDATE vr2_workflows SET state='unknown',last_error='publish outcome unconfirmed',updated_at=now()"
+        " WHERE id=$1::uuid AND state='running'",
+        1,(const char *const[]){flow},false,error) ||
+        !download_settlement_command(tx,
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'publish.unknown',jsonb_build_object('reason','lease_expired'))",
+        2,(const char *const[]){flow,id},true,error)) goto done;
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;
+    *changed=okay;
+    goto done;
+missing:
+    vr_error_set(error,VR_ERROR_INTERNAL,"missing publish quarantine identity");
+done:
+    vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    return okay;
+}
+
+bool vr_worker_quarantine_publish_scoped(vr_db_pool *database,unsigned long *changed,
+                                         unsigned long *deferred,vr_error *error) {
+    vr_db_result *rows=NULL;
+    char ids[100][3][37];
+    bool okay=false;
+    if (!database || !changed || !deferred || changed==deferred || !error) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid publish quarantine arguments");
+        return false;
+    }
+    *changed=0;*deferred=0;
+    if (!vr_db_query_params(database,
+        "SELECT id::text,task_id::text,workflow_id::text FROM vr2_jobs WHERE stage='publish'"
+        " AND ((state='running' AND lease_until<now()) OR (state='awaiting'"
+        " AND COALESCE(external_ticket,'') NOT LIKE 'native-batch:%' AND updated_at<now()-interval '48 hours'))"
+        " ORDER BY updated_at,id LIMIT 100",0,NULL,&rows,error)) goto done;
+    const size_t count=vr_db_result_rows(rows);
+    if (count>100U || vr_db_result_columns(rows)!=3U) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"invalid publish quarantine candidates");goto done;
+    }
+    for (size_t i=0;i<count;++i) for (size_t j=0;j<3U;++j) {
+        bool is_null=false;
+        if (!failure_cell_copy(rows,i,j,ids[i][j],sizeof(ids[i][j]),false,&is_null) ||
+            strlen(ids[i][j])!=36U) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"invalid publish quarantine identity");goto done;
+        }
+    }
+    vr_db_result_free(rows);rows=NULL;
+    for (size_t i=0;i<count;++i) {
+        bool updated=false,unsupported=false;
+        if (!worker_quarantine_publish_one(database,ids[i][0],ids[i][1],ids[i][2],
+                                           &updated,&unsupported,error)) goto done;
+        if (updated) ++*changed;
+        if (unsupported) ++*deferred;
+    }
+    vr_error_clear(error);okay=true;
+done:
+    vr_db_result_free(rows);
+    return okay;
+}
+
 bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,vr_error *error) {
     vr_db_result *candidates=NULL;
     bool okay=false;
