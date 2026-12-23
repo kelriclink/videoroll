@@ -1015,21 +1015,23 @@ static bool handoff_bool(vr_db_pool *database,vr_db_transaction *tx,const char *
     vr_db_result_free(row);return okay;
 }
 
+static const char stage_restart_publish_fence[]=
+    "SELECT EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1::uuid AND ("
+    " (stage='publish' AND (state IN ('pending','running','awaiting','unknown')"
+    " OR (state='succeeded' AND COALESCE(result->>'skipped','')='')))"
+    " OR (stage='sau_publish' AND state IN ('queued','dispatching','accepted','submitted','published','unknown'))))"
+    " OR (EXISTS(SELECT 1 FROM operation_inbox i WHERE i.task_id=$1::uuid"
+    " AND i.runtime_engine='rust-task-cutover' AND i.status='completed')"
+    " AND EXISTS(SELECT 1 FROM publish_jobs j WHERE j.task_id=$1::uuid))"
+    " OR EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid AND"
+    " (state::text IN ('draft','submitting','submitted','published','unknown')"
+    " OR NULLIF(external_id,'') IS NOT NULL OR NULLIF(external_url,'') IS NOT NULL"
+    " OR NULLIF(bvid,'') IS NOT NULL OR NULLIF(aid,'') IS NOT NULL))";
+
 int vr_auto_subtitle_handoff(vr_db_pool *database,const char *task_id,
                              char **response,vr_error *error) {
     static const char assets_sql[]="SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind::text=$2)";
-    static const char publish_fence[]=
-        "SELECT EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1::uuid AND ("
-        " (stage='publish' AND (state IN ('pending','running','awaiting','unknown')"
-        " OR (state='succeeded' AND COALESCE(result->>'skipped','')='')))"
-        " OR (stage='sau_publish' AND state IN ('queued','dispatching','accepted','submitted','published','unknown'))))"
-        " OR (EXISTS(SELECT 1 FROM operation_inbox i WHERE i.task_id=$1::uuid"
-        " AND i.runtime_engine='rust-task-cutover' AND i.status='completed')"
-        " AND EXISTS(SELECT 1 FROM publish_jobs j WHERE j.task_id=$1::uuid))"
-        " OR EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid AND"
-        " (state::text IN ('draft','submitting','submitted','published','unknown')"
-        " OR NULLIF(external_id,'') IS NOT NULL OR NULLIF(external_url,'') IS NOT NULL"
-        " OR NULLIF(bvid,'') IS NOT NULL OR NULLIF(aid,'') IS NOT NULL))";
+
     /* Rust only removes names from an object; legacy scalar/array/null
      * configuration values remain unchanged (no object coercion). */
     static const char insert_sql[]=
@@ -1111,7 +1113,7 @@ int vr_auto_subtitle_handoff(vr_db_pool *database,const char *task_id,
         status=409;vr_error_set(error,VR_ERROR_CONFLICT,message);goto done;
     }
     vr_db_result_free(row);row=NULL;
-    if (!handoff_bool(database,tx,publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (!handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
     if (yes) {
         status=409;vr_error_set(error,VR_ERROR_CONFLICT,"a queued, successful or uncertain publication blocks restart; verify external outcome first");goto done;
     }
@@ -1168,6 +1170,214 @@ int vr_auto_subtitle_handoff(vr_db_pool *database,const char *task_id,
     if (reply(row,0U,response,error)) status=200;
 done:
     vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    return status;
+}
+
+/* Original V1 automatic publish route is admission only. Settings are
+ * raw effective JSON, not normalized profile UI defaults. */
+int vr_auto_publish_admission(vr_db_pool *database,const char *task_id,const char *dubbing_job_id,
+                              bool native_bilibili,char **response,vr_error *error) {
+    static const char *const platforms[]={"bilibili","douyin","xiaohongshu","kuaishou"};
+    static const char profile_sql[]=
+        "WITH p AS (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'),'{}'::jsonb) AS v),"
+        " c AS (SELECT COALESCE((SELECT configuration FROM vr2_workflows WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1),'{}'::jsonb) AS v)"
+        " SELECT COALESCE(CASE WHEN jsonb_typeof(c.v->'auto_publish')='boolean' THEN (c.v->>'auto_publish')::boolean END,"
+        " CASE WHEN jsonb_typeof(p.v->'auto_publish')='boolean' THEN (p.v->>'auto_publish')::boolean END,true),"
+        " COALESCE(c.v->'auto_publish_platforms',p.v->'auto_publish_platforms','[]'::jsonb)::text FROM p,c";
+    static const char insert_sql[]=
+        "WITH prev AS (SELECT generation,configuration FROM vr2_workflows WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1),base AS (SELECT COALESCE((SELECT generation FROM prev),0)+1 generation,"
+        " COALESCE((SELECT configuration FROM prev),'{}'::jsonb) config),"
+        " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+        " SELECT gen_random_uuid(),$1::uuid,generation,'running','publish',CASE WHEN jsonb_typeof(config)='object' THEN"
+        " (config-ARRAY['source_recovery','manual_download_only','manual_download_enqueued','after_render_publish','after_render_input',"
+        " 'p1_first','parallel_echo','parallel_youdub','post_publish_p2','post_publish_auto_append']::text[])"
+        " ||jsonb_build_object('auto_publish',true,'auto_publish_platforms',$2::jsonb,'auto_publish_dubbing_job_id',$3::uuid)"
+        " ELSE config END FROM base RETURNING id,generation),"
+        " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+        " SELECT gen_random_uuid(),id,$1::uuid,'publish',generation,'vr2:'||id::text||':publish:'||generation::text,'{}'::jsonb,1,'rust-v2'"
+        " FROM workflow ON CONFLICT(operation_key) DO NOTHING RETURNING id),"
+        " task AS (UPDATE tasks SET status='rendered',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
+        " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',jsonb_build_object('generation',generation,'stage','publish')"
+        " FROM workflow) SELECT id::text FROM workflow";
+    vr_db_result *row=NULL;
+    vr_db_transaction *tx=NULL;
+    vr_json_document *list=NULL;
+    bool found[4]={false},enabled=false,yes=false,create=true;
+    unsigned count=0;
+    char selected[64]="[",workflow[37];
+    size_t pos=1U,length=0U;
+    const char *value,*early=NULL,*early_state=NULL;
+    int status=500;
+    if (!database || !task_id || !response || !error) return 500;
+    *response=NULL;vr_error_clear(error);
+    if (!vr_db_query_params(database,
+        "SELECT upper(status::text) FROM tasks t WHERE id=$1::uuid"
+        " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
+    }
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value) goto done;
+    if (!strcmp(value,"PUBLISHED")) {
+        early_state="complete";early="task already published";goto early_reply;
+    }
+    if (!strcmp(value,"CANCELED") || !strcmp(value,"PUBLISHING")) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"task already stopped or publishing; no automatic replay");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_query_params(database,profile_sql,1,(const char *const[]){task_id},&row,error)) goto done;
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value) goto done;
+    enabled=!strcmp(value,"t");
+    value=vr_db_result_value(row,0U,1U,&length);
+    if (!value || !vr_json_parse(value,length,2U*1024U*1024U,&list,error)) goto done;
+    vr_db_result_free(row);row=NULL;
+    vr_json_value root=vr_json_root_value(list);
+    if (!vr_json_value_is_array(list,root)) {
+        status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"auto_publish_platforms must be an array");goto done;
+    }
+    size_t items=vr_json_value_size(list,root);
+    if (items>4U) {
+        status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"too many auto publish platform targets");goto done;
+    }
+    for (size_t i=0;i<items;++i) {
+        if (!vr_json_value_is_string(list,vr_json_array_get_value(list,root,i),&value,&length)) {
+            status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid auto publish platform");goto done;
+        }
+        size_t p=0;
+        for (;p<4U;p++) if (length==strlen(platforms[p]) && !memcmp(value,platforms[p],length)) break;
+        if (p==4U) {
+            status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unknown auto publish platform");goto done;
+        }
+        if (!found[p]) {
+            int n=snprintf(selected+pos,sizeof(selected)-pos,"%s\"%s\"",count?",":"",platforms[p]);
+            if (n<0 || (size_t)n>=sizeof(selected)-pos-1U) goto done;
+            pos+=(size_t)n;found[p]=true;count++;
+        }
+    }
+    selected[pos++]=']';selected[pos]='\0';
+    if (!enabled || !count) {
+        early_state="skipped";
+        early=!enabled?"automatic publishing disabled":"no automatic publishing platforms selected";goto early_reply;
+    }
+    if ((count!=1U || !found[0]) && !native_mixed_publish_enabled()) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,
+            "automatic publish cannot silently drop unfinished Douyin/Xiaohongshu/Kuaishou targets");goto done;
+    }
+    if (found[0]) {
+        if (!native_bilibili) goto disabled;
+        if (!handoff_bool(database,NULL,
+            "SELECT COALESCE((SELECT CASE WHEN jsonb_typeof(value_json->'bilibili')='boolean'"
+            " THEN (value_json->>'bilibili')::boolean END FROM app_settings WHERE key='publish.platforms'),true)",
+            0,NULL,&yes,error)) goto done;
+        if (!yes) goto disabled;
+    }
+    if (dubbing_job_id) {
+        if (!found[0]) {
+            status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"P2 requires a Bilibili target");goto done;
+        }
+        if (!handoff_bool(database,NULL,
+            "SELECT EXISTS(SELECT 1 FROM vr2_dubbing_runs r JOIN vr2_jobs j ON j.id=r.job_id"
+            " JOIN assets a ON a.task_id=r.task_id AND a.storage_key=r.output_video_key AND a.kind='video_dubbed'::asset_kind"
+            " WHERE r.job_id=$1::uuid AND r.task_id=$2::uuid AND r.model_status='succeeded' AND j.state='succeeded'"
+            " AND r.output_video_key=(SELECT a2.storage_key FROM assets a2 WHERE a2.task_id=$2::uuid"
+            " AND a2.kind='video_dubbed'::asset_kind ORDER BY a2.created_at DESC LIMIT 1))",
+            2,(const char *const[]){dubbing_job_id,task_id},&yes,error)) goto done;
+        if (!yes) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"automatic P2 requires the selected successful V2 YouDub job and latest dubbed video");goto done;
+        }
+    }
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,"SELECT upper(status::text) FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2-owned task not found");goto done;
+    }
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value) goto done;
+    if (!strcmp(value,"PUBLISHED") || !strcmp(value,"CANCELED") || !strcmp(value,"PUBLISHING")) {
+        char message[96];
+        (void)snprintf(message,sizeof(message),"task status %s forbids stage restart",value);
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,message);goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"a queued, successful or uncertain publication blocks restart; verify external outcome first");goto done;
+    }
+    if (!vr_db_transaction_query(tx,
+        "SELECT id::text,state,current_stage,COALESCE(configuration->'auto_publish'='true'::jsonb,false)"
+        " AND COALESCE(configuration->'auto_publish_platforms'=$2::jsonb,false)"
+        " AND (configuration->'auto_publish_dubbing_job_id') IS NOT DISTINCT FROM COALESCE(to_jsonb($3::uuid),'null'::jsonb)"
+        " FROM vr2_workflows WHERE task_id=$1::uuid ORDER BY generation DESC LIMIT 1 FOR UPDATE",
+        3,(const char *const[]){task_id,selected,dubbing_job_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        const char *state=vr_db_result_value(row,0U,1U,NULL),*stage=vr_db_result_value(row,0U,2U,NULL);
+        if (!state || !stage) goto done;
+        if (!strcmp(state,"unknown")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"uncertain external workflow must be reconciled first");goto done;
+        }
+        if (!strcmp(state,"running") && !strcmp(stage,"publish")) {
+            value=vr_db_result_value(row,0U,3U,NULL);
+            if (!value) goto done;
+            if (strcmp(value,"t")) {
+                status=409;vr_error_set(error,VR_ERROR_CONFLICT,
+                    "same stage already running with different settings; cannot mutate an active generation");goto done;
+            }
+            value=vr_db_result_value(row,0U,0U,NULL);
+            if (!value || strlen(value)!=36U) goto done;
+            memcpy(workflow,value,37U);create=false;
+        } else if (!strcmp(state,"running") || !strcmp(state,"paused")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"another workflow is active or paused; stop or resume it before restarting");goto done;
+        }
+    }
+    vr_db_result_free(row);row=NULL;
+    if (create) {
+        if (!handoff_bool(database,tx,
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind::text IN ('video_final','video_raw'))",
+            1,(const char *const[]){task_id},&yes,error)) goto done;
+        if (!yes) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"stage publish requires an existing V2 video_final asset");goto done;
+        }
+        if (!handoff_bool(database,tx,
+            "SELECT EXISTS(SELECT 1 FROM vr2_publish_meta WHERE task_id=$1::uuid)"
+            " OR COALESCE((SELECT configuration->'publish'->'bilibili' IS NOT NULL FROM vr2_workflows"
+            " WHERE task_id=$1::uuid ORDER BY generation DESC LIMIT 1),false)",
+            1,(const char *const[]){task_id},&yes,error)) goto done;
+        if (!yes) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"manual publication requires validated Bilibili metadata");goto done;
+        }
+        if (!vr_db_transaction_query(tx,insert_sql,3,(const char *const[]){task_id,selected,dubbing_job_id},&row,error)) goto done;
+        value=vr_db_result_value(row,0U,0U,NULL);
+        if (!value || strlen(value)!=36U) goto done;
+        memcpy(workflow,value,37U);vr_db_result_free(row);row=NULL;
+    }
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;
+    if (!vr_db_query_params(database,
+        "SELECT jsonb_build_object('status',state,'job_id',id,'detail','automatic native publish stage scheduled')::text"
+        " FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='publish' ORDER BY created_at DESC LIMIT 1",
+        1,(const char *const[]){workflow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"new V2 workflow has no stage job");goto done;
+    }
+    if (reply(row,0U,response,error)) status=200;
+    goto done;
+disabled:
+    status=409;vr_error_set(error,VR_ERROR_CONFLICT,"native Bilibili publishing disabled");goto done;
+early_reply: {
+        char text[200];int n=snprintf(text,sizeof(text),"{\"status\":\"%s\",\"detail\":\"%s\"}",early_state,early);
+        if (n>=0 && (size_t)n<sizeof(text) && (*response=malloc((size_t)n+1U))) {
+            memcpy(*response,text,(size_t)n+1U);status=200;
+        }
+    }
+done:
+    vr_db_result_free(row);vr_json_document_free(list);
     if (tx) vr_db_transaction_rollback(tx);
     return status;
 }

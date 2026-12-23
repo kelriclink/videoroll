@@ -102,7 +102,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/tasks/actions/stop_all", "stop_all_tasks", "TaskBulkControlResponse", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}", "get_task", "TaskRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_dubbing", "auto_dubbing", NULL, "not_started", "inventory_only", false},
-    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_publish", "auto_publish_task", NULL, "not_started", "inventory_only", false},
+    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_publish", "auto_publish_task", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_subtitle_handoff", "auto_subtitle_handoff", "AutoSubtitleHandoffResponse", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_youtube_start", "start_auto_youtube_for_existing_task", "AutoYouTubeTaskStartResponse", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/dubbing", "create", "RemoteJobResponse", "not_started", "inventory_only", false},

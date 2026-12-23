@@ -27,4 +27,8 @@ int vr_subtitle_job_get(vr_db_pool *database, const char *job_id,
 int vr_auto_subtitle_handoff(vr_db_pool *database,const char *task_id,
                              char **response,vr_error *error);
 
+/* Native automatic publish admission only; no external submission. */
+int vr_auto_publish_admission(vr_db_pool *database,const char *task_id,const char *dubbing_job_id,
+                              bool native_bilibili,char **response,vr_error *error);
+
 #endif

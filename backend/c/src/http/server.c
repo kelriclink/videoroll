@@ -5035,6 +5035,55 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
     }
     if (strcmp(session->method,"POST")==0 &&
+        strcmp(route->handler,"auto_publish_task")==0 &&
+        strcmp(route->service,"orchestrator_api")==0) {
+        char task_id[37],dubbing_id[37],invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
+        const char *dubbing=NULL;
+        if (!read_task_uuid_from_path(path,"/actions/auto_publish",task_id,invalid_uuid))
+            return queue_response_with_type(wsi,session,400U,invalid_uuid,"text/plain; charset=utf-8",NULL,NULL);
+        static const char key[]="dubbing_job_id";
+        char fragment[VR_HTTP_HEADER_CAPACITY],raw[VR_HTTP_HEADER_CAPACITY],reason[128];
+        unsigned count=0U;
+        size_t raw_length=0U;
+        for (int index=0;;++index) {
+            const int n=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_URI_ARGS,index);
+            if (n<0) {
+                if (lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_URI_ARGS,index)>0)
+                    return queue_response_with_type(wsi,session,400U,"Failed to deserialize query string","text/plain; charset=utf-8",NULL,NULL);
+                break;
+            }
+            const size_t k=sizeof(key)-1U;
+            if ((size_t)n>=k && !memcmp(fragment,key,k) && ((size_t)n==k || fragment[k]=='=')) {
+                if (++count>1U)
+                    return queue_response_with_type(wsi,session,400U,
+                        "Failed to deserialize query string: duplicate field `dubbing_job_id`","text/plain; charset=utf-8",NULL,NULL);
+                raw_length=(size_t)n==k?0U:(size_t)n-k-1U;
+                memcpy(raw,fragment+((size_t)n==k?k:k+1U),raw_length);
+            }
+        }
+        if (count==1U) {
+            if (!read_task_uuid(raw,raw_length,dubbing_id,reason)) {
+                (void)snprintf(invalid_uuid,sizeof(invalid_uuid),"Failed to deserialize query string: dubbing_job_id: UUID parsing failed: %s",reason);
+                return queue_response_with_type(wsi,session,400U,invalid_uuid,"text/plain; charset=utf-8",NULL,NULL);
+            }
+            dubbing=dubbing_id;
+        }
+        char *response=NULL;
+        vr_error error;
+        int status=vr_auto_publish_admission(context->database,task_id,dubbing,
+            context->config->native_bilibili_allowed,&response,&error);
+        if (status==200 && response) {
+            const int queued=queue_response(wsi,session,200U,response);free(response);return queued;
+        }
+        free(response);
+        if (status==200) status=500;
+        char detail[1024];
+        (void)snprintf(detail,sizeof(detail),"%s%s",
+            status==400?"invalid input: ":status==404?"resource not found: ":status==409?"conflict: ":"",
+            status==502?"upstream temporarily unavailable":status>=500?"internal server error":error.message);
+        return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
+    }
+    if (strcmp(session->method,"POST")==0 &&
         strcmp(route->handler,"auto_subtitle_handoff")==0 &&
         strcmp(route->service,"orchestrator_api")==0) {
         char task_id[37],invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
