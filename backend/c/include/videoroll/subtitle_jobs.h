@@ -2,6 +2,7 @@
 #define VIDEOROLL_SUBTITLE_JOBS_H
 
 #include "videoroll/db.h"
+#include <stdatomic.h>
 
 int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *body,
                            size_t length, char **response, vr_error *error);
@@ -37,6 +38,6 @@ int vr_auto_dubbing_admission(vr_db_pool *database,const char *task_id,bool runt
 
 /* Prepublication native audio retry only; render-only/postpublished guarded. */
 int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const char *task_id,
-                               const char *job_id,char **response,vr_error *error);
+                               const char *job_id,const atomic_bool *cancelled,char **response,vr_error *error);
 
 #endif

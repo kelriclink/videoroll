@@ -1600,6 +1600,27 @@ static bool dubbing_provider_value(const char *value,size_t length,char selected
     return false;
 }
 
+/* serde_json's default recursion limit allows at most 127 open arrays
+ * and objects (including ignored subtrees). Scan raw JSON iteratively
+ * before yyjson, ignoring quoted delimiters and escaped characters. */
+static bool dubbing_provider_depth_ok(const char *raw,size_t length) {
+    unsigned depth=0U;
+    bool quoted=false,escaped=false;
+    for (size_t i=0U;i<length;++i) {
+        const char c=raw[i];
+        if (quoted) {
+            if (escaped) escaped=false;
+            else if (c=='\\') escaped=true;
+            else if (c=='"') quoted=false;
+        } else {
+            if (c=='"') quoted=true;
+            else if (c=='{' || c=='[') {if (++depth>127U) return false;}
+            else if (c=='}' || c==']') {if (!depth) return false;--depth;}
+        }
+    }
+    return true; /* syntax still validated by yyjson */
+}
+
 /* Both readers are read-only, bounded, no-follow for pin/control path
  * components under the configured root. Only true ENOENT may fall back. */
 static bool dubbing_provider_file(const char *runtime,const char *key,bool pin,
@@ -1619,7 +1640,8 @@ static bool dubbing_provider_file(const char *runtime,const char *key,bool pin,
         return false;
     }
     const char *provider="voxcpm2";size_t n=7U;
-    if (!vr_json_parse(raw,length,1024U*1024U,&doc,error)) {
+    if (!dubbing_provider_depth_ok(raw,length) ||
+        !vr_json_parse(raw,length,1024U*1024U,&doc,error)) {
         if (pin) {
             vr_error_set(error,VR_ERROR_CONFLICT,"YouDub source pin is invalid");goto done;
         }
@@ -1665,7 +1687,7 @@ static bool dubbing_retry_provider(const char *runtime,const char *workflow,
  * retry and post-published P2 append need their own proof/receipt path;
  * never replace those with a new model generation. */
 int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const char *task_id,
-                               const char *job_id,char **response,vr_error *error) {
+                               const char *job_id,const atomic_bool *cancelled,char **response,vr_error *error) {
     static const char render_retry[]=
         "SELECT EXISTS(SELECT 1 FROM render_executions WHERE runtime_engine='rust-v2' AND mode='dub_burn_in'"
         " AND job_id=$1::uuid AND task_id=$2::uuid)";
@@ -1691,12 +1713,14 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
     vr_db_result *row=NULL;
     vr_db_transaction *tx=NULL;
     bool yes=false,create=true;
-    char workflow[37],provider[9];
+    char workflow[37],provider[9],fallback[9]={0};
+    bool has_fallback=false;
     const char *value,*state,*quality;
     size_t fallback_length=0U;
     int status=500;
     if (!database || !runtime || !task_id || !job_id || !response || !error) return 500;
     *response=NULL;vr_error_clear(error);
+    if (cancelled && atomic_load(cancelled)) return 503;
     if (!vr_db_query_params(database,"SELECT id FROM tasks t WHERE id=$1::uuid"
         " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
         1,(const char *const[]){task_id},&row,error)) goto done;
@@ -1725,13 +1749,23 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
     if (!value || strlen(value)!=36U) goto done;
     memcpy(workflow,value,37U);
     value=vr_db_result_value(row,0U,3U,&fallback_length);
-    if (!dubbing_retry_provider(runtime,workflow,value,fallback_length,provider,error)) {
-        status=error->code==VR_ERROR_CONFLICT?409:500;goto done;
+    has_fallback=value!=NULL;
+    if (has_fallback) {
+        /* Copy only possible allowed provider names. Longer invalid strings
+         * use a zero-length invalid sentinel; a source pin can still win.
+         * Never hold the PGresult's pool connection during filesystem IO. */
+        if (fallback_length<sizeof(fallback)) memcpy(fallback,value,fallback_length);
+        else fallback_length=0U;
     }
     vr_db_result_free(row);row=NULL;
+    if (!dubbing_retry_provider(runtime,workflow,has_fallback?fallback:NULL,fallback_length,provider,error)) {
+        status=error->code==VR_ERROR_CONFLICT?409:500;goto done;
+    }
+    if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
     if (!vr_db_transaction_begin(database,&tx,error) ||
         !vr_db_transaction_query(tx,"SELECT upper(status::text) FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",
         1,(const char *const[]){task_id},&row,error)) goto done;
+    if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
     if (!vr_db_result_rows(row)) {
         status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2-owned task not found");goto done;
     }
@@ -1796,6 +1830,7 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
         if (!value || strlen(value)!=36U) goto done;
         memcpy(workflow,value,37U);vr_db_result_free(row);row=NULL;
     }
+    if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
     if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
     tx=NULL;
     if (!vr_db_query_params(database,

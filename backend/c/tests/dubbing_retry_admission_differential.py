@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from urllib.error import HTTPError
 from urllib.request import Request,urlopen
 from uuid import uuid4,uuid5,NAMESPACE_OID,UUID
@@ -142,7 +143,15 @@ def main():
             expect(cp,x,reject("post-publication retry requires original confirmed P1 reconciliation"))
             print("PASS provider/error precedence, prior/ownership/receipt/asset/status/fence/query/auth, partial branch safety",flush=True)
             x=seed()
-            with ThreadPoolExecutor(max_workers=6) as pool:results=list(pool.map(lambda p:call(p,x[0],x[2]),[rp,cp,rp,cp,rp,cp]))
+            # Bounded off-reactor filesystem quota may transiently return
+            # 503 before admission. Retry only the explicitly busy error.
+            def attempt(port):
+                for _ in range(20):
+                    got=call(port,x[0],x[2])
+                    if got!=(503,{"detail":"workdir scanner busy"}):return got
+                    time.sleep(.05)
+                return got
+            with ThreadPoolExecutor(max_workers=6) as pool:results=list(pool.map(attempt,[rp,cp,rp,cp,rp,cp]))
             assert all(q[0]==200 for q in results) and len({q[1]["job_id"] for q in results})==1,results
             assert len(snapshot(x[0])["flows"])==2
             for port in (rp,cp):

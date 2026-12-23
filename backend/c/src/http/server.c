@@ -91,7 +91,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -163,6 +163,7 @@ struct vr_http_workdir_job {
     const char *platform; /* NULL or static allow-listed platform */
     char session_id[37]; /* owned canonical UUID, or empty for accounts */
     char provider_id[129];
+    char job_id[37];
     bool cancel_session; /* DELETE only, never set for GET or workdir */
     unsigned int status;
     char *request_body;
@@ -218,6 +219,29 @@ static void *workdir_job_run(void *argument) {
         else
             job->status = vr_social_accounts_get(context->config, job->platform,
                                                  &job->cancelled, &job->body);
+    } else if (job->kind == VR_FS_DUB_RETRY) {
+        const char *runtime=context->config->youdub_runtime;
+        if (!runtime) runtime=getenv("VIDEOROLL_YOUDUB_RUNTIME");
+        if (!runtime) runtime="/DATA/youdub-runtime";
+        vr_error error;
+        int status=vr_dubbing_retry_admission(context->database,runtime,job->task_id,job->job_id,
+                                              &job->cancelled,&job->body,&error);
+        job->status=(unsigned int)status;
+        if (status!=200 || !job->body) {
+            free(job->body);job->body=NULL;
+            if (status==200) job->status=500U;
+            char detail[1024];vr_json_document *doc=NULL;size_t length=0U;
+            (void)snprintf(detail,sizeof(detail),"%s%s",
+                status==404?"resource not found: ":status==409?"conflict: ":"",
+                status==502?"upstream temporarily unavailable":status>=500||status==200?"internal server error":error.message);
+            if (!vr_json_parse("{}",2U,128U,&doc,&error) ||
+                !vr_json_object_set_string(doc,"detail",detail,strlen(detail),&error) ||
+                !vr_json_write(doc,&job->body,&length,&error)) {
+                free(job->body);job->body=NULL;
+                job->status=500U;
+            }
+            vr_json_document_free(doc);
+        }
     } else if (job->kind != VR_FS_WORKDIR) {
         vr_error error;
         job->status = (unsigned int)(job->kind == VR_FS_SUBTITLE_QUALITY
@@ -4391,7 +4415,8 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
                           const char *platform, const char *session_id,
                           bool dubbing_status, bool dubbing_summary,
-                          bool discovery, bool discovery_refresh, bool social_health, bool native_sau_list, vr_http_fs_kind kind, const char *task_id) {
+                          bool discovery, bool discovery_refresh, bool social_health, bool native_sau_list, vr_http_fs_kind kind,
+                          const char *task_id,const char *job_id) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
         : discovery ? &context->discovery_inflight : &context->workdir_inflight;
@@ -4430,6 +4455,13 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         size_t n=strlen(platform);
         if(n<sizeof(job->provider_id))memcpy(job->provider_id,platform,n+1U);
     } else job->platform = platform;
+    if (kind==VR_FS_DUB_RETRY) {
+        if (!task_id || !job_id) {
+            free(job);atomic_fetch_sub(counter,1U);
+            return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
+        }
+        memcpy(job->job_id,job_id,sizeof(job->job_id));
+    }
     if (session_id != NULL) {
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
@@ -4469,13 +4501,13 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
                           bool dubbing_status, bool dubbing_summary,
                           bool discovery, bool discovery_refresh, bool social_health, bool native_sau_list) {
     return start_deferred_job_impl(wsi, session, context, social_accounts, platform,
-        session_id, dubbing_status, dubbing_summary, discovery, discovery_refresh, social_health, native_sau_list, VR_FS_WORKDIR, NULL);
+        session_id, dubbing_status, dubbing_summary, discovery, discovery_refresh, social_health, native_sau_list, VR_FS_WORKDIR, NULL,NULL);
 }
 
 static int start_workdir_job_with_task(struct lws *wsi, vr_http_session *session,
                              vr_http_context *context, vr_http_fs_kind kind, const char *task_id) {
     return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
-                                  false, false, false, false, false, false, kind, task_id);
+                                  false, false, false, false, false, false, kind, task_id,NULL);
 }
 
 static int start_workdir_job(struct lws *wsi, vr_http_session *session,
@@ -4523,9 +4555,15 @@ static int remote_models_handler(struct lws *wsi,vr_http_session *session,
         id[i]=(char)c;
     }
     id[len]=0;
-    return start_deferred_job_impl(wsi,session,context,false,id,NULL,false,false,false,false,false,false,VR_FS_REMOTE_MODELS,NULL);
+    return start_deferred_job_impl(wsi,session,context,false,id,NULL,false,false,false,false,false,false,VR_FS_REMOTE_MODELS,NULL,NULL);
 refused:
     return queue_response(wsi,session,404U,"{\"detail\":\"subtitle browser operation not found\"}");
+}
+
+static int start_dubbing_retry_job(struct lws *wsi,vr_http_session *session,vr_http_context *context,
+                                   const char *task_id,const char *job_id) {
+    return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,
+                                   false,false,false,false,false,false,VR_FS_DUB_RETRY,task_id,job_id);
 }
 
 static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
@@ -4537,7 +4575,7 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->status == 503U;
+    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->status == 503U;
     const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
     unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
     const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
@@ -5149,23 +5187,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             (void)snprintf(detail,sizeof(detail),"Invalid URL: Cannot parse `%s` with value `%.*s`: UUID parsing failed: %s",field,(int)width,bad,reason);
             return queue_response_with_type(wsi,session,400U,detail,"text/plain; charset=utf-8",NULL,NULL);
         }
-        if (retry) {
-            const char *runtime=context->config->youdub_runtime;
-            if (!runtime) runtime=getenv("VIDEOROLL_YOUDUB_RUNTIME");
-            if (!runtime) runtime="/DATA/youdub-runtime";
-            char *response=NULL;
-            vr_error error;
-            int status=vr_dubbing_retry_admission(context->database,runtime,task_id,job_id,&response,&error);
-            if (status==200 && response) {
-                const int queued=queue_response(wsi,session,200U,response);free(response);return queued;
-            }
-            free(response);
-            if (status==200) status=500;
-            (void)snprintf(detail,sizeof(detail),"%s%s",
-                status==404?"resource not found: ":status==409?"conflict: ":"",
-                status==502?"upstream temporarily unavailable":status>=500?"internal server error":error.message);
-            return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
-        }
+        if (retry) return start_dubbing_retry_job(wsi,session,context,task_id,job_id);
         char action[VR_HTTP_HEADER_CAPACITY]={0},fragment[VR_HTTP_HEADER_CAPACITY];
         unsigned count=0U;
         for (int i=0;;++i) {
