@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #define BODY_CAP 32768U
 #define RESPONSE_CAP (4U*1024U*1024U)
@@ -25,13 +26,18 @@ typedef struct {
 } job;
 typedef struct {
     char *body,*response;
-    size_t used,length,offset;
+    size_t used,length,offset,expected_body;
+    int64_t body_deadline;
     bool waiting,close_after;
     job *work;
     context *body_owner; /* event-loop owned admission slot */
 } session;
 static volatile sig_atomic_t stop;
 static void stop_signal(int sig){(void)sig;stop=1;}
+static int64_t monotonic_ms(void){
+    struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;
+    return (int64_t)t.tv_sec*1000LL+t.tv_nsec/1000000L;
+}
 static void pause_ms(unsigned ms){
     struct timespec t={.tv_sec=ms/1000U,.tv_nsec=(long)(ms%1000U)*1000000L};(void)nanosleep(&t,NULL);
 }
@@ -56,13 +62,15 @@ static void reset(session *s){
     free(s->body);free(s->response);*s=(session){0};
 }
 static int header_only(struct lws *wsi,unsigned status,size_t length,const char *type,const char *allow){
+    bool close_after=status>=400U;
     unsigned char h[LWS_PRE+512U],*p=h+LWS_PRE,*end=h+sizeof(h);
     if(lws_add_http_header_status(wsi,status,&p,end)||
        lws_add_http_header_content_length(wsi,(lws_filepos_t)length,&p,end)||
        (type&&lws_add_http_header_by_token(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,(const unsigned char*)type,(int)strlen(type),&p,end))||
        (allow&&lws_add_http_header_by_name(wsi,(const unsigned char*)"allow:",(const unsigned char*)allow,(int)strlen(allow),&p,end))||
+       (close_after&&lws_add_http_header_by_name(wsi,(const unsigned char*)"connection:",(const unsigned char*)"close",5,&p,end))||
        lws_finalize_write_http_header(wsi,h+LWS_PRE,&p,end))return -1;
-    return lws_http_transaction_completed(wsi)?-1:0;
+    return close_after||lws_http_transaction_completed(wsi)?-1:0;
 }
 static int reply(struct lws *wsi,session *s,unsigned status,const char *body){
     if(s->response)return -1;
@@ -72,7 +80,10 @@ static int reply(struct lws *wsi,session *s,unsigned status,const char *body){
     release_body_slot(s);free(s->body);s->body=NULL;
     lws_set_timer_usecs(wsi,LWS_SET_TIMER_USEC_CANCEL);
     unsigned char h[LWS_PRE+512U],*p=h+LWS_PRE,*end=h+sizeof(h);
-    if(lws_add_http_common_headers(wsi,status,"application/json",(lws_filepos_t)n,&p,end)||
+    if(lws_add_http_header_status(wsi,status,&p,end)||
+       lws_add_http_header_content_length(wsi,(lws_filepos_t)n,&p,end)||
+       lws_add_http_header_by_token(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,(const unsigned char*)"application/json",16,&p,end)||
+       (s->close_after&&lws_add_http_header_by_name(wsi,(const unsigned char*)"connection:",(const unsigned char*)"close",5,&p,end))||
        lws_finalize_write_http_header(wsi,h+LWS_PRE,&p,end))return -1;
     lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,10);
     return lws_callback_on_writable(wsi)<0?-1:0;
@@ -91,10 +102,18 @@ static int write_body(struct lws *wsi,session *s){
     }
     return lws_callback_on_writable(wsi)<0?-1:0;
 }
+static void count_auth_name(const char *name,int n,void *arg){
+    static const char token[]="x-videoroll-internal-token:";
+    unsigned *count=arg;
+    if(n==(int)sizeof(token)-1&&!strncasecmp(name,token,sizeof(token)-1U))++*count;
+}
 static unsigned auth(struct lws *wsi,const context *c){
     static const char header[]="x-videoroll-internal-token:";
     int n=lws_hdr_custom_length(wsi,header,(int)(sizeof(header)-1U));
-    if(n<0)return 401U;
+    unsigned count=0;
+    if(lws_hdr_custom_name_foreach(wsi,count_auth_name,&count))return 403U;
+    if(n<0)return count?403U:401U;
+    if(count!=1U)return 403U; /* fail closed on later uninspectable value */
     char raw[4096]={0};bool valid=false;
     if(n>0&&(size_t)n<sizeof(raw)&&lws_hdr_custom_copy(wsi,raw,(int)sizeof(raw),header,(int)(sizeof(header)-1U))==n&&
        !memchr(raw,0,(size_t)n)){
@@ -168,6 +187,7 @@ static int callback(struct lws *wsi,enum lws_callback_reasons reason,void *user,
         }
         if(strcmp(path,"/fetch"))return header_only(wsi,404U,0U,NULL,NULL);
         if(method!=LWSHUMETH_POST)return header_only(wsi,405U,0U,NULL,"POST");
+        s->close_after=true; /* never dispatch pipelined bytes after fetch */
         unsigned check=auth(wsi,c);
         if(check!=200U){
             s->close_after=true;
@@ -176,6 +196,11 @@ static int callback(struct lws *wsi,enum lws_callback_reasons reason,void *user,
         }
         int cl=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH);
         int te=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_TRANSFER_ENCODING);
+        /* A later CL fragment is ambiguous even if parser aggregates it. */
+        char fragment[32];
+        if(lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>=0||
+           lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>0)
+            return reply(wsi,s,400U,"{\"detail\":\"ambiguous request body framing\"}");
         /* Installed LWS does not deliver a complete decoded chunked
          * request to this callback: fail closed, no synthetic dial.
          * Original axum supports chunked; this is a cutover blocker. */
@@ -200,24 +225,34 @@ static int callback(struct lws *wsi,enum lws_callback_reasons reason,void *user,
         }
         s->body=malloc(BODY_CAP);if(!s->body)return -1;
         ++c->body_slots;s->body_owner=c;
-        s->waiting=true;
+        s->expected_body=length;
+        int64_t start=monotonic_ms();if(start<0)return -1;
+        s->body_deadline=start+10000LL;s->waiting=true;
         lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,12);
         lws_set_timer_usecs(wsi,10000000U);return 0;
     }
-    case LWS_CALLBACK_HTTP_BODY:
+    case LWS_CALLBACK_HTTP_BODY:{
         if(!s)return -1;
         if(s->response)return 0;
         if(!s->waiting)return -1;
+        int64_t now=monotonic_ms();
+        if(now<0||now>=s->body_deadline)return reply(wsi,s,408U,"{\"detail\":\"egress request body deadline exceeded\"}");
+        if(len>s->expected_body-s->used)return reply(wsi,s,400U,"{\"detail\":\"ambiguous request body framing\"}");
         if(len>BODY_CAP-s->used){
             s->close_after=true;return reply(wsi,s,413U,"{\"detail\":\"egress request body is too large\"}");
         }
         if(len)memcpy(s->body+s->used,in,len);
         s->used+=len;return 0;
-    case LWS_CALLBACK_HTTP_BODY_COMPLETION:
+    }
+    case LWS_CALLBACK_HTTP_BODY_COMPLETION:{
         if(!s)return -1;
         if(s->response||s->work)return 0;
         if(!s->waiting)return -1;
+        int64_t now=monotonic_ms();
+        if(now<0||now>=s->body_deadline)return reply(wsi,s,408U,"{\"detail\":\"egress request body deadline exceeded\"}");
+        if(s->used!=s->expected_body)return reply(wsi,s,400U,"{\"detail\":\"ambiguous request body framing\"}");
         return start_worker(wsi,s,c);
+    }
     case LWS_CALLBACK_TIMER:
         if(!s)return -1;
         if(s->work)return finish_worker(wsi,s);

@@ -109,11 +109,40 @@ def inside(root,rust,c,parent):
                 before=len(Mock.visits)
                 want=raw_call(18197,packet(auth,payload()));got=raw_call(18198,packet(auth,payload()))
                 assert (want is None or want[0]>=400) and (got is None or got[0]>=400) and len(Mock.visits)==before,(auth[:40],want,got)
-            # Duplicate valid-first semantics measured separately.
+            # Duplicate valid-first original accepts; fixture conservatively
+            # rejects any duplicate to avoid an uninspectable later value.
             auth=b"X-Videoroll-Internal-Token: "+TOKEN.encode()+b"\r\nX-Videoroll-Internal-Token: bad\r\n"
             want=raw_call(18197,packet(auth,payload()));got=raw_call(18198,packet(auth,payload()))
-            assert want==got,(want,got)
-            print("PASS raw NUL/obs-text/duplicate auth cases")
+            assert want[0]==200 and got==(403,{"detail":"invalid internal service credentials"}),(want,got)
+            for tail in (b"bad\x00suffix",b"bad\xff",b"",TOKEN.encode()):
+                auth=b"X-Videoroll-Internal-Token: "+TOKEN.encode()+b"\r\nX-Videoroll-Internal-Token: "+tail+b"\r\n"
+                before=len(Mock.visits);got=raw_call(18198,packet(auth,payload()))
+                assert (got is None or got[0]>=400) and len(Mock.visits)==before,(tail,got)
+            print("PASS raw NUL/obs-text/duplicate first/later fail-closed auth cases")
+            auth=b"X-Videoroll-Internal-Token: "+TOKEN.encode()+b"\r\n"
+            before=len(Mock.visits)
+            for extra in (b"Content-Length: "+str(len(payload())).encode()+b"\r\n",
+                          b"Content-Length: 1\r\n",b"Transfer-Encoding: chunked\r\n"):
+                got=raw_call(18198,packet(auth,payload(),extra=extra))
+                assert (got is None or got[0]>=400) and len(Mock.visits)==before,(extra,got)
+            # Rejected first request + pipelined authenticated second:
+            # first response MUST advertise close and never dispatch second.
+            for first in (packet(b"X-Videoroll-Internal-Token: bad\r\n",payload()),
+                          packet(auth,b"{"),
+                          b"GET /fetch HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+                          b"GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"):
+                sock=socket.create_connection(("127.0.0.1",18198),timeout=3)
+                try:
+                    sock.sendall(first.replace(b"Connection: close",b"Connection: keep-alive")+packet(auth,payload()))
+                    response=b""
+                    while True:
+                        try:part=sock.recv(65536)
+                        except ConnectionResetError:break
+                        if not part:break
+                        response+=part
+                    assert response.count(b"HTTP/1.1")==1 and b"connection: close" in response.lower() and len(Mock.visits)==before,response[:300]
+                finally:sock.close()
+            print("PASS duplicate CL/CL+TE rejection and pipelined rejected-first close (no second dispatch)")
             raw=payload()
             chunks=b"".join(f"{len(part):x}\r\n".encode()+part+b"\r\n" for part in (raw[:11],raw[11:]))+b"0\r\n\r\n"
             request=(b"POST /fetch HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-Videoroll-Internal-Token: "+

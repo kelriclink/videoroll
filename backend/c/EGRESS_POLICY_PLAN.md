@@ -314,3 +314,26 @@ hex-4dc0c9f3bcb01a01 rlibs. Earlier pure/transport oracles keep
 their verified compatible serde pair. No route inventory increase,
 default production /fetch remains 501. General DNS/pin/TLS transport,
 raw ingress and full original concurrency/lifecycle still gated.
+
+### Private ingress hardening before any default validation route
+
+Reviewer-required H1 safety proved on the private fixture only:
+custom_name_foreach counts every occurrence of the exact HMAC name;
+any duplicate is rejected403 even if first is valid. This deliberately
+tightens Axum's first-value behavior (original valid-first200,
+fixture403). Actual raw later invalid NUL/obs-text, empty and even
+second valid token never dispatch. Exact copied length/embedded NUL
+check still used for sole value. Content-Length duplicate fragment
+detection (copy + fragment length), explicit transfer-encoding
+refusal, expected received length equality at body completion and
+before append, monotonic deadline stored from initial authenticated
+body admission and checked again before append/completion. All
+/fetch replies and other header-only rejected routes advertise
+Connection: close; no second dispatch. Four raw H1 pipeline probes
+(first bad HMAC, invalid JSON, wrong method, missing path then valid
+authenticated /fetch) each receive exactly one response, close and no
+upstream visit. Same/conflicting duplicate CL and CL+TE probes
+fail closed without any visit. Normal 25 original paired cases,
+10s timer, body/worker caps, active drain rerun; ASan/UBSan/LSan
+fixture/helpers pass. Raw URI normalization and unsupported chunked
+body remain explicit cutover blockers; shared server is unchanged.
