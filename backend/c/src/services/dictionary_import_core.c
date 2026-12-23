@@ -582,7 +582,9 @@ typedef struct {
     parser *p;XML_Parser reader;xml_event *events;size_t count;
     size_t stack[VR_XML_DEPTH_MAX],depth,used;
     char *data;size_t capacity;
-    bool merge,failed;size_t work;
+    bool merge,failed;size_t work,total_work;
+    vr_dictionary_draft_visitor visitor;void *context;
+    const atomic_bool *cancelled;uint64_t *emitted;
 } xml_state;
 static void xml_abort(xml_state *x,const char *reason,vr_error_code error) {
     if(!x->failed)vr_error_set(x->p->error,error,reason);
@@ -662,10 +664,11 @@ static int XMLCALL xml_external(XML_Parser p,const XML_Char *context,const XML_C
     (void)p;(void)context;(void)base;(void)system;(void)public_id;return XML_STATUS_ERROR;
 }
 static bool xml_work(xml_state *x,size_t amount) {
-    if(amount>VR_XML_WORK_MAX-x->work){
+    if(x->visitor&&stream_cancelled(x->cancelled,x->p->error))return false;
+    if(amount>VR_XML_WORK_MAX-x->work||(x->visitor&&amount>256U*1024U*1024U-x->total_work)){
         vr_error_set(x->p->error,VR_ERROR_UNAVAILABLE,"dictionary XML exceeds traversal budget");return false;
     }
-    x->work+=amount;return true;
+    x->work+=amount;if(x->visitor)x->total_work+=amount;return true;
 }
 static bool xml_text(xml_state *x,size_t i,char *scratch,piece *out) {
     size_t n=0;
@@ -684,7 +687,7 @@ static bool xml_emit(parser *p,piece term,piece source,piece target,const compac
     if(p->count>=VR_DICTIONARY_CORE_DRAFT_MAX){
         vr_error_set(p->error,VR_ERROR_UNAVAILABLE,"dictionary parser exceeds draft limit");return false;
     }
-    if(!charge(p,512U))return false;
+    if(!charge(p,512U)||!parser_output(p))return false;
     yyjson_mut_val *row=yyjson_mut_obj(p->doc);
     if(!row||!add_string(p,row,"term",term)||!add_string(p,row,"source_lang",source)||
        !add_string(p,row,"target_lang",target)||!add_string(p,row,"domain",p->domain)||
@@ -718,8 +721,12 @@ static bool xml_concept(xml_state *x,size_t concept,bool tmx,char *scratch) {
             if(tmx)break;
         }
     }
-    if(targets.count)for(size_t i=0;i<sources.count;++i)
-        if(!xml_emit(p,(piece){sources.items[i].text,sources.items[i].n},source,target,&targets,tmx))goto done;
+    if(targets.count)for(size_t i=0;i<sources.count;++i){
+        if(x->visitor&&stream_cancelled(x->cancelled,p->error))goto done;
+        bool emitted=xml_emit(p,(piece){sources.items[i].text,sources.items[i].n},source,target,&targets,tmx);
+        if(x->visitor){if(!stream_flush(p,emitted,x->visitor,x->context,x->emitted,x->cancelled))goto done;}
+        else if(!emitted)goto done;
+    }
     okay=true;
 done:
     compact_free(&sources);compact_free(&targets);return okay;
@@ -1910,6 +1917,156 @@ done:
     if(p.numeric_locale)freelocale(p.numeric_locale);
     free(chunk);
     if(!okay&&error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary streaming allocation failed");
+    return okay;
+}
+
+
+/* Dormant XML fd stream. One outermost matching concept is buffered because
+ * the original emits descendants in document preorder, and nested concepts
+ * also contribute groups to their outer concept. Non-concept content is
+ * validated by Expat but is not retained. */
+#define VR_XML_STREAM_TEXT_MAX (4U*1024U*1024U)
+#define VR_XML_STREAM_HEAP_MAX (16U*1024U*1024U)
+typedef struct {size_t used;bool exceeded;} xml_heap_budget;
+typedef union {
+    max_align_t align;
+    struct {size_t bytes;xml_heap_budget *budget;} h;
+} xml_heap_header;
+static _Thread_local xml_heap_budget *xml_heap_active;
+static void *xml_heap_malloc(size_t size){
+    xml_heap_budget *b=xml_heap_active;
+    if(!b)return NULL;
+    if(!size)size=1;
+    if(size>VR_XML_STREAM_HEAP_MAX-sizeof(xml_heap_header)||
+       sizeof(xml_heap_header)+size>VR_XML_STREAM_HEAP_MAX-b->used){b->exceeded=true;return NULL;}
+    size_t n=sizeof(xml_heap_header)+size;
+    xml_heap_header *h=malloc(n);if(!h)return NULL;
+    h->h.bytes=n;h->h.budget=b;b->used+=n;return h+1;
+}
+static void xml_heap_free(void *ptr){
+    if(ptr){xml_heap_header *h=(xml_heap_header*)ptr-1;h->h.budget->used-=h->h.bytes;free(h);}
+}
+static void *xml_heap_realloc(void *ptr,size_t size){
+    if(!ptr)return xml_heap_malloc(size);
+    if(!size)size=1;
+    xml_heap_header *h=(xml_heap_header*)ptr-1;
+    xml_heap_budget *b=h->h.budget;size_t old=h->h.bytes;
+    if(size>VR_XML_STREAM_HEAP_MAX-sizeof(xml_heap_header)||
+       sizeof(xml_heap_header)+size>VR_XML_STREAM_HEAP_MAX-(b->used-old)){b->exceeded=true;return NULL;}
+    size_t n=sizeof(xml_heap_header)+size;
+    h=realloc(h,n);if(!h)return NULL;
+    h->h.bytes=n;h->h.budget=b;b->used=b->used-old+n;return h+1;
+}
+typedef struct {
+    xml_state x; /* first member: existing comment/PI/DTD handlers */
+    size_t depth;bool tmx;
+    char *scratch;
+} xml_fd_state;
+static bool xml_fd_check(xml_fd_state *s){
+    if(s->x.failed)return false;
+    if(stream_cancelled(s->x.cancelled,s->x.p->error)){
+        xml_abort(&s->x,"dictionary parsing worker interrupted",VR_ERROR_UNAVAILABLE);return false;
+    }
+    return true;
+}
+static void XMLCALL xml_fd_start(void *ctx,const XML_Char *name,const XML_Char **attrs){
+    xml_fd_state *s=ctx;if(!xml_fd_check(s))return;
+    if(s->depth>=VR_XML_DEPTH_MAX){xml_abort(&s->x,"dictionary XML exceeds depth or event budget",VR_ERROR_UNAVAILABLE);return;}
+    ++s->depth;
+    if(s->x.depth||xml_type(name)==(s->tmx?XML_CONCEPT_TMX:XML_CONCEPT_TBX))xml_start(&s->x,name,attrs);
+}
+static void XMLCALL xml_fd_end(void *ctx,const XML_Char *name){
+    xml_fd_state *s=ctx;if(!xml_fd_check(s))return;
+    if(s->depth)--s->depth;
+    if(!s->x.depth)return;
+    xml_end(&s->x,name);
+    if(s->x.depth)return;
+    /* At outer concept close, process all matching nested concepts preorder. */
+    for(size_t i=0;i<s->x.count;++i){
+        if(!xml_fd_check(s))return;
+        if(s->x.events[i].kind==(s->tmx?XML_CONCEPT_TMX:XML_CONCEPT_TBX)&&
+           !xml_concept(&s->x,i,s->tmx,s->scratch)){
+            s->x.failed=true;(void)XML_StopParser(s->x.reader,XML_FALSE);return;
+        }
+    }
+    s->x.count=0;s->x.used=0;s->x.work=0;s->x.merge=false;
+}
+static void XMLCALL xml_fd_characters(void *ctx,const XML_Char *chars,int length){
+    xml_fd_state *s=ctx;if(xml_fd_check(s)&&s->x.depth)xml_characters(&s->x,chars,length);
+}
+
+bool vr_dictionary_import_stream_xml_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
+                         const char *domain,vr_dictionary_draft_visitor visitor,void *context,
+                         const atomic_bool *cancelled,uint64_t *emitted,vr_error *error){
+    vr_error_clear(error);if(emitted)*emitted=0;
+    if(fd<0||!format||!source_lang||!target_lang||!domain||!visitor||!emitted){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid dictionary stream arguments");return false;
+    }
+    bool tmx=strcmp(format,"tmx")==0;
+    if(!tmx&&strcmp(format,"tbx")!=0){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"unsupported dictionary streaming format");return false;
+    }
+    parser p={.source=literal(source_lang),.target=literal(target_lang),.domain=literal(domain),.error=error};
+    struct stat before;
+    if(!stream_ready(&p,fd,&before,cancelled))return false;
+    if((uint64_t)before.st_size>VR_DICTIONARY_STREAM_XML_MAX){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"XML dictionary exceeds 64 MiB safe parsing limit");return false;
+    }
+    UErrorCode e=U_ZERO_ERROR;p.cm=ucasemap_open("",0,&e);
+    xml_fd_state s={.x={.p=&p,.capacity=VR_XML_STREAM_TEXT_MAX,.visitor=visitor,.context=context,
+                        .cancelled=cancelled,.emitted=emitted},.tmx=tmx};
+    s.x.events=calloc(VR_XML_EVENTS_MAX,sizeof(*s.x.events));
+    s.x.data=malloc(VR_XML_STREAM_TEXT_MAX);
+    s.scratch=malloc(VR_XML_STREAM_TEXT_MAX+VR_XML_EVENTS_MAX);
+    unsigned char *chunk=malloc(CSV_CHUNK+3U);
+    xml_heap_budget budget={0},*previous=xml_heap_active;
+    xml_heap_active=&budget;
+    static const XML_Memory_Handling_Suite mem={xml_heap_malloc,xml_heap_realloc,xml_heap_free};
+    s.x.reader=XML_ParserCreate_MM("UTF-8",&mem,"\x1f");
+    bool okay=false;off_t offset=0;size_t carry=0;
+    if(!p.cm||U_FAILURE(e)||!s.x.events||!s.x.data||!s.scratch||!chunk||!s.x.reader)goto done;
+    XML_SetUserData(s.x.reader,&s);
+    XML_SetElementHandler(s.x.reader,xml_fd_start,xml_fd_end);
+    XML_SetCharacterDataHandler(s.x.reader,xml_fd_characters);
+    XML_SetCommentHandler(s.x.reader,xml_comment);
+    XML_SetProcessingInstructionHandler(s.x.reader,xml_pi);
+    XML_SetStartDoctypeDeclHandler(s.x.reader,xml_doctype);
+    XML_SetExternalEntityRefHandler(s.x.reader,xml_external);
+    if(!XML_SetParamEntityParsing(s.x.reader,XML_PARAM_ENTITY_PARSING_NEVER))goto done;
+    while(offset<before.st_size){
+        if(stream_cancelled(cancelled,error))goto done;
+        off_t remaining=before.st_size-offset;
+        size_t want=remaining<(off_t)CSV_CHUNK?(size_t)remaining:CSV_CHUNK;
+        ssize_t got=pread(fd,chunk+carry,want,offset);
+        if(got<0&&errno==EINTR)continue;
+        if(got<=0){vr_error_set(error,VR_ERROR_UNAVAILABLE,"dictionary archive changed or read failed");goto done;}
+        offset+=(off_t)got;
+        size_t full=carry+(size_t)got;
+        int32_t valid=(int32_t)full;
+        if(offset<before.st_size){U8_TRUNCATE_IF_INCOMPLETE(chunk,0,valid);}
+        if(!utf8((piece){(const char*)chunk,(size_t)valid})){
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary XML is not valid UTF-8");goto done;
+        }
+        if(XML_Parse(s.x.reader,(const char*)chunk,valid,XML_FALSE)!=XML_STATUS_OK)goto parse_fail;
+        carry=full-(size_t)valid;
+        if(carry)memmove(chunk,chunk+valid,carry);
+    }
+    if(carry){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"dictionary XML is not valid UTF-8");goto done;}
+    if(XML_Parse(s.x.reader,"",0,XML_TRUE)!=XML_STATUS_OK)goto parse_fail;
+    okay=stream_finish(fd,&before,cancelled,error);goto done;
+parse_fail:
+    if(!s.x.failed){
+        vr_error_set(error,budget.exceeded?VR_ERROR_UNAVAILABLE:VR_ERROR_INVALID_ARGUMENT,
+                     budget.exceeded?"dictionary XML exceeds parser heap budget":"malformed dictionary XML");
+    }
+done:
+    if(s.x.reader)XML_ParserFree(s.x.reader);
+    xml_heap_active=previous;
+    yyjson_mut_doc_free(p.doc);if(p.cm)ucasemap_close(p.cm);
+    free(s.x.events);free(s.x.data);free(s.scratch);free(chunk);
+    if(!okay&&error&&error->code==VR_ERROR_NONE)
+        vr_error_set(error,budget.exceeded?VR_ERROR_UNAVAILABLE:VR_ERROR_OUT_OF_MEMORY,
+                     budget.exceeded?"dictionary XML exceeds parser heap budget":"dictionary XML streaming allocation failed");
     return okay;
 }
 

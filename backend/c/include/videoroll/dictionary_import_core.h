@@ -50,6 +50,13 @@ bool vr_dictionary_import_stream_lines_fd(int fd,const char *format,const char *
 bool vr_dictionary_import_stream_delimited_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
                          const char *domain,vr_dictionary_draft_visitor visitor,void *context,
                          const atomic_bool *cancelled,uint64_t *emitted,vr_error *error);
+/* Dormant XML regular-fd stream; original 64MiB file cap, bounded
+ * outer concept (4MiB text/65536 events), DTD forbidden, per-row visitor.
+ * A late error may follow emitted rows: discard/rollback on false. */
+#define VR_DICTIONARY_STREAM_XML_MAX (64ULL*1024ULL*1024ULL)
+bool vr_dictionary_import_stream_xml_fd(int fd,const char *format,const char *source_lang,const char *target_lang,
+                         const char *domain,vr_dictionary_draft_visitor visitor,void *context,
+                         const atomic_bool *cancelled,uint64_t *emitted,vr_error *error);
 /* Dormant transaction receiver for the eight streaming formats. Caller
  * owns durable archive fd/path and trusted receipt SHA256+size from receive;
  * verifies fd identity/hash, does not open/delete any path. One transaction,
