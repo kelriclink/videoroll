@@ -112,6 +112,9 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### Native SAU 后续纯校验与风险分段
+- 原 check/login/publish 及 worker 事务/锁/启动/中断/重复提交契约和对应隔离测试分段见 [SAU_POLICY_PLAN.md](SAU_POLICY_PLAN.md)。本批仅 test-only 名称与 login config 纯校验，原 Rust `name`/`LoginConfig::from_env` 函数原样抽取微型 Rust oracle，113 个 C/Rust 精确向量通过；没有应用、真实环境、凭据、数据库、浏览器或网络调用，未链接 live server。保持尚未实现的 mutation routes/flags 不变；raw URI canonicalization 和 worker no-replay 等 cutover gate 仍阻塞。
+
 ### Native SAU 独立登录会话状态只读
 
 - 复读 `rust/src/bin/videoroll-sau.rs`、`sau_account_native_v1.rs::router/authentication/SauState`、`sau_login_native_v1.rs::get/dto`、`error.rs`、operation_inbox schema/active unique index、`sau_login_native_v1_isolated.py`、`sau_login_realtime_isolated.py` 和 `contract_parity_64.py`。GET 不依赖 login enable 开关，固定按 UUID + rust-sau-login engine 查 durable state；原 Start/Cancel/worker 并未迁移。前端经 orchestrator proxy，不直接访问 standalone sidecar。

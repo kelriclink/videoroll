@@ -1,0 +1,53 @@
+# Standalone native SAU: remaining migration gates
+Scope is the original Rust standalone service, separate from orchestrator SAU
+proxy routes and the legacy Python API count. Only health, account listing and
+login session GET are implemented in this C worktree. No account/session
+mutation, browser process, credential access/decryption, external requests,
+or live flags are enabled by this change.
+
+## Source/behaviour and isolated acceptance map
+
+| Original Rust path | Required behaviour before C activation | Required synthetic acceptance |
+|---|---|---|
+| `sau_account_native_v1.rs::disable_account/account_busy` | HMAC before UUID extraction; account row lock; reject other-platform/missing (404); lock protects concurrent submit, reject current check/publish/login (409); clear active/secret/state/message only, retain historical check/rotation timestamps and receipt | Port original `sau_account_native_v1_isolated.py` to random local PG; active/busy/missing/invalid IDs, concurrent disable idempotency, publication lock conflict, retained history; raw-path mutation admission required first |
+| `sau_check_native_v1.rs::import_account/recheck/pending/enqueue/response` | Multipart limits; enabled gate; allowlist; exactly name/file, reject duplicate/unexpected/missing; name trim+ASCII validation; UTF-8 JSON <=1 MiB object, cookies array, origins array/default; name advisory lock then account row lock; avoid racing live login; queue operation without credentials; same queued import reuses pending ID, supersede old pending and rotate only if needed; recheck inactive/foreign/missing/busy refusal | Port `sau_check_native_v1_isolated.py`; dummy state only, exact rejection precedence, queued dedupe and concurrent import, snapshot before/after; no actual credential decryption or browser. Only after admission seam and mock runtime reviewed |
+| `sau_check_native_v1.rs::Runtime::from_env/claim/recover/materialize/execute/finish/run` | Canonical cwd==cookie directory, exclusive 0600 nofollow lock, 1..600s deadline default120; account then operation lifecycle lock, processing lease, exclusive stale-cookie refusal; operation payload contains account ID only; crash expiry is error, explicit retry only; no automatic browser replay; file cleanup and process lifetime fenced | Private temp directory and entirely synthetic CLI with no network/browser; test independently disabled runtime, stale file/link, secret-free public/log/operation output, claim races, timeout process group, stale finish/recovery, cleanup; root must authorize before any process-runtime implementation |
+| `sau_login_native_v1.rs::start/cancel/lock_name/ensure_not_logging_in` | Enabled start gate; normalize platform/name; global active session advisory lock+partial unique constraint; per-name lock and existing account snapshot, reject checking/queued/publishing conflict; pending cancel completed, processing canceling, terminal no change; exact DTO | Port `sau_login_native_v1_isolated.py` pending/start/cancel race, one open session, rotated account ownership, cancellation before claim, terminal/idempotent, no runtime calls; raw URI acceptance first |
+| `sau_login_native_v1.rs::LoginConfig::from_env/claim/execute/finish/recover/tick` | Login requires checker; default900s, finite 1..3600, display and browser URL constraints; synthetic runtime only, stale cookie refusal, bounded cancellation, original snapshot CAS, enqueue checker only on valid completion, no interrupted replay | Pure validators now verified; remaining process stages need mock private network namespace and filesystem with no real account; test original stale/cancel/success/conflict/crash cases, no fixture secrets in DTO or operation; verify login real-time event via `sau_login_realtime_isolated.py` separately |
+| `sau_publish_native_v1.rs::publish/normalize_meta/validate_ref/enqueue/read_receipt` | Runtime/outbox enabled gates; route/body/platform, IDs, own-task video/cover references, meta/platform options limits, force retry forbidden; native task owner+license check; account validity/lock and global login fence; batch membership/mixed ownership, old receipts reused, conditional copy/rebind, never duplicate ambiguous submission; atomic job/outbox/task transition | Port `sau_publish_native_v1_isolated.py` and `contract_sau_v8.py` using synthetic licensed task/asset/batch only; exact errors, duplicate concurrent requests preserve one job/outbox, compare prior receipt, rollback on enqueue failure; no actual publish or outbox dispatcher |
+| `sau_worker_native_v1.rs::PublishConfig::from_env/claim/args/mark_started/execute/finalize/finish/recover` | Explicit shared storage root; 1..14400s deadline default3600; native excludes legacy outbox status; task + job + operation + event ownership/lease fence, verify media and credential generation before start; durable start marker before launch; never replay after possibly started; timeout/interruption unknown, reconcile external IDs without fabricated receipt | Port `sau_worker_native_v1_isolated.py` using isolated PG, synthetic process and no browser/network, fixed media fixture, lease/start/rotation/cancel/failure races, process group reaping; preservation of uncertain evidence, after-ack gap fenced, no duplicate external call |
+
+The original `SauState::new` and `start_native_checker` couple checks, login,
+publish and legacy outbox startup. C currently rejects exact true for those
+flags because the respective runtime is not complete. Do not relax any flag
+until that runtime's acceptance gates pass. Original `/accounts/{account_id}`
+POST and `/login-sessions/{session_id}` POST interpret the dynamic segment as a
+platform name, whereas DELETE/GET use UUIDs. Method-specific extraction matters.
+Original tests containing fixed test URLs/ports are source references, not
+safe direct runners: adapt to disposable DB, random local ports and mocked
+runtime before execution. All mutations also require resolution of the known
+libwebsockets pre-callback slash/dot normalization issue; a decoded identifier
+must not reach a different action than the original raw Rust route would.
+
+## Dormant deterministic policies
+
+`sau_config_policy.c` implements only name and login configuration validation.
+It takes values, not process environment; no IO except allocations, no DB,
+no browser or secret handling. Rust name trim is Unicode White_Space followed
+by 1..64 bytes of ASCII alnum/._- with leading alnum. Login timeout invalid
+syntax falls back to 900; valid nonfinite/outside 1..3600 rejects; display
+nonempty and no Cc characters; browser URL must start /social-login/, contain
+no backslash or Cc. This mirrors the original lexical validation; it is NOT a
+safe URL navigation authorization mechanism. E.g. /social-login/../x is
+accepted by the original pure validator but this helper never navigates.
+Caller must supply valid UTF-8 C text for config. Rust env invalid-Unicode
+fallback, Duration nanosecond conversion and process/runtime constraints remain
+separate integration requirements. The name function accepts an explicit byte
+length and validates ASCII after Unicode trim.
+
+`sau_config_policy_differential.py` compiles the exact original Rust name and
+LoginConfig function excerpts with a minimal standalone test shim (no app,
+DB, browser), then compares all C and Rust outputs on synthetic vectors.
+The C policy is linked only to `vr_sau_config_policy_test`; no active handler
+uses it and no route count changes. No credential storage-state parsing,
+decryption or account operations are implemented in this stage.

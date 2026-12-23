@@ -218,6 +218,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Standalone SAU input policy: test-only, never linked into live server.
+    add_executable(vr_sau_config_policy_test tests/sau_config_policy.c src/services/sau_config_policy.c)
+    target_include_directories(vr_sau_config_policy_test PRIVATE include)
+    target_link_libraries(vr_sau_config_policy_test PRIVATE PkgConfig::ICU_UC m)
+    target_compile_options(vr_sau_config_policy_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     add_executable(vr_download_progress_test tests/download_progress.c)
     target_link_libraries(vr_download_progress_test PRIVATE vr_services)
     target_compile_options(vr_download_progress_test PRIVATE
