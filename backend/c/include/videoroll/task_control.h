@@ -15,4 +15,8 @@ int vr_task_control_bulk(vr_db_pool *database, bool stop,
                          size_t *matched_count, size_t *changed_count,
                          vr_error *error);
 
+/* Workflow-specific native dubbing pause/cancel. Risky sibling publish is deferred safely. */
+int vr_dubbing_job_control(vr_db_pool *database,const char *task_id,
+                            const char *job_id,const char *action,vr_error *error);
+
 #endif

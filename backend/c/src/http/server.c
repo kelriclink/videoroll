@@ -5043,6 +5043,63 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
     }
     if (strcmp(session->method,"POST")==0 &&
+        strcmp(route->handler,"control")==0 &&
+        strcmp(route->service,"orchestrator_api")==0 &&
+        strstr(path,"/dubbing_jobs/")!=NULL) {
+        static const char prefix[]="/tasks/",middle[]="/dubbing_jobs/",key[]="action";
+        char task_id[37],job_id[37],reason[128],detail[VR_HTTP_PATH_CAPACITY+256U];
+        const char *task=path+sizeof(prefix)-1U,*split=strstr(task,middle);
+        if (strncmp(path,prefix,sizeof(prefix)-1U) || !split)
+            return queue_response(wsi,session,400U,"{\"detail\":\"invalid UUID\"}");
+        const char *job=split+sizeof(middle)-1U,*end=strchr(job,'/');
+        if (!end || strcmp(end,"/control"))
+            return queue_response(wsi,session,400U,"{\"detail\":\"invalid UUID\"}");
+        const char *field=NULL,*bad=NULL;size_t width=0U;
+        if (!read_task_uuid(task,(size_t)(split-task),task_id,reason)) {
+            field="id";bad=task;width=(size_t)(split-task);
+        } else if (!read_task_uuid(job,(size_t)(end-job),job_id,reason)) {
+            field="job_id";bad=job;width=(size_t)(end-job);
+        }
+        if (field) {
+            (void)snprintf(detail,sizeof(detail),"Invalid URL: Cannot parse `%s` with value `%.*s`: UUID parsing failed: %s",field,(int)width,bad,reason);
+            return queue_response_with_type(wsi,session,400U,detail,"text/plain; charset=utf-8",NULL,NULL);
+        }
+        char action[VR_HTTP_HEADER_CAPACITY]={0},fragment[VR_HTTP_HEADER_CAPACITY];
+        unsigned count=0U;
+        for (int i=0;;++i) {
+            const int n=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_URI_ARGS,i);
+            if (n<0) {
+                if (lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_URI_ARGS,i)>0)
+                    return queue_response_with_type(wsi,session,400U,"Failed to deserialize query string","text/plain; charset=utf-8",NULL,NULL);
+                break;
+            }
+            const size_t k=sizeof(key)-1U;
+            if ((size_t)n>=k && !memcmp(fragment,key,k) && ((size_t)n==k || fragment[k]=='=')) {
+                if (++count>1U)
+                    return queue_response_with_type(wsi,session,400U,
+                        "Failed to deserialize query string: duplicate field `action`","text/plain; charset=utf-8",NULL,NULL);
+                size_t length=(size_t)n==k?0U:(size_t)n-k-1U;
+                const char *raw=fragment+((size_t)n==k?k:k+1U);
+                if (memchr(raw,'\0',length)) strcpy(action,"invalid");
+                else {memcpy(action,raw,length);action[length]='\0';}
+            }
+        }
+        if (!count)
+            return queue_response_with_type(wsi,session,400U,
+                "Failed to deserialize query string: missing field `action`","text/plain; charset=utf-8",NULL,NULL);
+        vr_error error;
+        int status=vr_dubbing_job_control(context->database,task_id,job_id,action,&error);
+        if (status==200) {
+            (void)snprintf(detail,sizeof(detail),"{\"job_id\":\"%s\",\"status\":\"%s\"}",job_id,
+                           !strcmp(action,"pause")?"paused":"canceled");
+            return queue_response(wsi,session,200U,detail);
+        }
+        (void)snprintf(detail,sizeof(detail),"%s%s",
+            status==400?"invalid input: ":status==404?"resource not found: ":status==409?"conflict: ":"",
+            status>=500?"internal server error":error.message);
+        return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
+    }
+    if (strcmp(session->method,"POST")==0 &&
         strcmp(route->handler,"auto_dubbing")==0 &&
         strcmp(route->service,"orchestrator_api")==0) {
         char task_id[37],invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];

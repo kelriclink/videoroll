@@ -610,6 +610,132 @@ rollback:
     return error_status(error);
 }
 
+/* Native dubbing control targets the exact workflow selected by the
+ * original job visibility query. Do not substitute task-wide legacy stop
+ * (which writes stopped_status and checks additional historical ledgers).
+ * Cancel with an irreversible sibling publish requires the full native
+ * receipt/batch reconciler; this scoped adapter refuses without mutation. */
+int vr_dubbing_job_control(vr_db_pool *database,const char *task_id,
+                            const char *job_id,const char *action,vr_error *error) {
+    static const char cancel_render_sql[]=
+        "UPDATE render_executions e SET state='canceled',"
+        " lease_until=CASE WHEN e.lease_until>now() THEN e.lease_until ELSE NULL END,"
+        " error_message='workflow canceled',finished_at=now(),updated_at=now()"
+        " FROM operation_inbox j,pipeline_runs w,tasks t"
+        " WHERE e.runtime_engine='rust-v2' AND e.workflow_id=$1::uuid"
+        " AND e.state IN ('queued','running','uploading','paused')"
+        " AND j.id=e.job_id AND j.runtime_engine='rust-v2'"
+        " AND j.stage IN ('render','dubbing') AND j.status='awaiting'"
+        " AND j.task_id=e.task_id AND j.workflow_id=e.workflow_id"
+        " AND j.external_ticket=e.id::text"
+        " AND w.id=e.workflow_id AND w.engine='rust-v2' AND w.task_id=e.task_id"
+        " AND t.id=e.task_id AND t.runtime_owner='rust'";
+    vr_db_result *row=NULL;
+    vr_db_transaction *tx=NULL;
+    char flow[37],flow_task[37];
+    const char *state,*stage,*flow_state;
+    bool pause=false,blocked=false;
+    int status=500;
+    if (!database || !task_id || !job_id || !action || !error) return 500;
+    vr_error_clear(error);
+    if (!vr_db_query_params(database,
+        "SELECT id FROM tasks t WHERE id=$1::uuid"
+        " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    pause=!strcmp(action,"pause");
+    if (!pause && strcmp(action,"cancel")) {
+        status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"YouDub control action must be pause or cancel");goto done;
+    }
+    if (!vr_db_query_params(database,
+        "SELECT j.state,w.id::text,w.current_stage,w.state FROM vr2_jobs j JOIN vr2_workflows w ON j.workflow_id=w.id"
+        " WHERE j.id=$1::uuid AND j.task_id=$2::uuid AND j.stage='dubbing'",
+        2,(const char *const[]){job_id,task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 dubbing job missing");goto done;
+    }
+    state=vr_db_result_value(row,0U,0U,NULL);
+    stage=vr_db_result_value(row,0U,2U,NULL);
+    flow_state=vr_db_result_value(row,0U,3U,NULL);
+    if (!state || !stage || !flow_state || !value_copy(row,0U,1U,flow,sizeof(flow))) goto done;
+    if (strcmp(stage,"dubbing") || strcmp(flow_state,"running") ||
+        (strcmp(state,"pending") && strcmp(state,"running") && strcmp(state,"awaiting"))) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"YouDub stage is not currently controllable");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    /* Match Scheduler pause/cancel: peek actual flow owner, Task lock,
+     * native-batch parent fence, then workflow row lock/state recheck. */
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,"SELECT task_id::text FROM vr2_workflows WHERE id=$1::uuid",
+        1,(const char *const[]){flow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"workflow not found");goto done;
+    }
+    if (!value_copy(row,0U,0U,flow_task,sizeof(flow_task))) goto done;
+    vr_db_result_free(row);row=NULL;
+    if (!lock_task(tx,flow_task,error)) goto done;
+    if (!query_one(tx,
+        "SELECT EXISTS(SELECT 1 FROM vr2_jobs WHERE workflow_id=$1::uuid"
+        " AND external_ticket LIKE 'native-batch:%' AND state IN ('awaiting','unknown'))",
+        1,(const char *const[]){flow},&row,error) || !read_boolean(row,&blocked)) goto done;
+    if (blocked) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"native batch publication already admitted; verify individual target receipts");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!query_one(tx,"SELECT state FROM vr2_workflows WHERE id=$1::uuid FOR UPDATE",
+                   1,(const char *const[]){flow},&row,error)) goto done;
+    state=vr_db_result_value(row,0U,0U,NULL);
+    if (!state) goto done;
+    if (strcmp(state,"running") && strcmp(state,"paused")) {
+        status=409;
+        vr_error_set(error,VR_ERROR_CONFLICT,pause?"cannot pause workflow in state %s":"cannot cancel %s workflow",state);
+        goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!pause) {
+        if (!vr_db_transaction_query(tx,
+            "SELECT id FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='publish'"
+            " AND state IN ('running','awaiting') FOR UPDATE",
+            1,(const char *const[]){flow},&row,error)) goto done;
+        if (vr_db_result_rows(row)) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,
+                "external publication outcome requires reconciliation before dubbing cancellation");goto done;
+        }
+        vr_db_result_free(row);row=NULL;
+    }
+    if (!command(tx,render_jobs_lock_sql,1,(const char *const[]){flow},error) ||
+        !command(tx,pause?pause_render_executions_sql:cancel_render_sql,1,(const char *const[]){flow},error)) goto done;
+    if (pause) {
+        if (!command(tx,queue_subtitle_jobs_sql,1,(const char *const[]){flow},error) ||
+            !command(tx,pause_workflow_sql,1,(const char *const[]){flow},error)) goto done;
+    } else {
+        if (!command(tx,"UPDATE subtitle_jobs s SET status='failed',error_message='workflow canceled',lease_owner=NULL,"
+            " lease_until=NULL,updated_at=now() FROM vr2_jobs j WHERE j.workflow_id=$1::uuid AND j.stage='subtitle'"
+            " AND s.id=j.id AND s.operation_key=j.operation_key AND s.status::text IN ('queued','running')",
+            1,(const char *const[]){flow},error) ||
+            !command(tx,"UPDATE vr2_jobs SET state='canceled',lease_token=NULL,lease_until=NULL,updated_at=now()"
+            " WHERE workflow_id=$1::uuid AND state IN ('pending','running','awaiting')",
+            1,(const char *const[]){flow},error) ||
+            !command(tx,"UPDATE tasks SET status='canceled'::task_status,stopped_status=NULL,updated_at=now()"
+            " WHERE id=$1::uuid AND status<>'published'::task_status",
+            1,(const char *const[]){flow_task},error) ||
+            !command(tx,"UPDATE vr2_workflows SET state='canceled',updated_at=now() WHERE id=$1::uuid",
+            1,(const char *const[]){flow},error)) goto done;
+    }
+    if (!command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES(gen_random_uuid(),$1::uuid,NULL,$2,'{}'::jsonb)",
+        2,(const char *const[]){flow,pause?"workflow.paused":"workflow.canceled"},error)) goto done;
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;status=200;
+done:
+    vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    return status;
+}
+
 int vr_task_control_bulk(vr_db_pool *database, bool stop,
                          size_t *matched_count, size_t *changed_count,
                          vr_error *error) {
