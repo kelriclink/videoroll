@@ -18,6 +18,8 @@ void vr_json_document_free(vr_json_document *document);
 bool vr_json_root_is_object(const vr_json_document *document);
 bool vr_json_object_has(const vr_json_document *document, const char *key);
 bool vr_json_object_is_null(const vr_json_document *document, const char *key);
+/* Count exact keys in an immutable object, including repeated decoded keys. */
+size_t vr_json_object_key_count(const vr_json_document *document, const char *key);
 bool vr_json_object_has_only_field(const vr_json_document *document,
                                    const char *allowed_key);
 bool vr_json_object_has_only_keys(const vr_json_document *document,

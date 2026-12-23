@@ -13,16 +13,22 @@
 | `orchestrator_api` | 132 | 85 | 6 | 41 |
 | `subtitle_service` | 55 | 10 | 1 | 44 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
-| `bilibili_publisher` | 10 | 3 | 0 | 7 |
+| `bilibili_publisher` | 10 | 5 | 0 | 5 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **107** | **7** | **103** |
+| **合计** | **217** | **109** | **7** | **101** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：B 站认证请求边界审查修复
+
+- 实际 Rust/C 原始请求对照确认 Rust `Json<AuthUpdate>` 拒绝重复已知字段（含 null、Unicode escape 后同名），忽略重复未知字段；接受长度 3 的位置数组；不完整/额外数据分别按原提取器状态处理。C 增加线性 key 计数，避免重复 credential 导致错误变更以及 O(n²) 扫描；验证全部类型及请求边界后才开始数据库事务。
+- 原 Rust JSON 媒体类型检查：缺少/非 application/json 或 +json 返回 415，损坏 JSON 返回 400，类型/重复字段 422；C 在 auth 设置入口补齐，拒绝无效 MIME 参数；保留显式空 charset（实际 Rust 接受）、兼容 UTF-8 charset/quoted charset。错误体仍使用不回显凭证的 C JSON 安全消息，未声称文本/媒体类型全等。
+- `bilibili_auth_differential.py::raw_cases` 在原 Rust/C 实际双服务、随机隔离 PG18 上验证请求状态、成功 flags 与 database value/version，以及拒绝操作无 DB 修改和无明文回显；API 与 HMAC standalone 两入口均通过。
 
 ### 本次迁移记录：停用配音 confirm/rerun
 
@@ -41,6 +47,12 @@
 ### 本次迁移记录：字幕词典只读管理
 - 编码前对照 Rust `subtitle_dictionary_v1.rs::{Source,Entry,Entry::value,source_value,sources,entries,presets,router}`、原 bootstrap SQL 的 `translation_dictionary_sources/entries`、`legacy_contracts.rs::service_router`、`legacy_service_v1.rs::{Boundary,guard}`、`parity.rs::V1_ADAPTERS`、原 `python_rust_subtitle_render_diff.py` dictionary fixture、`contract_orchestrator_v6.py` gateway 及 `src/web/src/pages/DictionaryPage.tsx` 的请求。GET 不触发写权限 gate、不更新使用量，复用原参数绑定查询、优先级/更新时间、source_id、语言、enabled、domain、关键词、limit/offset，保留 arbitrary JSON metadata/tags/aliases/examples 及翻译字符串原值；剔除 Unicode 空白和非字符串翻译，与 Rust 相同。
 - C 新增 `subtitle_dictionary.c`，在 public API auth 及原 standalone HMAC guard 后同一 handler 分派三条 GET：sources、entries、import-presets。隔离 PG18 全 schema，真实 Rust/C 各启动随机本机 API/standalone，23 种正常请求两种入口均同响应（时间格式按同一 instant 比较）、四种非法查询状态码、无认证/错误 HMAC、查询前后 entries 行完全一致；Debug 构建通过。未迁移写入、导入、lookup、promote；保留 inventory_only，尚未精确匹配 Axum query error 的 text/plain，未覆盖全部重复/超长 query 与 UUID 非 canonical 形式。
+
+### 本次迁移记录：B 站认证设置 GET/PUT
+
+- 对照 `rust/src/bilibili_account_v1.rs::{stored,secret,cookie_parts,normalize_cookie,auth_view,safe_secret,update_record,get_auth,put_auth,router}`、`providers.rs::decode_secret`、`secret_compat.rs::decode`、原 app_settings schema/统一设置迁移、`legacy_service_v1.rs::{Boundary,guard,router}`、`error.rs`、`rust/tests/bilibili_account_v1_isolated.py` 和 `SettingsPublishPage.tsx` Cookie 保存/清除/只显示 flags 的入口。保留 no-op update 也增长 version、保留旧字段/非 object 重置、Cookie 重复字段最后值、空 Cookie 清除三个字段、单字段单独更新、已有 dbplain/Fernet 兼容及解密失败拒绝写入。
+- C `bilibili_auth.c` 仅返回三个 boolean flags，重用已认证的 `vr_secret_compat_decode`、原 advisory lock 与 SQL 原子更新，不接入真实平台账号验证、网络或投稿。
+- 实际双运行时隔离 PG18 `bilibili_auth_differential.py` PASS 两入口：无凭证/错误 HMAC、默认/更新/回滚、Cookie CRLF 清理、重复 token、fallback、清除、非 object、无效控制字符/超长/类型、明文/dbplain/Fernet （合成随机密钥及错误密钥）及原始值/version 比较。422 响应文本/媒体类型仍未精确对齐；route status implemented、inventory_only。并补齐模板设置 validation precedence 与 U+0000 key fail-closed，原模板差分重跑两入口均通过。
 
 ### 本次迁移记录：B 站投稿模板设置 GET/PUT
 

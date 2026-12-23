@@ -147,6 +147,19 @@ bool vr_json_object_has_only_field(const vr_json_document *document,
     }
 }
 
+size_t vr_json_object_key_count(const vr_json_document *document,const char *key) {
+    if(document==NULL||document->mutable_document!=NULL||key==NULL)return 0U;
+    const yyjson_val *root=yyjson_doc_get_root(document->document);
+    yyjson_obj_iter iter;yyjson_val *item;
+    if(!yyjson_is_obj(root)||!yyjson_obj_iter_init(root,&iter))return 0U;
+    size_t length=strlen(key),matches=0U;
+    while((item=yyjson_obj_iter_next(&iter))!=NULL){
+        const char *name=yyjson_get_str(item);
+        if(name&&yyjson_get_len(item)==length&&!memcmp(name,key,length))matches++;
+    }
+    return matches;
+}
+
 bool vr_json_object_has_only_keys(const vr_json_document *document,
                                   const char *const allowed_keys[],
                                   size_t allowed_key_count) {

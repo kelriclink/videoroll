@@ -17,6 +17,7 @@
 #include "videoroll/settings_write.h"
 #include "videoroll/publish_platforms.h"
 #include "videoroll/bilibili_settings.h"
+#include "videoroll/bilibili_auth.h"
 #include "videoroll/publish_meta.h"
 #include "videoroll/publish_draft.h"
 #include "videoroll/publish_review.h"
@@ -1118,13 +1119,69 @@ static int publish_platform_settings(struct lws *wsi, vr_http_session *session,
     return result;
 }
 
+/* The Rust Json<AuthUpdate> extractor admits application/json and
+ * application subtypes with +json suffix. Reject absent/non-JSON MIME. */
+static bool bili_mime_token(unsigned char c) {
+    return c&&((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
+           strchr("!#$%&'*+-.^_`|~",(int)c));
+}
+static const char *bili_mime_ws(const char *p) {
+    while(*p==' '||*p=='\t')p++;
+    return p;
+}
+static bool bilibili_auth_json_content_type(struct lws *wsi) {
+    char content_type[VR_HTTP_HEADER_CAPACITY];
+    if(!copy_header(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,content_type))return false;
+    const char *start=bili_mime_ws(content_type);
+    const char *semicolon=strchr(start,';');
+    const char *end=semicolon?semicolon:start+strlen(start);
+    while(end>start&&(end[-1]==' '||end[-1]=='\t'))end--;
+    if((size_t)(end-start)<=12U||strncasecmp(start,"application/",12U))return false;
+    start+=12U;size_t n=(size_t)(end-start);
+    for(size_t i=0;i<n;i++)if(!bili_mime_token((unsigned char)start[i]))return false;
+    if(!((n==4U&&!strncasecmp(start,"json",4U))||
+         (n>5U&&!strncasecmp(end-5,"+json",5U))))return false;
+    /* Reject malformed parameters rather than accepting just a MIME prefix. */
+    if(semicolon){
+        const char *p=semicolon;
+        while(*p){
+            if(*p++!=';')return false;
+            p=bili_mime_ws(p);
+            const char *key=p;
+            while(bili_mime_token((unsigned char)*p))p++;
+            if(key==p)return false;
+            p=bili_mime_ws(p);
+            if(*p++!='=')return false;
+            p=bili_mime_ws(p);
+            if(*p=='"'){
+                ++p;
+                while(*p&&*p!='"'){
+                    if(*p=='\\'){if(!p[1])return false;++p;}
+                    if((unsigned char)*p<32U&&*p!='\t')return false;
+                    ++p;
+                }
+                if(*p++!='"')return false;
+            }else{
+                /* mime::Mime accepts an explicitly empty unquoted value. */
+                while(bili_mime_token((unsigned char)*p))p++;
+            }
+            p=bili_mime_ws(p);
+        }
+    }
+    return true;
+}
+
 static int bilibili_settings_handler(struct lws *wsi, vr_http_session *session,
-                                     const vr_http_context *context) {
+                                     const vr_http_context *context, const char *path) {
     char *payload=NULL;
     char error_body[384];
     vr_error error;
     const bool write=strcmp(session->method,"PUT")==0;
-    int status=vr_bilibili_settings(context->database,
+    if(write&&strcmp(path,"/bilibili/auth/settings")==0&&!bilibili_auth_json_content_type(wsi))
+        return queue_response(wsi,session,415U,"{\"detail\":\"Expected request with \\u0060Content-Type: application/json\\u0060\"}");
+    int (*handler)(vr_db_pool *,const char *,size_t,char **,vr_error *)=
+        strcmp(path,"/bilibili/auth/settings")==0?vr_bilibili_auth_settings:vr_bilibili_settings;
+    int status=handler(context->database,
              write?(session->request_body?session->request_body:""):NULL,
              write?session->request_body_length:0,&payload,&error);
     if(status!=200){
@@ -1135,6 +1192,7 @@ static int bilibili_settings_handler(struct lws *wsi, vr_http_session *session,
         }
         return queue_response(wsi,session,(unsigned int)status,status==422?
                               "{\"detail\":\"invalid request body\"}":
+                              status==502?"{\"detail\":\"upstream temporarily unavailable\"}":
                               "{\"detail\":\"internal server error\"}");
     }
     int result=queue_response(wsi,session,200,payload);
@@ -3506,8 +3564,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
         if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
-        if (strcmp(route->service, "bilibili_publisher") == 0 && strcmp(path,"/bilibili/publish/settings")==0)
-            return bilibili_settings_handler(wsi,session,context);
+        if (strcmp(route->service, "bilibili_publisher") == 0 &&
+            (strcmp(path,"/bilibili/publish/settings")==0||strcmp(path,"/bilibili/auth/settings")==0))
+            return bilibili_settings_handler(wsi,session,context,path);
         if (strcmp(route->service, "subtitle_service") == 0 &&
             (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
             return subtitle_job_handler(wsi, session, context, path);
@@ -3889,8 +3948,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "generate_task_publish_meta_draft") == 0) {
         return post_task_publish_meta_draft(wsi, session, context, path);
     }
-    if (strcmp(path,"/bilibili/publish/settings")==0)
-        return bilibili_settings_handler(wsi,session,context);
+    if (strcmp(path,"/bilibili/publish/settings")==0||strcmp(path,"/bilibili/auth/settings")==0)
+        return bilibili_settings_handler(wsi,session,context,path);
     if (strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "read_publish_platform_settings") == 0) {
         return publish_platform_settings(wsi, session, context, path, false);
