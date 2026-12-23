@@ -548,7 +548,15 @@ for engine, prefix in [("rust-v2", ""), ("python", "vre_")]:
         assert normal["render_spec"]["artifacts"][0]["sha256"] == digest
         output_path = base + "executions/" + e2 + "/output"
         output_fence = normal["execution"]["fence_token"]
-        call(output_path, None, k, 400)
+        error_headers, error_body = download(output_path, k, expected=400)
+        assert error_headers["Content-Type"] == "text/plain; charset=utf-8"
+        assert error_body == b"Failed to deserialize query string: missing field `fence_token`"
+        error_headers, error_body = download(
+            output_path + "?fence_token=" + output_fence + "&fence_token=wrong-fence-1234",
+            k, expected=400,
+        )
+        assert error_headers["Content-Type"] == "text/plain; charset=utf-8"
+        assert error_body == b"Failed to deserialize query string: duplicate field `fence_token`"
         call(output_path + "?fence_token=wrong-fence-1234", None, k, 409)
         call(output_path + "?fence_token=" + output_fence, None, k, 404)
         output_asset_id = sql(

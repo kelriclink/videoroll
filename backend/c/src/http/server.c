@@ -2567,9 +2567,10 @@ static int put_remote_api_settings(struct lws *wsi, vr_http_session *session,
     return result;
 }
 
-static int queue_response_with_headers(struct lws *wsi, vr_http_session *session,
-                                       unsigned int status, const char *json_body,
-                                       const char *set_cookie, const char *retry_after) {
+static int queue_response_with_type(struct lws *wsi, vr_http_session *session,
+                                    unsigned int status, const char *json_body,
+                                    const char *content_type,
+                                    const char *set_cookie, const char *retry_after) {
     static const unsigned char retry_header[] = "retry-after:";
     int written;
     unsigned char header_buffer[LWS_PRE + 512U];
@@ -2581,6 +2582,7 @@ static int queue_response_with_headers(struct lws *wsi, vr_http_session *session
     if (length > VR_HTTP_RESPONSE_LIMIT) {
         status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
         json_body = "{\"detail\":\"response exceeds configured limit\"}";
+        content_type = "application/json";
     }
     session->response_length = strlen(json_body);
     vr_crypto_clear(session->response, previous_response_length);
@@ -2595,7 +2597,7 @@ static int queue_response_with_headers(struct lws *wsi, vr_http_session *session
     session->response_status = status;
     session->response_pending = true;
 
-    if (lws_add_http_common_headers(wsi, status, "application/json",
+    if (lws_add_http_common_headers(wsi, status, content_type,
                                    (lws_filepos_t)session->response_length,
                                    &position, end) != 0) {
         session->response_pending = false;
@@ -2621,6 +2623,13 @@ static int queue_response_with_headers(struct lws *wsi, vr_http_session *session
     }
     written = lws_callback_on_writable(wsi);
     return written < 0 ? -1 : 0;
+}
+
+static int queue_response_with_headers(struct lws *wsi, vr_http_session *session,
+                                       unsigned int status, const char *json_body,
+                                       const char *set_cookie, const char *retry_after) {
+    return queue_response_with_type(wsi, session, status, json_body,
+                                    "application/json", set_cookie, retry_after);
 }
 
 static int queue_response_with_set_cookie(struct lws *wsi, vr_http_session *session,
@@ -3058,6 +3067,32 @@ static int download_worker_artifact(struct lws *wsi, vr_http_session *session,
                                descriptor, start, end, file_size);
 }
 
+/* libwebsockets stores each decoded query argument in its own fragment.
+ * Match the whole key (including bare keys), not a prefix. Axum/Serde's
+ * Query<OutputProbe> rejects duplicate fence_token fields before auth. */
+static int worker_output_fence_count(struct lws *wsi) {
+    static const char key[] = "fence_token";
+    char fragment[VR_HTTP_HEADER_CAPACITY];
+    int count = 0;
+    for (int index = 0;; ++index) {
+        const int length = lws_hdr_copy_fragment(wsi, fragment, (int)sizeof(fragment),
+                                                 WSI_TOKEN_HTTP_URI_ARGS, index);
+        if (length < 0) {
+            if (lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) > 0)
+                count = -1; /* Do not process a possibly ambiguous oversized query. */
+            break;
+        }
+        const size_t key_length = sizeof(key) - 1U;
+        if ((size_t)length >= key_length &&
+            memcmp(fragment, key, key_length) == 0 &&
+            ((size_t)length == key_length || fragment[key_length] == '=')) {
+            if (++count == 2) break;
+        }
+    }
+    vr_crypto_clear(fragment, sizeof(fragment));
+    return count;
+}
+
 static int probe_worker_output(struct lws *wsi, vr_http_session *session,
                                const vr_http_context *context, const char *path) {
     char execution_id[37];
@@ -3075,7 +3110,17 @@ static int probe_worker_output(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid UUID\"}");
     }
-    if (fence_length < 0 || (size_t)fence_length >= sizeof(fence_token) - 1U) {
+    const int fence_count = worker_output_fence_count(wsi);
+    if (fence_count == 0 || fence_count > 1) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST,
+            fence_count == 0
+                ? "Failed to deserialize query string: missing field `fence_token`"
+                : "Failed to deserialize query string: duplicate field `fence_token`",
+            "text/plain; charset=utf-8", NULL, NULL);
+    }
+    if (fence_count < 0 || fence_length < 0 ||
+        (size_t)fence_length >= sizeof(fence_token) - 1U ||
+        memchr(fence_token, '\0', (size_t)fence_length) != NULL) {
         return queue_render_management_detail(wsi, session, HTTP_STATUS_BAD_REQUEST,
                                               "invalid render worker request");
     }

@@ -107,7 +107,7 @@ def unauthorized_reads(ports):
     print("PASS implemented anonymous read/auth boundaries", flush=True)
 
 
-def canonical_workers(ports, outstanding):
+def canonical_workers(ports):
     # Rust remote_render/routes.rs::protocol uses 180 for the legacy /api/
     # prefix and 240 for native. Both are public capability discovery.
     features = ["worker_registration", "capability_report", "pull_claim",
@@ -123,18 +123,26 @@ def canonical_workers(ports, outstanding):
         for tail in ("/artifacts/video_raw", "/cancel"):
             exact(ports, execution + tail,
                   json_response(401, {"detail": "not authorized"}))
-        # Rust extractor rejects missing output query field before handler.
-        # Capture exact baseline bytes via SHA256 rather than accepting any
-        # arbitrary text/plain error.
-        rust, c = compare(ports, execution + "/output")
-        assert rust.status == 400 and rust.content_type == "text/plain; charset=utf-8", rust
-        assert len(rust.body) == 63 and hashlib.sha256(rust.body).hexdigest().startswith("07362313ad"), rust
-        if c == rust:
-            print("XPASS output query response now matching:", base, flush=True)
-        else:
-            assert c == json_response(400, {"detail": "invalid render worker request"}), c
-            outstanding.append(execution + "/output")
-            print("XFAIL output query response media type:", base, flush=True)
+        # Query<OutputProbe> extracts the required string before any auth.
+        # Bare and empty values are valid strings, but duplicate fields are
+        # rejected even when the caller has no valid worker credential.
+        output = execution + "/output"
+        missing = Response(400, "text/plain; charset=utf-8",
+                           b"Failed to deserialize query string: missing field `fence_token`", ())
+        duplicate = Response(400, "text/plain; charset=utf-8",
+                             b"Failed to deserialize query string: duplicate field `fence_token`", ())
+        unauthorized = json_response(401, {"detail": "not authorized"})
+        for auth in ({}, {"Authorization": "Bearer " + "a" * 64}):
+            for query in ("", "?", "?other=one", "?fence_token_extra=abc"):
+                exact(ports, output + query, missing, auth)
+            for query in ("?fence_token=abc&fence_token=xyz",
+                          "?fence_token=&fence_token=",
+                          "?fence%5Ftoken=abc&fence_token=xyz",
+                          "?fence_token&fence_token=xyz"):
+                exact(ports, output + query, duplicate, auth)
+            for query in ("?fence_token", "?fence_token=", "?fence_token=abc",
+                          "?fence%5Ftoken=abc", "?fence_token=abc&other=123"):
+                exact(ports, output + query, unauthorized, auth)
     print("PASS canonical worker protocol and anonymous artifact/cancel fencing", flush=True)
 
 
@@ -207,7 +215,7 @@ def main():
                     instances.append(fixture.start(binary, root, database))
                 ports = [instance[2] for instance in instances]
                 unauthorized_reads(ports)
-                canonical_workers(ports, outstanding)
+                canonical_workers(ports)
                 binary_ranges(ports, root)
                 missing_resources(ports, outstanding)
             finally:
