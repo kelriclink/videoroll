@@ -352,3 +352,65 @@ WS event lifecycle/cache shutdown integration. Synthetic collectors run
 serially in the test (deterministic mock commands), not a claim of
 runtime timing or full original concurrency. No placeholder production
 response; route inventory stays not_started, no contract_verified.
+
+## Seventh stage: isolated test-only HTTP adapter, not production activation
+
+The default production C route is still explicitly unsupported:
+`backend/c/src/contracts/legacy_routes.c` remains not_started/inventory_only
+for /system/resources; unchanged `server.c::dispatch_request` falls
+through to 501 "C handler is not migrated yet" after ordinary routing/auth.
+No partial GPU null success is substituted for a required live sampler.
+The new listener is a SEPARATE test executable
+`vr_system_resource_api_fixture_test`, never linked into `videoroll-c`.
+
+Shared synthetic collector moved to `tests/system_resource_fixture.c/h`
+used by prior envelope CLI and test listener. It requires exact temp fixture
+root marker, matching mount namespace and private mounted cgroup marker
+before any fixed /proc/cgroup access. Actual bounded regular fd reads of
+the mounted synthetic /proc/stat before/after 50ms, /proc/meminfo,
+loadavg, v1/v2 cgroup files happen only inside cache worker, not LWS event
+loop. Available parallelism input from reference is retained, not yet a
+native live OS/cgroup parallelism implementation. Actual df/NVIDIA fake
+commands use reviewed synthetic bounded adapter with fixed args and marker.
+Intel metadata, buffered PMU, readiness and timestamps remain synthetic
+fixture fields; no live hardware, real user cmdline, /run state, or GPU
+process. Sequential fake command collection to exercise delay/cancellation
+does not prove original parallel sampler timing.
+
+Standalone LWS fixture listener refuses a network namespace ID mismatch
+or any interface besides lo, uses explicit private loopback/random non-
+production port. Test harness creates fresh user/mount/PID/network
+namespaces, verifies IDs differ from host, brings up private lo, and
+installs synthetic mounts and fake executables. GET health public;
+resource and synthetic event wrapper require fixture-only token and use
+the reviewed actual bounded cache worker, timer polls nonblocking and
+session close cancels/releases owned handle. Response copied/written on
+LWS loop, no worker holds WSI/session pointer. The event route is ordinary
+synthetic HTTP test response, NOT a WebSocket subscription; neither
+synthetic token nor fixture auth precedence claims production auth parity.
+
+`system_resource_api_fixture_differential.py` compiles previous exact
+original Rust full synthetic sample/event oracle, then compares actual
+LWS full JSON/event responses. Four concurrent resource/event callers
+share one delayed fake sample (four fake commands), fifth 503 saturation,
+health <0.5s during active delay, missing fixture token401 and unknown
+route404; cached event no new commands; after TTL disconnect while fake
+df active then retry starts a new pair, canceled sample not cached;
+separate active shutdown while worker blocked cancels and drains <3s.
+Final ASan/UBSan/leak full test passes. Prior seven original Rust full
+envelope cases rerun with actual private mounted proc/cgroup collection,
+exact. No actual HTTP/WS production route, no DB or real hardware.
+
+**Next review gate (before any production route enabling)**: implement
+live trusted fixed-path read adapter and effective available_parallelism,
+trusted bounded child executable policy (no synthetic marker/path in
+production), actual concurrent collectors/strict total deadline, live
+Intel incremental PMU parser (complete-null vs need more, arbitrary
+chunks, process ownership), bounded private NVIDIA role read, root-owned
+readiness path/schema, metadata/sysfs validation, real settings query
+before lock, server-owned off-loop cache with actual immutable snapshots
+and cancellation/cleanup, ordinary orchestrator auth + real WS shared
+subscriber cache (not fixture token/event HTTP alias). Verify using
+separate synthetic API fixtures, then only separately authorized read-only
+host metrics acceptance. Keep 501 if any mandatory sampler or lifecycle
+gate is missing; never allow test-only adapter as a production fallback.

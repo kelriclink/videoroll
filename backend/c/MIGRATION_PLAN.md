@@ -117,6 +117,9 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### System resources 独立 test-only LWS API fixture
+- 独立测试 binary 在新 private user/mount/PID/network namespace，仅 lo 随机端口，synthetic marker/token，reviewed cache worker off-loop 实际读 mounted synthetic proc/cgroup（50ms CPU pair）和 fake df/NVIDIA。原 Rust full synthetic oracle 精确 JSON/event，4 concurrent caller 共用一次 delayed sample，第5个503，health <0.5s，fixture auth401/404，TTL 后断连 discard/retry、新活跃采样 shutdown/drain；ASan/UBSan 通过，原7 full envelope 重跑精确。实际 production server/registry 未修改，仍 not_started/501，不以伪造 GPU null 成功代替。真实可信 adapter/parallel probes/PMU incremental/ordinary auth+real WS lifecycle 等 blockers 仍保留，见 SYSTEM_RESOURCES_PLAN。
+
 ### System resources 完整 synthetic envelope + shared cache 验收
 - test-only 组合前述 local/GPU/readiness/cache，补原 Intel metadata/available/usage/detail DTO 和 `realtime.rs` resource event shape。实际原 Rust `sample_uncached/gpu_sample/nvidia_sample/disk_sample/cuda_readiness` 提取（仅 synthetic path/clock/PMU buffer/PID map）与 C 7 个完整 DTO+event 精确；私有 user/mount/PID namespace synthetic proc/cgroup、fake df/NVIDIA、synthetic Intel metadata/symlink，原 C bounded command adapter；HTTP-like 与 WS-like 2999ms 共用同一生成 snapshot/token（一次 sample）。ASan/UBSan 通过，无真实 GPU/host cmdline/readiness/DB/API/WS。实时可信 adapter/并行采样/PMU chunk/HTTP auth+WS lifecycle 尚未迁移，仍 not_started，见 SYSTEM_RESOURCES_PLAN。
 
