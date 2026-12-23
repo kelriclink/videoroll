@@ -24,6 +24,14 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：共享模型每次调用用量及定价写入核心（暂不启用入口）
+
+- 对照 Rust `ai_usage.rs::{provider_name,counts,estimated_cost,reported_cost,save,chat_json_inner}`、`settings::effective`、`agent.rs::reported_cost` 调用、原 `ai_usage_events` schema/foreign key、价格配置及失败分支。现 C `publish_draft.c::usage_token_count/estimate_title_usage_cost/record_title_usage` 专用路径在首字段为 0/负数时 fallback 不同；不直接替换已迁移功能。
+- 新 `model_usage.c` 共享 typed result：原 i64 token aliases、clamp/saturating sum、只在原 reported unsigned 两计数均合法时计算 reported cost；provider:model 优先含 null/类型错误覆盖，缺失价格为 NULL，double ties-to-even 及 Rust i64 边界饱和。仅写 canonical host/provider、截断至 Unicode 255/96 字的 model/operation、task FK、状态/延时/计数/价格/固定 error type 与脱敏 error message，不写 prompt/response/credential/endpoint path/query。
+- SQL 复用 DB pool 的 [libpq PQexecParams](https://www.postgresql.org/docs/18/libpq-exec.html) 分隔参数/NULL 语义，独立单次 insert；价格读取失败仍尝试写 NULL cost，insert 失败不改变模型结果，caller 不得盲目重试或在 HTTP reactor 内阻塞等待。pending/cancel/local setup 尚未定义 usage 事件，不当作实际网络 attempt。
+- `model_usage_core_differential.py` 使用随机隔离 PG18+DB guard、假凭据与本机 model mock，实际 Rust orchestrator 和 Subtitle HMAC 各 23 类 per-attempt row 对照（除随机 id/created_at/latency，latency 非确定性）：primary zero/negative、alias 型别、饱和、qualified price precedence、ties-even、i64 边界、缺失计数/价格和错误行；reported-only 边界独立按原 Rust 函数语义验算。另验 Unicode label/host-only/task FK/不保存 URL credential，触发器故意拒绝 INSERT 时 Rust 和 C 模型结果成功且无 usage 行。无外部模型和生产 DB。
+- 路由清单无变化。共享 writer dormant；后续异步 runtime integration 须落实 per-attempt exactly-once 调用、有限 DB 闭包/statement timeout、trace/lease、生产 HTTPS 和整体测试，尚未替换 draft 私有 writer 或启用其他 AI HTTP 入口。
+
 ### 本次迁移记录：共享模型 HTTP/SSE transport 核心（仅隔离 loopback，不启用入口）
 
 - 对照原 Rust `ai_usage.rs::{chat_json,chat_json_observed,chat_json_traced,chat_json_inner,decode_chat_envelope,rejected_field,bounded_error,numeric_retry_after,provider_name,counts,estimated_cost,reported_cost,save}`、`media/translation_trace.rs` 全部 trace/lease fence/16k 字边界、`subtitle_translate_test_v1.rs`、`error.rs` 的 502 脱敏及原 ai_usage_events schema/unit tests。C 按原内容/状态语义设计，不照搬 Rust 实现。
