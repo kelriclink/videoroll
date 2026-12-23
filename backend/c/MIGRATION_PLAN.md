@@ -24,6 +24,13 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：字幕无 context 初译与 targeted repair 的真实原 prompt（纯核心）
+
+- 对照 Rust `media/asr.rs::{translate_batch_once,repair_translation,check_translation_prompt_budget,translation_chat}` 全部 prompt/constraint/context fit/typed response/provider options 与调用链、`translation_style.rs::style_instruction/MEME_RULES` 原预设、`translation_context.rs::{prompt_tokens,input_budget,fit_batch_context}` 及 Index/overview caller、原 quality/mapping/repair tests。将 no-context 初译分支与完整 targeted repair request 单独迁移；context-enabled 初译 `fit_batch_context` 尚未接入，不返回缩水伪完整 prompt。
+- `translation_prompt.c` 采用现有 yyjson mutable API 与 canonical 内层 JSON（原 serde Value raw key lexical order）；原 system 文本、精确高强度玩梗 preset、research 前8000 Unicode chars、逐行 i/source、repair 仅 non-number_mismatch affected 的排序/去重 valid 1-based IDs 对应 zero-based i/source/draft，但保留原 nonnumeric issues 列表和约束 plan。无有效 affected IDs 即 needed=false，不发请求。保留 max_tokens min8192、thinking chat_template_kwargs、Cerebras medium reasoning（后续 translation_chat 再做 stream/options）。
+- Token estimate 原每 string message max(chars,ceil(UTF8 bytes/2))，忽略非字符串，input_budget 原 output reserve/default/clamp + framing512 饱和减法；有 context_window 时超过预算保留原详细 error，未知窗口不冒充已检查。输入 profile/1024 rows/16MiB byte bounds，opaque plan/issues aggregate 2MiB/65536 nodes/depth32，inner 和 outer JSON 转义分别预计字节量，异常超限 fail closed 不返回部分 body。
+- `translation_prompt_core_differential.py` 使用当前 Rust **原 statement blocks** 和 style/budget/check 函数的 locked serde_json 1.0.154 临时 offline -j1 oracle，211 项真实 Rust 执行输入与 C 完全一致（精确 messages 文本与 embedded JSON、Unicode/NUL、meme preset、provider params/no-op repair、预算详细错误和边界）。额外 opaque plan/issue/内外层 JSON escaping resource guards；test-only pipeline fixture/progress/hash/route audit regression。无实际模型/worker/文件/DB、无路由变更，返回 pre-translation_chat payload，context-enabled fit 仍未迁移。
+
 ### 本次验收：字幕纯核心组合测试（仅 test executable，非生产 worker）
 
 - 对照 Rust `media/asr.rs::{translate_batch_once,translate_batch_adaptive,repair_translation,can_shrink_translation,translation_chat,selective_lease,atomic_write}` 完整 prompt/context fit/constraints、partial revision/lease/repair/quality/final checkpoint 链及原 `translation_recovery_real_postgres_http`/thinking fixture。新 `tests/translation_pipeline_fixture.c` 只构建 test executable（不进入生产 role/router/worker），以固定四条 synthetic cues、测试-only payload、numeric loopback mock 驱动现有 C provider/model_translation、response parser、adaptive split、scope rebase、glossary/quality/repair、eligible memory/summary、内存 checkpoint restore。只有 synthetic model、无真实模型/凭据、无 DB 或文件 checkpoint 写入。
