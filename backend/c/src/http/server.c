@@ -28,6 +28,7 @@
 #include "videoroll/subtitle_dictionary.h"
 #include "videoroll/dictionary_import_core.h"
 #include "videoroll/subtitle_knowledge.h"
+#include "videoroll/subtitle_knowledge_validate.h"
 #include "videoroll/subtitle_providers.h"
 #include "videoroll/subtitle_remote_models.h"
 #include "videoroll/subtitle_translate_settings.h"
@@ -94,7 +95,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -209,7 +210,18 @@ static void *workdir_job_run(void *argument) {
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
         : job->dubbing_status ? &context->dubbing_status_inflight
         : job->discovery ? &context->discovery_inflight : &context->workdir_inflight;
-    if (job->kind==VR_FS_DICTIONARY_IMPORT) {
+    if(job->kind==VR_FS_KNOWLEDGE_VALIDATE){
+        const char *detail=NULL;
+        job->status=(unsigned int)vr_knowledge_upsert_validate(job->request_body,job->request_length,&job->cancelled,&detail,&job->plain_error);
+        if(detail){
+            if(job->plain_error)job->body=strdup(detail);
+            else{
+                char message[256];
+                int n=snprintf(message,sizeof(message),"{\"detail\":\"%s\"}",detail);
+                if(n>0&&(size_t)n<sizeof(message))job->body=strdup(message);
+            }
+        }
+    } else if (job->kind==VR_FS_DICTIONARY_IMPORT) {
         vr_error error;
         job->status=(unsigned int)vr_dictionary_import_http_core(context->database,&context->queue_state->db_lane,
             job->dictionary_boundary,job->request_body,job->request_length,&job->cancelled,&job->body,&error);
@@ -4630,7 +4642,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE) {
         job->request_body=session->request_body;job->request_length=session->request_body_length;
         if(kind==VR_FS_DICTIONARY_IMPORT)memcpy(job->dictionary_boundary,session->dictionary_boundary,sizeof(job->dictionary_boundary));
     }
@@ -4643,10 +4655,10 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         (void)pthread_attr_destroy(&attributes);
     }
     if (rc != 0) {
-        /* Context PUT/dictionary import/embedding list body still belongs to session when no worker
+        /* Context PUT/dictionary import/embedding list/knowledge body still belongs to session when no worker
          * starts; dictionary reservation is also still session-owned. Manual
          * dubbing/publish own a copy instead, which the job must release. */
-        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST) {
+        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE) {
             job->request_body=NULL;job->request_length=0U;
         }
         workdir_job_unref(job);workdir_job_unref(job); /* no thread was started */
@@ -4655,7 +4667,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
             queue_response(wsi,session,500U,body);
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE) {
         session->request_body=NULL;session->request_body_length=0U;
         if(kind==VR_FS_DICTIONARY_IMPORT)session->dictionary_busy_owner=NULL;
     }
@@ -4691,6 +4703,12 @@ static int embedding_models_list_handler(struct lws *wsi,vr_http_session *sessio
     if(!worker_json_content_type(wsi))
         return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
     return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS_LIST);
+}
+
+static int knowledge_validate_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context) {
+    if(!worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
+    return start_workdir_job(wsi,session,context,VR_FS_KNOWLEDGE_VALIDATE);
 }
 
 
@@ -5273,6 +5291,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
         if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
         if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
+        if(strcmp(route->service,"subtitle_service")==0&&strcmp(route->handler,"upsert_knowledge_item_view")==0)
+            return knowledge_validate_handler(wsi,session,context);
         if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
         if(subtitle_dictionary_import_route(route))return dictionary_import_admit(wsi,session,context);
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
@@ -5820,6 +5840,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"remote_model_provider_models")==0)
         return remote_models_handler(wsi,session,context,path);
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
+    if(strcmp(route->service,"subtitle_service")==0&&strcmp(route->handler,"upsert_knowledge_item_view")==0)
+        return knowledge_validate_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
     if(subtitle_dictionary_import_route(route))return dictionary_import_admit(wsi,session,context);
     if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);

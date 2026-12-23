@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 97 | 18 | 17 |
-| `subtitle_service` | 55 | 35 | 6 | 14 |
+| `subtitle_service` | 55 | 35 | 7 | 13 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **153** | **26** | **38** |
+| **合计** | **217** | **153** | **27** | **37** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -721,6 +721,11 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 - C 复用原 GET 已验收 scanner/DB config_lane、two-slot deferred FS worker、取消/连接退出收尾、10s scan/100000 entries/64 depth/4096 rows/4MiB response guard。新 POST typed parse (JSON object optional/null or single-element sequence, duplicate known key拒绝, extra sequence element status400 when first value valid, wrong type422)，严格 JSON MIME 415，双 authenticated API/HMAC concrete 路由；supplied path 内嵌 NUL 对照 Rust exists false 返回[]，绝不截断打开另一目录；DB config lane仍执行并释放后扫描，不传回 secret。body ownership worker 明确转移、无跨线程 wsi access。保留原输入相对路径、尾斜杠、leading/trailing spaces；有意的安全上限与旧 GET一致。
 - Actual `subtitle_embedding_models_list_differential.py` random PG18/loopback Rust and C browser/HMAC, 14 valid/IO cases (13 success DTO exact, supplied/default/blank/null/array/relative/root symlink/missing/NUL/Unicode, file root500), 14 malformed/typed rejection status+MIME, 3 accepted + 4 rejected MIME, 66-depth safety503 vs original200, auth/missing/wrong service token、两并发请求持 app_settings lock 时第三503且 protected health/query保持响应、no settings/bytes/symlink mutation。仍为 partial：Serde dynamic syntax/field location error detail未复刻、I/O detail generic、deep/range/response safety bounds intentional、raw ingress/chunked/framing complete differential 未验收；不声称完整 parity。只迁移 model list read，不运行模型/真实模型路径、无外部网络/production。
 - Review follow-up: GET/POST 都由同一 length-aware root selector选择 configured 或 nonblank supplied，selected span 内嵌 NUL一律返回[]（Rust PathBuf::exists=false）且不进入 C strndup/FS。实际 extracted Rust directory/PathBuf oracle 8 cases（configured NUL+default/null/Unicode blank、valid override、supplied NUL、normal/default）；随机 isolated PG18 表实测 jsonb INSERT escaped NUL 被 22P05 拒绝，因此不可构造合法 stored-NUL HTTP fixture，不伪造证据。Pure selector regression 证明未来 raw config 输入不会扫描截断目录，正常 actual GET/POST fixture保持验证。
+
+### 本次迁移记录：POST /subtitle/knowledge/items pre-model (partial)
+- 编码前完整核对原 Rust `subtitle_knowledge_write_v1::{Upsert,term_type,target_lang,confidence_one,approved,manual,validate,normalize_term,create,insert_item}`、`subtitle_embedding_infer_v1::{load,endpoint,embed_text,embed,...}`、原 settings/secret resolution、原 embedding vector literal/hash/model key、translation_knowledge_items schema、term lang/domain/normalized advisory/row dedupe 和 update COALESCE embedding fallback、original knowledge_write_v1_focused_diff.py/local inference tests、KnowledgeBasePage.tsx::saveItem、browser/native HMAC route 与 C existing list/delete. 原合法 term/document 都会先加载 embedding config；OpenAI term transient error 可 preserve embedding/no vector，但 document 或其他 provider error 必须 fail，不能以 C 未实现 transport 假冒原 fallback，或伪造向量。
+- 新 `subtitle_knowledge_validate.c` 仅原 typed Upsert (13 default fields, map/sequence, duplicate known key, string/vector types, sources Vec<Value>, finite/range confidence)、Serde source Value recursion boundary, Unicode trim-blank、原 gate 1/true after typed parse、原 validation precedence/detail: item_type→term/translation or document title/content→confidence→sources objects。Unknown ignored (typed unknown deep original accepted); recognized deep values rejected status400. Both authenticated API/HMAC scoped worker_json_content_type and bounded 2MiB off-loop two-slot worker; owned body/cancel, no input echoed, no DB call whatsoever. Accepted inputs explicit501 before config/credentials/model or write, disabled typed inputs409; no new settings/schema.
+- Actual `subtitle_knowledge_validate_differential.py` random PG18, actual Rust/C on browser API+service HMAC with gate false and true: 25 typed/syntax cases,23 semantic/default (including sequence/default and precedence),6 recognized nested depth plus 200-deep ignored field, auth/MIME, four valid C 501 vs Rust only gate-disabled409. Original semantic/gate JSON DTO exactly equal, syntax/type status+plain MIME equal but dynamic Serde location detail not reproduced. Numeric loopback trap observed zero model calls; complete knowledge/settings/AI usage row fingerprints unchanged after each case. No valid enabled Rust model call, no real credentials/platform/model/production. Remains partial because model provider/inference, embedding hash/vector/options/error fallback, normalization/dedup/persistence and detailed parser/raw ingress still unimplemented; no status inflation.
 
 ## 每个迁移单元的必读与验收记录
 

@@ -188,7 +188,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"subtitle_service", "GET", "/subtitle/jobs/{job_id}", "get_job", "SubtitleJobRead", "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/knowledge/import", "import_knowledge_items_view", "KnowledgeBulkImportResponse", "not_started", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/knowledge/items", "list_knowledge_items_view", "list[KnowledgeItemRead]", "implemented", "inventory_only", true},
-    {"subtitle_service", "POST", "/subtitle/knowledge/items", "upsert_knowledge_item_view", "KnowledgeItemUpsertResponse", "not_started", "inventory_only", true},
+    {"subtitle_service", "POST", "/subtitle/knowledge/items", "upsert_knowledge_item_view", "KnowledgeItemUpsertResponse", "partial", "inventory_only", true},
     {"subtitle_service", "DELETE", "/subtitle/knowledge/items/{item_id}", "delete_knowledge_item_view", NULL, "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/knowledge/rebuild-embeddings", "rebuild_knowledge_embeddings_view", "KnowledgeEmbeddingRebuildResponse", "not_started", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/models", "list_whisper_models", "list[WhisperModelInfo]", "implemented", "inventory_only", true},
