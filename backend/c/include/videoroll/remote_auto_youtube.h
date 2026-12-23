@@ -17,4 +17,8 @@ int vr_remote_auto_youtube_post(vr_db_pool *database,
 int vr_auto_youtube_post(vr_db_pool *database,const char *body,size_t body_length,
                          char **response,size_t *response_length,vr_error *error);
 
+/* V1 existing-task automatic restart, durable admission only. */
+int vr_auto_youtube_start(vr_db_pool *database,const char *task_id,
+                          char **response,size_t *response_length,vr_error *error);
+
 #endif

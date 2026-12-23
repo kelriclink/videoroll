@@ -4979,6 +4979,28 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if (strcmp(session->method,"POST")==0 &&
+        strcmp(route->handler,"start_auto_youtube_for_existing_task")==0 &&
+        strcmp(route->service,"orchestrator_api")==0) {
+        char task_id[37],invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
+        if (!read_task_uuid_from_path(path,"/actions/auto_youtube_start",task_id,invalid_uuid))
+            return queue_response_with_type(wsi,session,400U,invalid_uuid,"text/plain; charset=utf-8",NULL,NULL);
+        char *response=NULL;
+        size_t length=0U;
+        vr_error error;
+        int status=vr_auto_youtube_start(context->database,task_id,&response,&length,&error);
+        if (status==200 && response && length) {
+            const int queued=queue_response(wsi,session,200U,response);
+            free(response);return queued;
+        }
+        free(response);
+        if (status==200) status=500;
+        char detail[1024];
+        (void)snprintf(detail,sizeof(detail),"%s%s",
+            status==404?"resource not found: ":status==409?"conflict: ":"",
+            status>=500?"internal server error":error.message);
+        return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
+    }
     if (strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "auto_youtube") == 0 &&
         strcmp(route->service,"orchestrator_api")==0) {

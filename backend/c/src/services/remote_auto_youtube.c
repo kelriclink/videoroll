@@ -8,6 +8,7 @@
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "videoroll/youtube_sources.h"
+#include "videoroll/task_publish_reconcile.h"
 
 #include <curl/curl.h>
 
@@ -974,6 +975,140 @@ done:
     vr_db_result_free(row);
     vr_json_document_free(doc);
     free(proof);free(url_copy);
+    return status;
+}
+
+/* Explicit existing-task V1 automatic admission. Task lock serializes
+ * competing scheduler.start; do not rewrite a live or paused generation. */
+int vr_auto_youtube_start(vr_db_pool *database,const char *task_id,
+                          char **response,size_t *response_length,vr_error *error) {
+    vr_db_transaction *tx=NULL;
+    vr_db_result *row=NULL;
+    vr_json_document *doc=NULL;
+    char workflow[37],compact[33],run_id[33],unused[37],created_by[96],blockers[1024];
+    char task_status[32],generation[16],operation[96],job[37],event[37];
+    const char *value=NULL;
+    unsigned long changed=0;
+    int status=500;
+    bool fresh=false;
+    if (!database || !task_id || !response || !response_length || !error) return 500;
+    *response=NULL;*response_length=0;
+    vr_error_clear(error);
+    /* read_task visibility includes historical foreign-owner tasks with a
+     * native workflow; scheduler.start still requires Rust ownership. */
+    if (!vr_db_query_params(database,
+        "SELECT source_type::text FROM tasks t WHERE t.id=$1::uuid"
+        " AND (t.runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");status=404;goto done;
+    }
+    value=vr_db_result_value(row,0,0,NULL);
+    if (!value) goto done;
+    if (strcmp(value,"youtube")!=0) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"only owned YouTube tasks can be auto-started");status=409;goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !tx_query(tx,"SELECT upper(status::text) FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",
+                  1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        vr_error_set(error,VR_ERROR_NOT_FOUND,"V2-managed task not found");status=404;goto done;
+    }
+    value=vr_db_result_value(row,0,0,NULL);
+    if (!value || strlen(value)>=sizeof(task_status)) goto done;
+    memcpy(task_status,value,strlen(value)+1U);
+    vr_db_result_free(row);row=NULL;
+    if (!strcmp(task_status,"CANCELED") || !strcmp(task_status,"PUBLISHED") || !strcmp(task_status,"PUBLISHING")) {
+        char message[128];
+        (void)snprintf(message,sizeof(message),"task status %s forbids a new workflow",task_status);
+        vr_error_set(error,VR_ERROR_CONFLICT,message);status=409;goto done;
+    }
+    if (!tx_query(tx,
+        "SELECT (EXISTS(SELECT 1 FROM operation_inbox i WHERE i.task_id=$1::uuid"
+        " AND i.runtime_engine='rust-task-cutover' AND i.status='completed')"
+        " AND EXISTS(SELECT 1 FROM publish_jobs j WHERE j.task_id=$1::uuid))"
+        " OR EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid AND"
+        " (state::text IN ('draft','submitting','submitted','published','unknown')"
+        " OR NULLIF(external_id,'') IS NOT NULL OR NULLIF(external_url,'') IS NOT NULL"
+        " OR NULLIF(bvid,'') IS NOT NULL OR NULLIF(aid,'') IS NOT NULL))",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    value=vr_db_result_value(row,0,0,NULL);
+    if (!value) goto done;
+    if (!strcmp(value,"t")) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"historical publication exists; use explicit reconciled publication controls");
+        status=409;goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!tx_query(tx,
+        "SELECT id::text,state FROM vr2_workflows WHERE task_id=$1::uuid AND state IN ('running','paused','unknown')"
+        " ORDER BY generation DESC LIMIT 1 FOR UPDATE",1,(const char *const[]){task_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        value=vr_db_result_value(row,0,1,NULL);
+        if (!value) goto done;
+        if (!strcmp(value,"unknown")) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"previous pipeline contains an uncertain publish; reconcile it before restarting");
+            status=409;goto done;
+        }
+        value=vr_db_result_value(row,0,0,NULL);
+        if (!value || strlen(value)!=36U) goto done;
+        memcpy(workflow,value,37U);
+    } else fresh=true;
+    vr_db_result_free(row);row=NULL;
+    if (fresh) {
+        if (!tx_query(tx,"SELECT (COALESCE(MAX(generation),0)+1)::text FROM vr2_workflows WHERE task_id=$1::uuid",
+                      1,(const char *const[]){task_id},&row,error)) goto done;
+        value=vr_db_result_value(row,0,0,NULL);
+        if (!value || strlen(value)>=sizeof(generation)) goto done;
+        memcpy(generation,value,strlen(value)+1U);
+        vr_db_result_free(row);row=NULL;
+        if (!vr_task_ownership_blockers(tx,task_id,blockers,sizeof(blockers),error)) goto done;
+        if (*blockers) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"historical or active work must be settled before automatic restart");
+            status=409;goto done;
+        }
+        if (!random_uuid(workflow,compact,error) || !random_uuid(unused,run_id,error) ||
+            !random_uuid(job,compact,error) || !random_uuid(event,compact,error)) goto done;
+        (void)snprintf(created_by,sizeof(created_by),"youtube_task_restart;auto_publish=;run_id=%s",run_id);
+        if (!tx_query(tx,
+            "UPDATE tasks SET runtime_origin='youtube_auto',origin_kind='youtube_task_restart',origin_run_id=$2,created_by=$3"
+            " WHERE id=$1::uuid AND source_type::text='youtube' AND source_url IS NOT NULL AND stopped_status IS NULL",
+            3,(const char *const[]){task_id,run_id,created_by},&row,error) ||
+            !vr_db_result_affected_rows(row,&changed)) goto done;
+        if (changed!=1UL) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"automatic restart needs an unstopped YouTube source");status=409;goto done;
+        }
+        vr_db_result_free(row);row=NULL;
+        if (!execute_tx(tx,
+            "INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+            " VALUES($1::uuid,$2::uuid,$3::integer,'running','download','{\"legacy_auto_runtime_profile\":true}'::jsonb)",
+            3,(const char *const[]){workflow,task_id,generation},error)) goto done;
+        (void)snprintf(operation,sizeof(operation),"vr2:%s:download:%s",workflow,generation);
+        if (!execute_tx(tx,
+            "INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+            " VALUES($1::uuid,$2::uuid,$3::uuid,'download',$4::integer,$5,'{}'::jsonb,4,'rust-v2')"
+            " ON CONFLICT(operation_key) DO NOTHING",
+            5,(const char *const[]){job,workflow,task_id,generation,operation},error) ||
+            !execute_tx(tx,
+            "UPDATE tasks SET status='created'::task_status,error_code=NULL,error_message=NULL,updated_at=now()"
+            " WHERE id=$1::uuid AND status='failed'::task_status",
+            1,(const char *const[]){task_id},error) ||
+            !execute_tx(tx,
+            "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+            " VALUES($1::uuid,$2::uuid,NULL,'workflow.started',jsonb_build_object('generation',$3::integer))",
+            3,(const char *const[]){event,workflow,generation},error)) goto done;
+    }
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;
+    if (!vr_json_parse("{}",2U,2U,&doc,error) ||
+        !vr_json_object_set_string(doc,"task_id",task_id,strlen(task_id),error) ||
+        !vr_json_object_set_string(doc,"pipeline_job_id",workflow,strlen(workflow),error) ||
+        !vr_json_write(doc,response,response_length,error)) goto done;
+    status=200;
+done:
+    vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    vr_json_document_free(doc);
     return status;
 }
 

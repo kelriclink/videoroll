@@ -104,7 +104,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_dubbing", "auto_dubbing", NULL, "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_publish", "auto_publish_task", NULL, "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_subtitle_handoff", "auto_subtitle_handoff", "AutoSubtitleHandoffResponse", "not_started", "inventory_only", false},
-    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_youtube_start", "start_auto_youtube_for_existing_task", "AutoYouTubeTaskStartResponse", "not_started", "inventory_only", false},
+    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/auto_youtube_start", "start_auto_youtube_for_existing_task", "AutoYouTubeTaskStartResponse", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/dubbing", "create", "RemoteJobResponse", "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/publish", "enqueue_publish_job", "RemotePublishResponse", "not_started", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/publish_all", "publish_all_platforms", "PublishAllResultResponse", "not_started", "inventory_only", false},
