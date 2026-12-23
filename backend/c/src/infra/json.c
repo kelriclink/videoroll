@@ -754,6 +754,29 @@ static yyjson_mut_val *vr_json_copy_last(yyjson_mut_doc *dst,const yyjson_val *n
     }
     free(entries);return out;
 }
+bool vr_json_clone_object_last(const vr_json_document *source,vr_json_value object,
+                                vr_json_document **output,vr_error *error) {
+    if(!output){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid JSON clone output");
+        return false;
+    }
+    *output=NULL;
+    const yyjson_val *node=immutable_value(source,object);
+    if(!yyjson_is_obj(node)){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid JSON object to clone");
+        return false;
+    }
+    vr_json_document *copy=calloc(1,sizeof(*copy));
+    if(copy)copy->mutable_document=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root=copy&&copy->mutable_document?vr_json_copy_last(copy->mutable_document,node,0U):NULL;
+    if(!root){
+        vr_json_document_free(copy);
+        vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to clone bounded JSON object");
+        return false;
+    }
+    yyjson_mut_doc_set_root(copy->mutable_document,root);
+    *output=copy;vr_error_clear(error);return true;
+}
 bool vr_json_object_array_object_copy_value(vr_json_document *document,
                                            const char *array_key,size_t index,const char *key,
                                            const vr_json_document *source,vr_json_value value,vr_error *error) {

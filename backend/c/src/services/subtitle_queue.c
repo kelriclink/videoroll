@@ -329,6 +329,58 @@ static vr_json_document *asr_status_fetch(const char *root,const atomic_bool *ca
 done:
     free(body);close(fd);return doc;
 }
+bool vr_subtitle_asr_runtime_read(vr_db_pool *db,const char *root,
+                                   const atomic_bool *cancel,char **response,vr_error *error) {
+    /* Original asr_runtime reads broker status first, selects live generation
+     * assignments second, then reports this API process's resident CUDA pool.
+     * The C API has no local CUDA child/session to query or start. */
+    static const char offline[]="{\"state\":\"offline\",\"transport\":\"unix-framed-json\",\"backends\":[]}";
+    static const char empty[]="{}";
+    static const char cuda[]="{\"available\":true,\"resident\":false,\"loaded\":false}";
+    static const char sql[]=
+        "WITH assignments AS (SELECT COALESCE(jsonb_agg(jsonb_build_object('task_id',j.task_id,"
+        " 'engine',j.result#>>'{asr_assignment,engine}','reason',j.result#>>'{asr_assignment,reason}',"
+        " 'mode',j.result#>>'{asr_assignment,mode}')),'[]'::jsonb)::text AS body"
+        " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id WHERE j.stage='subtitle' AND j.state='running'"
+        " AND j.lease_until>clock_timestamp() AND w.state='running' AND w.generation=j.generation AND j.result ? 'asr_assignment')"
+        " SELECT CASE WHEN octet_length(body)<=4194304 THEN body ELSE NULL END FROM assignments";
+    *response=NULL;
+    vr_json_document *status=asr_status_fetch(root,cancel),*snapshot=NULL,*assignments=NULL,*cuda_doc=NULL;
+    vr_db_result *rows=NULL;
+    bool ok=false,accepted=false;
+    if(cancel&&atomic_load(cancel))goto done;
+    if(status) {
+        vr_json_value value=vr_json_root_value(status);
+        (void)vr_json_value_is_bool(status,vr_json_object_get_last_value(status,value,"ok"),&accepted);
+    }
+    if(accepted){
+        vr_json_value result=vr_json_object_get_last_value(status,vr_json_root_value(status),"result");
+        if(!result||vr_json_value_is_null(status,result)){
+            if(!vr_json_parse(empty,sizeof(empty)-1U,QUEUE_JSON_MAX,&snapshot,error))goto done;
+        }else if(vr_json_value_is_object(status,result)){
+            if(!vr_json_clone_object_last(status,result,&snapshot,error))goto done;
+        }else{
+            /* Rust's string indexing assignment panics for non-null scalar/
+             * array. Reject malformed successful frames rather than reproduce. */
+            vr_error_set(error,VR_ERROR_INTERNAL,"invalid ASR broker status result");goto done;
+        }
+    }else if(!vr_json_parse(offline,sizeof(offline)-1U,QUEUE_JSON_MAX,&snapshot,error))goto done;
+    if(!queue_query(db,sql,0,NULL,false,&rows,error))goto done;
+    size_t n=0;
+    const char *body=vr_db_result_rows(rows)==1?vr_db_result_value(rows,0,0,&n):NULL;
+    if(!body||!vr_json_parse(body,n,QUEUE_JSON_MAX,&assignments,error)||
+       !vr_json_parse(cuda,sizeof(cuda)-1U,QUEUE_JSON_MAX,&cuda_doc,error))goto done;
+    if(!vr_json_object_copy_value(snapshot,"assignments",assignments,vr_json_root_value(assignments),error)||
+       !vr_json_object_copy_value(snapshot,"cuda_runtime",cuda_doc,vr_json_root_value(cuda_doc),error))goto done;
+    if(!vr_json_write(snapshot,response,&n,error))goto done;
+    if(n>QUEUE_JSON_MAX){free(*response);*response=NULL;vr_error_set(error,VR_ERROR_INTERNAL,"ASR status projection exceeds limit");goto done;}
+    ok=true;
+done:
+    vr_db_result_free(rows);
+    vr_json_document_free(status);vr_json_document_free(snapshot);
+    vr_json_document_free(assignments);vr_json_document_free(cuda_doc);
+    return ok;
+}
 typedef struct {
     char id[37]; /* empty represents JSON null, otherwise canonical UUID */
     size_t index;

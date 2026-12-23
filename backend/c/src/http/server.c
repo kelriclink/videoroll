@@ -344,7 +344,7 @@ struct vr_http_queue_job {
     uint32_t worker_count;
     bool write,embedding,task_queue,translate_settings,auto_profile,provider_catalog,translate_test,plain_error;
     int64_t task_queue_limit;
-    bool agent_videos;
+    bool agent_videos,asr_runtime;
     int64_t video_limit,video_offset;
     char video_search[513];
     const char *storage_root;
@@ -376,7 +376,10 @@ static void *queue_job_run(void *argument) {
     if (pthread_mutex_lock(&state->db_lane)==0) {
         if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
             vr_error error;
-            if(job->agent_videos){
+            if(job->asr_runtime){
+                job->status=vr_subtitle_asr_runtime_read(job->database,job->storage_root,&job->cancelled,&job->response,&error)?200:500;
+                job->detail="internal server error";
+            }else if(job->agent_videos){
                 job->status=vr_subtitle_agent_videos(job->database,job->video_search[0]?job->video_search:NULL,
                     job->video_limit,job->video_offset,&job->response,&error)?200:500;
                 job->detail="internal server error";
@@ -2942,6 +2945,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
     job->task_queue=task_queue;job->task_queue_limit=limit;job->storage_root=context->config->storage_root;
+    job->asr_runtime=strcmp(handler,"asr_runtime")==0;
     job->agent_videos=agent_videos;job->video_limit=video_limit;job->video_offset=video_offset;
     if(agent_videos)memcpy(job->video_search,video_search,sizeof(job->video_search));
     job->translate_settings=translation;job->auto_profile=auto_profile;job->provider_catalog=provider_catalog;job->provider_update=provider_update;job->provider_delete=provider_delete;job->translate_test=translate_test;
@@ -3642,10 +3646,10 @@ static int put_remote_api_settings(struct lws *wsi, vr_http_session *session,
     return result;
 }
 
-static int queue_response_with_type(struct lws *wsi, vr_http_session *session,
+static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *session,
                                     unsigned int status, const char *json_body,
                                     const char *content_type,
-                                    const char *set_cookie, const char *retry_after) {
+                                    const char *set_cookie, const char *retry_after,const char *allow) {
     static const unsigned char retry_header[] = "retry-after:";
     int written;
     unsigned char header_buffer[LWS_PRE + 512U];
@@ -3698,6 +3702,12 @@ static int queue_response_with_type(struct lws *wsi, vr_http_session *session,
         session->response_pending = false;
         return -1;
     }
+    if (allow != NULL &&
+        lws_add_http_header_by_name(wsi,(const unsigned char*)"allow:",
+                                    (const unsigned char*)allow,(int)strlen(allow),&position,end)!=0) {
+        session->response_pending=false;
+        return -1;
+    }
     if (lws_finalize_write_http_header(wsi, &header_buffer[LWS_PRE], &position, end) != 0) {
         session->response_pending = false;
         return -1;
@@ -3706,6 +3716,11 @@ static int queue_response_with_type(struct lws *wsi, vr_http_session *session,
     return written < 0 ? -1 : 0;
 }
 
+static int queue_response_with_type(struct lws *wsi,vr_http_session *session,
+                                    unsigned int status,const char *json_body,
+                                    const char *content_type,const char *set_cookie,const char *retry_after) {
+    return queue_response_with_type_allow(wsi,session,status,json_body,content_type,set_cookie,retry_after,NULL);
+}
 static int queue_response_with_headers(struct lws *wsi, vr_http_session *session,
                                        unsigned int status, const char *json_body,
                                        const char *set_cookie, const char *retry_after) {
@@ -5173,6 +5188,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                               "{\"detail\":\"Not Found\"}");
     }
     if (internal_service) {
+        const char *method_allow=!strcmp(context->service_role,"subtitle_service") &&
+            !strcmp(session->method,"GET") && path && !strcmp(path,"/subtitle/task_queue/settings")?"PUT":NULL;
         static const char service_token_header[] = "x-videoroll-internal-token:";
         char supplied_token[VR_HTTP_HEADER_CAPACITY];
         char expected_token[68];
@@ -5181,8 +5198,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         const char *token_start = supplied_token;
         size_t token_length;
         if (!have_token || supplied_token[0] == '\0') {
-            return queue_response(wsi, session, HTTP_STATUS_UNAUTHORIZED,
-                                  "{\"detail\":\"internal service credentials required\"}");
+            return queue_response_with_type_allow(wsi,session,HTTP_STATUS_UNAUTHORIZED,
+                                  "{\"detail\":\"internal service credentials required\"}","application/json",NULL,NULL,method_allow);
         }
         token_length = strlen(supplied_token);
         while (token_length > 0U && (*token_start == ' ' || *token_start == '\t')) {
@@ -5194,8 +5211,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             --token_length;
         }
         if (token_length == 0U) {
-            return queue_response(wsi, session, HTTP_STATUS_UNAUTHORIZED,
-                                  "{\"detail\":\"internal service credentials required\"}");
+            return queue_response_with_type_allow(wsi,session,HTTP_STATUS_UNAUTHORIZED,
+                                  "{\"detail\":\"internal service credentials required\"}","application/json",NULL,NULL,method_allow);
         }
         if (!vr_auth_internal_service_token(context->config, expected_token,
                                             sizeof(expected_token), &auth_error) ||
@@ -5204,13 +5221,13 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                            (const unsigned char *)expected_token,
                                            token_length)) {
             vr_crypto_clear(expected_token, sizeof(expected_token));
-            return queue_response(wsi, session, HTTP_STATUS_FORBIDDEN,
-                                  "{\"detail\":\"invalid internal service credentials\"}");
+            return queue_response_with_type_allow(wsi,session,HTTP_STATUS_FORBIDDEN,
+                                  "{\"detail\":\"invalid internal service credentials\"}","application/json",NULL,NULL,method_allow);
         }
         vr_crypto_clear(expected_token, sizeof(expected_token));
         if (route == NULL) {
-            return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
-                                  "{\"detail\":\"Not Found\"}");
+            return queue_response_with_type_allow(wsi,session,HTTP_STATUS_NOT_FOUND,
+                                  "{\"detail\":\"Not Found\"}","application/json",NULL,NULL,method_allow);
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
         if (strcmp(route->service,"subtitle_service")==0 &&
@@ -5720,6 +5737,15 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         !strcmp(route->handler,"proxy_subtitle_browser_operation") &&
         !strcmp(session->method,"GET") && !strcmp(path,"/subtitle/agents/videos"))
         return subtitle_broker_handler(wsi,session,context,"agent_videos");
+    if (!strcmp(route->service,"orchestrator_api") &&
+        !strcmp(route->handler,"proxy_subtitle_browser_operation") &&
+        !strcmp(session->method,"GET") && !strcmp(path,"/subtitle/asr/runtime"))
+        return subtitle_broker_handler(wsi,session,context,"asr_runtime");
+    if (!strcmp(route->service,"orchestrator_api") &&
+        !strcmp(route->handler,"proxy_subtitle_browser_operation") &&
+        !strcmp(session->method,"GET") && !strcmp(path,"/subtitle/task_queue/settings"))
+        return queue_response_with_type_allow(wsi,session,405U,
+            "{\"detail\":\"Method Not Allowed\"}","application/json",NULL,NULL,"PUT");
 
     if (subtitle_browser_mutation_denied(route,session->method,path))
         return queue_response(wsi,session,404U,

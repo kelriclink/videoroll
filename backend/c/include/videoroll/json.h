@@ -89,6 +89,11 @@ bool vr_json_object_array_object_set_i64(vr_json_document *document,
                                          vr_error *error);
 /* Copy an immutable source Value, last duplicate keys win recursively,
  * maximum 127 container depth; missing source is JSON null. */
+/* Clone an immutable object into an independently owned mutable document,
+ * recursively resolving duplicate keys last-wins, depth <=127. Only write/
+ * root mutation APIs apply to the returned copy. */
+bool vr_json_clone_object_last(const vr_json_document *source,vr_json_value object,
+                                vr_json_document **output,vr_error *error);
 bool vr_json_object_array_object_copy_value(vr_json_document *document,
                                            const char *array_key,size_t index,const char *key,
                                            const vr_json_document *source,vr_json_value value,vr_error *error);

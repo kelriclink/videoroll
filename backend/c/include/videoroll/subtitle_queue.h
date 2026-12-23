@@ -11,4 +11,8 @@ int vr_subtitle_queue_settings_write(vr_db_pool *db,uint32_t worker_count,
                                      const char **detail,vr_error *error);
 bool vr_subtitle_task_queue_read(vr_db_pool *db,uint32_t worker_count,int64_t limit,
                                   const char *storage_root,const atomic_bool *cancel,char **response,vr_error *error);
+/* Read status-only broker frame + live assignment projection. Never starts
+ * inference; local CUDA resident sessions are not implemented in C. */
+bool vr_subtitle_asr_runtime_read(vr_db_pool *db,const char *storage_root,
+                                   const atomic_bool *cancel,char **response,vr_error *error);
 #endif
