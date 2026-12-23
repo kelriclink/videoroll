@@ -80,3 +80,80 @@ serde_json-a8f023c86f47a11a, uuid-13972e30c4b3aa0b,
 http-5210ff9651d98baa, reqwest-3b6ae1840e873e87 rlibs.
 Actual socket handshake, reconnect, timed events, auth and
 backpressure remain next private synthetic listener stage.
+
+## Stage 2: actual private synthetic WebSocket listener
+
+Same VR_WITH_REALTIME_CONTRACT_TEST OFF-default adds noninstalled
+vr_realtime_ws_fixture_test. Requires explicit fixture-only flag,
+current private netns != parent, if_nameindex sole lo. Binds only
+127.0.0.1:18300 inside disposable user/net ns. Original Rust oracle
+on18301 compiled actual source ws/allowed_origin/send/serve/router,
+valid_topic/parse_topics/decode_change/BUS from realtime.rs. Explicit
+substitutions only: stub AppState with no DB, original cookie parser
+and synthetic marker equality instead of real admin-cookie HMAC/
+DB auth, fixture GET injection of synthetic Change/Gap instead of
+PG LISTEN, one synthetic resource/queue/login row (no host sampling/
+GPU/tasks/accounts). Rust original serve/timers/frames untouched.
+No production route/auth/backend, no external requests.
+
+C fixture LWS filter reads Host/Origin/Cookie raw lengths, rejects
+known duplicate fragments and embedded NUL, uses prior strict origin
+helper and synthetic cookie only; upgrade 101 then exact close code/
+reason. Real WebSocket frames with fragment accumulation bounded8192,
+binary discarded without buffering, UTF8 LWS validation, real close
+1009 on oversized text, per-connection state and random v4 IDs.
+Event-loop-only session list, outbound count16/aggregate256KiB,
+monotonic five-second oldest queued timeout, close1013 on conservative
+queue overflow, no worker or DB. Real monotonic 20s heartbeat, dirty
+800ms flush, resources3s, queue20s and one static login row2s with
+unchanged suppression/reset (not full original multi-platform
+dedup). Fixture poll granularity100ms; compare event order where
+specified (ack then resync, deletion then resync), not Tokio select's
+nondeterministic independent snapshot order. Test-only health and
+marker-gated synthetic notify/gap/burst GET endpoints, no real task
+effect. JSON ready/queue/resource/login/entity envelopes use native
+codec; generated event/connection IDs checked as v4 and timestamps
+fresh RFC3339, normalized for comparison; task.deleted topic set
+order normalized only.
+
+Actual private paired Rust/C tests:
+- 101 then origin4403 (missing/mismatch/port) before auth4401
+  (missing/wrong synthetic cookie), exact reason, correct ready
+  with query ignored; new connection new UUID on reconnect.
+- Real protocol Ping/Pong and >8192 binary ignored, fragmented
+  text subscribed/sorted then resync; invalid JSON/op/topic count,
+  silent application pong with exact8192 followed by valid frame;
+  oversized8193 close1009 exact reason. Synthetic notify/delete
+  targeted immediate then dirty resync and Gap targeted resync.
+- Resource/queue/login snapshot values exactly match synthetic
+  original serve, remove+readd publishing resets login snapshot,
+  unchanged login suppressed across actual2s poll. Both idle peers
+  emit actual20s heartbeat within18.5..24.5s, app pong accepted.
+- Conservative C-only burst32 notifications in one callback
+  closes1013 (queue cap16), health still responsive. This is a
+  bounded queue admission proof, NOT original send timeout5s
+  parity or measured slow TCP reader/backpressure. No socket
+  payload outside private namespace.
+- Invalid UTF8 original EOF vs C explicit1007 fail-closed.
+  Raw Cookie NUL or later duplicate NUL Rust HTTP400 vs C 101
+  close4401/no ready; valid-first duplicate Origin/Cookie original
+  ready vs conservative C close4403/4401. Exact raw cases asserted.
+- **Verified cutover blocker:** /%77s/events and
+  /bogus/../ws/events original404, LWS pre-callback normalization
+  accepts handshake then missing-cookie4401. Tests intentionally
+  unauthenticated and no event data; cannot expose live WS path
+  before raw target admission. No claim all malformed headers
+  rejected pre-upgrade or actual auth/session parity.
+
+Normal repeats and ASan/UBSan/LSan fixture+codec (prebuilt vendor
+libraries) pass, offline162 exact+9 strict rerun, full C build,
+217-route audit unchanged and no realtime helper in videoroll-c.
+Oracle additional Axum4ff9844633d3e2c1, Tokio d55a419280b0f24b,
+Chrono dc82f54a0adbcaa5, futures_util0de83c1f830f0ac4, same
+serde_json-a8f023c86f47a11a/uuid13972e30c4b3aa0b pair, Rust2024.
+Still missing: real admin cookie/HMAC/DB verification, trusted
+raw upgrade ingress path and header byte identity, PG LISTEN
+commit/rollback and reconnection/gap/broadcast lag, actual queue/
+resource/login DB/runtime DTO snapshots and caching, slow reader/
+send timeout exactness, full connection lifetime and production
+gateway/WS routes. Default /ws/events remains not_started.
