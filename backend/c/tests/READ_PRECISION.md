@@ -824,3 +824,65 @@ Debug build passed; same final binary also passed 44 raw MIME-header and
 244 MIME classifier/mutation regressions, unit and contract audit. No
 production/route counts changes; actual source position precision not
 claimed.
+
+## Worker bearer raw header bytes and first-field authorization
+
+Original `remote_render/routes.rs::bearer` uses first
+`HeaderMap::get(AUTHORIZATION)`, then `HeaderValue::to_str` visible ASCII
+(HTAB permitted) and exact native `Bearer ` + 64 ASCII hex. Native token
+hash must match enabled enrolled worker, then execution ownership/fence
+and lease. `render_worker_wire_v1.rs::token` uses same first field and
+visible-ASCII conversion, case-insensitive scheme and `vrw_` token length
+16..256, enabled original Python worker and revocation check; local
+bootstrap uses same first header, loopback/private admission and exact
+configured secret. The separate one-time `/enroll` route uses body token,
+not bearer; this change deliberately leaves it and generic application
+auth untouched. Original `execution_output_upload` extracts multipart
+before native auth; actual callback flow auth/owner/lease before any
+output FS writes. Existing differences in malformed JSON, Multipart
+boundary ordering, and global raw ingress are independent.
+
+Actual raw HTTP pre-edit: valid enrolled bearer prefix plus NUL suffix
+Rust transport400/empty, C200 disclosed synthetic protected artifact
+bytes and registered output metadata; same malformed header C200 cleared
+paused failure lease and committed noop completion receipt. Partial
+upload with same bad header opened a `.uploading` temp file in C before
+body completion, removed on disconnect; original Rust created no file.
+Valid owner first plus wrong/same second Authorization field Rust200,
+C aggregate401; wrong/empty first then owner denied both. LWS 4.3.5
+raw `lws_hdr_total_length`/copy/fragment instrumentation in an isolated
+API verified full byte count with NUL, zero padding in aggregate, exact
+first fragment and separately preserved second field including empty
+first; NUL in later field preserved in aggregate. Temporary probe removed.
+
+Scoped `worker_copy_authorization` validates aggregate bounds, exact copy,
+terminator and NUL/C0/DEL exclusion, then exact first fragment; clears
+aggregate credential bytes before retaining only first. First obs-text
+becomes absent as Rust `HeaderValue::to_str` rejects it; later opaque
+field doesn't override first. Missing/empty first continues to downstream
+existing auth/body/query semantics. Malformed raw transport bytes fail
+closed 401 at scoped C admission (Rust Hyper400). Uses only artifact,
+output probe, upload preflight and worker wire dispatcher except body-only
+enrollment, before service DB/FS access. No global raw-header policy,
+worker UUID change, body/parser ordering change or auth/service SQL change.
+
+Actual `worker_authorization_header_differential.py` passed 95 cases per
+worker route root (190 total) plus six opaque-byte/scheme checks. Native
+artifact binary and output probe identity, native/legacy cancel and legacy
+probe, completion/failure/heartbeat/progress/log/worker heartbeat/claim,
+legacy progress and local bootstrap all exercised with correct first
+credential/duplicate later, NUL/control/incorrect/empty first. Rejections
+left full relevant rows unchanged; valid original first authorized as
+before. Regular enrollment with valid body-only token and absent bearer
+still succeeds. Synthetic partial upload valid first duplicate creates
+temporary file during the incomplete stream and both APIs clean on
+socket disconnect; malformed/incorrect auth creates no temp and never
+mutates execution row. No real media or ffprobe. Additional raw legacy
+credential whose hash actually matches opaque first bytes denied by both;
+later opaque duplicate ignored when first valid legacy mixed-case scheme;
+native lower-case scheme denied. Existing duplicate body checks (152),
+protected read/worker/14 Range/missing regressions, Debug C17 build,
+progress unit and route audit passed. Body-only enrollment malformed
+raw HTTP and global transport/header limits, multipart Content-Type/body
+boundary validation remain distinct ingress acceptance work; no general
+header or production safety claim.

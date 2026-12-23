@@ -426,6 +426,50 @@ static bool copy_header(struct lws *wsi, enum lws_token_indexes token,
     return true;
 }
 
+/* Native/legacy worker bearer handlers read HeaderMap::get (first
+ * Authorization field), with HeaderValue::to_str before token validation.
+ * LWS aggregate copies can include NUL bytes and comma-join repeats.
+ * Validate all raw field bytes/lengths before using the first fragment;
+ * do not reinterpret a valid credential prefix followed by NUL. */
+static bool worker_copy_authorization(struct lws *wsi,
+                                      char output[VR_HTTP_HEADER_CAPACITY]) {
+    const enum lws_token_indexes token=WSI_TOKEN_HTTP_AUTHORIZATION;
+    const int total=lws_hdr_total_length(wsi,token);
+    memset(output,0xff,VR_HTTP_HEADER_CAPACITY);
+    if (total==0) goto absent;
+    if (total<0 || (size_t)total>=VR_HTTP_HEADER_CAPACITY) goto invalid;
+    int copied=lws_hdr_copy(wsi,output,(int)VR_HTTP_HEADER_CAPACITY,token);
+    if (copied!=total || memchr(output,'\0',(size_t)total)!=NULL ||
+        output[total]!='\0') goto invalid;
+    for (int i=0;i<total;++i) {
+        const unsigned char c=(unsigned char)output[i];
+        if ((c<32U && c!='\t') || c==127U) goto invalid;
+    }
+    const int first=lws_hdr_fragment_length(wsi,token,0);
+    if (first<0 || first>total) goto invalid;
+    /* Clear the aggregate (which may include another credential) before
+     * retaining only the exact first field in the caller's buffer. */
+    memset(output,0xff,VR_HTTP_HEADER_CAPACITY);
+    copied=lws_hdr_copy_fragment(wsi,output,(int)VR_HTTP_HEADER_CAPACITY,token,0);
+    if (copied!=first || memchr(output,'\0',(size_t)first)!=NULL ||
+        output[first]!='\0') goto invalid;
+    for (int i=0;i<first;++i) {
+        /* Hyper accepts obs-text bytes in a field value, but Rust
+         * HeaderValue::to_str only admits visible ASCII or HTAB. Treat
+         * a non-ASCII first field as absent, preserving JSON/Query
+         * extraction ordering for otherwise valid HTTP messages. */
+        if ((unsigned char)output[i]>=127U) goto absent;
+    }
+    memset(output+(size_t)first+1U,0,VR_HTTP_HEADER_CAPACITY-(size_t)first-1U);
+    return true;
+absent:
+    vr_crypto_clear(output,VR_HTTP_HEADER_CAPACITY);
+    return true;
+invalid:
+    vr_crypto_clear(output,VR_HTTP_HEADER_CAPACITY);
+    return false;
+}
+
 static bool copy_internal_token_header(struct lws *wsi,
                                        char output[VR_HTTP_HEADER_CAPACITY]) {
     static const char name[] = "x-videoroll-v2-internal-token:";
@@ -3855,9 +3899,9 @@ static int download_worker_artifact(struct lws *wsi, vr_http_session *session,
         return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST,
                                         invalid_uuid, "text/plain; charset=utf-8", NULL, NULL);
     }
-    if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization)) {
-        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                              "{\"detail\":\"internal server error\"}");
+    if (!worker_copy_authorization(wsi,authorization)) {
+        return queue_response(wsi,session,HTTP_STATUS_UNAUTHORIZED,
+                              "{\"detail\":\"not authorized\"}");
     }
     status = vr_worker_artifact_open(context->database,
                                      context->config->storage_root,
@@ -3945,9 +3989,9 @@ static int probe_worker_output(struct lws *wsi, vr_http_session *session,
         return queue_render_management_detail(wsi, session, HTTP_STATUS_BAD_REQUEST,
                                               "invalid render worker request");
     }
-    if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization)) {
-        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                              "{\"detail\":\"internal server error\"}");
+    if (!worker_copy_authorization(wsi,authorization)) {
+        return queue_response(wsi,session,HTTP_STATUS_UNAUTHORIZED,
+                              "{\"detail\":\"not authorized\"}");
     }
     status = vr_worker_output_probe(context->database, authorization, execution_id,
                                     fence_token, &response, &response_length,
@@ -4002,8 +4046,11 @@ static int start_worker_output_upload(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid UUID\"}");
     }
-    if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization) ||
-        !copy_header(wsi, WSI_TOKEN_HTTP_CONTENT_TYPE, content_type)) {
+    if (!worker_copy_authorization(wsi,authorization)) {
+        return queue_response(wsi,session,HTTP_STATUS_UNAUTHORIZED,
+                              "{\"detail\":\"not authorized\"}");
+    }
+    if (!copy_header(wsi, WSI_TOKEN_HTTP_CONTENT_TYPE, content_type)) {
         vr_crypto_clear(authorization, sizeof(authorization));
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
@@ -4848,7 +4895,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return queue_response_with_type(wsi,session,415U,
                 "Expected request with `Content-Type: application/json`",
                 "text/plain; charset=utf-8",NULL,NULL);
-        if (!copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization))
+        /* Enrollment uses a one-time body token, not bearer authorization;
+         * preserve that separate route's previous header handling. */
+        const bool auth_header_ok=!strcmp(route->handler,"enroll")
+            ? copy_header(wsi,WSI_TOKEN_HTTP_AUTHORIZATION,authorization)
+            : worker_copy_authorization(wsi,authorization);
+        if (!auth_header_ok)
             return queue_response(wsi, session, 401, "{\"detail\":\"not authorized\"}");
         if (!strcmp(route->handler, "local_enroll")) {
             const char *secret = context->config->bootstrap_secret;
