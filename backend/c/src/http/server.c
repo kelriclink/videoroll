@@ -1554,8 +1554,28 @@ static bool bilibili_auth_json_content_type(struct lws *wsi) {
  * helper unchanged: its distinct adapter error behavior is not this scope. */
 static bool worker_json_content_type(struct lws *wsi) {
     char content_type[VR_HTTP_HEADER_CAPACITY];
-    if (!copy_header(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,content_type) ||
-        strncasecmp(content_type,"application/",12U)!=0) return false;
+    /* LWS exposes raw header byte lengths and preserves repeated headers
+     * as fragments. Its aggregate copy can contain embedded NUL even when
+     * the prefix is valid JSON MIME. Reject any truncated/ambiguous copy
+     * or invalid field-value control before selecting the first fragment,
+     * which matches Axum HeaderMap::get for repeated Content-Type. */
+    const int total=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE);
+    if (total<=0 || (size_t)total>=sizeof(content_type)) return false;
+    memset(content_type,0xff,sizeof(content_type));
+    int copied=lws_hdr_copy(wsi,content_type,(int)sizeof(content_type),WSI_TOKEN_HTTP_CONTENT_TYPE);
+    if (copied!=total || memchr(content_type,'\0',(size_t)total)!=NULL ||
+        content_type[total]!='\0') return false;
+    for (int i=0;i<total;++i) {
+        const unsigned char c=(unsigned char)content_type[i];
+        if ((c<32U && c!='\t') || c==127U) return false;
+    }
+    const int first=lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,0);
+    if (first<=0 || first>total) return false;
+    memset(content_type,0xff,sizeof(content_type));
+    copied=lws_hdr_copy_fragment(wsi,content_type,(int)sizeof(content_type),
+                                WSI_TOKEN_HTTP_CONTENT_TYPE,0);
+    if (copied!=first || memchr(content_type,'\0',(size_t)first)!=NULL ||
+        content_type[first]!='\0' || strncasecmp(content_type,"application/",12U)!=0) return false;
     const char *subtype=content_type+12U;
     const char *p=subtype;
     const char *plus=NULL;

@@ -753,3 +753,40 @@ unit and 217-route audit passed. Duplicate known struct field admission
 was separately observed Rust422 vs C200 mutation and is explicitly a
 separate guard/follow-up; malformed JSON detail/body status outside MIME
 not claimed exact.
+
+### Worker MIME raw Content-Type length and first-header hardening
+
+Review found that generic LWS `copy_header` does not establish exact
+copied length or exclude embedded NUL. Actual raw HTTP/1.1 before this
+follow-up confirmed legal MIME prefix plus NUL suffix (`application/json`
+or charset parameter) Rust transport400 unchanged, C200 cleared an owned
+stopped lease **or committed a noop receipt**. The repeated Content-Type
+case also differed: first JSON then text/plain/malformed/empty/JSON was
+accepted by original Rust's `HeaderMap::get` first-header semantics while
+LWS aggregated header failed the MIME parser. First invalid then JSON was
+rejected by both.
+
+Installed libwebsockets 4.3.5 documented `lws_hdr_total_length`,
+`lws_hdr_copy`, `lws_hdr_fragment_length` and `lws_hdr_copy_fragment` APIs
+were probed in an isolated API process using temporary LD_PRELOAD
+instrumentation. Result: single NUL header reports full byte length and
+copy length (aggregate contains original NUL/zero padding); repeated
+headers have a comma-joined aggregate, with individually accessible first
+fragment (including zero-length first field) and subsequent fragments.
+Later repeated field with NUL is present in aggregate bytes too. Scoped
+worker MIME admission now bounds aggregate length, demands exact copy
+and terminator, rejects NUL/control anywhere in aggregate before selecting
+first fragment, then demands exact first-fragment length/copy/terminator
+and no NUL. Buffers initialized to sentinel, no reliance on C-string
+length after possibly truncated copy. This preserves original valid first
+header precedence without ignoring invalid bytes in later fields. Invalid
+raw header NUL still differs at transport: Rust400, C scoped415; both
+fail closed without mutation. Bilibili and other headers unchanged; no
+claim raw ingress ambiguity or all transport limits are resolved.
+
+Actual `worker_body_mime_differential.py --header-wire` passed 44 raw
+valid-owner cases across both HTTP roots and callbacks, NUL in first or
+later field never mutated execution/receipt; first invalid/empty then
+JSON denied, valid JSON first plus later textual invalid/empty/JSON
+accepted exact original semantics. Original 244 MIME regression, Debug
+C17 build, download progress unit and route audit also passed.

@@ -9,6 +9,8 @@ import http.client
 import json
 from pathlib import Path
 import subprocess
+import socket
+import sys
 import tempfile
 from uuid import uuid4
 import worker_failure_fence_differential as failure
@@ -40,6 +42,58 @@ def raw(port,path,body,ctype,token=''):
         if media=='application/json': payload=json.loads(payload)
         return status,media,payload
     finally: conn.close()
+
+
+def raw_fields(port,path,body,fields,token):
+    # http.client.request cannot emit embedded NUL or repeated values as
+    # independently controlled raw header fields.
+    request=(f'POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Length: {len(body)}\r\n'.encode()+
+             b''.join(b'Content-Type: '+value+b'\r\n' for value in fields)+b'\r\n'+body)
+    with socket.create_connection(('127.0.0.1',port),timeout=10) as sock:
+        sock.sendall(request)
+        try:
+            response=http.client.HTTPResponse(sock);response.begin()
+            status=response.status;media=response.getheader('content-type');value=response.read()
+            return status,media,json.loads(value) if media=='application/json' else value
+        except (OSError,http.client.HTTPException): return None,None,None
+
+
+def run_header_wire(root,ports):
+    count=0
+    for alias in ('/render-workers/v1','/api/render-workers/v1'):
+        for action in ('fail','complete'):
+            def seeded():
+                if action=='fail':
+                    e,j,token,_=failure.seed('paused')
+                    return e,token,lambda:failure.snapshot(e,j),lambda:failure.semantic(e,j)['leased'] is False
+                v=completion.seed(root,'noop')
+                def committed():
+                    p=completion.projection(v)
+                    return p['execution']=='completed' and p['receipt']==p['job_receipt']==completion.receipt(v)
+                return v['e'],v['token'],lambda:completion.snapshot(v),committed
+            e,token,snapshot,_=seeded();before=snapshot()
+            body=json.dumps({'fence_token':failure.report.FENCE,**({'error':'fixture stop'} if action=='fail' else {'output':{}})}).encode()
+            path=f'{alias}/executions/{e}/{action}'
+            for fields in ((b'application/json\x00junk',),(b'application/json; charset=utf-8\x00junk',),
+                           (b'application/json',b'text/plain\x00junk'),(b'application/json\x00junk',b'application/json')):
+                a,b=[raw_fields(port,path,body,fields,token) for port in ports]
+                # Hyper rejects NUL at transport (400); LWS exposes NUL in
+                # its copied bytes, so the scoped admission returns 415.
+                assert a[0] in (None,400) and b==MISSING and snapshot()==before,(alias,action,fields,a,b)
+                count+=1
+            for fields in ((b'text/plain',b'application/json'),(b'',b'application/json'),
+                           (b'application/json; x',b'application/json')):
+                results=[raw_fields(port,path,body,fields,token) for port in ports]
+                assert results==[MISSING,MISSING] and snapshot()==before,(alias,action,fields,results)
+                count+=1
+            for fields in ((b'application/json',b'text/plain'),(b'application/json',b'application/json; x'),
+                           (b'application/json',b''),(b'application/json',b'application/json')):
+                for port in ports:
+                    e2,token2,_,committed=seeded()
+                    result=raw_fields(port,f'{alias}/executions/{e2}/{action}',body,fields,token2)
+                    assert result[0]==200 and committed(),(alias,action,fields,result)
+                count+=1
+    print(f'PASS {count} raw repeated/NUL Content-Type cases; valid owner NUL never mutates, exact first-header duplicate precedence',flush=True)
 
 
 def run(root,ports):
@@ -100,7 +154,9 @@ def main():
             root=Path(d); instances=[]
             try:
                 for binary in (f.RUST,f.C):instances.append(f.start(binary,root,db))
-                run(root,[i[2] for i in instances])
+                ports=[i[2] for i in instances]
+                if sys.argv[1:]==['--header-wire']: run_header_wire(root,ports)
+                else: run(root,ports)
             finally:
                 for instance in reversed(instances):f.stop(instance)
     finally:
