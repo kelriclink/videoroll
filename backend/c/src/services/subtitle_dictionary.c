@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_dictionary.h"
+#include "videoroll/subtitle_knowledge_term.h"
 #include "videoroll/agent_verification.h"
 #include "yyjson.h"
 #include <math.h>
@@ -404,8 +405,6 @@ static int64_t promote_now_ms(void){
     return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
 }
 
-#define PROMOTE_TEXT_MAX (1024U*1024U)
-#define PROMOTE_ALIAS_MAX (2U*1024U*1024U)
 #define PROMOTE_SPACE_SQL "U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000'"
 /* Rust decodes whole JSONB Values before promotion. Refuse oversized,
  * unusually deep or potentially non-f64 numeric JSON rather than silently
@@ -413,62 +412,7 @@ static int64_t promote_now_ms(void){
 #define PROMOTE_JSON_SAFE(col) "(CASE WHEN octet_length((" col ")::text)<=2097152 THEN " \
     "NOT jsonb_path_exists((" col "),'strict $.**{64}') AND " \
     "NOT jsonb_path_exists((" col "),'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') ELSE false END)"
-static char *promote_trim(const char *s,size_t n){
-    size_t start=0,len=0;
-    if(!s||n>PROMOTE_TEXT_MAX||memchr(s,0,n)||!vr_management_trim_unicode_space(s,n,&start,&len))return NULL;
-    return strndup(s+start,len);
-}
-static char *promote_trim_text(const char *s){return s?promote_trim(s,strlen(s)):NULL;}
-static char *promote_normalize(const char *term){
-    size_t n=strlen(term);if(n>PROMOTE_TEXT_MAX)return NULL;
-    UErrorCode err=U_ZERO_ERROR;UCaseMap *map=ucasemap_open("",0,&err);char *low=NULL,*out=NULL;
-    if(!map||U_FAILURE(err))goto done;
-    int32_t required=ucasemap_utf8ToLower(map,NULL,0,term,(int32_t)n,&err);
-    if(required<0||required>(int32_t)(3U*PROMOTE_TEXT_MAX)||(err!=U_BUFFER_OVERFLOW_ERROR&&U_FAILURE(err)))goto done;
-    low=malloc((size_t)required+1);if(!low)goto done;
-    err=U_ZERO_ERROR;int32_t got=ucasemap_utf8ToLower(map,low,required+1,term,(int32_t)n,&err);
-    if(U_FAILURE(err)||got!=required)goto done;
-    out=malloc((size_t)got+1);if(!out)goto done;
-    int32_t at=0;size_t used=0;bool space=false;
-    while(at<got){int32_t start=at;UChar32 cp;U8_NEXT((const uint8_t*)low,at,got,cp);
-        if(cp<0){free(out);out=NULL;goto done;}
-        if(u_isUWhiteSpace(cp)||cp=='-'||cp=='_'){space=used!=0;continue;}
-        if(space)out[used++]=' ';
-        space=false;size_t width=(size_t)(at-start);memcpy(out+used,low+start,width);used+=width;
-    }
-    out[used]=0;
-done:
-    if(map)ucasemap_close(map);
-    free(low);return out;
-}
-typedef struct {yyjson_mut_doc *doc;yyjson_mut_val *arr;bool failed;size_t charged;} promote_alias_state;
-static bool promote_alias_visit(const vr_json_document *doc,vr_json_value value,size_t i,void *ctx){
-    (void)i;promote_alias_state *s=ctx;const char *text;size_t n;
-    if(!vr_json_value_is_string(doc,value,&text,&n))return true;
-    char *trimmed=promote_trim(text,n);
-    if(!trimmed){s->failed=true;return false;}
-    size_t len=strlen(trimmed);
-    if(len){
-        if(len+64U>PROMOTE_ALIAS_MAX-s->charged){s->failed=true;free(trimmed);return false;}
-        s->charged+=len+64U;
-        yyjson_mut_val *v=yyjson_mut_strncpy(s->doc,trimmed,len);
-        if(!v||!yyjson_mut_arr_append(s->arr,v))s->failed=true;
-    }
-    free(trimmed);return !s->failed;
-}
-static char *promote_aliases_json(const char *raw,vr_error *error){
-    vr_json_document *doc=NULL;
-    if(!raw||!vr_json_parse(raw,strlen(raw),PROMOTE_ALIAS_MAX,&doc,error))return NULL;
-    promote_alias_state a={.doc=yyjson_mut_doc_new(NULL)};
-    a.arr=a.doc?yyjson_mut_arr(a.doc):NULL;char *result=NULL;
-    if(!a.arr)goto done;
-    yyjson_mut_doc_set_root(a.doc,a.arr);
-    vr_json_value root=vr_json_root_value(doc);
-    if(vr_json_value_is_array(doc,root)&&!vr_json_array_visit(doc,root,promote_alias_visit,&a))goto done;
-    if(!a.failed)result=yyjson_mut_write(a.doc,0,NULL);
-done:
-    yyjson_mut_doc_free(a.doc);vr_json_document_free(doc);return result;
-}
+static char *promote_trim_text(const char *s){return s?vr_knowledge_term_trim(s,strlen(s)):NULL;}
 static char *promote_sources_json(const char *name,const char *slug,const char *url,const char *license_url,
                           const char *license,const char *attribution,const char *id){
     yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);yyjson_mut_val *arr=doc?yyjson_mut_arr(doc):NULL;
@@ -481,42 +425,6 @@ static char *promote_sources_json(const char *name,const char *slug,const char *
     }
     yyjson_mut_doc_free(doc);return result;
 }
-static bool promote_active(const atomic_bool *cancelled,int64_t deadline){
-    int64_t now=promote_now_ms();return !promote_cancelled(cancelled)&&now>=0&&now<deadline;
-}
-/* Restrictive proof of original missing-key OpenAI fallback. All comparisons
- * of configured credential/endpoint happen in PostgreSQL. No raw key or URL
- * is projected, decoded, logged, or passed to a client/model. */
-static int promote_no_key_config(vr_db_transaction *tx,char **domain,vr_error *error){
-    *domain=NULL;vr_db_result *r=NULL;int status=500;
-    static const char sql[]=
-        "SELECT COALESCE(jsonb_typeof(value_json)='object' AND " PROMOTE_JSON_SAFE("value_json") " AND "
-        "(CASE WHEN jsonb_typeof(value_json->'rag_embedding_provider')='string' THEN "
-          "(value_json->>'rag_embedding_provider'='' OR translate(btrim(value_json->>'rag_embedding_provider'," PROMOTE_SPACE_SQL "),"
-          "'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='openai') "
-          "WHEN value_json->'rag_embedding_provider' IS NULL OR jsonb_typeof(value_json->'rag_embedding_provider')='null' THEN true ELSE false END) AND "
-        "(value_json->'rag_embedding_openai' IS NULL OR jsonb_typeof(value_json->'rag_embedding_openai') IN ('null','object')) AND "
-        "(CASE WHEN jsonb_typeof(value_json#>'{rag_embedding_openai,api_key_enc}')='string' THEN "
-          "btrim(value_json#>>'{rag_embedding_openai,api_key_enc}'," PROMOTE_SPACE_SQL ")='' "
-          "WHEN value_json#>'{rag_embedding_openai,api_key_enc}' IS NULL OR jsonb_typeof(value_json#>'{rag_embedding_openai,api_key_enc}')='null' THEN true ELSE false END) AND "
-        "(CASE WHEN jsonb_typeof(value_json#>'{rag_embedding_openai,base_url}')='string' THEN "
-          "(btrim(value_json#>>'{rag_embedding_openai,base_url}'," PROMOTE_SPACE_SQL ")='' OR "
-          "rtrim(btrim(value_json#>>'{rag_embedding_openai,base_url}'," PROMOTE_SPACE_SQL "),'/') IN "
-          "('https://api.openai.com','https://api.openai.com/v1','https://api.openai.com/v1/embeddings','http://127.0.0.1:1/v1')) "
-          "WHEN value_json#>'{rag_embedding_openai,base_url}' IS NULL OR jsonb_typeof(value_json#>'{rag_embedding_openai,base_url}')='null' THEN true ELSE false END),false),"
-        "CASE WHEN jsonb_typeof(value_json->'rag_domain')='string' THEN CASE WHEN octet_length(value_json->>'rag_domain')<=1048576 THEN value_json->>'rag_domain' ELSE NULL END ELSE '' END "
-        "FROM app_settings WHERE key='subtitle.translate' FOR SHARE";
-    if(!vr_db_transaction_query(tx,sql,0,NULL,&r,error))goto done;
-    /* Absence of a row cannot be pinned against settings insertion safely. */
-    if(vr_db_result_rows(r)!=1){status=501;goto done;}
-    const char *allowed=vr_db_result_value(r,0,0,NULL);
-    if(!allowed||strcmp(allowed,"t")){status=501;goto done;}
-    const char *raw=vr_db_result_value(r,0,1,NULL);
-    if(!raw){status=503;goto done;}
-    *domain=promote_trim_text(raw);status=*domain?200:503;
-done:
-    vr_db_result_free(r);return status;
-}
 /* Entry/source and the settings row are already SHARE-locked in this
  * transaction. No-vector write exactly preserves existing embeddings. */
 static int promote_no_key_write(vr_db_transaction *tx,const char *entry_id,const char *status_input,size_t status_length,
@@ -524,7 +432,7 @@ static int promote_no_key_write(vr_db_transaction *tx,const char *entry_id,const
                          char item[37],vr_error *error){
     vr_db_result *r=NULL;
     char *term=NULL,*norm=NULL,*target=NULL,*domain=NULL,*description=NULL,*aliases=NULL,*sources=NULL,*status=NULL,*translation=NULL;
-    int code=500;char conf[64];
+    int code=500;
     static const char select[]=
         "SELECT e.term,e.target_lang,e.domain,e.definition,e.pos,e.aliases::text,e.quality::text,"
         "s.name,s.slug,s.source_url,s.license_url,s.license,s.attribution,t.translation "
@@ -537,7 +445,7 @@ static int promote_no_key_write(vr_db_transaction *tx,const char *entry_id,const
         "AND octet_length(s.name)<=1048576 AND octet_length(s.slug)<=1048576 AND octet_length(s.source_url)<=1048576 "
         "AND octet_length(s.license_url)<=1048576 AND octet_length(s.license)<=1048576 AND octet_length(s.attribution)<=1048576 "
         "AND octet_length(t.translation)<=1048576";
-    if(!promote_active(cancelled,deadline)){code=503;goto done;}
+    if(!vr_knowledge_term_active(cancelled,deadline)){code=503;goto done;}
     if(!vr_db_transaction_query(tx,select,1,(const char *const[]){entry_id},&r,error))goto done;
     if(vr_db_result_rows(r)!=1){code=503;goto done;}
     const char *v[14];size_t total=0;
@@ -547,44 +455,23 @@ static int promote_no_key_write(vr_db_transaction *tx,const char *entry_id,const
         total+=n;
     }
     translation=promote_trim_text(v[13]);term=promote_trim_text(v[0]);if(!term||!translation)goto done;
-    norm=promote_normalize(term);target=promote_trim_text(v[1]);domain=promote_trim_text(v[2]);description=promote_trim_text(v[3]);
+    norm=vr_knowledge_term_normalize(term);target=promote_trim_text(v[1]);domain=promote_trim_text(v[2]);description=promote_trim_text(v[3]);
     if(!norm||!target||!domain||!description)goto done;
     if(!*target){free(target);target=strdup("zh");}
     if(!*domain){free(domain);domain=strdup(rag_domain);}
     if(!*description){free(description);description=promote_trim_text(v[4]);}
-    aliases=promote_aliases_json(v[5],error);sources=promote_sources_json(v[7],v[8],v[9],v[10],v[11],v[12],entry_id);
-    status=promote_trim(status_input,status_length);
+    aliases=vr_knowledge_term_aliases_json(v[5],error);sources=promote_sources_json(v[7],v[8],v[9],v[10],v[11],v[12],entry_id);
+    status=vr_knowledge_term_trim(status_input,status_length);
     if(status&&!*status){free(status);status=strdup("approved");}
     if(!target||!domain||!description||!aliases||!sources||!status)goto done;
     char *end=NULL;double quality=strtod(v[6],&end);
     if(!end||*end||!isfinite(quality))quality=0.;
     double final=fmin(1.,fmax(0.,fmax(quality,confidence)));
-    (void)snprintf(conf,sizeof(conf),"%.17g",final);
     vr_db_result_free(r);r=NULL;
-    if(!promote_active(cancelled,deadline)){code=503;goto done;}
-    if(!vr_db_transaction_query(tx,"SELECT id::text FROM translation_knowledge_items WHERE item_type='term' "
-       "AND target_lang=$1 AND domain=$2 AND normalized_term=$3 LIMIT 1 FOR UPDATE",
-       3,(const char *const[]){target,domain,norm},&r,error))goto done;
-    bool existing=vr_db_result_rows(r)>0;
-    if(existing){const char *old=vr_db_result_value(r,0,0,NULL);if(!old||strlen(old)!=36)goto done;memcpy(item,old,37);}
-    vr_db_result_free(r);r=NULL;
-    if(!promote_active(cancelled,deadline)){code=503;goto done;}
-    if(existing){
-        if(!vr_db_transaction_query(tx,
-          "UPDATE translation_knowledge_items SET term=$2,translation=$3,aliases=$4::jsonb,title='',content='',"
-          "description=$5,sources=$6::jsonb,confidence=$7,status=$8,created_by='dictionary_import',"
-          "embedding=COALESCE($9::vector,embedding),embedding_model=CASE WHEN $10::text<>'' THEN $10 ELSE embedding_model END,"
-          "embedding_text_hash=CASE WHEN $11::text<>'' THEN $11 ELSE embedding_text_hash END,last_verified_at=now(),updated_at=now() WHERE id=$1::uuid RETURNING id::text",
-          11,(const char *const[]){item,term,translation,aliases,description,sources,conf,status,NULL,"",""},&r,error))goto done;
-    }else{
-        if(!vr_db_transaction_query(tx,
-          "INSERT INTO translation_knowledge_items(id,item_type,term,normalized_term,translation,target_lang,domain,aliases,title,content,description,sources,confidence,status,created_by,embedding,embedding_model,embedding_text_hash,last_verified_at)"
-          " VALUES(gen_random_uuid(),'term',$1,$2,$3,$4,$5,$6::jsonb,'','',$7,$8::jsonb,$9,$10,'dictionary_import',$11::vector,$12,$13,now()) RETURNING id::text",
-          13,(const char *const[]){term,norm,translation,target,domain,aliases,description,sources,conf,status,NULL,"",""},&r,error))goto done;
-    }
-    const char *out=vr_db_result_rows(r)==1?vr_db_result_value(r,0,0,NULL):NULL;
-    if(!out||strlen(out)!=36)goto done;
-    memcpy(item,out,37);code=200;
+    const vr_knowledge_term_row row={.kind="term",.term=term,.normalized=norm,.translation=translation,
+        .target_lang=target,.domain=domain,.aliases_json=aliases,.title="",.content="",.description=description,
+        .sources_json=sources,.status=status,.created_by="dictionary_import",.confidence=final};
+    code=vr_knowledge_term_write_no_vector(tx,&row,VR_KNOWLEDGE_TERM_DICTIONARY_DEDUPE,cancelled,deadline,item,error);
 done:
     vr_db_result_free(r);free(term);free(norm);free(target);free(domain);free(description);free(aliases);free(sources);free(status);free(translation);
     return code;
@@ -665,8 +552,8 @@ int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const a
     vr_db_result_free(result);result=NULL;
     /* Presence only; do not read or trim the environment secret. */
     if(getenv("SUBTITLE_RAG_EMBEDDING_API_KEY")!=NULL)goto unsupported;
-    if(!promote_active(cancelled,hard_deadline))goto interrupted;
-    int config_status=promote_no_key_config(tx,&rag_domain,error);
+    if(!vr_knowledge_term_active(cancelled,hard_deadline))goto interrupted;
+    int config_status=vr_knowledge_no_key_config(tx,&rag_domain,error);
     if(config_status==501)goto unsupported;
     if(config_status==503)goto interrupted;
     if(config_status!=200)goto done;
@@ -675,7 +562,7 @@ int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const a
     if(written!=200)goto done;
     char receipt[80];(void)snprintf(receipt,sizeof(receipt),"{\"knowledge_item_id\":\"%s\"}",item);
     success=strdup(receipt);if(!success)goto done;
-    if(!promote_active(cancelled,hard_deadline))goto interrupted;
+    if(!vr_knowledge_term_active(cancelled,hard_deadline))goto interrupted;
     if(getenv("SUBTITLE_RAG_EMBEDDING_API_KEY")!=NULL)goto unsupported;
     gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
     if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){status=409;payload="{\"detail\":\"conflict: V1 dictionary writes disabled\"}";goto done;}
