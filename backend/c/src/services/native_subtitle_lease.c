@@ -330,7 +330,8 @@ bool vr_native_subtitle_complete_reused_srt(vr_db_pool *db,const char *root,
     if(!srt_row(tx,"SELECT j.id FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
        " JOIN subtitle_jobs s ON s.id=j.id AND s.task_id=j.task_id AND s.operation_key=j.operation_key"
        " WHERE j.id=$3::uuid AND j.task_id=$1::uuid AND j.stage='subtitle' AND j.state='succeeded'"
-       " AND j.generation<$2::integer AND w.task_id=j.task_id AND w.generation=j.generation AND w.state<>'running'"
+       " AND j.generation<$2::integer AND w.task_id=j.task_id AND w.generation=j.generation"
+       " AND w.state IN ('succeeded','failed','canceled')"
        " AND j.result->>'srt_key'=$4 AND s.status::text='succeeded' FOR UPDATE OF j,w,s",
        4,(const char *const[]){p[0],gen,p[7],key},&row,error))goto done;
     vr_db_result_free(row);row=NULL;
@@ -387,9 +388,10 @@ bool vr_native_subtitle_complete_reused_srt(vr_db_pool *db,const char *root,
        " 'result',jsonb_build_object('srt_key',$3::text,'reused',true)))",3,(const char *const[]){p[1],p[2],key},true,error)||
        !srt_command(tx,"INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
        " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'render',$3::integer,'vr2:'||$1::uuid::text||':render:'||$3::text,'{}'::jsonb,5,'rust-v2')"
-       " ON CONFLICT(operation_key) DO NOTHING",3,(const char *const[]){p[1],p[0],gen},false,error))goto done;
-    /* Original idempotent next insert may hit an existing operation. Refuse
-     * an inconsistent or already executing next job rather than advancing. */
+       " ON CONFLICT(operation_key) DO NOTHING",3,(const char *const[]){p[1],p[0],gen},true,error))goto done;
+    /* A pre-existing next job with an unverified payload/result must never
+     * be adopted. This narrow scope requires fresh insertion; exact replay
+     * of our already committed success uses the read-only branch above. */
     if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE workflow_id=$1::uuid AND task_id=$2::uuid"
        " AND generation=$3::integer AND stage='render' AND operation_key='vr2:'||$1::uuid::text||':render:'||$3::text"
        " AND state='pending' AND attempts=0 AND max_attempts=5 AND lease_token IS NULL AND lease_until IS NULL FOR UPDATE",

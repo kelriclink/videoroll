@@ -136,7 +136,7 @@ def main():
         print("PASS guarded real Rust/C historical SRT reuse success, exact prior/current mirror and receipt, Task untouched and only pending Render; registered/unregistered proof, replay",flush=True)
         # Failed evidence checks must leave the native claim and original
         # mirrors/history entirely untouched. No synthetic raw file exists.
-        for mode in ("sha","size","missing","symlink","registry","registry_sha","latest","prior","prior_mirror","prior_active",
+        for mode in ("sha","size","missing","symlink","registry","registry_sha","latest","prior","prior_mirror","prior_active","prior_paused","prior_unknown","render_collision",
                      "mirror","mirror_expiry","raw","operation","stale","expiry","pause","owner",
                      "generation","parallel","dubbing","profile_dub","platform","special"):
             config={k:v for k,v in CFG.items() if k!="auto_dub_p2"} if mode=="profile_dub" else None
@@ -154,7 +154,12 @@ def main():
             elif mode=="latest":sql(f"INSERT INTO assets(id,task_id,kind,storage_key,created_at) VALUES(gen_random_uuid(),'{t}','subtitle_srt','sub/{t}/new.srt',now()+interval '1 hour')")
             elif mode=="prior":sql(f"UPDATE vr2_jobs SET result='{{}}' WHERE id='{x['prior']}'")
             elif mode=="prior_mirror":sql(f"UPDATE subtitle_jobs SET status='failed' WHERE id='{x['prior']}'")
-            elif mode=="prior_active":sql(f"UPDATE vr2_workflows SET state='running' WHERE id=(SELECT workflow_id FROM vr2_jobs WHERE id='{x['prior']}')")
+            elif mode in ("prior_active","prior_paused","prior_unknown"):
+                state={"prior_active":"running","prior_paused":"paused","prior_unknown":"unknown"}[mode]
+                sql(f"UPDATE vr2_workflows SET state='{state}' WHERE id=(SELECT workflow_id FROM vr2_jobs WHERE id='{x['prior']}')")
+            elif mode=="render_collision":
+                sql(f"INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,status,request_json,result_json,attempt_count,max_attempts,runtime_engine)"
+                    f" VALUES(gen_random_uuid(),'{w}','{t}','render',2,'vr2:{w}:render:2','pending','{{\"unverified\":true}}','{{\"result\":1}}',0,5,'rust-v2')")
             elif mode=="mirror":sql(f"UPDATE subtitle_jobs SET lease_owner='other' WHERE id='{j}'")
             elif mode=="mirror_expiry":sql(f"UPDATE subtitle_jobs SET lease_until=now()-interval '1 second' WHERE id='{j}'")
             elif mode=="raw":sql(f"INSERT INTO assets(id,task_id,kind,storage_key,created_at) VALUES(gen_random_uuid(),'{t}','video_raw','raw/{t}/new.mp4',now()+interval '1 hour')")

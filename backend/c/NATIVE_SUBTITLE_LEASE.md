@@ -184,7 +184,8 @@ original mirror or log, write/substitute SRT, or execute any model. Stricter
 scope: exact same-task legacy `sub/<Task>/...srt` historical regular file ≤8MiB,
 positive immutable asset SHA/size and current latest asset, prior lower
 generation succeeded native subtitle receipt and matching succeeded original
-mirror, prior workflow not active, exact current generation/operation/lease,
+mirror, prior workflow terminal (succeeded/failed/canceled only;
+paused/unknown/running deferred), exact current generation/operation/lease,
 own running original mirror with matching lease and latest raw input
 key (raw file never read), Rust-owned unstopped unpublished Task. Reject
 unsupported native-snapshot, selective/resume, special publication,
@@ -197,8 +198,10 @@ after bounded native nofollow descriptor hash and same-inode re-open, and
 on final mutation. More restrictive than Rust historical metadata-only reuse
 by design; missing evidence is not a successful native completion. Replay
 only recognizes exact stored same-task receipt plus correct existing Render
-identity and is read-only. Unknown next-stage collision/foreign/mismatched
-proof fails closed. No native current checkpoint, no-speech, or arbitrary
+identity and is read-only. New completion requires an actually inserted
+Render job; any pre-existing collision (even pending/no lease) is refused
+rather than adopting an unverified payload/result. Foreign/mismatched proof
+fails closed. No native current checkpoint, no-speech, or arbitrary
 success branch.
 
 `native_subtitle_reuse_differential.py` real guarded scoped Rust existing
