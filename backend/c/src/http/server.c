@@ -4944,6 +4944,30 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if (strcmp(session->method, "POST") == 0 &&
+        strcmp(route->handler, "auto_youtube") == 0 &&
+        strcmp(route->service,"orchestrator_api")==0) {
+        if (!worker_json_content_type(wsi))
+            return queue_response_with_type(wsi,session,415U,
+                "Expected request with `Content-Type: application/json`",
+                "text/plain; charset=utf-8",NULL,NULL);
+        char *response=NULL;
+        size_t length=0U;
+        vr_error error;
+        int status=vr_auto_youtube_post(context->database,session->request_body,
+            session->request_body_length,&response,&length,&error);
+        if (status==200 || status==201) {
+            if (!response || !length) {free(response);return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");}
+            const int queued=queue_response(wsi,session,(unsigned int)status,response);
+            free(response);return queued;
+        }
+        free(response);
+        char detail[1024];
+        (void)snprintf(detail,sizeof(detail),"%s%s",
+            status==400?"invalid input: ":status==409?"conflict: ":"",
+            status>=500?"internal server error":error.message);
+        return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
+    }
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
     if (strcmp(route->service,"subtitle_service")==0 && strcmp(route->handler,"list_embedding_models")==0)
         return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS);

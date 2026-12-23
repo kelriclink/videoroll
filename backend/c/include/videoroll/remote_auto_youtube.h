@@ -13,4 +13,8 @@ int vr_remote_auto_youtube_post(vr_db_pool *database,
                                 char **response_json, size_t *response_length,
                                 vr_error *error);
 
+/* Protected V1 intake, durable enqueue only. */
+int vr_auto_youtube_post(vr_db_pool *database,const char *body,size_t body_length,
+                         char **response,size_t *response_length,vr_error *error);
+
 #endif

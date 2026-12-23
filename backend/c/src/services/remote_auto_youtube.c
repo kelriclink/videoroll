@@ -273,7 +273,7 @@ static bool random_uuid(char output[37], char compact[33], vr_error *error) {
 }
 
 static bool proof_url(const char *value, size_t length, char **output,
-                      vr_error *error) {
+                      bool legacy, vr_error *error) {
     size_t trim_start;
     size_t trim_length;
     char *copy = NULL;
@@ -318,13 +318,14 @@ static bool proof_url(const char *value, size_t length, char **output,
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
         goto done;
     }
+    const char *policy_error = legacy ? "proof URL must be HTTP(S) without credentials" : "invalid proof URL";
     if (strcasecmp(scheme, "http") != 0 && strcasecmp(scheme, "https") != 0) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, policy_error);
         goto done;
     }
     code = curl_url_get(url, CURLUPART_USER, &username, 0U);
     if (code == CURLUE_OK && username[0] != '\0') {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, policy_error);
         goto done;
     }
     if (code != CURLUE_OK && code != CURLUE_NO_USER) {
@@ -333,7 +334,7 @@ static bool proof_url(const char *value, size_t length, char **output,
     }
     code = curl_url_get(url, CURLUPART_PASSWORD, &password, 0U);
     if (code != CURLUE_NO_PASSWORD) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid proof URL");
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, policy_error);
         goto done;
     }
     *output = copy;
@@ -413,7 +414,7 @@ static bool parse_request(const char *body, size_t body_length,
     if (vr_json_object_has(document, "proof_url") &&
         !vr_json_object_is_null(document, "proof_url")) {
         if (!vr_json_object_string(document, "proof_url", &raw_proof, &proof_length) ||
-            !proof_url(raw_proof, proof_length, proof, error)) {
+            !proof_url(raw_proof, proof_length, proof, false, error)) {
             if (error != NULL && error->code == VR_ERROR_NONE)
                 vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "proof_url must be a string or null");
             goto done;
@@ -897,6 +898,83 @@ done:
         *output_length = 0U;
     }
     return succeeded;
+}
+
+/* V1 intake has no remote Bearer/idempotency side effects. Reuse only the
+ * durable enqueue transaction and response builder; its serde shape differs
+ * from the remote API's request normalization/hash policy. */
+int vr_auto_youtube_post(vr_db_pool *database,const char *body,size_t body_length,
+                         char **response,size_t *response_length,vr_error *error) {
+    static const char *const keys[]={"url","license","proof_url","auto_publish"};
+    vr_json_document *doc=NULL;
+    vr_db_result *row=NULL;
+    vr_remote_dispatch dispatch;
+    const char *url=NULL,*license="authorized",*proof_text=NULL;
+    size_t url_length=0,license_length=10U,proof_length=0;
+    char *url_copy=NULL,*proof=NULL;
+    char video_id[12],license_copy[11];
+    bool ignored=false;
+    int status=500;
+    if (!database || !response || !response_length || !error) return 500;
+    if (!body) body="";
+    *response=NULL;*response_length=0;
+    vr_error_clear(error);
+    if (!vr_json_parse(body,body_length,2U*1024U*1024U,&doc,error)) {
+        status=400;goto done;
+    }
+    if (!vr_json_root_is_object(doc)) goto shape;
+    for (size_t i=0;i<sizeof(keys)/sizeof(keys[0]);++i)
+        if (vr_json_object_key_count(doc,keys[i])>1U) goto shape;
+    if (!vr_json_object_string(doc,"url",&url,&url_length) ||
+        (vr_json_object_has(doc,"license") &&
+         !vr_json_object_string(doc,"license",&license,&license_length)) ||
+        (vr_json_object_has(doc,"proof_url") && !vr_json_object_is_null(doc,"proof_url") &&
+         !vr_json_object_string(doc,"proof_url",&proof_text,&proof_length)) ||
+        (vr_json_object_has(doc,"auto_publish") && !vr_json_object_is_null(doc,"auto_publish") &&
+         !vr_json_object_bool(doc,"auto_publish",&ignored))) goto shape;
+    if (!((license_length==3U && memcmp(license,"own",3U)==0) ||
+          (license_length==10U && memcmp(license,"authorized",10U)==0) ||
+          (license_length==2U && memcmp(license,"cc",2U)==0) ||
+          (license_length==7U && memcmp(license,"unknown",7U)==0))) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid YouTube license");status=400;goto done;
+    }
+    if (!proof_url(proof_text,proof_length,&proof,true,error)) {
+        status=error_status(error);goto done;
+    }
+    if (memchr(url,'\0',url_length)!=NULL) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid URL");status=400;goto done;
+    }
+    url_copy=malloc(url_length+1U);
+    if (!url_copy) {vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to copy YouTube URL");goto done;}
+    memcpy(url_copy,url,url_length);url_copy[url_length]='\0';
+    memcpy(license_copy,license,license_length);license_copy[license_length]='\0';
+    if (!vr_youtube_video_id_from_url(url_copy,video_id,error)) {
+        status=error_status(error);goto done;
+    }
+    if (!create_auto_youtube(database,video_id,license_copy,proof,&dispatch,error)) goto done;
+    if (dispatch.deduped) {
+        if (!vr_db_query_params(database,
+            "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=$1::uuid AND"
+            " (t.runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id)))",
+            1,(const char *const[]){dispatch.task_id},&row,error)) goto done;
+        const char *visible=vr_db_result_value(row,0U,0U,NULL);
+        if (!visible) goto done;
+        if (strcmp(visible,"t")!=0) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"YouTube video belongs to the original V1 workflow");
+            status=409;goto done;
+        }
+    }
+    if (!make_response(&dispatch,video_id,response,response_length,error)) goto done;
+    status=dispatch.deduped?200:201;
+    goto done;
+shape:
+    vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid auto YouTube request fields");
+    status=422;
+done:
+    vr_db_result_free(row);
+    vr_json_document_free(doc);
+    free(proof);free(url_copy);
+    return status;
 }
 
 static bool settle_request(vr_db_pool *database, const char *token_hash,
