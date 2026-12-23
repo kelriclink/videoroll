@@ -74,7 +74,7 @@ def main():
             # Unsupported historical namespace and zero file cannot strand a
             # lease, destroy data, or monopolize the next eligible task.
             for mode in ("namespace","empty"):
-                a=item(root,media);e=(a["task"],a["flow"],a["job"])
+                a=item(root,media,source="youtube" if mode=="empty" else "local");e=(a["task"],a["flow"],a["job"])
                 dest=root/a["key"]
                 if mode=="namespace":
                     new="v2/unmigrated/"+a["task"]+"/source.mp4"

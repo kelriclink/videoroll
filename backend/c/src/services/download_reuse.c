@@ -552,6 +552,12 @@ done:
 
 static int open_recovery_parent(const char *root, const char *key, vr_error *error);
 
+/* Historical receipt proof is the original Rust 64 ASCII hex requirement.
+ * Presence is not enough, and an empty file is never treated as verified. */
+static bool ordinary_verified_checksum(const char *sha) {
+    return sha && strlen(sha)==64U && strspn(sha,"0123456789abcdefABCDEF")==64U;
+}
+
 /* Bounded ordinary download. A missing registered source requires its exact
  * historical checksum/path proof; Index-Echo is deliberately not claimed. */
 static bool ordinary_download(vr_db_pool *database, const vr_config *config,
@@ -655,10 +661,21 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
                 historical=true;
             }
         } else if (opened_size==0) {
-            /* Never let a downloader overwrite even an empty historical path. */
-            if (selected) outside_scope="empty registered media path requires reconciliation";
-            else okay=true;
-            goto done;
+            /* fstat on the safe regular-file descriptor proves zero bytes.
+             * Rust's ordinary early reuse requires >0. When the checksum is
+             * absent/invalid or this is local, its next branch fails before
+             * any transfer; execute that same failure without modifying the
+             * zero file. A YouTube file with a valid proof could be a normal
+             * downloader destination, so retain the no-overwrite scope fence. */
+            if (acquire && (!ordinary_verified_checksum(fields[SHA]) ||
+                            strcmp(fields[TYPE],"local")==0)) {
+                close(fd); fd=-1;
+                historical=true;
+            } else {
+                if (selected) outside_scope="empty registered media path requires reconciliation";
+                else okay=true;
+                goto done;
+            }
         }
     }
     if (!selected && !vr_download_claim_ordinary(database,task_id,workflow_id,config->job_lease_seconds,
@@ -667,8 +684,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     if (invalid_dispatch) {*error=dispatch_error;mapped_failure=true;goto done;}
     const bool transferred=fresh||historical;
     if (historical) {
-        if (!fields[SHA] || strlen(fields[SHA])!=64U ||
-            strspn(fields[SHA],"0123456789abcdefABCDEF")!=64U) {
+        if (!ordinary_verified_checksum(fields[SHA])) {
             vr_error_set(error,VR_ERROR_CONFLICT,"missing registered source has no verified checksum");goto done;
         }
         if (strcmp(fields[TYPE],"youtube")!=0) {
