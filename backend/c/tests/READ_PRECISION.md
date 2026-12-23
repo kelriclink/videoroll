@@ -148,3 +148,29 @@ in another disposable random-port PG18. Debug build, unit and 217-route audit pa
 These samples do not claim all possible HTTP path-normalization cases (e.g.
 encoded slash/NUL or malformed percent encodings), or parity outside the three
 routes. No full contract status change.
+
+## Localized render execution GET UUID extraction
+
+Reviewed original Rust render_management_read_v1.rs::execution, router Path<Uuid>
+registration, EXEC_SQL/runtime predicates, execution_payload and worker/job/task
+joins; api.rs legacy authorization middleware, AppError::NotFound response,
+uuid 1.29.3 and Axum 0.8.9 Path key diagnostics, original isolated render read
+test and frontend renderManagement.ts callers. C execution detail SQL and
+dispatch were compared, including native/historical flags and separate write
+action UUID parser. The shared *read-only* UUID segment parser now accepts the
+render execution key, preserving the exact task GET behavior and existing
+mutating render routes. The error names `execution_id`, not task `id`; valid
+simple, braced and URN forms bind the canonical normalized UUID.
+
+Actual dual-runtime disposable PG18 with random HTTP ports: 138 comparisons,
+133 exact and 5 existing populated render execution DTO timestamp serialization
+differences (the same instant, Rust Z vs C offset). For those five, the complete
+within-runtime payload is identical for each UUID spelling, and paired payloads
+match after typed timestamp normalization. Five missing-ID spellings match 404
+exactly; 14 malformed raw render URLs match 400 status, Content-Type and body
+bytes (group, length, invalid character, Unicode, escaped spelling, wrappers).
+Three valid/malformed unauthenticated requests return identical 401 and are
+checked separately. Previously tested task GET paths remain exact. No writes,
+authorization changes, query extraction changes, runtime flags or DTO
+timestamp rewriting. Original render read regression adapted to another
+random-port disposable PG18. Full Debug build and contract audit pass.

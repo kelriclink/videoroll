@@ -184,11 +184,51 @@ def main():
                     path = "/tasks/not-a-uuid" + suffix
                     rust,c = [request(p[2],path,False) for p in instances]
                     assert rust == c == (401,"application/json",{"detail":"not authorized"})
-                path = "/render-management/executions/not-a-uuid"
-                rust, c = [request(p[2], path) for p in instances]
-                assert rust[0] == c[0] == 400 and rust[1] == "text/plain" and c[1] == "application/json"
-                assert c[2] == {"detail":"invalid UUID"}
-                print("PASS known render UUID media/detail-format difference",path)
+                # Render detail uses a different Path key but the same UUID parser.
+                # Exercise real legacy execution and missing IDs. Timestamp format
+                # of the populated render DTO is independently compared by instant.
+                render_prefix = "/render-management/executions/"
+                render_job, execution, render_worker = (str(uuid4()) for _ in range(3))
+                fixture.sql(f"""INSERT INTO render_workers(id,worker_key,name,platform,version,protocol_version,
+                    render_spec_versions,capabilities,resources,labels,status,enabled,draining,max_concurrency,active_jobs,last_seen_at)
+                  VALUES('{render_worker}','precision-render-worker','Precision Render','linux','1',1,'[1]','{{}}','{{}}','{{}}','online',true,false,1,0,now());
+                  INSERT INTO render_jobs(id,task_id,status)
+                  VALUES('{render_job}','{task}','running');
+                  INSERT INTO render_executions(id,render_job_id,worker_id,attempt,state,
+                    transfer_mode,progress,render_spec,metrics,log_tail,started_at)
+                  VALUES('{execution}','{render_job}','{render_worker}',1,'running','http',47,
+                    '{{"schema_version":1}}','{{"fps":18.5}}','frame 47','2026-01-01T00:00:00.123450Z')""")
+                for target,status in ((execution,200),("00000000-0000-0000-0000-000000000099",404)):
+                    canonical_path=render_prefix+target
+                    canonical=[request(p[2],canonical_path) for p in instances]
+                    assert canonical[0][0] == canonical[1][0] == status, canonical
+                    if status == 200:
+                        assert canonical[0][2]["id"] == execution
+                        assert canonical[0][2]["progress"] == 47
+                    compare(canonical_path, expected=status, exact_required=status == 404)
+                    for spelling in (target.upper(),target.replace("-",""),"%7B"+target+"%7D",
+                                     "URN:UUID:"+target.upper()):
+                        path=render_prefix+spelling
+                        assert [request(p[2],path) for p in instances] == canonical
+                        compare(path,expected=status,exact_required=status == 404)
+                for malformed in ("not-a-uuid", "bad", "0"*31, "0"*33, "0"*36,
+                                  "00000000-0000-0000-0000-00000000009g",
+                                  "00000000-0000-0000-0000-00000000009",
+                                  "00000000-0000-0000-00000000-00000099",
+                                  "00000000-0000-0000-000000000000",
+                                  "%7B00000000-0000-0000-0000-00000000009g%7D",
+                                  "urn:uuid:00000000-0000-0000-0000-00000000009",
+                                  "0"*50+"g", "bad%E4%B8%AD", "%6eot-a-uuid"):
+                    path=render_prefix+malformed
+                    rust,c=[request(p[2],path,raw_response=True) for p in instances]
+                    assert rust==c,(path,rust,c)
+                    assert rust[:2]==(400,"text/plain; charset=utf-8")
+                    assert rust[2].startswith(b"Invalid URL: Cannot parse `execution_id`")
+                    counts["exact"] += 1
+                    print("PASS exact raw render UUID error",path,flush=True)
+                for target in ("not-a-uuid",execution,execution.replace("-","")):
+                    rust,c=[request(p[2],render_prefix+target,False) for p in instances]
+                    assert rust==c==(401,"application/json",{"detail":"not authorized"})
 
                 # Nonempty real rows exercise actual implementation, not simply
                 # an empty response from a handler.

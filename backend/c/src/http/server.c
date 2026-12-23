@@ -524,7 +524,7 @@ static bool task_asset_ids_from_path(const char *path, const char *tail,
     return valid_uuid_text(asset_id);
 }
 
-/* Only the read-only task detail/metadata/progress routes use this
+/* Only selected read-only task/render routes use this
  * extractor. Match uuid 1.29.3's lexical formats and Axum 0.8.9 Path
  * diagnostic precedence without changing write or worker route validation. */
 static bool read_task_uuid(const char *value, size_t length, char output[37],
@@ -614,26 +614,32 @@ static bool read_task_uuid(const char *value, size_t length, char output[37],
     return true;
 }
 
-static bool read_task_uuid_from_path(const char *path, const char *suffix,
+static bool read_uuid_from_path(const char *path, const char *prefix,
+                                const char *key, const char *suffix,
                                      char output[37], char message[VR_HTTP_PATH_CAPACITY+256U]) {
-    static const char prefix[]="/tasks/";
-    if (strncmp(path,prefix,sizeof(prefix)-1U)!=0) goto bad_path;
-    const char *value=path+sizeof(prefix)-1U;
+    const size_t prefix_length = strlen(prefix);
+    if (strncmp(path,prefix,prefix_length)!=0) goto bad_path;
+    const char *value=path+prefix_length;
     const char *end=strchr(value,'/');
     const size_t length=end?(size_t)(end-value):strlen(value);
     if ((suffix && (!end || strcmp(end,suffix)!=0)) || (!suffix && end)) goto bad_path;
     char reason[128];
     if (read_task_uuid(value,length,output,reason)) return true;
     if (strcmp(reason,"non-UTF8 input")==0)
-        (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: Invalid UTF-8 in `id`");
+        (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: Invalid UTF-8 in `%s`",key);
     else
         (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,
-                       "Invalid URL: Cannot parse `id` with value `%.*s`: UUID parsing failed: %s",
-                       (int)length,value,reason);
+                       "Invalid URL: Cannot parse `%s` with value `%.*s`: UUID parsing failed: %s",
+                       key,(int)length,value,reason);
     return false;
 bad_path:
-    (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: invalid task path");
+    (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: invalid %s path",strcmp(key,"id")==0 ? "task" : "execution");
     return false;
+}
+
+static bool read_task_uuid_from_path(const char *path, const char *suffix,
+                                     char output[37], char message[VR_HTTP_PATH_CAPACITY+256U]) {
+    return read_uuid_from_path(path, "/tasks/", "id", suffix, output, message);
 }
 
 static int get_task(struct lws *wsi, vr_http_session *session,
@@ -2346,18 +2352,6 @@ static int subtitle_provider_catalog_handler(struct lws *wsi,vr_http_session *se
     return result;
 }
 
-static bool execution_uuid_from_path(const char *path, char output[37]) {
-    static const char prefix[] = "/render-management/executions/";
-    const char *segment;
-    if (path == NULL || output == NULL ||
-        strncmp(path, prefix, sizeof(prefix) - 1U) != 0) return false;
-    segment = path + sizeof(prefix) - 1U;
-    if (strlen(segment) != 36U || !valid_uuid_text(segment)) return false;
-    memcpy(output, segment, 36U);
-    output[36] = '\0';
-    return true;
-}
-
 static bool execution_action_uuid_from_path(const char *path,
                                             const char *action,
                                             char output[37]) {
@@ -2667,9 +2661,11 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
             native, historical_p2, &response, &response_length, &error);
     } else if (strcmp(handler, "execution") == 0) {
         char execution_id[37];
-        if (!execution_uuid_from_path(path, execution_id)) {
-            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"invalid UUID\"}");
+        char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+        if (!read_uuid_from_path(path, "/render-management/executions/", "execution_id",
+                                 NULL, execution_id, invalid_uuid)) {
+            return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                            "text/plain; charset=utf-8", NULL, NULL);
         }
         succeeded = vr_render_management_execution_json(
             context->database, execution_id, native, historical_p2,
