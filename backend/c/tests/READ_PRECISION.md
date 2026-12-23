@@ -387,3 +387,68 @@ ingress that validates the raw target before normalization, prevents direct
 backend bypass, and test all ingress/worker/direct callers (including HTTP/2,
 queries, uploads and streaming). No insecure decoded-string workaround
 can distinguish identical parser outputs.
+
+## Raw ingress experiment (not a production configuration)
+
+A separate proof-of-concept, caddy_raw_path_ingress_experiment.py, uses the
+official Caddy 2.11.2 Debian trixie-backports package extracted into a
+unique disposable directory, verified against APT package metadata SHA256
+e11c13b0e0e62ec7b28a04add94b9af276c27fa8e7ee6c0da6165fb7cb8c3989.
+No package install, service enable, existing Caddy process/config or public
+port is involved. The experiment requires an independently verified Caddy
+binary supplied through VIDEOROLL_CADDY_TEST_BINARY plus existing development
+dependencies; it does not download/install a binary itself.
+
+Official [Caddy v2.11.2 replacer](https://github.com/caddyserver/caddy/blob/v2.11.2/modules/caddyhttp/replacer.go#L234-L260)
+exposes original RequestURI, whereas the original path placeholder uses the
+already decoded URL.Path. Use original URI rather than decoded path or a
+rewrite capture. The official [CEL matcher documentation](https://caddyserver.com/docs/caddyfile/matchers#expression)
+supports regex/boolean conditions; [binding](https://caddyserver.com/docs/caddyfile/directives/bind)
+supports Unix listeners and [H2C](https://caddyserver.com/docs/json/apps/http/servers/protocols/)
+supports HTTP/2 on cleartext private listeners. Validate before proxy
+routing, retain true query data, avoid URI rewrites and never trust a
+client-supplied raw-target header as admission.
+
+Proof uses a deliberately conservative raw path allowlist: ordinary ASCII
+path segments, or percent escapes only within a complete legal UUID lexical
+segment (including braced, simple, URN, case and encoded ASCII UUID bytes).
+A separate dot-only segment exclusion; no embedded slash/backslash,
+non-UUID percent escape, repeated slash or control-byte path. Static route
+letters cannot be decoded into another route, e.g. encoded `%73top`. True
+query suffix unrestricted by the path policy, so query values containing
+encoded slash are not spuriously rejected. Corroborated Caddy's
+raw RequestURI and HTTP/1.1 / HTTP/2 h2c with an actual temporary probe before
+running the real API experiment.
+
+Actual C backend + Caddy in a distinct disposable Linux network namespace
+(loopback brought up only inside it). C backend listens only on that
+namespace's loopback TCP. Host connection to same backend port refused;
+network namespace identity differs. Caddy's sole host-visible endpoint is
+a Unix socket in a private temporary directory. Temporary PostgreSQL18
+connects via a private filesystem Unix socket bridge to the disposable
+database, not a production socket. No host network interfaces modified.
+
+HTTP/1.1 **and** HTTP/2 both passed 16 malformed POST mutation rejection
+cases with task row/timestamp unchanged, including encoded slash, dot
+segments, repeated slash, encoded static route letter, encoded question
+mark/hash/NUL/backslash, raw semicolon/plus/ampersand and bulk-stop suffix.
+Seven legal UUID representations (canonical, uppercase, simple, encoded
+braces, encoded colon URN, fully percent-encoded canonical and URN) succeeded
+through gateway on real stop/resume fixture, even with true query containing
+encoded delimiters. Unauthenticated stop returned 401; actual numeric query
+validation and static auth/health/worker protocol reads worked in both
+protocols. Thus a standard gateway has the supported raw bytes needed to
+prevent the known LWS pre-callback ambiguity without reinventing HTTP parsing.
+
+This is a **proof of feasibility, not a production cutover approval**. The
+conservative allowlist intentionally rejects percent-encoded non-UUID
+dynamic path values (for example a device/provider/model ID containing
+spaces/Unicode), so complete frontend/worker/internal route parameter
+inventory and appropriate typed allowlist or audited route-specific
+matcher are required before choosing the real policy. Validate static vs
+dynamic route priority, all aliases, HTTP/1.1, HTTP/2/TLS/HTTP/3 as used,
+uploads/streaming and all internal worker direct ingress paths. Deploy only
+with a verified private backend boundary that cannot be accessed by
+untrusted clients (not merely relying on optional proxy headers). The
+direct raw-path acceptance gate remains failing for a standalone LWS
+backend; no production configuration changed in this experiment.
