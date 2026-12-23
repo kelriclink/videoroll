@@ -872,7 +872,7 @@
       "handler": "settings",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -898,7 +898,7 @@
       "handler": "engine_state",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

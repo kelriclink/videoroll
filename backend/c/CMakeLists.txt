@@ -77,6 +77,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/management.c
         src/services/workdir_maintenance.c
         src/services/dubbing_status.c
+        src/services/index_echo_status.c
         src/services/render_management.c
         src/services/render_recovery.c
         src/services/historical_p2_render.c

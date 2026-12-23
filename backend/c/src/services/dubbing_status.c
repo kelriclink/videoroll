@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "videoroll/dubbing_status.h"
+#include "videoroll/index_echo_status.h"
 #include "videoroll/json.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -203,10 +204,23 @@ static bool same(const char *a,size_t n,const char *b) { return a && strlen(b)==
 unsigned int vr_dubbing_status(const vr_config *config,vr_db_pool *db,bool summary,
                                 const atomic_bool *flag,char **body) {
     *body=NULL;
-    /* No false offline state for Index-Echo's separate service. */
     if (env_is("VIDEOROLL_V2_DUBBING_BACKEND","index-echo")) {
-        *body=strdup("{\"detail\":\"C Index-Echo service status is not migrated yet\"}");
-        return 501U;
+        vr_json_document *out=NULL,*native=NULL,*wrapper=NULL;
+        vr_error error;size_t length=0;
+        bool okay=vr_index_echo_status(db,flag,&out,&error);
+        if (okay && summary) {
+            char *json=NULL;
+            const char *shape=config->worker_count>0?"{\"worker\":{\"state\":\"active\",\"available\":true}}":
+                "{\"worker\":{\"state\":\"inactive\",\"available\":false}}";
+            okay=vr_json_write(out,&json,&length,&error)&&
+                vr_json_parse(json,length,length,&native,&error)&&
+                vr_json_parse(shape,strlen(shape),strlen(shape),&wrapper,&error)&&
+                vr_json_object_copy_value(wrapper,"native",native,vr_json_root_value(native),&error);
+            free(json);
+        }
+        if(okay)okay=vr_json_write(summary?wrapper:out,body,&length,&error);
+        vr_json_document_free(wrapper);vr_json_document_free(native);vr_json_document_free(out);
+        return okay?200U:500U;
     }
     const char *runtime=config->youdub_runtime?config->youdub_runtime:
         env_default("VIDEOROLL_YOUDUB_RUNTIME","/DATA/youdub-runtime");

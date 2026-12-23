@@ -157,13 +157,6 @@ def main():
                 print("PASS native YouDub/MOSS status, mock Unix ping, model/control defaults, active counts, auth, bounded concurrency and no DB mutation",flush=True)
             finally:
                 for i in reversed(instances):f.stop(i)
-            # Index-Echo branch explicitly unsupported; no real systemctl or health probe.
-            f.env_for=lambda r,d:dict(old(r,d),VIDEOROLL_V2_DUBBING_BACKEND="index-echo")
-            c=f.start(f.C,root,db)
-            try:
-                for path in (NATIVE,SUMMARY):
-                    assert request(c[2],path,AUTH)==json_response(501,{"detail":"C Index-Echo service status is not migrated yet"})
-            finally:f.stop(c)
     finally:
         f.env_for=old
         if f.created:subprocess.run(["docker","rm","-f","-v",f.CONTAINER],check=True,stdout=subprocess.DEVNULL)

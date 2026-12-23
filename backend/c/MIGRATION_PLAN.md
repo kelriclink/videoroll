@@ -10,13 +10,13 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 89 | 8 | 35 |
+| `orchestrator_api` | 132 | 91 | 6 | 35 |
 | `subtitle_service` | 55 | 23 | 1 | 31 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **129** | **11** | **77** |
+| **合计** | **217** | **131** | **9** | **77** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -78,11 +78,18 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### 本次迁移记录：Index-Echo 运行状态（完成两个 GET）
+
+- 编码前对照完整 Rust `youdub_control_v1.rs::{status,echo_service_state,get_native,get_settings}`、`media/dubbing.rs::{echo_selected,echo_path,echo_model_revision,echo_selected_revision,echo_revision,echo_installed,echo_url,echo_health}`、`settings.rs::effective`、原 schema/worker count、frontend DTO/auth；不同于 YouDub，Index-Echo 只计算特定 native running/awaiting 状态，开关仅当原 gate state 为字符串 paused 时禁用，必须有真实 healthz 证据才报告 GPU loaded。
+- C `index_echo_status.c` 使用 POSIX spawn 官方接口固定 `/usr/bin/systemctl show videoroll-index-echo.service --property=ActiveState --value`，不启停/控制；独立 worker 内最多 3s/4KiB，独立 process group/关闭继承 fd、超时/关闭后 kill+reap；保留安装路径/2B/9B/model-selection 和 revision fallback, Unicode trim。libcurl 仅固定 127.0.0.1 HTTP root /healthz，无代理/重定向/重试，3s/256KiB、ok/revision/zh 验证，原 opaque metric 白名单、gate/active count 分开读事务（每个 3s SQL timeout，curl 前释放 DB），不会写库/配置。C 对巨大/非正规配置、非法 UTF8/特定 URL normalization 有安全边界差异，未全部穷举。
+- `index_echo_status_differential.py` 真实 Rust/C 各自私有 user + mount namespace 绑定 fake systemctl，执行前核验 mount namespace 与 inode，宿主实际 systemctl inode 保持不变；无真实 service/GPU 调用。隔离 PG18 + loopback fake healthz：安装状态、active/inactive/failed/activating/command error/timeout、2B/9B/invalid model-selection、gate、native-only count、完整 DTO/opaque metrics 与私有字段不输出、错误/健康证据/302 不跟随、超大和 3s HTTP timeout、origin 拒绝、并发 health/饱和、shutdown child reaped 及 DB 快照不变。两条 GET 从 partial 更新 implemented，仍 inventory_only；真实 GPU/systemd/模型、极端路径或数据未验收，PUT 等控制未迁移、不部署。
+
+### 本次迁移记录：YouDub/MOSS 原生运行状态（原生路径，后续由上节补齐 Echo）
 
 - 编码前完整阅读 `youdub_control_v1.rs::{runtime_path,model_path,moss_model_path,moss_codec_path,native_python,installed,moss_installed,resident_status,engine_status_payload,active_jobs,status,get_native,get_settings,router}`、`media/dubbing.rs::{parallel_phases_enabled,echo_selected,echo_url,echo_revision,echo_installed,echo_health}`、Rust config/error/原 settings 和 schema、`legacy_gap_youdub_skills_local_enroll.py`、`youdub_control_v1_isolated.py` 与 SettingsYouDubPage。保留独立 Index-Echo 服务的真实健康证据要求，不虚构状态。
 - `dubbing_status.c` 原生路径只读配置及模型/venv 文件 metadata，保留 VoxCPM2/MOSS 安装阈值、默认值/未知 provider、原 legacy + native active SQL（合为同一读快照），仅当 resident 且无活动任务时发送原 Unix socket ping，400ms monotonic deadline、64KiB 回复及 256KiB 配置上限，拒绝 FIFO/巨大配置返回 500，不读取模型内容、GPU 不探测、不启动/停止/释放驻留进程、不写数据库或配置。独立两 worker quota、SQL 3s statement_timeout、原 event loop timer 与取消/退出 drain。
 - `dubbing_status_differential.py` 实际 Rust/C 隔离 PG18、sparse mock models、临时 runtime + fake Unix socket、完整响应 JSON/权限、状态/阈值/重复键/非正常 JSON、MOSS idle/provider mismatch、legacy/native active count、无变更、400ms 超时/健康/饱和，C 额外非 regular/过大配置安全拒绝。原内核 I/O 本身阻塞不能强制中断，bounded workers 避免 HTTP reactor 阻塞。未验证 real GPU/模型。
-- Index-Echo `systemctl show` + fixed loopback /healthz 状态尚未迁移，C 明确 501，不发送任何实际请求；两个 GET 标 partial / inventory_only，PUT/control 等维持 not_started。不部署。SAU account recheck 原型因 libwebsockets 在回调前将编码 slash/dot 规范化导致错误入站会话操作，单独隔离不合并：原 Rust 对 UUID%2Fcheck / bogus/../UUID/check 拒绝且无 sidecar 调用，C 原型误命中 POST；待 raw-path admission 解决。
+- 本批原先 Index-Echo 状态明示 501、两个 GET 标 partial，现上节迁移补齐两个 GET；PUT/control 等仍维持 not_started。不部署。SAU account recheck 原型因 libwebsockets 在回调前将编码 slash/dot 规范化导致错误入站会话操作，单独隔离不合并：原 Rust 对 UUID%2Fcheck / bogus/../UUID/check 拒绝且无 sidecar 调用，C 原型误命中 POST；待 raw-path admission 解决。
 
 ### 本次迁移记录：SAU 登录会话取消
 
