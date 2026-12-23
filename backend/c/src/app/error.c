@@ -8,6 +8,7 @@ void vr_error_clear(vr_error *error) {
     }
     error->code = VR_ERROR_NONE;
     error->message[0] = '\0';
+    error->system_errno = 0;
 }
 
 void vr_error_set(vr_error *error, vr_error_code code, const char *format, ...) {
@@ -17,7 +18,13 @@ void vr_error_set(vr_error *error, vr_error_code code, const char *format, ...) 
         return;
     }
     error->code = code;
+    error->system_errno = 0;
     va_start(args, format);
     (void)vsnprintf(error->message, sizeof(error->message), format, args);
     va_end(args);
+}
+
+void vr_error_set_io(vr_error *error, vr_error_code code, int system_errno, const char *message) {
+    vr_error_set(error,code,"%s",message);
+    if (error) error->system_errno=system_errno;
 }

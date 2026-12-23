@@ -19,9 +19,13 @@ typedef enum {
 typedef struct {
     vr_error_code code;
     char message[256];
+    /* Native syscall errno when the error is an actual OS failure. Zero is
+     * not an IO classification; DB/protocol/validation errors stay distinct. */
+    int system_errno;
 } vr_error;
 
 void vr_error_clear(vr_error *error);
 void vr_error_set(vr_error *error, vr_error_code code, const char *format, ...);
+void vr_error_set_io(vr_error *error, vr_error_code code, int system_errno, const char *message);
 
 #endif

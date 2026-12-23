@@ -27,13 +27,13 @@ static void set_storage_open_error(vr_error *error, int directory,
                                    const char *name, int cause,
                                    const char *unavailable_message) {
     if (cause == ENOENT) {
-        vr_error_set(error, VR_ERROR_NOT_FOUND, "%s", unavailable_message);
+        vr_error_set_io(error,VR_ERROR_NOT_FOUND,cause,unavailable_message);
     } else if ((cause == ELOOP || cause == ENOTDIR) &&
                storage_component_is_symlink(directory, name)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
                      "symbolic link in storage path");
     } else {
-        vr_error_set(error, VR_ERROR_INTERNAL, "%s", unavailable_message);
+        vr_error_set_io(error,VR_ERROR_INTERNAL,cause,unavailable_message);
     }
 }
 
@@ -116,7 +116,7 @@ static int open_storage_key(const char *storage_root, const char *key,
     path[key_length] = '\0';
     directory = open(storage_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "storage root is unavailable");
+        vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"storage root is unavailable");
         return -1;
     }
     cursor = 0U;
@@ -166,9 +166,15 @@ int vr_storage_open_file(const char *storage_root, const char *storage_key,
     descriptor = open_storage_key(storage_root, storage_key,
                                   storage_key == NULL ? 0U : strlen(storage_key), error);
     if (descriptor < 0) return -1;
-    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0) {
+    if (fstat(descriptor,&status)!=0) {
+        const int cause=errno;
         (void)close(descriptor);
-        vr_error_set(error, VR_ERROR_INTERNAL, "storage file is unavailable");
+        vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"storage file is unavailable");
+        return -1;
+    }
+    if (!S_ISREG(status.st_mode) || status.st_size<0) {
+        (void)close(descriptor);
+        vr_error_set(error,VR_ERROR_INTERNAL,"storage file is unavailable");
         return -1;
     }
     *file_size = (uint64_t)status.st_size;
@@ -195,7 +201,7 @@ bool vr_storage_create_directories(const char *storage_root, const char *storage
     memcpy(path, storage_key, key_length + 1U);
     directory = open(storage_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "storage root is unavailable");
+        vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"storage root is unavailable");
         return false;
     }
     while (cursor < key_length) {
@@ -207,9 +213,8 @@ bool vr_storage_create_directories(const char *storage_root, const char *storage
             errno != EEXIST) {
             const int cause = errno;
             (void)close(directory);
-            vr_error_set(error, cause == EACCES || cause == EROFS
-                         ? VR_ERROR_UNAVAILABLE : VR_ERROR_INTERNAL,
-                         "storage directory could not be created");
+            vr_error_set_io(error,cause==EACCES||cause==EROFS?VR_ERROR_UNAVAILABLE:VR_ERROR_INTERNAL,
+                            cause,"storage directory could not be created");
             return false;
         }
         next = openat(directory, path + cursor,
@@ -219,9 +224,8 @@ bool vr_storage_create_directories(const char *storage_root, const char *storage
             const bool symlink = (cause == ELOOP || cause == ENOTDIR) &&
                 storage_component_is_symlink(directory, path + cursor);
             (void)close(directory);
-            vr_error_set(error, symlink ? VR_ERROR_INVALID_ARGUMENT : VR_ERROR_INTERNAL,
-                         symlink ? "symbolic link in storage path" :
-                                   "storage directory is unavailable");
+            if (symlink) vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"symbolic link in storage path");
+            else vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"storage directory is unavailable");
             return false;
         }
         (void)close(directory);
@@ -320,6 +324,7 @@ bool vr_storage_fd_sha256_controlled(int descriptor, char hex_digest[65], uint64
     uint64_t total = 0U;
     off_t offset = 0;
     bool succeeded = false, interrupted = false;
+    int io_error=0;
     if (descriptor < 0 || hex_digest == NULL || file_size == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage digest arguments");
         return false;
@@ -331,7 +336,8 @@ bool vr_storage_fd_sha256_controlled(int descriptor, char hex_digest[65], uint64
         if (guard && !guard(guard_context, error)) { interrupted = true; goto done; }
         ssize_t count = pread(descriptor, buffer, sizeof(buffer), offset);
         if (count < 0 && errno == EINTR) continue;
-        if (count < 0 || (uint64_t)count > (uint64_t)INT64_MAX - total) goto done;
+        if (count<0) {io_error=errno;goto done;}
+        if ((uint64_t)count > (uint64_t)INT64_MAX - total) goto done;
         if (count == 0) break;
         if (EVP_DigestUpdate(context, buffer, (size_t)count) != 1) goto done;
         total += (uint64_t)count;
@@ -350,7 +356,10 @@ done:
     OPENSSL_cleanse(buffer, sizeof(buffer));
     OPENSSL_cleanse(digest, sizeof(digest));
     if (!succeeded) {
-        if (!interrupted) vr_error_set(error, VR_ERROR_INTERNAL, "unable to hash storage file");
+        if (!interrupted) {
+            if (io_error) vr_error_set_io(error,VR_ERROR_INTERNAL,io_error,"unable to hash storage file");
+            else vr_error_set(error,VR_ERROR_INTERNAL,"unable to hash storage file");
+        }
         return false;
     }
     vr_error_clear(error);
@@ -395,9 +404,10 @@ bool vr_storage_read_file(const char *storage_root, const char *storage_key,
     }
     descriptor = open_storage_key(storage_root, storage_key, strlen(storage_key), error);
     if (descriptor < 0) return false;
-    if (fstat(descriptor, &status) != 0) {
+    if (fstat(descriptor,&status)!=0) {
+        const int cause=errno;
         (void)close(descriptor);
-        vr_error_set(error, VR_ERROR_INTERNAL, "unable to inspect storage file");
+        vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"unable to inspect storage file");
         return false;
     }
     if (!S_ISREG(status.st_mode)) {
@@ -416,10 +426,12 @@ bool vr_storage_read_file(const char *storage_root, const char *storage_key,
         vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate storage read buffer");
         return false;
     }
+    int io_error=0;
     while (offset < (size_t)status.st_size) {
         const ssize_t count = read(descriptor, buffer + offset, (size_t)status.st_size - offset);
         if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) break;
+        if (count<0) {io_error=errno;break;}
+        if (count==0) break;
         offset += (size_t)count;
     }
     if (offset == (size_t)status.st_size) {
@@ -427,12 +439,14 @@ bool vr_storage_read_file(const char *storage_root, const char *storage_key,
         do {
             count = read(descriptor, &extra, 1U);
         } while (count < 0 && errno == EINTR);
+        if (count<0) io_error=errno;
         if (count != 0) offset = 0U;
     }
     (void)close(descriptor);
-    if (offset != (size_t)status.st_size || offset > max_bytes) {
+    if (io_error || offset != (size_t)status.st_size || offset > max_bytes) {
         free(buffer);
-        vr_error_set(error, VR_ERROR_INTERNAL, "storage file changed during read");
+        if (io_error) vr_error_set_io(error,VR_ERROR_INTERNAL,io_error,"unable to read storage file");
+        else vr_error_set(error,VR_ERROR_INTERNAL,"storage file changed during read");
         return false;
     }
     buffer[offset] = '\0';
@@ -467,7 +481,7 @@ bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
     memcpy(path, storage_key, key_length + 1U);
     directory = open(storage_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "storage root is unavailable");
+        vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"storage root is unavailable");
         return false;
     }
     while (cursor < key_length) {
@@ -480,7 +494,7 @@ bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
                       O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (next < 0 && errno == ENOENT) {
             if (mkdirat(directory, path + cursor, S_IRWXU) != 0 && errno != EEXIST) {
-                vr_error_set(error, VR_ERROR_INTERNAL, "metadata directory is unavailable");
+                vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"metadata directory is unavailable");
                 goto done;
             }
             next = openat(directory, path + cursor,
@@ -490,9 +504,8 @@ bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
             const int cause = errno;
             const bool symlink = (cause == ELOOP || cause == ENOTDIR) &&
                 storage_component_is_symlink(directory, path + cursor);
-            vr_error_set(error, symlink ? VR_ERROR_INVALID_ARGUMENT : VR_ERROR_INTERNAL,
-                         symlink ? "symbolic link in storage path" :
-                                   "metadata directory is unavailable");
+            if (symlink) vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"symbolic link in storage path");
+            else vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"metadata directory is unavailable");
             goto done;
         }
         close(directory);
@@ -525,7 +538,7 @@ bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
             break;
         }
         if (errno != EEXIST) {
-            vr_error_set(error, VR_ERROR_INTERNAL, "metadata temporary file unavailable");
+            vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"metadata temporary file unavailable");
             goto done;
         }
     }
@@ -541,22 +554,23 @@ bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
         } else if (amount < 0 && errno == EINTR) {
             continue;
         } else {
-            vr_error_set(error, VR_ERROR_INTERNAL, "metadata snapshot write failed");
+            if (amount<0) vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"metadata snapshot write failed");
+            else vr_error_set(error,VR_ERROR_INTERNAL,"metadata snapshot write failed");
             goto done;
         }
     }
     if (fsync(descriptor) != 0) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "metadata snapshot sync failed");
+        vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"metadata snapshot sync failed");
         goto done;
     }
     if (close(descriptor) != 0) {
         descriptor = -1;
-        vr_error_set(error, VR_ERROR_INTERNAL, "metadata snapshot close failed");
+        vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"metadata snapshot close failed");
         goto done;
     }
     descriptor = -1;
     if (renameat(directory, temporary, directory, path + cursor) != 0 || fsync(directory) != 0) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "metadata snapshot replace failed");
+        vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"metadata snapshot replace failed");
         goto done;
     }
     okay = true;

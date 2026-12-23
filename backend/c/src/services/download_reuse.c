@@ -99,21 +99,40 @@ static bool verification_active(void *context, vr_error *error) {
     return true;
 }
 
+static void probe_child_io_exit(int error_fd,int cause) {
+    if (error_fd>=0) {
+        ssize_t n;
+        do {n=write(error_fd,&cause,sizeof(cause));} while(n<0&&errno==EINTR);
+    }
+    _exit(127);
+}
+
 /* The probe opens the same regular file descriptor instead of resolving the key again. */
 static bool probe_duration_impl(const char *binary, int file, verification_guard *guard,
                                 bool rust_errors, int64_t *milliseconds, vr_error *error) {
     if (guard && !verification_active(guard,error)) return false;
-    int output[2];
-    if (pipe(output) != 0) goto unavailable;
+    int output[2], spawn_error[2]={-1,-1};
+    if (pipe(output)!=0) {
+        if (rust_errors) {vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"ffprobe output pipe failed");return false;}
+        goto unavailable;
+    }
+    /* A child that fails exec reports the actual OS errno; exit 127 can also
+     * be a real executable's exit status and must not be guessed. CLOEXEC
+     * means successful ffprobe and its descendants cannot keep the pipe open. */
+    if (rust_errors && pipe2(spawn_error,O_CLOEXEC)!=0) {
+        int cause=errno;close(output[0]);close(output[1]);
+        vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"ffprobe spawn pipe failed");return false;
+    }
 
     pid_t child = fork();
     if (child == 0) {
-        if (guard && setpgid(0,0) != 0) _exit(127);
+        if (spawn_error[0]>=0) close(spawn_error[0]);
+        if (guard && setpgid(0,0) != 0) probe_child_io_exit(spawn_error[1],errno);
         close(output[0]);
         int sink = open("/dev/null", O_WRONLY);
         if (sink < 0 || dup2(file, STDIN_FILENO) < 0 ||
             dup2(output[1], STDOUT_FILENO) < 0 || dup2(sink, STDERR_FILENO) < 0)
-            _exit(127);
+            probe_child_io_exit(spawn_error[1],errno);
         close(output[1]);
         close(sink);
         signal(SIGALRM, SIG_DFL);
@@ -122,11 +141,15 @@ static bool probe_duration_impl(const char *binary, int file, verification_guard
                "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm",
                "-show_entries", "format=duration:stream=codec_type",
                "-of", "json", "/proc/self/fd/0", (char *)NULL);
-        _exit(127);
+        probe_child_io_exit(spawn_error[1],errno);
     }
+    int fork_error=errno;
     close(output[1]);
+    if (spawn_error[1]>=0) close(spawn_error[1]);
     if (child < 0) {
         close(output[0]);
+        if (spawn_error[0]>=0) close(spawn_error[0]);
+        if (rust_errors) {vr_error_set_io(error,VR_ERROR_INTERNAL,fork_error,"ffprobe spawn failed");return false;}
         goto unavailable;
     }
 
@@ -163,6 +186,7 @@ static bool probe_duration_impl(const char *binary, int file, verification_guard
             (void)kill(-child,SIGKILL);
             (void)kill(child,SIGKILL);
             do { waited=waitpid(child,&status,0); } while (waited<0 && errno==EINTR);
+            if (spawn_error[0]>=0) close(spawn_error[0]);
             if (interrupted) return false;
             if (rust_errors && verification_now()>=deadline) {
                 vr_error_set(error,VR_ERROR_UNAVAILABLE,"source probe timed out");
@@ -185,6 +209,14 @@ static bool probe_duration_impl(const char *binary, int file, verification_guard
         do {
             waited = waitpid(child, &status, 0);
         } while (waited < 0 && errno == EINTR);
+    }
+    if (spawn_error[0]>=0) {
+        int cause=0;ssize_t n;
+        do {n=read(spawn_error[0],&cause,sizeof(cause));} while(n<0&&errno==EINTR);
+        close(spawn_error[0]);
+        if (n==(ssize_t)sizeof(cause) && cause) {
+            vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"ffprobe spawn failed");return false;
+        }
     }
     if (!complete || waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         if (rust_errors && complete && waited==child) {
@@ -484,7 +516,8 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     vr_db_transaction *tx=NULL;
     vr_download_job_lease lease={0};
     bool claimed=false, suspended=false, okay=false, fresh=false, historical=false;
-    bool mapped_failure=false;
+    bool mapped_failure=false, invalid_dispatch=false;
+    vr_error dispatch_error={0};
     char *candidate_key=NULL;
     vr_youtube_downloaded_info *info=NULL;
     vr_youtube_downloaded_cover *cover=NULL;
@@ -496,11 +529,11 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         " WHERE task_id=t.id AND kind='video_raw'::asset_kind"
         " ORDER BY created_at DESC,id DESC LIMIT 1) a ON true"
         " WHERE t.id=$1::uuid AND w.id=$2::uuid AND t.runtime_owner='rust'"
-        " AND t.status<>'canceled'::task_status AND t.source_type IN ('local','youtube')"
+        " AND t.status<>'canceled'::task_status AND ($3::boolean OR t.source_type IN ('local','youtube'))"
         " AND w.state='running' AND w.current_stage='download'"
         " AND NOT COALESCE(w.configuration->'manual_download_only'='true'::jsonb,false)"
         " AND NOT (w.configuration ? 'source_recovery')",
-        2,params,&row,error)) goto done;
+        3,(const char *const[]){task_id,workflow_id,acquire?"true":"false"},&row,error)) goto done;
     if (vr_db_result_rows(row)==0U) { okay=true; goto done; }
     for (size_t i=0;i<N;++i) {
         const char *value=vr_db_result_value(row,0,i,NULL);
@@ -510,21 +543,52 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     }
     vr_db_result_free(row); row=NULL;
     fresh=fields[ID]==NULL;
-    if (fresh && (!acquire || strcmp(fields[TYPE],"youtube")!=0)) {okay=true;goto done;}
-    if (!fresh && (!fields[KEY] || !task_raw_key(fields[KEY],task_id))) {okay=true;goto done;}
+    if (fresh && !acquire) {okay=true;goto done;}
     char video[12];
-    if (strcmp(fields[TYPE],"youtube")==0 &&
-        (!fields[URL] || !vr_youtube_video_id_from_url(fields[URL],video,error))) {
-        vr_error_clear(error); okay=true; goto done;
+    /* Rust dispatch validates source before accessing media. A real run claims
+     * and settles recognized invalid-source errors; reuse-only stays narrow. */
+    if (strcmp(fields[TYPE],"youtube")==0) {
+        if (!fields[URL]) {
+            vr_error_set(&dispatch_error,VR_ERROR_INVALID_ARGUMENT,"missing YouTube source");
+            invalid_dispatch=true;
+        } else if (!vr_youtube_video_id_from_url(fields[URL],video,&dispatch_error)) {
+            invalid_dispatch=true;
+        }
+    } else if (strcmp(fields[TYPE],"local")!=0) {
+        vr_error_set(&dispatch_error,VR_ERROR_INVALID_ARGUMENT,"unsupported V2 download source");
+        invalid_dispatch=true;
+    } else if (fresh) {
+        vr_error_set(&dispatch_error,VR_ERROR_CONFLICT,"local task has no registered video_raw; upload it before starting");
+        invalid_dispatch=true;
+    }
+    if (invalid_dispatch && !acquire) {okay=true;goto done;}
+    if (!invalid_dispatch && !fresh && (!fields[KEY] || !task_raw_key(fields[KEY],task_id))) {
+        /* A recognized raw namespace belonging to another task is invalid in
+         * Rust too; other unimplemented namespaces remain unclaimed. */
+        const char *owner=NULL;
+        if (fields[KEY] && strncmp(fields[KEY],"raw/",4)==0) owner=fields[KEY]+4;
+        else if (fields[KEY] && strncmp(fields[KEY],"v2/raw/",7)==0) owner=fields[KEY]+7;
+        char id[37]={0};
+        if (owner && strlen(owner)>37U && owner[36]=='/') memcpy(id,owner,36U);
+        if (acquire && uuid_text(id) && strcasecmp(id,task_id)!=0) {
+            vr_error_set(&dispatch_error,VR_ERROR_CONFLICT,"source storage key does not belong to task");
+            invalid_dispatch=true;
+        } else {okay=true;goto done;}
     }
     uint64_t opened_size=0,size=0;
-    if (!fresh) {
+    if (!fresh && !invalid_dispatch) {
         fd=vr_storage_open_file(config->storage_root,fields[KEY],&opened_size,error);
         if (fd<0) {
-            if (error->code!=VR_ERROR_NOT_FOUND) goto done;
-            vr_error_clear(error);
-            if (!acquire) {okay=true;goto done;}
-            historical=true;
+            if (error->code!=VR_ERROR_NOT_FOUND) {
+                if (!acquire || !error->system_errno) goto done;
+                /* Definite syscall failure can settle under the scoped lease,
+                 * without guessing that a registered inaccessible file is absent. */
+                dispatch_error=*error;invalid_dispatch=true;
+            } else {
+                vr_error_clear(error);
+                if (!acquire) {okay=true;goto done;}
+                historical=true;
+            }
         } else if (opened_size==0) {
             /* Never let a downloader overwrite even an empty historical path. */
             okay=true;goto done;
@@ -533,6 +597,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     if (!vr_download_claim_ordinary(database,task_id,workflow_id,config->job_lease_seconds,
                                    &lease,&claimed,error)) goto done;
     if (!claimed) {okay=true;goto done;}
+    if (invalid_dispatch) {*error=dispatch_error;mapped_failure=true;goto done;}
     verification_guard guard={database,config,&lease,&suspended,0.0,0.0};
     const bool transferred=fresh||historical;
     if (historical) {
@@ -633,7 +698,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     struct stat before,after;
     char sha[65], bytes[32], duration[32], generation[16];
     int64_t ms;
-    if (fstat(fd,&before)!=0) {vr_error_set(error,VR_ERROR_UNAVAILABLE,"unable to inspect registered source");goto done;}
+    if (fstat(fd,&before)!=0) {vr_error_set_io(error,VR_ERROR_UNAVAILABLE,errno,"unable to inspect registered source");goto done;}
     if (!vr_storage_fd_sha256_controlled(fd,sha,&size,verification_active,&guard,error)) goto done;
     (void)snprintf(bytes,sizeof(bytes),"%" PRIu64,size);
     const bool mismatch=(fields[SHA] && strcasecmp(fields[SHA],sha)!=0) ||
@@ -745,8 +810,9 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         char proc[64];
         (void)snprintf(proc,sizeof(proc),"/proc/self/fd/%d",fd);
         if (linkat(AT_FDCWD,proc,destination,strrchr(fields[KEY],'/')+1,AT_SYMLINK_FOLLOW)!=0) {
-            vr_error_set(error,VR_ERROR_CONFLICT,errno==EEXIST?"historical source reappeared during recovery":
-                "historical source cannot be linked");goto done;
+            if (errno==EEXIST) vr_error_set(error,VR_ERROR_CONFLICT,"historical source reappeared during recovery");
+            else vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"historical source cannot be linked");
+            goto done;
         }
         /* Keep staged link for crash recovery and avoid unlinking a concurrently
          * replaced candidate pathname. Both names refer to the verified inode. */
@@ -791,6 +857,14 @@ done:
         vr_error original=*error;
         if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
         if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
+        if (original.system_errno==ENOSPC)
+            return vr_download_worker_defer(database,&lease,"disk space unavailable",error);
+        if (original.system_errno) {
+            char message[384];
+            (void)snprintf(message,sizeof(message),"file error: %s (os error %d)",
+                strerror(original.system_errno),original.system_errno);
+            return vr_download_worker_fail(database,&lease,message,error);
+        }
         if (original.code!=VR_ERROR_CONFLICT &&
             !(mapped_failure && (original.code==VR_ERROR_UNAVAILABLE || original.code==VR_ERROR_INVALID_ARGUMENT))) {*error=original;return false;}
         char message[384];
@@ -824,14 +898,16 @@ static int open_recovery_parent(const char *root, const char *key, vr_error *err
     *last = '\0';
     if (!vr_storage_create_directories(root, copy, 0755U, error)) return -1;
     int dir = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int cause=dir<0?errno:0;
     char *save = NULL;
     for (char *part = strtok_r(copy, "/", &save); dir >= 0 && part != NULL;
          part = strtok_r(NULL, "/", &save)) {
         int next = openat(dir, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next<0) cause=errno;
         close(dir);
         dir = next;
     }
-    if (dir < 0) vr_error_set(error, VR_ERROR_UNAVAILABLE, "historical source parent unavailable");
+    if (dir < 0) vr_error_set_io(error,VR_ERROR_UNAVAILABLE,cause,"historical source parent unavailable");
     return dir;
 }
 
