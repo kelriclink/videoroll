@@ -50,6 +50,7 @@
 #include "videoroll/remote_auto_youtube.h"
 #include "videoroll/workdir_maintenance.h"
 #include "videoroll/social_accounts.h"
+#include "videoroll/dubbing_status.h"
 
 #include <libwebsockets.h>
 
@@ -131,6 +132,7 @@ typedef struct {
     vr_http_bili_state *bili_state;
     atomic_uint social_accounts_inflight;
     vr_http_queue_state *queue_state;
+    atomic_uint dubbing_status_inflight;
 } vr_http_context;
 
 struct vr_http_workdir_job {
@@ -139,6 +141,8 @@ struct vr_http_workdir_job {
     atomic_bool done;
     vr_http_context *context;
     bool social_accounts;
+    bool dubbing_status;
+    bool dubbing_summary;
     const char *platform; /* NULL or static allow-listed platform */
     char session_id[37]; /* owned canonical UUID, or empty for accounts */
     bool cancel_session; /* DELETE only, never set for GET or workdir */
@@ -169,8 +173,11 @@ static void *workdir_job_run(void *argument) {
     vr_http_workdir_job *job = argument;
     vr_http_context *context = job->context;
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
-                                                : &context->workdir_inflight;
-    if (job->social_accounts) {
+        : job->dubbing_status ? &context->dubbing_status_inflight : &context->workdir_inflight;
+    if (job->dubbing_status) {
+        job->status = vr_dubbing_status(context->config, context->database, job->dubbing_summary,
+                                        &job->cancelled, &job->body);
+    } else if (job->social_accounts) {
         if (job->cancel_session)
             job->status = vr_social_login_session_cancel(context->config, job->session_id,
                                                          &job->cancelled, &job->body);
@@ -4122,16 +4129,18 @@ static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
  * slow SAU origin starving workdir reports (or the reverse). */
 static int start_deferred_job(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
-                          const char *platform, const char *session_id) {
+                          const char *platform, const char *session_id,
+                          bool dubbing_status, bool dubbing_summary) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
-                                           : &context->workdir_inflight;
+        : dubbing_status ? &context->dubbing_status_inflight : &context->workdir_inflight;
     const unsigned int limit = social_accounts ? VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT
-                                               : VR_WORKDIR_INFLIGHT_LIMIT;
+        : dubbing_status ? 2U : VR_WORKDIR_INFLIGHT_LIMIT;
     if (atomic_fetch_add(counter, 1U) >= limit) {
         atomic_fetch_sub(counter, 1U);
         return queue_response(wsi, session, 503U, social_accounts
             ? "{\"detail\":\"social account service busy\"}"
-            : "{\"detail\":\"workdir scanner busy\"}");
+            : dubbing_status ? "{\"detail\":\"dubbing status service busy\"}"
+                             : "{\"detail\":\"workdir scanner busy\"}");
     }
     vr_http_workdir_job *job = calloc(1U, sizeof(*job));
     if (job == NULL) {
@@ -4144,6 +4153,8 @@ static int start_deferred_job(struct lws *wsi, vr_http_session *session,
     atomic_init(&job->done, false);
     job->context = context;
     job->social_accounts = social_accounts;
+    job->dubbing_status = dubbing_status;
+    job->dubbing_summary = dubbing_summary;
     job->platform = platform;
     if (session_id != NULL) {
         memcpy(job->session_id, session_id, sizeof(job->session_id));
@@ -4212,7 +4223,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
                     "text/plain; charset=utf-8", NULL, NULL);
         }
     }
-    if (count == 0U) return start_deferred_job(wsi, session, context, true, NULL, NULL);
+    if (count == 0U) return start_deferred_job(wsi, session, context, true, NULL, NULL, false, false);
     const int length = lws_get_urlarg_by_name_safe(wsi, key, value, (int)sizeof(value));
     const char *platform = NULL;
     if (length >= 0 && (size_t)length < sizeof(value) &&
@@ -4224,7 +4235,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
     if (platform == NULL)
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid input: unsupported SAU platform\"}");
-    return start_deferred_job(wsi, session, context, true, platform, NULL);
+    return start_deferred_job(wsi, session, context, true, platform, NULL, false, false);
 }
 
 static int social_login_session_handler(struct lws *wsi, vr_http_session *session,
@@ -4246,7 +4257,7 @@ static int social_login_session_handler(struct lws *wsi, vr_http_session *sessio
         return queue_response_with_type(wsi, session, 400U, message,
                                         "text/plain; charset=utf-8", NULL, NULL);
     }
-    return start_deferred_job(wsi, session, context, true, NULL, id);
+    return start_deferred_job(wsi, session, context, true, NULL, id, false, false);
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -4536,6 +4547,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
     if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        strcmp(session->method, "GET") == 0 &&
+        (strcmp(path, "/settings/dubbing") == 0 || strcmp(path, "/settings/dubbing/native") == 0)) {
+        return start_deferred_job(wsi, session, context, false, NULL, NULL, true,
+                                  strcmp(path, "/settings/dubbing") == 0);
+    }
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
     if (subtitle_knowledge_route(route)) return subtitle_knowledge_handler(wsi,session,context,path);
     if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
@@ -4544,7 +4561,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_workdir_maintenance") == 0) {
-        return start_deferred_job(wsi, session, context, false, NULL, NULL);
+        return start_deferred_job(wsi, session, context, false, NULL, NULL, false, false);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
@@ -5060,6 +5077,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     atomic_init(&http_context.social_accounts_inflight, 0U);
     atomic_init(&queue_state.inflight,0U);atomic_init(&queue_state.stopping,false);
     http_context.queue_state=&queue_state;
+    atomic_init(&http_context.dubbing_status_inflight, 0U);
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -5103,7 +5121,8 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     while (atomic_load(&http_context.workdir_inflight) != 0U ||
            atomic_load(&bili_state.inflight) != 0U ||
            atomic_load(&http_context.social_accounts_inflight) != 0U ||
-           atomic_load(&queue_state.inflight) != 0U) {
+           atomic_load(&queue_state.inflight) != 0U ||
+           atomic_load(&http_context.dubbing_status_inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }

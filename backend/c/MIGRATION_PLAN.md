@@ -10,13 +10,13 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 89 | 6 | 37 |
+| `orchestrator_api` | 132 | 89 | 8 | 35 |
 | `subtitle_service` | 55 | 23 | 1 | 31 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **129** | **9** | **79** |
+| **合计** | **217** | **129** | **11** | **77** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -77,6 +77,12 @@
 - 新 `model_provider.c` 提供共享内部 typed resolver：有效 profile/catalog JSON 快照作为输入，选择独立或继承 ID、拒绝过时/缺失模型、200 provider cap、OpenAI/Cerebras API type、精确 token budget 与原默认值/clamp、复用现有 Fernet/dbplain secret compat（清理私密内存、不序列化）、HTTPS 或 HTTP loopback URL 与 path suffix，provider scoped fast/reasoning options。NUL 字符串 fail closed；libcurl 与 Rust URL parser 极端规范化差异、secret_compat 原有限制留作后续安全验证。
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
+### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+
+- 编码前完整阅读 `youdub_control_v1.rs::{runtime_path,model_path,moss_model_path,moss_codec_path,native_python,installed,moss_installed,resident_status,engine_status_payload,active_jobs,status,get_native,get_settings,router}`、`media/dubbing.rs::{parallel_phases_enabled,echo_selected,echo_url,echo_revision,echo_installed,echo_health}`、Rust config/error/原 settings 和 schema、`legacy_gap_youdub_skills_local_enroll.py`、`youdub_control_v1_isolated.py` 与 SettingsYouDubPage。保留独立 Index-Echo 服务的真实健康证据要求，不虚构状态。
+- `dubbing_status.c` 原生路径只读配置及模型/venv 文件 metadata，保留 VoxCPM2/MOSS 安装阈值、默认值/未知 provider、原 legacy + native active SQL（合为同一读快照），仅当 resident 且无活动任务时发送原 Unix socket ping，400ms monotonic deadline、64KiB 回复及 256KiB 配置上限，拒绝 FIFO/巨大配置返回 500，不读取模型内容、GPU 不探测、不启动/停止/释放驻留进程、不写数据库或配置。独立两 worker quota、SQL 3s statement_timeout、原 event loop timer 与取消/退出 drain。
+- `dubbing_status_differential.py` 实际 Rust/C 隔离 PG18、sparse mock models、临时 runtime + fake Unix socket、完整响应 JSON/权限、状态/阈值/重复键/非正常 JSON、MOSS idle/provider mismatch、legacy/native active count、无变更、400ms 超时/健康/饱和，C 额外非 regular/过大配置安全拒绝。原内核 I/O 本身阻塞不能强制中断，bounded workers 避免 HTTP reactor 阻塞。未验证 real GPU/模型。
+- Index-Echo `systemctl show` + fixed loopback /healthz 状态尚未迁移，C 明确 501，不发送任何实际请求；两个 GET 标 partial / inventory_only，PUT/control 等维持 not_started。不部署。SAU account recheck 原型因 libwebsockets 在回调前将编码 slash/dot 规范化导致错误入站会话操作，单独隔离不合并：原 Rust 对 UUID%2Fcheck / bogus/../UUID/check 拒绝且无 sidecar 调用，C 原型误命中 POST；待 raw-path admission 解决。
 
 ### 本次迁移记录：SAU 登录会话取消
 
