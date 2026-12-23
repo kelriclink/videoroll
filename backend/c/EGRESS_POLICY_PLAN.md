@@ -131,3 +131,61 @@ guards rerun, build passes. No direct socket/connect/getaddrinfo/curl
 references; no production binary symbols. No actual upstream response,
 transport timing, URL join, pinning, TLS or HTTP parser acceptance
 claimed. Both test targets remain OFF by default.
+
+### Private numeric loopback fixture HTTP adapter (never live ingress)
+
+The third OFF-default, noninstallable executable lives entirely in
+tests/egress_fetch_loopback.c, separate from production server and
+the dormant address policy. Runs only with explicit fixture-only
+flag, parent and private net namespace IDs matching a real
+/proc/self/ns/net read with different parent, plus if_nameindex
+reports exclusively lo. The Python harness creates a new user/net
+namespace with lo only, brings up private lo, binds its own synthetic
+127.0.0.1:18098. No actual public network or DNS. C only accepts exact
+literal "http://127.0.0.1:18098" and an enumerated fixture path. No
+general URL, port, host, DNS answer, user-controlled socket, TLS or
+arbitrary redirect path can reach curl. Test-only fixture redirect
+supports only an enumerated absolute-path or the exact same literal
+host/path; anything else is refused conservatively, not claimed
+as exact production target/error parser.
+
+Installed libcurl header APIs used directly: fresh easy handle each
+hop, CURLOPT_RESOLVE numeric literal, IPv4, interface lo, HTTP only,
+no auto redirect/proxy/netrc/HTTP auth, ambient dummy proxy ignored,
+one socket-open callback permits exactly AF_INET/SOCK_STREAM/TCP,
+127.0.0.1:18098, no other socket. Verify CURLINFO_PRIMARY_IP,
+PRIMARY_PORT and final status before releasing response. Dedicated
+monotonic deadline across all hops, timeout remaining on each,
+no retry. Raw header count/aggregate bounded, status/header separation,
+ignore trailers, body chunk cap. Stop intentionally at end of
+redirect or denied MIME headers (do not wait for their payload) and
+on first over-limit body chunk; accept only those specific callback
+aborts with valid peer/status, otherwise 502. Outbound header
+projection uses conservative allowlist and nominated removals, not
+the arbitrary original diagnostic projection. This does not replace
+the existing strict policy's request/destination admission.
+
+Actual full original Rust fetch, target, endpoint and request
+headers source compiled using installed reqwest/tokio/ipnet with its
+own original egress-test-loopback cfg guards. Rust oracle uses only
+fixed synthetic inputs and the same isolated private net namespace.
+17 exact Rust/C paired HTTP response results and upstream path
+visit sequences: textual/JSON echo (no auth/cookies/internal token),
+exact/truncated body, 429 repeated Latin-1, image deny, redirects
+including absolute/path/missing/limit/loop/nonlocal, slow redirect
+and trickle total deadline, slow forbidden/redirect payload not
+read, request limits. Six C-only invalid targets and mismatching
+namespace refusal without fixture visits; no /private visit.
+Normal repeat and ASan/UBSan/LSan of fixture and helper sources
+(prebuilt vendor yyjson/curl/OpenSSL) pass. Full build still has
+no test symbols in videoroll-c. Actual production route remains
+not_started/501.
+
+Not a production-ready transport: no trusted DNS callback to pinned
+real IP, arbitrary URL parser/join/policy integration, TLS SNI/cert,
+IPv6, HTTP2/compression protocol parity, socket/rebind malicious
+network tests, production HTTP auth/body queue/deadline/cancel,
+connection lifetime or provider rollout. Fixture-level timeout only;
+there is no live ingress/disconnect to cancel. Any such next stage
+requires independent design review, no external dialing or route
+activation from this candidate.
