@@ -281,8 +281,9 @@ static bool add_header(vr_model_client *c,const char *line){
     if(!p)return false;
     c->headers=p;return true;
 }
-bool vr_model_client_start(const char *url,const char *token,size_t token_length,const char *body,
-                           size_t body_length,size_t max,uint64_t timeout,vr_model_client **out,vr_error *e){
+bool vr_model_client_start_with_accept(const char *url,const char *token,size_t token_length,const char *body,
+                                       size_t body_length,size_t max,uint64_t timeout,bool accept_sse,
+                                       vr_model_client **out,vr_error *e){
     *out=NULL;
     if(!url||!body||!body_length||body_length>MAX_BODY||!max||max>MAX_BODY||!timeout||timeout>1200000U||
        token_length>16384U||(token_length&&(!token||memchr(token,0,token_length)||memchr(token,'\r',token_length)||memchr(token,'\n',token_length))))
@@ -294,7 +295,7 @@ bool vr_model_client_start(const char *url,const char *token,size_t token_length
     c->max_bytes=max;c->started=now_ms();c->request_length=body_length;
     c->easy=curl_easy_init();c->multi=curl_multi_init();c->request=malloc(body_length);
     if(!c->easy||!c->multi||!c->request||!add_header(c,"Content-Type: application/json")||
-       !add_header(c,"Expect:"))goto setup_error;
+       !add_header(c,"Expect:")||(accept_sse&&!add_header(c,"Accept: text/event-stream")))goto setup_error;
     memcpy(c->request,body,body_length);
     if(token_length){
         static const char prefix[]="Authorization: Bearer ";
@@ -317,6 +318,10 @@ bool vr_model_client_start(const char *url,const char *token,size_t token_length
     c->added=true;*out=c;return true;
 setup_error:
     vr_model_client_free(c);return fail(e,VR_ERROR_UNAVAILABLE,"model transport setup failed");
+}
+bool vr_model_client_start(const char *url,const char *token,size_t token_length,const char *body,
+                           size_t body_length,size_t max,uint64_t timeout,vr_model_client **out,vr_error *e){
+    return vr_model_client_start_with_accept(url,token,token_length,body,body_length,max,timeout,false,out,e);
 }
 static void finish(vr_model_client *c,CURLcode code,vr_error *e){
     long status=0;curl_off_t declared=-1;

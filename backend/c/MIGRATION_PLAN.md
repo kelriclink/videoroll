@@ -24,6 +24,14 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：共享字幕模型 thinking fallback 与 retry 纯策略（暂不启用入口）
+
+- 对照 Rust `media/asr.rs::{translation_chat,translate_batch_once,translate_batch_adaptive,check_translation_prompt_budget,translation_json,selective_lease,repair_translation}`、`providers.rs::resolve/apply_openai_options`、`ai_usage::{chat_json,chat_json_traced,chat_json_inner}`、`translation_trace.rs` 的 lease/cancel、原 `thinking_real_postgres_http` 和 `translation_recovery_real_postgres_http` 实机 mock；完整保留单次 inner fallback 与 outer batch retry 的不同责任，不把 Groq/Whisper 的规则混入翻译模型。
+- `model_translation.c` 复用现有 shared model client/provider/usage 接口。用 [yyjson mutable object API](https://ibireme.github.io/yyjson/doc/doxygen/html/api.html) 经 canonical payload 构造原思考请求：stream 与 Accept SSE，Cerebras parsed reasoning + max_completion_tokens，不附加不支持的 OpenAI fields；OpenAI scoped fast/reasoning options 保留原顺序。仅首次、thinking enabled、非 Cerebras、明确 typed HTTP400 enable_thinking rejection 触发第二次，删除两 thinking fields，保留 stream/Accept/其余 payload。每个已观察完成实际请求通知一次 observer，terminal 重复 poll 无重复事件，telemetry fail-soft；下一次请求延至下一 poll，可在 fallback 之前取消、检查 lease。初始和结束时 secret 生命周期受控，仍由共享 client 强制 numeric-loopback。无真实模型路由。
+- 纯 `vr_model_translation_retry_delay` 保留 outer batch 的 max_retries clamp 1–5、network/read 或指定 HTTP 429/500/502/503/504 退避 1/2/4/8s，已含有效 content 的单行 mapping/parser failure 等待 2s，其他不重试。调用者负责单行判断、延时、lease/cancel、上下文预算、批次拆分与恢复，不在 inner helper 偷做。
+- `model_translation_core_mock.py` 在隔离 PG18 guard + 本地 HTTP mock 精确重现原 Rust unit 四调用/四用量事件序列，并验证无条件 fallback 禁止、second rejection、取消前/两请求之间、重复 terminal poll 不重复 write、Cerebras/OpenAI option order 及故意 DB 拒绝时 final result 仍成功；纯策略穷举状态/HTTP码/配置次数。这里是原 Rust source/unit fixture 对照 C 状态机，**不声称重新运行了 Rust worker unit**；实际 Rust API/HMAC HTTP/SSE/usage 差分由现有同链路 regression independently 验证。
+- 路由状态无变化；未启用字幕 worker、实际模型 HTTPS、跨线程 lifecycle/lease/trace、outer batch parse/quality/subdivision。后续集成须在每轮 poll/等待/写入前检查相应 workload cancellation 和事务 fence，observer DB writes 不得阻塞 HTTP reactor，且取消或 local setup failure 不虚增已完成网络尝试。
+
 ### 本次迁移记录：共享模型每次调用用量及定价写入核心（暂不启用入口）
 
 - 对照 Rust `ai_usage.rs::{provider_name,counts,estimated_cost,reported_cost,save,chat_json_inner}`、`settings::effective`、`agent.rs::reported_cost` 调用、原 `ai_usage_events` schema/foreign key、价格配置及失败分支。现 C `publish_draft.c::usage_token_count/estimate_title_usage_cost/record_title_usage` 专用路径在首字段为 0/负数时 fallback 不同；不直接替换已迁移功能。

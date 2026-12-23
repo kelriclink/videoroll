@@ -32,6 +32,10 @@ vr_model_rejection vr_model_rejected_field(const char *raw,size_t size);
 bool vr_model_client_start(const char *endpoint,const char *token,size_t token_length,
                            const char *body,size_t body_length,size_t max_bytes,
                            uint64_t timeout_ms,vr_model_client **out,vr_error *error);
+bool vr_model_client_start_with_accept(const char *endpoint,const char *token,size_t token_length,
+                                       const char *body,size_t body_length,size_t max_bytes,
+                                       uint64_t timeout_ms,bool accept_sse,
+                                       vr_model_client **out,vr_error *error);
 bool vr_model_client_poll(vr_model_client *client,unsigned wait_ms,vr_error *error);
 void vr_model_client_cancel(vr_model_client *client);
 const vr_model_result *vr_model_client_result(const vr_model_client *client);
