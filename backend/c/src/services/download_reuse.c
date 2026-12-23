@@ -456,6 +456,7 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     char sha[65], bytes[32], ms[32], video[12], stage[1025], recovery_dir[160];
     char *downloaded_key = NULL;
     vr_youtube_downloaded_info *downloaded_info = NULL;
+    vr_youtube_downloaded_cover *cover = NULL;
     const char *params[] = {task_id, workflow_id};
     *settled = false;
     if (!uuid_text(task_id) || !uuid_text(workflow_id)) {
@@ -603,6 +604,13 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
             vr_error_set(error,VR_ERROR_CONFLICT,"redownloaded source differs from historical asset; reconcile before using derived media");
             goto done;
         }
+        if (allow_download && downloaded_info) {
+            cover=vr_youtube_downloaded_cover_prepare(database,config,task_id,downloaded_info,&lease,&suspended);
+            if (suspended || !vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
+            bool held=false;
+            if (!vr_download_lease_heartbeat(database,lease.job_id,lease.lease_token,config->job_lease_seconds,&held,error)) goto done;
+            if (!held) { vr_error_set(error,VR_ERROR_CONFLICT,"download lease lost before cover settlement"); goto done; }
+        }
     }
 
     /* The conservative manual checkpoint claims after verification; the Worker
@@ -640,7 +648,8 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
         2,(const char *const[]){lease.job_id,lease.lease_token},error)) goto done;
     /* Persist the optional downloaded metadata only within the same proof,
      * raw asset and active job transaction. A failed raw hash never writes it. */
-    if (!vr_youtube_downloaded_info_persist(tx,config->storage_root,task_id,fields[URL],downloaded_info,error)) goto done;
+    if (!vr_youtube_downloaded_info_persist(tx,config->storage_root,task_id,fields[URL],downloaded_info,error) ||
+        !vr_youtube_downloaded_cover_persist(tx,config->storage_root,task_id,cover,error)) goto done;
     if (staged) {
         dir = open_recovery_parent(config->storage_root, key, error);
         if (dir < 0 || !lock_row(tx, "SELECT 1 FROM vr2_jobs WHERE id=$1::uuid"
@@ -689,6 +698,7 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     okay = vr_db_transaction_commit(tx,error);
     tx = NULL;
     *settled = okay;
+    if (okay) vr_youtube_downloaded_cover_committed(cover);
 done:
     if (fd >= 0) close(fd);
     if (dir >= 0) close(dir);
@@ -697,6 +707,7 @@ done:
     for (size_t i = 0; i < N; ++i) free(fields[i]);
     free(downloaded_key);
     vr_youtube_downloaded_info_free(downloaded_info);
+    vr_youtube_downloaded_cover_free(cover);
     if (worker && claimed && !okay) {
         /* Release all file/transaction guards before durable settlement. A
          * stale lease cannot change the task, retry budget or pause samples. */

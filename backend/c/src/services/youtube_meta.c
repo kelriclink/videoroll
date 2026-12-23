@@ -20,6 +20,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <unicode/uchar.h>
@@ -397,6 +400,60 @@ static bool metadata_normalize_document(vr_json_document **doc,vr_error *error) 
     return okay;
 }
 
+
+static int64_t thumbnail_integer(const vr_json_document *doc,vr_json_value item,const char *key) {
+    vr_json_value value=vr_json_object_get_value(doc,item,key);
+    int64_t number;
+    if (vr_json_value_i64(doc,value,&number)) return number;
+    const char *raw;
+    size_t length;
+    if (!vr_json_value_is_string(doc,value,&raw,&length) || length==0U || length>20U) return 0;
+    char text[21];
+    memcpy(text,raw,length); text[length]='\0';
+    size_t start=(text[0]=='+' || text[0]=='-')?1U:0U;
+    if (start==length) return 0;
+    for (size_t i=start;i<length;++i) if (text[i]<'0' || text[i]>'9') return 0;
+    errno=0;
+    char *end;
+    intmax_t parsed=strtoimax(text,&end,10);
+    return errno==0 && end==text+length && parsed>=INT64_MIN && parsed<=INT64_MAX?(int64_t)parsed:0;
+}
+static int64_t thumbnail_mul(int64_t a,int64_t b) {
+    int64_t out;
+    return __builtin_mul_overflow(a,b,&out)?((a<0)!=(b<0)?INT64_MIN:INT64_MAX):out;
+}
+static int64_t thumbnail_add(int64_t a,int64_t b) {
+    int64_t out;
+    return __builtin_add_overflow(a,b,&out)?(a<0?INT64_MIN:INT64_MAX):out;
+}
+/* Original pick_thumbnail_url: first maximum, including string integers. */
+static char *pick_thumbnail_url(const vr_json_document *doc) {
+    vr_json_value root=vr_json_root_value(doc),items=vr_json_object_get_value(doc,root,"thumbnails");
+    const char *best=NULL;
+    size_t best_length=0U;
+    int64_t score=-1;
+    if (vr_json_value_is_array(doc,items)) for (size_t i=0;i<vr_json_value_size(doc,items);++i) {
+        vr_json_value item=vr_json_array_get_value(doc,items,i);
+        const char *raw,*trimmed;
+        size_t length,trim_length,characters;
+        if (!vr_json_value_is_string(doc,vr_json_object_get_value(doc,item,"url"),&raw,&length) || length==0U) {
+            if (!vr_json_value_is_string(doc,vr_json_object_get_value(doc,item,"src"),&raw,&length)) continue;
+        }
+        if (!trim_title(raw,length,&trimmed,&trim_length,&characters) || !trim_length) continue;
+        int64_t candidate=thumbnail_add(thumbnail_mul(thumbnail_integer(doc,item,"width"),
+            thumbnail_integer(doc,item,"height")),thumbnail_mul(thumbnail_integer(doc,item,"preference"),10));
+        if (candidate>score) { score=candidate;best=trimmed;best_length=trim_length; }
+    }
+    if (best==NULL) {
+        const char *raw;
+        size_t length,characters;
+        if (!vr_json_object_string(doc,"thumbnail",&raw,&length) ||
+            !trim_title(raw,length,&best,&best_length,&characters)) return NULL;
+    }
+    return best_length && memchr(best,'\0',best_length)==NULL?strndup(best,best_length):NULL;
+}
+
+
 /* Original downloaded-info receipt: the exact sidecar bytes and the
  * typed snapshot that will be committed beside the raw media. */
 struct vr_youtube_downloaded_info {
@@ -406,7 +463,7 @@ struct vr_youtube_downloaded_info {
     char video_id[12];
     char duration[16];
     bool has_duration;
-    char *title, *description, *webpage_url, *uploader, *upload_date;
+    char *title, *description, *webpage_url, *uploader, *upload_date, *thumbnail;
     char *repair;
     size_t repair_length;
 };
@@ -418,6 +475,7 @@ void vr_youtube_downloaded_info_free(vr_youtube_downloaded_info *info) {
     free(info->webpage_url);
     free(info->uploader);
     free(info->upload_date);
+    free(info->thumbnail);
     free(info->repair);
     free(info);
 }
@@ -498,6 +556,7 @@ static bool downloaded_info_from_bytes(const char *key,const char *data,size_t l
         !downloaded_trimmed(metadata,"uploader",256U,true,&info->uploader,error) ||
         (info->uploader==NULL && !downloaded_trimmed(metadata,"channel",256U,false,&info->uploader,error)) ||
         !downloaded_trimmed(metadata,"upload_date",32U,false,&info->upload_date,error)) goto done;
+    info->thumbnail=pick_thumbnail_url(metadata);
     info->has_duration=vr_json_object_u64(view,"duration",&duration) && duration<=INT32_MAX;
     if (info->has_duration) (void)snprintf(info->duration,sizeof(info->duration),"%" PRIu64,duration);
     unsigned char digest[32];
@@ -599,6 +658,304 @@ static bool downloaded_info_command(vr_db_transaction *tx,const char *sql,int co
     vr_db_result_free(row);
     return okay;
 }
+
+
+/* Prepared cover owns its private temporary file and any uncommitted final
+ * link. A duplicate SHA or aborted raw transaction must not leak a cover. */
+struct vr_youtube_downloaded_cover {
+    char *directory,*input,*output;
+    int parent;
+    char key[VR_STORAGE_KEY_LIMIT+1U],sha[65],bytes[32];
+    bool linked,keep;
+    dev_t dev;
+    ino_t inode;
+};
+
+void vr_youtube_downloaded_cover_free(vr_youtube_downloaded_cover *cover) {
+    if (!cover) return;
+    if (cover->linked && !cover->keep && cover->parent>=0) {
+        struct stat s;
+        const char *name=strrchr(cover->key,'/')+1;
+        if (fstatat(cover->parent,name,&s,AT_SYMLINK_NOFOLLOW)==0 &&
+            s.st_dev==cover->dev && s.st_ino==cover->inode) (void)unlinkat(cover->parent,name,0);
+    }
+    if (cover->parent>=0) close(cover->parent);
+    if (cover->input) { (void)unlink(cover->input);free(cover->input); }
+    if (cover->output) { (void)unlink(cover->output);free(cover->output); }
+    if (cover->directory) { (void)rmdir(cover->directory);free(cover->directory); }
+    free(cover);
+}
+
+static bool thumbnail_allowed(const char *raw) {
+    static const char *const domains[]={"youtube.com","ytimg.com","googleusercontent.com","ggpht.com"};
+    CURLU *url=curl_url();
+    char *scheme=NULL,*host=NULL;
+    bool okay=false;
+    if (url && curl_url_set(url,CURLUPART_URL,raw,CURLU_DISALLOW_USER)==CURLUE_OK &&
+        curl_url_get(url,CURLUPART_SCHEME,&scheme,0)==CURLUE_OK &&
+        curl_url_get(url,CURLUPART_HOST,&host,0)==CURLUE_OK &&
+        (!strcasecmp(scheme,"http") || !strcasecmp(scheme,"https"))) {
+        size_t length=strlen(host);
+        while (length && host[length-1]=='.') host[--length]='\0';
+        for (size_t i=0;i<sizeof(domains)/sizeof(domains[0]);++i) {
+            size_t n=strlen(domains[i]);
+            if (length>=n && !strcasecmp(host+length-n,domains[i]) &&
+                (length==n || host[length-n-1]=='.')) { okay=true;break; }
+        }
+    }
+    curl_free(scheme);curl_free(host);curl_url_cleanup(url);
+    return okay;
+}
+
+
+/* Long thumbnail requests and conversion share the native download lease.
+ * Never hold a transaction while doing network or media work. */
+typedef struct {
+    vr_db_pool *db;
+    const vr_config *config;
+    const vr_download_job_lease *lease;
+    bool *suspended;
+    time_t pause_at,heartbeat_at;
+    bool failed;
+} thumbnail_guard;
+static bool thumbnail_active(thumbnail_guard *guard) {
+    struct timespec now;
+    vr_error error;
+    vr_error_clear(&error);
+    if (guard->failed || *guard->suspended || clock_gettime(CLOCK_MONOTONIC,&now)!=0) return false;
+    if (now.tv_sec>=guard->pause_at) {
+        if (!vr_download_queue_paused(guard->db,guard->suspended,&error) || *guard->suspended) {
+            guard->failed=true;return false;
+        }
+        guard->pause_at=now.tv_sec+5;
+    }
+    if (now.tv_sec>=guard->heartbeat_at) {
+        bool held=false;
+        if (!vr_download_lease_heartbeat(guard->db,guard->lease->job_id,guard->lease->lease_token,
+                guard->config->job_lease_seconds,&held,&error) || !held) {
+            guard->failed=true;return false;
+        }
+        guard->heartbeat_at=now.tv_sec+30;
+    }
+    return true;
+}
+static int thumbnail_check(void *opaque,curl_off_t total,curl_off_t current,
+                           curl_off_t upload_total,curl_off_t upload_current) {
+    (void)total;(void)current;(void)upload_total;(void)upload_current;
+    return thumbnail_active(opaque)?0:1;
+}
+
+typedef struct {
+    CURL *curl;
+    FILE *file;
+    uint64_t total,limit;
+} thumbnail_stream;
+static size_t thumbnail_write(char *data,size_t size,size_t count,void *opaque) {
+    thumbnail_stream *s=opaque;
+    if (size && count>SIZE_MAX/size) return 0;
+    size_t length=size*count;
+    long status=0;
+    (void)curl_easy_getinfo(s->curl,CURLINFO_RESPONSE_CODE,&status);
+    if (status<200 || status>=300) return length;
+    if (length>s->limit-s->total) return 0;
+    size_t written=fwrite(data,1,length,s->file);
+    s->total+=written;
+    return written;
+}
+static uint64_t thumbnail_limit(void) {
+    uint64_t limit=20U*1024U*1024U;
+    const char *raw=getenv("YOUTUBE_THUMBNAIL_MAX_BYTES");
+    if (raw && (*raw=='+' || (*raw>='0' && *raw<='9'))) {
+        char *end=NULL;
+        errno=0;
+        uintmax_t n=strtoumax(raw,&end,10);
+        if (!errno && end!=raw && !*end) limit=n;
+    }
+    if (limit<1024U*1024U) limit=1024U*1024U;
+    if (limit>50U*1024U*1024U) limit=50U*1024U*1024U;
+    return limit;
+}
+static bool fetch_thumbnail(thumbnail_guard *guard,const char *raw,const char *path) {
+    const vr_config *config=guard->config;
+    vr_db_pool *db=guard->db;
+    vr_error error;
+    vr_error_clear(&error);
+    char *cookies=NULL,*proxy=NULL,*url=NULL;
+    size_t cookies_length=0,proxy_length=0;
+    bool cookies_enabled=false,compatibility=false,okay=false;
+    CURL *curl=NULL;
+    FILE *file=NULL;
+    if (!vr_curl_runtime_init(&error) || !thumbnail_allowed(raw) ||
+        !vr_settings_youtube_runtime_input_json(config,db,&cookies,&cookies_length,&proxy,&proxy_length,
+                                                 &cookies_enabled,&compatibility,&error)) goto done;
+    url=strdup(raw);
+    curl=curl_easy_init();
+    file=fopen(path,"wb");
+    if (!url || !curl || !file) goto done;
+    thumbnail_stream stream={.curl=curl,.file=file,.limit=thumbnail_limit()};
+    const char *ua=getenv("YOUTUBE_USER_AGENT");
+    if (!ua) ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+    if (curl_easy_setopt(curl,CURLOPT_PROTOCOLS_STR,"http,https")!=CURLE_OK ||
+        curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,0L)!=CURLE_OK ||
+        curl_easy_setopt(curl,CURLOPT_TIMEOUT,30L)!=CURLE_OK ||
+        curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L)!=CURLE_OK ||
+        curl_easy_setopt(curl,CURLOPT_USERAGENT,ua)!=CURLE_OK ||
+        curl_easy_setopt(curl,CURLOPT_NOPROGRESS,0L)!=CURLE_OK ||
+        curl_easy_setopt(curl,CURLOPT_XFERINFOFUNCTION,thumbnail_check)!=CURLE_OK ||
+        curl_easy_setopt(curl,CURLOPT_XFERINFODATA,guard)!=CURLE_OK ||
+        curl_easy_setopt(curl,CURLOPT_WRITEFUNCTION,thumbnail_write)!=CURLE_OK ||
+        curl_easy_setopt(curl,CURLOPT_WRITEDATA,&stream)!=CURLE_OK) goto done;
+    if (proxy && *proxy && (curl_easy_setopt(curl,CURLOPT_PROXY,proxy)!=CURLE_OK ||
+                            curl_easy_setopt(curl,CURLOPT_NOPROXY,"")!=CURLE_OK)) goto done;
+    for (unsigned hop=0;hop<=5U;++hop) {
+        if (!thumbnail_active(guard) || !thumbnail_allowed(url) || curl_easy_setopt(curl,CURLOPT_URL,url)!=CURLE_OK ||
+            curl_easy_perform(curl)!=CURLE_OK) break;
+        long status=0;
+        if (curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK) break;
+        if (status==301 || status==302 || status==303 || status==307 || status==308) {
+            char *next=NULL;
+            if (hop==5U || curl_easy_getinfo(curl,CURLINFO_REDIRECT_URL,&next)!=CURLE_OK || !next) break;
+            char *copy=strdup(next);
+            if (!copy) break;
+            free(url);url=copy;
+            continue;
+        }
+        okay=status>=200 && status<300 && stream.total>0 && fflush(file)==0;
+        break;
+    }
+done:
+    if (file && fclose(file)!=0) okay=false;
+    curl_easy_cleanup(curl);free(url);
+    if (cookies) { vr_crypto_clear(cookies,cookies_length);free(cookies); }
+    free(proxy);
+    return okay;
+}
+
+static bool convert_thumbnail(thumbnail_guard *guard,const char *binary,const char *input,const char *output) {
+    if (!thumbnail_active(guard)) return false;
+    pid_t child=fork();
+    if (child<0) return false;
+    if (child==0) {
+        int nul=open("/dev/null",O_RDWR);
+        if (nul<0) _exit(127);
+        (void)dup2(nul,STDIN_FILENO);(void)dup2(nul,STDOUT_FILENO);(void)dup2(nul,STDERR_FILENO);
+        if (nul>STDERR_FILENO) close(nul);
+        execlp(binary,binary,"-nostdin","-y","-loglevel","error","-protocol_whitelist","file,pipe",
+            "-format_whitelist","jpeg_pipe,png_pipe,webp_pipe,gif,gif_pipe,apng,bmp_pipe,tiff_pipe,jpegxl_pipe,ico,image2,image2pipe",
+            "-i",input,
+            "-vf","scale=1146:717:force_original_aspect_ratio=increase,crop=1146:717",
+            "-frames:v","1","-q:v","2",output,(char *)NULL);
+        _exit(127);
+    }
+    struct timespec start,now,delay={.tv_nsec=100000000L};
+    bool clock_ok=clock_gettime(CLOCK_MONOTONIC,&start)==0;
+    int status;
+    while (clock_ok && thumbnail_active(guard)) {
+        pid_t result=waitpid(child,&status,WNOHANG);
+        if (result==child) return WIFEXITED(status) && WEXITSTATUS(status)==0;
+        if (result<0 && errno!=EINTR) return false;
+        if (clock_gettime(CLOCK_MONOTONIC,&now)!=0 || now.tv_sec-start.tv_sec>=60) break;
+        (void)nanosleep(&delay,NULL);
+    }
+    (void)kill(child,SIGKILL);
+    while (waitpid(child,&status,0)<0 && errno==EINTR) {}
+    return false;
+}
+
+vr_youtube_downloaded_cover *vr_youtube_downloaded_cover_prepare(vr_db_pool *db,const vr_config *config,
+        const char *task,const vr_youtube_downloaded_info *info,const vr_download_job_lease *lease,bool *suspended) {
+    if (!info || !info->thumbnail) return NULL;
+    thumbnail_guard guard={.db=db,.config=config,.lease=lease,.suspended=suspended};
+    vr_youtube_downloaded_cover *cover=calloc(1,sizeof(*cover));
+    if (!cover) return NULL;
+    cover->parent=-1;
+    char *directory=NULL;
+    if (asprintf(&directory,"%s/.youtube-cover-XXXXXX",config->storage_root)<0) goto failed;
+    if (!mkdtemp(directory)) { free(directory);goto failed; }
+    cover->directory=directory;
+    if (asprintf(&cover->input,"%s/thumbnail.img",directory)<0 ||
+        asprintf(&cover->output,"%s/thumbnail.jpg",directory)<0 ||
+        !fetch_thumbnail(&guard,info->thumbnail,cover->input) ||
+        !convert_thumbnail(&guard,config->ffmpeg_binary,cover->input,cover->output)) goto failed;
+    int fd=open(cover->output,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) goto failed;
+    vr_error error;
+    vr_error_clear(&error);
+    struct stat s;
+    uint64_t size=0;
+    bool okay=fstat(fd,&s)==0 && S_ISREG(s.st_mode) && vr_storage_fd_sha256(fd,cover->sha,&size,&error) &&
+              size>0U && size<=INT64_MAX;
+    close(fd);
+    unsigned char nonce[6];
+    char hex[13];
+    if (!okay || !vr_crypto_random_bytes(nonce,sizeof(nonce))) goto failed;
+    bytes_to_hex(nonce,sizeof(nonce),hex);
+    cover->dev=s.st_dev;cover->inode=s.st_ino;
+    (void)snprintf(cover->bytes,sizeof(cover->bytes),"%" PRIu64,size);
+    if (snprintf(cover->key,sizeof(cover->key),"final/%s/cover_youtube_%.16s_%s.jpg",task,cover->sha,hex)
+        >=(int)sizeof(cover->key)) goto failed;
+    return cover;
+failed:
+    vr_youtube_downloaded_cover_free(cover);
+    return NULL;
+}
+
+/* The raw task/proof/lease transaction serializes task+digest deduplication.
+ * Only create the final link under that fence, never overwrite another file. */
+bool vr_youtube_downloaded_cover_persist(vr_db_transaction *tx,const char *root,const char *task,
+        vr_youtube_downloaded_cover *cover,vr_error *error) {
+    if (!cover) return true;
+    vr_db_result *row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='cover_image'::asset_kind AND sha256=$2)",
+        2,(const char *const[]){task,cover->sha},&row,error)) return false;
+    const char *value=vr_db_result_value(row,0,0,NULL);
+    bool exists=value && !strcmp(value,"t");
+    vr_db_result_free(row);
+    if (exists) return true;
+    char parent[64];
+    (void)snprintf(parent,sizeof(parent),"final/%s",task);
+    vr_error optional;
+    vr_error_clear(&optional);
+    if (!vr_storage_create_directories(root,parent,0755U,&optional)) return true;
+    int base=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if (base<0) return true;
+    int final=openat(base,"final",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    close(base);
+    if (final<0) return true;
+    cover->parent=openat(final,task,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    close(final);
+    if (cover->parent<0) return true;
+    int fd=open(cover->output,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return true;
+    struct stat s;
+    char path[64],hash[65],size_text[32];
+    uint64_t size=0;
+    (void)snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
+    bool valid=fstat(fd,&s)==0 && s.st_dev==cover->dev && s.st_ino==cover->inode &&
+               vr_storage_fd_sha256(fd,hash,&size,&optional);
+    (void)snprintf(size_text,sizeof(size_text),"%" PRIu64,size);
+    if (valid && !strcmp(hash,cover->sha) && !strcmp(size_text,cover->bytes))
+        cover->linked=linkat(AT_FDCWD,path,cover->parent,strrchr(cover->key,'/')+1,AT_SYMLINK_FOLLOW)==0;
+    close(fd);
+    if (!cover->linked) return true;
+    return downloaded_info_command(tx,
+        "INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
+        " VALUES($1,$2,$3::bigint,'live',now()+interval '2 days')",
+        3,(const char *const[]){cover->key,cover->sha,cover->bytes},error) &&
+        downloaded_info_command(tx,
+        "INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role)"
+        " VALUES($1,'task',$2::uuid,'cover_image') ON CONFLICT DO NOTHING",
+        2,(const char *const[]){cover->key,task},error) &&
+        downloaded_info_command(tx,
+        "INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes)"
+        " VALUES(gen_random_uuid(),$1::uuid,'cover_image'::asset_kind,$2,$3,$4::bigint)",
+        4,(const char *const[]){task,cover->key,cover->sha,cover->bytes},error);
+}
+void vr_youtube_downloaded_cover_committed(vr_youtube_downloaded_cover *cover) {
+    if (cover && cover->linked) cover->keep=true;
+}
+
 
 static bool downloaded_info_object(vr_db_transaction *tx,const vr_youtube_downloaded_info *info,
                                    vr_error *error) {

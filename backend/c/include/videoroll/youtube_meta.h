@@ -3,6 +3,7 @@
 
 #include "videoroll/config.h"
 #include "videoroll/db.h"
+#include "videoroll/download_runtime.h"
 
 int vr_task_youtube_metadata(vr_db_pool *database, const char *storage_root,
                              const char *task_id, char **response,
@@ -25,5 +26,13 @@ bool vr_youtube_downloaded_info_persist(vr_db_transaction *tx,const char *storag
                                         const char *task_id,const char *url,
                                         const vr_youtube_downloaded_info *info,vr_error *error);
 void vr_youtube_downloaded_info_free(vr_youtube_downloaded_info *info);
+
+typedef struct vr_youtube_downloaded_cover vr_youtube_downloaded_cover;
+vr_youtube_downloaded_cover *vr_youtube_downloaded_cover_prepare(vr_db_pool *db,const vr_config *config,
+        const char *task,const vr_youtube_downloaded_info *info,const vr_download_job_lease *lease,bool *suspended);
+bool vr_youtube_downloaded_cover_persist(vr_db_transaction *tx,const char *root,const char *task,
+        vr_youtube_downloaded_cover *cover,vr_error *error);
+void vr_youtube_downloaded_cover_committed(vr_youtube_downloaded_cover *cover);
+void vr_youtube_downloaded_cover_free(vr_youtube_downloaded_cover *cover);
 
 #endif
