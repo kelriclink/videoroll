@@ -4,6 +4,9 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <unicode/uchar.h>
+#include <unicode/utf8.h>
+#include <unicode/ucasemap.h>
 
 #include "videoroll/json.h"
 #include "videoroll/management.h"
@@ -182,14 +185,13 @@ static int dictionary_delete(vr_db_pool *db,bool entry,const char *id,char **res
     return 404;
 }
 
-static bool has_duplicate_known_fields(vr_json_document *body,bool entry) {
-    const char *keys[]={"enabled","priority","domain","description"};
+static bool has_duplicate_known_fields(vr_json_document *body,const char *const *keys,size_t count) {
     unsigned seen=0;
     vr_json_value root=vr_json_root_value(body);
     for (size_t i=0;i<vr_json_value_size(body,root);++i) {
         const char *key; size_t length; vr_json_value ignored;
         if (!vr_json_object_entry_at(body,root,i,&key,&length,&ignored)) return true;
-        for (size_t j=0;j<(entry?1U:4U);++j) {
+        for (size_t j=0;j<count;++j) {
             unsigned bit=1U<<(unsigned)j;
             if (strlen(keys[j])!=length || memcmp(key,keys[j],length)) continue;
             if (seen&bit) return true;
@@ -214,7 +216,8 @@ int vr_dictionary_write(vr_db_pool *db,bool entry,bool deleting,const char *id,
             *detail="invalid JSON request";
             status=400; goto done;
         }
-        if (!vr_json_root_is_object(doc) || has_duplicate_known_fields(doc,entry)) goto invalid;
+        const char *allowed[]={"enabled","priority","domain","description"};
+        if (!vr_json_root_is_object(doc) || has_duplicate_known_fields(doc,allowed,entry?1U:4U)) goto invalid;
         if (vr_json_object_has(doc,"enabled") && !vr_json_object_is_null(doc,"enabled")) {
             bool enabled=false;
             if (!vr_json_object_bool(doc,"enabled",&enabled)) goto invalid;
@@ -259,5 +262,190 @@ invalid:
     *detail="invalid dictionary update body"; status=422;
 done:
     free(domain); free(description); vr_json_document_free(doc);
+    return status;
+}
+
+/* Rust splits Unicode whitespace before matching, and lowercases the entire
+ * term (including final sigma and multi-codepoint case expansion) before
+ * replacing dictionary separators. ICU's root locale provides that mapping. */
+static char *dictionary_collapse(const char *text,size_t length,bool separators) {
+    if (length>(size_t)INT32_MAX) return NULL;
+    char *out=malloc(length+1);
+    if (!out) return NULL;
+    int32_t offset=0,limit=(int32_t)length;
+    size_t used=0; bool pending_space=false;
+    while (offset<limit) {
+        int32_t start=offset;
+        UChar32 c;
+        U8_NEXT((const uint8_t *)text,offset,limit,c);
+        if (c<0) { free(out); return NULL; }
+        if (u_isUWhiteSpace(c) || (separators &&
+            (c=='_' || c=='-' || c==':' || c=='/' || c=='|'))) {
+            pending_space=used!=0;
+            continue;
+        }
+        if (pending_space) out[used++]=' ';
+        pending_space=false;
+        size_t width=(size_t)(offset-start);
+        memcpy(out+used,text+(size_t)start,width);
+        used+=width;
+    }
+    out[used]='\0';
+    return out;
+}
+
+static char *dictionary_normalize(const char *term) {
+    size_t len=strlen(term);
+    if (len>(size_t)INT32_MAX-1) return NULL;
+    UErrorCode err=U_ZERO_ERROR;
+    UCaseMap *map=ucasemap_open("",0,&err);
+    char *lower=NULL,*norm=NULL;
+    if (!map || U_FAILURE(err)) goto done;
+    int32_t needed=ucasemap_utf8ToLower(map,NULL,0,term,(int32_t)len,&err);
+    if (needed<0 || needed==INT32_MAX ||
+        (err!=U_BUFFER_OVERFLOW_ERROR && U_FAILURE(err))) goto done;
+    lower=malloc((size_t)needed+1U);
+    if (!lower) goto done;
+    err=U_ZERO_ERROR;
+    int32_t written=ucasemap_utf8ToLower(map,lower,needed+1,term,(int32_t)len,&err);
+    if (U_FAILURE(err) || written!=needed) goto done;
+    norm=dictionary_collapse(lower,(size_t)written,true);
+done:
+    free(lower);
+    if (map) ucasemap_close(map);
+    return norm;
+}
+
+/* This route intentionally has no subtitle-settings write gate in Rust:
+ * lookup increments usage_count, returning the BEFORE-increment projection.
+ * Hold the same read-committed transaction for the selection and each update;
+ * retry/repeated lookup counts again, and any SQL error rolls back all rows. */
+static bool lookup_transaction(vr_db_pool *db,const char *const params[8],
+                               char **response,vr_error *error) {
+    static const char *sql=
+        "WITH selected AS (SELECT e.*,s.priority,s.name AS source_name,s.slug AS source_slug,"
+        "s.license,s.license_url,s.source_url,s.attribution FROM translation_dictionary_entries e"
+        " JOIN translation_dictionary_sources s ON s.id=e.source_id"
+        " WHERE s.enabled=TRUE AND e.enabled=TRUE AND e.quality >= $1::double precision"
+        " AND e.target_lang=$2::text"
+        " AND ($3::text='' OR e.source_lang='' OR e.source_lang=$3)"
+        " AND ($4::text='' OR e.domain='' OR e.domain=$4 OR s.domain='' OR s.domain=$4)"
+        " AND (($5::bool AND e.normalized_term=$6::text) OR (NOT $5 AND"
+        " (e.normalized_term=$6 OR e.term ILIKE $7::text OR e.translation_text ILIKE $7 OR e.definition ILIKE $7)))"
+        " ORDER BY CASE WHEN e.normalized_term=$6 THEN 0 ELSE 1 END,"
+        "s.priority DESC,e.quality DESC,e.usage_count DESC,e.updated_at DESC LIMIT $8::bigint)"
+        " SELECT e.id::text,jsonb_build_object(" ENTRY_FIELDS ")::text FROM selected e"
+        ENTRY_TRANSLATIONS
+        " ORDER BY CASE WHEN e.normalized_term=$6 THEN 0 ELSE 1 END,"
+        "e.priority DESC,e.quality DESC,e.usage_count DESC,e.updated_at DESC";
+    vr_db_transaction *tx=NULL;
+    vr_db_result *rows=NULL,*updated=NULL;
+    char *payload=NULL;
+    bool okay=false;
+    if (!vr_db_transaction_begin(db,&tx,error)) goto done;
+    if (!vr_db_transaction_query(tx,sql,8,params,&rows,error)) goto done;
+    size_t count=vr_db_result_rows(rows),capacity=64;
+    /* Reserve the complete JSON before mutation; never count a result that
+     * cannot fit the existing 4 MiB C HTTP response budget. */
+    for (size_t i=0;i<count;++i) {
+        size_t length=0;
+        if (!vr_db_result_value(rows,i,1,&length) ||
+            capacity>=4U*1024U*1024U || length>4U*1024U*1024U-capacity-1U) goto done;
+        capacity+=length+1;
+    }
+    payload=malloc(capacity);
+    if (!payload) goto done;
+    int prefix=snprintf(payload,capacity,"{\"count\":%zu,\"results\":[",count);
+    if (prefix<0 || (size_t)prefix>=capacity) goto done;
+    size_t used=(size_t)prefix;
+    for (size_t i=0;i<count;++i) {
+        const char *id=vr_db_result_value(rows,i,0,NULL);
+        size_t length=0;
+        const char *json=vr_db_result_value(rows,i,1,&length);
+        if (!id || !json) goto done;
+        if (i) payload[used++]=',';
+        memcpy(payload+used,json,length); used+=length;
+        if (!vr_db_transaction_query(tx,"UPDATE translation_dictionary_entries SET usage_count=usage_count+1,"
+                 "last_lookup_at=now(),updated_at=now() WHERE id=$1::uuid",1,&id,&updated,error)) goto done;
+        vr_db_result_free(updated); updated=NULL;
+    }
+    memcpy(payload+used,"]}",3);
+    vr_db_result_free(rows); rows=NULL;
+    okay=vr_db_transaction_commit(tx,error);
+    tx=NULL;
+    if (okay) { *response=payload; payload=NULL; }
+done:
+    vr_db_result_free(updated); vr_db_result_free(rows);
+    if (tx) vr_db_transaction_rollback(tx);
+    free(payload);
+    return okay;
+}
+
+int vr_dictionary_lookup(vr_db_pool *db,const char *raw,size_t raw_length,
+                         char **response,const char **detail,vr_error *error) {
+    *response=NULL; *detail="internal server error";
+    vr_json_document *doc=NULL;
+    char *term=NULL,*norm=NULL,*pattern=NULL,*strings[4]={NULL};
+    const char *keys[]={"term","source_lang","target_lang","domain","exact","min_quality","limit"};
+    const char *defaults[]={NULL,"","zh",""};
+    double quality=0.0;
+    int64_t limit=8;
+    bool exact=true;
+    int status=500;
+    if (!vr_json_parse(raw,raw_length,2U*1024U*1024U,&doc,error)) {
+        *detail="invalid JSON request"; status=400; goto done;
+    }
+    if (!vr_json_root_is_object(doc) || has_duplicate_known_fields(doc,keys,7)) goto invalid;
+    for (size_t i=0;i<4;++i) {
+        if (!vr_json_object_has(doc,keys[i])) {
+            if (!defaults[i]) goto invalid;
+            continue;
+        }
+        const char *value; size_t length,start,trimmed;
+        if (!vr_json_object_string(doc,keys[i],&value,&length)) goto invalid;
+        if (memchr(value,'\0',length)) goto done;
+        if (i==0) {
+            term=dictionary_collapse(value,length,false);
+            if (!term) goto done;
+            continue;
+        }
+        if (!vr_management_trim_unicode_space(value,length,&start,&trimmed)) goto invalid;
+        strings[i]=malloc(trimmed+1);
+        if (!strings[i]) goto done;
+        memcpy(strings[i],value+start,trimmed); strings[i][trimmed]='\0';
+    }
+    if (vr_json_object_has(doc,"exact") && !vr_json_object_bool(doc,"exact",&exact)) goto invalid;
+    if (vr_json_object_has(doc,"min_quality") &&
+        !vr_json_value_number(doc,vr_json_object_get_value(doc,vr_json_root_value(doc),"min_quality"),&quality)) goto invalid;
+    if (vr_json_object_has(doc,"limit") && !vr_json_object_i64(doc,"limit",&limit)) goto invalid;
+    if (quality<0.0) quality=0.0;
+    if (quality>1.0) quality=1.0;
+    if (limit<1) limit=1;
+    if (limit>50) limit=50;
+    if (!term[0]) {
+        const char empty[]="{\"count\":0,\"results\":[]}";
+        *response=malloc(sizeof(empty));
+        if (*response) { memcpy(*response,empty,sizeof(empty)); status=200; }
+        goto done;
+    }
+    norm=dictionary_normalize(term);
+    if (!norm) goto done;
+    size_t term_len=strlen(term);
+    pattern=malloc(term_len+3);
+    if (!pattern) goto done;
+    pattern[0]='%'; memcpy(pattern+1,term,term_len); pattern[term_len+1]='%'; pattern[term_len+2]='\0';
+    char quality_buf[64],limit_buf[32];
+    (void)snprintf(quality_buf,sizeof(quality_buf),"%.17g",quality);
+    (void)snprintf(limit_buf,sizeof(limit_buf),"%lld",(long long)limit);
+    const char *dest=strings[2] && strings[2][0]?strings[2]:"zh";
+    const char *params[]={quality_buf,dest,strings[1]?strings[1]:"",
+        strings[3]?strings[3]:"",exact?"true":"false",norm,pattern,limit_buf};
+    if (lookup_transaction(db,params,response,error)) status=200;
+    goto done;
+invalid:
+    *detail="invalid dictionary lookup body"; status=422;
+done:
+    for (size_t i=0;i<4;++i) free(strings[i]);
+    free(term); free(norm); free(pattern); vr_json_document_free(doc);
     return status;
 }

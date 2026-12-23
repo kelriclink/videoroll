@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 85 | 6 | 41 |
-| `subtitle_service` | 55 | 9 | 1 | 45 |
+| `subtitle_service` | 55 | 10 | 1 | 44 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 3 | 0 | 7 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **106** | **7** | **104** |
+| **合计** | **217** | **107** | **7** | **103** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -27,6 +27,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕词典查找与事务计数
+- 编码前逐项对照 Rust `subtitle_dictionary_v1.rs::{Lookup,normalize_term,lookup,Entry::value,ENTRY_SELECT,router}`，原 `legacy_service_v1.rs::guard`、`legacy_contracts.rs::service_router`、`parity.rs::V1_ADAPTERS`、`error.rs::AppError`、原 sources/entries FK/schema、`python_rust_subtitle_render_diff.py` 及 `dictionary_import_v1_focused_diff.py` 查找与计数 fixture，以及 `DictionaryPage.tsx::runLookup`。
+- C POST /subtitle/dictionaries/lookup 按 Rust 保留默认 exact=true/target_lang=zh/limit=8/min_quality=0 与数值 clamp，不受设置写 gate 约束（原查找本来就持久化计数）。ICU Unicode whitespace collapse、root lowercase（含多字符 lowercase 和 final sigma）、分隔符 _ - : / |、原 exact/fuzzy ILIKE pattern、enabled source/entry、language/domain fallback、排序与 limit。先读取原 DTO，再在同一事务逐个增 usage_count、last_lookup_at/updated_at 并提交，错误全 rollback，重复 lookup 再计数，无伪造 cache。
+- `subtitle_dictionary_lookup_differential.py`：实测相同隔离 PG18 下真实 Rust/C API 与 standalone 各 25 组 lookup（Unicode 中文空白、土耳其 İ、希腊末位 sigma、分隔符、语言/域、禁用、clamp、空/无命中、malformed/重复字段）；每次比较 pre-increment DTO、完整计数状态、unauth/wrong HMAC 无写入、gate=false 仍可查找、4 并发查找无丢计数、第二命中计数溢出令整个事务回滚。Debug 构建通过。C 响应仍受既有 4 MiB HTTP 上限保护（超大则回滚），typed JSON 错误正文/所有 Unicode 版本边界与全部并发竞态未完全覆盖，保持 inventory_only；不包含 import/promote。
 
 ### 本次迁移记录：字幕词典更新与删除
 - 编码前逐项核对 Rust `subtitle_dictionary_v1.rs::{allow_write,SourceUpdate,put_source,delete_source,EntryUpdate,put_entry,delete_entry,Source,Entry::value}` 及 router、`legacy_service_v1.rs::guard`、`legacy_contracts.rs::service_router`、`error.rs::AppError`、`migrations/vr_schema/auto_migrate.py` 的 sources/entries/import_batches 级联约束、原 `python_rust_subtitle_render_diff.py` 更新/禁用/删除 fixture、`contract_orchestrator_v6.py`、`DictionaryPage.tsx` 前端。

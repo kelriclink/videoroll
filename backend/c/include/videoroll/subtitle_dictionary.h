@@ -12,4 +12,7 @@ const char *vr_dictionary_presets(void);
 int vr_dictionary_write(vr_db_pool *db,bool entry,bool deleting,const char *id,
                         const char *raw,size_t raw_length,char **response,
                         const char **detail,vr_error *error);
+/* Original exact/fuzzy lookup updates usage and returns pre-increment rows. */
+int vr_dictionary_lookup(vr_db_pool *db,const char *raw,size_t raw_length,
+                         char **response,const char **detail,vr_error *error);
 #endif

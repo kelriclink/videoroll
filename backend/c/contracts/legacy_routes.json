@@ -2211,7 +2211,7 @@
       "handler": "lookup_dictionary_view",
       "operation_id": null,
       "response_model": "DictionaryLookupResponse",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
