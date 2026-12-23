@@ -44,6 +44,7 @@
 #include "videoroll/youtube_sources.h"
 #include "videoroll/remote_auto_youtube.h"
 #include "videoroll/workdir_maintenance.h"
+#include "videoroll/social_accounts.h"
 
 #include <libwebsockets.h>
 
@@ -71,6 +72,7 @@
 #define VR_HTTP_FILE_WRITE_CHUNK (64U * 1024U)
 #define VR_HTTP_HEADER_CAPACITY 4096U
 #define VR_WORKDIR_INFLIGHT_LIMIT 2U
+#define VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT 2U
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
@@ -113,6 +115,7 @@ typedef struct {
     const char *service_role;
     atomic_uint workdir_inflight;
     vr_http_bili_state *bili_state;
+    atomic_uint social_accounts_inflight;
 } vr_http_context;
 
 struct vr_http_workdir_job {
@@ -120,12 +123,15 @@ struct vr_http_workdir_job {
     atomic_bool cancelled;
     atomic_bool done;
     vr_http_context *context;
-    bool okay;
+    bool social_accounts;
+    const char *platform; /* NULL or static allow-listed platform */
+    unsigned int status;
     char *body;
 };
 
 static void workdir_job_unref(vr_http_workdir_job *job) {
     if (job != NULL && atomic_fetch_sub(&job->references, 1U) == 1U) {
+        if (job->body != NULL) vr_crypto_clear(job->body, strlen(job->body));
         free(job->body);
         free(job);
     }
@@ -145,12 +151,19 @@ static void workdir_job_cancel(vr_http_session *session) {
 static void *workdir_job_run(void *argument) {
     vr_http_workdir_job *job = argument;
     vr_http_context *context = job->context;
-    vr_error error;
-    job->okay = vr_workdir_maintenance_json(context->database, &job->cancelled,
-                                             &job->body, &error);
+    atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
+                                                : &context->workdir_inflight;
+    if (job->social_accounts) {
+        job->status = vr_social_accounts_get(context->config, job->platform,
+                                             &job->cancelled, &job->body);
+    } else {
+        vr_error error;
+        job->status = vr_workdir_maintenance_json(context->database, &job->cancelled,
+                                                   &job->body, &error) ? 200U : 500U;
+    }
     atomic_store(&job->done, true);
     workdir_job_unref(job);
-    atomic_fetch_sub(&context->workdir_inflight, 1U);
+    atomic_fetch_sub(counter, 1U);
     return NULL;
 }
 
@@ -3933,15 +3946,24 @@ static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
         "{\"detail\":\"Legacy previews and sentence rewriting have been removed. Create a new native YouDub job.\"}");
 }
 
-static int start_workdir_job(struct lws *wsi, vr_http_session *session,
-                             vr_http_context *context) {
-    if (atomic_fetch_add(&context->workdir_inflight, 1U) >= VR_WORKDIR_INFLIGHT_LIMIT) {
-        atomic_fetch_sub(&context->workdir_inflight, 1U);
-        return queue_response(wsi, session, 503U, "{\"detail\":\"workdir scanner busy\"}");
+/* Shared deferred GET lifecycle; operation-specific quotas prevent one
+ * slow SAU origin starving workdir reports (or the reverse). */
+static int start_read_job(struct lws *wsi, vr_http_session *session,
+                          vr_http_context *context, bool social_accounts,
+                          const char *platform) {
+    atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
+                                           : &context->workdir_inflight;
+    const unsigned int limit = social_accounts ? VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT
+                                               : VR_WORKDIR_INFLIGHT_LIMIT;
+    if (atomic_fetch_add(counter, 1U) >= limit) {
+        atomic_fetch_sub(counter, 1U);
+        return queue_response(wsi, session, 503U, social_accounts
+            ? "{\"detail\":\"social account service busy\"}"
+            : "{\"detail\":\"workdir scanner busy\"}");
     }
     vr_http_workdir_job *job = calloc(1U, sizeof(*job));
     if (job == NULL) {
-        atomic_fetch_sub(&context->workdir_inflight, 1U);
+        atomic_fetch_sub(counter, 1U);
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
     }
@@ -3949,6 +3971,8 @@ static int start_workdir_job(struct lws *wsi, vr_http_session *session,
     atomic_init(&job->cancelled, false);
     atomic_init(&job->done, false);
     job->context = context;
+    job->social_accounts = social_accounts;
+    job->platform = platform;
     pthread_attr_t attributes;
     pthread_t thread;
     int rc = pthread_attr_init(&attributes);
@@ -3959,7 +3983,7 @@ static int start_workdir_job(struct lws *wsi, vr_http_session *session,
     }
     if (rc != 0) {
         free(job); /* no thread was started */
-        atomic_fetch_sub(&context->workdir_inflight, 1U);
+        atomic_fetch_sub(counter, 1U);
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
     }
@@ -3980,12 +4004,51 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const int queued = job->okay
-        ? queue_response(wsi, session, HTTP_STATUS_OK, job->body)
+    const int queued = job->body != NULL
+        ? queue_response(wsi, session, job->status, job->body)
         : queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                          "{\"detail\":\"internal server error\"}");
     workdir_job_unref(job);
     return queued;
+}
+
+static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
+                                    vr_http_context *context) {
+    static const char key[] = "platform";
+    char fragment[VR_HTTP_HEADER_CAPACITY];
+    char value[VR_HTTP_HEADER_CAPACITY];
+    unsigned int count = 0U;
+    for (int index = 0;; ++index) {
+        const int length = lws_hdr_copy_fragment(wsi, fragment, (int)sizeof(fragment),
+                                                 WSI_TOKEN_HTTP_URI_ARGS, index);
+        if (length < 0) {
+            if (lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) > 0)
+                return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                      "{\"detail\":\"invalid input: unsupported SAU platform\"}");
+            break;
+        }
+        const size_t key_length = sizeof(key) - 1U;
+        if ((size_t)length >= key_length && memcmp(fragment, key, key_length) == 0 &&
+            ((size_t)length == key_length || fragment[key_length] == '=')) {
+            if (++count > 1U)
+                return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                    "Failed to deserialize query string: duplicate field `platform`",
+                    "text/plain; charset=utf-8", NULL, NULL);
+        }
+    }
+    if (count == 0U) return start_read_job(wsi, session, context, true, NULL);
+    const int length = lws_get_urlarg_by_name_safe(wsi, key, value, (int)sizeof(value));
+    const char *platform = NULL;
+    if (length >= 0 && (size_t)length < sizeof(value) &&
+        memchr(value, '\0', (size_t)length) == NULL) {
+        if (strcmp(value, "douyin") == 0) platform = "douyin";
+        else if (strcmp(value, "xiaohongshu") == 0) platform = "xiaohongshu";
+        else if (strcmp(value, "kuaishou") == 0) platform = "kuaishou";
+    }
+    if (platform == NULL)
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid input: unsupported SAU platform\"}");
+    return start_read_job(wsi, session, context, true, platform);
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -4275,7 +4338,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_workdir_maintenance") == 0) {
-        return start_workdir_job(wsi, session, context);
+        return start_read_job(wsi, session, context, false, NULL);
+    }
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "list_social_publish_accounts") == 0) {
+        return social_accounts_handler(wsi, session, context);
     }
     if (strcmp(route->service, "subtitle_service") == 0 &&
         (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
@@ -4768,6 +4836,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     atomic_init(&http_context.workdir_inflight, 0U);
     atomic_init(&bili_state.inflight,0U);atomic_init(&bili_state.stopping,false);
     http_context.bili_state=&bili_state;
+    atomic_init(&http_context.social_accounts_inflight, 0U);
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -4801,9 +4870,10 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     }
     atomic_store(&bili_state.stopping,true);
     lws_context_destroy(context);
-    /* Context destruction cancels both job types. Keep DB and stack alive until both drain. */
+    /* Context destruction cancels every deferred job. Keep DB and stack alive until all drain. */
     while (atomic_load(&http_context.workdir_inflight) != 0U ||
-           atomic_load(&bili_state.inflight) != 0U) {
+           atomic_load(&bili_state.inflight) != 0U ||
+           atomic_load(&http_context.social_accounts_inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }

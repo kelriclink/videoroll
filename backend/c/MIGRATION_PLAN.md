@@ -10,19 +10,25 @@
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 86 | 6 | 40 |
+| `orchestrator_api` | 132 | 87 | 6 | 39 |
 | `subtitle_service` | 55 | 15 | 1 | 39 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 0 | 2 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **118** | **7** | **92** |
+| **合计** | **217** | **119** | **7** | **91** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：SAU 社交账号列表只读代理
+
+- 编码前完整对照 Rust `social_accounts.rs::{accounts,call,service_token,trusted_sidecar,sidecar_resource,social_platform}`、route/鉴权、`config.rs`、`error.rs`、原 `sau_publish_isolated.sh`、契约及 Rust unit 测试，及 React SettingsPublishPage / api/publish.ts。仅实现 orchestrator GET 账户列表，不增加账号、登录、检查或发布。
+- `social_accounts.c` 使用原 HMAC 标签、配置原始 secret 字节、固定 /accounts 路径及平台白名单，支持可信 HTTPS 根或 loopback HTTP、禁止 credentials/query/fragment/path，30s curl 超时、256KiB 上限、无重定向；明确禁止 ambient HTTP proxy 避免泄露 HMAC（安全策略差异）。保持原错误映射、JSON duplicate-last、Unicode detail 上限及前置 query/auth 规则；不修改数据库。
+- 与 workdir 共用安全 timer 回传机制但独立两 worker 上限；Bili worker 保持原独立状态，reset 取消两种 job 类型，关机等待三类计数。实际 `social_accounts_differential.py` 隔离 PG18、真实 Rust/C + 本机 mock 验证 HMAC、平台、鉴权、错误、JSON/大小边界、拒绝 origin、无重定向、DB 不变及并发/取消/退出；`async_http_workers_differential.py` 验证三个异步模块交叉运行、独立饱和、响应与取消回收。真实 HTTPS/SAU 外部、极端 URL/JSON 未验收，仍为 inventory_only；未部署。
 
 ### 本次迁移记录：只读工作目录报告与异步扫描
 

@@ -1,0 +1,258 @@
+#define _POSIX_C_SOURCE 200809L
+#include "videoroll/social_accounts.h"
+#include "videoroll/crypto.h"
+#include "videoroll/curl_runtime.h"
+#include "videoroll/json.h"
+
+#include <curl/curl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unicode/utf8.h>
+
+#define SAU_BODY_LIMIT (256U * 1024U)
+#define SAU_CANONICAL_LIMIT (1024U * 1024U)
+
+typedef struct {
+    char *bytes;
+    size_t length;
+    const atomic_bool *cancelled;
+} reply_buffer;
+
+static bool response_json(const char *prefix, const char *detail, size_t length,
+                          char **body) {
+    vr_json_document *doc = NULL;
+    vr_error error;
+    size_t output_length = 0U;
+    const size_t prefix_length = strlen(prefix);
+    char text[1100];
+    if (prefix_length + length >= sizeof(text)) return false;
+    memcpy(text, prefix, prefix_length);
+    memcpy(text + prefix_length, detail, length);
+    bool okay = vr_json_parse("{}", 2U, 2U, &doc, &error) &&
+        vr_json_object_set_string(doc, "detail", text, prefix_length + length, &error) &&
+        vr_json_write(doc, body, &output_length, &error);
+    vr_json_document_free(doc);
+    return okay;
+}
+
+static unsigned int error_response(unsigned int code, const char *prefix,
+                                   const char *detail, char **body) {
+    return response_json(prefix, detail, strlen(detail), body) ? code : 500U;
+}
+
+/* Rust Url::parse + trusted_sidecar: root HTTPS or loopback HTTP origin,
+ * no user info/password, query (including empty), fragment or path.
+ * Rust host_str on IPv6 includes brackets, so the existing `::1` match
+ * does not admit an IPv6 HTTP origin; preserve this measured behavior.
+ * External HTTP is rejected before adding the HMAC or making any request. */
+static unsigned int accounts_url(const char *base, const char *platform,
+                                 CURLU **result, char **body) {
+    CURLU *url = curl_url();
+    if (url == NULL) return 500U;
+    char *scheme = NULL, *host = NULL, *path = NULL, *user = NULL;
+    char *password = NULL, *query = NULL, *fragment = NULL;
+    unsigned int status = 400U;
+    const CURLUcode parsed = curl_url_set(url, CURLUPART_URL, base, CURLU_NON_SUPPORT_SCHEME);
+    if (parsed != CURLUE_OK ||
+        curl_url_get(url, CURLUPART_SCHEME, &scheme, 0U) != CURLUE_OK ||
+        curl_url_get(url, CURLUPART_HOST, &host, 0U) != CURLUE_OK ||
+        curl_url_get(url, CURLUPART_PATH, &path, 0U) != CURLUE_OK) {
+        status = error_response(400U, "invalid input: ", "invalid SAU sidecar endpoint", body);
+        goto done;
+    }
+    (void)curl_url_get(url, CURLUPART_USER, &user, CURLU_GET_EMPTY);
+    (void)curl_url_get(url, CURLUPART_PASSWORD, &password, CURLU_GET_EMPTY);
+    (void)curl_url_get(url, CURLUPART_QUERY, &query, CURLU_GET_EMPTY);
+    (void)curl_url_get(url, CURLUPART_FRAGMENT, &fragment, CURLU_GET_EMPTY);
+    const bool trusted = strcasecmp(scheme, "https") == 0 ||
+        (strcasecmp(scheme, "http") == 0 &&
+         (strcasecmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0));
+    if (!trusted || (user != NULL && user[0] != '\0') || password != NULL ||
+        query != NULL || fragment != NULL || strcmp(path, "/") != 0) {
+        status = error_response(400U, "invalid input: ",
+                                "SAU sidecar must be an HTTPS origin or a local HTTP origin", body);
+        goto done;
+    }
+    if (curl_url_set(url, CURLUPART_PATH, "/accounts", 0U) != CURLUE_OK) {
+        status = 500U;
+        goto done;
+    }
+    if (platform != NULL) {
+        char param[40];
+        (void)snprintf(param, sizeof(param), "platform=%s", platform);
+        if (curl_url_set(url, CURLUPART_QUERY, param, 0U) != CURLUE_OK) {
+            status = 500U;
+            goto done;
+        }
+    }
+    *result = url;
+    url = NULL;
+    status = 200U;
+done:
+    curl_free(scheme); curl_free(host); curl_free(path); curl_free(user);
+    curl_free(password); curl_free(query); curl_free(fragment);
+    if (url != NULL) curl_url_cleanup(url);
+    return status;
+}
+
+/* Match social_accounts.rs: HMAC directly over the non-empty configured
+ * secret of >=16 bytes, rather than the stricter internal service startup
+ * parser (which trims and rejects defaults). Secret is never a DTO field. */
+static bool sau_header(const char *secret, char header[96]) {
+    static const char prefix[] = "x-videoroll-internal-token: v1.";
+    static const unsigned char label[] = "videoroll-internal-service:v1";
+    static const char hex[] = "0123456789abcdef";
+    if (secret == NULL || strlen(secret) < 16U) return false;
+    unsigned char digest[32];
+    if (!vr_crypto_hmac_sha256((const unsigned char *)secret, strlen(secret),
+                              label, sizeof(label) - 1U, digest)) return false;
+    memcpy(header, prefix, sizeof(prefix) - 1U);
+    const size_t offset = sizeof(prefix) - 1U;
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        header[offset + 2U * i] = hex[digest[i] >> 4U];
+        header[offset + 2U * i + 1U] = hex[digest[i] & 15U];
+    }
+    header[offset + sizeof(digest) * 2U] = '\0';
+    vr_crypto_clear(digest, sizeof(digest));
+    return true;
+}
+
+static size_t collect(char *data, size_t size, size_t count, void *argument) {
+    reply_buffer *reply = argument;
+    if ((reply->cancelled != NULL && atomic_load(reply->cancelled)) ||
+        (size != 0U && count > SIZE_MAX / size)) return 0U;
+    const size_t length = size * count;
+    if (length > SAU_BODY_LIMIT - reply->length) return 0U;
+    memcpy(reply->bytes + reply->length, data, length);
+    reply->length += length;
+    reply->bytes[reply->length] = '\0';
+    return length;
+}
+
+static int progress(void *argument, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
+    (void)a; (void)b; (void)c; (void)d;
+    const atomic_bool *cancelled = argument;
+    return cancelled != NULL && atomic_load(cancelled) ? 1 : 0;
+}
+
+static size_t detail_prefix_bytes(const char *text, size_t length) {
+    int32_t index = 0;
+    const int32_t maximum = (int32_t)length;
+    for (size_t count = 0U; count < 256U && index < maximum; ++count) {
+        UChar32 cp;
+        U8_NEXT((const uint8_t *)text, index, maximum, cp);
+        (void)cp;
+    }
+    return (size_t)index;
+}
+
+static unsigned int parsed_response(long status, vr_json_document *doc,
+                                    char **body) {
+    vr_error error;
+    char *canonical = NULL;
+    size_t length = 0U;
+    /* Match serde_json duplicate-last object semantics, including error.detail. */
+    if (!vr_json_write_canonical(doc, SAU_CANONICAL_LIMIT, &canonical, &length, &error))
+        return error_response(502U, "", "upstream temporarily unavailable", body);
+    if (status >= 200L && status < 300L) {
+        *body = canonical;
+        return 200U;
+    }
+    if (status == 401L || status == 403L) {
+        free(canonical);
+        return error_response(401U, "", "not authorized", body);
+    }
+    unsigned int mapped = 502U;
+    const char *prefix = "";
+    switch (status) {
+        case 400L: case 422L: mapped = 400U; prefix = "invalid input: "; break;
+        case 404L: mapped = 404U; prefix = "resource not found: "; break;
+        case 409L: mapped = 409U; prefix = "conflict: "; break;
+        default: break;
+    }
+    if (mapped == 502U) {
+        free(canonical);
+        return error_response(502U, "", "upstream temporarily unavailable", body);
+    }
+    vr_json_document *normalized = NULL;
+    const char *detail = "SAU rejected the request";
+    size_t detail_length = strlen(detail);
+    if (!vr_json_parse(canonical, length, SAU_CANONICAL_LIMIT, &normalized, &error)) {
+        free(canonical);
+        return error_response(502U, "", "upstream temporarily unavailable", body);
+    }
+    if (vr_json_root_is_object(normalized)) {
+        const char *value;
+        size_t count;
+        if (vr_json_object_string(normalized, "detail", &value, &count)) {
+            detail = value;
+            detail_length = count;
+        }
+    }
+    const bool okay = response_json(prefix, detail,
+                                    detail_prefix_bytes(detail, detail_length), body);
+    vr_json_document_free(normalized);
+    free(canonical);
+    return okay ? mapped : 500U;
+}
+
+unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
+                                    const atomic_bool *cancelled, char **body) {
+    CURLU *url = NULL;
+    CURL *client = NULL;
+    struct curl_slist *headers = NULL;
+    vr_json_document *doc = NULL;
+    char header[96] = {0};
+    reply_buffer reply = {.cancelled = cancelled};
+    vr_error error;
+    *body = NULL;
+    if (platform != NULL && strcmp(platform, "douyin") && strcmp(platform, "xiaohongshu") &&
+        strcmp(platform, "kuaishou"))
+        return error_response(400U, "invalid input: ", "unsupported SAU platform", body);
+    if (config->social_publisher_url == NULL || !vr_curl_runtime_init(&error))
+        return error_response(502U, "", "upstream temporarily unavailable", body);
+    unsigned int result = accounts_url(config->social_publisher_url, platform, &url, body);
+    if (result != 200U) return result;
+    result = 502U;
+    if (!sau_header(config->legacy_internal_secret, header)) goto done;
+    if ((reply.bytes = malloc(SAU_BODY_LIMIT + 1U)) == NULL ||
+        (client = curl_easy_init()) == NULL ||
+        (headers = curl_slist_append(NULL, header)) == NULL) goto done;
+    if (curl_easy_setopt(client, CURLOPT_CURLU, url) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_HTTPHEADER, headers) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_PROTOCOLS_STR, "http,https") != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_TIMEOUT, 30L) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_CONNECTTIMEOUT, 30L) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_WRITEFUNCTION, collect) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_WRITEDATA, &reply) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_NOPROGRESS, 0L) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_XFERINFOFUNCTION, progress) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_XFERINFODATA, cancelled) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_SSL_VERIFYPEER, 1L) != CURLE_OK ||
+        curl_easy_setopt(client, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK ||
+        /* Service origin directly, never send the HMAC to a proxy. */
+        curl_easy_setopt(client, CURLOPT_PROXY, "") != CURLE_OK) goto done;
+    if (cancelled != NULL && atomic_load(cancelled)) goto done;
+    long status = 0;
+    if (curl_easy_perform(client) != CURLE_OK ||
+        curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
+        !vr_json_parse(reply.bytes, reply.length, SAU_BODY_LIMIT, &doc, &error)) goto done;
+    result = parsed_response(status, doc, body);
+done:
+    vr_json_document_free(doc);
+    if (reply.bytes) vr_crypto_clear(reply.bytes, reply.length);
+    free(reply.bytes);
+    if (client) curl_easy_cleanup(client);
+    if (headers && headers->data) vr_crypto_clear(headers->data, strlen(headers->data));
+    curl_slist_free_all(headers);
+    vr_crypto_clear(header, sizeof(header));
+    curl_url_cleanup(url);
+    if (result == 502U && *body == NULL)
+        result = error_response(502U, "", "upstream temporarily unavailable", body);
+    return result;
+}
