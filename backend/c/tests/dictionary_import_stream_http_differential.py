@@ -47,13 +47,53 @@ def start(db,root,mode):
         except (OSError,AssertionError):pass
         time.sleep(.1)
     fixture.stop((proc,log,port));raise RuntimeError((root/"stream.log").read_text()[-4000:])
+def admission_negative(root):
+    # A local sentinel proves invalid inputs are rejected BEFORE any connect.
+    private=root/"c"/"dictionary"
+    with socket.socket() as sentinel,socket.socket() as bind:
+        sentinel.bind(("127.0.0.1",0));sentinel.listen();sentinel.settimeout(.12)
+        bind.bind(("127.0.0.1",0));port=bind.getsockname()[1]
+        db=f"postgresql://postgres:{'a'*32}@127.0.0.1:{sentinel.getsockname()[1]}/postgres"
+        good=[str(BIN),str(port),db,persist.MARKER,str(private),"normal"]
+        env=dict(persist.env_for(root,db),VR_DICTIONARY_TEST_ONLY="1")
+        def reject(index,value,extra=None):
+            args=good[:];args[index]=value
+            p=subprocess.run(args,env=dict(env,**(extra or {})),capture_output=True,timeout=3)
+            assert p.returncode==2,(index,p.returncode)
+            try:conn,_=sentinel.accept()
+            except TimeoutError:return
+            conn.close();raise AssertionError("invalid fixture admission connected to sentinel")
+        for candidate in [db+"?host=127.0.0.1",db+"?hostaddr=127.0.0.1",db+"?port=5432",db+"?service=other",db+"?dbname=other",
+                          db.replace("postgres:","other:"),db.replace("/postgres","/other"),db.replace("@127.0.0.1:","@127.0.0.1,127.0.0.1:"),
+                          db.replace(":"+str(sentinel.getsockname()[1])+"/",":5432/"),db.replace("a"*32,"a"*31)]:reject(2,candidate)
+        reject(2,db,{"PGHOSTADDR":"127.0.0.1"});reject(2,db,{"PGSERVICE":"other"});reject(2,db,{"VR_DICTIONARY_TEST_ONLY":"yes"})
+        reject(3,"not-a-marker");reject(3,"A"*48);reject(3,"a"*47)
+        reject(4,str(root/"r"/"dictionary"));reject(4,str(root/"c"/".."/"c"/"dictionary"));reject(5,"other")
+        (root/"c").chmod(0o755)
+        try:reject(4,str(private))
+        finally:(root/"c").chmod(0o700)
+        private.symlink_to(root/"r",target_is_directory=True)
+        try:reject(4,str(private))
+        finally:private.unlink()
+        private.mkdir(mode=0o755)
+        try:reject(4,str(private))
+        finally:private.rmdir()
+    print("invalid DSN/env/marker/root/mode refused before TCP connection",flush=True)
+
 def main():
     instance=None
     try:
         db=fixture.initialize()
         fixture.sql("CREATE TABLE vr_dictionary_import_test_marker(token TEXT PRIMARY KEY); INSERT INTO vr_dictionary_import_test_marker VALUES("+fixture.literal(persist.MARKER)+");")
-        with tempfile.TemporaryDirectory(prefix="vr-stream-h1-") as tmp:
-            root=pathlib.Path(tmp);r=root/"rust";c=root/"c";r.mkdir();c.mkdir()
+        with tempfile.TemporaryDirectory(prefix="vr-stream-h1-",dir="/tmp") as tmp:
+            root=pathlib.Path(tmp);r=root/"rust";c=root/"c";r.mkdir(mode=0o700);c.mkdir(mode=0o700)
+            admission_negative(root)
+            # Correct shape but wrong random table marker cannot start listener.
+            with socket.socket() as bind:
+                bind.bind(("127.0.0.1",0));port=bind.getsockname()[1]
+            invalid=subprocess.run([str(BIN),str(port),db,"0"*48,str(c/"dictionary"),"normal"],
+                env=dict(persist.env_for(c,db),VR_DICTIONARY_TEST_ONLY="1"),capture_output=True,timeout=6)
+            assert invalid.returncode==2 and not (c/"dictionary").exists()
             instance=fixture.start(fixture.RUST,r,db)
             raw=b"word,translation\none,x\n"+(b"ignored,"+b"z"*150+b"\n")*24000
             assert len(raw)>3*1024*1024

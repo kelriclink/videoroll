@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
+#include <unistd.h>
+extern char **environ;
 
 enum { CHUNK=16384, CAP=262144 };
 typedef struct {
@@ -215,9 +218,54 @@ static int cb(struct lws *wsi,enum lws_callback_reasons reason,void *user,void *
     }
 }
 static void signal_stop(int signal){(void)signal;stop=1;}
+/* Exact disposable fixture grammar; never pass an arbitrary libpq DSN or
+ * a caller-supplied directory to these test-only I/O helpers. */
+static bool hex_exact(const char *s,size_t n){
+    if(strlen(s)!=n)return false;
+    for(size_t i=0;i<n;++i)if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;
+    return true;
+}
+static bool port_exact(const char *s,size_t n,unsigned int *port){
+    if(n==0||n>5||*s=='0')return false;
+    unsigned int v=0;
+    for(size_t i=0;i<n;++i){if(s[i]<'0'||s[i]>'9')return false;v=v*10+(unsigned int)(s[i]-'0');}
+    if(v<32768||v>65535)return false;
+    *port=v;return true;
+}
+static bool disposable_dsn(const char *s,unsigned int *port){
+    static const char prefix[]="postgresql://postgres:",host[]="@127.0.0.1:",db[]="/postgres";
+    if(strncmp(s,prefix,sizeof(prefix)-1))return false;
+    s+=sizeof(prefix)-1;if(strlen(s)<32+sizeof(host)-1+5+sizeof(db)-1)return false;
+    char password[33];memcpy(password,s,32);password[32]=0;
+    if(!hex_exact(password,32))return false;
+    s+=32;if(strncmp(s,host,sizeof(host)-1))return false;
+    s+=sizeof(host)-1;const char *slash=strchr(s,'/');
+    if(!slash||strcmp(slash,db)||!port_exact(s,(size_t)(slash-s),port))return false;
+    /* libpq can supplement URI with PGHOSTADDR/PGSERVICE etc. No PG* env
+     * values are needed by this fixture; reject before any DB connection. */
+    for(char **p=environ;*p;++p)if((*p)[0]=='P'&&(*p)[1]=='G')return false;
+    return true;
+}
+static bool private_dir(const char *path,bool optional){
+    struct stat st;
+    if(lstat(path,&st)!=0)return optional&&errno==ENOENT;
+    return S_ISDIR(st.st_mode)&&st.st_uid==geteuid()&&(st.st_mode&0777)==0700;
+}
+static bool disposable_root(const char *path){
+    static const char prefix[]="/tmp/vr-stream-h1-",suffix[]="/c/dictionary";
+    size_t n=sizeof(prefix)-1;
+    if(strlen(path)!=n+8+sizeof(suffix)-1||strncmp(path,prefix,n)||strcmp(path+n+8,suffix))return false;
+    for(size_t i=n;i<n+8;++i){char c=path[i];if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'))return false;}
+    char parent[64];memcpy(parent,path,n+8);parent[n+8]=0;
+    if(!private_dir(parent,false))return false;
+    memcpy(parent+n+8,"/c",3);
+    return private_dir(parent,false)&&private_dir(path,true);
+}
 int main(int argc,char **argv){
-    if(argc!=6||!getenv("VR_DICTIONARY_TEST_ONLY")||!strstr(argv[2],"@127.0.0.1:"))return 2;
-    int port=atoi(argv[1]);if(port<1024||port==18080||port>65535)return 2;
+    const char *flag=getenv("VR_DICTIONARY_TEST_ONLY");unsigned int port=0,dbport=0;
+    if(argc!=6||!flag||strcmp(flag,"1")||!port_exact(argv[1],strlen(argv[1]),&port)||
+       !disposable_dsn(argv[2],&dbport)||port==dbport||!hex_exact(argv[3],48)||!disposable_root(argv[4])||
+       (strcmp(argv[5],"normal")&&strcmp(argv[5],"short")&&strcmp(argv[5],"eagain")))return 2;
     root=argv[4];inject=!strcmp(argv[5],"eagain");slow_worker=!strcmp(argv[5],"normal");
     if(!strcmp(argv[5],"short"))timeout_ms=1500;
     vr_error e;vr_db_result *marker=NULL;
@@ -227,7 +275,7 @@ int main(int argc,char **argv){
     vr_db_result_free(marker);
     static const struct lws_protocols protocols[]={{"http",cb,sizeof(session),CHUNK,0,NULL,0},{NULL,NULL,0,0,0,NULL,0}};
     struct lws_context_creation_info info={0};
-    info.port=port;info.iface="127.0.0.1";info.protocols=protocols;info.gid=(gid_t)-1;info.uid=(uid_t)-1;
+    info.port=(int)port;info.iface="127.0.0.1";info.protocols=protocols;info.gid=(gid_t)-1;info.uid=(uid_t)-1;
     info.timeout_secs=5;info.max_http_header_data=4096;info.max_http_header_pool=8;
     signal(SIGINT,signal_stop);signal(SIGTERM,signal_stop);
     struct lws_context *context=lws_create_context(&info);if(!context){vr_db_pool_close(database);return 2;}
