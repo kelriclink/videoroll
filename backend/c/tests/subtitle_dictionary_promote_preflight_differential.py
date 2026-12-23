@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Partial promote preflight: isolated original Rust/C API + service HMAC.
 
-A valid Rust request uses explicitly absent key, loopback endpoint, no
-inference/network and writes only synthetic DB; C deliberately stops 501
-before any settings/secret/model or knowledge mutation.
+Valid no-key Rust/C can now write only isolated synthetic knowledge rows.
+Configured/unsupported C remains 501 before any secret retrieval/model/network.
 """
 import http.client
 import json
@@ -118,10 +117,11 @@ def exercise(r,c,prefix,headers,gate):
         assert state()==before
         for body in ({"entry_id":GOOD}, {"entry_id":GOOD,"status":"","confidence":1},
                      {"entry_id":GOOD,"status":"rejected","confidence":0},[GOOD,"approved",.85]):
-            assert call(c,body)==(501,{"detail":"dictionary promotion embedding and persistence are not migrated"})
+            status,data=call(c,body);assert status==200 and "knowledge_item_id" in data,(status,data)
+            fixture.sql("DELETE FROM translation_knowledge_items")
             assert state()==before
-        # Config intentionally invalid, proves C never attempts to decode/resolve
-        # credentials or provider choice before stopping at the migration boundary.
+        # Config intentionally invalid, proves C still stops before attempting
+        # to decode/resolve credentials or provider choice.
         fixture.sql("""UPDATE app_settings SET value_json='{"rag_embedding_openai":{"api_key_enc":"not-a-secret-fixture","base_url":"bad://"}}' WHERE key='subtitle.translate'""")
         snap=state();assert call(c,{"entry_id":GOOD})[0]==501 and state()==snap
     else:assert call(c,{"entry_id":GOOD})==expected_gate
@@ -150,7 +150,9 @@ def contention(port,prefix,headers):
         try:proc.wait(timeout=5)
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
     assert state()==before
-    assert write.call(port,prefix+PATH,"POST",{"entry_id":GOOD},headers)[0]==501 and state()==before
+    assert write.call(port,prefix+PATH,"POST",{"entry_id":GOOD},headers)[0]==200
+    fixture.sql("DELETE FROM translation_knowledge_items")
+    assert state()==before
 
 def main():
     count=0
@@ -168,7 +170,7 @@ def main():
                         if write.gate=="true":contention(instances[ci][2],prefix,h)
                 finally:
                     for inst in reversed(instances):fixture.stop(inst)
-            print(f"PASS {count} actual paired promote validation/gate/MIME/API/HMAC cases; disabled source/entry eligible, valid C 501 no settings/model or row mutation, Rust no-key fixture only")
+            print(f"PASS {count} actual paired promote validation/gate/MIME/API/HMAC cases; disabled source/entry eligible, valid no-key C/Rust synthetic row, configured C501 no mutation, no model/network")
     finally:
         if fixture.created:subprocess.run(["docker","rm","-f","-v",fixture.CONTAINER],stdout=subprocess.DEVNULL,check=True)
 if __name__=="__main__":main()
