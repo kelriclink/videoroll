@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 89 | 6 | 37 |
-| `subtitle_service` | 55 | 19 | 1 | 35 |
+| `subtitle_service` | 55 | 20 | 1 | 34 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **125** | **9** | **83** |
+| **合计** | **217** | **126** | **9** | **82** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -95,6 +95,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕旧运行配置只读视图
+- 编码前核对 Rust `subtitle_remaining_v1.rs::{env,env_i64,subtitle_settings,router}`、`subtitle_asr_settings_v1.rs::view`、`settings.rs::effective`、`local_inference.rs::{configured,cuda_configured,env}`、原浏览器与服务 auth/route、原 `subtitle_remaining_v1_focused.py` 与前端 SettingsASRPage。对照 Rust std 官方 `available_parallelism` Unix 实现（https://doc.rust-lang.org/stable/src/std/sys/thread/unix.rs.html）CPU quota floor，使用系统 libc/内核头文件 `sched_getaffinity/CPU_COUNT`、`sysconf`、`stat/S_ISREG`；不执行推理程序。
+- C 复用原 ASR 49 项设置公开 DTO，投影旧 34 个字段，独立 whisper/env 配置、threads/workers 下限、明确 threads 覆盖 affinity、标准 Linux cgroup2 与常见 cgroup1 quota floor/祖先限制（kernel path/depth 有界，非标准 v1 bind mount 不完整）、OpenVINO 配置环境存在即 true、CUDA 两路径是普通文件（跟随正常 symlink）才 true、faster_whisper_installed false。无推理/网络/真实 provider 访问，不修改 DB。
+- `subtitle_runtime_settings_differential.py` 实际 Rust/C 隔离 PG18 两入口 24 个 cases（默认/非默认 env、限两 CPU affinity、1 CPU+显式 7 threads、环境非法、普通/缺失/目录及 symlink synthetic fixture paths、legacy/malformed ASR/secret flags），完整 34 项 JSON、auth、DB 不变；不声称真实模型安装或硬件功能验收。C 现有 4MiB 与非标准 cgroup1 bind mount、极端 affinity/namespace 边界仍 inventory_only。
 
 ### 本次迁移记录：字幕 ASR 高级设置写入
 - 编码前逐项核对 Rust `subtitle_asr_settings_v1.rs::{patch_nested,validate_number,patch,asr_put,asr_get,view,router}`、`subtitle_providers_v1.rs::normalize_openai_url`、原 app_settings 原始实体、`legacy_contracts.rs`、`browser_gateway_v1.rs`、`legacy_service_v1.rs`、原 Rust unit 与 `python_rust_subtitle_render_diff.py`、前端 SettingsASRPage。原 `Json<Value>`（duplicate-last、按 decoded key 排序）和 gate `VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES=true|1`，null 忽略、未知非空字段拒绝、每个数值/布尔/UTF8 长度、cuda batch/idle/整数、Groq model 原 pre-trim 判定，三 nested 设置及旧/未知字段保留。

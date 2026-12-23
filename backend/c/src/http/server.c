@@ -2450,10 +2450,11 @@ static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
 static bool subtitle_asr_settings_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
         (strcmp(route->handler,"get_asr_settings_view")==0 ||
-         strcmp(route->handler,"put_asr_settings_view")==0);
+         strcmp(route->handler,"put_asr_settings_view")==0 ||
+         strcmp(route->handler,"get_subtitle_settings_view")==0);
 }
 static int subtitle_asr_settings_handler(struct lws *wsi,vr_http_session *session,
-                                          const vr_http_context *context) {
+                                          const vr_http_context *context,const char *handler) {
     char *payload=NULL;vr_error error;
     if (strcmp(session->method,"PUT")==0) {
         if (!dictionary_json_media(wsi))
@@ -2462,7 +2463,9 @@ static int subtitle_asr_settings_handler(struct lws *wsi,vr_http_session *sessio
         int status=vr_subtitle_asr_settings_write(context->database,session->request_body,
               session->request_body_length,&payload,&detail,&error);
         if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
-    } else if (!vr_subtitle_asr_settings_read(context->database,&payload,&error))
+    } else if (!(strcmp(handler,"get_subtitle_settings_view")==0?
+               vr_subtitle_runtime_settings_read(context->database,&payload,&error):
+               vr_subtitle_asr_settings_read(context->database,&payload,&error)))
         return queue_response(wsi,session,500,"{\"detail\":\"internal server error\"}");
     int result=queue_response(wsi,session,200,payload);
     free(payload);return result;
@@ -4224,7 +4227,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"Not Found\"}");
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
-        if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context);
+        if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
         if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
         if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
@@ -4430,7 +4433,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
     }
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
-    if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context);
+    if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
     if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
     if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);

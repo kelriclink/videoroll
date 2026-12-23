@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "videoroll/subtitle_asr_settings.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
@@ -8,6 +9,10 @@
 #include <stdio.h>
 #include <errno.h>
 #include <math.h>
+#include <sched.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <limits.h>
 #include <unicode/utf8.h>
 
 #define ASR_MAX (4U*1024U*1024U)
@@ -216,6 +221,167 @@ bool vr_subtitle_asr_settings_read(vr_db_pool *db,char **response,vr_error *e) {
     bool okay=s && vr_json_parse(s,n,ASR_MAX,&raw,e) && vr_json_parse("{}",2,ASR_MAX,&out,e) &&
         view(out,raw,e) && vr_json_write(out,response,&n,e);
     vr_db_result_free(res);vr_json_document_free(raw);vr_json_document_free(out);return okay;
+}
+
+/* The legacy settings endpoint reports runtime *configuration*, not health
+ * or model availability. No subprocess is launched to query these flags. */
+static bool regular_file(const char *path) {
+    struct stat st;
+    return stat(path,&st)==0 && S_ISREG(st.st_mode);
+}
+static bool cgroup_path_safe(const char *p) {
+    if (*p!='/') return false;
+    while (*p) {
+        if (*p=='/') p++;
+        const char *end=strchr(p,'/');
+        size_t n=end?(size_t)(end-p):strlen(p);
+        if ((n==1 && p[0]=='.') || (n==2 && p[0]=='.' && p[1]=='.')) return false;
+        p+=n;
+    }
+    return true;
+}
+static bool read_quota_value(const char *path,uint64_t *value) {
+    FILE *file=fopen(path,"r");
+    if (!file) return false;
+    char line[128];
+    bool okay=fgets(line,sizeof(line),file)!=NULL;
+    fclose(file);
+    if (!okay || line[0]<'0' || line[0]>'9') return false;
+    char *end;errno=0;unsigned long long n=strtoull(line,&end,10);
+    if (errno || end==line || (*end!='\n' && *end!='\0')) return false;
+    *value=(uint64_t)n;return true;
+}
+/* Linux cgroup quota is a floor limit in whole cores, not a throughput
+ * measurement. Consult kernel-generated procfs/cgroupfs only, bounded
+ * path and hierarchy; non-standard v1 mount locations fall back to affinity. */
+static uint64_t cgroup_cpu_limit(void) {
+    FILE *file=fopen("/proc/self/cgroup","r");
+    if (!file) return UINT64_MAX;
+    char line[PATH_MAX],group[PATH_MAX]={0};
+    bool v1=false;
+    for (int i=0;i<128 && fgets(line,sizeof(line),file);i++) {
+        char *end=strchr(line,'\n');
+        if (!end) continue;
+        *end='\0';
+        char *controllers=strchr(line,':');
+        if (!controllers) continue;
+        char *path=strchr(controllers+1,':');
+        if (!path) continue;
+        *controllers++='\0';*path++='\0';
+        if (!cgroup_path_safe(path)) continue;
+        if (!*controllers) {
+            if (!v1) memcpy(group,path,strlen(path)+1);
+        } else {
+            char *save=NULL;
+            for (char *c=strtok_r(controllers,",",&save);c;c=strtok_r(NULL,",",&save)) {
+                if (!strcmp(c,"cpu")) {
+                    memcpy(group,path,strlen(path)+1);v1=true;break;
+                }
+            }
+        }
+    }
+    fclose(file);
+    if (!*group) return UINT64_MAX;
+    static const char *const mounts[]={"/sys/fs/cgroup","/sys/fs/cgroup/cpu","/sys/fs/cgroup/cpu,cpuacct"};
+    char dir[PATH_MAX],path[PATH_MAX];
+    const char *mount=NULL;
+    for (size_t i=v1?1:0;i<(v1?3U:1U);i++) {
+        int n=snprintf(dir,sizeof(dir),"%s%s",mounts[i],strcmp(group,"/")?group:"");
+        if (n<0 || (size_t)n>=sizeof(dir)) continue;
+        if (v1) {
+            struct stat st;
+            if (stat(dir,&st)==0 && S_ISDIR(st.st_mode)) {mount=mounts[i];break;}
+        } else {
+            n=snprintf(path,sizeof(path),"%s/cgroup.controllers",dir);
+            if (n>0 && (size_t)n<sizeof(path) && regular_file(path)) {mount=mounts[i];break;}
+        }
+    }
+    if (!mount) return UINT64_MAX;
+    const size_t mount_len=strlen(mount);
+    uint64_t quota=UINT64_MAX;
+    for (int depth=0;depth<128;depth++) {
+        uint64_t max=0,period=0;
+        bool found=false;
+        if (v1) {
+            int n=snprintf(path,sizeof(path),"%s/cpu.cfs_quota_us",dir);
+            if (n>0 && (size_t)n<sizeof(path) && read_quota_value(path,&max)) {
+                n=snprintf(path,sizeof(path),"%s/cpu.cfs_period_us",dir);
+                found=n>0 && (size_t)n<sizeof(path) && read_quota_value(path,&period);
+            }
+        } else {
+            int n=snprintf(path,sizeof(path),"%s/cpu.max",dir);
+            file=n>0 && (size_t)n<sizeof(path)?fopen(path,"r"):NULL;
+            if (file) {
+                unsigned long long x,y;
+                if (fgets(line,sizeof(line),file) && line[0]>='0' && line[0]<='9' &&
+                    sscanf(line,"%llu %llu",&x,&y)==2) {max=(uint64_t)x;period=(uint64_t)y;found=true;}
+                fclose(file);
+            }
+        }
+        if (found && period && max/period<quota) quota=max/period;
+        if (strlen(dir)<=mount_len) break;
+        char *slash=strrchr(dir,'/');
+        if (!slash || (size_t)(slash-dir)<mount_len) break;
+        *slash='\0';
+    }
+    return quota?quota:1;
+}
+static int64_t effective_cpu_threads(void) {
+    cpu_set_t mask;CPU_ZERO(&mask);
+    long count=0;
+    if (sched_getaffinity(0,sizeof(mask),&mask)==0) count=CPU_COUNT(&mask);
+    if (count<=0) count=sysconf(_SC_NPROCESSORS_ONLN);
+    if (count<=0) return 4;
+    uint64_t quota=cgroup_cpu_limit();
+    return (uint64_t)count<quota?count:(int64_t)quota;
+}
+bool vr_subtitle_runtime_settings_read(vr_db_pool *db,char **response,vr_error *e) {
+    /* Use the same public ASR projection, then expose only the legacy DTO
+     * fields. Raw credentials never enter this second serialization. */
+    char *asr=NULL;*response=NULL;
+    vr_json_document *in=NULL,*out=NULL;
+    if (!vr_subtitle_asr_settings_read(db,&asr,e)) return false;
+    bool okay=vr_json_parse(asr,strlen(asr),ASR_MAX,&in,e) && vr_json_parse("{}",2,ASR_MAX,&out,e);
+    free(asr);
+    if (!okay) goto done;
+    static const char *const projected[]={"openvino_device","openvino_num_beams","openvino_max_new_tokens",
+        "openvino_vad_enabled","openvino_vad_threshold","external_whisper_base_url","external_whisper_model",
+        "external_whisper_api_key_set","external_whisper_batch_size","external_whisper_vad_enabled",
+        "external_whisper_vad_threshold","external_whisper_min_silence_ms","external_whisper_speech_pad_ms",
+        "external_whisper_condition_on_previous_text","external_whisper_max_segment_seconds",
+        "external_whisper_max_segment_chars","groq_whisper_model","groq_whisper_api_key_set",
+        "cloudflare_workers_ai_account_id","cloudflare_workers_ai_model","cloudflare_workers_ai_api_key_set"};
+    vr_json_value root=vr_json_root_value(in);
+    okay=vr_json_object_copy_value(out,"asr_engine",in,field(in,root,"default_engine"),e);
+    for (size_t i=0;okay && i<sizeof(projected)/sizeof(*projected);i++)
+        okay=vr_json_object_copy_value(out,projected[i],in,field(in,root,projected[i]),e);
+    static const struct {const char *field,*var,*fallback;} envs[]={
+        {"whisper_model","SUBTITLE_WHISPER_MODEL","tiny"},
+        {"whisper_model_dir","SUBTITLE_WHISPER_MODEL_DIR","/models/whisper"},
+        {"whisper_device","SUBTITLE_WHISPER_DEVICE","cpu"},
+        {"whisper_compute_type","SUBTITLE_WHISPER_COMPUTE_TYPE","int8"},
+        {"openvino_model","SUBTITLE_OPENVINO_MODEL",""}
+    };
+    for (size_t i=0;okay && i<sizeof(envs)/sizeof(*envs);i++) {
+        const char *s=env(envs[i].var,envs[i].fallback);
+        okay=vr_json_object_set_string(out,envs[i].field,s,strlen(s),e);
+    }
+    int64_t threads=env_i("SUBTITLE_WHISPER_CPU_THREADS",0),workers=env_i("SUBTITLE_WHISPER_NUM_WORKERS",1);
+    if (threads<0) threads=0;
+    if (workers<1) workers=1;
+    bool cuda=regular_file(env("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")) &&
+              regular_file(env("VIDEOROLL_V2_CUDA_ASR_BRIDGE","/opt/videoroll/current/scripts/native/cuda_asr.py"));
+    size_t bytes;
+    okay=okay && vr_json_object_set_i64(out,"whisper_cpu_threads",threads,e) &&
+        vr_json_object_set_i64(out,"whisper_num_workers",workers,e) &&
+        vr_json_object_set_i64(out,"whisper_cpu_threads_effective",threads?threads:effective_cpu_threads(),e) &&
+        vr_json_object_set_i64(out,"whisper_num_workers_effective",workers,e) &&
+        vr_json_object_set_bool(out,"faster_whisper_installed",false,e) &&
+        vr_json_object_set_bool(out,"openvino_installed",getenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE")!=NULL,e) &&
+        vr_json_object_set_bool(out,"cuda_asr_installed",cuda,e) &&
+        vr_json_write(out,response,&bytes,e);
+done:
+    vr_json_document_free(in);vr_json_document_free(out);return okay;
 }
 
 /* Patch keys are sorted by decoded UTF-8 bytes; Rust serde_json::Map uses
