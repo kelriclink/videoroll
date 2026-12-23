@@ -30,6 +30,7 @@
 #include "videoroll/subtitle_translate_settings.h"
 #include "videoroll/subtitle_auto_profile.h"
 #include "videoroll/subtitle_asr_settings.h"
+#include "videoroll/subtitle_queue.h"
 #include "videoroll/subtitle_agents.h"
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
@@ -2448,6 +2449,19 @@ static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
     return result;
 }
 
+static bool subtitle_broker_route(const vr_route_contract *route) {
+    return strcmp(route->service,"subtitle_service")==0 &&
+        strcmp(route->handler,"get_task_queue_broker")==0;
+}
+static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
+                                   const vr_http_context *context) {
+    char *payload=NULL;vr_error error;
+    if (!vr_subtitle_broker_snapshot(context->database,&payload,&error))
+        return queue_response(wsi,session,500,"{\"detail\":\"internal server error\"}");
+    int result=queue_response(wsi,session,200,payload);
+    free(payload);return result;
+}
+
 static bool subtitle_asr_settings_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
         (strcmp(route->handler,"get_asr_settings_view")==0 ||
@@ -4192,6 +4206,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"Not Found\"}");
         }
         if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
+        if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context);
         if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
         if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
@@ -4398,6 +4413,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
     }
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
+    if (subtitle_broker_route(route)) return subtitle_broker_handler(wsi,session,context);
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
     if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);

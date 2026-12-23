@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 89 | 6 | 37 |
-| `subtitle_service` | 55 | 20 | 1 | 34 |
+| `subtitle_service` | 55 | 21 | 1 | 33 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **126** | **9** | **82** |
+| **合计** | **217** | **127** | **9** | **81** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -134,6 +134,11 @@
 ### 本次迁移记录：停用配音 confirm/rerun
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
+
+### 本次迁移记录：字幕原生 Broker 队列快照
+- 编码前核对 Rust `subtitle_queue_v1.rs::{broker_snapshot,queue_broker,secs_since,router}`、`scheduler.rs::claim_scoped` stage/owner/generation/lease 前提、`realtime.rs` 原 WS 调用与 PG fixture、原 unified `20261123000022/23` pipeline/operation views、`python_rust_subtitle_render_diff.py` 原待领取/租约测试、前端 RenderQueuePage broker DTO、browser/standalone auth/route。仅原 GET /subtitle/task_queue/broker，未迁移 WebSocket/队列写入、claim 或实际推理。
+- C 单次 libpq 原表视图 SQL，严格按原优先级与资格：awaiting/live/expired publish/attempt exhaustion/delayed/ready/unknown；只包含现有合格 stage，按原 stage 排序，各计数、warning、reserved=null/unacked=0 及不声称 worker heartbeat。POSIX clock_gettime/gmtime_r 捕获查询前 UTC，Chrono 0/3/6/9 位 fractional；年龄 SQL numeric 以同一捕获 epoch 秒+纳秒计算 trunc/max(0)。不改任何持久状态。
+- `subtitle_broker_differential.py` 实际 Rust/C 隔离 PG18 API/standalone 双入口，空队列、全部六类 bucket、真实 native view 的过期/活动/无租约、延期/重试耗尽、publish unknown、awaiting external、parallel bool、错误代数/阶段/owner/canceled/terminal 排除、legacy operation 隔离、显式 fixture lease 变更观察。完整静态 DTO 精确比较；动态 observed_at 真实时间窗口/格式和各 oldest age 精确计算验证（不以任意归一化掩盖差异）；auth/DB 不变。4MiB 极端响应/时钟极端及 WS 整体未验收，inventory_only。
 
 ### 本次迁移记录：字幕旧运行配置只读视图
 - 编码前核对 Rust `subtitle_remaining_v1.rs::{env,env_i64,subtitle_settings,router}`、`subtitle_asr_settings_v1.rs::view`、`settings.rs::effective`、`local_inference.rs::{configured,cuda_configured,env}`、原浏览器与服务 auth/route、原 `subtitle_remaining_v1_focused.py` 与前端 SettingsASRPage。对照 Rust std 官方 `available_parallelism` Unix 实现（https://doc.rust-lang.org/stable/src/std/sys/thread/unix.rs.html）CPU quota floor，使用系统 libc/内核头文件 `sched_getaffinity/CPU_COUNT`、`sysconf`、`stat/S_ISREG`；不执行推理程序。

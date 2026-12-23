@@ -116,6 +116,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_translate_settings.c
         src/services/subtitle_auto_profile.c
         src/services/subtitle_asr_settings.c
+        src/services/subtitle_queue.c
         src/services/subtitle_agents.c
         src/services/subtitle_request.c
         src/services/subtitle_resume.c
