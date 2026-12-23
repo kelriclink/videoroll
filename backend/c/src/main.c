@@ -30,6 +30,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-checkpoint TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-tick TASK_ID WORKFLOW_ID\n", program);
+    (void)printf("  %s download-recovery-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest\n", program);
 }
 
@@ -180,7 +181,7 @@ static int historical_p2_tick(void) {
 #endif
 }
 
-static int download_reuse(const char *task_id, const char *workflow_id, bool recovery, bool worker) {
+static int download_reuse(const char *task_id, const char *workflow_id, bool recovery, bool worker, bool transfer) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     vr_config config;
     vr_error error;
@@ -191,7 +192,8 @@ static int download_reuse(const char *task_id, const char *workflow_id, bool rec
         (void)fprintf(stderr, "download reuse setup: %s\n", error.message);
         return 1;
     }
-    bool okay = worker ? vr_download_recovery_tick(database,&config,task_id,workflow_id,&settled,&error)
+    bool okay = transfer ? vr_download_recovery_run(database,&config,task_id,workflow_id,&settled,&error)
+                 : worker ? vr_download_recovery_tick(database,&config,task_id,workflow_id,&settled,&error)
                  : recovery ? vr_download_recovery_checkpoint(database, &config, task_id, workflow_id, &settled, &error)
                          : vr_download_reuse(database, &config, task_id, workflow_id, &settled, &error);
     vr_db_pool_close(database);
@@ -206,6 +208,7 @@ static int download_reuse(const char *task_id, const char *workflow_id, bool rec
     (void)workflow_id;
     (void)recovery;
     (void)worker;
+    (void)transfer;
     (void)fprintf(stderr, "download-reuse requires a build with backend libraries\n");
     return 2;
 #endif
@@ -236,13 +239,16 @@ int main(int argc, char **argv) {
         return historical_p2_tick();
     }
     if (strcmp(argv[1], "download-reuse") == 0 && argc == 4) {
-        return download_reuse(argv[2], argv[3], false, false);
+        return download_reuse(argv[2], argv[3], false, false, false);
     }
     if (strcmp(argv[1], "download-recovery-checkpoint") == 0 && argc == 4) {
-        return download_reuse(argv[2], argv[3], true, false);
+        return download_reuse(argv[2], argv[3], true, false, false);
     }
     if (strcmp(argv[1], "download-recovery-tick") == 0 && argc == 4) {
-        return download_reuse(argv[2], argv[3], true, true);
+        return download_reuse(argv[2], argv[3], true, true, false);
+    }
+    if (strcmp(argv[1], "download-recovery-run") == 0 && argc == 4) {
+        return download_reuse(argv[2], argv[3], true, true, true);
     }
     if (strcmp(argv[1], "service") == 0 && argc == 3) {
         const char *role = service_name(argv[2]);

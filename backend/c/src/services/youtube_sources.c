@@ -1387,7 +1387,7 @@ static bool youtube_download_attempt_internal(
     vr_db_pool *database, const vr_config *config,
     const vr_download_job_lease *lease, const char *url,
     const char *output_template, const char *fallback_clients,
-    bool use_aria2, vr_download_failure_kind *failure, vr_error *error) {
+    bool use_aria2, vr_download_failure_kind *failure, bool *suspended, vr_error *error) {
     int stdout_pipe[2] = {-1, -1};
     int stderr_pipe[2] = {-1, -1};
     pid_t child = -1;
@@ -1416,6 +1416,7 @@ static bool youtube_download_attempt_internal(
     char line[8193];
     size_t line_length = 0U;
     double next_heartbeat;
+    double next_pause_poll;
     double drain_deadline = 0.0;
 
     if (failure != NULL) *failure = VR_DOWNLOAD_FAILURE_NONE;
@@ -1495,6 +1496,7 @@ static bool youtube_download_attempt_internal(
     stdout_open = true;
     stderr_open = true;
     next_heartbeat = monotonic_seconds() + 30.0;
+    next_pause_poll = monotonic_seconds();
 
     while (!(child_done && !stdout_open && !stderr_open)) {
         struct pollfd descriptors[2];
@@ -1569,6 +1571,14 @@ static bool youtube_download_attempt_internal(
         }
         if (force_stop) break;
         double now = monotonic_seconds();
+        if (suspended != NULL && now >= next_pause_poll) {
+            if (!vr_download_queue_paused(database,suspended,error) || *suspended) {
+                if (*suspended) vr_error_set(error,VR_ERROR_CONFLICT,"global queue paused");
+                force_stop = true;
+                break;
+            }
+            next_pause_poll = now + 5.0;
+        }
         if (now >= next_heartbeat) {
             bool held = false;
             unsigned int lease_seconds = config->job_lease_seconds;
@@ -1633,9 +1643,15 @@ static bool youtube_download_attempt_internal(
     if (force_stop) {
         if (child > 0) {
             (void)kill(-child, SIGKILL);
-            (void)kill(child, SIGKILL);
-            while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+            if (!child_done) {
+                (void)kill(child, SIGKILL);
+                while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+                child_done = true;
+            }
         }
+        /* Stalled transfers are classified attempt failures, not supervisor
+         * errors; the original backend policy retries them with partials. */
+        succeeded = *failure == VR_DOWNLOAD_FAILURE_STALLED;
         goto done;
     }
     if (line_length > 0U && !download_attempt_record_line(database, lease,
@@ -1687,7 +1703,7 @@ bool vr_youtube_download_attempt(vr_db_pool *database, const vr_config *config,
                                  vr_download_failure_kind *failure,
                                  vr_error *error) {
     return youtube_download_attempt_internal(database, config, lease, url,
-        output_template, NULL, false, failure, error);
+        output_template, NULL, false, failure, NULL, error);
 }
 
 typedef enum {
@@ -1876,11 +1892,11 @@ static bool download_backend_fallback(vr_download_backend current,
     return false;
 }
 
-bool vr_youtube_download_run(vr_db_pool *database, const vr_config *config,
+static bool youtube_download_run_internal(vr_db_pool *database, const vr_config *config,
                              const vr_download_job_lease *lease,
                              const char *url, const char *directory_key,
                              char **storage_key, uint64_t *size_bytes,
-                             int64_t *duration_ms, vr_error *error) {
+                             int64_t *duration_ms, bool *suspended, vr_error *error) {
     static const char *const backend_names[] = {
         "parallel", "native", "native-tv-android-web", "native-android-web"
     };
@@ -1904,6 +1920,7 @@ bool vr_youtube_download_run(vr_db_pool *database, const vr_config *config,
     if (storage_key != NULL) *storage_key = NULL;
     if (size_bytes != NULL) *size_bytes = 0U;
     if (duration_ms != NULL) *duration_ms = 0;
+    if (suspended != NULL) *suspended = false;
     if (database == NULL || config == NULL || lease == NULL || url == NULL ||
         directory_key == NULL || storage_key == NULL || size_bytes == NULL ||
         duration_ms == NULL || error == NULL ||
@@ -1967,6 +1984,14 @@ bool vr_youtube_download_run(vr_db_pool *database, const vr_config *config,
     }
 
     for (;;) {
+        if (suspended != NULL) {
+            bool held = false;
+            if (!vr_download_queue_paused(database,suspended,error)) goto done;
+            if (*suspended) { vr_error_set(error,VR_ERROR_CONFLICT,"global queue paused"); goto done; }
+            if (!vr_download_lease_heartbeat(database,lease->job_id,lease->lease_token,
+                    config->job_lease_seconds,&held,error)) goto done;
+            if (!held) { vr_error_set(error,VR_ERROR_CONFLICT,"download lease lost"); goto done; }
+        }
         const char *backend_name = download_backend_directory(backend);
         char backend_key[1025];
         char *output_template = NULL;
@@ -2009,7 +2034,7 @@ bool vr_youtube_download_run(vr_db_pool *database, const vr_config *config,
         bool attempted = youtube_download_attempt_internal(database, config, lease,
             url, output_template, fallback_clients,
             use_aria2 && backend == DOWNLOAD_BACKEND_PARALLEL,
-            &failure, error);
+            &failure, suspended, error);
         free(output_template);
         if (!attempted) goto done;
         if (failure == VR_DOWNLOAD_FAILURE_NONE) {
@@ -2051,6 +2076,29 @@ done:
     free(proxy);
     if (succeeded) vr_error_clear(error);
     return succeeded;
+}
+
+bool vr_youtube_download_run(vr_db_pool *database, const vr_config *config,
+                             const vr_download_job_lease *lease,
+                             const char *url, const char *directory_key,
+                             char **storage_key, uint64_t *size_bytes,
+                             int64_t *duration_ms, vr_error *error) {
+    return youtube_download_run_internal(database,config,lease,url,directory_key,
+                         storage_key,size_bytes,duration_ms,NULL,error);
+}
+
+bool vr_youtube_download_run_worker(vr_db_pool *database, const vr_config *config,
+                                    const vr_download_job_lease *lease,
+                                    const char *url, const char *directory_key,
+                                    char **storage_key, uint64_t *size_bytes,
+                                    int64_t *duration_ms, bool *suspended,
+                                    vr_error *error) {
+    if (suspended==NULL) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"missing Worker pause output");
+        return false;
+    }
+    return youtube_download_run_internal(database,config,lease,url,directory_key,
+                         storage_key,size_bytes,duration_ms,suspended,error);
 }
 
 static bool run_ytdlp_resolver(const vr_config *config, const char *url,

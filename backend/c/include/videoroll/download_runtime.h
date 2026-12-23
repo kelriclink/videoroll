@@ -74,6 +74,8 @@ bool vr_download_worker_fail(vr_db_pool *database, const vr_download_job_lease *
                              const char *message, vr_error *error);
 bool vr_download_worker_defer(vr_db_pool *database, const vr_download_job_lease *lease,
                               const char *infrastructure, vr_error *error);
+/* Read the original durable global queue pause gate. */
+bool vr_download_queue_paused(vr_db_pool *database, bool *paused, vr_error *error);
 /* Renew only a live, current-generation YouTube download lease. */
 bool vr_download_lease_heartbeat(vr_db_pool *database, const char *job_id,
                                  const char *lease_token,

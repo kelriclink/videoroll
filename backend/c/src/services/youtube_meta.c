@@ -381,6 +381,50 @@ done:
     return succeeded;
 }
 
+bool vr_youtube_recovery_validate_sidecar(const char *storage_root, const char *media_key,
+                                         const char *url, vr_error *error) {
+    char sidecar[VR_STORAGE_KEY_LIMIT + 1U], expected[12];
+    char *data = NULL;
+    size_t length = 0U;
+    vr_json_document *metadata = NULL, *view = NULL;
+    bool okay = false;
+    if (!vr_storage_key_valid(media_key,strlen(media_key)) ||
+        !vr_youtube_video_id_from_url(url,expected,error)) return false;
+    const char *dot = strrchr(media_key,'.'), *slash = strrchr(media_key,'/');
+    if (dot == NULL || slash == NULL || dot < slash ||
+        (size_t)(dot-media_key)+strlen(".info.json")>=sizeof(sidecar)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid downloaded metadata path"); return false;
+    }
+    (void)snprintf(sidecar,sizeof(sidecar),"%.*s.info.json",(int)(dot-media_key),media_key);
+    if (!vr_storage_read_file(storage_root,sidecar,VR_YOUTUBE_METADATA_LIMIT,&data,&length,error)) {
+        if (error->code==VR_ERROR_NOT_FOUND) { vr_error_clear(error); return true; }
+        if (error->code==VR_ERROR_INVALID_ARGUMENT)
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"downloaded YouTube metadata invalid");
+        return false;
+    }
+    if (length==0U || !vr_json_parse(data,length,VR_YOUTUBE_METADATA_LIMIT,&metadata,error)) {
+        /* Matches Rust's missing/corrupt sidecar admission. Metadata-only
+         * repair/persistence is a separate migration, not a second transfer. */
+        if (length==0U || error->code==VR_ERROR_INVALID_ARGUMENT) {
+            vr_error_clear(error); okay=true;
+        }
+        goto done;
+    }
+    const char *id = NULL;
+    size_t id_length=0U;
+    if (!vr_json_object_string(metadata,"id",&id,&id_length) ||
+        id_length!=11U || memcmp(id,expected,11U)!=0) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"downloaded YouTube metadata ID mismatch");
+        goto done;
+    }
+    okay=metadata_view(metadata,url,&view,error);
+done:
+    free(data);
+    vr_json_document_free(metadata);
+    vr_json_document_free(view);
+    return okay;
+}
+
 static bool latest_metadata(vr_db_pool *database, const char *storage_root,
                             const char *task_id, vr_json_document **metadata,
                             vr_json_document **asset, bool *found,

@@ -26,4 +26,10 @@ bool vr_download_recovery_tick(vr_db_pool *database, const vr_config *config,
                                const char *task_id, const char *workflow_id,
                                bool *settled, vr_error *error);
 
+/* Execute one scoped recovery attempt, including an absent-media yt-dlp
+ * transfer with the same native lease and no-overwrite historical proof. */
+bool vr_download_recovery_run(vr_db_pool *database, const vr_config *config,
+                               const char *task_id, const char *workflow_id,
+                               bool *settled, vr_error *error);
+
 #endif

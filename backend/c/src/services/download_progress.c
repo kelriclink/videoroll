@@ -884,6 +884,22 @@ bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
                                  true, lease, claimed, error);
 }
 
+bool vr_download_queue_paused(vr_db_pool *database, bool *paused, vr_error *error) {
+    vr_db_result *row = NULL;
+    if (paused == NULL) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"missing queue pause output");
+        return false;
+    }
+    if (!vr_db_query_params(database,"SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb"
+        " FROM app_settings WHERE key='workflow.global_pause'),false)",0,NULL,&row,error)) return false;
+    const char *value = vr_db_result_value(row,0,0,NULL);
+    const bool valid = value != NULL && (strcmp(value,"t")==0 || strcmp(value,"f")==0);
+    if (valid) *paused = strcmp(value,"t")==0;
+    vr_db_result_free(row);
+    if (!valid) vr_error_set(error,VR_ERROR_INTERNAL,"invalid queue pause state");
+    return valid;
+}
+
 bool vr_download_lease_heartbeat(vr_db_pool *database, const char *job_id,
                                  const char *lease_token,
                                  unsigned int lease_seconds, bool *held,

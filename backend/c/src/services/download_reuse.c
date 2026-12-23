@@ -6,6 +6,7 @@
 #include "videoroll/json.h"
 #include "videoroll/storage.h"
 #include "videoroll/youtube_sources.h"
+#include "videoroll/youtube_meta.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -378,21 +379,70 @@ static const char recovery_evidence[] =
     "'video_id',w.configuration->'source_recovery'->>'video_id') "
     "AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)";
 
-static bool recovery_queue_paused(vr_db_pool *database, bool *paused, vr_error *error) {
+/* Same proof and ownership checks before expensive transfer and before the
+ * final filesystem/database commit. The caller owns the transaction. */
+static bool recovery_lock_proof(vr_db_transaction *tx, const vr_download_job_lease *lease,
+                                 char *const fields[], size_t count, const char *key,
+                                 vr_error *error) {
     vr_db_result *row = NULL;
-    if (!vr_db_query_params(database,"SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb"
-        " FROM app_settings WHERE key='workflow.global_pause'),false)",0,NULL,&row,error)) return false;
-    const char *value = vr_db_result_value(row,0,0,NULL);
-    const bool valid = value != NULL && (strcmp(value,"t")==0 || strcmp(value,"f")==0);
-    if (valid) *paused = strcmp(value,"t")==0;
+    const char *task_id=lease->task_id, *workflow_id=lease->workflow_id;
+    const char *params[]={task_id,workflow_id};
+    char generation[16];
+    (void)snprintf(generation,sizeof(generation),"%d",lease->generation);
+    bool okay=false;
+    if (!lock_row(tx, "SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE", 1, params, error) ||
+        !lock_row(tx, "SELECT id FROM vr2_workflows WHERE id=$1::uuid FOR UPDATE", 1,
+                   (const char *const[]){workflow_id}, error) ||
+        !lock_row(tx, "SELECT id FROM vr2_jobs WHERE id=$1::uuid AND state='running'"
+                   " AND lease_token=$2::uuid AND lease_until>clock_timestamp() FOR UPDATE", 2,
+                   (const char *const[]){lease->job_id, lease->lease_token}, error)) goto done;
+    if (!vr_db_transaction_query(tx, recovery_evidence, 2, params, &row, error)) goto done;
+    if (vr_db_result_rows(row) != 1U) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "historical source identity changed during recovery"); goto done;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const char *cell = vr_db_result_value(row, 0, i, NULL);
+        if (cell == NULL || strcmp(cell, fields[i]) != 0) {
+            vr_error_set(error, VR_ERROR_CONFLICT, "historical source identity changed during recovery"); goto done;
+        }
+    }
+    vr_db_result_free(row); row = NULL;
+    if (!lock_row(tx, "SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " WHERE j.id=$1::uuid AND w.id=$2::uuid AND j.task_id=$3::uuid AND j.generation=w.generation AND j.generation=$4::integer"
+        " AND j.stage='download' AND w.current_stage=j.stage"
+        " AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='workflow.global_pause' AND value_json->'paused'='true'::jsonb)"
+        " AND NOT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$3::uuid)"
+        " AND NOT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$3::uuid)"
+        " AND NOT EXISTS(SELECT 1 FROM operation_inbox WHERE operation_key='youtube-download:'||$3::uuid::text"
+        " AND (status NOT IN ('completed','succeeded','failed','canceled') OR lease_owner IS NOT NULL OR lease_until IS NOT NULL))"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$3::uuid AND stage IN ('publish','sau_publish')"
+        " AND NOT (state='succeeded' AND COALESCE(result->>'skipped','')<>''))"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE task_id=$3::uuid)"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_social_publish_intents WHERE task_id=$3::uuid)",
+        4, (const char *const[]){lease->job_id, workflow_id, task_id,generation}, error)) goto done;
+    if (!vr_db_transaction_query(tx, "SELECT state FROM storage_workdirs WHERE path_key='v2/raw/'||$1::uuid::text FOR UPDATE",
+                                 1, params, &row, error)) goto done;
+    const char *state = vr_db_result_value(row, 0, 0, NULL);
+    if (state != NULL && strcmp(state, "deleting") == 0) {
+        vr_error_set(error, VR_ERROR_CONFLICT, "source workdir is deleting"); goto done;
+    }
+    vr_db_result_free(row); row = NULL;
+
+    if (!vr_db_transaction_query(tx,"SELECT state FROM storage_objects WHERE storage_key=$1 FOR UPDATE",
+        1,(const char *const[]){key},&row,error)) goto done;
+    state=vr_db_result_value(row,0,0,NULL);
+    if (state!=NULL && strcmp(state,"deleting")==0) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"historical source object is deleting"); goto done;
+    }
+    okay=true;
+done:
     vr_db_result_free(row);
-    if (!valid) vr_error_set(error,VR_ERROR_INTERNAL,"invalid queue pause state");
-    return valid;
+    return okay;
 }
 
 static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
                                      const char *task_id, const char *workflow_id,
-                                     bool worker, bool *settled, vr_error *error) {
+                                     bool worker, bool allow_download, bool *settled, vr_error *error) {
     enum {RID, KEY, HASH, SIZE, URL, VIDEO, N};
     char *fields[N] = {0};
     vr_db_result *row = NULL;
@@ -403,7 +453,8 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     uint64_t opened_size = 0, size = 0;
     int64_t duration;
     struct stat before, after;
-    char sha[65], bytes[32], ms[32], video[12], stage[160];
+    char sha[65], bytes[32], ms[32], video[12], stage[1025], recovery_dir[160];
+    char *downloaded_key = NULL;
     const char *params[] = {task_id, workflow_id};
     *settled = false;
     if (!uuid_text(task_id) || !uuid_text(workflow_id)) {
@@ -426,11 +477,16 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
         vr_error_set(error, VR_ERROR_CONFLICT, "historical source identity changed during recovery");
         goto done;
     }
+    (void)snprintf(recovery_dir,sizeof(recovery_dir),"v2/raw/%s/recovery-%s",task_id,workflow_id);
+    const size_t recovery_prefix=strlen(recovery_dir);
+    if (allow_download && strncmp(key,recovery_dir,recovery_prefix)==0 && key[recovery_prefix]=='/') {
+        vr_error_set(error,VR_ERROR_CONFLICT,"historical source cannot be inside the current recovery generation"); goto done;
+    }
     fd = vr_storage_open_file(config->storage_root, key, &opened_size, error);
     if (fd < 0) {
         if (error->code != VR_ERROR_NOT_FOUND) goto done;
-        /* Only completed, canonical source filenames in this exact generation.
-         * No subprocess or network is started if the checkpoint is absent. */
+        /* Check canonical root checkpoints first, like Rust ingest. Only an
+         * explicitly selected recovery-run may search backends or transfer media. */
         static const char *const formats[] = {"mp4", "mkv", "webm", "mov"};
         for (size_t i = 0; i < sizeof(formats)/sizeof(formats[0]); ++i) {
             char candidate[160];
@@ -442,6 +498,14 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
                 if (error->code != VR_ERROR_NOT_FOUND) goto done;
                 continue;
             }
+            if (allow_download) {
+                int64_t candidate_duration;
+                if (candidate_size==0U || !vr_download_probe_duration(config->ffprobe_binary,next,&candidate_duration,error)) {
+                    close(next);
+                    vr_error_clear(error);
+                    continue;
+                }
+            }
             if (fd >= 0) {
                 close(next);
                 vr_error_set(error, VR_ERROR_CONFLICT, "multiple completed source formats require reconciliation");
@@ -451,15 +515,45 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
             opened_size = candidate_size;
             (void)snprintf(stage, sizeof(stage), "%s", candidate);
         }
-        if (fd < 0) { vr_error_clear(error); okay = true; goto done; }
+        if (fd < 0 && !allow_download) { vr_error_clear(error); okay = true; goto done; }
         staged = true;
     }
-    /* The scoped worker may consume a failed attempt only after it found a
-     * completed checkpoint; a missing checkpoint still belongs to the downloader. */
+    /* A recovery-run may acquire the missing checkpoint with this same lease.
+     * Checkpoint-only commands still leave absent media unclaimed. */
     if (worker) {
         if (!vr_download_claim_recovery(database, task_id, workflow_id, config->job_lease_seconds, &lease, &claimed, error)) goto done;
         if (!claimed) { okay = true; goto done; }
-        if (!recovery_queue_paused(database,&suspended,error) || suspended) goto done;
+        if (!vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
+    }
+    if (fd < 0 && allow_download) {
+        if (!vr_db_transaction_begin(database,&tx,error) ||
+            !recovery_lock_proof(tx,&lease,fields,N,key,error)) goto done;
+        /* Release locks before running an external process, but keep the
+         * native lease and recheck the proof/GC/publication fence at commit. */
+        bool preflight=vr_db_transaction_commit(tx,error);
+        tx=NULL;
+        if (!preflight) goto done;
+        fd=vr_storage_open_file(config->storage_root,key,&opened_size,error);
+        if (fd>=0) staged=false;
+        else {
+            if (error->code!=VR_ERROR_NOT_FOUND) goto done;
+            uint64_t download_size=0;
+            int64_t download_duration=0;
+            if (!vr_youtube_download_run_worker(database,config,&lease,fields[URL],
+                recovery_dir,&downloaded_key,&download_size,&download_duration,&suspended,error)) goto done;
+            size_t prefix=strlen(recovery_dir);
+            if (downloaded_key==NULL || strlen(downloaded_key)>=sizeof(stage) ||
+                strncmp(downloaded_key,recovery_dir,prefix)!=0 || downloaded_key[prefix]!='/' ||
+                !vr_storage_key_valid(downloaded_key,strlen(downloaded_key))) {
+                vr_error_set(error,VR_ERROR_CONFLICT,"downloaded file must belong to recovery generation"); goto done;
+            }
+            (void)snprintf(stage,sizeof(stage),"%s",downloaded_key);
+            fd=vr_storage_open_file(config->storage_root,stage,&opened_size,error);
+            if (fd<0) goto done;
+            if (opened_size!=download_size) {
+                vr_error_set(error,VR_ERROR_CONFLICT,"recovery checkpoint changed after transfer"); goto done;
+            }
+        }
     }
     if (fstat(fd, &before) != 0) {
         vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to inspect recovery checkpoint"); goto done;
@@ -479,14 +573,14 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
         goto done;
     }
     if (worker) {
-        if (!recovery_queue_paused(database,&suspended,error) || suspended) goto done;
+        if (!vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
         bool held = false;
         if (!vr_download_lease_heartbeat(database,lease.job_id,lease.lease_token,config->job_lease_seconds,&held,error)) goto done;
         if (!held) { vr_error_set(error,VR_ERROR_CONFLICT,"worker lease lost during stage"); goto done; }
     }
     if (!vr_download_probe_duration(config->ffprobe_binary, fd, &duration, error)) goto done;
     (void)snprintf(ms, sizeof(ms), "%" PRId64, duration);
-    if (worker && (!recovery_queue_paused(database,&suspended,error) || suspended)) goto done;
+    if (worker && (!vr_download_queue_paused(database,&suspended,error) || suspended)) goto done;
     if (worker && staged) {
         if (size>INT64_MAX) { vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"media size out of range"); goto done; }
         bool recorded = false;
@@ -494,6 +588,7 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
             .total_bytes=(int64_t)size,.percent=99};
         if (!vr_download_progress_record(database,lease.job_id,lease.lease_token,&progress,&recorded,error)) goto done;
         if (!recorded) { vr_error_set(error,VR_ERROR_CONFLICT,"worker lease lost during stage"); goto done; }
+        if (allow_download && !vr_youtube_recovery_validate_sidecar(config->storage_root,stage,fields[URL],error)) goto done;
         if (mismatch) {
             vr_error_set(error,VR_ERROR_CONFLICT,"redownloaded source differs from historical asset; reconcile before using derived media");
             goto done;
@@ -504,44 +599,8 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
      * tick already owns its attempt. Both use the same native admission fence. */
     if (!worker && !vr_download_claim_recovery(database, task_id, workflow_id, config->job_lease_seconds, &lease, &claimed, error)) goto done;
     if (!claimed) { okay = true; goto done; }
-    if (!vr_db_transaction_begin(database, &tx, error) ||
-        !lock_row(tx, "SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE", 1, params, error) ||
-        !lock_row(tx, "SELECT id FROM vr2_workflows WHERE id=$1::uuid FOR UPDATE", 1,
-                   (const char *const[]){workflow_id}, error) ||
-        !lock_row(tx, "SELECT id FROM vr2_jobs WHERE id=$1::uuid AND state='running'"
-                   " AND lease_token=$2::uuid AND lease_until>clock_timestamp() FOR UPDATE", 2,
-                   (const char *const[]){lease.job_id, lease.lease_token}, error)) goto done;
-    if (!vr_db_transaction_query(tx, recovery_evidence, 2, params, &row, error)) goto done;
-    if (vr_db_result_rows(row) != 1U) {
-        vr_error_set(error, VR_ERROR_CONFLICT, "historical source identity changed during recovery"); goto done;
-    }
-    for (size_t i = 0; i < N; ++i) {
-        const char *cell = vr_db_result_value(row, 0, i, NULL);
-        if (cell == NULL || strcmp(cell, fields[i]) != 0) {
-            vr_error_set(error, VR_ERROR_CONFLICT, "historical source identity changed during recovery"); goto done;
-        }
-    }
-    vr_db_result_free(row); row = NULL;
-    if (!lock_row(tx, "SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
-        " WHERE j.id=$1::uuid AND w.id=$2::uuid AND j.task_id=$3::uuid AND j.generation=w.generation"
-        " AND j.stage='download' AND w.current_stage=j.stage"
-        " AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='workflow.global_pause' AND value_json->'paused'='true'::jsonb)"
-        " AND NOT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$3::uuid)"
-        " AND NOT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$3::uuid)"
-        " AND NOT EXISTS(SELECT 1 FROM operation_inbox WHERE operation_key='youtube-download:'||$3::uuid::text"
-        " AND (status NOT IN ('completed','succeeded','failed','canceled') OR lease_owner IS NOT NULL OR lease_until IS NOT NULL))"
-        " AND NOT EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$3::uuid AND stage IN ('publish','sau_publish')"
-        " AND NOT (state='succeeded' AND COALESCE(result->>'skipped','')<>''))"
-        " AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE task_id=$3::uuid)"
-        " AND NOT EXISTS(SELECT 1 FROM vr2_social_publish_intents WHERE task_id=$3::uuid)",
-        3, (const char *const[]){lease.job_id, workflow_id, task_id}, error)) goto done;
-    if (!vr_db_transaction_query(tx, "SELECT state FROM storage_workdirs WHERE path_key='v2/raw/'||$1::uuid::text FOR UPDATE",
-                                 1, params, &row, error)) goto done;
-    const char *state = vr_db_result_value(row, 0, 0, NULL);
-    if (state != NULL && strcmp(state, "deleting") == 0) {
-        vr_error_set(error, VR_ERROR_CONFLICT, "source workdir is deleting"); goto done;
-    }
-    vr_db_result_free(row); row = NULL;
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !recovery_lock_proof(tx,&lease,fields,N,key,error)) goto done;
     /* Lock or register the exact old object before any filesystem mutation. */
     if (!changed_one(tx,
         "INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
@@ -623,21 +682,24 @@ done:
     if (tx != NULL) vr_db_transaction_rollback(tx);
     vr_db_result_free(row);
     for (size_t i = 0; i < N; ++i) free(fields[i]);
+    free(downloaded_key);
     if (worker && claimed && !okay) {
         /* Release all file/transaction guards before durable settlement. A
          * stale lease cannot change the task, retry budget or pause samples. */
         vr_error original = *error;
-        if (!suspended && !recovery_queue_paused(database,&suspended,error)) return false;
+        if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
         if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
         /* C errors for unmigrated database/IO conditions are not equivalent
          * to Rust's typed errors. Leave those to the expiry/recovery path. */
-        if (original.code != VR_ERROR_CONFLICT && original.code != VR_ERROR_UNAVAILABLE) {
+        if (original.code != VR_ERROR_CONFLICT && original.code != VR_ERROR_UNAVAILABLE &&
+            !(allow_download && original.code==VR_ERROR_INVALID_ARGUMENT)) {
             *error = original;
             return false;
         }
         char message[384];
         (void)snprintf(message,sizeof(message),"%s: %s",
-            original.code==VR_ERROR_CONFLICT?"conflict":"stage is not available",original.message);
+            original.code==VR_ERROR_CONFLICT?"conflict":original.code==VR_ERROR_INVALID_ARGUMENT?
+            "invalid input":"stage is not available",original.message);
         return vr_download_worker_fail(database,&lease,message,error);
     }
     return okay;
@@ -646,11 +708,17 @@ done:
 bool vr_download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
                                      const char *task_id, const char *workflow_id,
                                      bool *settled, vr_error *error) {
-    return download_recovery_checkpoint(database,config,task_id,workflow_id,false,settled,error);
+    return download_recovery_checkpoint(database,config,task_id,workflow_id,false,false,settled,error);
 }
 
 bool vr_download_recovery_tick(vr_db_pool *database, const vr_config *config,
                                const char *task_id, const char *workflow_id,
                                bool *settled, vr_error *error) {
-    return download_recovery_checkpoint(database,config,task_id,workflow_id,true,settled,error);
+    return download_recovery_checkpoint(database,config,task_id,workflow_id,true,false,settled,error);
+}
+
+bool vr_download_recovery_run(vr_db_pool *database, const vr_config *config,
+                               const char *task_id, const char *workflow_id,
+                               bool *settled, vr_error *error) {
+    return download_recovery_checkpoint(database,config,task_id,workflow_id,true,true,settled,error);
 }

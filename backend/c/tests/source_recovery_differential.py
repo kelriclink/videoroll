@@ -520,6 +520,172 @@ def worker_settlement_test(root,db,port,sample,wrong,sha):
     print("PASS real Rust/C in-flight cooperative pause refunds attempt without source mutation",flush=True)
 
 
+def actual_transfer_test(root,db,port,sample,wrong,sha):
+    size=sample.stat().st_size
+    fake=root/"recovery-ytdlp.py"
+    fake.write_text("#!/usr/bin/env python3\nimport os, pathlib, shutil, sys, time\nargs=sys.argv[1:]\nif \"--version\" in args:\n    print(\"2026.01.01\")\n    sys.exit(0)\n# Rust metadata-only fallback is deliberately offline; do not create sidecars.\nif \"-o\" not in args:\n    sys.exit(1)\nout=pathlib.Path(args[args.index(\"-o\")+1].replace(\"%(ext)s\",\"mp4\"))\nassert out.is_relative_to(pathlib.Path(os.environ[\"VIDEOROLL_V2_STORAGE_ROOT\"]))\nwith open(os.environ[\"FAKE_LOG\"],\"a\") as log:\n    log.write(out.parent.name+\"\\n\")\nmode=os.environ[\"FAKE_MODE\"]\nif mode==\"fallback\" and out.parent.name==\"native\":\n    print(\"ERROR: Requested format is not available\",file=sys.stderr)\n    sys.exit(1)\nif mode==\"failure\":\n    print(\"ERROR: unable to download\",file=sys.stderr)\n    sys.exit(1)\nif mode==\"hold\":\n    pathlib.Path(os.environ[\"FAKE_READY\"]).touch()\n    for _ in range(250):\n        if pathlib.Path(os.environ[\"FAKE_RELEASE\"]).exists():\n            break\n        time.sleep(.1)\n    else:\n        sys.exit(2)\nsource=pathlib.Path(os.environ[\"FAKE_MEDIA\"])\nsize=source.stat().st_size\nprint(f\"[download] vr2|{size}|{size}|NA|NA|NA|100%\",flush=True)\nshutil.copyfile(source,out)\nif mode==\"wrong-info\":\n    out.with_suffix(\".info.json\").write_text('{\"id\":\"abcdefghijk\",\"title\":\"wrong video\"}')\n")
+    fake.chmod(0o700)
+    sql("DELETE FROM app_settings WHERE key='workflow.global_pause';"
+        "UPDATE vr2_jobs SET lease_until=now()-interval '1 second' WHERE state='running';"
+        "INSERT INTO app_settings(key,value_json) VALUES('youtube.settings',"
+        "'{\"cookies_enabled\":false,\"parallel_download_enabled\":false,\"compatibility_mode_enabled\":false}')"
+        " ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json")
+    def make(label):
+        sql("DELETE FROM app_settings WHERE key='workflow.global_pause'")
+        case=seed(root,sha,size,label,object_state="live")
+        assert post(port,case,"youtube_download_enqueue")[0]==200
+        flow=sql(f"SELECT id FROM vr2_workflows WHERE task_id='{case['task']}' AND generation=2")
+        job=sql(f"SELECT id FROM vr2_jobs WHERE workflow_id='{flow}'")
+        folder=root/f"v2/raw/{case['task']}/recovery-{flow}"
+        folder.mkdir(parents=True)
+        return case,flow,job,folder
+    def settings(entry,mode,fixture):
+        case=entry[0]
+        return dict(env_for(root,db),VIDEOROLL_V2_YT_DLP=str(fake),
+                    FAKE_MODE=mode, FAKE_MEDIA=str(fixture),
+                    FAKE_LOG=str(root/(case["task"]+".calls")),
+                    FAKE_READY=str(root/(case["task"]+".ready")),
+                    FAKE_RELEASE=str(root/(case["task"]+".release")))
+    def calls(env):
+        path=Path(env["FAKE_LOG"])
+        return path.read_text().splitlines() if path.exists() else []
+    def c_run(entry,env):
+        return subprocess.run([str(C),"download-recovery-run",entry[0]["task"],entry[1]],
+                              env=env,capture_output=True,text=True,timeout=30)
+    def rust_run(entry,env):
+        case,flow,job,_=entry
+        log=(root/"transfer-rust.log").open("wb")
+        proc=subprocess.Popen([str(RUST),"trial-worker","--task",case["task"],"--workflow",flow],
+                               env=env,stdout=log,stderr=log)
+        try:
+            for _ in range(150):
+                state=sql(f"SELECT state||':'||COALESCE(last_error,'') FROM vr2_jobs WHERE id='{job}'")
+                if state=="succeeded:" or state not in ("pending:","running:"):
+                    break
+                if proc.poll() is not None: raise AssertionError((root/"transfer-rust.log").read_text()[-3000:])
+                time.sleep(.1)
+            else: raise AssertionError((root/"transfer-rust.log").read_text()[-3000:])
+        finally:
+            stop((proc,log,None))
+    def receipt(entry):
+        case,flow,job,_=entry
+        return json.loads(sql(f"""SELECT jsonb_build_object('state',j.state,'attempts',j.attempts,
+          'error',j.last_error,'result',j.result,'delay',CASE WHEN j.state='pending' THEN extract(epoch FROM j.available_at-j.updated_at)::integer ELSE NULL END,
+          'progress',jsonb_build_array(t.download_stage_bytes,t.download_stage_total_bytes,t.download_stage_percent),
+          'flow',w.state,'task',t.status::text)
+          FROM vr2_jobs j JOIN tasks t ON t.id=j.task_id JOIN vr2_workflows w ON w.id=j.workflow_id
+          WHERE j.id='{job}'""").replace(case["key"],"fixture-source"))
+    for label,mode,fixture in (("fallback exact","fallback",sample),("wrong bytes","fallback",wrong),
+                               ("extractor failure","failure",sample),("wrong info","wrong-info",sample)):
+        records=[]
+        for backend in ("rust","c"):
+            entry=make(backend+" "+label)
+            env=settings(entry,mode,fixture)
+            if backend=="rust": rust_run(entry,env)
+            else:
+                run=c_run(entry,env)
+                assert run.returncode==0,(label,run.stdout,run.stderr)
+            state=receipt(entry)
+            expected=["native","native-tv-android-web"] if mode=="fallback" else ["native"]
+            assert calls(env)==expected,(backend,label,calls(env))
+            assert state["attempts"]==1,(backend,label,state)
+            assert len(snapshot(entry[0])["assets"])==1
+            assert snapshot(entry[0])["jobs"][0]["state"]=="succeeded"
+            assert snapshot(entry[0])["publications"]==0
+            if label=="fallback exact":
+                assert state["state"]=="succeeded" and (root/entry[0]["key"]).read_bytes()==sample.read_bytes()
+            else:
+                assert state["state"]=="pending" and state["delay"]==30 and not (root/entry[0]["key"]).exists(),state
+            records.append(state)
+        assert records[0]==records[1],(label,records)
+    print("PASS actual Rust/C yt-dlp process fallback, single lease, exact bytes, wrong bytes, classified failure and wrong info identity",flush=True)
+
+    # Crash-resume uses the completed backend-specific checkpoint before
+    # launching yt-dlp. Ambiguous outputs are not reconciled by guessing.
+    for duplicate in (False,True):
+        entry=make("ambiguous backend" if duplicate else "reused backend")
+        env=settings(entry,"failure",sample)
+        for backend in (("native","native-tv-android-web") if duplicate else ("native-tv-android-web",)):
+            path=entry[3]/backend/"source.mp4"
+            path.parent.mkdir()
+            shutil.copyfile(sample,path)
+        run=c_run(entry,env)
+        assert run.returncode==0 and not calls(env),(run.stdout,run.stderr,calls(env))
+        assert receipt(entry)["state"]==("pending" if duplicate else "succeeded")
+        assert (root/entry[0]["key"]).exists()==(not duplicate)
+    for label in ("gc fence","publication fence","active lease"):
+        entry=make(label)
+        case,flow,job,_=entry
+        env=settings(entry,"failure",sample)
+        if label=="gc fence":
+            sql(f"UPDATE storage_objects SET state='deleting' WHERE storage_key={literal(case['key'])}")
+        elif label=="publication fence":
+            sql(f"INSERT INTO publish_jobs(id,task_id,platform,state,bvid,external_id)"
+                f" VALUES('{uuid4()}','{case['task']}','bilibili','published','BVfixture','BVfixture')")
+        else:
+            sql(f"UPDATE vr2_jobs SET state='running',lease_token=gen_random_uuid(),lease_until=now()+interval '2 minutes' WHERE id='{job}'")
+        run=c_run(entry,env)
+        assert run.returncode==0 and not calls(env) and not (root/case["key"]).exists(),(label,run.stdout,run.stderr)
+        if label=="active lease": sql(f"UPDATE vr2_jobs SET lease_until=now()-interval '1 second' WHERE id='{job}'")
+    entry=make("historic key within current generation")
+    case,flow,job,folder=entry
+    suspect=str((folder/"native/source.mp4").relative_to(root))
+    # Even a self-consistent altered proof cannot authorize a downloader to
+    # write directly into the historical restoration key.
+    sql(f"UPDATE assets SET storage_key={literal(suspect)} WHERE id='{case['asset']}';"
+        f"UPDATE vr2_workflows SET configuration=jsonb_set(configuration,'{{source_recovery,storage_key}}',to_jsonb({literal(suspect)}::text)) WHERE id='{flow}'")
+    env=settings(entry,"failure",sample)
+    run=c_run(entry,env)
+    assert run.returncode!=0 and not calls(env) and not (root/suspect).exists(),(run.stdout,run.stderr)
+    assert sql(f"SELECT attempts FROM vr2_jobs WHERE id='{job}'")=="0"
+    print("PASS nested backend checkpoint reuse, ambiguity, publication/GC, live lease and historical-key collision block new transfers",flush=True)
+
+    # Freeze a real child process, alter the fixture's lease or destination,
+    # then permit it to finish. The historical raw key must never be overwritten.
+    for change in ("pause","lease lost","historical reappeared","gc during transfer"):
+        entry=make(change)
+        case,flow,job,_=entry
+        env=settings(entry,"hold",sample)
+        proc=subprocess.Popen([str(C),"download-recovery-run",case["task"],flow],
+                              env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        token=None
+        try:
+            for _ in range(100):
+                if Path(env["FAKE_READY"]).exists(): break
+                assert proc.poll() is None,proc.communicate()
+                time.sleep(.1)
+            else: raise AssertionError("fake download did not start")
+            assert sql(f"SELECT state||':'||attempts FROM vr2_jobs WHERE id='{job}'")=="running:1"
+            if change=="pause":
+                sql("INSERT INTO app_settings(key,value_json) VALUES('workflow.global_pause','{\"paused\":true}')")
+            elif change=="lease lost":
+                token=str(uuid4())
+                sql(f"UPDATE vr2_jobs SET lease_token='{token}' WHERE id='{job}'")
+            elif change=="historical reappeared":
+                original=root/case["key"];original.parent.mkdir(parents=True)
+                shutil.copyfile(wrong,original)
+            elif change=="gc during transfer":
+                sql(f"UPDATE storage_objects SET state='deleting' WHERE storage_key={literal(case['key'])}")
+            if change!="pause": Path(env["FAKE_RELEASE"]).touch()
+            stdout,stderr=proc.communicate(timeout=15)
+            if change=="pause":
+                assert proc.returncode==0 and receipt(entry)["attempts"]==0 and receipt(entry)["state"]=="pending",(stdout,stderr)
+            elif change=="lease lost":
+                assert proc.returncode!=0 and sql(f"SELECT lease_token::text FROM vr2_jobs WHERE id='{job}'")==token,(stdout,stderr)
+                sql(f"UPDATE vr2_jobs SET lease_until=now()-interval '1 second' WHERE id='{job}'")
+            else:
+                assert proc.returncode==0 and receipt(entry)["state"]=="pending",(stdout,stderr)
+            if change=="historical reappeared":
+                assert (root/case["key"]).read_bytes()==wrong.read_bytes()
+            else:
+                assert not (root/case["key"]).exists(),change
+        finally:
+            Path(env["FAKE_RELEASE"]).touch()
+            if proc.poll() is None: proc.terminate()
+            try: proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired: proc.kill();proc.communicate()
+    print("PASS in-flight transfer pause, lease loss, no-overwrite historical race and GC fence",flush=True)
+
 
 try:
     db=initialize()
@@ -539,6 +705,7 @@ try:
             worker_test(root,db,admitted,*fixtures,sha)
             c_checkpoint_test(root,db,instances[1][2],*fixtures,sha,admitted[0])
             worker_settlement_test(root,db,instances[1][2],*fixtures,sha)
+            actual_transfer_test(root,db,instances[1][2],*fixtures,sha)
         finally:
             for instance in reversed(instances):
                 stop(instance)
