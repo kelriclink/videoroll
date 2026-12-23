@@ -92,3 +92,42 @@ forbidden values, >16 headers, scalar vs byte sizes, unsigned -0,
 overflow and request size. No handler/route inventory increase.
 Future response data and HTTP adapter stages require independent
 review before any dial, remain test-only and default OFF.
+
+### Offline response contract, no dial
+
+The second OFF-default executable projects synthetic response fields
+through original content_type_ok, response_headers, redirect_status and
+fetch's chunk truncation/FetchResponse. Response header names/values are
+explicit length byte spans validated as HTTP tokens/field bytes. Bounds
+256 header fields and 128KiB raw aggregate deliberately tighten the
+original unrestricted map (502), so merge storage and Latin-1 UTF-8
+projection are bounded. First Content-Type/Location wins, MIME accepts
+the original text/, JSON/+json, XML/+xml rules; HeaderValue::to_str
+rejects obs-text anywhere in MIME/Location. Repeated fields keep their
+original order and join ", "; response fields are JSON data, never
+forwarded as HTTP response headers. Original preserves all upstream
+response fields including headers that would be forbidden outbound.
+
+A redirect with no usable Location returns original status/headers and
+empty untruncated body even for invalid MIME. With a Location and
+remaining hop budget, offline result is a distinct status=0 raw
+proposal (not a successful FetchResponse and not a joined or validated
+destination); exhausted budget 403. Future adapter must resolve/join
+then revalidate destination and maintain total deadline and no implicit
+redirect. Nonredirect allowed MIME body append is capped 1..2,000,000,
+exact-limit body is not truncated until subsequent nonempty bytes.
+OpenSSL EVP_EncodeBlock produces original standard base64; test-only
+body memory bounded, no streaming wire read.
+
+`egress_fetch_response_differential.py` runs actual source-extracted
+Rust functions and response loop with injected HeaderMap/chunks,
+110 exact vectors including repeated Latin-1, binary rejection,
+Location obs-text/missing/empty/duplicates, 301/302/303/307/308 vs other
+status, upstream 429, exact and overflow 2MB, zero chunks and multiple
+chunk boundaries. Two additional C-only conservative field count/size
+guards. ASan/UBSan/LSan for adapter/harness (vendor yyjson prebuilt)
+passed. Existing 79 request vectors and 4 conservative outbound
+guards rerun, build passes. No direct socket/connect/getaddrinfo/curl
+references; no production binary symbols. No actual upstream response,
+transport timing, URL join, pinning, TLS or HTTP parser acceptance
+claimed. Both test targets remain OFF by default.
