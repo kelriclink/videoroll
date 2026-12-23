@@ -258,3 +258,59 @@ retry, bad proof/file/symlink/GC/foreign ownership/generation/lease, storage
 object row lock through expiry or same-size content replacement between
 hash and lock, rollback after rejected legacy subtitle insert. No claim of
 complete native snapshot or newly generated settlement.
+
+## Already registered current-job multi-artifact snapshot recovery → Render (partial)
+
+Original `media/asr.rs::process_inner` current-job reuse branch (exported
+SRT matches exact current key) ensures segments/SRT, parses the persisted
+snapshot (Rust limit 32MiB), optionally ensures ASS unless export_ass=false,
+and returns exactly srt_key, ass_key, segments_key, reused=true,
+no_speech=false, subtitle_quality, readability, cues (quality.segment_count)
+and aligned_cues (translated array length). This differs from the fresh
+generation result. Original `subtitles.rs::SubtitleCue/validate/to_srt` and
+`media/readability.rs::Stats/report` define timing, Unicode trimming,
+segment/report counts, text size and canonical SRT format; original
+`media/ffmpeg.rs::current_render_subtitles` reads current receipt rather
+than task-history fallback. `scheduler.rs::settle_locked` performs the
+same original mirror/job/audit/cursor/Render insert as historical reuse,
+with a different exact result; shared ordinary downstream policy refuses
+parallel/auto-dub/special paths.
+
+`vr_native_subtitle_complete_snapshot` is narrower than Rust's permissive
+snapshot recovery: already registered exact current-job segments/SRT/
+optional ASS with positive asset SHA+size, matching live registry and workflow
+role refs, matching current-generation original subtitles rows (SRT/ASS),
+latest SRT key and current started legacy mirror/raw pin. Refuses workdir GC,
+foreign/mismatched rows and corrupt or unsupported profiles; checks active
+generation/operation/token and wall clock after Job lock, each asset/object
+lock and after final proof, fresh Render insertion only (collision rollback),
+exact receipt and existing Render read-only replay. Does NOT re-register
+assets, change Task status, invoke ASR, generate/overwrite files, render or
+switch worker. Native receipt includes exactly the original recovered fields.
+
+Bounded synthetic snapshot parse ≤8MiB, depth ≤127, receipt ≤1MiB. Requires
+explicit export_ass/translation/render_bilingual bools, no_speech absent or
+false, source/translated/render_display arrays of valid nonempty timelines,
+quality version/score/counts and readability output count match; snapshot's
+source_video_sha256 matches latest raw ledger identity (raw video file never
+read). Individual cues use original start<end/text bytes ≤20000 and support
+optional secondary_text/confidence. SRT must byte-match the original canonical
+Rust writer from render_display (exact timestamps, Unicode whitespace trim,
+secondary lines and blank line separators), in addition to immutable SHA/size.
+ASS, when requested, is verified by exact registered bytes (no style/dimension
+regeneration or semantic ASS parser). All files regular no-follow same-inode
+bounded and rechecked after proofs under task/asset/registry/workflow-ref
+locks. This is
+not a claim of subtitle generation/model quality, fresh result, no-speech or
+complete worker execution.
+
+`native_subtitle_snapshot_differential.py` actual guarded Rust current-job
+snapshot with/without synthetic ASS, Unicode SRT timeline and already
+registered exact checkpoint files; synthetic raw registration/no raw bytes,
+immutable fixture log, dummy ASR endpoint never accessed; success-triggered
+DB pause prevents Render job claim. Exact original Rust/C result/mirror/
+Task/flow/next Render and replay. C negative schema/depth/quality/no-speech/
+same-size valid-hash wrong timing/text/source, artifact/ref/version/GC/
+owner/generation/operation/lease/parallel/auto-dub, fresh Render collision,
+real object and workflow-ref row locks crossing native expiry, event rollback
+and concurrent once-only commit. No media/model/network/production.

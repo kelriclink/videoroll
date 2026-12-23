@@ -65,7 +65,21 @@ static int register_srt(int argc,char **argv) {
     if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
     puts("{\"registered\":true}");return 0;
 }
+static int complete_snapshot(int argc,char **argv) {
+    if(argc!=10||strlen(argv[3])!=36U||strlen(argv[4])!=36U||strlen(argv[5])!=36U||strlen(argv[6])!=36U||
+       strlen(argv[8])>=sizeof(((vr_native_subtitle_lease*)0)->operation_key))return 2;
+    vr_native_subtitle_lease lease={0};char *end=NULL;long gen=strtol(argv[7],&end,10);
+    if(!end||*end||gen<1||gen>INT32_MAX)return 2;
+    memcpy(lease.task_id,argv[3],37U);memcpy(lease.workflow_id,argv[4],37U);memcpy(lease.job_id,argv[5],37U);
+    memcpy(lease.lease_token,argv[6],37U);lease.generation=(int32_t)gen;strcpy(lease.operation_key,argv[8]);
+    vr_db_pool *db=NULL;vr_error e;
+    if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
+    bool okay=vr_native_subtitle_complete_snapshot(db,argv[9],&lease,&e);vr_db_pool_close(db);
+    if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
+    puts("{\"completed\":true}");return 0;
+}
 int main(int argc,char **argv) {
+    if(argc>1&&!strcmp(argv[1],"complete-snapshot"))return complete_snapshot(argc,argv);
     if(argc>1&&!strcmp(argv[1],"register-srt"))return register_srt(argc,argv);
     if(argc>1&&!strcmp(argv[1],"complete-srt"))return complete_srt(argc,argv);
     if(argc>1&&!strcmp(argv[1],"interrupt-trace"))return interrupt_trace(argc,argv);
