@@ -220,6 +220,11 @@
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
 
+### 本次迁移记录：字幕 Agent 独立验证纯安全决策（未接入 Worker）
+- 对照原 Rust `agent_parallel.rs::{Verification,verification_decision,Verification::accepted,verification_input,verify_pending,learn_pending}`、`agent.rs::response_json/call_model` 的 JSON 抽取边界、原证据限定/租约/预算/事务以及 `translation_context_isolated.py` 的 forged evidence 和 pending-only fixture。原验证模型输出不等于批准写入：此 helper 仅处理已经解析的 model Value + 调用方现有证据 UUID 集合，不发请求、不执行 Agent、不触发 DB、不授予自动批准。
+- C 使用 vr_json 严格类型/unknown-key 拒绝、原 Value duplicate-last、ICU native UTF-8 scalar 计数、标准/compact/brace/大小写 URN UUID 归一化到明确的16 bytes（证据比对/去重按 UUID 值）。confidence 必须有限且 0..1，reason <=1200 Unicode scalars、citation <=5 且唯一且属于允许集；accepted 三个 bool 及 >=0.7/confidence + 非空 citations，should_auto_approve 不参与判定。顶层 >256 原始键 fail closed，避免重复键 ordinal lookup 的二次扫描；原 Rust 先去重，无此限制。
+- `agent_verification_differential.py` 从本仓 Rust 原文提取原 struct、decision 和 accepted，临时目录离线编译仅测试 oracle 与 Cargo.lock 固定 serde/serde_json/uuid（不编译后端），实际 285 组模型输出/类型/未知键/重复键/UUID 表示/Unicode/浮点/证据/布尔 flags 与 C helper 相比；另测超键安全差异。非 HTTP/Worker 差分；没有移植 verification_input、checkpoint/receipt fingerprint、重新读锁证据、学习/rollback、模型 transport 或真实 provider，全部 route 状态不变。
+
 ### 本次迁移记录：字幕 Agent Skills 只读 metadata 清单
 - 编码前核对 Rust `agent_skills_v1.rs::{flag,builtin_root,user_root,strings,markdown_metadata,one,registry,gather,list,router}` 全函数、`settings.rs::effective`、原 packaged/resources 结构与 unit、`legacy_gap_youdub_skills_local_enroll.py`、前端 AgentSkillInfo/translateApi 及 browser/service auth。仅 GET summary metadata；不执行 Skill，不返回 instructions，不读 resource 内容，不修改 DB/files。
 - C 原 builtin/user 开关（总 research flag 不影响 list）、环境配置/可执行文件相对 packaged fallback/source fallback、稳定 Unicode lowercase 目录/名称去重和 builtin 优先、UTF8 lossy name/path、JSON duplicate-last、Markdown 原实际“closing --- 后正文”解析/256行、原 scalar/default/trim/name120/desc500/list120/triggers20 等、资源仅 regular metadata count，ICU native UTF8。DB config 使用共享单 diagnostic lane + 3s SQL timeout 后释放，FS scan off-loop bounded。
