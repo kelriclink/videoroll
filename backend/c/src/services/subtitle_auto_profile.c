@@ -1,6 +1,9 @@
 #include "videoroll/subtitle_auto_profile.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
+#include "videoroll/model_provider.h"
+#include "videoroll/secret_compat.h"
+#include <yyjson.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -178,4 +181,254 @@ bool vr_subtitle_auto_profile_read(vr_db_pool *db,char **response,vr_error *e) {
         vr_json_parse(defaults,strlen(defaults),PROFILE_MAX,&out,e) &&
         normalize(out,raw,e) && vr_json_write(out,response,&n,e);
     vr_db_result_free(r);vr_json_document_free(raw);vr_json_document_free(out);return okay;
+}
+
+static bool eqv(yyjson_val *v,const char *s){
+    return yyjson_is_str(v)&&equal(yyjson_get_str(v),yyjson_get_len(v),s);
+}
+static bool one_of(yyjson_val *v,const char *const *choices,size_t n){
+    for(size_t i=0;i<n;i++)if(eqv(v,choices[i]))return true;
+    return false;
+}
+static bool controls(const char *s,size_t n,size_t chars){
+    int32_t i=0;size_t count=0;
+    while(i<(int32_t)n){UChar32 cp;U8_NEXT((const uint8_t*)s,i,(int32_t)n,cp);
+        if(cp<0||u_charType(cp)==U_CONTROL_CHAR||++count>chars)return true;}
+    return false;
+}
+static bool mutput(yyjson_mut_doc *d,yyjson_mut_val *obj,const char *k,yyjson_mut_val *v){
+    yyjson_mut_val *key=yyjson_mut_strcpy(d,k);return key&&v&&yyjson_mut_obj_put(obj,key,v);
+}
+static int platform_check(yyjson_val *v,const char **detail){
+    if(!yyjson_is_arr(v)){*detail="invalid input: auto_publish_platforms must be an array";return 400;}
+    if(yyjson_arr_size(v)>4){*detail="invalid input: too many auto publish platform targets";return 400;}
+    size_t i,n;yyjson_val *item;
+    const char *const allowed[]={"bilibili","douyin","xiaohongshu","kuaishou"};
+    yyjson_arr_foreach(v,i,n,item){
+        if(!yyjson_is_str(item)){*detail="invalid input: invalid auto publish platform";return 400;}
+        if(!one_of(item,allowed,4)){*detail="invalid input: unknown auto publish platform";return 400;}
+    }
+    return 200;
+}
+static bool valid_string(yyjson_val *v,size_t max,bool check_control,size_t max_chars){
+    return yyjson_is_str(v)&&yyjson_get_len(v)<=max&&
+        (!check_control||!controls(yyjson_get_str(v),yyjson_get_len(v),max_chars));
+}
+static int validate_update(yyjson_val *update,const char **detail){
+    static const char *const flags[]={"translate_enabled","bilingual","publish_translate_title","publish_enable_reprint",
+        "auto_dub_p2","prefer_youtube_subtitles","translate_enable_summary","auto_publish","burn_in","use_intel_gpu","soft_sub","publish_use_youtube_cover"};
+    static const char *const supported[]={"target_lang","asr_language","asr_engine","asr_model","youtube_subtitle_mode","translate_style",
+        "translate_provider","translate_model_provider_id","translate_model_id","publish_title_prefix","auto_dub_p2_prefix","auto_publish_platforms",
+        "video_codec","video_preset","video_crf","primary_font_scale_percent","secondary_font_scale_percent","formats","publish_typeid_mode"};
+    static _Thread_local char message[512];
+    if(!yyjson_is_obj(update)){*detail="invalid input: subtitle profile must be a JSON object";return 400;}
+    size_t i,n;yyjson_val *key,*v;
+    yyjson_obj_foreach(update,i,n,key,v){
+        bool flag=one_of(key,flags,sizeof(flags)/sizeof(*flags));
+        if(!flag&&!one_of(key,supported,sizeof(supported)/sizeof(*supported))){
+            size_t kn=yyjson_get_len(key);const char *k=yyjson_get_str(key);
+            if(kn>256||memchr(k,0,kn)||controls(k,kn,256))*detail="conflict: subtitle profile field requires an unported native workflow; not persisted";
+            else{
+                snprintf(message,sizeof(message),"conflict: subtitle profile field %.*s requires an unported native workflow; not persisted",(int)kn,k);
+                *detail=message;
+            }
+            return 409;
+        }
+        if(yyjson_is_null(v))continue;
+        if(flag&&!yyjson_is_bool(v)){
+            snprintf(message,sizeof(message),"invalid input: %s requires bool",yyjson_get_str(key));*detail=message;return 400;
+        }
+        const char *bad=NULL;
+        if(eqv(key,"publish_title_prefix")||eqv(key,"auto_dub_p2_prefix")){
+            if(!valid_string(v,160,true,40))bad="invalid publish title prefix";
+        }else if(eqv(key,"formats")){
+            if(!yyjson_is_arr(v)||yyjson_arr_size(v)==0||yyjson_arr_size(v)>2)bad="formats must contain srt and/or ass";
+            else{size_t j,m;yyjson_val *item;yyjson_arr_foreach(v,j,m,item)if(!eqv(item,"srt")&&!eqv(item,"ass"))bad="formats must contain srt and/or ass";}
+        }else if(eqv(key,"auto_publish_platforms")){
+            int status=platform_check(v,detail);if(status!=200)return status;
+        }else if(eqv(key,"primary_font_scale_percent")||eqv(key,"secondary_font_scale_percent")){
+            if(!yyjson_is_uint(v)||yyjson_get_uint(v)<25||yyjson_get_uint(v)>300)bad="subtitle font scales must be 25..300";
+        }else if(eqv(key,"publish_typeid_mode")){
+            if(!one_of(v,(const char *const[]){"meta","ai_summary","bilibili_predict"},3))bad="invalid Bilibili category mode";
+        }else if(eqv(key,"video_codec")){
+            if(!eqv(v,"av1")&&!eqv(v,"h264"))bad="unsupported automatic render codec";
+        }else if(eqv(key,"video_crf")){
+            if(!yyjson_is_uint(v)||yyjson_get_uint(v)>63)bad="video_crf must be an integer between 0 and 63";
+        }else if(eqv(key,"video_preset")){
+            if(!valid_string(v,32,true,32))bad="invalid video preset";
+        }else if(eqv(key,"asr_engine")){
+            if(!one_of(v,(const char *const[]){"auto","mock","openvino","cuda-whisper","auto-local","external-whisper","groq-whisper","cloudflare-workers-ai"},8))bad="unsupported ASR engine";
+        }else if(eqv(key,"asr_model")){
+            if(!valid_string(v,1024,true,1024))bad="invalid ASR model";
+        }else if(eqv(key,"youtube_subtitle_mode")){
+            if(!one_of(v,(const char *const[]){"off","target","auto_source"},3))bad="invalid YouTube subtitle mode";
+        }else if(eqv(key,"translate_provider")){
+            if(!one_of(v,(const char *const[]){"openai","index_translate","mock","noop"},4))bad="unsupported translation provider";
+        }else if(eqv(key,"translate_model_provider_id")){
+            if(!valid_string(v,100,false,0))bad="invalid provider id";
+        }else if(eqv(key,"translate_model_id")){
+            if(!valid_string(v,256,false,0))bad="invalid model id";
+        }else if(eqv(key,"target_lang")||eqv(key,"asr_language")||eqv(key,"translate_style")){
+            const char *s=yyjson_get_str(v);size_t len=yyjson_get_len(v);
+            if(s)trim(&s,&len);
+            if(!s||!len||yyjson_get_len(v)>128){
+                snprintf(message,sizeof(message),"invalid input: %s cannot be empty/oversized",yyjson_get_str(key));*detail=message;return 400;
+            }
+        }
+        if(bad){snprintf(message,sizeof(message),"invalid input: %s",bad);*detail=message;return 400;}
+    }
+    return 200;
+}
+static yyjson_doc *canonical_request(const char *body,size_t n,vr_error *e){
+    vr_json_document *in=NULL;char *text=NULL;size_t len=0;yyjson_doc *d=NULL;
+    if(vr_json_parse(body,n,PROFILE_MAX,&in,e)&&vr_json_write_canonical(in,PROFILE_MAX,&text,&len,e))d=yyjson_read(text,len,0);
+    vr_json_document_free(in);vr_secret_compat_free(text,len);return d;
+}
+static bool preset_number(const char *s,size_t n,int *value){
+    trim(&s,&n);if(!n)return false;
+    size_t i=0;bool neg=s[0]=='-';if(neg||s[0]=='+')i++;
+    if(i==n)return false;
+    uint64_t magnitude=0,max=neg?2147483648ULL:2147483647ULL;
+    for(;i<n;i++){if(s[i]<'0'||s[i]>'9')return false;magnitude=magnitude*10U+(unsigned)(s[i]-'0');if(magnitude>max)return false;}
+    *value=neg?(magnitude==2147483648ULL?INT32_MIN:-(int)magnitude):(int)magnitude;return true;
+}
+static yyjson_mut_val *desired_preset(yyjson_mut_doc *d,yyjson_mut_val *obj){
+    yyjson_mut_val *p=yyjson_mut_obj_get(obj,"video_preset"),*c=yyjson_mut_obj_get(obj,"video_codec");
+    const char *s=yyjson_mut_get_str(p);size_t n=yyjson_mut_get_len(p);
+    if(s){trim(&s,&n);if(n){
+        if(yyjson_mut_equals_str(c,"h264")){
+            char name[64];if(ascii_lower(s,n,name,sizeof(name))){
+                const char *const names[]={"ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow","placebo"};
+                for(size_t i=0;i<sizeof(names)/sizeof(*names);i++)if(!strcmp(name,names[i]))return yyjson_mut_strcpy(d,name);
+            }
+        }else{
+            int number;if(preset_number(s,n,&number)){
+                char name[8];int written=snprintf(name,sizeof(name),"%d",number<0?0:number>13?13:number);
+                if(written>0)return yyjson_mut_strncpy(d,name,(size_t)written);
+            }
+        }
+    }}
+    return yyjson_mut_null(d);
+}
+static bool patch_profile(yyjson_mut_doc *d,yyjson_val *update,const char **detail){
+    yyjson_mut_val *obj=yyjson_mut_doc_get_root(d);size_t i,n;yyjson_val *key,*v;
+    yyjson_obj_foreach(update,i,n,key,v){
+        if(!yyjson_is_null(v)||eqv(key,"video_preset")||eqv(key,"video_crf"))
+            if(!mutput(d,obj,yyjson_get_str(key),yyjson_val_mut_copy(d,v)))return false;
+    }
+    v=yyjson_obj_get(update,"auto_publish_platforms");
+    if(v&&!yyjson_is_null(v)){
+        yyjson_mut_val *list=yyjson_mut_arr(d);bool seen[4]={0};
+        const char *const names[]={"bilibili","douyin","xiaohongshu","kuaishou"};
+        yyjson_val *item;yyjson_arr_foreach(v,i,n,item){
+            for(size_t j=0;j<4;j++)if(!seen[j]&&eqv(item,names[j])){
+                if(!yyjson_mut_arr_append(list,yyjson_mut_strcpy(d,names[j])))return false;
+                seen[j]=true;break;
+            }
+        }
+        if(!mutput(d,obj,"auto_publish_platforms",list))return false;
+    }
+    v=yyjson_obj_get(update,"video_preset");yyjson_val *codec=yyjson_obj_get(update,"video_codec");
+    if(v||(codec&&!yyjson_is_null(codec))){
+        yyjson_mut_val *want=desired_preset(d,obj);if(!want)return false;
+        const char *s=yyjson_get_str(v);size_t len=yyjson_get_len(v);
+        if(s){trim(&s,&len);if(len){
+            bool h264=yyjson_mut_equals_str(yyjson_mut_obj_get(obj,"video_codec"),"h264");int number;
+            if((h264&&yyjson_mut_is_null(want))||(!h264&&(!preset_number(s,len,&number)||number<0||number>13))){
+                *detail="invalid input: preset is incompatible with the selected codec (H.264 names or AV1 0..13)";return false;
+            }
+        }}
+        if(!mutput(d,obj,"video_preset",want))return false;
+    }
+    v=yyjson_obj_get(update,"asr_model");
+    if(yyjson_is_str(v)){
+        const char *s=yyjson_get_str(v);size_t len=yyjson_get_len(v);trim(&s,&len);
+        if(!mutput(d,obj,"asr_model",len?yyjson_mut_strncpy(d,s,len):yyjson_mut_null(d)))return false;
+    }
+    v=yyjson_obj_get(update,"youtube_subtitle_mode");
+    if(yyjson_is_str(v)){
+        if(!mutput(d,obj,"prefer_youtube_subtitles",yyjson_mut_bool(d,!eqv(v,"off"))))return false;
+    }else{
+        v=yyjson_obj_get(update,"prefer_youtube_subtitles");
+        if(yyjson_is_bool(v)){
+            const char *mode=!yyjson_get_bool(v)?"off":yyjson_mut_equals_str(yyjson_mut_obj_get(obj,"youtube_subtitle_mode"),"auto_source")?"auto_source":"target";
+            if(!mutput(d,obj,"youtube_subtitle_mode",yyjson_mut_strcpy(d,mode)))return false;
+        }
+    }
+    return true;
+}
+static const char *selection_error(vr_error *e){
+    static const char *const allowed[]={"select a model in the global model service settings","selected translation provider was removed","selected translation model was removed",
+       "provider catalog exceeds configured limit","translation provider base_url absent","unsupported translation provider API type","model maximum output must fit into context",
+       "invalid stored translation token","translation base URL invalid","translation base URL requires HTTPS or loopback","invalid selected translation model","invalid stored reasoning effort"};
+    static _Thread_local char message[256];
+    if(e->code==VR_ERROR_UNAVAILABLE)return "upstream temporarily unavailable";
+    if(e->code!=VR_ERROR_INVALID_ARGUMENT&&e->code!=VR_ERROR_NOT_FOUND)return "internal server error";
+    for(size_t i=0;i<sizeof(allowed)/sizeof(*allowed);i++)if(!strcmp(e->message,allowed[i])){
+        snprintf(message,sizeof(message),"%s%s",e->code==VR_ERROR_NOT_FOUND?"resource not found: ":"invalid input: ",allowed[i]);return message;
+    }
+    return "invalid input: model selection unavailable";
+}
+static int selection_status(vr_error *e){return e->code==VR_ERROR_NOT_FOUND?404:e->code==VR_ERROR_UNAVAILABLE?502:e->code==VR_ERROR_INVALID_ARGUMENT?400:500;}
+int vr_subtitle_auto_profile_write(vr_db_pool *db,const char *body,size_t length,char **response,const char **detail,vr_error *e){
+    *response=NULL;*detail=NULL;int code=500;
+    yyjson_doc *in=canonical_request(body,length,e),*original=NULL,*norm=NULL,*catalog=NULL;
+    yyjson_mut_doc *stored=NULL;vr_db_transaction *tx=NULL;vr_db_result *res=NULL;
+    vr_json_document *raw=NULL,*out=NULL;char *buffer=NULL,*provider=NULL,*model=NULL;size_t bytes=0;
+    if(!in){code=400;*detail="invalid JSON body";goto done;}
+    yyjson_val *update=yyjson_doc_get_root(in);
+    code=validate_update(update,detail);if(code!=200)goto done;code=500;
+    if(!vr_db_transaction_begin(db,&tx,e)||!vr_db_transaction_query(tx,
+        "SELECT set_config('lock_timeout','250ms',true),set_config('statement_timeout','1s',true)",0,NULL,&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtextextended('app.settings:subtitle.auto_profile',0))",0,NULL,&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    if(!vr_db_transaction_query(tx,"INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.auto_profile','{}'::jsonb,0) ON CONFLICT(key) DO NOTHING",0,NULL,&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT value_json::text FROM app_settings WHERE key='subtitle.auto_profile' FOR UPDATE",0,NULL,&res,e))goto done;
+    if(vr_db_result_rows(res)){size_t n;const char *s=vr_db_result_value(res,0,0,&n);if(!s||n>PROFILE_MAX)goto done;original=yyjson_read(s,n,0);if(!original)goto done;}
+    vr_db_result_free(res);res=NULL;
+    if(original&&yyjson_is_obj(yyjson_doc_get_root(original)))stored=yyjson_doc_mut_copy(original,NULL);
+    else{stored=yyjson_mut_doc_new(NULL);if(stored)yyjson_mut_doc_set_root(stored,yyjson_mut_obj(stored));}
+    if(!stored||!yyjson_mut_doc_get_root(stored))goto done;
+    if(!patch_profile(stored,update,detail)){if(*detail)code=400;goto done;}
+    buffer=yyjson_mut_write(stored,0,&bytes);if(!buffer||bytes>PROFILE_MAX)goto done;
+    if(!vr_json_parse(buffer,bytes,PROFILE_MAX,&raw,e)||!vr_json_parse(defaults,strlen(defaults),PROFILE_MAX,&out,e)||!normalize(out,raw,e))goto done;
+    size_t response_bytes=0;if(!vr_json_write(out,response,&response_bytes,e))goto done;
+    norm=yyjson_read(*response,response_bytes,0);if(!norm)goto done;
+    yyjson_val *normalized=yyjson_doc_get_root(norm),*prefix=yyjson_obj_get(normalized,"auto_dub_p2_prefix");
+    if(!mutput(stored,yyjson_mut_doc_get_root(stored),"auto_dub_p2_prefix",yyjson_val_mut_copy(stored,prefix)))goto done;
+    bool model_changed=yyjson_obj_get(update,"translate_model_provider_id")||yyjson_obj_get(update,"translate_model_id");
+    bool enables_openai=yyjson_get_bool(yyjson_obj_get(normalized,"translate_enabled"))&&eqv(yyjson_obj_get(normalized,"translate_provider"),"openai")&&
+        (yyjson_obj_get(update,"translate_enabled")||yyjson_obj_get(update,"translate_provider"));
+    yyjson_val *p=yyjson_obj_get(normalized,"translate_model_provider_id"),*m=yyjson_obj_get(normalized,"translate_model_id");
+    bool empty_selection=(!yyjson_is_str(p)||!yyjson_get_len(p))&&(!yyjson_is_str(m)||!yyjson_get_len(m));
+    bool no_model=empty_selection&&(eqv(yyjson_obj_get(normalized,"translate_provider"),"index_translate")||!yyjson_get_bool(yyjson_obj_get(normalized,"translate_enabled")));
+    if(enables_openai||(model_changed&&!no_model)){
+        if(!vr_model_provider_select(normalized,"","",&provider,&model,e)){code=selection_status(e);*detail=selection_error(e);goto done;}
+        if(enables_openai&&!strcmp(provider,"index_translate")){code=400;*detail="invalid input: select an OpenAI model service";goto done;}
+        if(!strcmp(provider,"index_translate")){
+            if(strcmp(model,"Index-Translate-35B-A3B")){code=400;*detail="invalid input: invalid Index-Translate model";goto done;}
+        }else{
+            if(!vr_db_transaction_query(tx,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.model_providers'),'{}')::text",0,NULL,&res,e))goto done;
+            size_t n;const char *s=vr_db_result_value(res,0,0,&n);if(!s||n>PROFILE_MAX)goto done;
+            catalog=yyjson_read(s,n,0);if(!catalog)goto done;
+            vr_model_provider selected={0};bool ok=vr_model_provider_resolve(normalized,yyjson_doc_get_root(catalog),provider,model,&selected,e);
+            vr_model_provider_clear(&selected);
+            vr_db_result_free(res);res=NULL;if(!ok){code=selection_status(e);*detail=selection_error(e);goto done;}
+        }
+    }
+    vr_secret_compat_free(buffer,bytes);buffer=NULL;bytes=0;
+    buffer=yyjson_mut_write(stored,0,&bytes);if(!buffer||bytes>PROFILE_MAX)goto done;
+    if(!vr_db_transaction_query(tx,"INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.auto_profile',$1::jsonb,1)"
+       " ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=app_settings.version+1,updated_at=now()",1,(const char *const[]){buffer},&res,e))goto done;
+    vr_db_result_free(res);res=NULL;
+    bool committed=vr_db_transaction_commit(tx,e);tx=NULL;if(committed)code=200;
+done:
+    vr_db_result_free(res);if(tx)vr_db_transaction_rollback(tx);
+    yyjson_doc_free(in);yyjson_doc_free(original);yyjson_doc_free(norm);yyjson_doc_free(catalog);yyjson_mut_doc_free(stored);
+    vr_json_document_free(raw);vr_json_document_free(out);free(provider);free(model);vr_secret_compat_free(buffer,bytes);
+    if(code!=200){free(*response);*response=NULL;}
+    if(!*detail)*detail="internal server error";
+    return code;
 }

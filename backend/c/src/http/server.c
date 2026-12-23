@@ -287,7 +287,7 @@ struct vr_http_queue_job {
     vr_http_queue_state *state;
     vr_db_pool *database;
     uint32_t worker_count;
-    bool write,embedding,task_queue,translate_settings;
+    bool write,embedding,task_queue,translate_settings,auto_profile;
     int64_t task_queue_limit;
     const char *storage_root;
     char *request;
@@ -317,7 +317,12 @@ static void *queue_job_run(void *argument) {
     if (pthread_mutex_lock(&state->db_lane)==0) {
         if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
             vr_error error;
-            if (job->translate_settings) {
+            if(job->auto_profile){
+                job->status=job->write?
+                    vr_subtitle_auto_profile_write(job->database,job->request,job->length,&job->response,&job->detail,&error):
+                    (vr_subtitle_auto_profile_read(job->database,&job->response,&error)?200:500);
+                if(job->detail){snprintf(job->owned_detail,sizeof(job->owned_detail),"%s",job->detail);job->detail=job->owned_detail;}
+            } else if (job->translate_settings) {
                 job->status=job->write?
                     vr_subtitle_translate_settings_write(job->database,job->request,job->length,&job->response,&job->detail,&error):
                     vr_subtitle_translate_settings_read(job->database,&job->response,&job->detail,&error);
@@ -2738,7 +2743,8 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
         }
     }
     const bool translation=strcmp(handler,"put_translate_settings_view")==0||strcmp(handler,"get_translate_settings_view")==0;
-    if (write && !(translation?worker_json_content_type(wsi):bilibili_auth_json_content_type(wsi)))
+    const bool auto_profile=strcmp(handler,"put_subtitle_auto_profile")==0||strcmp(handler,"get_subtitle_auto_profile")==0;
+    if (write && !((translation||auto_profile)?worker_json_content_type(wsi):bilibili_auth_json_content_type(wsi)))
         return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
     vr_http_queue_state *state=context->queue_state;
     if (atomic_load(&state->stopping) || session->queue_job)
@@ -2756,7 +2762,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
     job->task_queue=task_queue;job->task_queue_limit=limit;job->storage_root=context->config->storage_root;
-    job->translate_settings=translation;
+    job->translate_settings=translation;job->auto_profile=auto_profile;
     job->worker_count=context->config->worker_count;
     if (write && session->request_body_length) {
         job->length=session->request_body_length;
@@ -2823,15 +2829,12 @@ static int subtitle_asr_settings_handler(struct lws *wsi,vr_http_session *sessio
 
 static bool subtitle_auto_profile_route(const vr_route_contract *route) {
     return strcmp(route->service,"subtitle_service")==0 &&
-        strcmp(route->handler,"get_subtitle_auto_profile")==0;
+        (strcmp(route->handler,"get_subtitle_auto_profile")==0||strcmp(route->handler,"put_subtitle_auto_profile")==0);
 }
 static int subtitle_auto_profile_handler(struct lws *wsi,vr_http_session *session,
                                            const vr_http_context *context) {
-    char *payload=NULL;vr_error error;
-    if (!vr_subtitle_auto_profile_read(context->database,&payload,&error))
-        return queue_response(wsi,session,500,"{\"detail\":\"internal server error\"}");
-    int result=queue_response(wsi,session,200,payload);
-    free(payload);return result;
+    return subtitle_broker_handler(wsi,session,context,strcmp(session->method,"PUT")==0?
+        "put_subtitle_auto_profile":"get_subtitle_auto_profile");
 }
 
 static bool subtitle_translate_settings_route(const vr_route_contract *route) {

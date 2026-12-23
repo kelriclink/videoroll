@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 96 | 7 | 29 |
-| `subtitle_service` | 55 | 30 | 1 | 24 |
+| `subtitle_service` | 55 | 31 | 1 | 23 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **147** | **10** | **60** |
+| **合计** | **217** | **148** | **10** | **59** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -351,6 +351,11 @@
 - 编码前逐项核对 Rust `subtitle_management_v1.rs::{default_profile,shared_dub_prefix,normalized_profile,normalized_preset,profile_get,router}`、`settings.rs::effective`、`legacy_contracts.rs`、`legacy_service_v1.rs`、`browser_gateway_v1.rs`、原 app_settings schema、`auto_runtime_profile_v1_isolated.py` 与 `python_rust_subtitle_render_diff.py`、前端 SettingsAutoPage 与 api/subtitle.ts。仅 GET；PUT 的 provider validation 等行为独立待迁移。
 - C 精确默认及白名单 DTO、原 opaque JSON 保留、formats 顺序及重复值语义、无效 codec/ASR/provider fallback、YouTube 旧 bool/mode 优先级、字体和 CRF clamp、codec preset 规则（严格 i32 十进制/超界/前导零）、platforms Unicode trim/ASCII lowercase 稳定去重、配音旧前缀兼容及 28 Unicode 字符规则、错误类型 bool false；无额外 DB 写或 provider 解析。
 - `subtitle_auto_profile_differential.py` 实际 Rust/C 隔离 PG18 两入口 41 个 cases status/json 对比、auth/DB 未改变。Debug -j1 通过。既有 4MiB 请求/响应边界、极端 JSON/Unicode 及 PUT 未验收，inventory_only。
+
+### 本次迁移记录：字幕自动处理 profile PUT
+- 编码前逐项核对 Rust `subtitle_management_v1.rs::{default_profile,normalized_profile,shared_dub_prefix,normalized_preset,supported_update,validate_update,profile_put}`、`task_manual.rs::auto_platform_selection`、`providers.rs::{selected_model,validate_selection,resolve,endpoint,decode_secret}`、`settings.rs::effective`、`error.rs`、原 app_settings schema/SQL、原 `auto_runtime_profile_v1_isolated.py` 及前端 `SettingsAutoPage.tsx::autoProfilePatch`。复用已有 C GET normalize、shared provider resolver。按 serde Value last duplicate/lexical key order、未知字段409（包括 null）、普通 null保留/nullable preset 与 CRF清空、strict boolean/format/platform/scale/mode/engine/model checks、平台原顺序去重、codec 变化清空不兼容 preset、ASR model trim、YouTube 旧 bool 与新 mode 优先、共享配音 prefix normalization；不将 normalized defaults 错写为 whole raw profile，保留旧未知值。
+- 原事务 advisory key `app.settings:subtitle.auto_profile`、INSERT{} version0 后 FOR UPDATE、成功 version+1/updated_at；provider validation 与合并同事务，Index-only/disabled 空选择豁免、明确启用 OpenAI 必须选非 Index provider，实际合成 catalog 验证只在内存/DB，不调用任何外部模型。失败/无 provider rollback 初始 seed row。复用 strict scoped MIME 与 bounded queue DB lane（GET/PUT，2 slots），TLS detail owned copy；local lock_timeout250ms/statement_timeout1s，故意持原 advisory lock 首次写失败500，不落 seed，health约1ms。4MiB adapter cap、过大/控制未知 field 类型保守拒绝；DB 网络失联无硬实时 deadline。无 Worker、ASR、task intake 或真投稿。
+- `subtitle_auto_profile_write_differential.py` 实际 Rust/C disposable PG18 49 cases（双 API/HMAC）exact DTO/status/raw row/version，8 pair groups（missing/existing row, Rust/Rust C/C Rust/C C/Rust 两 HTTP role）两 disjoint patches 均保存且 version 正好+2。另3 provider boundary（不安全 URL/无 key 的 fake Fernet/cap201）回滚无 row，raw MIME/NUL不落盘、auth与 concurrent health。原41 GET regression；C Debug -j1、217 route audit。仍 inventory_only。
 
 ### 本次迁移记录：字幕翻译高级设置 PUT
 - 编码前逐项核对 Rust `subtitle_translate_settings_v1.rs::{patch,int_bounds,float_bounds,set_secret,write,selected_view,view,router}`、`translate_defaults_v1.json`、`providers.rs::{resolve,selected_model,read_catalog,endpoint,decode_secret}`、`settings.rs::effective`、`secret_compat.rs`、`subtitle_providers_v1.rs::normalize_openai_url`、原 app_settings SQL/migrations、`error.rs`、Python/Rust 对比测试及 `src/web/src/api/translate.ts::updateSettings`。复用原 C GET public view、Unicode CSV/URL helper、provider resolver；没有任何模型/外部调用。原 write gate、serde Value last duplicate/lexical validation 顺序、空字段忽略、非模型兼容 raw 字段、未知字段/直接 embedding object 忽略、retired 字段拒绝和旧字段清除，embedding nested secret 保留/null 不改/空删除/dbplain:v1 兼容、summary provider/model 成对校验且 fail closed、65 字段 response 不返回 secret。
