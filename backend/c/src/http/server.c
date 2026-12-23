@@ -91,7 +91,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -219,20 +219,23 @@ static void *workdir_job_run(void *argument) {
         else
             job->status = vr_social_accounts_get(context->config, job->platform,
                                                  &job->cancelled, &job->body);
-    } else if (job->kind == VR_FS_DUB_RETRY) {
+    } else if (job->kind == VR_FS_DUB_RETRY || job->kind==VR_FS_DUB_CREATE) {
         const char *runtime=context->config->youdub_runtime;
         if (!runtime) runtime=getenv("VIDEOROLL_YOUDUB_RUNTIME");
         if (!runtime) runtime="/DATA/youdub-runtime";
         vr_error error;
-        int status=vr_dubbing_retry_admission(context->database,runtime,job->task_id,job->job_id,
-                                              &job->cancelled,&job->body,&error);
+        int status=job->kind==VR_FS_DUB_RETRY?
+            vr_dubbing_retry_admission(context->database,runtime,job->task_id,job->job_id,
+                                        &job->cancelled,&job->body,&error):
+            vr_manual_dubbing_admission(context->database,context->config,job->task_id,
+                job->request_body,job->request_length,&job->cancelled,&job->body,&error);
         job->status=(unsigned int)status;
         if (status!=200 || !job->body) {
             free(job->body);job->body=NULL;
             if (status==200) job->status=500U;
             char detail[1024];vr_json_document *doc=NULL;size_t length=0U;
             (void)snprintf(detail,sizeof(detail),"%s%s",
-                status==404?"resource not found: ":status==409?"conflict: ":"",
+                status==400?"invalid input: ":status==404?"resource not found: ":status==409?"conflict: ":"",
                 status==502?"upstream temporarily unavailable":status>=500||status==200?"internal server error":error.message);
             if (!vr_json_parse("{}",2U,128U,&doc,&error) ||
                 !vr_json_object_set_string(doc,"detail",detail,strlen(detail),&error) ||
@@ -4455,12 +4458,22 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         size_t n=strlen(platform);
         if(n<sizeof(job->provider_id))memcpy(job->provider_id,platform,n+1U);
     } else job->platform = platform;
-    if (kind==VR_FS_DUB_RETRY) {
-        if (!task_id || !job_id) {
+    if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE) {
+        if (!task_id || (kind==VR_FS_DUB_RETRY && !job_id)) {
             free(job);atomic_fetch_sub(counter,1U);
             return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
         }
-        memcpy(job->job_id,job_id,sizeof(job->job_id));
+        if (job_id) memcpy(job->job_id,job_id,sizeof(job->job_id));
+        if (kind==VR_FS_DUB_CREATE && session->request_body_length) {
+            job->request_body=malloc(session->request_body_length+1U);
+            if (!job->request_body) {
+                free(job);atomic_fetch_sub(counter,1U);
+                return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
+            }
+            memcpy(job->request_body,session->request_body,session->request_body_length);
+            job->request_length=session->request_body_length;
+            job->request_body[job->request_length]='\0';
+        }
     }
     if (session_id != NULL) {
         memcpy(job->session_id, session_id, sizeof(job->session_id));
@@ -4478,7 +4491,12 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         (void)pthread_attr_destroy(&attributes);
     }
     if (rc != 0) {
-        free(job); /* no thread was started */
+        /* Context PUT still belongs to session when no worker starts. Manual
+         * dubbing instead owns a copy, which the job must release. */
+        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE) {
+            job->request_body=NULL;job->request_length=0U;
+        }
+        workdir_job_unref(job);workdir_job_unref(job); /* no thread was started */
         atomic_fetch_sub(counter, 1U);
         const char *body="{\"detail\":\"internal server error\"}";
         return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
@@ -4605,6 +4623,12 @@ static int start_dubbing_retry_job(struct lws *wsi,vr_http_session *session,vr_h
                                    false,false,false,false,false,false,VR_FS_DUB_RETRY,task_id,job_id);
 }
 
+static int start_manual_dubbing_job(struct lws *wsi,vr_http_session *session,vr_http_context *context,
+                                    const char *task_id) {
+    return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,
+                                   false,false,false,false,false,false,VR_FS_DUB_CREATE,task_id,NULL);
+}
+
 static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     vr_http_workdir_job *job = session->workdir_job;
     if (job == NULL) return 0;
@@ -4614,7 +4638,7 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->status == 503U;
+    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->status == 503U;
     const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
     unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
     const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
@@ -5203,6 +5227,16 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             "{\"detail\":\"bilibili browser operation not found\"}");
     }
 
+    if (strcmp(session->method,"POST")==0 && strcmp(route->handler,"create")==0 &&
+        strcmp(route->service,"orchestrator_api")==0 && strstr(path,"/actions/dubbing")!=NULL) {
+        char task_id[37],invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
+        if (!read_task_uuid_from_path(path,"/actions/dubbing",task_id,invalid_uuid))
+            return queue_response_with_type(wsi,session,400U,invalid_uuid,"text/plain; charset=utf-8",NULL,NULL);
+        if (!worker_json_content_type(wsi))
+            return queue_response_with_type(wsi,session,415U,
+                "Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
+        return start_manual_dubbing_job(wsi,session,context,task_id);
+    }
     if (strcmp(session->method,"POST")==0 &&
         (strcmp(route->handler,"control")==0 || strcmp(route->handler,"retry")==0) &&
         strcmp(route->service,"orchestrator_api")==0 &&

@@ -68,6 +68,12 @@ static bool moss_ready(bool common) {
     }
     return true;
 }
+/* Read-only installation metadata predicate, shared with manual admission.
+ * Does not probe resident sockets or execute a Python/model process. */
+bool vr_dubbing_moss_installed(const vr_config *config,const char *runtime) {
+    return config && runtime && moss_ready(common_ready(config,runtime));
+}
+
 /* serde_json object parsing retains the last repeated key. Canonical JSON
  * normalizes that behavior before reading the trusted local status fields. */
 static vr_json_document *parse_status(const char *bytes,size_t n,size_t cap) {

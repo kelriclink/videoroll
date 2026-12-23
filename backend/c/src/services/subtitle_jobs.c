@@ -2,6 +2,7 @@
 
 #include "subtitle_request.h"
 #include "videoroll/storage.h"
+#include "videoroll/dubbing_status.h"
 #include "videoroll/task_publish_reconcile.h"
 
 #include <inttypes.h>
@@ -1846,6 +1847,266 @@ render_only:
     status=409;vr_error_set(error,VR_ERROR_CONFLICT,"P2 render-only retry requires original audio handoff verification");
 done:
     vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    return status;
+}
+
+/* Native namespace read rule from AssetRegistry::task_asset_key.
+ * Unrecognized native prefixes may be registered historical reads, but a
+ * recognized owner must match; legacy paths require owner + a leaf. */
+static bool manual_dub_key(const char *key,size_t length,const char *task) {
+    static const char *const native_dirs[]={"raw","sub","render","dubbing","artifacts","youtube-meta","subtitles"};
+    static const char *const legacy_dirs[]={"raw","final","sub","work","log","meta","dub"};
+    if (!vr_storage_key_valid(key,length)) return false;
+    bool native=length>=3U && !memcmp(key,"v2/",3U);
+    const char *prefix=native?key+3:key,*slash=strchr(prefix,'/');
+    if (!slash) return native;
+    size_t width=(size_t)(slash-prefix);
+    const char *const *dirs=native?native_dirs:legacy_dirs;
+    size_t count=native?sizeof(native_dirs)/sizeof(native_dirs[0]):sizeof(legacy_dirs)/sizeof(legacy_dirs[0]);
+    bool found=false;
+    for (size_t i=0;i<count;++i)
+        if (strlen(dirs[i])==width && !memcmp(prefix,dirs[i],width)) {found=true;break;}
+    if (!found) return native;
+    const char *owner=slash+1,*tail=strchr(owner,'/');
+    char id[37];size_t len=tail?(size_t)(tail-owner):strlen(owner);
+    if (!vr_subtitle_uuid(owner,len,id)) return native;
+    return !strcmp(id,task) && (native || tail!=NULL);
+}
+
+/* Manual native dubbing admission before publication. The existing
+ * operation key is a durable receipt, not permission to mutate a newer
+ * stage. New post-publication P2 append remains an explicitly refused scope. */
+int vr_manual_dubbing_admission(vr_db_pool *database,const vr_config *config,const char *task_id,
+                                const char *body,size_t length,const atomic_bool *cancelled,
+                                char **response,vr_error *error) {
+    static const char *const keys[]={"subtitle_job_id","subtitle_video_key","operation_key","model_path","voice","preview_only"};
+    static const char insert_sql[]=
+        "WITH prev AS (SELECT generation,configuration FROM vr2_workflows WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1),base AS (SELECT COALESCE((SELECT generation FROM prev),0)+1 generation,"
+        " COALESCE((SELECT configuration FROM prev),'{}'::jsonb) config),"
+        " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+        " SELECT gen_random_uuid(),$1::uuid,generation,'running','dubbing',CASE WHEN jsonb_typeof(config)='object' THEN"
+        " (config-ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
+        " 'p1_first','parallel_echo','parallel_youdub','post_publish_p2','post_publish_auto_append']::text[])"
+        " ||jsonb_build_object('manual_dub_operation_key',$2::text,'manual_dub_request',"
+        " jsonb_build_object('subtitle_job_id',$3::uuid,'source_video_key',$4::text,'model_path',$5::text),"
+        " 'auto_dub_p2',true,'dubbing',jsonb_build_object('enabled',true,'provider',$6::text),"
+        " 'auto_publish',false,'auto_publish_platforms','[]'::jsonb) ELSE config END FROM base RETURNING id,generation),"
+        " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+        " SELECT gen_random_uuid(),id,$1::uuid,'dubbing',generation,'vr2:'||id::text||':dubbing:'||generation::text,'{}'::jsonb,5,'rust-v2'"
+        " FROM workflow ON CONFLICT(operation_key) DO NOTHING RETURNING id),"
+        " task AS (UPDATE tasks SET status='rendered',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
+        " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',jsonb_build_object('generation',generation,'stage','dubbing')"
+        " FROM workflow) SELECT id::text FROM workflow";
+    static const char asset_sql[]="SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind::text=$2)";
+    vr_json_document *doc=NULL;
+    vr_db_result *row=NULL;
+    vr_db_transaction *tx=NULL;
+    char subtitle[37],workflow[37];
+    const char *sub_id=NULL,*raw=NULL,*op=NULL,*model="youdub:voxcpm2",*voice="reference",*provider=NULL,*value=NULL;
+    size_t sub_length=0U,raw_length=0U,op_length=0U,model_length=14U,voice_length=9U;
+    bool preview=false,yes=false,create=true;
+    int status=500;
+    if (!database || !config || !task_id || !response || !error) return 500;
+    *response=NULL;vr_error_clear(error);
+    if (cancelled && atomic_load(cancelled)) return 503;
+    if (!body) body="";
+    if (!dubbing_provider_depth_ok(body,length) ||
+        !vr_json_parse(body,length,2U*1024U*1024U,&doc,error)) {
+        status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native dubbing JSON");goto done;
+    }
+    if (!vr_json_root_is_object(doc) || !vr_json_object_has_only_keys(doc,keys,sizeof(keys)/sizeof(keys[0]))) goto shape;
+    for (size_t i=0;i<sizeof(keys)/sizeof(keys[0]);++i) if (vr_json_object_key_count(doc,keys[i])>1U) goto shape;
+    if (!vr_json_object_string(doc,"subtitle_job_id",&sub_id,&sub_length) ||
+        !vr_subtitle_uuid(sub_id,sub_length,subtitle) ||
+        !vr_json_object_string(doc,"subtitle_video_key",&raw,&raw_length) ||
+        !vr_json_object_string(doc,"operation_key",&op,&op_length) ||
+        (vr_json_object_has(doc,"model_path") && !vr_json_object_string(doc,"model_path",&model,&model_length)) ||
+        (vr_json_object_has(doc,"voice") && !vr_json_object_string(doc,"voice",&voice,&voice_length)) ||
+        (vr_json_object_has(doc,"preview_only") && !vr_json_object_bool(doc,"preview_only",&preview))) goto shape;
+    if (!vr_db_query_params(database,"SELECT id FROM tasks t WHERE id=$1::uuid"
+        " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    bool vox=model_length==14U && !memcmp(model,"youdub:voxcpm2",14U);
+    bool moss=model_length==15U && !memcmp(model,"youdub:moss-tts",15U);
+    bool echo_model=model_length==15U && !memcmp(model,"index-echo:s2st",15U);
+    if ((!vox&&!moss&&!echo_model) || voice_length!=9U || memcmp(voice,"reference",9U) || preview) {
+        status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"only configured full-video native dubbing without legacy previews is supported");goto done;
+    }
+    if (op_length>255U || !vr_subtitle_nonblank(op,op_length)) {
+        status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"operation_key must be 1..255 bytes");goto done;
+    }
+    if (memchr(op,'\0',op_length) || memchr(raw,'\0',raw_length)) {
+        status=400;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid embedded NUL in dubbing request");goto done;
+    }
+    const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+    bool echo=backend&&!strcmp(backend,"index-echo");
+    if (!echo && (!config->youdub_python || !config->youdub_bridge)) {
+        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"native dubbing backend is not configured");goto done;
+    }
+    if (echo_model && !echo) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"Index-Echo is not the selected backend");goto done;
+    }
+    if ((vox||moss) && echo) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"YouDub is not the selected backend");goto done;
+    }
+    const char *runtime=config->youdub_runtime;
+    if (!runtime) runtime=getenv("VIDEOROLL_YOUDUB_RUNTIME");
+    if (!runtime) runtime="/DATA/youdub-runtime";
+    if (moss && !vr_dubbing_moss_installed(config,runtime)) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"MOSS-TTS-v1.5 or its Audio Tokenizer is not installed");goto done;
+    }
+    provider=moss?"moss-tts":"voxcpm2";
+    if (!handoff_bool(database,NULL,
+        "SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " WHERE j.id=$1::uuid AND j.task_id=$2::uuid AND j.stage='subtitle' AND j.state='succeeded' AND w.task_id=$2::uuid)",
+        2,(const char *const[]){subtitle,task_id},&yes,error)) goto done;
+    if (!yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"completed V2 subtitle job does not belong to this task");goto done;
+    }
+    if (!handoff_bool(database,NULL,"SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid"
+        " AND kind='video_raw'::asset_kind AND storage_key=$2)",
+        2,(const char *const[]){task_id,raw},&yes,error)) goto done;
+    if (!yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"YouDub source key must reference the task's V2 raw video");goto done;
+    }
+    if (!manual_dub_key(raw,raw_length,task_id)) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"storage key does not match task namespace");goto done;
+    }
+    /* Only legacy-layout input has physical read proof in original.
+     * Native DB-owned input is verified by the later Worker, not read here. */
+    if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
+    vr_subtitle_request original={0};
+    memcpy(original.task_id,task_id,37U);original.raw_key=raw;
+    if (!vr_db_transaction_begin(database,&tx,error)) goto done;
+    if (!verify_original(tx,config->storage_root,&original,error)) {status=error_status(error);goto done;}
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;
+    if (!handoff_bool(database,NULL,
+        "SELECT COALESCE((SELECT storage_key=$2 FROM assets WHERE task_id=$1::uuid AND kind::text='video_raw'"
+        " ORDER BY created_at DESC,id DESC LIMIT 1),false)",2,(const char *const[]){task_id,raw},&yes,error)) goto done;
+    if (!yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"native YouDub requires the latest original video; source changed");goto done;
+    }
+    if (!handoff_bool(database,NULL,
+        "SELECT COALESCE((SELECT id=$2::uuid FROM vr2_jobs WHERE task_id=$1::uuid AND stage='subtitle'"
+        " AND state='succeeded' ORDER BY generation DESC,created_at DESC LIMIT 1),false)",
+        2,(const char *const[]){task_id,subtitle},&yes,error)) goto done;
+    if (!yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"native YouDub requires the latest completed subtitle job");goto done;
+    }
+    if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,"SELECT upper(status::text) FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2-owned task not found");goto done;
+    }
+    value=vr_db_result_value(row,0U,0U,NULL);
+    char task_state[32];
+    if (!value || strlen(value)>=sizeof(task_state)) goto done;
+    memcpy(task_state,value,strlen(value)+1U);
+    vr_db_result_free(row);row=NULL;
+    /* Idempotent operation receipt precedes new-generation status and
+     * publication fence, exactly as scheduler.restart_dubbing. */
+    const char *params[]={task_id,op,subtitle,raw,model,provider};
+    if (!vr_db_transaction_query(tx,
+        "SELECT id::text,configuration->'manual_dub_request'=jsonb_build_object("
+        " 'subtitle_job_id',$3::uuid,'source_video_key',$4::text,'model_path',$5::text)"
+        " FROM vr2_workflows WHERE task_id=$1::uuid AND configuration->>'manual_dub_operation_key'=$2"
+        " ORDER BY generation ASC LIMIT 1",
+        5,params,&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        value=vr_db_result_value(row,0U,1U,NULL);
+        if (!value || strcmp(value,"t")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"YouDub operation key has been used for a different subtitle or raw video");goto done;
+        }
+        value=vr_db_result_value(row,0U,0U,NULL);
+        if (!value || strlen(value)!=36U) goto done;
+        memcpy(workflow,value,37U);create=false;
+        vr_db_result_free(row);row=NULL;
+        goto finish;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!strcmp(task_state,"PUBLISHED")) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"post-publication dubbing requires original confirmed P1 reconciliation");goto done;
+    }
+    if (!strcmp(task_state,"CANCELED") || !strcmp(task_state,"PUBLISHING")) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"task status %s forbids stage restart",task_state);goto done;
+    }
+    if (!handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (yes) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"a queued, successful or uncertain publication blocks restart; verify external outcome first");goto done;
+    }
+    if (!vr_db_transaction_query(tx,
+        "SELECT id::text,state,current_stage,COALESCE(configuration->'manual_dub_operation_key'=to_jsonb($2::text),false)"
+        " AND COALESCE(configuration->'manual_dub_request'=jsonb_build_object("
+        " 'subtitle_job_id',$3::uuid,'source_video_key',$4::text,'model_path',$5::text),false)"
+        " AND COALESCE(configuration->'auto_dub_p2'='true'::jsonb,false)"
+        " AND COALESCE(configuration->'dubbing'=jsonb_build_object('enabled',true,'provider',$6::text),false)"
+        " AND COALESCE(configuration->'auto_publish'='false'::jsonb,false)"
+        " AND COALESCE(configuration->'auto_publish_platforms'='[]'::jsonb,false)"
+        " FROM vr2_workflows WHERE task_id=$1::uuid ORDER BY generation DESC LIMIT 1 FOR UPDATE",
+        6,params,&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        const char *state=vr_db_result_value(row,0U,1U,NULL),*stage=vr_db_result_value(row,0U,2U,NULL);
+        if (!state || !stage) goto done;
+        if (!strcmp(state,"unknown")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"uncertain external workflow must be reconciled first");goto done;
+        }
+        if (!strcmp(state,"running") && !strcmp(stage,"dubbing")) {
+            value=vr_db_result_value(row,0U,3U,NULL);
+            if (!value) goto done;
+            if (strcmp(value,"t")) {
+                status=409;vr_error_set(error,VR_ERROR_CONFLICT,
+                    "same stage already running with different settings; cannot mutate an active generation");goto done;
+            }
+            value=vr_db_result_value(row,0U,0U,NULL);
+            if (!value || strlen(value)!=36U) goto done;
+            memcpy(workflow,value,37U);create=false;
+        } else if (!strcmp(state,"running") || !strcmp(state,"paused")) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"another workflow is active or paused; stop or resume it before restarting");goto done;
+        }
+    }
+    vr_db_result_free(row);row=NULL;
+    if (create) {
+        if (!handoff_bool(database,tx,asset_sql,2,(const char *const[]){task_id,"video_raw"},&yes,error)) goto done;
+        if (!yes) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"stage dubbing requires an existing V2 video_raw asset");goto done;
+        }
+        if (!handoff_bool(database,tx,asset_sql,2,(const char *const[]){task_id,"subtitle_srt"},&yes,error)) goto done;
+        if (!yes) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"requested stage needs a translated SRT");goto done;
+        }
+        if (!vr_db_transaction_query(tx,insert_sql,6,params,&row,error)) goto done;
+        value=vr_db_result_value(row,0U,0U,NULL);
+        if (!value || strlen(value)!=36U) goto done;
+        memcpy(workflow,value,37U);vr_db_result_free(row);row=NULL;
+    }
+finish:
+    if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;
+    if (!vr_db_query_params(database,
+        "SELECT jsonb_build_object('job_id',id,'status',state)::text FROM vr2_jobs"
+        " WHERE workflow_id=$1::uuid AND stage='dubbing' ORDER BY created_at DESC LIMIT 1",
+        1,(const char *const[]){workflow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"new V2 workflow has no stage job");goto done;
+    }
+    if (reply(row,0U,response,error)) status=200;
+    goto done;
+shape:
+    status=422;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native dubbing request fields");
+done:
+    vr_db_result_free(row);vr_json_document_free(doc);
     if (tx) vr_db_transaction_rollback(tx);
     return status;
 }
