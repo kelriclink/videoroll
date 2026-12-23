@@ -189,3 +189,60 @@ connection lifetime or provider rollout. Fixture-level timeout only;
 there is no live ingress/disconnect to cancel. Any such next stage
 requires independent design review, no external dialing or route
 activation from this candidate.
+
+### Private TLS/SNI pin fixture (separate mode, never live TLS route)
+
+Original reqwest builder preserves URL host for TLS/SNI and uses
+resolve(host, SocketAddr(ip, port)), no proxy, no redirects, per-hop
+client and outer total timeout. Original test-only loopback exception
+allows only literal 127.0.0.1:18098, which cannot establish named
+hostname/SNI behavior at default HTTPS port safely without a fixture
+injection. The TLS oracle therefore retains the exact original
+target/fetch/request_headers/response/client code and explicitly
+replaces only endpoint with a fixed map of two synthetic names to
+127.0.0.1:443, plus adds temporary synthetic CA to the original
+reqwest client builder. No claim unmodified production DNS/IP or
+trust-store parity. Scheme downgrade is deliberately denied by the
+fixture map, while original production permits an HTTP default-port
+target subject to its normal address policy.
+
+Existing OFF-default test-only loopback binary adds explicit
+--tls-fixture-only mode. Real private net namespace check and sole
+lo required before even reading CA. Only https://synthetic.invalid
+and https://wrong.synthetic.invalid at default 443, enumerated fixed
+paths, numeric CURLOPT_RESOLVE and lo; socket-open permits exact
+AF_INET TCP 127.0.0.1:443, one per hop. Preserve URL host/SNI,
+CURLOPT_SSL_VERIFYHOST=2, SSL_VERIFYPEER=1, CAINFO_BLOB with explicitly
+read temporary synthetic CA, session cache disabled. CA root must be
+a single /tmp/vr-egress-tls-* directory opened nofollow, regular
+nofollow marker and exact ca.pem/other-ca.pem file, cap64KiB; no
+arbitrary filesystem or ambient CA path read by fixture code.
+Fresh handle each hop, no proxy/auth/netrc/auto redirects; exact
+peer IP/port/status check. Only same fixed hostname paths or
+the alternate synthetic hostname are followed; the latter fails
+certificate hostname validation. Wrong port/scheme/unlisted host
+refused before socket. No arbitrary DNS/URL join/transport.
+
+`egress_fetch_tls_differential.py` creates two disposable CA keys/certs
+and one server cert with SAN synthetic.invalid in private temp dir,
+launches a private user/net namespace HTTPS mock at 127.0.0.1:443.
+No external connections, actual host config changes or credentials.
+13 exact actual original Rust client/C result pairs and exact SNI,
+HTTP Host and upstream request sequences: valid cert/pin, header
+echo with Host/cookie/auth/internal-token stripped, 429 Latin1,
+truncation, relative and absolute same-name redirects, wrong-name
+redirect and direct wrong-name cert fail 502 with handshake but no
+HTTP request, wrong synthetic CA fails likewise, wrong port/scheme/
+unlisted name and exhausted hops deny without second handshake.
+Ambient dummy proxies and wrong CA env deliberately set.
+Eight extra C-only invalid targets plus missing marker/symlink CA/
+wrong namespace reject without any TLS handshake. Normal repeated
+and ASan/UBSan/LSan helper/harness runs pass (prebuilt vendor
+libraries), prior 17 actual HTTP fixture regression also passes.
+Full C build, no production route/symbol changes.
+
+Remaining public transport gates: trusted DNS callback and fully
+verified address lists, arbitrary safe URL join and per-hop target
+revalidation, actual TLS store/SNI/IPv6/HTTP2/compression protocol
+parity, deadline/cancel integration with HTTP body admission and
+resolver lifetime. No activation and no public dialing here.
