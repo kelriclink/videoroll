@@ -66,11 +66,11 @@ static vr_resource_cache_state expire(vr_resource_cache_job *job,int64_t now){
 static bool succeed(vr_resource_cache_job *job,vr_resource_snapshot_token value){
     job->value=value;
     int expected=VR_RESOURCE_PENDING;
-    return atomic_compare_exchange_strong_explicit(&job->state,&expected,VR_RESOURCE_OK,memory_order_release,memory_order_acquire);
+    return atomic_compare_exchange_strong_explicit(&job->state,&expected,VR_RESOURCE_OK,memory_order_release,memory_order_relaxed);
 }
 static void failed(vr_resource_cache_job *job){
     int expected=VR_RESOURCE_PENDING;
-    (void)atomic_compare_exchange_strong_explicit(&job->state,&expected,VR_RESOURCE_FAILED,memory_order_release,memory_order_acquire);
+    (void)atomic_compare_exchange_strong_explicit(&job->state,&expected,VR_RESOURCE_FAILED,memory_order_release,memory_order_relaxed);
 }
 /* Called under manager lock. Remove abandoned queued waiters without
  * freeing handles retained by callers. Actual active fixture keeps slot. */
