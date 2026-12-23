@@ -1432,12 +1432,22 @@ done:
     return status;
 }
 
+/* Rust uses DateTime<Utc>::to_rfc3339() here, rather than serde's Z.
+ * Emit AutoSi fractional precision without changing the underlying instant
+ * or a historical progress object's persisted, arbitrary updated_at value. */
+#define VR_PROGRESS_US(expr) "to_char((" expr ") AT TIME ZONE 'UTC','US')"
+#define VR_PROGRESS_RFC3339(expr) \
+    "(to_char((" expr ") AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') ||" \
+    " CASE WHEN " VR_PROGRESS_US(expr) "='000000' THEN ''" \
+    " WHEN right(" VR_PROGRESS_US(expr) ",3)='000' THEN '.'||left(" \
+    VR_PROGRESS_US(expr) ",3) ELSE '.'||" VR_PROGRESS_US(expr) " END ||'+00:00')"
+
 int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_root,
                                       const char *task_id, char **response,
                                       vr_error *error) {
     static const char task_exists_sql[] =
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1::uuid)";
-    static const char progress_sql[] =
+    static const char progress_legacy_sql[] =
         "WITH latest AS (SELECT id,state,last_error,updated_at,lease_until"
         " FROM vr2_jobs WHERE task_id=$1::uuid AND stage='download'"
         " ORDER BY generation DESC,created_at DESC LIMIT 1),"
@@ -1461,15 +1471,16 @@ int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_
         " 'updated_at',COALESCE(s.value_json->'updated_at','null'::jsonb))||"
         " CASE WHEN i.status='processing' AND (i.lease_until IS NULL OR i.lease_until<=now())"
         " THEN jsonb_build_object('status','queued','active',false,"
-        " 'error','Download owner lost; awaiting lease recovery','updated_at',i.updated_at)"
+        " 'error','Download owner lost; awaiting lease recovery','updated_at'," VR_PROGRESS_RFC3339("i.updated_at") ")"
         " WHEN i.status IN ('queued','pending') THEN jsonb_build_object('status','queued',"
-        " 'active',false,'error',i.last_error,'updated_at',i.updated_at)"
+        " 'active',false,'error',i.last_error,'updated_at'," VR_PROGRESS_RFC3339("i.updated_at") ")"
         " WHEN i.status='failed' THEN jsonb_build_object('status','failed','active',false,"
         " 'error',i.last_error)"
         " WHEN i.status='completed' THEN jsonb_build_object('status','completed','active',false,"
         " 'progress',100,'error',NULL)"
         " WHEN i.status='processing' THEN jsonb_build_object('active',true)"
-        " ELSE '{}'::jsonb END)"
+        " ELSE '{}'::jsonb END)";
+    static const char progress_native_sql[] =
         " ELSE jsonb_build_object('task_id',$1::uuid,"
         " 'status',CASE WHEN j.state='pending' THEN 'queued'"
         " WHEN j.state='running' AND j.lease_until>now() AND m.percent=99 THEN 'storing'"
@@ -1495,7 +1506,7 @@ int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_
         " 'filename',CASE WHEN j.state='succeeded' AND a.storage_key IS NOT NULL"
         " THEN regexp_replace(a.storage_key,'^.*/','') ELSE NULL END,"
         " 'error',CASE WHEN j.state='succeeded' THEN NULL ELSE j.last_error END,"
-        " 'updated_at',j.updated_at) END::text,"
+        " 'updated_at'," VR_PROGRESS_RFC3339("j.updated_at") ") END::text,"
         " CASE WHEN j.state='succeeded' AND a.size_bytes IS NULL AND a.storage_key IS NOT NULL"
         " THEN a.storage_key END,"
         " (j.state='succeeded' AND a.size_bytes IS NULL AND a.storage_key IS NOT NULL)::text"
@@ -1515,6 +1526,10 @@ int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_
     }
     vr_db_result_free(row);
     row = NULL;
+    char progress_sql[sizeof(progress_legacy_sql) + sizeof(progress_native_sql) - 1U];
+    memcpy(progress_sql, progress_legacy_sql, sizeof(progress_legacy_sql) - 1U);
+    memcpy(progress_sql + sizeof(progress_legacy_sql) - 1U,
+           progress_native_sql, sizeof(progress_native_sql));
     if (!vr_db_query_params(database, progress_sql, 1,
             (const char *const[]){task_id}, &row, error)) goto done;
     if (vr_db_result_rows(row) != 1U) {

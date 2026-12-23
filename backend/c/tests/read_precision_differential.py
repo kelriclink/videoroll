@@ -93,7 +93,42 @@ def main():
                     return rust[2]
 
                 for path in paths:
-                    compare(path, exact_required=path in ("/tasks", base, base + "/assets"))
+                    compare(path, exact_required=path in ("/tasks", base, base + "/assets", base + "/youtube_download_progress"))
+
+                # Download progress uses Chrono to_rfc3339, unlike serde Z.
+                # Exercise native lifecycle states and historic operation
+                # overrides while leaving the stored legacy JSON untouched.
+                for state, expected_status, date, expected_date in (
+                    ("pending", "queued", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00"),
+                    ("failed", "failed", "2026-01-01T08:00:00.120+08:00", "2026-01-01T00:00:00.120+00:00"),
+                    ("succeeded", "completed", "2025-12-31T19:00:00.123450-05:00", "2026-01-01T00:00:00.123450+00:00"),
+                ):
+                    fixture.sql(f"UPDATE operation_inbox SET status='{state}',updated_at='{date}' WHERE id='{entry['job']}'")
+                    current = compare(base + "/youtube_download_progress", expected=200, exact_required=True)
+                    assert (current["status"], current["updated_at"]) == (expected_status, expected_date), current
+                legacy_id = str(uuid4())
+                legacy_path = f"/tasks/{legacy_id}/youtube_download_progress"
+                legacy_key = f"youtube.download_progress.{legacy_id}"
+                fixture.sql(f"""INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,created_at)
+                  VALUES('{legacy_id}','youtube','own','created','python','2025-01-01T00:00:00Z');
+                  INSERT INTO app_settings(key,value_json)
+                  VALUES('{legacy_key}','{{"updated_at":"legacy opaque value","progress":41}}')""")
+                saved = fixture.sql(f"SELECT value_json::text FROM app_settings WHERE key='{legacy_key}'")
+                assert compare(legacy_path, expected=200, exact_required=True)["updated_at"] == "legacy opaque value"
+                fixture.sql(f"""INSERT INTO operation_inbox(id,operation_key,status,updated_at)
+                  VALUES(gen_random_uuid(),'youtube-download:{legacy_id}','queued','2026-01-01T00:00:00Z')""")
+                for state, expected_status, date, expected_date, lease in (
+                    ("queued", "queued", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00", "NULL"),
+                    ("pending", "queued", "2026-01-01T08:00:00.120+08:00", "2026-01-01T00:00:00.120+00:00", "NULL"),
+                    ("processing", "queued", "2025-12-31T19:00:00.123450-05:00", "2026-01-01T00:00:00.123450+00:00", "now()-interval '1 minute'"),
+                    ("processing", "idle", "2026-01-01T00:00:00Z", "legacy opaque value", "now()+interval '5 minutes'"),
+                    ("failed", "failed", "2026-01-01T00:00:00Z", "legacy opaque value", "NULL"),
+                    ("completed", "completed", "2026-01-01T00:00:00Z", "legacy opaque value", "NULL"),
+                ):
+                    fixture.sql(f"UPDATE operation_inbox SET status='{state}',updated_at='{date}',lease_until={lease} WHERE operation_key='youtube-download:{legacy_id}'")
+                    current = compare(legacy_path, expected=200, exact_required=True)
+                    assert (current["status"], current["updated_at"]) == (expected_status, expected_date), current
+                assert fixture.sql(f"SELECT value_json::text FROM app_settings WHERE key='{legacy_key}'") == saved
 
                 # Explicit precision boundaries: whole seconds, millisecond and
                 # microsecond precision, timezone offsets and chronological

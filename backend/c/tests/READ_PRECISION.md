@@ -98,3 +98,30 @@ admission/settlement/corruption regression passed. Debug build, assertion-enable
 and inventory audit passed. Download-progress native Rust uses .to_rfc3339(), which
 retains +00:00 (unlike serde Z), and was deliberately left for separate coordination
 with the download worker. No global formatting change, no contract_verified claim.
+
+## Download progress timestamp projection
+
+Reviewed Rust `youtube_meta.rs::{progress,historical_progress}`,
+`download_runtime.rs::active_progress`, operation_inbox-backed vr2_jobs and
+progress view, C `vr_task_youtube_download_progress` and its authenticated
+HTTP dispatch, frontend `tasks.ts::YouTubeDownloadProgress`, original
+youtube_download_progress.py. Native job updated_at and expired/queued/pending
+historic-operation overrides are typed `.to_rfc3339()` (not serde Z), so emit
+UTC +00:00 and AutoSi 0/3/6 fractions. Historic stored arbitrary JSON updated_at
+is not transformed when the Rust historical branch preserves it. No task,
+progress, lease, scheduler or storage writes; SQL query split to keep C17
+translation limits and avoid compiler warning.
+
+Isolated dual-runtime sample: 57 compared cases, 56 exactly matched and one
+known invalid UUID body/media-type discrepancy. New native pending/failed/
+succeeded and legacy no-operation/queued/pending/expired/active/failed/completed
+states tested with seconds, millisecond and microsecond trailing zeros, +08/-05
+input offsets and preserved opaque JSON; the stored JSON was read back unchanged.
+Original progress regression on separate random-port disposable PG18 passed.
+Debug build, assertions and route audit passed.
+
+Invalid UUID status 400 matches but Rust Axum's Path extractor accepts additional
+UUID lexical forms and emits parser-specific plain text, whereas C's
+task_uuid_from_path validates fixed canonical segments and uses shared JSON
+response. Reproducing only one message would leave inconsistent behavior;
+no global parser, URL routing or error-content-type change in this batch.
