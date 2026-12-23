@@ -23,6 +23,7 @@
 #include "videoroll/publish_meta.h"
 #include "videoroll/manual_publish_guard.h"
 #include "videoroll/publish_all_guard.h"
+#include "videoroll/social_publish_read.h"
 #include "videoroll/bili_p2_admission.h"
 #include "videoroll/publish_draft.h"
 #include "videoroll/publish_review.h"
@@ -98,7 +99,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ} vr_http_fs_kind;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
@@ -270,6 +271,17 @@ static void *workdir_job_run(void *argument) {
                    !vr_json_write(doc,&job->body,&length,NULL))job->status=500U;
                 vr_json_document_free(doc);
             }
+        }
+    } else if (job->kind == VR_FS_SOCIAL_JOBS_READ) {
+        vr_error error;
+        int status=vr_social_publish_read(context->database,job->task_id,job->job_id,&job->cancelled,&job->body,&error);
+        job->status=(unsigned int)status;
+        if(status!=200){
+            vr_json_document *doc=NULL;size_t length=0U;
+            if(!vr_json_parse("{}",2U,128U,&doc,NULL)||
+               !vr_json_object_set_string(doc,"detail",error.message,strlen(error.message),NULL)||
+               !vr_json_write(doc,&job->body,&length,NULL))job->status=500U;
+            vr_json_document_free(doc);
         }
     } else if (job->kind == VR_FS_PUBLISH_ALL) {
         vr_error error;
@@ -4679,7 +4691,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         size_t n=strlen(platform);
         if(n<sizeof(job->provider_id))memcpy(job->provider_id,platform,n+1U);
     } else job->platform = platform;
-    if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE || kind==VR_FS_MANUAL_PUBLISH || kind==VR_FS_P2_APPEND || kind==VR_FS_P2_READ || kind==VR_FS_PUBLISH_ALL || kind==VR_FS_REVIEW_RUN) {
+    if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE || kind==VR_FS_MANUAL_PUBLISH || kind==VR_FS_P2_APPEND || kind==VR_FS_P2_READ || kind==VR_FS_PUBLISH_ALL || kind==VR_FS_REVIEW_RUN || kind==VR_FS_SOCIAL_JOBS_READ) {
         if (!task_id || ((kind==VR_FS_DUB_RETRY||kind==VR_FS_P2_APPEND||kind==VR_FS_P2_READ) && !job_id)) {
             free(job);atomic_fetch_sub(counter,1U);
             return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
@@ -5052,7 +5064,7 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->kind != VR_FS_PUBLISH_ALL && job->kind != VR_FS_REVIEW_RUN && job->kind != VR_FS_DICTIONARY_PROMOTE_VALIDATE && job->kind != VR_FS_KNOWLEDGE_IMPORT_VALIDATE && job->status == 503U;
+    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->kind != VR_FS_PUBLISH_ALL && job->kind != VR_FS_REVIEW_RUN && job->kind != VR_FS_DICTIONARY_PROMOTE_VALIDATE && job->kind != VR_FS_KNOWLEDGE_IMPORT_VALIDATE && job->kind != VR_FS_SOCIAL_JOBS_READ && job->status == 503U;
     const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
     unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
     const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
@@ -5319,6 +5331,17 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     };
     if(!internal_service && route==NULL && path!=NULL && !strcmp(session->method,"GET") &&
        vr_route_path_matches(p2_read_route.path,path))route=&p2_read_route;
+    static const vr_route_contract social_list_route = {
+        .service="orchestrator_api", .method="GET", .path="/tasks/{task_id}/social_publish_jobs",
+        .handler="social_publish_jobs", .c_migration_status="partial", .contract_status="inventory_only"
+    }, social_detail_route = {
+        .service="orchestrator_api", .method="GET", .path="/tasks/{task_id}/social_publish_jobs/{job_id}",
+        .handler="social_publish_job", .c_migration_status="partial", .contract_status="inventory_only"
+    };
+    if(!internal_service && route==NULL && path!=NULL && !strcmp(session->method,"GET")){
+        if(vr_route_path_matches(social_list_route.path,path))route=&social_list_route;
+        else if(vr_route_path_matches(social_detail_route.path,path))route=&social_detail_route;
+    }
     char authorization[VR_HTTP_HEADER_CAPACITY];
     char internal_token[VR_HTTP_HEADER_CAPACITY];
     char cookie[VR_HTTP_HEADER_CAPACITY];
@@ -5673,6 +5696,28 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             "{\"detail\":\"bilibili browser operation not found\"}");
     }
 
+    if(route==&social_list_route||route==&social_detail_route){
+        char task_id[37],job_id[37],reason[128],error[VR_HTTP_PATH_CAPACITY+256U];
+        if(route==&social_list_route){
+            if(!read_task_uuid_from_path(path,"/social_publish_jobs",task_id,error))
+                return queue_response_with_type(wsi,session,400U,error,"text/plain; charset=utf-8",NULL,NULL);
+            return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,VR_FS_SOCIAL_JOBS_READ,task_id,NULL);
+        }
+        static const char prefix[]="/tasks/",middle[]="/social_publish_jobs/";
+        const char *first=path+sizeof(prefix)-1U,*sep=strstr(first,middle);
+        if(strncmp(path,prefix,sizeof(prefix)-1U)||!sep)
+            return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid task path","text/plain; charset=utf-8",NULL,NULL);
+        const char *second=sep+sizeof(middle)-1U,*bad=NULL,*field=NULL;
+        size_t n=0;
+        if(!read_task_uuid(first,(size_t)(sep-first),task_id,reason)){bad=first;n=(size_t)(sep-first);field="id";}
+        else if(!read_task_uuid(second,strlen(second),job_id,reason)){bad=second;n=strlen(second);field="job_id";}
+        if(bad){
+            if(!strcmp(reason,"non-UTF8 input"))snprintf(error,sizeof(error),"Invalid URL: Invalid UTF-8 in `%s`",field);
+            else snprintf(error,sizeof(error),"Invalid URL: Cannot parse `%s` with value `%.*s`: UUID parsing failed: %s",field,(int)n,bad,reason);
+            return queue_response_with_type(wsi,session,400U,error,"text/plain; charset=utf-8",NULL,NULL);
+        }
+        return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,VR_FS_SOCIAL_JOBS_READ,task_id,job_id);
+    }
     if (route==&p2_read_route || (!strcmp(session->method,"POST")&&!strcmp(route->service,"orchestrator_api")&&
         !strcmp(route->path,"/tasks/{task_id}/publish_jobs/{publish_job_id}/append_p2"))) {
         static const char prefix[]="/tasks/",middle[]="/publish_jobs/";
