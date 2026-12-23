@@ -29,6 +29,9 @@ bool vr_storage_file_sha256(const char *storage_root, const char *storage_key,
                             char hex_digest[65], uint64_t *file_size,
                             vr_error *error);
 /* Hash an already opened regular file without changing its offset. */
+typedef bool (*vr_storage_digest_guard)(void *context, vr_error *error);
+bool vr_storage_fd_sha256_controlled(int descriptor, char hex_digest[65], uint64_t *file_size,
+    vr_storage_digest_guard guard, void *guard_context, vr_error *error);
 bool vr_storage_fd_sha256(int descriptor, char hex_digest[65], uint64_t *file_size,
                          vr_error *error);
 /* Atomically replaces a regular file below the configured root. */

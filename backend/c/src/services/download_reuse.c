@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
+#include <poll.h>
+#include <time.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,14 +55,60 @@ static bool task_raw_key(const char *key, const char *task_id) {
            identifier[36] == '/';
 }
 
+typedef struct {
+    vr_db_pool *database;
+    const vr_config *config;
+    const vr_download_job_lease *lease;
+    bool *suspended;
+    double pause_at, heartbeat_at;
+} verification_guard;
+
+static double verification_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+}
+
+static bool verification_active(void *context, vr_error *error) {
+    verification_guard *guard = context;
+    double now = verification_now();
+    if (now >= guard->pause_at) {
+        if (!vr_download_queue_paused(guard->database, guard->suspended, error)) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "verification pause check failed");
+            return false;
+        }
+        if (*guard->suspended) {
+            vr_error_set(error, VR_ERROR_CONFLICT, "global queue paused");
+            return false;
+        }
+        guard->pause_at = now + 5.0;
+    }
+    if (now >= guard->heartbeat_at) {
+        bool held = false;
+        if (!vr_download_lease_heartbeat(guard->database,guard->lease->job_id,
+                guard->lease->lease_token,guard->config->job_lease_seconds,&held,error)) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "verification heartbeat failed");
+            return false;
+        }
+        if (!held) {
+            vr_error_set(error, VR_ERROR_CONFLICT, "worker lease lost during verification");
+            return false;
+        }
+        guard->heartbeat_at = now + 30.0;
+    }
+    return true;
+}
+
 /* The probe opens the same regular file descriptor instead of resolving the key again. */
-bool vr_download_probe_duration(const char *binary, int file,
+static bool probe_duration(const char *binary, int file, verification_guard *guard,
                                 int64_t *milliseconds, vr_error *error) {
+    if (guard && !verification_active(guard,error)) return false;
     int output[2];
     if (pipe(output) != 0) goto unavailable;
 
     pid_t child = fork();
     if (child == 0) {
+        if (guard && setpgid(0,0) != 0) _exit(127);
         close(output[0]);
         int sink = open("/dev/null", O_WRONLY);
         if (sink < 0 || dup2(file, STDIN_FILENO) < 0 ||
@@ -84,23 +132,56 @@ bool vr_download_probe_duration(const char *binary, int file,
 
     char buffer[16384];
     size_t length = 0;
-    bool complete = false;
-    while (length < sizeof(buffer)) {
-        ssize_t count = read(output[0], buffer + length, sizeof(buffer) - length);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) {
-            complete = count == 0;
-            break;
+    bool complete = false, interrupted = false;
+    int status = 0;
+    pid_t waited = 0;
+    if (guard) {
+        (void)setpgid(child,child);
+        const int flags = fcntl(output[0],F_GETFL);
+        double deadline = verification_now() + 30.0;
+        if (flags >= 0 && fcntl(output[0],F_SETFL,flags|O_NONBLOCK) == 0) {
+            while (length < sizeof(buffer) && verification_now() < deadline) {
+                if (!verification_active(guard,error)) { interrupted = true; break; }
+                if (!complete) {
+                    ssize_t count = read(output[0],buffer+length,sizeof(buffer)-length);
+                    if (count > 0) { length += (size_t)count; continue; }
+                    if (count == 0) complete = true;
+                    else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+                }
+                if (complete) {
+                    waited = waitpid(child,&status,WNOHANG);
+                    if (waited == child || (waited < 0 && errno != EINTR)) break;
+                    (void)poll(NULL,0,100);
+                } else {
+                    struct pollfd pfd = {.fd=output[0],.events=POLLIN};
+                    (void)poll(&pfd,1,100);
+                }
+            }
         }
-        length += (size_t)count;
+        close(output[0]);
+        if (waited != child) {
+            (void)kill(-child,SIGKILL);
+            (void)kill(child,SIGKILL);
+            do { waited=waitpid(child,&status,0); } while (waited<0 && errno==EINTR);
+            if (interrupted) return false;
+            goto unavailable;
+        }
+    } else {
+        while (length < sizeof(buffer)) {
+            ssize_t count = read(output[0], buffer + length, sizeof(buffer) - length);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                complete = count == 0;
+                break;
+            }
+            length += (size_t)count;
+        }
+        close(output[0]);
+        if (!complete) (void)kill(child, SIGKILL);
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
     }
-    close(output[0]);
-    if (!complete) (void)kill(child, SIGKILL);
-    int status;
-    pid_t waited;
-    do {
-        waited = waitpid(child, &status, 0);
-    } while (waited < 0 && errno == EINTR);
     if (!complete || waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
         goto unavailable;
 
@@ -141,6 +222,18 @@ bool vr_download_probe_duration(const char *binary, int file,
 unavailable:
     vr_error_set(error, VR_ERROR_UNAVAILABLE, "ffprobe did not return valid video duration");
     return false;
+}
+
+bool vr_download_probe_duration(const char *binary, int file,
+                                int64_t *milliseconds, vr_error *error) {
+    return probe_duration(binary,file,NULL,milliseconds,error);
+}
+
+bool vr_download_probe_duration_worker(vr_db_pool *database, const vr_config *config,
+    const vr_download_job_lease *lease, bool *suspended, int file,
+    int64_t *milliseconds, vr_error *error) {
+    verification_guard guard = {database,config,lease,suspended,0.0,0.0};
+    return probe_duration(config->ffprobe_binary,file,&guard,milliseconds,error);
 }
 
 static bool changed_one(vr_db_transaction *transaction, const char *sql,
@@ -484,6 +577,14 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     if (allow_download && strncmp(key,recovery_dir,recovery_prefix)==0 && key[recovery_prefix]=='/') {
         vr_error_set(error,VR_ERROR_CONFLICT,"historical source cannot be inside the current recovery generation"); goto done;
     }
+    /* Network-capable runs own their lease before probing generation candidates,
+     * just as Rust claims before entering ingest. Checkpoint-only commands still
+     * avoid claiming when there is no local media. */
+    if (worker && allow_download) {
+        if (!vr_download_claim_recovery(database,task_id,workflow_id,config->job_lease_seconds,&lease,&claimed,error)) goto done;
+        if (!claimed) { okay = true; goto done; }
+        if (!vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
+    }
     fd = vr_storage_open_file(config->storage_root, key, &opened_size, error);
     if (fd < 0) {
         if (error->code != VR_ERROR_NOT_FOUND) goto done;
@@ -502,8 +603,9 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
             }
             if (allow_download) {
                 int64_t candidate_duration;
-                if (candidate_size==0U || !vr_download_probe_duration(config->ffprobe_binary,next,&candidate_duration,error)) {
+                if (candidate_size==0U || !vr_download_probe_duration_worker(database,config,&lease,&suspended,next,&candidate_duration,error)) {
                     close(next);
+                    if (candidate_size && error->code!=VR_ERROR_UNAVAILABLE) goto done;
                     vr_error_clear(error);
                     continue;
                 }
@@ -522,7 +624,7 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     }
     /* A recovery-run may acquire the missing checkpoint with this same lease.
      * Checkpoint-only commands still leave absent media unclaimed. */
-    if (worker) {
+    if (worker && !claimed) {
         if (!vr_download_claim_recovery(database, task_id, workflow_id, config->job_lease_seconds, &lease, &claimed, error)) goto done;
         if (!claimed) { okay = true; goto done; }
         if (!vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
@@ -560,7 +662,8 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     if (fstat(fd, &before) != 0) {
         vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to inspect recovery checkpoint"); goto done;
     }
-    if (!vr_storage_fd_sha256(fd, sha, &size, error)) goto done;
+    verification_guard guard = {database,config,&lease,&suspended,0.0,0.0};
+    if (!vr_storage_fd_sha256_controlled(fd,sha,&size,worker?verification_active:NULL,&guard,error)) goto done;
     (void)snprintf(bytes, sizeof(bytes), "%" PRIu64, size);
     const bool mismatch = size == 0U || size != opened_size || strcmp(fields[HASH], sha) != 0 ||
         strcmp(fields[SIZE], bytes) != 0;
@@ -580,7 +683,7 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
         if (!vr_download_lease_heartbeat(database,lease.job_id,lease.lease_token,config->job_lease_seconds,&held,error)) goto done;
         if (!held) { vr_error_set(error,VR_ERROR_CONFLICT,"worker lease lost during stage"); goto done; }
     }
-    if (!vr_download_probe_duration(config->ffprobe_binary, fd, &duration, error)) goto done;
+    if (!probe_duration(config->ffprobe_binary,fd,worker?&guard:NULL,&duration,error)) goto done;
     (void)snprintf(ms, sizeof(ms), "%" PRId64, duration);
     if (worker && (!vr_download_queue_paused(database,&suspended,error) || suspended)) goto done;
     if (worker && staged) {

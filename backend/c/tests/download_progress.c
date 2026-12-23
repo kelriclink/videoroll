@@ -1,5 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "videoroll/download_runtime.h"
 #include "videoroll/youtube_sources.h"
+#include "videoroll/storage.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -7,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static vr_download_progress feed(vr_download_progress_reporter *reporter,
                                  const char *line, bool *has_progress,
@@ -235,6 +239,35 @@ static int settle_download(int argc, char **argv) {
     return 0;
 }
 
+typedef struct { unsigned calls, stop_at; } digest_test_guard;
+static bool digest_test_active(void *context, vr_error *error) {
+    digest_test_guard *guard = context;
+    if (++guard->calls == guard->stop_at) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"test lease lost");
+        return false;
+    }
+    return true;
+}
+static void test_controlled_digest(void) {
+    FILE *file = tmpfile();
+    assert(file != NULL);
+    int fd = fileno(file);
+    assert(ftruncate(fd,2*1024*1024+19)==0);
+    assert(lseek(fd,7,SEEK_SET)==7);
+    vr_error error;
+    char digest[65];
+    uint64_t size=123;
+    digest_test_guard guard={0,2};
+    assert(!vr_storage_fd_sha256_controlled(fd,digest,&size,digest_test_active,&guard,&error));
+    assert(guard.calls==2 && size==123 && digest[0]==0 && error.code==VR_ERROR_CONFLICT);
+    guard=(digest_test_guard){0,0};
+    assert(vr_storage_fd_sha256_controlled(fd,digest,&size,digest_test_active,&guard,&error));
+    assert(guard.calls==4 && size==2*1024*1024+19 && lseek(fd,0,SEEK_CUR)==7);
+    assert(strcmp(digest,"f236c4734114cf12740168ec0cfae36457bfe5c8c4db505a026b97408d2c590a")==0);
+    assert(fclose(file)==0);
+    puts("PASS: chunked SHA-256 guard cancellation, digest, size and fd offset");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && (strcmp(argv[1],"fail")==0 || strcmp(argv[1],"defer")==0)) return settle_download(argc,argv);
     if (argc > 1 && strcmp(argv[1], "record") == 0) return record_progress(argc, argv);
@@ -243,6 +276,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "attempt") == 0) return run_youtube_attempt(argc, argv);
     if (argc > 1 && strcmp(argv[1], "run") == 0) return run_youtube_download(argc, argv);
     if (argc != 1) return 2;
+    test_controlled_digest();
     vr_error error;
     vr_download_progress_reporter *reporter = NULL;
     bool has_progress, finished;

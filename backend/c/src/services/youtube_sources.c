@@ -1866,7 +1866,8 @@ static bool proxy_is_socks(const char *proxy) {
         strncasecmp(proxy, "socks4a:", 8U) == 0;
 }
 
-static bool completed_source_find(const vr_config *config,
+static bool completed_source_find(vr_db_pool *database, const vr_config *config,
+                                  const vr_download_job_lease *lease, bool *suspended,
                                   const char *backend_key, bool *found,
                                   char **storage_key, uint64_t *size_bytes,
                                   int64_t *duration_ms, vr_error *error) {
@@ -1901,9 +1902,12 @@ static bool completed_source_find(const vr_config *config,
             (void)close(descriptor);
             continue;
         }
-        if (!vr_download_probe_duration(config->ffprobe_binary, descriptor,
-                                        &probed_duration, error)) {
+        bool probed = suspended
+            ? vr_download_probe_duration_worker(database,config,lease,suspended,descriptor,&probed_duration,error)
+            : vr_download_probe_duration(config->ffprobe_binary,descriptor,&probed_duration,error);
+        if (!probed) {
             (void)close(descriptor);
+            if (suspended && error->code != VR_ERROR_UNAVAILABLE) goto done;
             /* Rust treats unprobeable/partial files as unfinished candidates. */
             vr_error_clear(error);
             continue;
@@ -2028,7 +2032,7 @@ static bool youtube_download_run_internal(vr_db_pool *database, const vr_config 
                          "download storage path is too long");
             goto done;
         }
-        if (!completed_source_find(config, backend_key, &found, &candidate_key,
+        if (!completed_source_find(database, config, lease, suspended, backend_key, &found, &candidate_key,
                 &candidate_size, &candidate_duration, error)) goto done;
         if (found) {
             if (recovered) {
@@ -2074,7 +2078,7 @@ static bool youtube_download_run_internal(vr_db_pool *database, const vr_config 
         if (!vr_storage_create_directories(config->storage_root, backend_key,
                                            0700U, error)) goto done;
         bool found = false;
-        if (!completed_source_find(config, backend_key, &found, storage_key,
+        if (!completed_source_find(database, config, lease, suspended, backend_key, &found, storage_key,
                 size_bytes, duration_ms, error)) goto done;
         if (found) {
             succeeded = true;
@@ -2107,7 +2111,7 @@ static bool youtube_download_run_internal(vr_db_pool *database, const vr_config 
         free(output_template);
         if (!attempted) goto done;
         if (failure == VR_DOWNLOAD_FAILURE_NONE) {
-            if (!completed_source_find(config, backend_key, &found, storage_key,
+            if (!completed_source_find(database, config, lease, suspended, backend_key, &found, storage_key,
                     size_bytes, duration_ms, error)) goto done;
             if (!found) {
                 vr_error_set(error, VR_ERROR_UNAVAILABLE,

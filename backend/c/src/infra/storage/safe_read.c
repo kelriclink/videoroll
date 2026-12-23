@@ -310,8 +310,8 @@ done:
     return linked;
 }
 
-bool vr_storage_fd_sha256(int descriptor, char hex_digest[65], uint64_t *file_size,
-                         vr_error *error) {
+bool vr_storage_fd_sha256_controlled(int descriptor, char hex_digest[65], uint64_t *file_size,
+    vr_storage_digest_guard guard, void *guard_context, vr_error *error) {
     static const char digits[] = "0123456789abcdef";
     unsigned char buffer[1024U * 1024U];
     unsigned char digest[EVP_MAX_MD_SIZE];
@@ -319,7 +319,7 @@ bool vr_storage_fd_sha256(int descriptor, char hex_digest[65], uint64_t *file_si
     EVP_MD_CTX *context = NULL;
     uint64_t total = 0U;
     off_t offset = 0;
-    bool succeeded = false;
+    bool succeeded = false, interrupted = false;
     if (descriptor < 0 || hex_digest == NULL || file_size == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage digest arguments");
         return false;
@@ -328,6 +328,7 @@ bool vr_storage_fd_sha256(int descriptor, char hex_digest[65], uint64_t *file_si
     context = EVP_MD_CTX_new();
     if (context == NULL || EVP_DigestInit_ex(context, EVP_sha256(), NULL) != 1) goto done;
     for (;;) {
+        if (guard && !guard(guard_context, error)) { interrupted = true; goto done; }
         ssize_t count = pread(descriptor, buffer, sizeof(buffer), offset);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0 || (uint64_t)count > (uint64_t)INT64_MAX - total) goto done;
@@ -349,11 +350,16 @@ done:
     OPENSSL_cleanse(buffer, sizeof(buffer));
     OPENSSL_cleanse(digest, sizeof(digest));
     if (!succeeded) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "unable to hash storage file");
+        if (!interrupted) vr_error_set(error, VR_ERROR_INTERNAL, "unable to hash storage file");
         return false;
     }
     vr_error_clear(error);
     return true;
+}
+
+bool vr_storage_fd_sha256(int descriptor, char hex_digest[65], uint64_t *file_size,
+                         vr_error *error) {
+    return vr_storage_fd_sha256_controlled(descriptor, hex_digest, file_size, NULL, NULL, error);
 }
 
 bool vr_storage_file_sha256(const char *storage_root, const char *storage_key,

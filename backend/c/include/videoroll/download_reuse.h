@@ -3,12 +3,18 @@
 
 #include "videoroll/config.h"
 #include "videoroll/db.h"
+#include "videoroll/download_runtime.h"
 
 #include <stdint.h>
 
 /* Probes an already opened regular video file and returns its duration in ms. */
 bool vr_download_probe_duration(const char *binary, int file,
                                 int64_t *milliseconds, vr_error *error);
+
+/* Same probe under the scoped Worker lease; guard errors are not media failures. */
+bool vr_download_probe_duration_worker(vr_db_pool *database, const vr_config *config,
+    const vr_download_job_lease *lease, bool *suspended, int file,
+    int64_t *milliseconds, vr_error *error);
 
 /* Settle one explicitly selected manual download using its registered raw asset. */
 bool vr_download_reuse(vr_db_pool *database, const vr_config *config,

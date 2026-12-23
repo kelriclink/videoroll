@@ -24,6 +24,13 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：原片摘要与媒体 probe 租约控制
+
+- 对照 Rust `storage.rs::AssetRegistry::{resolve_existing,sha256,register}`（1 MiB 分块及对象引用/GC fence）、`ingest.rs::{download_youtube,find_finished_video,source_duration_ms,duration_ms_from_probe}`、`media/ffmpeg.rs::probe_video`（kill_on_drop、30 s 超时）、`download_runtime.rs` 完成候选/后端选择、`executor.rs::drive_stage/worker_loop_inner` 的 5 s 暂停/30 s 续租，以及 `scheduler.rs::{heartbeat,suspend_claim,defer_claim}` 的 attempt 与租约围栏；复核原 source recovery 测试、C 手动调用与 `DashboardPage.tsx/useTaskRealtime.ts` 下载进度。保持 99/100 提交语义与现有 HTTP DTO。
+- C `safe_read.c` 在保持 fd/pread、原 SHA256、字节数、offset 的前提下增加分块 guard；`download_reuse.c` scoped Worker 从领取后到 hash、ffprobe 捕获/退出等待检查持久暂停及续租。probe 使用原安全 fd、16 KiB 输出、30 s 限时、独立子进程组；与旧 manual/no-pause 入口区分。非阻塞 poll 避免 stdout 无数据或提前关闭时卡住。candidate probe 的租约错误不能被吞成无效媒体；根候选和 backend 前后探测均在 Worker lease 下。不改变历史原片、原 receipt、proof、GC 与完成事务的最后 fence。
+- 验收：assert-enabled 2 MiB+19 字节 SHA 测试验证已知摘要、完整大小、fd offset 不变、chunk guard 中止保留 error/未写结果；隔离 PG18 实际 Rust/C source recovery 全套通过，新增真实阻塞 ffprobe 暂停（Rust root、C tick/root/backend/提前关闭 stdout 后等待），均返还 attempt，不写原片；四项旧 download 回归、13 类 metadata 差分及阻塞/续租/GC 竞争、13 类 cover 差分及 3 类竞争、Debug CMake、217 route audit 全部通过。
+- 一次不可中断的文件系统 read 仍可能延迟 cooperative guard；通用 Worker、typed IO/network deferral、完整 Rust/C 契约尚未迁完，路由计数保持 95 implemented/7 partial/115 not_started/0 contract_verified。
+
 ### 本次迁移记录：metadata-only 子进程控制与身份校验
 
 - 改动前逐项对照 `rust/src/youtube_meta.rs::{read_downloaded_info,parse_downloaded_info,recover_downloaded_info,extract_info,meta_view,persist_downloaded_info}`（64 MiB stdout、90 秒读、独立 30 秒退出、kill_on_drop、metadata-only optional failure、serde_json duplicate-last）；`youtube_settings_v1.rs::{runtime,prepare_cookie_copy}`、`download_runtime.rs::{original_transport_args,original_extractor_args}`、`ingest.rs::download_youtube` 原 proof/资产提交顺序、`executor.rs::worker_loop_inner` 与 `scheduler.rs::{heartbeat,suspend_claim,defer_claim}` 的 5s 暂停/30s 续租/返还 attempt、`src/web/src/api/tasks.ts` metadata DTO；对应 C `youtube_sources.c::run_source_process/vr_youtube_extract_metadata_json`、`youtube_meta.c::vr_youtube_downloaded_info_prepare`、`download_reuse.c`、已有 downloader/cover worker supervisor，及原 `downloaded_metadata_differential.py` / `youtube_metadata.py` 测试。

@@ -478,21 +478,28 @@ def worker_settlement_test(root,db,port,sample,wrong,sha):
     print("PASS C live-token and generation fences, cooperative pause and typed infrastructure deferral",flush=True)
 
     # Exercise a real Worker pause after admission, not just a synthetic
-    # settlement. Rust's supervisor interrupts a running probe; C currently
-    # observes at the probe boundary and must refund the same attempt.
-    for backend in ("rust","c"):
+    # settlement. Both Workers must interrupt the probe while it is still
+    # blocked, even at candidate discovery or after stdout closes.
+    for backend,scope in (("rust","root"),("c","tick"),("c","root"),("c","backend"),("c","closed")):
         sql("DELETE FROM app_settings WHERE key='workflow.global_pause'")
-        case,flow,job=make(backend+" in-flight pause",fixture=sample)
-        ready=root/(backend+"-probe-ready")
-        release=root/(backend+"-probe-release")
-        probe=root/(backend+"-probe.sh")
+        case,flow,job=make(backend+" "+scope+" in-flight pause",fixture=sample)
+        if scope=="backend":
+            candidate=root/f"v2/raw/{case['task']}/recovery-{flow}/source.mp4"
+            dest=candidate.parent/"native"/candidate.name
+            dest.parent.mkdir()
+            candidate.rename(dest)
+        ready=root/(backend+"-"+scope+"-probe-ready")
+        release=root/(backend+"-"+scope+"-probe-release")
+        probe=root/(backend+"-"+scope+"-probe.sh")
         probe.write_text("#!/bin/sh\n: > \"$PAUSE_READY\"\n"
                          "i=0; while [ ! -e \"$PAUSE_RELEASE\" ] && [ \"$i\" -lt 100 ]; do sleep .1; i=$((i+1)); done\n"
                          "exec ffprobe \"$@\"\n")
+        if scope=="closed":
+            probe.write_text(probe.read_text().replace(': > "$PAUSE_READY"', 'exec 1>&-; : > "$PAUSE_READY"'))
         probe.chmod(0o700)
         env=dict(env_for(root,db),VIDEOROLL_V2_FFPROBE=str(probe),PAUSE_READY=str(ready),PAUSE_RELEASE=str(release))
         args=[str(RUST),"trial-worker","--task",case["task"],"--workflow",flow] if backend=="rust" else [
-            str(C),"download-recovery-tick",case["task"],flow]
+            str(C),"download-recovery-tick" if scope in ("tick","closed") else "download-recovery-run",case["task"],flow]
         proc=subprocess.Popen(args,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             for _ in range(80):
@@ -502,7 +509,6 @@ def worker_settlement_test(root,db,port,sample,wrong,sha):
             else: raise AssertionError("probe did not start")
             assert sql(f"SELECT state||':'||attempts FROM vr2_jobs WHERE id='{job}'")=="running:1"
             sql("INSERT INTO app_settings(key,value_json) VALUES('workflow.global_pause','{\"paused\":true}')")
-            if backend=="c": release.touch()
             for _ in range(100):
                 if sql(f"SELECT count(*) FROM workflow_events WHERE job_id='{job}' AND kind='job.global_paused'")=="1": break
                 if proc.poll() is not None: raise AssertionError(proc.communicate())
