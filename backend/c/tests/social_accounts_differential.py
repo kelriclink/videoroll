@@ -8,6 +8,7 @@ and responsive health while requests wait on the fake origin.
 """
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from http.client import RemoteDisconnected
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -21,7 +22,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import source_recovery_differential as f
-from http_read_contract_differential import AUTH, Response, compare, exact, json_response
+from http_read_contract_differential import AUTH, Response, compare, exact, json_response, request
 
 
 PATH = "/api/v1/settings/publish/social/accounts"
@@ -107,9 +108,9 @@ def get(port, path=PATH, auth=AUTH, timeout=12):
         return response.status, json.load(response)
 
 
-def abandoned(port):
+def abandoned(port, path=PATH):
     peer = socket.create_connection(("127.0.0.1", port), timeout=2)
-    peer.sendall((f"GET {PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+    peer.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                   f"x-videoroll-v2-internal-token: {f.TOKEN}\r\n"
                   "Connection: close\r\n\r\n").encode("ascii"))
     return peer
@@ -132,6 +133,58 @@ def retry_busy(port):
             return response
         time.sleep(.03)
     raise AssertionError("SAU worker never available")
+
+
+SESSION_ID = "a1b2c3d4-5678-9012-abcd-ef1234567890"
+SESSION_PATH = "/api/v1/settings/publish/social/login-sessions/"
+SESSION_UPSTREAM = "/login-sessions/" + SESSION_ID
+SESSION_ROW = {"id": SESSION_ID, "state": "pending", "platform": "douyin",
+               "account_name": "模拟登录", "expires_at": None}
+
+
+def session_cases(sidecar, ports):
+    mode(sidecar, 200, SESSION_ROW)
+    for form in (SESSION_ID, SESSION_ID.upper(), SESSION_ID.replace("-", ""),
+                 "%7B" + SESSION_ID + "%7D", "urn:uuid:" + SESSION_ID):
+        before = len(calls(sidecar))
+        exact(ports, SESSION_PATH + form, json_response(200, SESSION_ROW), AUTH)
+        assert calls(sidecar)[before:] == [(SESSION_UPSTREAM, TOKEN)] * 2
+    # Query is not extracted, forwarded, or allowed to override the fixed path.
+    before = len(calls(sidecar))
+    exact(ports, SESSION_PATH + SESSION_ID + "?platform=evil&path=/accounts",
+          json_response(200, SESSION_ROW), AUTH)
+    assert calls(sidecar)[before:] == [(SESSION_UPSTREAM, TOKEN)] * 2
+    before = len(calls(sidecar))
+    for form in ("bad", "1234", SESSION_ID[:-1], "g" + SESSION_ID[1:], "douyin"):
+        rust, c = compare(ports, SESSION_PATH + form, AUTH)
+        assert rust == c and rust.status == 400, (form, rust, c)
+        exact(ports, SESSION_PATH + form, json_response(401, {"detail": "not authorized"}), {})
+    exact(ports, SESSION_PATH + SESSION_ID, json_response(401, {"detail": "not authorized"}), {})
+    assert len(calls(sidecar)) == before
+    # Router/percent decoding may differ; neither runtime may send a malformed
+    # UUID/path to the sidecar. These are rejection-only, not exact wire claims.
+    for form in (SESSION_ID + "%2Fother", "%2F%2Fexample.test", "bad%00suffix",
+                 SESSION_ID + "%3Fpath=accounts", SESSION_ID + "%23fragment"):
+        for index, port in enumerate(ports):
+            try:
+                response = request(port, SESSION_PATH + form, AUTH)
+            except RemoteDisconnected:
+                # libwebsockets can reject encoded NUL before dispatch.
+                assert index == 1 and form == "bad%00suffix", (index, form)
+            else:
+                assert response.status in (400, 404), (form, response)
+    assert len(calls(sidecar)) == before
+    for code, payload, expected in (
+            (200, {"id": SESSION_ID, "state": "success"}, json_response(200, {"id": SESSION_ID, "state": "success"})),
+            (404, {"detail": "session not found"}, json_response(404, {"detail": "resource not found: session not found"})),
+            (409, {"detail": "session expired"}, json_response(409, {"detail": "conflict: session expired"})),
+            (403, {}, json_response(401, {"detail": "not authorized"})),
+            (502, {}, json_response(502, {"detail": "upstream temporarily unavailable"}))):
+        before = len(calls(sidecar))
+        mode(sidecar, code, payload)
+        exact(ports, SESSION_PATH + SESSION_ID, expected, AUTH)
+        assert calls(sidecar)[before:] == [(SESSION_UPSTREAM, TOKEN)] * 2
+    print("PASS GET login-session canonical UUID/path, query isolation, errors/auth and exact Rust/C results", flush=True)
 
 
 def main():
@@ -200,22 +253,23 @@ def main():
                     mode(sidecar, status, raw, raw=True)
                     check(sidecar, ports, "", unavailable, "/accounts")
 
+                session_cases(sidecar, ports)
                 mode(sidecar, 200, ROWS, delay=3.0)
                 c_port = ports[1]
                 before = len(calls(sidecar))
                 with ThreadPoolExecutor(max_workers=3) as pool:
-                    slow = [pool.submit(get, c_port) for _ in range(2)]
+                    slow = [pool.submit(get, c_port), pool.submit(get, c_port, SESSION_PATH + SESSION_ID)]
                     wait_calls(sidecar, before + 2)
                     start = time.monotonic()
                     assert get(c_port, "/health", auth={}, timeout=1)[0] == 200
                     assert time.monotonic() - start < .5 and all(not x.done() for x in slow)
                     # Workdir GET has an independent worker quota.
                     assert get(c_port, "/api/v1/maintenance/workdir")[0] == 200
-                    assert get(c_port) == (503, {"detail": "social account service busy"})
+                    assert get(c_port) == get(c_port, SESSION_PATH + SESSION_ID) == (503, {"detail": "social account service busy"})
                     assert all(x.result(timeout=8) == (200, ROWS) for x in slow)
                     before = len(calls(sidecar))
                     in_flight = pool.submit(retry_busy, c_port)
-                    abandoned_socket = abandoned(c_port)
+                    abandoned_socket = abandoned(c_port, SESSION_PATH + SESSION_ID)
                     try:
                         wait_calls(sidecar, before + 2)
                     finally:
@@ -229,7 +283,7 @@ def main():
                 print("PASS local SAU transport, HMAC, bounds, exact responses, concurrent health, independent workdir quota and disconnect cancellation", flush=True)
                 mode(sidecar, 200, ROWS, delay=10.0)
                 before = len(calls(sidecar))
-                abandoned_socket = abandoned(c_port)
+                abandoned_socket = abandoned(c_port, SESSION_PATH + SESSION_ID)
                 try:
                     wait_calls(sidecar, before + 1)
                     process = instances[1][0]

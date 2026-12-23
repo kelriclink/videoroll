@@ -127,6 +127,7 @@ struct vr_http_workdir_job {
     vr_http_context *context;
     bool social_accounts;
     const char *platform; /* NULL or static allow-listed platform */
+    char session_id[37]; /* owned canonical UUID, or empty for accounts */
     unsigned int status;
     char *body;
 };
@@ -156,8 +157,11 @@ static void *workdir_job_run(void *argument) {
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
                                                 : &context->workdir_inflight;
     if (job->social_accounts) {
-        job->status = vr_social_accounts_get(context->config, job->platform,
-                                             &job->cancelled, &job->body);
+        job->status = job->session_id[0]
+            ? vr_social_login_session_get(context->config, job->session_id,
+                                           &job->cancelled, &job->body)
+            : vr_social_accounts_get(context->config, job->platform,
+                                      &job->cancelled, &job->body);
     } else {
         vr_error error;
         job->status = vr_workdir_maintenance_json(context->database, &job->cancelled,
@@ -542,7 +546,7 @@ static bool task_asset_ids_from_path(const char *path, const char *tail,
     return valid_uuid_text(asset_id);
 }
 
-/* Selected task/render reads and the separately verified task stop/resume
+/* Selected task/render/SAU session reads and separately verified task stop/resume
  * Path routes use this extractor. Match uuid 1.29.3 and Axum 0.8.9
  * diagnostic precedence without changing other write or worker validation. */
 static bool read_task_uuid(const char *value, size_t length, char output[37],
@@ -3983,7 +3987,7 @@ static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
  * slow SAU origin starving workdir reports (or the reverse). */
 static int start_read_job(struct lws *wsi, vr_http_session *session,
                           vr_http_context *context, bool social_accounts,
-                          const char *platform) {
+                          const char *platform, const char *session_id) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
                                            : &context->workdir_inflight;
     const unsigned int limit = social_accounts ? VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT
@@ -4006,6 +4010,7 @@ static int start_read_job(struct lws *wsi, vr_http_session *session,
     job->context = context;
     job->social_accounts = social_accounts;
     job->platform = platform;
+    if (session_id != NULL) memcpy(job->session_id, session_id, sizeof(job->session_id));
     pthread_attr_t attributes;
     pthread_t thread;
     int rc = pthread_attr_init(&attributes);
@@ -4069,7 +4074,7 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
                     "text/plain; charset=utf-8", NULL, NULL);
         }
     }
-    if (count == 0U) return start_read_job(wsi, session, context, true, NULL);
+    if (count == 0U) return start_read_job(wsi, session, context, true, NULL, NULL);
     const int length = lws_get_urlarg_by_name_safe(wsi, key, value, (int)sizeof(value));
     const char *platform = NULL;
     if (length >= 0 && (size_t)length < sizeof(value) &&
@@ -4081,7 +4086,29 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
     if (platform == NULL)
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid input: unsupported SAU platform\"}");
-    return start_read_job(wsi, session, context, true, platform);
+    return start_read_job(wsi, session, context, true, platform, NULL);
+}
+
+static int social_login_session_handler(struct lws *wsi, vr_http_session *session,
+                                        vr_http_context *context, const char *path) {
+    static const char prefix[] = "/settings/publish/social/login-sessions/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1U) != 0)
+        return queue_response(wsi, session, 400U, "{\"detail\":\"invalid session path\"}");
+    const char *raw = path + sizeof(prefix) - 1U;
+    char id[37], reason[128], message[VR_HTTP_PATH_CAPACITY + 256U];
+    if (strchr(raw, '/') != NULL)
+        return queue_response(wsi, session, 400U, "{\"detail\":\"invalid session path\"}");
+    if (!read_task_uuid(raw, strlen(raw), id, reason)) {
+        if (strcmp(reason, "non-UTF8 input") == 0)
+            (void)snprintf(message, sizeof(message), "Invalid URL: Invalid UTF-8 in `handle`");
+        else
+            (void)snprintf(message, sizeof(message),
+                           "Invalid URL: Cannot parse `handle` with value `%s`: UUID parsing failed: %s",
+                           raw, reason);
+        return queue_response_with_type(wsi, session, 400U, message,
+                                        "text/plain; charset=utf-8", NULL, NULL);
+    }
+    return start_read_job(wsi, session, context, true, NULL, id);
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -4375,12 +4402,17 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "get_workdir_maintenance") == 0) {
-        return start_read_job(wsi, session, context, false, NULL);
+        return start_read_job(wsi, session, context, false, NULL, NULL);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "list_social_publish_accounts") == 0) {
         return social_accounts_handler(wsi, session, context);
+    }
+    if (strcmp(route->service, "orchestrator_api") == 0 &&
+        strcmp(session->method, "GET") == 0 &&
+        strcmp(route->handler, "get_social_login_session") == 0) {
+        return social_login_session_handler(wsi, session, context, path);
     }
     if (strcmp(route->service, "subtitle_service") == 0 &&
         (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
@@ -4753,7 +4785,17 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         memcpy(session->path, uri, (size_t)uri_length);
         session->path[uri_length] = '\0';
         query = strchr(session->path, '?');
-        if (query != NULL) {
+        /* libwebsockets separates literal URI args before this callback; a
+         * decoded '?' in a login-session path is part of the identifier.
+         * Keep it so the UUID extractor rejects it instead of requesting
+         * a truncated, different identifier. Other route handling unchanged. */
+        static const char social_session_prefix[] =
+            "/api/v1/settings/publish/social/login-sessions/";
+        if (query != NULL &&
+            !(strcmp(context->service_role, "orchestrator_api") == 0 &&
+              strcmp(method_name, "GET") == 0 &&
+              strncmp(session->path, social_session_prefix,
+                      sizeof(social_session_prefix) - 1U) == 0)) {
             session->path[(size_t)(query - session->path)] = '\0';
         }
         (void)snprintf(session->method, sizeof(session->method), "%s", method_name);

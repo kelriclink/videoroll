@@ -48,7 +48,8 @@ static unsigned int error_response(unsigned int code, const char *prefix,
  * Rust host_str on IPv6 includes brackets, so the existing `::1` match
  * does not admit an IPv6 HTTP origin; preserve this measured behavior.
  * External HTTP is rejected before adding the HMAC or making any request. */
-static unsigned int accounts_url(const char *base, const char *platform,
+static unsigned int read_url(const char *base, const char *platform,
+                                 const char *session_id,
                                  CURLU **result, char **body) {
     CURLU *url = curl_url();
     if (url == NULL) return 500U;
@@ -76,7 +77,24 @@ static unsigned int accounts_url(const char *base, const char *platform,
                                 "SAU sidecar must be an HTTPS origin or a local HTTP origin", body);
         goto done;
     }
-    if (curl_url_set(url, CURLUPART_PATH, "/accounts", 0U) != CURLUE_OK) {
+    char resource[64] = "/accounts";
+    if (session_id != NULL) {
+        /* Only canonical lowercase UUID is admitted, not arbitrary path text. */
+        if (strlen(session_id) != 36U) {
+            status = error_response(400U, "invalid input: ", "invalid SAU resource path", body);
+            goto done;
+        }
+        for (size_t i = 0; i < 36U; ++i) {
+            const char c = session_id[i];
+            if ((i == 8U || i == 13U || i == 18U || i == 23U) ? c != '-' :
+                !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                status = error_response(400U, "invalid input: ", "invalid SAU resource path", body);
+                goto done;
+            }
+        }
+        (void)snprintf(resource, sizeof(resource), "/login-sessions/%s", session_id);
+    }
+    if (curl_url_set(url, CURLUPART_PATH, resource, 0U) != CURLUE_OK) {
         status = 500U;
         goto done;
     }
@@ -199,8 +217,8 @@ static unsigned int parsed_response(long status, vr_json_document *doc,
     return okay ? mapped : 500U;
 }
 
-unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
-                                    const atomic_bool *cancelled, char **body) {
+static unsigned int social_get(const vr_config *config, const char *platform,
+                               const char *session_id, const atomic_bool *cancelled, char **body) {
     CURLU *url = NULL;
     CURL *client = NULL;
     struct curl_slist *headers = NULL;
@@ -214,7 +232,7 @@ unsigned int vr_social_accounts_get(const vr_config *config, const char *platfor
         return error_response(400U, "invalid input: ", "unsupported SAU platform", body);
     if (config->social_publisher_url == NULL || !vr_curl_runtime_init(&error))
         return error_response(502U, "", "upstream temporarily unavailable", body);
-    unsigned int result = accounts_url(config->social_publisher_url, platform, &url, body);
+    unsigned int result = read_url(config->social_publisher_url, platform, session_id, &url, body);
     if (result != 200U) return result;
     result = 502U;
     if (!sau_header(config->legacy_internal_secret, header)) goto done;
@@ -255,4 +273,16 @@ done:
     if (result == 502U && *body == NULL)
         result = error_response(502U, "", "upstream temporarily unavailable", body);
     return result;
+}
+
+unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
+                                    const atomic_bool *cancelled, char **body) {
+    return social_get(config, platform, NULL, cancelled, body);
+}
+
+unsigned int vr_social_login_session_get(const vr_config *config, const char *session_id,
+                                         const atomic_bool *cancelled, char **body) {
+    if (session_id == NULL)
+        return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
+    return social_get(config, NULL, session_id, cancelled, body);
 }
