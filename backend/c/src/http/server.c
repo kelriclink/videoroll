@@ -287,13 +287,14 @@ struct vr_http_queue_job {
     vr_http_queue_state *state;
     vr_db_pool *database;
     uint32_t worker_count;
-    bool write,embedding,task_queue;
+    bool write,embedding,task_queue,translate_settings;
     int64_t task_queue_limit;
     const char *storage_root;
     char *request;
     size_t length;
     int status;
     const char *detail;
+    char owned_detail[512];
     char *response;
 };
 static void queue_job_unref(vr_http_queue_job *job) {
@@ -316,7 +317,14 @@ static void *queue_job_run(void *argument) {
     if (pthread_mutex_lock(&state->db_lane)==0) {
         if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
             vr_error error;
-            if (job->write) {
+            if (job->translate_settings) {
+                job->status=job->write?
+                    vr_subtitle_translate_settings_write(job->database,job->request,job->length,&job->response,&job->detail,&error):
+                    vr_subtitle_translate_settings_read(job->database,&job->response,&job->detail,&error);
+                /* Some provider errors are TLS strings. Copy to job-owned
+                 * memory before the detached worker exits. */
+                if(job->detail){snprintf(job->owned_detail,sizeof(job->owned_detail),"%s",job->detail);job->detail=job->owned_detail;}
+            } else if (job->write) {
                 job->status=vr_subtitle_queue_settings_write(job->database,job->worker_count,
                                 job->request,job->length,&job->response,&job->detail,&error);
             } else {
@@ -2729,7 +2737,8 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
             return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
         }
     }
-    if (write && !bilibili_auth_json_content_type(wsi))
+    const bool translation=strcmp(handler,"put_translate_settings_view")==0||strcmp(handler,"get_translate_settings_view")==0;
+    if (write && !(translation?worker_json_content_type(wsi):bilibili_auth_json_content_type(wsi)))
         return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
     vr_http_queue_state *state=context->queue_state;
     if (atomic_load(&state->stopping) || session->queue_job)
@@ -2747,6 +2756,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
     job->task_queue=task_queue;job->task_queue_limit=limit;job->storage_root=context->config->storage_root;
+    job->translate_settings=translation;
     job->worker_count=context->config->worker_count;
     if (write && session->request_body_length) {
         job->length=session->request_body_length;
@@ -2830,16 +2840,8 @@ static bool subtitle_translate_settings_route(const vr_route_contract *route) {
 }
 static int subtitle_translate_settings_handler(struct lws *wsi,vr_http_session *session,
                                                 const vr_http_context *context) {
-    char *payload=NULL;const char *detail=NULL;vr_error error;
-    int status;
-    if(strcmp(session->method,"PUT")==0){
-        if(!dictionary_json_media(wsi))
-            return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
-        status=vr_subtitle_translate_settings_write(context->database,session->request_body,session->request_body_length,&payload,&detail,&error);
-    }else status=vr_subtitle_translate_settings_read(context->database,&payload,&detail,&error);
-    if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
-    int result=queue_response(wsi,session,200,payload);
-    free(payload);return result;
+    return subtitle_broker_handler(wsi,session,context,strcmp(session->method,"PUT")==0?
+        "put_translate_settings_view":"get_translate_settings_view");
 }
 
 static bool subtitle_provider_catalog_route(const vr_route_contract *route) {

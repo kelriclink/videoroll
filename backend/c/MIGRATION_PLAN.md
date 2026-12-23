@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 95 | 7 | 30 |
-| `subtitle_service` | 55 | 29 | 1 | 25 |
+| `subtitle_service` | 55 | 30 | 1 | 24 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **145** | **10** | **62** |
+| **合计** | **217** | **146** | **10** | **61** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -351,8 +351,8 @@
 
 ### 本次迁移记录：字幕翻译高级设置 PUT
 - 编码前逐项核对 Rust `subtitle_translate_settings_v1.rs::{patch,int_bounds,float_bounds,set_secret,write,selected_view,view,router}`、`translate_defaults_v1.json`、`providers.rs::{resolve,selected_model,read_catalog,endpoint,decode_secret}`、`settings.rs::effective`、`secret_compat.rs`、`subtitle_providers_v1.rs::normalize_openai_url`、原 app_settings SQL/migrations、`error.rs`、Python/Rust 对比测试及 `src/web/src/api/translate.ts::updateSettings`。复用原 C GET public view、Unicode CSV/URL helper、provider resolver；没有任何模型/外部调用。原 write gate、serde Value last duplicate/lexical validation 顺序、空字段忽略、非模型兼容 raw 字段、未知字段/直接 embedding object 忽略、retired 字段拒绝和旧字段清除，embedding nested secret 保留/null 不改/空删除/dbplain:v1 兼容、summary provider/model 成对校验且 fail closed、65 字段 response 不返回 secret。
-- 原 FOR UPDATE transaction（已存在行），INSERT version1 / UPDATE 保留原 version、updated_at 变更、失败不修改；原 post-commit selected_view 使用本次存储值。保留 4MiB adapter cap、2048 input fields 与 NUL CSV/embedding fail-closed；C transaction local lock_timeout 250ms/statement_timeout 1s 为同步 event-loop 安全上限，超时返回通用500，未在无锁的新行并发竞态声称比 Rust 更强。外部 legacy 错误 envelope/极端 Unicode/资源边界仍 inventory_only。实际 PG 在既有行并发两 patch 无丢失；故意持行锁，API 与 HMAC PUT 约0.255s 返回500且未落盘、并行 health 约0.205s 成功。未声明 DB 网络失联时硬实时 deadline；如后续需要可移入独立 deferred DB lane。
-- `subtitle_translate_settings_write_differential.py` 实际 Rust/C disposable PG18 两入口 33 enabled（32 全跑 + NUL case 独立追加）和5 disabled 精确 status/DTO/DB row/version，secret omission、validation precedence、重复 key、missing/removed summary model、GET readback、HMAC/auth、malformed JSON/content-type status、并发与持锁 health；仅 synthetic credentials。无 live config/model，Debug -j1 build、217 contract audit 通过。
+- 原 FOR UPDATE transaction（已存在行），INSERT version1 / UPDATE 保留原 version、updated_at 变更、失败不修改；原 post-commit selected_view 使用本次存储值。保留 4MiB adapter cap、2048 input fields 与 NUL CSV/embedding fail-closed；C transaction local lock_timeout 250ms/statement_timeout 1s；原初同步 handler 已通过后续审查修复移至 bounded queue DB lane（2 slots，worker 只持有自有 body/response/detail 与数据库，event-loop 不等待 I/O），超时返回通用500，未在无锁的新行并发竞态声称比 Rust 更强。外部 legacy 错误 envelope/极端 Unicode/资源边界仍 inventory_only。实际 PG 在既有行并发两 patch 无丢失；故意持行锁，API 与 HMAC PUT 约0.255s 返回500且未落盘、初始同步版本并行 health 约0.205s；审查修复后同一 held row lock health ~0.001s。GET 与 PUT post-commit selected-view 同样 off-loop；故意持表锁两 GET 等待、第三 503 且 health ~0.001s，解锁后前两响应200。未声明 DB 网络失联时硬实时 deadline，现有 lane shutdown drain/cancel 规则保留。
+- `subtitle_translate_settings_write_differential.py` 实际 Rust/C disposable PG18 两入口 33 enabled（32 全跑 + NUL case 独立追加）和5 disabled 精确 status/DTO/DB row/version，secret omission、validation precedence、重复 key、missing/removed summary model、GET readback、HMAC/auth、malformed JSON/content-type status、并发与持锁 health；仅 synthetic credentials。无 live config/model，Debug -j1 build、217 contract audit 通过。审查补齐 canonical JSON registry 同步，translation PUT 独立使用严格 worker_json_content_type 原始 header byte 校验；原 dictionary/queue parser 不修改。实际双入口 raw NUL、重复 MIME 首字段、invalid params 无持久化，合法 suffix MIME 保存成功；worker TLS 具体 provider 错误复制到 job-owned detail 并在 thread 退出前保留。
 
 ### 本次迁移记录：字幕翻译高级设置读取
 - 编码前逐项核对 Rust `subtitle_translate_settings_v1.rs::{defaults,present,pick,n,i,b,csv,view,selected_view,read,router}`、`translate_defaults_v1.json`、`providers.rs::{read_catalog,selected_model}`、`subtitle_providers_v1.rs::normalize_openai_url`、`settings.rs::effective`、`legacy_contracts.rs::service_router`、`legacy_service_v1.rs::Boundary/guard`、`browser_gateway_v1.rs`、原 app_settings schema、`python_rust_subtitle_render_diff.py` 与 Rust unit normalizes、`src/web/src/api/translate.ts`/SettingsReviewPage。本阶段仅 GET；PUT 由独立后续批次迁移。

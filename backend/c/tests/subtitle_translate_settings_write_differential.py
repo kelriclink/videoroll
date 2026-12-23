@@ -2,7 +2,7 @@
 """Actual Rust/C translation settings PUT on isolated disposable PG18.
 Only synthetic credentials; never model/network calls, no live settings.
 """
-import json,subprocess,tempfile,pathlib,time
+import json,subprocess,tempfile,pathlib,time,socket,http.client
 from concurrent.futures import ThreadPoolExecutor
 import source_recovery_differential as fixture
 import subtitle_dictionary_differential as read
@@ -48,11 +48,58 @@ def lock_health(port,prefix,headers):
             result=response.result(timeout=4)
             elapsed=time.monotonic()-start
         assert result[0]==500 and health[0]==200,(result,health)
-        assert elapsed<1.5 and health_elapsed<1.2,(elapsed,health_elapsed)
+        assert elapsed<1.5 and health_elapsed<0.18,(elapsed,health_elapsed)
         assert before==snapshot()
         print("PASS bounded deliberate held DB row lock and simultaneous health",round(elapsed,3),round(health_elapsed,3),flush=True)
     finally:
         holder.wait(timeout=6)
+
+def raw_fields(port,prefix,headers,fields):
+    body=b'{"index_domain":"MIME fixture"}'
+    head=f"PUT {prefix+P} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {len(body)}\r\n".encode()
+    request=head+b"".join(f"{k}: {v}\r\n".encode() for k,v in headers.items())+b"".join(b"Content-Type: "+v+b"\r\n" for v in fields)+b"\r\n"+body
+    with socket.create_connection(("127.0.0.1",port),timeout=10) as sock:
+        sock.sendall(request)
+        try:
+            resp=http.client.HTTPResponse(sock);resp.begin();resp.read();return resp.status
+        except (OSError,http.client.HTTPException):return None
+
+def mime_checks(ports,prefix,headers):
+    invalid=[(b"application/json\0junk",),(b"application/json; charset=utf-8\0junk",),
+             (b"application/json",b"text/plain\0junk"),(b"application/json\0junk",b"application/json"),
+             (b"application/json; charset=;",),(b"application/json; charset =utf-8",),
+             (b"text/plain",b"application/json"),(b"application/json; x",b"application/json")]
+    for fields in invalid:
+        seed();before=snapshot()
+        a,b=[raw_fields(p,prefix,headers,fields) for p in ports]
+        assert a in (400,415,None) and b==415 and before==snapshot(),(fields,a,b)
+    for fields in [(b"application/json",b"text/plain"),(b"application/vnd.fixture+json; charset=utf-8",)]:
+        results=[]
+        for p in ports:
+            seed();status=raw_fields(p,prefix,headers,fields);assert status==200
+            results.append(snapshot())
+        assert results[0]==results[1] and results[0]["v"]["index_domain"]=="MIME fixture"
+    print("PASS raw NUL/invalid MIME/duplicate first-header checks; no rejected mutation",flush=True)
+
+def lane_health(port,prefix,headers):
+    seed();before=snapshot()
+    holder=subprocess.Popen(["docker","exec",fixture.CONTAINER,"psql","-U","postgres","-Atq","-v","ON_ERROR_STOP=1","-c",
+        "BEGIN; LOCK TABLE app_settings IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(3); ROLLBACK;"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(30):
+            if fixture.sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event='PgSleep' AND query LIKE '%LOCK TABLE app_settings%')")=="t":break
+            time.sleep(.05)
+        else:raise AssertionError("fixture table lock not held")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one=pool.submit(read.call,port,prefix+P,headers);time.sleep(.06)
+            two=pool.submit(read.call,port,prefix+P,headers);time.sleep(.06)
+            t=time.monotonic();health=read.call(port,"/health",headers);health_time=time.monotonic()-t
+            t=time.monotonic();busy=read.call(port,prefix+P,headers);busy_time=time.monotonic()-t
+            assert health[0]==200 and busy[0]==503 and health_time<.18 and busy_time<.18,(health,busy,health_time,busy_time)
+            assert one.result(timeout=6)[0]==200 and two.result(timeout=6)[0]==200
+        assert before==snapshot()
+        print("PASS off-loop selected read held DB lock, 2-slot saturation, health",round(health_time,3),round(busy_time,3),flush=True)
+    finally:holder.wait(timeout=6)
 
 def main():
     instances=[]
@@ -104,7 +151,7 @@ def main():
                 write.gate=gate
                 for binary in (fixture.RUST,fixture.C):
                     instances.extend([fixture.start(binary,root,db),read.service(binary,root,db)])
-                selected=[cases[-2]] if lock_only else cases if gate=="true" else cases[:5]
+                selected=[cases[i] for i in (2,5,9,13,23,25,31,32)] if lock_only else cases if gate=="true" else cases[:5]
                 for j,(base,payload,status) in enumerate(selected):
                     if gate=="false":status=409
                     for ri,ci,prefix,headers in ((0,2,"/api/v1",read.API),(1,3,"",read.HEADER)):
@@ -122,7 +169,7 @@ def main():
                         if status==200:
                             assert arow["version"]==(1 if base is None else 9)
                             assert arow["unchanged"] is False
-                            if j==2:
+                            if j==2 and not lock_only:
                                 assert arow["v"]["rag_embedding_openai"]["api_key_enc"]=="dbplain:v1:"+SECRET
                                 assert arow["v"]["preserve"]=={"x":1} and arow["v"]["rag_embedding_openai"]["unknown"]==5
                             assert read.call(instances[ci][2],prefix+P,headers)==b
@@ -147,8 +194,10 @@ def main():
                             records.append(row)
                         assert records[0]==records[1]
                 if gate=="true":
-                    lock_health(instances[2][2],"/api/v1",read.API)
-                    lock_health(instances[3][2],"",read.HEADER)
+                    for ri,ci,prefix,headers in ((0,2,"/api/v1",read.API),(1,3,"",read.HEADER)):
+                        lock_health(instances[ci][2],prefix,headers)
+                        mime_checks([instances[ri][2],instances[ci][2]],prefix,headers)
+                        lane_health(instances[ci][2],prefix,headers)
                 for i in reversed(instances):fixture.stop(i)
                 instances.clear()
             if not lock_only:print("PASS",len(cases),"exact dual-entry PUT responses/database snapshots, gate/auth/concurrency")
