@@ -15,8 +15,8 @@
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
-| `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **132** | **9** | **76** |
+| `egress_gateway` | 2 | 1 | 0 | 1 |
+| **合计** | **217** | **133** | **9** | **75** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -78,6 +78,12 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### 本次迁移记录：独立 Egress 健康与启动边界
+
+- 编码前对照 Rust `rust/src/bin/videoroll-egress.rs` 独立启动、`egress_gateway_v1.rs::{EgressState::from_secret,EgressState::check,health,fetch_http,router}`、原 `egress_gateway_prod_guard.py`、`egress_gateway_v1_isolated.py` 和 native deployment health 验收。该服务没有前端直连、无 DB/admin API 依赖，只迁移启动/GET health；不迁移 generic fetch、DNS/SSRF 等。
+- C CLI `videoroll-c service egress-gateway` 使用专用 `VIDEOROLL_V2_EGRESS_BIND`（默认 127.0.0.1:8020），非 loopback 仅原精确 true opt-in；沿用已有 C 非默认且至少16字节 trimmed secret 安全约束（比 Rust 更严），不需要 DATABASE_URL/storage/API token，无连接池。不启动任何系统服务。独立 dispatch 仅 GET/HEAD /health，POST /fetch 先验 HMAC 再明确 501，拒绝所有 API/其它路由；不读/缓冲 fetch body、不出站、不开放通用代理。保持原有 CLI 与其它服务角色。
+- `egress_health_differential.py` 实际 Rust/C 随机 IPv4/IPv6 loopback 端口、无 DB/实际 fetch、默认 secret/非法 bind/错误 gate 拒绝、HMAC 空/错/缺失和 auth-before-body、GET/HEAD/405/404、正确 HMAC 501（Rust malformed JSON 422，明确未迁移）；真 opt-in 的 wildcard bind 仅在验证私有 user+network namespace（唯一 lo）中测试。标 health implemented，fetch 仍 not_started / inventory_only，无生产开放或部署。
+
 ### Rust 原生扩展：SAU 健康代理（不计入 217 条 Python 旧清单）
 
 - 原 Rust `social_accounts.rs::health` 由 `router/core_router` 同一鉴权路径提供 `GET /api/v1/settings/publish/social/health`，固定 GET SAU /health，不是本机 /health 或独立 social_publisher 服务；完整原 `call/trusted_sidecar/sidecar_resource/service_token`、config/error、`sau_publish_isolated.sh` 特定测试已核对。前端当前无直接调用该健康端点。

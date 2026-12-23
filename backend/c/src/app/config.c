@@ -122,6 +122,36 @@ static bool parse_bind(const char *text, char *host, size_t host_capacity, uint1
     return parse_port(port_text, port);
 }
 
+bool vr_config_load_egress(vr_config *config, vr_error *error) {
+    if (config == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "config output must not be NULL");
+        return false;
+    }
+    memset(config, 0, sizeof(*config));
+    config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");
+    if (!vr_config_validate_internal_service(config, error)) return false;
+    const char *bind = getenv("VIDEOROLL_V2_EGRESS_BIND");
+    if (bind == NULL) bind = "127.0.0.1:8020";
+    if (!parse_bind(bind, config->bind_host, sizeof(config->bind_host), &config->bind_port)) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "VIDEOROLL_V2_EGRESS_BIND must be an IPv4 or bracketed IPv6 socket address");
+        return false;
+    }
+    struct in_addr v4;
+    struct in6_addr v6;
+    bool loopback = (inet_pton(AF_INET, config->bind_host, &v4) == 1 &&
+                     (ntohl(v4.s_addr) >> 24U) == 127U) ||
+                    (inet_pton(AF_INET6, config->bind_host, &v6) == 1 &&
+                     IN6_IS_ADDR_LOOPBACK(&v6));
+    if (!loopback && !env_exact_true("VIDEOROLL_V2_EGRESS_ALLOW_CONTAINER_BIND")) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "VIDEOROLL_V2_EGRESS_BIND must be loopback unless container bind is explicitly allowed");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
 static uint32_t worker_count(void) {
     const char *raw = getenv("VIDEOROLL_V2_WORKERS");
     char *end = NULL;

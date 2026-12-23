@@ -14,7 +14,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"bilibili_publisher", "PUT", "/bilibili/publish/settings", "put_publish_settings", "BilibiliPublishSettingsRead", "implemented", "inventory_only", true},
     {"bilibili_publisher", "GET", "/health", "health", NULL, "implemented", "inventory_only", true},
     {"egress_gateway", "POST", "/fetch", "fetch", "FetchResponse", "not_started", "inventory_only", false},
-    {"egress_gateway", "GET", "/health", "health", NULL, "not_started", "inventory_only", false},
+    {"egress_gateway", "GET", "/health", "health", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/auth/login", "auth_login", "AdminAuthStatusRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/auth/logout", "auth_logout", "AdminAuthStatusRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/auth/setup", "auth_setup", "AdminAuthStatusRead", "implemented", "inventory_only", false},

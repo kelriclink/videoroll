@@ -4305,6 +4305,53 @@ static int discovery_handler(struct lws *wsi, vr_http_session *session, vr_http_
     return start_deferred_job(wsi,session,context,false,NULL,NULL,false,false,true,refresh,false);
 }
 
+/* Egress is a dedicated DB-free process. No compatibility/API routes or
+ * generic downloader are reachable from this boundary. Only health is
+ * migrated; authenticated /fetch explicitly remains unimplemented. */
+static int egress_header_only(struct lws *wsi,unsigned int status,size_t length,
+                              const char *type,const char *allow) {
+    unsigned char buffer[LWS_PRE+512U];
+    unsigned char *p=buffer+LWS_PRE,*end=buffer+sizeof(buffer);
+    if(lws_add_http_header_status(wsi,status,&p,end)!=0||
+       lws_add_http_header_content_length(wsi,(lws_filepos_t)length,&p,end)!=0||
+       (type&&lws_add_http_header_by_token(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,
+                    (const unsigned char*)type,(int)strlen(type),&p,end)!=0)||
+       (allow&&lws_add_http_header_by_name(wsi,(const unsigned char*)"allow:",
+                    (const unsigned char*)allow,(int)strlen(allow),&p,end)!=0)||
+       lws_finalize_write_http_header(wsi,buffer+LWS_PRE,&p,end)!=0)return -1;
+    return lws_http_transaction_completed(wsi)?-1:0;
+}
+static int egress_dispatch(struct lws *wsi,vr_http_session *session,const vr_http_context *context) {
+    if (!strcmp(session->path,"/health")&&!strcmp(session->method,"GET"))
+        return queue_response(wsi,session,200U,"{\"status\":\"ok\"}");
+    if(!strcmp(session->path,"/health")&&!strcmp(session->method,"HEAD"))
+        return egress_header_only(wsi,200U,sizeof("{\"status\":\"ok\"}")-1U,"application/json",NULL);
+    if (!strcmp(session->path,"/fetch")&&!strcmp(session->method,"POST")) {
+        static const char name[]="x-videoroll-internal-token:";
+        int len=lws_hdr_custom_length(wsi,name,(int)(sizeof(name)-1U));
+        if (len<0) return queue_response(wsi,session,401U,"{\"detail\":\"internal service credentials required\"}");
+        char supplied[VR_HTTP_HEADER_CAPACITY]={0},expected[68]={0};
+        vr_error error;
+        bool valid=false;
+        if (len>0&&(size_t)len<sizeof(supplied)&&
+            lws_hdr_custom_copy(wsi,supplied,(int)sizeof(supplied),name,(int)(sizeof(name)-1U))==len&&
+            !memchr(supplied,0,(size_t)len)) {
+            const char *start=supplied;size_t n=(size_t)len;
+            while(n&&(*start==' '||*start=='\t')){++start;--n;}
+            while(n&&(start[n-1U]==' '||start[n-1U]=='\t'))--n;
+            valid=vr_auth_internal_service_token(context->config,expected,sizeof(expected),&error)&&
+                n==strlen(expected)&&vr_crypto_constant_time_equal((const unsigned char*)start,
+                                                                 (const unsigned char*)expected,n);
+        }
+        vr_crypto_clear(supplied,sizeof(supplied));vr_crypto_clear(expected,sizeof(expected));
+        if(!valid)return queue_response(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}");
+        return queue_response(wsi,session,501U,"{\"detail\":\"C egress fetch is not migrated yet\"}");
+    }
+    if(!strcmp(session->path,"/health"))return egress_header_only(wsi,405U,0U,NULL,"GET,HEAD");
+    if(!strcmp(session->path,"/fetch"))return egress_header_only(wsi,405U,0U,NULL,"POST");
+    return egress_header_only(wsi,404U,0U,NULL,NULL);
+}
+
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
                            vr_http_context *context) {
     const bool internal_service = strcmp(context->service_role, "orchestrator_api") != 0;
@@ -5016,6 +5063,8 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
          * is data (for example %3F), not a delimiter. Never truncate it:
          * doing so can dispatch a different valid mutation. */
         (void)snprintf(session->method, sizeof(session->method), "%s", method_name);
+        if (strcmp(context->service_role,"egress_gateway")==0)
+            return egress_dispatch(wsi,session,context);
         if (strcmp(session->method, "POST") == 0 &&
             strcmp(context->service_role, "orchestrator_api") == 0) {
             const char *normalized = contract_path(session->path);
@@ -5040,6 +5089,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         return 0;
     }
     case LWS_CALLBACK_HTTP_BODY:
+        if (strcmp(context->service_role,"egress_gateway")==0) return 0;
         if (session == NULL || session->response_pending) {
             return -1;
         }
@@ -5073,6 +5123,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             return append_remote_auto_body(wsi, session, input, length);
         return append_request_body(wsi, session, input, length);
     case LWS_CALLBACK_HTTP_BODY_COMPLETION:
+        if (strcmp(context->service_role,"egress_gateway")==0) return 0;
         if (session == NULL || session->response_pending) {
             return -1;
         }
@@ -5117,7 +5168,8 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     char service_token[68];
     int service_result = 0;
 
-    if (config == NULL || database == NULL || service_role == NULL) {
+    if (config == NULL || service_role == NULL ||
+        (database == NULL && strcmp(service_role,"egress_gateway") != 0)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "HTTP server config and database are required");
         return -1;
     }

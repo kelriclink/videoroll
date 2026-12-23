@@ -34,7 +34,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-recovery-checkpoint TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-tick TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-run TASK_ID WORKFLOW_ID\n", program);
-    (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest\n", program);
+    (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest|egress-gateway\n", program);
 }
 
 static int print_contract_audit(void) {
@@ -89,11 +89,19 @@ static int config_check(void) {
 static int run_role(const char *service_role) {
     vr_config config;
     vr_error error;
-    if (!vr_config_load(&config, &error)) {
+    const bool egress = strcmp(service_role,"egress_gateway") == 0;
+    if (!(egress ? vr_config_load_egress(&config,&error) : vr_config_load(&config, &error))) {
         (void)fprintf(stderr, "configuration error: %s\n", error.message);
         return 2;
     }
 #ifdef VR_HAVE_BACKEND_LIBRARIES
+    if (egress) {
+        if (vr_http_server_run(&config,NULL,service_role,&error) != 0) {
+            (void)fprintf(stderr,"HTTP server error: %s\n",error.message);
+            return 1;
+        }
+        return 0;
+    }
     vr_db_pool *database = NULL;
     if (!vr_db_pool_open(config.database_url, 12U, 10U, &database, &error)) {
         (void)fprintf(stderr, "database error: %s\n", error.message);
@@ -122,6 +130,7 @@ static const char *service_name(const char *argument) {
     if (strcmp(argument, "bilibili-publisher") == 0) return "bilibili_publisher";
     if (strcmp(argument, "subtitle-service") == 0) return "subtitle_service";
     if (strcmp(argument, "youtube-ingest") == 0) return "youtube_ingest";
+    if (strcmp(argument, "egress-gateway") == 0) return "egress_gateway";
     return NULL;
 }
 
