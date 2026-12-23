@@ -125,3 +125,26 @@ UUID lexical forms and emits parser-specific plain text, whereas C's
 task_uuid_from_path validates fixed canonical segments and uses shared JSON
 response. Reproducing only one message would leave inconsistent behavior;
 no global parser, URL routing or error-content-type change in this batch.
+
+## Localized task GET UUID extraction
+
+Reviewed Rust legacy_contracts.rs::get_task, youtube_meta.rs::read_metadata/progress
+and their Path<Uuid> registration, the original uuid 1.29.3 parser/error diagnostics
+and Axum 0.8.9 Path rejection implementation, api.rs::authorize, frontend tasks API
+and C canonical task path parser, route dispatch and existing retirement diagnostic
+handler. Scoped read-only detail, metadata and download-progress routes now
+accept canonical, simple, braced and URN values, normalize to canonical UUID for
+DB access, and send Axum-style 400 text/plain; charset=utf-8 error bytes. The
+authorization gate still precedes extraction. No write, worker, render or retired
+route behavior changed, and no global HTTP or route rewrite.
+
+Actual isolated Rust/C differential: 114 exact comparisons, including 3×5 valid
+UUID spelling requests, 3×14 invalid raw UUID requests (full status/header/body
+bytes, malformed group/length/character, UTF8, percent encoding, wrapped short and
+overlong), and 3 unauthorized malformed requests checked separately. Other
+read scenarios and timestamps pass; malformed render UUID remains documented
+separately. Original metadata GET/POST and progress regression scripts passed
+in another disposable random-port PG18. Debug build, unit and 217-route audit pass.
+These samples do not claim all possible HTTP path-normalization cases (e.g.
+encoded slash/NUL or malformed percent encodings), or parity outside the three
+routes. No full contract status change.

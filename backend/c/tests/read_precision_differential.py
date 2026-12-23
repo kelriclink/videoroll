@@ -14,7 +14,7 @@ from uuid import uuid4
 import source_recovery_differential as fixture
 
 
-def request(port, path, authenticated=True):
+def request(port, path, authenticated=True, raw_response=False):
     headers = {"x-videoroll-v2-internal-token": fixture.TOKEN} if authenticated else {}
     req = Request(f"http://127.0.0.1:{port}/api/v1{path}", headers=headers)
     try:
@@ -23,6 +23,8 @@ def request(port, path, authenticated=True):
         response = error
     with response:
         raw = response.read()
+        if raw_response:
+            return response.status, response.headers.get("Content-Type"), raw
         try:
             data = json.loads(raw)
         except (ValueError, UnicodeError):
@@ -79,15 +81,10 @@ def main():
                     if exact_required:
                         assert rust == c and shape(rust[2]) == shape(c[2]), (path, rust, c)
 
-                    if path == "/tasks/not-a-uuid":
-                        assert rust[0] == c[0] == 400 and rust[1] == "text/plain" and c[1] == "application/json"
-                        assert c[2] == {"detail": "invalid UUID"}
-                        category = "known_uuid_error"
-                    else:
-                        assert rust[:2] == c[:2] and shape(rust[2]) == shape(c[2]), (path, rust, c)
-                        if rust != c:
-                            assert normalize(rust[2]) == normalize(c[2]), (path, rust, c)
-                        category = "exact" if rust == c else "timestamp_format"
+                    assert rust[:2] == c[:2] and shape(rust[2]) == shape(c[2]), (path, rust, c)
+                    if rust != c:
+                        assert normalize(rust[2]) == normalize(c[2]), (path, rust, c)
+                    category = "exact" if rust == c else "timestamp_format"
                     counts[category] += 1
                     print("PASS", category, path.replace(task, "{task_id}"), flush=True)
                     return rust[2]
@@ -161,14 +158,37 @@ def main():
                     assert rust[0] == c[0] == 401, (path, rust, c)
                     print("PASS missing-resource auth status", path)
 
-                for path in ("/tasks/not-a-uuid/youtube_meta",
-                             "/tasks/not-a-uuid/youtube_download_progress",
-                             "/render-management/executions/not-a-uuid"):
-                    rust, c = [request(p[2], path) for p in instances]
-                    assert rust[0] == c[0] == 400, (path, rust, c)
-                    assert rust[1] == "text/plain" and c[1] == "application/json"
-                    assert c[2] == {"detail": "invalid UUID"}
-                    print("PASS known invalid-UUID media/detail-format difference", path)
+                # Read-only task UUID extraction follows Rust accepted
+                # canonical, simple, braced and URN spellings. The error
+                # response is the exact Axum text, with authorization first.
+                for suffix, status in (("", 200), ("/youtube_meta", 404), ("/youtube_download_progress", 200)):
+                    canonical = compare(base + suffix, expected=status, exact_required=True)
+                    for spelling in (task.upper(), task.replace("-", ""), "%7B" + task + "%7D",
+                                     "URN:UUID:" + task.upper()):
+                        assert compare("/tasks/" + spelling + suffix, expected=status, exact_required=True) == canonical
+                    for malformed in ("not-a-uuid", "bad", "0"*31, "0"*33, "0"*36,
+                                      "00000000-0000-0000-0000-00000000009g",
+                                      "00000000-0000-0000-0000-00000000009",
+                                      "00000000-0000-0000-00000000-00000099",
+                                      "00000000-0000-0000-000000000000",
+                                      "%7B00000000-0000-0000-0000-00000000009g%7D",
+                                      "urn:uuid:00000000-0000-0000-0000-00000000009",
+                                      "0"*50+"g", "bad%E4%B8%AD", "%6eot-a-uuid"):
+                        path = "/tasks/" + malformed + suffix
+                        rust, c = [request(p[2],path,raw_response=True) for p in instances]
+                        assert rust == c, (path,rust,c)
+                        assert rust[:2] == (400,"text/plain; charset=utf-8")
+                        assert rust[2].startswith(b"Invalid URL: Cannot parse `id`")
+                        counts["exact"] += 1
+                        print("PASS exact raw UUID error",path,flush=True)
+                    path = "/tasks/not-a-uuid" + suffix
+                    rust,c = [request(p[2],path,False) for p in instances]
+                    assert rust == c == (401,"application/json",{"detail":"not authorized"})
+                path = "/render-management/executions/not-a-uuid"
+                rust, c = [request(p[2], path) for p in instances]
+                assert rust[0] == c[0] == 400 and rust[1] == "text/plain" and c[1] == "application/json"
+                assert c[2] == {"detail":"invalid UUID"}
+                print("PASS known render UUID media/detail-format difference",path)
 
                 # Nonempty real rows exercise actual implementation, not simply
                 # an empty response from a handler.

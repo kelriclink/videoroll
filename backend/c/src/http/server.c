@@ -52,6 +52,7 @@
 #include <sys/types.h>
 #include <errno.h>
 #include <unistd.h>
+#include <unicode/utf8.h>
 
 #define VR_HTTP_PATH_CAPACITY 2048U
 #define VR_HTTP_METHOD_CAPACITY 16U
@@ -94,6 +95,11 @@ typedef struct {
 
 static int queue_response(struct lws *wsi, vr_http_session *session,
                           unsigned int status, const char *json_body);
+static int queue_response_with_type(struct lws *wsi, vr_http_session *session,
+                                    unsigned int status, const char *body,
+                                    const char *content_type,
+                                    const char *set_cookie, const char *retry_after);
+
 static int queue_render_management_detail(struct lws *wsi,
                                           vr_http_session *session,
                                           unsigned int status,
@@ -417,6 +423,118 @@ static bool task_asset_ids_from_path(const char *path, const char *tail,
     return valid_uuid_text(asset_id);
 }
 
+/* Only the read-only task detail/metadata/progress routes use this
+ * extractor. Match uuid 1.29.3's lexical formats and Axum 0.8.9 Path
+ * diagnostic precedence without changing write or worker route validation. */
+static bool read_task_uuid(const char *value, size_t length, char output[37],
+                           char reason[128]) {
+    const char *inner = value;
+    size_t width = length;
+    size_t error_offset = 0U;
+    bool formatted = length == 36U;
+    bool wrapped = false;
+    if (length != 36U && length >= 2U && value[0] == '{' && value[length-1U] == '}') {
+        inner = value+1U;
+        width = length-2U;
+        error_offset = length == 38U ? 0U : 1U;
+        formatted = true;
+        wrapped = true;
+    } else if (length != 36U && length >= 9U && strncasecmp(value,"urn:uuid:",9U)==0) {
+        inner = value+9U;
+        width = length-9U;
+        error_offset = length == 45U ? 0U : 9U;
+        formatted = true;
+        wrapped = true;
+    }
+    size_t groups[5] = {0}, group = 0U, digit_count = 0U;
+    char digits[32];
+    int32_t i = 0;
+    /* Reject invalid UTF8 before character diagnostics as Axum does. */
+    while (i < (int32_t)length) {
+        UChar32 cp;
+        U8_NEXT((const uint8_t*)value,i,(int32_t)length,cp);
+        if (cp < 0) {
+            (void)snprintf(reason,128U,"non-UTF8 input");
+            return false;
+        }
+    }
+    if (length == 0U || length > 45U) {
+        (void)snprintf(reason,128U,"invalid length: found %zu",length);
+        return false;
+    }
+    i = 0;
+    while (i < (int32_t)width) {
+        int32_t start = i;
+        UChar32 cp;
+        U8_NEXT((const uint8_t*)inner,i,(int32_t)width,cp);
+        if ((cp >= '0' && cp <= '9') || (cp >= 'a' && cp <= 'f') ||
+            (cp >= 'A' && cp <= 'F')) {
+            if (group < 5U) ++groups[group];
+            if (digit_count < sizeof(digits))
+                digits[digit_count] = (char)(cp >= 'A' && cp <= 'F' ? cp + ('a'-'A') : cp);
+            ++digit_count;
+        } else if (cp == '-') {
+            formatted = true;
+            ++group;
+        } else {
+            (void)snprintf(reason,128U,"invalid character: found `%.*s` at %zu",
+                           (int)(i-start),inner+start,(size_t)start+error_offset);
+            return false;
+        }
+    }
+    if (!formatted) {
+        if (width != 32U || digit_count != 32U) {
+            (void)snprintf(reason,128U,"invalid length: found %zu",length);
+            return false;
+        }
+    } else {
+        static const size_t sizes[] = {8U,4U,4U,4U,12U};
+        if (group != 4U) {
+            (void)snprintf(reason,128U,"invalid group count: expected 5, found %zu",group+1U);
+            return false;
+        }
+        for (size_t g=0U;g<5U;++g) {
+            if (groups[g] != sizes[g]) {
+                (void)snprintf(reason,128U,"invalid group length in group %zu: expected %zu, found %zu",
+                               g,sizes[g],groups[g]);
+                return false;
+            }
+        }
+        if (width != 36U || digit_count != 32U ||
+            (wrapped && length != 38U && length != 45U)) {
+            (void)snprintf(reason,128U,"invalid group length in group 4: expected 12, found %zu",groups[4]);
+            return false;
+        }
+    }
+    size_t pos=0U;
+    for (size_t n=0U;n<36U;++n)
+        output[n]=(n==8U||n==13U||n==18U||n==23U)?'-':digits[pos++];
+    output[36]='\0';
+    return true;
+}
+
+static bool read_task_uuid_from_path(const char *path, const char *suffix,
+                                     char output[37], char message[VR_HTTP_PATH_CAPACITY+256U]) {
+    static const char prefix[]="/tasks/";
+    if (strncmp(path,prefix,sizeof(prefix)-1U)!=0) goto bad_path;
+    const char *value=path+sizeof(prefix)-1U;
+    const char *end=strchr(value,'/');
+    const size_t length=end?(size_t)(end-value):strlen(value);
+    if ((suffix && (!end || strcmp(end,suffix)!=0)) || (!suffix && end)) goto bad_path;
+    char reason[128];
+    if (read_task_uuid(value,length,output,reason)) return true;
+    if (strcmp(reason,"non-UTF8 input")==0)
+        (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: Invalid UTF-8 in `id`");
+    else
+        (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,
+                       "Invalid URL: Cannot parse `id` with value `%.*s`: UUID parsing failed: %s",
+                       (int)length,value,reason);
+    return false;
+bad_path:
+    (void)snprintf(message,VR_HTTP_PATH_CAPACITY+256U,"Invalid URL: invalid task path");
+    return false;
+}
+
 static int get_task(struct lws *wsi, vr_http_session *session,
                     const vr_http_context *context, const char *path) {
     char id[37];
@@ -424,9 +542,10 @@ static int get_task(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_task_read_status result;
 
-    if (!task_uuid_from_path(path, NULL, id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, NULL, id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     result = vr_task_get_json(context->database, context->config->storage_root,
                               id, &payload, &error);
@@ -542,9 +661,10 @@ static int get_task_youtube_metadata(struct lws *wsi, vr_http_session *session,
     char *response = NULL;
     vr_error error;
     vr_error_clear(&error);
-    if (!task_uuid_from_path(path, "/youtube_meta", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, "/youtube_meta", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     int status = vr_task_youtube_metadata(context->database,
         context->config->storage_root, task_id, &response, &error);
@@ -587,9 +707,10 @@ static int get_task_youtube_download_progress(struct lws *wsi,
     char *response = NULL;
     vr_error error;
     vr_error_clear(&error);
-    if (!task_uuid_from_path(path, "/youtube_download_progress", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_task_uuid_from_path(path, "/youtube_download_progress", task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     int status = vr_task_youtube_download_progress(context->database,
         context->config->storage_root, task_id, &response, &error);
