@@ -3,6 +3,7 @@
 import argparse,json,hashlib,pathlib,os,subprocess,tempfile,time
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
+from datetime import datetime,timedelta
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
 import source_recovery_differential as f
@@ -62,7 +63,29 @@ def validate(s):
         assert op["runtime_engine"]=="rust-sau-publish" and op["status"]=="pending" and op["request_json"]=={"job_id":job["id"]}
         assert all(row.get("lease_owner") is None and row.get("lease_until") is None for row in (job,event,op))
         assert event["attempt_count"]==op["attempt_count"]==0
+        assert abs((datetime.fromisoformat(op["bili_sync_reference_deadline"])-datetime.fromisoformat(op["created_at"])-timedelta(days=7)).total_seconds())<1
     assert len(s["refs"])==1 and s["refs"][0]["owner_type"]=="task"
+
+def normalize(s):
+    t=s["task"]["id"];mapping={t:"TASK",s["batches"][0]["id"]:"BATCH",fp(body(t)):"REQUEST_FP"}
+    for j in s["jobs"]:
+        platform=j["platform"];mapping[j["id"]]=platform+"-JOB"
+        for e in s["events"]:
+            if e["aggregate_id"]==j["id"]:mapping[e["id"]]=platform+"-EVENT"
+        for o in s["ops"]:
+            if o["operation_key"]==j["operation_key"]:mapping[o["id"]]=platform+"-OP"
+    mapping[s["assets"][0]["id"]]="ASSET"
+    def norm(x,key=""):
+        if isinstance(x,str):
+            if key.endswith("_at") or key.endswith("_until") or key=="bili_sync_reference_deadline":return "<timestamp>"
+            for a,b in mapping.items():x=x.replace(a,b)
+            return x
+        if isinstance(x,dict):return {k:norm(v,k) for k,v in x.items()}
+        if isinstance(x,list):return [norm(v,key) for v in x]
+        return x
+    out=norm(s)
+    for k in ("jobs","events","ops"):out[k].sort(key=lambda v:v["id"])
+    return out
 
 def trace_check(path,probe):
     lines=path.read_text(errors="replace").splitlines()
@@ -100,6 +123,68 @@ printf '%s\n' '{"format":{"duration":"1.0"},"streams":[{"codec_type":"video"}]}'
             after=state(t);validate(after);assert after["assets"]==before["assets"] and after["refs"]==before["refs"] and after["storage"]==before["storage"]
             assert c_call(t)==x and state(t)==after
             print("PASS original positive two-SAU native mixed fixture / C existing receipt replay; no credentials/model/worker",flush=True)
+            if not a.baseline:
+                env=dict(f.env_for(root,db),VR_SAU_FIXTURE_DATABASE_URL=db,VR_SAU_FIXTURE_ROOT=str(root),VR_SAU_FIXTURE_MARKER=marker)
+                def driver_call(task,trace=False):
+                    argv=[str(DRIVER),task]
+                    if trace:argv=["strace","-f","-qq","-s","256","-e","trace=execve,execveat,connect","-o",str(root/"c.trace"),*argv]
+                    p=subprocess.run(argv,env=env,capture_output=True,text=True,check=True,timeout=15)
+                    v=json.loads(p.stdout)
+                    if v["status"]==500:print("C fixture diagnostic:",p.stderr,flush=True)
+                    return v["status"],v["body"]
+                tc=seed(root);prior=state(tc);assert c_call(tc)[0]==501 and prior==state(tc)
+                y=driver_call(tc,trace=True);assert y[0]==200,y
+                sc=state(tc);validate(sc)
+                aa,bb=normalize(sc),normalize(after)
+                assert aa==bb,[k for k in aa if aa[k]!=bb[k]]
+                assert sc["assets"]==prior["assets"] and sc["refs"]==prior["refs"] and sc["storage"]==prior["storage"]
+                assert driver_call(tc)==rust_call(tc)==c_call(tc)==y and sc==state(tc)
+                # Actual C driver subprocess performs no worker/ffprobe/model process.
+                lines=(root/"c.trace").read_text(errors="replace").splitlines()
+                execs=[l for l in lines if "execve(" in l or "execveat(" in l]
+                assert len(execs)==1 and str(DRIVER) in execs[0],execs
+                conns=[l for l in lines if "connect(" in l]
+                assert conns and all(("AF_UNIX" in l and ".s.PGSQL.5432" in l) or ("AF_UNIX" in l and 'sun_path="/var/run/nscd/socket"' in l and "= -1 ENOENT" in l) for l in conns),conns
+                print("PASS exact normalized C-first vs original task/batch/jobs/inboxes/outboxes/asset/ref/lease state",flush=True)
+                tc=seed(root)
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    rows=list(pool.map(lambda i:(rust_call if i%2 else driver_call)(tc),range(6)))
+                assert all(row==rows[0] and row[0]==200 for row in rows),rows
+                sc=state(tc);validate(sc)
+                assert driver_call(tc)==rust_call(tc)==rows[0] and state(tc)==sc
+                print("PASS 6 mixed concurrent same receipt",flush=True)
+                def refused(t,expected=409):
+                    before=state(t);x=rust_call(t);y=driver_call(t);assert x==y and x[0]==expected,(x,y)
+                    assert state(t)==before
+                refused(seed(root,license="unknown"));refused(seed(root,status="canceled"))
+                refused(seed(root,live=False),404)
+                tc=seed(root);f.sql(f"INSERT INTO publish_jobs(id,task_id,platform,state) VALUES('{uuid4()}','{tc}','kuaishou','failed')");refused(tc)
+                tc=seed(root);f.sql(f"INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage) VALUES('{uuid4()}','{tc}',1,'running','render')");refused(tc)
+                # Second target invalid after first inserts; transaction must roll back both.
+                tc=seed(root);f.sql(f"UPDATE accounts SET check_state='unchecked' WHERE id='{B}'")
+                try:refused(tc)
+                finally:f.sql(f"UPDATE accounts SET check_state='valid' WHERE id='{B}'")
+                tc=seed(root);login=str(uuid4())
+                f.sql(f"INSERT INTO operation_inbox(id,operation_key,runtime_engine,status,request_json) VALUES('{login}','fixture-login:{login}','rust-sau-login','pending',{js({'platform':'kuaishou','account_name':'fixture-kuaishou'})})")
+                try:refused(tc)
+                finally:f.sql(f"DELETE FROM operation_inbox WHERE id='{login}'")
+                for deferred in (False,True):
+                    tc=seed(root);f.sql("""CREATE FUNCTION sau_fixture_fault() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+                    IF EXISTS(SELECT 1 FROM publish_jobs WHERE id::text=NEW.aggregate_id AND platform='kuaishou') THEN RAISE EXCEPTION 'fixture second target rollback'; END IF;
+                    RETURN NEW; END$$""")
+                    clause="CONSTRAINT TRIGGER sau_fixture_fault AFTER INSERT ON outbox_events DEFERRABLE INITIALLY DEFERRED" if deferred else "TRIGGER sau_fixture_fault BEFORE INSERT ON outbox_events"
+                    f.sql("CREATE "+clause+" FOR EACH ROW EXECUTE FUNCTION sau_fixture_fault()")
+                    try:refused(tc,500)
+                    finally:f.sql("DROP TRIGGER sau_fixture_fault ON outbox_events;DROP FUNCTION sau_fixture_fault()")
+                    assert driver_call(tc)[0]==200;validate(state(tc))
+                # Never invoke Rust on missing review: original would attempt
+                # model configuration. Synthetic C fixture denies untouched.
+                tc=seed(root,review=False);before=state(tc)
+                assert driver_call(tc)[0]==501 and before==state(tc)
+                tc=seed(root,video=False);before=state(tc)
+                assert driver_call(tc)[0]==501 and before==state(tc)
+                print("PASS ownership/license/occupancy/active workflow/account/login/refusal + immediate/deferred rollback/recovery + fixture proof holds",flush=True)
+
         finally:
             if c:f.stop(c)
             if rust:stop_trace(rust);trace_check(rust[3],probe)
