@@ -1483,6 +1483,39 @@ static bool download_attempt_build_args(
            source_args_add_cstr(arguments, url, error);
 }
 
+/* Observe the exact direct child without reaping its group leader.
+ * WNOWAIT retains its PID through pipe drain, so kill(-pid) cannot target
+ * a process group whose numeric ID was freed and reused. This supervisor
+ * is the sole waiter for this successful posix_spawn process. */
+static int download_attempt_observe_child(pid_t child,siginfo_t *info) {
+    if (child<=1) return EINVAL; /* never permit group signal -1 */
+    int waited;
+    do {
+        memset(info,0,sizeof(*info));
+        waited=waitid(P_PID,(id_t)child,info,WEXITED|WNOHANG|WNOWAIT);
+    } while (waited<0 && errno==EINTR);
+    if (waited<0) return errno;
+    return info->si_pid==0 || info->si_pid==child?0:ECHILD;
+}
+
+static int download_attempt_reap_child(pid_t child,bool terminate,int *status) {
+    siginfo_t info;
+    int cause=download_attempt_observe_child(child,&info);
+    if (cause!=0) return cause; /* Not proven ours: never send signals. */
+    if (terminate) {
+        /* On cancellation/cutoff the retained direct child owns this
+         * process group. Signal before the one destructive waitpid. */
+        int group_result=kill(-child,SIGKILL);
+        if (info.si_pid==0 && kill(child,SIGKILL)!=0 && errno!=ESRCH && group_result!=0)
+            return errno;
+    } else if (info.si_pid==0) {
+        return EBUSY;
+    }
+    pid_t reaped;
+    do reaped=waitpid(child,status,0); while (reaped<0 && errno==EINTR);
+    return reaped==child?0:reaped<0?errno:ECHILD;
+}
+
 static bool youtube_download_attempt_internal(
     vr_db_pool *database, const vr_config *config,
     const vr_download_job_lease *lease, const char *url,
@@ -1492,7 +1525,8 @@ static bool youtube_download_attempt_internal(
     int stderr_pipe[2] = {-1, -1};
     pid_t child = -1;
     int child_status = 0;
-    bool child_done = false;
+    bool child_done = false; /* exit observed, leader not reaped */
+    bool drain_timed_out = false;
     bool stdout_open = false;
     bool stderr_open = false;
     bool actions_ready = false;
@@ -1629,7 +1663,7 @@ static bool youtube_download_attempt_internal(
         int poll_timeout=stdout_open && pending_start<pending_end?0:500;
         if (child_done) {
             double remaining=(drain_deadline-monotonic_seconds())*1000.0;
-            if (remaining<=0.0) break;
+            if (remaining<=0.0) {drain_timed_out=true;break;}
             if (remaining<(double)poll_timeout) poll_timeout=(int)ceil(remaining);
         }
         int poll_status = poll(descriptors, descriptor_count, poll_timeout);
@@ -1779,28 +1813,32 @@ static bool youtube_download_attempt_internal(
             }
         }
         if (!child_done) {
-            pid_t waited = waitpid(child, &child_status, WNOHANG);
-            if (waited == child) {
-                child_done = true;
-                drain_deadline = monotonic_seconds() + 2.0;
+            siginfo_t info;
+            int cause=download_attempt_observe_child(child,&info);
+            if (cause!=0) {
+                vr_error_set_io(error,VR_ERROR_UNAVAILABLE,cause,"unable to wait for yt-dlp");
+                if (cause==ECHILD) child=-1; /* ownership no longer verified */
+                force_stop=true;
+                break;
+            }
+            if (info.si_pid==child) {
+                child_done=true;
+                drain_deadline=monotonic_seconds()+2.0;
+                const bool child_success=info.si_code==CLD_EXITED && info.si_status==0;
                 /* Rust drains only diagnostics once known failed; already
                  * received live progress is retained. */
-                if ((!WIFEXITED(child_status) || WEXITSTATUS(child_status)!=0) && stdout_open) {
+                if (!child_success && stdout_open) {
                     stdout_open=false;
                     close(stdout_pipe[0]);stdout_pipe[0]=-1;
                     line_length=0U;pending_start=pending_end=0U;
-                } else if (WIFEXITED(child_status) && WEXITSTATUS(child_status)==0 && stderr_open) {
+                } else if (child_success && stderr_open) {
                     /* Successful original waits drain progress only. */
                     stderr_open=false;
                     close(stderr_pipe[0]);stderr_pipe[0]=-1;
                 }
             }
-            else if (waited < 0 && errno != EINTR) {
-                vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to wait for yt-dlp");
-                force_stop = true;
-                break;
-            }
         } else if (monotonic_seconds() >= drain_deadline) {
+            drain_timed_out=stdout_open || stderr_open;
             if (stdout_open) {
                 stdout_open = false;
                 close(stdout_pipe[0]);
@@ -1813,15 +1851,20 @@ static bool youtube_download_attempt_internal(
             }
         }
     }
-    if (force_stop) {
-        if (child > 0) {
-            (void)kill(-child, SIGKILL);
-            if (!child_done) {
-                (void)kill(child, SIGKILL);
-                while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
-                child_done = true;
-            }
+    if (child>0) {
+        /* Cutoff cleanup is deliberately stronger than Rust's pipe drop:
+         * stop descendants holding a pipe using the still-owned group,
+         * without changing the already-exited leader's status. */
+        int cause=download_attempt_reap_child(child,force_stop||drain_timed_out,&child_status);
+        child=-1; /* never signal a numeric PID after attempting final reap */
+        if (cause!=0) {
+            if (!force_stop || *failure==VR_DOWNLOAD_FAILURE_STALLED)
+                vr_error_set_io(error,VR_ERROR_UNAVAILABLE,cause,"unable to wait for yt-dlp");
+            *failure=VR_DOWNLOAD_FAILURE_NONE;
+            force_stop=true;
         }
+    }
+    if (force_stop) {
         /* Stalled transfers are classified attempt failures, not supervisor
          * errors; the original backend policy retries them with partials. */
         succeeded = *failure == VR_DOWNLOAD_FAILURE_STALLED;
@@ -1848,11 +1891,8 @@ static bool youtube_download_attempt_internal(
     }
     succeeded = true;
 done:
-    if (child > 0 && !child_done && force_stop) {
-        (void)kill(-child, SIGKILL);
-        (void)kill(child, SIGKILL);
-        while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
-    }
+    /* All post-spawn paths pass through the exact owned-child reap above.
+     * An early setup failure has no child to signal. */
     if (stdout_pipe[0] >= 0) close(stdout_pipe[0]);
     if (stdout_pipe[1] >= 0) close(stdout_pipe[1]);
     if (stderr_pipe[0] >= 0) close(stderr_pipe[0]);
