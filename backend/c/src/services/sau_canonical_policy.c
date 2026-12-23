@@ -1,0 +1,203 @@
+#include "videoroll/sau_canonical_policy.h"
+#include "videoroll/crypto.h"
+#include "yyjson.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define INPUT_LIMIT (1024U*1024U)
+#define OUTPUT_LIMIT (2U*1024U*1024U)
+#define PARSER_LIMIT (16U*1024U*1024U)
+typedef struct {unsigned char *data;size_t size;} output;
+typedef struct {const char *key;size_t length,index;yyjson_val *value;} entry;
+
+static bool safe_depth(const unsigned char *raw,size_t n){
+    size_t depth=0;bool quote=false,escape=false;
+    for(size_t i=0;i<n;++i){
+        unsigned char c=raw[i];
+        if(quote){
+            if(escape)escape=false;
+            else if(c=='\\')escape=true;
+            else if(c=='"')quote=false;
+        }else if(c=='"')quote=true;
+        else if(c=='{'||c=='['){if(++depth>=128U)return false;}
+        else if(c=='}'||c==']'){if(!depth)return false;--depth;}
+    }
+    return !quote&&!depth;
+}
+static bool integer_subset(const char *s,size_t n){
+    bool negative=n&&s[0]=='-';
+    size_t i=negative?1U:0U;
+    if(i==n||(negative&&n==2U&&s[1]=='0'))return false; /* Rust -0 is -0.0 */
+    uint64_t value=0,limit=negative?UINT64_C(9223372036854775808):UINT64_MAX;
+    for(;i<n;++i){
+        unsigned char c=(unsigned char)s[i];
+        if(c<'0'||c>'9')return false;
+        uint64_t digit=(uint64_t)(c-'0');
+        if(value>(limit-digit)/10U)return false;
+        value=value*10U+digit;
+    }
+    return true;
+}
+/* Inspect every original value including superseded duplicate members.
+ * Rust parses them before replacement. No ambiguous numeric input is
+ * accepted merely because a later duplicate overwrites it. */
+static bool all_numbers_supported(yyjson_val *v){
+    if(yyjson_is_raw(v))return integer_subset(yyjson_get_raw(v),yyjson_get_len(v));
+    if(yyjson_is_arr(v)){
+        yyjson_arr_iter it=yyjson_arr_iter_with(v);yyjson_val *child;
+        while((child=yyjson_arr_iter_next(&it))!=NULL)if(!all_numbers_supported(child))return false;
+    }else if(yyjson_is_obj(v)){
+        yyjson_obj_iter it=yyjson_obj_iter_with(v);yyjson_val *key;
+        while((key=yyjson_obj_iter_next(&it))!=NULL)
+            if(!all_numbers_supported(yyjson_obj_iter_get_val(key)))return false;
+    }
+    return true;
+}
+static bool append(output *out,const char *s,size_t n){
+    if(n>OUTPUT_LIMIT-out->size)return false;
+    memcpy(out->data+out->size,s,n);out->size+=n;return true;
+}
+static bool literal(output *out,const char *s){return append(out,s,strlen(s));}
+static bool string(output *out,const char *s,size_t n){
+    static const char hex[]="0123456789abcdef";
+    if(!literal(out,"\""))return false;
+    for(size_t i=0;i<n;++i){
+        unsigned char c=(unsigned char)s[i];
+        const char *esc=NULL;
+        switch(c){
+        case '"':esc="\\\"";break;case '\\':esc="\\\\";break;
+        case '\b':esc="\\b";break;case '\t':esc="\\t";break;
+        case '\n':esc="\\n";break;case '\f':esc="\\f";break;case '\r':esc="\\r";break;
+        default:break;
+        }
+        if(esc){if(!literal(out,esc))return false;}
+        else if(c<0x20U){
+            char seq[6]={'\\','u','0','0',hex[c>>4U],hex[c&15U]};
+            if(!append(out,seq,sizeof(seq)))return false;
+        }else if(!append(out,s+i,1U))return false;
+    }
+    return literal(out,"\"");
+}
+static int key_compare(const entry *a,const entry *b){
+    size_t n=a->length<b->length?a->length:b->length;
+    int cmp=memcmp(a->key,b->key,n);
+    if(cmp)return cmp;
+    return a->length<b->length?-1:a->length>b->length?1:0;
+}
+static int entry_compare(const void *ap,const void *bp){
+    const entry *a=ap,*b=bp;int cmp=key_compare(a,b);
+    if(cmp)return cmp;
+    return a->index<b->index?-1:a->index>b->index?1:0;
+}
+static bool encode(output *,yyjson_val *,bool);
+static bool object(output *out,yyjson_val *v,bool root){
+    size_t count=yyjson_obj_size(v);
+    /* <= input bytes, and every entry requires multiple input bytes. */
+    if(count>INPUT_LIMIT/3U)return false;
+    size_t bytes=(count+1U)*sizeof(entry);
+    entry *entries=malloc(bytes);
+    if(!entries)return false;
+    yyjson_obj_iter it=yyjson_obj_iter_with(v);yyjson_val *key;size_t i=0;
+    bool origins=false;
+    while((key=yyjson_obj_iter_next(&it))!=NULL){
+        const char *s=yyjson_get_str(key);size_t n=yyjson_get_len(key);
+        if(n==7U&&!memcmp(s,"origins",7U))origins=true;
+        entries[i]=(entry){s,n,i,yyjson_obj_iter_get_val(key)};++i;
+    }
+    if(root&&!origins){entries[i]=(entry){"origins",7U,i,NULL};++i;}
+    qsort(entries,i,sizeof(*entries),entry_compare);
+    bool okay=literal(out,"{"),first=true;
+    for(size_t j=0;okay&&j<i;){
+        size_t last=j;
+        while(last+1U<i&&!key_compare(&entries[j],&entries[last+1U]))++last;
+        const entry *e=&entries[last];
+        okay=(first||literal(out,","))&&string(out,e->key,e->length)&&literal(out,":")&&
+             (e->value?encode(out,e->value,false):literal(out,"[]"));
+        first=false;j=last+1U;
+    }
+    if(okay)okay=literal(out,"}");
+    vr_crypto_clear(entries,bytes);free(entries);
+    return okay;
+}
+static bool encode(output *out,yyjson_val *v,bool root){
+    if(yyjson_is_raw(v))return append(out,yyjson_get_raw(v),yyjson_get_len(v));
+    if(yyjson_is_str(v))return string(out,yyjson_get_str(v),yyjson_get_len(v));
+    if(yyjson_is_null(v))return literal(out,"null");
+    if(yyjson_is_bool(v))return literal(out,yyjson_get_bool(v)?"true":"false");
+    if(yyjson_is_obj(v))return object(out,v,root);
+    if(yyjson_is_arr(v)){
+        yyjson_arr_iter it=yyjson_arr_iter_with(v);yyjson_val *child;bool first=true;
+        if(!literal(out,"["))return false;
+        while((child=yyjson_arr_iter_next(&it))!=NULL){
+            if((!first&&!literal(out,","))||!encode(out,child,false))return false;
+            first=false;
+        }
+        return literal(out,"]");
+    }
+    return false;
+}
+static bool root_shape(yyjson_val *root){
+    if(!yyjson_is_obj(root))return false;
+    yyjson_obj_iter it=yyjson_obj_iter_with(root);yyjson_val *key,*cookies=NULL,*origins=NULL;
+    while((key=yyjson_obj_iter_next(&it))!=NULL){
+        const char *s=yyjson_get_str(key);size_t n=yyjson_get_len(key);
+        if(n==7U&&!memcmp(s,"cookies",7U))cookies=yyjson_obj_iter_get_val(key);
+        else if(n==7U&&!memcmp(s,"origins",7U))origins=yyjson_obj_iter_get_val(key);
+    }
+    return yyjson_is_arr(cookies)&&(!origins||yyjson_is_arr(origins));
+}
+static void clear_output(output *out){
+    if(out->data){vr_crypto_clear(out->data,OUTPUT_LIMIT);free(out->data);}
+    *out=(output){0};
+}
+static vr_sau_canonical_result canonical(const unsigned char *raw,size_t n,output *out){
+    *out=(output){0};
+    if(!raw||!n||n>INPUT_LIMIT||!safe_depth(raw,n))return VR_SAU_CANONICAL_REJECTED;
+    const yyjson_read_flag flags=YYJSON_READ_NUMBER_AS_RAW;
+    size_t pool_size=yyjson_read_max_memory_usage(n,flags);
+    if(!pool_size||pool_size>PARSER_LIMIT)return VR_SAU_CANONICAL_RESOURCE_LIMIT;
+    void *pool=malloc(pool_size);
+    if(!pool)return VR_SAU_CANONICAL_RESOURCE_LIMIT;
+    yyjson_alc alc;yyjson_doc *doc=NULL;vr_sau_canonical_result result=VR_SAU_CANONICAL_REJECTED;
+    if(!yyjson_alc_pool_init(&alc,pool,pool_size)){result=VR_SAU_CANONICAL_RESOURCE_LIMIT;goto done;}
+    yyjson_read_err error;
+    doc=yyjson_read_opts((char *)(void *)raw,n,flags,&alc,&error);
+    if(!doc){
+        if(error.code==YYJSON_READ_ERROR_MEMORY_ALLOCATION)result=VR_SAU_CANONICAL_RESOURCE_LIMIT;
+        goto done;
+    }
+    yyjson_val *root=yyjson_doc_get_root(doc);
+    if(!all_numbers_supported(root)){result=VR_SAU_CANONICAL_UNSUPPORTED_NUMBER;goto done;}
+    if(!root_shape(root))goto done;
+    out->data=malloc(OUTPUT_LIMIT);
+    if(!out->data){result=VR_SAU_CANONICAL_RESOURCE_LIMIT;goto done;}
+    if(!encode(out,root,true)){result=VR_SAU_CANONICAL_RESOURCE_LIMIT;goto done;}
+    result=VR_SAU_CANONICAL_OK;
+done:
+    yyjson_doc_free(doc);
+    vr_crypto_clear(pool,pool_size);free(pool);
+    if(result!=VR_SAU_CANONICAL_OK)clear_output(out);
+    return result;
+}
+vr_sau_canonical_result vr_sau_canonical_compare(const unsigned char *left,size_t left_len,
+    const unsigned char *right,size_t right_len,bool *equal){
+    if(!equal)return VR_SAU_CANONICAL_REJECTED;
+    *equal=false;
+    output a={0},b={0};
+    vr_sau_canonical_result result=canonical(left,left_len,&a);
+    if(result==VR_SAU_CANONICAL_OK)result=canonical(right,right_len,&b);
+    if(result==VR_SAU_CANONICAL_OK)*equal=a.size==b.size&&vr_crypto_constant_time_equal(a.data,b.data,a.size);
+    clear_output(&a);clear_output(&b);return result;
+}
+vr_sau_canonical_result vr_sau_canonical_test_digest(const unsigned char *raw,size_t length,
+    unsigned char digest[32],size_t *canonical_length){
+    if(!digest||!canonical_length)return VR_SAU_CANONICAL_REJECTED;
+    vr_crypto_clear(digest,32U);*canonical_length=0;
+    output out={0};vr_sau_canonical_result result=canonical(raw,length,&out);
+    if(result==VR_SAU_CANONICAL_OK){
+        if(vr_crypto_sha256(out.data,out.size,digest))*canonical_length=out.size;
+        else {vr_crypto_clear(digest,32U);result=VR_SAU_CANONICAL_RESOURCE_LIMIT;}
+    }
+    clear_output(&out);return result;
+}

@@ -85,3 +85,52 @@ runtime-enabled gate and all worker duties are still required before
 activation. In particular this helper does not authorize reading any
 real credential payload; the test-only parser does not promise secure
 zeroization of parser allocations.
+
+
+## Dormant canonical equality subset (not an import implementation)
+
+Original import uses `format!("dbplain:v1:{}", canonical(...))` and, while
+account row locked, compares the full stored string only for active queued
+account plus a pending operation. Equal bytes alone never authorize reuse
+or mutation. Rust serde_json Value serializes nested objects in UTF-8 key
+order, last decoded duplicate wins, arrays retain order, absent root
+origins becomes [], and strings use exact compact escapes. Verified
+`serde_json` 1.0.154 (zmij floating formatter). The new C test-only canonical
+helper emits into a fixed 2 MiB scratch buffer, parses at most 1 MiB with
+a bounded yyjson pool (max16 MiB), rejects 128 open containers, sorts
+decoded key bytes with original index tie-break, serializes only the
+last occurrence, inserts missing root origins, and preserves arrays and
+Unicode/compact control escapes. It inspects all raw numeric lexemes,
+including overwritten duplicate values. Exact integer subset is
+[-2^63,2^64-1] excluding -0. Fraction, exponent, overflow integer and -0
+are explicitly UNSUPPORTED, never a digest/equality result. Rust -0
+serializes as -0.0 and out-of-integer-range numbers can be rounded to
+float; do not silently use yyjson/Ryu syntax as a substitute for pinned
+serde_json parsing and zmij output. Floating cookie expiry is common, so
+this conservative subset **cannot activate import or dedupe**.
+
+C compares the full two canonical byte buffers (constant-time comparison
+when lengths match), not hashes. The fingerprint function exists solely
+for the synthetic differential test. Parser pool, sorted-entry arrays,
+canonical buffers and test stdin allocations are explicitly cleared before
+free; no credential/key/normalized bytes are printed by C; no actual
+account data used. Rust oracle receives synthetic bytes only, its
+canonical output is captured privately in the test process and hashed
+there, not logged. No promise of process-wide zeroization or OS paging
+control; the future production credential workflow requires separate
+memory/lifetime review. Caller-owned input clearing remains the caller's
+responsibility. Output and memory bounds are fail-closed. No actual DB
+reads, comparisons, credential decryption, multipart, filesystem state,
+browser or external service.
+
+`sau_canonical_policy_differential.py` compared 121 exact supported
+synthetic digest/length vectors against the original canonical function;
+13 unsupported numeric cases fail closed (including overwritten duplicates),
+15 rejected, 6 exact canonical equality decisions. Large 1MiB/dense
+arrays/many duplicates, nested ordering, UTF-8/escapes, integer extrema,
+default origins and deterministic randomized trees were included.
+Standalone C build and ASan/UBSan/leak tests verify this test-only target.
+Required next before import: exact numeric parser/formatter parity including
+f64 boundaries, canonical output authorization and lifetime, multipart and
+account ownership/transaction gates, actual synthetic runtime acceptance and
+raw admission blocker. Route statuses and runtime flags unchanged.

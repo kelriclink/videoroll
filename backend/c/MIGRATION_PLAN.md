@@ -117,6 +117,9 @@
 - `model_provider_core_differential.py` 实验使用隔离 PG18 实际 Rust orchestrator 和 standalone Subtitle HMAC 两入口，每入口 22 类请求，C harness 与 Rust 本机 mock 的 URL/path/query、Authorization 有无与 synthetic token 匹配（不输出密钥）、最终 JSON model/options、错误 precedence/状态完全匹配；另测继承/显式选择及 catalog cap。无真实模型请求，无 C HTTP 入口、无用量写入、无生产访问。
 - 路由清单无变化；只完成纯 resolver 核心。后续统一 DB snapshot、draft/category prompt/options 使用、异步 HTTP 及 cancellation、无 redirect、用量/Pricing、SSE 和异常 URL 差分后才启用相应 C HTTP。不能将该核心冒充完整推理工作流。
 ### 本次迁移记录：YouDub/MOSS 原生运行状态（两个 GET 部分迁移）
+### Native SAU test-only canonical subset/equality
+- 复读原 `sau_check_native_v1.rs::canonical/import_account` 的完整 queued+active+pending+exact credential bytes 去重边界。本批只 synthetic canonical 子集：嵌套排序/duplicate-last/默认 origins/compact escapes/整数，严格拒绝所有浮点、指数、-0、溢出整数（不得错误去重）。固定 1MiB 输入、16MiB parser pool、2MiB output cap、清理 scratch allocations；C 比较完整 canonical bytes，hash 仅测试，不回传原内容。121 supported digest/length 原 Rust oracle 精确、13 fail-closed 数字、15 错误、6 equality；完整数值 parity 未完成，尤其 cookie expiry float 常见，不能启用 import。不连接真实 credential/account/DB/外部服务，不增路由；见 SAU_POLICY_PLAN。
+
 ### Native SAU 仅测试的 import JSON shape
 - 复读原 `sau_check_native_v1.rs::canonical/import_account` 和原 `sau_check_native_v1_isolated.py`，新 test-only yyjson shape helper 仅返回决策、不回传 canonical credential string。1MiB raw cap、UTF8 JSON、原递归深度、object/cookies/origins array、duplicate-last/exact decoded key，135 个 synthetic 实际 Rust 提取函数 C 差分通过（显式使用本地现成 serde_json rlib）；ASan/UBSan 和全 C build、route audit 通过。保留 canonical serialization/dedupe、multipart、内存安全清理、credential storage/account transaction、runtime 和 raw admission 待迁移，详见 SAU_POLICY_PLAN。不链接 active server，不增路由，不访问真实账号或凭据。
 
