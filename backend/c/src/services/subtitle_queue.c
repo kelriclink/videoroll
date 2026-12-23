@@ -7,6 +7,27 @@
 #include <stdio.h>
 #include <time.h>
 
+/* Limit queue-owned SQL only, not the shared pool or other services.
+ * SQL timeout bounds DB locks/slow statements, not a broken transport;
+ * the HTTP adapter executes this service off the event loop. */
+static bool queue_query(vr_db_pool *db,const char *sql,int count,const char *const params[],
+                        bool commit,vr_db_result **result,vr_error *e) {
+    vr_db_transaction *tx=NULL;
+    vr_db_result *set=NULL;
+    *result=NULL;
+    if (!vr_db_transaction_begin(db,&tx,e)) return false;
+    if (!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&set,e)) {
+        vr_db_transaction_rollback(tx);return false;
+    }
+    vr_db_result_free(set);
+    if (!vr_db_transaction_query(tx,sql,count,params,result,e)) {
+        vr_db_transaction_rollback(tx);return false;
+    }
+    if (!commit) {vr_db_transaction_rollback(tx);return true;}
+    if (vr_db_transaction_commit(tx,e)) return true;
+    vr_db_result_free(*result);*result=NULL;return false;
+}
+
 /* Capture observed_at before reading PostgreSQL, as the original does.
  * Keep nanoseconds (Chrono's adaptive 0/3/6/9 digits) and pass exact epoch
  * components to SQL so oldest age is measured against the same instant. */
@@ -74,7 +95,7 @@ bool vr_subtitle_broker_snapshot(vr_db_pool *db,char **response,vr_error *e) {
     *response=NULL;
     if (!observed_time(timestamp,seconds,nanos,e)) return false;
     vr_db_result *result=NULL;
-    if (!vr_db_query_params(db,sql,3,(const char *const[]){timestamp,seconds,nanos},&result,e)) return false;
+    if (!queue_query(db,sql,3,(const char *const[]){timestamp,seconds,nanos},false,&result,e)) return false;
     size_t length=0;
     const char *value=vr_db_result_rows(result)?vr_db_result_value(result,0,0,&length):NULL;
     if (value) {
@@ -145,7 +166,7 @@ bool vr_subtitle_queue_settings_snapshot(vr_db_pool *db,uint32_t worker_count,
     vr_db_result *result=NULL;
     vr_json_document *setting=NULL,*out=NULL;
     *response=NULL;
-    if (!vr_db_query_params(db,sql,0,NULL,&result,e)) return false;
+    if (!queue_query(db,sql,0,NULL,false,&result,e)) return false;
     size_t length=0;
     const char *value=vr_db_result_value(result,0,0,&length);
     bool okay=value && vr_json_parse(value,length,QUEUE_JSON_MAX,&setting,e);
@@ -204,10 +225,10 @@ int vr_subtitle_queue_settings_write(vr_db_pool *db,uint32_t worker_count,
     /* Match Rust's single durable UPSERT and preserve version on update.
      * Snapshot is a separate read after commit, so a later concurrent write
      * may be reflected and snapshot failure does not undo the committed value. */
-    if (!vr_db_query_params(db,"INSERT INTO app_settings(key,value_json,version)"
+    if (!queue_query(db,"INSERT INTO app_settings(key,value_json,version)"
         " VALUES('workflow.youtube_download_concurrency',jsonb_build_object('max_concurrent',$1::bigint),1)"
         " ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=now()",
-        1,(const char *const[]){number},&result,e)) return 500;
+        1,(const char *const[]){number},true,&result,e)) return 500;
     vr_db_result_free(result);
     return vr_subtitle_queue_settings_snapshot(db,worker_count,response,e)?200:500;
 }

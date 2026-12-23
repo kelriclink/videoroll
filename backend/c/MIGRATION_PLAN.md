@@ -135,10 +135,15 @@
 
 - 逐项对照 Rust legacy_reliability_v1::retired、router/core_router、鉴权、Path UUID extractor 与前端 api/tasks.ts，旧接口只返回原 410 停用错误，不查询或改变任务/配音/资产/设置。实际隔离 Rust/C 52 个授权/未授权、有效或缺失 UUID、代表性非法 UUID、忽略 body/query 的状态及响应完全一致，读前后数据库快照相同；不代表整个请求提取器已验证。独立审查通过。
 
+### 本次迁移记录：字幕 Broker/下载并发配置 HTTP 非阻塞验收修复
+- 原 Rust broker 与 settings SQL/写后快照语义保持；C 专用 worker 不持有 wsi/session，独立 refs/cancel/done，事件循环 timer 取回响应；每 listener 单 DB lane（standalone pool 2 保留另一个连接），最多一运行一等待，超额 503 明确安全边界。仅原授权路由 dispatch 后复制请求，释放/关闭取消尚未开始的 PUT，已开始写遵循原 committed-before-snapshot；关机停止接单、context 清理后 drain，再释放 DB/state/mutex。使用 POSIX pthread 与现有 libpq 事务原语，无全局 DB/连接配置变更。
+- 只对本模块每 SQL 事务 `SET LOCAL statement_timeout='3000ms'`，读 rollback/write commit，锁竞争失败返回 500；UPSERT commit 与随后独立 snapshot 保持原语义。此限制是 C 额外安全边界（Rust 可等待更长），不能保证 libpq 底层网络黑洞时无条件有界关机；原 DB pool 获取超时仍有效。超额、超时/长等待场景不得标为完整契约 verified。
+- `subtitle_queue_async.py` 在隔离 PG18 真实 ACCESS EXCLUSIVE lock 阻塞 broker 或配置时，C API/standalone 两入口 health <1s、容量 503、3s SQL timeout 后正确回滚/恢复、成功 UPSERT 后 snapshot timeout 已提交不回滚、等待中的断开 PUT 不触发修改、SIGTERM <5s 完成。实际 Rust/C broker 与完整 queue settings 差分均已在最终构建回归（含并发两次更新）。生产仍 Rust，无真实队列操作。
+
 ### 本次迁移记录：字幕队列下载并发设置
 - 编码前核对 Rust `subtitle_queue_v1.rs::{DownloadUpdate,write_enabled,read_concurrency,settings_snapshot,queue_settings_put,router}`、`scheduler.rs::{queue_pause_info,claim_scoped}` 原配置消费与有效租约、`media/dubbing.rs::{parallel_phases_enabled,cpu_extra_slots,echo_selected}` 环境分支、`config.rs::worker_count`、原 app_settings 与 unified pipeline/op ledger、`python_rust_subtitle_render_diff.py`、`realtime.rs` 原 fixture、前端 RenderQueuePage settings/save 与 auth。与 download worker agent 确认不改其 concurrency parser 或 Worker 代码。
 - C typed Json<DownloadUpdate> 正常 field/位置数组，拒绝缺失、重复 decoded field、错误型别，未知 field 忽略；JSON/MIME extractor 优先于原 write gate true|1，再校验 1..16。原独立已提交 UPSERT 替换整项 max_concurrent，初次 version=1、更新保持旧 version，之后只读 snapshot。snapshot 错误不撤销已提交设置；并发 last-writer-wins。C 用同一 SQL snapshot 读取原 legacy/native 租约统计含未来/耗尽、pause_info 去 samples、原环境 slots/cpu extra、实际 C worker count，不调用真实服务或更改 job/pause。Rust 多 SQL snapshot 并发瞬时读取可能不同；C worker_count 非标准 +signed env parsing 与原 worker parser 极端值及 extractor 文本/MIME 仍未全验收。
-- `subtitle_queue_settings_differential.py` 实际隔离 PG18 API/standalone、空/已有行与原 version、typed array/重复/unknown/边界/gate/auth、真实 legacy/native 2 active/8 pending、pause_info 空/数组/异常标量及 committed-on-snapshot-error、模拟环境与双并发 update，无其他 DB 状态变化。**验收阻塞项：当前 broker/settings aggregate 与写入仍同步 libpq 在 LWS reactor；慢 SQL/锁竞争可暂停其他请求。后续必须 off-loop 有界队列与 SQL timeout 通过并发 health 验证，未完成前禁止生产切换。** `inventory_only`。
+- `subtitle_queue_settings_differential.py` 实际隔离 PG18 API/standalone、空/已有行与原 version、typed array/重复/unknown/边界/gate/auth、真实 legacy/native 2 active/8 pending、pause_info 空/数组/异常标量及 committed-on-snapshot-error、模拟环境与双并发 update，无其他 DB 状态变化。原同步 aggregate reactor 阻塞已由下述专用有界线程/SQL timeout 修复；整个契约未 verified，仍不允许生产切换。 `inventory_only`。
 
 ### 本次迁移记录：字幕原生 Broker 队列快照
 - 编码前核对 Rust `subtitle_queue_v1.rs::{broker_snapshot,queue_broker,secs_since,router}`、`scheduler.rs::claim_scoped` stage/owner/generation/lease 前提、`realtime.rs` 原 WS 调用与 PG fixture、原 unified `20261123000022/23` pipeline/operation views、`python_rust_subtitle_render_diff.py` 原待领取/租约测试、前端 RenderQueuePage broker DTO、browser/standalone auth/route。仅原 GET /subtitle/task_queue/broker，未迁移 WebSocket/队列写入、claim 或实际推理。

@@ -82,6 +82,14 @@
 typedef struct vr_http_workdir_job vr_http_workdir_job;
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
+#define VR_QUEUE_INFLIGHT_LIMIT 2U
+
+typedef struct vr_http_queue_job vr_http_queue_job;
+typedef struct {
+    atomic_uint inflight;
+    atomic_bool stopping;
+    pthread_mutex_t db_lane;
+} vr_http_queue_state;
 
 typedef struct vr_http_bili_job vr_http_bili_job;
 typedef struct {atomic_uint inflight;atomic_bool stopping;} vr_http_bili_state;
@@ -111,6 +119,7 @@ typedef struct {
     bool task_upload_request;
     vr_http_workdir_job *workdir_job;
     vr_http_bili_job *bili_job;
+    vr_http_queue_job *queue_job;
 } vr_http_session;
 
 typedef struct {
@@ -120,6 +129,7 @@ typedef struct {
     atomic_uint workdir_inflight;
     vr_http_bili_state *bili_state;
     atomic_uint social_accounts_inflight;
+    vr_http_queue_state *queue_state;
 } vr_http_context;
 
 struct vr_http_workdir_job {
@@ -221,6 +231,58 @@ static void *bili_job_run(void *argument){
     return NULL;
 }
 
+/* One running queue DB operation per listener (standalone pool has only two
+ * connections), one waiting job. Worker owns request copy and no wsi/session.
+ * Session teardown marks cancelled; queued writes recheck before mutation. */
+struct vr_http_queue_job {
+    atomic_uint references;
+    atomic_bool cancelled,done;
+    vr_http_queue_state *state;
+    vr_db_pool *database;
+    uint32_t worker_count;
+    bool write;
+    char *request;
+    size_t length;
+    int status;
+    const char *detail;
+    char *response;
+};
+static void queue_job_unref(vr_http_queue_job *job) {
+    if (job && atomic_fetch_sub(&job->references,1U)==1U) {
+        vr_crypto_clear(job->request,job->length);
+        free(job->request);free(job->response);free(job);
+    }
+}
+static void queue_job_cancel(vr_http_session *session) {
+    if (session->queue_job) {
+        atomic_store(&session->queue_job->cancelled,true);
+        queue_job_unref(session->queue_job);session->queue_job=NULL;
+    }
+}
+static void *queue_job_run(void *argument) {
+    vr_http_queue_job *job=argument;
+    vr_http_queue_state *state=job->state;
+    job->status=503;
+    job->detail="queue service unavailable";
+    if (pthread_mutex_lock(&state->db_lane)==0) {
+        if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
+            vr_error error;
+            if (job->write) {
+                job->status=vr_subtitle_queue_settings_write(job->database,job->worker_count,
+                                job->request,job->length,&job->response,&job->detail,&error);
+            } else {
+                job->status=vr_subtitle_broker_snapshot(job->database,&job->response,&error)?200:500;
+                job->detail="internal server error";
+            }
+        }
+        (void)pthread_mutex_unlock(&state->db_lane);
+    }
+    atomic_store(&job->done,true);
+    queue_job_unref(job);
+    atomic_fetch_sub(&state->inflight,1U);
+    return NULL;
+}
+
 static int queue_response(struct lws *wsi, vr_http_session *session,
                           unsigned int status, const char *json_body);
 static int queue_response_with_type(struct lws *wsi, vr_http_session *session,
@@ -256,6 +318,7 @@ static const char *http_method_name(int method) {
 static void reset_session(vr_http_session *session) {
     workdir_job_cancel(session);
     bili_job_cancel(session);
+    queue_job_cancel(session);
     if (session->worker_upload != NULL) {
         vr_worker_output_upload_abort(session->worker_upload);
         session->worker_upload = NULL;
@@ -2456,18 +2519,61 @@ static bool subtitle_broker_route(const vr_route_contract *route) {
 }
 static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
                                    const vr_http_context *context) {
-    char *payload=NULL;vr_error error;
-    if (strcmp(session->method,"PUT")==0) {
-        if (!bilibili_auth_json_content_type(wsi))
-            return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
-        const char *detail=NULL;
-        int status=vr_subtitle_queue_settings_write(context->database,context->config->worker_count,
-                            session->request_body,session->request_body_length,&payload,&detail,&error);
-        if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
-    } else if (!vr_subtitle_broker_snapshot(context->database,&payload,&error))
-        return queue_response(wsi,session,500,"{\"detail\":\"internal server error\"}");
-    int result=queue_response(wsi,session,200,payload);
-    free(payload);return result;
+    bool write=strcmp(session->method,"PUT")==0;
+    if (write && !bilibili_auth_json_content_type(wsi))
+        return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
+    vr_http_queue_state *state=context->queue_state;
+    if (atomic_load(&state->stopping) || session->queue_job)
+        return queue_response(wsi,session,503U,"{\"detail\":\"queue service unavailable\"}");
+    if (atomic_fetch_add(&state->inflight,1U)>=VR_QUEUE_INFLIGHT_LIMIT) {
+        atomic_fetch_sub(&state->inflight,1U);
+        return queue_response(wsi,session,503U,"{\"detail\":\"queue service busy\"}");
+    }
+    vr_http_queue_job *job=calloc(1,sizeof(*job));
+    if (!job) {
+        atomic_fetch_sub(&state->inflight,1U);
+        return queue_response(wsi,session,503U,"{\"detail\":\"queue service unavailable\"}");
+    }
+    atomic_init(&job->references,2U);atomic_init(&job->cancelled,false);atomic_init(&job->done,false);
+    job->state=state;job->database=context->database;job->write=write;
+    job->worker_count=context->config->worker_count;
+    if (write && session->request_body_length) {
+        job->length=session->request_body_length;
+        job->request=malloc(job->length);
+        if (!job->request) {
+            queue_job_unref(job);queue_job_unref(job);
+            atomic_fetch_sub(&state->inflight,1U);
+            return queue_response(wsi,session,503U,"{\"detail\":\"queue service unavailable\"}");
+        }
+        memcpy(job->request,session->request_body,job->length);
+    }
+    pthread_attr_t attrs;pthread_t thread;
+    int rc=pthread_attr_init(&attrs);
+    if (rc==0) {
+        rc=pthread_attr_setdetachstate(&attrs,PTHREAD_CREATE_DETACHED);
+        if (rc==0) rc=pthread_create(&thread,&attrs,queue_job_run,job);
+        (void)pthread_attr_destroy(&attrs);
+    }
+    if (rc!=0) {
+        queue_job_unref(job);queue_job_unref(job);
+        atomic_fetch_sub(&state->inflight,1U);
+        return queue_response(wsi,session,503U,"{\"detail\":\"queue service unavailable\"}");
+    }
+    session->queue_job=job;
+    lws_set_timeout(wsi,PENDING_TIMEOUT_USER_OK,60);
+    lws_set_timer_usecs(wsi,20000);
+    return 0;
+}
+static int poll_queue_job(struct lws *wsi,vr_http_session *session) {
+    vr_http_queue_job *job=session->queue_job;
+    if (!job) return 0;
+    if (!atomic_load(&job->done)) {lws_set_timer_usecs(wsi,20000);return 0;}
+    session->queue_job=NULL;
+    lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,10);
+    int result=job->status==200 && job->response?
+        queue_response(wsi,session,200,job->response):
+        queue_render_management_detail(wsi,session,job->status==200?500U:(unsigned)job->status,job->detail);
+    queue_job_unref(job);return result;
 }
 
 static bool subtitle_asr_settings_route(const vr_route_contract *route) {
@@ -4901,6 +5007,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     case LWS_CALLBACK_TIMER:
         if (session == NULL) return 0;
         if (session->bili_job != NULL) return poll_bili_job(wsi, session);
+        if (session->queue_job != NULL) return poll_queue_job(wsi, session);
         return poll_workdir_job(wsi, session);
     case LWS_CALLBACK_HTTP_DROP_PROTOCOL:
     case LWS_CALLBACK_CLOSED_HTTP:
@@ -4924,6 +5031,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     struct sigaction action;
     vr_http_context http_context;
     vr_http_bili_state bili_state;
+    vr_http_queue_state queue_state;
     char service_token[68];
     int service_result = 0;
 
@@ -4945,6 +5053,8 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     atomic_init(&bili_state.inflight,0U);atomic_init(&bili_state.stopping,false);
     http_context.bili_state=&bili_state;
     atomic_init(&http_context.social_accounts_inflight, 0U);
+    atomic_init(&queue_state.inflight,0U);atomic_init(&queue_state.stopping,false);
+    http_context.queue_state=&queue_state;
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -4961,10 +5071,15 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to install HTTP shutdown signal handlers");
         return -1;
     }
+    if (pthread_mutex_init(&queue_state.db_lane,NULL)!=0) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to initialize queue service");
+        return -1;
+    }
     lws_set_log_level(LLL_ERR | LLL_WARN, NULL);
     context = lws_create_context(&info);
     if (context == NULL) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to create libwebsockets context");
+        (void)pthread_mutex_destroy(&queue_state.db_lane);
         return -1;
     }
 
@@ -4977,13 +5092,16 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         }
     }
     atomic_store(&bili_state.stopping,true);
+    atomic_store(&queue_state.stopping,true);
     lws_context_destroy(context);
     /* Context destruction cancels every deferred job. Keep DB and stack alive until all drain. */
     while (atomic_load(&http_context.workdir_inflight) != 0U ||
            atomic_load(&bili_state.inflight) != 0U ||
-           atomic_load(&http_context.social_accounts_inflight) != 0U) {
+           atomic_load(&http_context.social_accounts_inflight) != 0U ||
+           atomic_load(&queue_state.inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }
+    (void)pthread_mutex_destroy(&queue_state.db_lane);
     return service_result < 0 ? -1 : 0;
 }
