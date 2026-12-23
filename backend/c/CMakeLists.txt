@@ -103,6 +103,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/translation_batch.c
         src/services/translation_checkpoint.c
         src/services/translation_quality.c
+        src/services/translation_glossary.c
         src/services/publish_review.c
         src/services/task_publish_reconcile.c
         src/services/task_read.c
@@ -147,6 +148,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
+    add_executable(vr_translation_glossary_core_test tests/translation_glossary_core.c)
+    target_link_libraries(vr_translation_glossary_core_test PRIVATE vr_services)
+    target_compile_options(vr_translation_glossary_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_translation_quality_core_test tests/translation_quality_core.c)
     target_link_libraries(vr_translation_quality_core_test PRIVATE vr_services)
     target_compile_options(vr_translation_quality_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)

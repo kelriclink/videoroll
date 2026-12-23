@@ -24,6 +24,14 @@
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
 
+### 本次迁移记录：字幕术语身份、显式词汇保护及约束生成（纯核心）
+
+- 完整对照 Rust `media/translation_quality.rs::{validate_glossary,glossary_key,glossary_contains,protect_glossary,constraints}`、`subtitle_knowledge_write_v1::normalize_term`、`translation_context::{norm,mentions}`、ASR profile/quality/context 更新 caller、manual task glossary validation、agent/parallel candidate 检查及原 explicit_glossary_protects_memory/hard_vs_preferred tests。此单元不改 REST 写接口或持久化 memory。
+- `translation_glossary.c` 复用 shared ICU NFKC/scalar lowercase/whitespace/casefold-special norm；identity 原 hyphen/underscore/space 分隔同义、最多 64 distinct mappings、非空/≤240 Unicode 字。原 Value BTreeMap raw key 字节顺序、重复 JSON 键末值，另建 normalized identity sorted index/binary search（保留 raw order 以保持优先级）。mentions 依据原 context 4000 字 norm、ASCII alphanumeric boundary（非 ASCII substring）、非重叠 KMP；保护 memory terminology/characters 排除 glossary name/source 或任意 alias 冲突，保留其他字段。
+- 约束生成先硬 glossary（raw sorted first 64），再 memory terminology first64、characters first32（aliases 可 grounding，glossary 冲突优先跳过 preferred）。仅出现在当前 cue 的项、trim 词/译名、identity 去重、1-based applies_to_blocks、最多64，累计 scope IDs ≤8192 与 quality consumer 资源边界一致。防御性 batch 1024 行/16MiB raw、alias ≤64/960 bytes、catalog raw keys ≤256/960 bytes、linear mention search ≤128MiB byte-work，memory clone ≤2MiB/nodes8192/depth32、各类 rows1024；超限失败不返回部分输出。
+- `translation_glossary_core_differential.py` 实际原 Rust 函数提取并以锁定 serde_json 1.0.154/unicode-normalization 0.1.26 缓存编译 offline -j1 oracle；475 个 validate/contains/mentions/constraints/protect 输入逐例对照，含随机双语术语、Unicode boundary、同义冲突、排序、别名及 hard/preferred 规则；额外超大 aliases/aggregate scope/memory shape guards。复用 quality 的 325 项 Rust 差分及 hostile guard regression；ICU 数据版本限制与前一批相同。
+- 纯核心未激活 worker、model、REST、DB/file 写入；仍须完整 grounded context merge、checkpoint/lease runtime、实际字幕链路验收。路由清单不变。
+
 ### 本次复审修复：字幕质量 issue aggregate 资源隔离
 
 - 独立复审发现原 160 constraints × 1024 scope ID 在每个 missing issue 复制 opaque source_span，及逐位置 memcmp 可重复拓展内存/CPU；原正常生成 constraints 最多 64、普通 batch 最大 50。C 改为先计费再复制：最多 8192 aggregate scope IDs、8192 issues、16MiB 保守 JSON serialized output estimate、单 opaque span 8KiB/256 nodes/深度16、累计重复 span 4MiB/65536 nodes。先按形状/字符串转义上界扫描（不先序列化大对象），只在确实缺词且需复制时测量，每次重复仍计费，不隐藏合法重复 issue。

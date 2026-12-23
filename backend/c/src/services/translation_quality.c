@@ -1,4 +1,5 @@
 #include "videoroll/translation_quality.h"
+#include "translation_quality_internal.h"
 #include "videoroll/management.h"
 #include <stdint.h>
 #include <stdlib.h>
@@ -25,12 +26,11 @@
 #define QUALITY_SCOPE_TOTAL_MAX 8192U
 #define QUALITY_SEARCH_MAX (128U*1024U*1024U)
 #define QUALITY_NEEDLE_MAX (16U*1024U)
-typedef struct {char *text;size_t length,cap,chars;} normalized;
 typedef struct {char (*items)[NUMBER_BYTES];size_t count,cap;} numbers;
 static bool fail(vr_error *e,vr_error_code code,const char *message){
     vr_error_set(e,code,"%s",message);return false;
 }
-static void clear_norm(normalized *s){free(s->text);memset(s,0,sizeof(*s));}
+void vr_quality_normalized_clear(normalized *s){free(s->text);memset(s,0,sizeof(*s));}
 static bool add_codepoint(normalized *out,UChar32 cp,vr_error *e){
     uint8_t encoded[4];int32_t n=0;UBool error=false;
     if(cp<0)return fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid subtitle scalar");
@@ -69,7 +69,7 @@ static UChar32 next_scalar(const UChar *s,int32_t n,int32_t *i){
     }
     return U16_IS_TRAIL(first)?-1:(UChar32)first;
 }
-static bool normalize(const char *text,size_t length,bool context,normalized *out,vr_error *e){
+bool vr_quality_normalize(const char *text,size_t length,bool context,normalized *out,vr_error *e){
     memset(out,0,sizeof(*out));
     if(!text||length>QUALITY_INPUT_MAX)return fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle text exceeds quality budget");
     UErrorCode status=U_ZERO_ERROR;int32_t source_n=0;
@@ -112,7 +112,7 @@ invalid:
 oom:
     fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to normalize subtitle");
 done:
-    free(source);free(nfkc);if(!ok)clear_norm(out);return ok;
+    free(source);free(nfkc);if(!ok)vr_quality_normalized_clear(out);return ok;
 }
 static bool digit(unsigned char c){return c>='0'&&c<='9';}
 static bool alpha(unsigned char c){return (c>='a'&&c<='z')||(c>='A'&&c<='Z');}
@@ -239,14 +239,14 @@ done:
 }
 bool vr_translation_missing_numbers(const char *source,size_t sn,const char *target,size_t tn,yyjson_mut_doc **out,vr_error *e){
     *out=NULL;normalized s={0},t={0};yyjson_mut_doc *d=NULL;bool ok=false;
-    if(!normalize(source,sn,false,&s,e)||!normalize(target,tn,false,&t,e))goto done;
+    if(!vr_quality_normalize(source,sn,false,&s,e)||!vr_quality_normalize(target,tn,false,&t,e))goto done;
     d=yyjson_mut_doc_new(NULL);yyjson_mut_val *array=d?yyjson_mut_arr(d):NULL;
     if(!array){fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate numeric warnings");goto done;}
     yyjson_mut_doc_set_root(d,array);
     if(!missing(d,array,&s,&t,e))goto done;
     *out=d;ok=true;
 done:
-    clear_norm(&s);clear_norm(&t);if(!ok)yyjson_mut_doc_free(d);return ok;
+    vr_quality_normalized_clear(&s);vr_quality_normalized_clear(&t);if(!ok)yyjson_mut_doc_free(d);return ok;
 }
 static bool valid_rows(const vr_translation_rows *r){
     if(!r||r->count>QUALITY_ROWS_MAX||(r->count&&!r->rows))return false;
@@ -321,7 +321,7 @@ static bool issue_budget(quality_budget *budget,size_t payload,size_t span,size_
 /* Knuth-Morris-Pratt, byte lengths remain authoritative including NUL.
  * Build the prefix table once per constraint. Search cost is bounded by
  * 2*haystack+2*needle comparisons; caller precharges aggregate byte work. */
-static void build_prefix(const normalized *needle,size_t *prefix){
+void vr_quality_build_prefix(const normalized *needle,size_t *prefix){
     prefix[0]=0;
     for(size_t i=1,j=0;i<needle->length;i++){
         while(j&&needle->text[i]!=needle->text[j])j=prefix[j-1U];
@@ -365,40 +365,40 @@ bool vr_translation_quality_issues(const vr_translation_rows *source,const vr_tr
     size_t normalized_total=0;
     for(size_t i=0;i<target->count;i++){
         const vr_translation_row *r=&target->rows[i];
-        if(!normalize(r->text?r->text:"",r->length,false,&targets[i],e))goto done;
+        if(!vr_quality_normalize(r->text?r->text:"",r->length,false,&targets[i],e))goto done;
         if(targets[i].length>32U*1024U*1024U-normalized_total){fail(e,VR_ERROR_INVALID_ARGUMENT,"normalized subtitle quality batch exceeds budget");goto done;}
         normalized_total+=targets[i].length;
     }
     for(size_t i=0;i<count;i++){
         const vr_translation_row *s=&source->rows[i],*t=&target->rows[i];
         normalized full_s={0},ctx_s={0},ctx_t={0};
-        if(!normalize(s->text?s->text:"",s->length,false,&full_s,e)||
-           !normalize(s->text?s->text:"",s->length,true,&ctx_s,e)||
-           !normalize(t->text?t->text:"",t->length,true,&ctx_t,e)){
-            clear_norm(&full_s);clear_norm(&ctx_s);clear_norm(&ctx_t);goto done;
+        if(!vr_quality_normalize(s->text?s->text:"",s->length,false,&full_s,e)||
+           !vr_quality_normalize(s->text?s->text:"",s->length,true,&ctx_s,e)||
+           !vr_quality_normalize(t->text?t->text:"",t->length,true,&ctx_t,e)){
+            vr_quality_normalized_clear(&full_s);vr_quality_normalized_clear(&ctx_s);vr_quality_normalized_clear(&ctx_t);goto done;
         }
         yyjson_mut_val *expected=yyjson_mut_arr(d);
         if(!expected||!missing(d,expected,&full_s,&targets[i],e)){
-            clear_norm(&full_s);clear_norm(&ctx_s);clear_norm(&ctx_t);goto done;
+            vr_quality_normalized_clear(&full_s);vr_quality_normalized_clear(&ctx_s);vr_quality_normalized_clear(&ctx_t);goto done;
         }
-        clear_norm(&full_s);
+        vr_quality_normalized_clear(&full_s);
         if(yyjson_mut_arr_size(expected)){
             size_t payload=2U+yyjson_mut_arr_size(expected)*(NUMBER_BYTES+4U);
-            if(!issue_budget(&budget,payload,0U,0U,e)){clear_norm(&ctx_s);clear_norm(&ctx_t);goto done;}
+            if(!issue_budget(&budget,payload,0U,0U,e)){vr_quality_normalized_clear(&ctx_s);vr_quality_normalized_clear(&ctx_t);goto done;}
             yyjson_mut_val *o=issue(d,array,i+1U,"number_mismatch","warning");
-            if(!o||!yyjson_mut_obj_add_val(d,o,"expected",expected)){clear_norm(&ctx_s);clear_norm(&ctx_t);goto oom;}
+            if(!o||!yyjson_mut_obj_add_val(d,o,"expected",expected)){vr_quality_normalized_clear(&ctx_s);vr_quality_normalized_clear(&ctx_t);goto oom;}
         }
         if(i&&!norm_equal(&prev_s,&ctx_s)&&norm_equal(&prev_t,&ctx_t)&&ctx_t.chars>=2U&&ctx_s.chars>=3U&&prev_s.chars>=3U){
             if(!issue_budget(&budget,0U,0U,0U,e)||!issue_budget(&budget,0U,0U,0U,e)){
-                clear_norm(&ctx_s);clear_norm(&ctx_t);goto done;
+                vr_quality_normalized_clear(&ctx_s);vr_quality_normalized_clear(&ctx_t);goto done;
             }
             yyjson_mut_val *a=issue(d,array,i,"adjacent_duplicate_translation","warning");
             yyjson_mut_val *b=issue(d,array,i+1U,"adjacent_duplicate_translation","warning");
             if(!a||!b||!yyjson_mut_obj_add_uint(d,a,"neighbor_idx",i+1U)||!yyjson_mut_obj_add_uint(d,b,"neighbor_idx",i)){
-                clear_norm(&ctx_s);clear_norm(&ctx_t);goto oom;
+                vr_quality_normalized_clear(&ctx_s);vr_quality_normalized_clear(&ctx_t);goto oom;
             }
         }
-        clear_norm(&prev_s);clear_norm(&prev_t);prev_s=ctx_s;prev_t=ctx_t;
+        vr_quality_normalized_clear(&prev_s);vr_quality_normalized_clear(&prev_t);prev_s=ctx_s;prev_t=ctx_t;
     }
     for(size_t i=0;i<source->count;i++){
         size_t trimmed=0,start=0;
@@ -423,13 +423,13 @@ bool vr_translation_quality_issues(const vr_translation_rows *source,const vr_tr
         }
         if(!scope)continue;
         normalized needle={0};
-        if(!normalize(expected,en,false,&needle,e))goto done;
+        if(!vr_quality_normalize(expected,en,false,&needle,e))goto done;
         if(needle.length>QUALITY_NEEDLE_MAX||!charge(&budget.search,needle.length*2U,QUALITY_SEARCH_MAX)){
-            clear_norm(&needle);fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality search exceeds aggregate work budget");goto done;
+            vr_quality_normalized_clear(&needle);fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality search exceeds aggregate work budget");goto done;
         }
         size_t *prefix=needle.length?malloc(needle.length*sizeof(*prefix)):NULL;
-        if(needle.length&&!prefix){clear_norm(&needle);goto oom;}
-        if(prefix)build_prefix(&needle,prefix);
+        if(needle.length&&!prefix){vr_quality_normalized_clear(&needle);goto oom;}
+        if(prefix)vr_quality_build_prefix(&needle,prefix);
         unsigned char cache[QUALITY_ROWS_MAX]={0}; /* unknown, match, miss */
         yyjson_val *sv=yyjson_obj_get(c,"source");
         size_t span_cost=0,span_nodes=0,expected_cost=0;bool measured=false;
@@ -443,7 +443,7 @@ bool vr_translation_quality_issues(const vr_translation_rows *source,const vr_tr
                     const normalized *hay=&targets[x];
                     if(needle.length&&needle.length<=hay->length&&
                        !charge(&budget.search,hay->length*2U+needle.length*2U,QUALITY_SEARCH_MAX)){
-                        free(prefix);clear_norm(&needle);
+                        free(prefix);vr_quality_normalized_clear(&needle);
                         fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality search exceeds aggregate work budget");goto done;
                     }
                     cache[x]=norm_contains(hay,&needle,prefix)?1U:2U;
@@ -455,25 +455,25 @@ bool vr_translation_quality_issues(const vr_translation_rows *source,const vr_tr
             if(!measured){
                 if(!span_measure(sv,0U,&span_nodes,&span_cost)||
                    !json_string_cost(expected,en,&expected_cost,QUALITY_SPAN_MAX)){
-                    free(prefix);clear_norm(&needle);
+                    free(prefix);vr_quality_normalized_clear(&needle);
                     fail(e,VR_ERROR_INVALID_ARGUMENT,"subtitle quality source span exceeds shape or byte budget");goto done;
                 }
                 measured=true;
             }
-            if(!issue_budget(&budget,expected_cost,span_cost,span_nodes,e)){free(prefix);clear_norm(&needle);goto done;}
+            if(!issue_budget(&budget,expected_cost,span_cost,span_nodes,e)){free(prefix);vr_quality_normalized_clear(&needle);goto done;}
             yyjson_mut_val *o=issue(d,array,value_id,hard?"hard_term_missing":"preferred_term_missing",hard?"error":"warning");
             yyjson_mut_val *span=sv?yyjson_val_mut_copy(d,sv):yyjson_mut_null(d);
             if(!o||!span||!yyjson_mut_obj_add_val(d,o,"source_span",span)||
-               !yyjson_mut_obj_add_val(d,o,"expected",yyjson_mut_strncpy(d,expected,en))){free(prefix);clear_norm(&needle);goto oom;}
+               !yyjson_mut_obj_add_val(d,o,"expected",yyjson_mut_strncpy(d,expected,en))){free(prefix);vr_quality_normalized_clear(&needle);goto oom;}
         }
-        free(prefix);clear_norm(&needle);
+        free(prefix);vr_quality_normalized_clear(&needle);
     }
     *out=d;ok=true;goto done;
 oom:
     fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate subtitle quality issues");
 done:
-    clear_norm(&prev_s);clear_norm(&prev_t);
-    if(targets){for(size_t k=0;k<target->count;k++)clear_norm(&targets[k]);free(targets);}
+    vr_quality_normalized_clear(&prev_s);vr_quality_normalized_clear(&prev_t);
+    if(targets){for(size_t k=0;k<target->count;k++)vr_quality_normalized_clear(&targets[k]);free(targets);}
     if(!ok)yyjson_mut_doc_free(d);
     return ok;
 }
