@@ -586,7 +586,13 @@ static bool read_downloaded_info(const char *root,const char *key,const char *ur
         if (error->code==VR_ERROR_NOT_FOUND) {
             vr_error_clear(error); return true;
         }
-        if (error->code==VR_ERROR_INVALID_ARGUMENT)
+        /* The safe reader reports nonregular fstat results as its
+         * generic INTERNAL sentinel (also used by subtitle callers). For
+         * this downloaded sidecar the original Rust explicitly rejects
+         * them as Invalid; preserve actual syscall I/O errors unchanged. */
+        if (error->code==VR_ERROR_INVALID_ARGUMENT ||
+            (error->code==VR_ERROR_INTERNAL && error->system_errno==0 &&
+             strcmp(error->message,"storage file is not regular")==0))
             vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"downloaded YouTube metadata invalid");
         return false;
     }
