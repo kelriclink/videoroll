@@ -6,16 +6,15 @@ matching builds. The recovery fixture starts PG18 on a random loopback port,
 loads the actual full schema, and starts two isolated APIs. No production
 credentials, remote services or writes via HTTP are used.
 
-Known differences are explicitly checked as XFAIL (exact old evidence) or
-XPASS (now matching). Any new behavior, including any other changed error
-body, fails. Set VIDEOROLL_STRICT_READ_CONTRACTS=1 to also fail on XFAIL.
+All scenarios in this file require exact matching status, response bodies and
+(where relevant) media headers. Previously known mismatches are now fixed;
+regressions to their old response bodies fail by default.
 This is not a full qualification of any route: valid worker credentials,
 real media processing and worker write transactions are not covered here.
 """
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -69,18 +68,6 @@ def exact(ports, path, expected, headers=None, measure_media=False):
 
 def json_response(status, obj):
     return Response(status, "application/json", obj, ())
-
-
-def known_difference(ports, path, rust_expected, c_expected, outstanding,
-                     headers=None):
-    rust, c = compare(ports, path, headers)
-    assert rust == rust_expected, (path, rust, rust_expected)
-    if rust == c:
-        print("XPASS now matching:", path, flush=True)
-    else:
-        assert c == c_expected, (path, c, c_expected)
-        print("XFAIL known mismatch:", path, flush=True)
-        outstanding.append(path)
 
 
 def unauthorized_reads(ports):
@@ -182,7 +169,7 @@ def binary_ranges(ports, root):
     print("PASS 14 binary download/stream Range scenarios, exact headers and bytes", flush=True)
 
 
-def missing_resources(ports, outstanding):
+def missing_resources(ports):
     task = "/api/v1/tasks/" + MISSING
     asset = task + "/assets/" + MISSING
     # Compare task-relative resources Rust and C already handle. The 501
@@ -197,14 +184,11 @@ def missing_resources(ports, outstanding):
             ("/api/v1/render-management/executions/" + MISSING, "render execution not found"),
             (task + "/youtube_download_progress", "task not found"),
             (task + "/youtube_meta", "task not found")):
-        known_difference(ports, path,
-                         json_response(404, {"detail": "resource not found: " + detail}),
-                         json_response(404, {"detail": detail}), outstanding, AUTH)
-    print("PASS missing-resource status and exact/known detail assertions", flush=True)
+        exact(ports, path, json_response(404, {"detail": "resource not found: " + detail}), AUTH)
+    print("PASS exact missing-resource status and detail assertions", flush=True)
 
 
 def main():
-    outstanding = []
     try:
         database = fixture.initialize()
         with tempfile.TemporaryDirectory(prefix="vr-http-read-contract-") as directory:
@@ -217,7 +201,7 @@ def main():
                 unauthorized_reads(ports)
                 canonical_workers(ports)
                 binary_ranges(ports, root)
-                missing_resources(ports, outstanding)
+                missing_resources(ports)
             finally:
                 for instance in reversed(instances):
                     fixture.stop(instance)
@@ -225,9 +209,7 @@ def main():
         if fixture.created:
             subprocess.run(["docker", "rm", "-f", "-v", fixture.CONTAINER],
                            check=True, stdout=subprocess.DEVNULL)
-    print("Known outstanding deviations:", len(outstanding), flush=True)
-    if os.environ.get("VIDEOROLL_STRICT_READ_CONTRACTS") == "1" and outstanding:
-        raise AssertionError(outstanding)
+    print("PASS all covered read wire contracts exact", flush=True)
 
 
 if __name__ == "__main__":
