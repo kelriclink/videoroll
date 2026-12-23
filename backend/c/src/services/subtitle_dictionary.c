@@ -1,4 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_dictionary.h"
+#include "videoroll/agent_verification.h"
+#include <math.h>
+#include <errno.h>
+#include <time.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -379,6 +384,108 @@ done:
     if (tx) vr_db_transaction_rollback(tx);
     free(payload);
     return okay;
+}
+
+/* Read-only pre-embedding boundary of Rust promote. Neither config/key nor
+ * model is read or invoked; a valid candidate deliberately returns 501. */
+static bool promote_uuid(vr_json_document *doc,vr_json_value value,char id[37]){
+    const char *text;size_t n;unsigned char bytes[16];
+    if(!vr_json_value_is_string(doc,value,&text,&n)||!vr_agent_uuid_parse(text,n,bytes))return false;
+    static const char hex[]="0123456789abcdef";size_t at=0;
+    for(size_t i=0;i<16;++i){
+        if(i==4||i==6||i==8||i==10)id[at++]='-';
+        id[at++]=hex[bytes[i]>>4];id[at++]=hex[bytes[i]&15];
+    }
+    id[at]=0;return true;
+}
+static bool promote_cancelled(const atomic_bool *cancelled){return cancelled&&atomic_load(cancelled);}
+static int64_t promote_now_ms(void){
+    struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;
+    return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
+}
+int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,
+                     const char *raw,size_t raw_length,char **response,vr_error *error){
+    *response=NULL;vr_error_clear(error);
+    vr_json_document *doc=NULL;vr_db_result *result=NULL;vr_db_transaction *tx=NULL;
+    bool locked=false;
+    char id[37];double confidence=.85;
+    const char *payload="{\"detail\":\"internal server error\"}";
+    int status=500;
+    if(promote_cancelled(cancelled))goto interrupted;
+    if(!vr_json_parse(raw,raw_length,2U*1024U*1024U,&doc,error)){
+        status=400;payload="{\"detail\":\"invalid JSON request\"}";goto done;
+    }
+    vr_json_value root=vr_json_root_value(doc),uuid=NULL,st=NULL,conf=NULL;bool trailing=false;
+    if(vr_json_root_is_object(doc)){
+        static const char *const keys[]={"entry_id","status","confidence"};
+        for(size_t i=0;i<3;++i)if(vr_json_object_key_count(doc,keys[i])>1)goto invalid;
+        uuid=vr_json_object_get_value(doc,root,"entry_id");
+        st=vr_json_object_get_value(doc,root,"status");conf=vr_json_object_get_value(doc,root,"confidence");
+    }else if(vr_json_value_is_array(doc,root)){
+        /* Serde derived structs also accept a positional JSON sequence. */
+        size_t n=vr_json_value_size(doc,root);
+        if(!n)goto invalid;
+        trailing=n>3;
+        uuid=vr_json_array_get_value(doc,root,0);
+        if(n>1)st=vr_json_array_get_value(doc,root,1);
+        if(n>2)conf=vr_json_array_get_value(doc,root,2);
+    }else goto invalid;
+    if(!promote_uuid(doc,uuid,id))goto invalid;
+    if(st){const char *value;size_t n;if(!vr_json_value_is_string(doc,st,&value,&n))goto invalid;}
+    if(conf&&!vr_json_value_number(doc,conf,&confidence))goto invalid;
+    if(trailing){status=400;payload="{\"detail\":\"invalid JSON request\"}";goto done;}
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){
+        status=409;payload="{\"detail\":\"conflict: V1 dictionary writes disabled\"}";goto done;
+    }
+    if(!isfinite(confidence)||confidence<0.||confidence>1.){
+        status=400;payload="{\"detail\":\"invalid input: confidence must be between 0 and 1\"}";goto done;
+    }
+    if(!lane)goto done;
+    int64_t now=promote_now_ms();if(now<0)goto done;int64_t deadline=now+3000;
+    for(;;){
+        if(promote_cancelled(cancelled))goto interrupted;
+        int rc=pthread_mutex_trylock(lane);
+        if(!rc){locked=true;break;}
+        now=promote_now_ms();
+        if(rc!=EBUSY||now<0||now>=deadline)goto interrupted;
+        const struct timespec pause={.tv_nsec=10000000L};(void)nanosleep(&pause,NULL);
+    }
+    if(promote_cancelled(cancelled))goto interrupted;
+    if(!vr_db_transaction_begin(db,&tx,error)||
+       !vr_db_transaction_query(tx,"SET TRANSACTION READ ONLY",0,NULL,&result,error))goto done;
+    vr_db_result_free(result);result=NULL;
+    if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&result,error))goto done;
+    vr_db_result_free(result);result=NULL;
+    /* Match original ENTRY_SELECT join and first nonblank actual JSON string:
+     * disabled entry/source is still eligible; do not rely on translation_text. */
+    if(!vr_db_transaction_query(tx,
+       "SELECT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.translations)='array'"
+       " THEN e.translations ELSE '[]'::jsonb END) AS x(v) WHERE jsonb_typeof(v)='string' AND"
+       " btrim(v#>>'{}',U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000')<>'')"
+       " FROM translation_dictionary_entries e JOIN translation_dictionary_sources s ON s.id=e.source_id WHERE e.id=$1::uuid",
+       1,(const char *const[]){id},&result,error))goto done;
+    if(promote_cancelled(cancelled))goto interrupted;
+    if(vr_db_result_rows(result)==0){
+        status=404;payload="{\"detail\":\"resource not found: dictionary entry not found\"}";goto done;
+    }
+    const char *eligible=vr_db_result_value(result,0,0,NULL);
+    if(!eligible)goto done;
+    if(!strcmp(eligible,"f")){
+        status=400;payload="{\"detail\":\"invalid input: dictionary entry has no translation\"}";goto done;
+    }
+    if(strcmp(eligible,"t"))goto done;
+    status=501;payload="{\"detail\":\"dictionary promotion embedding and persistence are not migrated\"}";goto done;
+invalid:
+    status=422;payload="{\"detail\":\"invalid dictionary promotion body\"}";goto done;
+interrupted:
+    status=503;payload="{\"detail\":\"dictionary promotion validation interrupted or busy\"}";
+done:
+    vr_db_result_free(result);if(tx)vr_db_transaction_rollback(tx);
+    if(locked)(void)pthread_mutex_unlock(lane);
+    vr_json_document_free(doc);
+    *response=strdup(payload);
+    return *response?status:500;
 }
 
 int vr_dictionary_lookup(vr_db_pool *db,const char *raw,size_t raw_length,

@@ -11,12 +11,12 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 97 | 19 | 16 |
-| `subtitle_service` | 55 | 35 | 7 | 13 |
+| `subtitle_service` | 55 | 35 | 8 | 12 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 8 | 2 | 0 |
 | `social_publisher` | 9 | 3 | 0 | 6 |
 | `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **153** | **28** | **36** |
+| **合计** | **217** | **153** | **29** | **35** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
@@ -803,6 +803,12 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 
 - 再核对原 Rust `ImportConfig::from_fields` auto extension/explicit `format_name`/`full_import`（`max_entries=0` 单独仍是 250000）、`persist` source slug upsert/batch/replace/mpsc parser/per-row parsed-before-cap/normalize/compact/SQL/error/receiver drop/parser_result/commit。原 C shared `persist_impl` 仅增加 XML fd dispatch、regular fd receipt size match 后 64MiB parser cap（超限先于 hash/SQL，archive 保留），line/delimited 路由与原 active 3MiB memory HTTP 不变。XML 64MiB guard 适用于所有超限大小（包括 >512MiB），其余原 512MiB guard 不变。沿用现有 trusted SHA/size+pread controlled hash/fstat identity、30s transaction deadline、3s DB statement/lane、per-row callback/receipt count、rollback/ambiguous COMMIT archive retention；XML stream 可在 late malformed/安全 quota failure 前 emit 已闭合概念，但事务整体回滚，不像原 Rust DOM 报错前没有 emit。没有新的 schema/HTTP route/Worker/activation。deadline 在 hash/row/lane/SQL/finish/commit 检查，取消为 cooperative；无 row 的 native parser 运算可能越过 deadline 才返回，但随后绝不 commit。
 - 实际 disposable PG18 `dictionary_import_fd_persist_differential.py` wc_job_pdBiEVjIlq3d-hK- exit0：原 19 pairs 八种 line/delimited 全部再过；新增 7 actual Rust multipart/C FD XML pairs，TMX >2MiB 20,004 parsed/3 upsert/20,001 skipped；TBX >2MiB full 1,000 upsert，explicit format/auto extension、稳定 ID/usage/re-enable、replace new ID/reset、malformed late XML/UTF8、DTD、empty XML 原 receipt+normalized DB+archive 完全一致（失败比较状态与 DB 无变化）。C-only 非事务性 synthetic sequence 证明第一 INSERT 已进入 SQL，再遇 late malformed/UTF8/4MiB quota 时所有 business rows/source/batch/replace rollback、raw archive retained；实际 sparse64MiB+1 拒绝、wrong hash/size/gate/pre-cancel、advisory lock 中第二 XML row cancel/fd mutation rollback、同 source mixed actual Rust TMX/C TBX 并发无丢失。原安全预算严格差异仍保留，未声称 HTTP transport 已完整。
+
+### 词典 promote pre-embedding validation（partial 路由）
+
+- 先核对完整原 `subtitle_dictionary_v1::{PromoteRequest,allow_write,Entry::value,ENTRY_SELECT,knowledge_normalize_term,promote}`、`subtitle_embedding_infer_v1::{load_db,endpoint,embed_text,embed,model_key,hash_text}`（需 raw config secret decode/模型/HTTP、openai 错误 fallback、local 失败直接 return）、`subtitle_translate_settings_v1::view` 调用、原 RAG dedup/insert/update/embedding COALESCE/commit/schema、`rust/tests/dictionary_promote_v1_focused_diff.py`、`DictionaryPage.tsx::promoteEntry`、Rust router/standalone allowlist。只迁移原先于 embedding settings 的确定性检查，绝不虚构成功、伪造 vector 或绕过 local embedding 强制路径；有效候选明确 `501 dictionary promotion embedding and persistence are not migrated`，不读取 `app_settings`/密钥，不调用网络/模型，不写 `translation_knowledge_items`/词典/usage。
+- C actual POST `/subtitle/dictionaries/promote` 经原 API auth 与 standalone HMAC，现有 strict first raw JSON MIME helper；body ownership 转交现有两槽 detached FS worker（无 worker wsi），DTO UUID canonical（standard/simple/braced/URN）、status string 任意/默认、confidence f64 default/.0..1、known duplicate reject/unknown ignored、serde positional array（>3 trailing syntax400），gate 在 DTO 完成后、confidence range 在 gate 后。worker shared DB lane bounded3s、explicit READ ONLY tx + local statement_timeout3s；SQL 只检查原 join entry/source existence 与 translations JSON 中真实非空白 string（Unicode whitespace 与原相同），不读取其他字段，不因 disabled 或 translation_text 误判。404/400/409 原 business detail exactly，valid501 partial；框架 malformed/422 status 对照，Axum 行列/类型 diagnostic text 尚不逐字匹配；raw NUL Hyper400/close/LWS415 安全拒绝。DB contention 可保守 500/503，不移除 timeout。
+- 实际 isolated PG18 `subtitle_dictionary_promote_preflight_differential.py` wc_job_qqnzjRZQQ_niPR01 exit0：164 paired DTO/gate/confidence/missing/blank/wrong JSON type/strict MIME/UUID/positional/API/HMAC cases，auth deny no state；disabled source/entry 真实可入库原 Rust no-key fallback（minimal fixture env、empty key/loopback base，从未做 HTTP/inference，只 disposable knowledge row）而 C valid501 unchanged rows/settings；synthetic invalid config 仍 C501（不解密/加载）。两个 entry point 实际 AccessExclusiveLock 阻塞 C SELECT，health 仍响应、3s statement timeout、lock 释放后下一请求501。route 标记 partial/inventory_only，而非 implemented；原 valid create/update/embedding/knowledge storage 未迁移。
 
 ## C 代码和依赖放置
 

@@ -1,6 +1,8 @@
 #ifndef VIDEOROLL_SUBTITLE_DICTIONARY_H
 #define VIDEOROLL_SUBTITLE_DICTIONARY_H
 #include "videoroll/db.h"
+#include <pthread.h>
+#include <stdatomic.h>
 
 /* Read-only original dictionary management projections. */
 bool vr_dictionary_sources(vr_db_pool *db, const char *enabled, const char *term,
@@ -15,4 +17,8 @@ int vr_dictionary_write(vr_db_pool *db,bool entry,bool deleting,const char *id,
 /* Original exact/fuzzy lookup updates usage and returns pre-increment rows. */
 int vr_dictionary_lookup(vr_db_pool *db,const char *raw,size_t raw_length,
                          char **response,const char **detail,vr_error *error);
+/* Partial promotion preflight only: DTO/gate/existing entry/translation.
+ * Stops before embedding settings/key/provider and any knowledge mutation. */
+int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,
+                      const char *raw,size_t raw_length,char **response,vr_error *error);
 #endif
