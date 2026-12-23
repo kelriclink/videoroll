@@ -1441,6 +1441,49 @@ done:
                      status==413?"dictionary multipart headers exceed 8 KiB":status==400?"malformed dictionary multipart upload":"dictionary multipart allocation failed");
     return status;
 }
+
+int vr_multipart_visit_fields(const char *boundary,const char *body,size_t length,size_t max_body,
+                              const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context){
+    if(!boundary||!body||!visit||!boundary[0]||strlen(boundary)>70U||length>max_body)return 400;
+    char marker[75];size_t b=strlen(boundary),m=b+4U;
+    memcpy(marker,"\r\n--",4);memcpy(marker+4,boundary,b);
+    piece remain={body,length};
+    if(remain.n<b+2U||memcmp(remain.s,marker+2,b+2U))return 400;
+    remain.s+=b+2U;remain.n-=b+2U;
+    for(;;){
+        if(cancelled&&atomic_load(cancelled))return 503;
+        if(remain.n>=2U&&!memcmp(remain.s,"--",2U)){
+            remain.s+=2U;remain.n-=2U;
+            return !remain.n||(remain.n==2U&&!memcmp(remain.s,"\r\n",2U))?200:400;
+        }
+        if(remain.n<2U||memcmp(remain.s,"\r\n",2U))return 400;
+        remain.s+=2U;remain.n-=2U;
+        size_t scan=remain.n<MP_HEADERS_MAX+4U?remain.n:MP_HEADERS_MAX+4U;
+        const char *headers=memmem(remain.s,scan,"\r\n\r\n",4U);
+        if(!headers)return remain.n>MP_HEADERS_MAX?413:400;
+        size_t header_n=(size_t)(headers-remain.s);
+        char name[MP_FIELD_MAX+1],filename[MP_FIELD_MAX+1];bool filename_present;
+        if(!mp_headers((piece){remain.s,header_n},name,filename,&filename_present))return 400;
+        remain.s=headers+4;remain.n-=header_n+4U;
+        const char *at=remain.s,*end=remain.s+remain.n,*delimiter=NULL;
+        while(at<end){
+            if(cancelled&&atomic_load(cancelled))return 503;
+            const char *candidate=memmem(at,(size_t)(end-at),marker,m);
+            if(!candidate)break;
+            const char *after=candidate+m;
+            if((size_t)(end-after)>=2U&&(!memcmp(after,"--",2U)||!memcmp(after,"\r\n",2U))){
+                delimiter=candidate;break;
+            }
+            at=candidate+1U;
+        }
+        if(!delimiter)return 400;
+        size_t n=(size_t)(delimiter-remain.s);
+        int status=visit(context,name,filename,filename_present,remain.s,n);
+        if(status!=200)return status;
+        remain.s=delimiter+m;remain.n-=n+m;
+    }
+}
+
 static bool archive_key(const char *configured,const char *filename,char key[1025],char path[1026],const char **anchor,vr_error *error){
     const char *root=configured?configured:"data/dictionaries";
     if(strlen(root)>700U||!utf8(literal(root))){

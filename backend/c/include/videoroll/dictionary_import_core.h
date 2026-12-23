@@ -82,4 +82,12 @@ int vr_dictionary_upload_stream_feed(vr_dictionary_upload_stream *stream,const v
 int vr_dictionary_upload_stream_finish(vr_dictionary_upload_stream **stream,vr_dictionary_stream_receipt **receipt,vr_error *error);
 bool vr_dictionary_upload_stream_abort(vr_dictionary_upload_stream **stream,vr_error *error);
 void vr_dictionary_stream_receipt_free(vr_dictionary_stream_receipt *receipt);
+
+/* Shared read-only canonical multipart field visitor. Existing dictionary
+ * importer is unchanged. Callback receives borrowed spans, no file writes.
+ * Non-200 callback status is terminal; malformed framing returns 400. */
+typedef int (*vr_multipart_field_visitor)(void *context,const char *name,const char *filename,
+                                          bool filename_present,const char *bytes,size_t length);
+int vr_multipart_visit_fields(const char *boundary,const char *body,size_t length,size_t max_body,
+                              const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context);
 #endif

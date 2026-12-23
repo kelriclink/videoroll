@@ -136,6 +136,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/dictionary_import_core.c
         src/services/subtitle_knowledge.c
         src/services/subtitle_knowledge_validate.c
+        src/services/subtitle_knowledge_import_validate.c
         src/services/subtitle_providers.c
         src/services/subtitle_remote_models.c
         src/services/subtitle_translate_settings.c
