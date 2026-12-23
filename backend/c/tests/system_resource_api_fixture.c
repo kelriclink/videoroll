@@ -110,11 +110,11 @@ static bool private_loopback(const char *ns){
     if_freenameindex(ifaces);return lo&&!other;
 }
 int main(int argc,char **argv){
-    if(argc!=8||!private_loopback(argv[6]))return 2;
-    long port=strtol(argv[7],NULL,10);
+    if(argc!=7||!private_loopback(argv[5]))return 2;
+    long port=strtol(argv[6],NULL,10);
     if(port<1024||port>65535||port==18080||port==18087)return 2;
     context c={0};
-    c.fixture=vr_resource_test_fixture_new(argv[1],argv[2],argv[3],strtoull(argv[5],NULL,10),true);
+    c.fixture=vr_resource_test_fixture_new(argv[1],argv[2],argv[3],true);
     if(!c.fixture)return 2;
     c.key=strcmp(argv[4],"N")?argv[4]+1:NULL;
     c.cache=vr_resource_test_fixture_cache(c.fixture,4U);

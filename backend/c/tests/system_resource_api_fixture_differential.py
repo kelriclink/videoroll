@@ -6,7 +6,7 @@ import concurrent.futures,json,os,socket,subprocess,sys,tempfile,threading,time
 from pathlib import Path
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
-from system_resource_envelope_differential import REPO,ORACLE,make
+from system_resource_envelope_differential import REPO,ORACLE,make,mount_synthetic
 C=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else REPO/"backend/c/.deps/cmake-debug/vr_system_resource_api_fixture_test"
 TOKEN={"x-vr-fixture-token":"synthetic-only"}
 def request(port,path,auth=True):
@@ -18,14 +18,15 @@ def inside(root,rust,c,hostns,hostpid,hostnet):
     assert ns!=hostns and pidns!=hostpid and netns!=hostnet
     subprocess.run(["/usr/sbin/ip","link","set","lo","up"],check=True)
     assert [x[1] for x in socket.if_nameindex()]==["lo"]
-    mounted=root/"mounted";mounted.mkdir()
-    for a,b in (("cpu_start","/proc/stat"),("meminfo","/proc/meminfo"),("loadavg","/proc/loadavg"),("cg","/sys/fs/cgroup"),("bin",str(mounted))):
-        subprocess.run(["/usr/bin/mount","--bind",str(root/a),b],check=True)
-    assert Path("/proc/stat").read_text()==(root/"cpu_start").read_text()
-    assert Path("/sys/fs/cgroup/.vr_envelope_mount").read_text()=="synthetic-only"
-    assert (mounted/"nvidia-smi").stat().st_ino==(root/"bin/nvidia-smi").stat().st_ino
+    mounted=mount_synthetic(root,ns,pidns,netns)
     key="V/dev/dri/renderD128"
     original=json.loads(subprocess.check_output([str(rust),key],cwd=root,env={"PATH":str(mounted)}))
+    quota=root/"cg/team/job/cpu.max"
+    quota.write_text("100000 100000")
+    refreshed=json.loads(subprocess.check_output([str(rust),key],cwd=root,env={"PATH":str(mounted)}))
+    quota.write_text("200000 100000")
+    assert original["http"]["cpu"]["cores"]==min(2,len(os.sched_getaffinity(0)))
+    assert refreshed["http"]["cpu"]["cores"]==1
     # Deliberately slow synthetic commands; no actual sleeps in event loop.
     for binary in (root/"bin/df",root/"bin/nvidia-smi"):
         text=binary.read_text().replace("case ","printf 'synthetic\\n' >> probe.log\n/bin/sleep 0.35\ncase ",1)
@@ -41,7 +42,7 @@ def inside(root,rust,c,hostns,hostpid,hostnet):
         s.bind(("127.0.0.1",0));port=s.getsockname()[1]
     assert port not in (18080,18087)
     logfile=(root/"fixture.log").open("wb")
-    args=[str(c),str(root),str(mounted),ns,key,str(original["base"]),netns,str(port)]
+    args=[str(c),str(root),str(mounted),ns,key,netns,str(port)]
     server=subprocess.Popen(args,cwd=root,env={},stdout=logfile,stderr=logfile)
     try:
         for _ in range(100):
@@ -67,6 +68,10 @@ def inside(root,rust,c,hostns,hostpid,hostnet):
                 assert status==200 and body==original["event" if path.endswith("event") else "http"],(path,status,body)
         assert count()==4,count() # one NVIDIA pair + one df pair
         assert request(port,"/fixture/resource-event")== (200,original["event"]) and count()==4
+        # Change only the private synthetic quota. Existing cache stays
+        # stable, expired full snapshot recomputes native affinity/quota.
+        quota.write_text("100000 100000")
+        assert request(port,"/fixture/resource-event")== (200,original["event"])
         # Full cache expires, NVIDIA remains fresh; disconnect in active df.
         time.sleep(3.15)
         peer=socket.create_connection(("127.0.0.1",port),timeout=2)
@@ -76,9 +81,9 @@ def inside(root,rust,c,hostns,hostpid,hostnet):
         start=time.monotonic();assert request(port,"/health",False)[0]==200
         assert time.monotonic()-start<.5
         status,body=request(port,"/api/v1/system/resources")
-        assert status==200 and body==original["http"]
+        assert status==200 and body==refreshed["http"]
         assert count()>=7,count() # canceled sample not cached; new df pair
-        assert request(port,"/fixture/resource-event")== (200,original["event"])
+        assert request(port,"/fixture/resource-event")== (200,refreshed["event"])
     finally:
         if server.poll() is None:server.terminate()
         try:server.wait(timeout=12)

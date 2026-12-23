@@ -4,7 +4,7 @@
 #include "videoroll/system_resource_envelope.h"
 typedef struct vr_resource_test_fixture vr_resource_test_fixture;
 /* Private synthetic mount marker and namespace verification mandatory. */
-vr_resource_test_fixture *vr_resource_test_fixture_new(const char *root,const char *bin,const char *mount_ns,uint64_t cores,bool real_clock);
+vr_resource_test_fixture *vr_resource_test_fixture_new(const char *root,const char *bin,const char *mount_ns,bool real_clock);
 int64_t vr_resource_test_fixture_clock(void *);
 void vr_resource_test_fixture_set_time(vr_resource_test_fixture *,int64_t now);
 vr_resource_cache *vr_resource_test_fixture_cache(vr_resource_test_fixture *,unsigned int capacity);

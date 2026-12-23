@@ -16,9 +16,9 @@ static vr_resource_snapshot_token get(vr_resource_cache *cache,vr_resource_test_
     assert(st==VR_RESOURCE_OK);vr_resource_cache_job_free(job);return result;
 }
 int main(int argc,char **argv){
-    if(argc!=6)return 2;
+    if(argc!=5)return 2;
     const char *key=strcmp(argv[4],"N")?argv[4]+1:NULL;
-    vr_resource_test_fixture *f=vr_resource_test_fixture_new(argv[1],argv[2],argv[3],strtoull(argv[5],NULL,10),false);
+    vr_resource_test_fixture *f=vr_resource_test_fixture_new(argv[1],argv[2],argv[3],false);
     if(!f)return 2;
     vr_resource_cache *cache=vr_resource_test_fixture_cache(f,4U);assert(cache);
     vr_resource_snapshot_token http=get(cache,f,key);vr_resource_test_fixture_set_time(f,2999);

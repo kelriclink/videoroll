@@ -61,7 +61,7 @@ DEFAULT={
  "cpu_start":"cpu 10 1 3 80 6 0 0 0 2 0\n",
  "meminfo":"MemTotal: 8192 kB\nMemAvailable: 2048 kB\n",
  "loadavg":"0.25 0.50 0.75 1/20 123\n",
- "memory.max":"1000","memory.current":"250","cpu.max":"100000 100000",
+ "memory.max":"1000","memory.current":"250","cpu.max":"max 100000",
  "df_root":"Filesystem 1024-blocks Used Available Capacity Mounted on\nsynthetic 1024 512 500 51% /\n",
  "df_media":"Filesystem 1024-blocks Used Available Capacity Mounted on\nsynthetic 4096 1000 3000 25% /synthetic media\n",
  "gpu":"0, Synthetic V100, 32768, 8192, 24576, 57, 65, 111.2\n","procs":"1, 32\n2, 64\n3, 128\n42, 0\n",
@@ -75,6 +75,9 @@ CASES=[
  ("V/dev/dri/renderD128",{"exists":None}),
  ("V/dev/dri/renderD128",{"vendor":"0x10de","gpu":None}),
  ("V/dev/dri/renderD128",{}),
+ ("N",{"leaf.cpu.max":"300000 100000","parent.cpu.max":"200000 100000"}),
+ ("N",{"leaf.cpu.max":"max 100000","parent.cpu.max":"max 100000"}),
+ ("N",{"membership":"2:cpu:/team/job\n","cpu.max":None,"v1.leaf.quota":"200000","v1.leaf.period":"100000"}),
  ("V/dev/dri/renderD129",{"vendor":"\u30000x8086\u3000","pci":" 0x0x1234 \n","driver":"xe","pmu":'[{},{"engines":{"Video":{"unit":"%","busy":0}}}]'}),
  ("V/dev/dri/renderD128",{"pci":None,"driver":None,"pmu":"[{},{}]","memory.max":"max","memory.limit":"100","memory.usage":"150","cpu.max":"max 100000","cpu.quota":"50000","cpu.period":"100000","readiness":'{"ready":true,"sampled_at_unix":1001,"extra":{"synthetic":1}}',"df_media":None}),
 ]
@@ -89,6 +92,18 @@ def make(root,case):
     for key,value in vals.items():
         write(root/key,value)
         if key in CG:write(cg/CG[key],value)
+    # Build a wholly synthetic proc hierarchy; no host cmdline or cgroup.
+    proc=root/"proc";(proc/"self/ns").mkdir(parents=True)
+    for name,src in (("stat","cpu_start"),("meminfo","meminfo"),("loadavg","loadavg")):
+        if (root/src).exists():os.link(root/src,proc/name)
+    write(proc/"self/.vr_parallelism_fixture","synthetic-only")
+    write(proc/"self/cgroup",vals.get("membership","0::/team/job\n"))
+    write(cg/"team/job/cgroup.controllers","cpu")
+    write(cg/"team/job/cpu.max",vals.get("leaf.cpu.max","200000 100000"))
+    write(cg/"team/cpu.max",vals.get("parent.cpu.max","max 100000"))
+    if "v1.leaf.quota" in vals:
+        write(cg/"cpu/team/job/cpu.cfs_quota_us",vals["v1.leaf.quota"])
+        write(cg/"cpu/team/job/cpu.cfs_period_us",vals["v1.leaf.period"])
     # Original native metadata calls run on synthetic directory/symlinks.
     slot=root/"slots"/vals["slot"];slot.mkdir(parents=True)
     (root/"sys").symlink_to(slot)
@@ -114,18 +129,33 @@ case "$1" in
 *) exit 99;;
 esac
 ''');nv.chmod(0o700)
+def mount_synthetic(root,ns,pidns,netns=None):
+    # Pin the private child only; never mutate host affinity.
+    allowed=sorted(os.sched_getaffinity(0));assert allowed
+    os.sched_setaffinity(0,allowed[:min(4,len(allowed))])
+    for name,value in (("mnt",ns),("pid",pidns),("net",netns)):
+        if value is not None:(root/"proc/self/ns"/name).symlink_to(value)
+    mounted=root/"mounted";mounted.mkdir()
+    for a,b in (("cg","/sys/fs/cgroup"),("bin",str(mounted)),("proc","/proc")):
+        subprocess.run(["/usr/bin/mount","--bind",str(root/a),b],check=True)
+    assert Path("/proc/self/.vr_parallelism_fixture").read_text()=="synthetic-only"
+    assert not Path("/proc/self/cmdline").exists()
+    assert Path("/proc/stat").read_text()==(root/"cpu_start").read_text()
+    assert Path("/sys/fs/cgroup/.vr_envelope_mount").read_text()=="synthetic-only"
+    assert (mounted/"nvidia-smi").stat().st_ino==(root/"bin/nvidia-smi").stat().st_ino
+    return mounted
 def inside(root,rust,c,key,hostns,hostpid):
     ns=os.readlink("/proc/self/ns/mnt");pidns=os.readlink("/proc/self/ns/pid")
     assert ns!=hostns and pidns!=hostpid
-    mounted=root/"mounted";mounted.mkdir()
-    for a,b in (("cpu_start","/proc/stat"),("meminfo","/proc/meminfo"),("loadavg","/proc/loadavg"),("cg","/sys/fs/cgroup"),("bin",str(mounted))):
-        subprocess.run(["/usr/bin/mount","--bind",str(root/a),b],check=True)
-    assert Path("/proc/stat").read_text()==(root/"cpu_start").read_text() and Path("/sys/fs/cgroup/.vr_envelope_mount").read_text()=="synthetic-only"
-    assert (mounted/"nvidia-smi").stat().st_ino==(root/"bin/nvidia-smi").stat().st_ino
+    mounted=mount_synthetic(root,ns,pidns)
     original=json.loads(subprocess.check_output([str(rust),key],cwd=root,env={"PATH":str(mounted)}))
-    actual=json.loads(subprocess.check_output([str(c),str(root),str(mounted),ns,key,str(original["base"])],cwd=root,env={},timeout=10))
+    actual=json.loads(subprocess.check_output([str(c),str(root),str(mounted),ns,key],cwd=root,env={},timeout=10))
     assert actual=={"http":original["http"],"event":original["event"]},(key,actual,original)
     assert actual["http"]==actual["event"]["data"] and "synthetic-hidden" not in str(actual)
+    marker=root/"proc/self/.vr_parallelism_fixture";marker.unlink()
+    denied=subprocess.run([str(c),str(root),str(mounted),ns,key],cwd=root,env={},timeout=5,capture_output=True)
+    assert denied.returncode==2 and not denied.stdout
+    marker.write_text("synthetic-only")
 def main():
     libs=[Path(os.environ[k]).resolve() for k in ("VIDEOROLL_SERDE_JSON_RLIB","VIDEOROLL_TOKIO_RLIB")]
     assert all(lib.is_file() for lib in libs) and libs[0].parent==libs[1].parent

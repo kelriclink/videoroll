@@ -513,3 +513,32 @@ files; separate LSan-enabled FD-only run of same 24 quota fixtures +
 resource reads. Full route not_started, helper test-only and existing
 full envelope still uses injected base until separately integrated native
 FD/affinity adapter. No actual GPU/host cgroup/DB/API access.
+
+### Native affinity integrated into private resource envelope
+The original sample_uncached invokes cpu_cores, which first obtains
+std::thread::available_parallelism and then applies the independent
+root cgroup quota fallback. Both estimates now run natively in the
+test fixture worker (trusted synthetic proc/self FD, cgroup FD).
+No reference base is passed as a command-line argument. The entire
+/proc is privately mounted with the fixture's stat/meminfo/loadavg and
+self/cgroup hierarchy; a required marker on the real directory
+proc/self (nofollow) prevents the fixture opening ordinary host
+proc/self. Namespace IDs are checked in the Python private mount/PID
+harness before mounting synthetic proc; its namespace symlinks only
+preserve those IDs for the fixture's checks, not production proof of
+kernel filesystem identity. Private net fixture additionally verifies
+loopback-only interfaces. Pins affect only the private child.
+
+Ten full source-extracted Rust/C envelopes include native v2 ancestor
+limits, unlimited, v1 leaf membership, legacy root fallback and the
+existing GPU/metadata cases; missing synthetic proc/self marker
+rejects the entire fixture before sampling. The private HTTP fixture
+changes a synthetic leaf quota from two to one after initial cached
+snapshot, checks the old cache remains stable, and after expiry and
+canceled request checks the fresh sample exactly matches a separately
+executed original Rust oracle. Concurrent health, bounded admissions,
+one shared sample and active shutdown still covered. No production
+route, WS, auth or hardware activation. Actual CPU affinity estimate
+and hierarchy primitives still lack live trusted FD acquisition and
+absolute deadline/cancel integration for arbitrary host hierarchy;
+GPU collectors and original concurrent probe timing remain unresolved.

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "system_resource_fixture.h"
 #include "videoroll/system_resource_local_collect.h"
+#include "videoroll/system_resource_parallelism.h"
 #include "videoroll/system_resource_probe.h"
 #include "videoroll/system_resource_cache.h"
 #include <assert.h>
@@ -38,7 +39,7 @@ static bytes command(const char *bin,const char *ns,vr_resource_probe_kind kind,
     return (bytes){(unsigned char*)raw,length};
 }
 struct vr_resource_test_fixture {
-    const char *bin,*ns;atomic_int_fast64_t now;bool real_clock;int proc,cg;
+    const char *bin,*ns;atomic_int_fast64_t now;bool real_clock;int proc,cg,proc_self;
     vr_resource_envelope_input in;vr_resource_local_input local;
     bytes files[7],gpu,procs;
     char *snapshots[3];
@@ -65,7 +66,7 @@ static bool full_collect(void *arg,const char *device,const atomic_bool *cancel,
     int64_t now=vr_resource_local_monotonic_ms();
     if(now<0||now>INT64_MAX-10000LL)return false;
     vr_resource_local_snapshot snapshot;
-    uint64_t cores=f->local.parallelism;
+    uint64_t cores=vr_resource_parallelism_estimate(f->proc_self,f->cg,NULL,0U);
     if(vr_resource_local_collect(f->proc,f->cg,cores,now+10000LL,cancel,&snapshot)!=VR_LOCAL_COLLECT_OK)return false;
     f->local=snapshot.input;f->local.media_path="/synthetic media;not-a-shell";
     bytes root=command(f->bin,f->ns,VR_PROBE_DF,"/",cancel),media=command(f->bin,f->ns,VR_PROBE_DF,f->local.media_path,cancel);
@@ -80,7 +81,7 @@ static bool full_collect(void *arg,const char *device,const atomic_bool *cancel,
     return ok;
 }
 
-vr_resource_test_fixture *vr_resource_test_fixture_new(const char *root,const char *bin,const char *ns,uint64_t cores,bool real_clock){
+vr_resource_test_fixture *vr_resource_test_fixture_new(const char *root,const char *bin,const char *ns,bool real_clock){
     if(!root||strncmp(root,"/tmp/vr-resource-probe-envelope-",32U)||!bin||!ns)return NULL;
     char current[128];ssize_t n=readlink("/proc/self/ns/mnt",current,sizeof(current)-1U);
     if(n<=0)return NULL;
@@ -96,13 +97,20 @@ vr_resource_test_fixture *vr_resource_test_fixture_new(const char *root,const ch
     free(marker.p);
     int proc=open("/proc",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if(proc<0){close(cg);close(dir);return NULL;}
+    /* Refuse real proc/self (symlink) and any unmarked fixture directory. */
+    int self=openat(proc,"self",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    marker=self>=0?file(self,".vr_parallelism_fixture",32U):(bytes){0};
+    if(!marker.p||marker.n!=14U||memcmp(marker.p,"synthetic-only",14U)){
+        free(marker.p);if(self>=0)close(self);close(proc);close(cg);close(dir);return NULL;
+    }
+    free(marker.p);
     fixture *f=calloc(1,sizeof(*f));
-    if(!f){close(proc);close(cg);close(dir);return NULL;}
-    f->bin=bin;f->ns=ns;f->proc=proc;f->cg=cg;f->real_clock=real_clock;atomic_init(&f->now,0);
+    if(!f){close(self);close(proc);close(cg);close(dir);return NULL;}
+    f->bin=bin;f->ns=ns;f->proc=proc;f->cg=cg;f->proc_self=self;f->real_clock=real_clock;atomic_init(&f->now,0);
     static const char *names[]={"vendor","pci","slot","driver","pmu","readiness","exists"};
     for(size_t i=0;i<7U;++i)f->files[i]=file(dir,names[i],i==5U?4097U:CAP);
     close(dir);for(size_t i=0;i<4U;++i)trim(&f->files[i]);
-    f->local=(vr_resource_local_input){.media_path="/synthetic media;not-a-shell",.parallelism=cores};
+    f->local=(vr_resource_local_input){.media_path="/synthetic media;not-a-shell"};
     static const unsigned char r1[]="synthetic CUDA_ASR",r2[]="synthetic demucs",r3[]="synthetic resident";
     static const vr_resource_role_specimen roles[]={{1,r1,sizeof(r1)-1U},{2,r2,sizeof(r2)-1U},{3,r3,sizeof(r3)-1U}};
     f->in=(vr_resource_envelope_input){.local=&f->local,.sampled_at="2026-12-23T06:00:00+00:00",.nvidia_at="2026-12-23T06:00:00Z",
@@ -119,7 +127,7 @@ const char *vr_resource_test_fixture_body(const vr_resource_test_fixture *f,uint
 void vr_resource_test_fixture_counts(const vr_resource_test_fixture *f,unsigned int *full,unsigned int *nv){*full=f->full_calls;*nv=f->nv_calls;}
 void vr_resource_test_fixture_free(vr_resource_test_fixture *f){
     if(!f)return;
-    close(f->proc);close(f->cg);
+    close(f->proc_self);close(f->proc);close(f->cg);
     for(size_t i=0;i<7U;++i)free(f->files[i].p);
     for(size_t i=0;i<3U;++i)free(f->snapshots[i]);
     free(f->gpu.p);free(f->procs.p);free(f);

@@ -299,7 +299,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_system_resource_cache_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     # Synthetic DTO envelope + shared cache, not a live resource route.
     add_executable(vr_system_resource_envelope_test tests/system_resource_envelope.c tests/system_resource_fixture.c
-        src/services/system_resource_envelope.c src/services/system_resource_local.c src/services/system_resource_local_collect.c
+        src/services/system_resource_envelope.c src/services/system_resource_local.c src/services/system_resource_local_collect.c src/services/system_resource_parallelism.c
         src/services/system_resource_gpu_projection.c src/services/system_resource_probe.c
         src/services/system_resource_readiness.c src/services/system_resource_cache.c)
     target_include_directories(vr_system_resource_envelope_test PRIVATE include)
@@ -308,7 +308,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     # Separate synthetic LWS listener only in private loopback namespace.
     # Never link to videoroll-c or expose production resource routes.
     add_executable(vr_system_resource_api_fixture_test tests/system_resource_api_fixture.c tests/system_resource_fixture.c
-        src/services/system_resource_envelope.c src/services/system_resource_local.c src/services/system_resource_local_collect.c
+        src/services/system_resource_envelope.c src/services/system_resource_local.c src/services/system_resource_local_collect.c src/services/system_resource_parallelism.c
         src/services/system_resource_gpu_projection.c src/services/system_resource_probe.c
         src/services/system_resource_readiness.c src/services/system_resource_cache.c)
     target_include_directories(vr_system_resource_api_fixture_test PRIVATE include)
