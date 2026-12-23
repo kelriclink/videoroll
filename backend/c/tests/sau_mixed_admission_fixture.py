@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Test-only two SAU targets inside original native mixed admission."""
+import argparse,json,hashlib,pathlib,os,subprocess,tempfile,time
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+from urllib.request import Request,urlopen
+from urllib.error import HTTPError
+import source_recovery_differential as f
+from bilibili_p2_admission_differential import init,js
+from manual_publish_admission_differential import start_trace,stop_trace
+from publish_all_guard_differential import req,fp
+
+A="11111111-1111-4111-8111-000000000071"
+B="11111111-1111-4111-8111-000000000072"
+META={"title":"Fixture licensed video","desc":"Fixture description","tags":["fixture"]}
+RULES={"ai_rules":"fixed synthetic rule","blocked_words":[],"enabled":True}
+REVIEW={"enabled":True,"ok":True,"review_mode":"ai","reviewed":True}
+FP=hashlib.sha256(json.dumps({"meta":META,"revision":3,"rules":RULES,"subtitle":""},ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+VIDEO=b"synthetic-sau-mixed-p1\n"
+SHA=hashlib.sha256(VIDEO).hexdigest()
+DRIVER=f.C.parent/"vr_sau_mixed_admission_driver"
+
+def body(task):
+    return {"platforms":["xiaohongshu","kuaishou"],"account_ids":{"xiaohongshu":A,"kuaishou":B},"video_key":f"v2/render/{task}/fixture.mp4","meta":META}
+
+def seed(root,status="rendered",license="own",owner="rust",video=True,live=True,review=True):
+    t=str(uuid4());key=f"v2/render/{t}/fixture.mp4";p=root/key
+    p.parent.mkdir(parents=True,exist_ok=True)
+    if video:p.write_bytes(VIDEO)
+    f.sql(f"""INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,publish_review_fingerprint,publish_review_approved,publish_review_result,publish_review_checked_at)
+       VALUES('{t}','local','{license}','{status}','{owner}','{FP if review else "f"*64}',true,{js(REVIEW)},now());
+       INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES('{uuid4()}','{t}','video_final','{key}','{SHA}',{len(VIDEO)});
+       INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until) VALUES('{key}','{SHA}',{len(VIDEO)},'{ "live" if live else "deleting"}',now()+interval '2 days');""")
+    if live:f.sql(f"INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role) VALUES('{key}','task','{t}','video_final')")
+    return t
+
+def state(t):
+    return json.loads(f.sql(f"""SELECT jsonb_build_object(
+    'task',(SELECT to_jsonb(t) FROM tasks t WHERE id='{t}'),
+    'batches',(SELECT COALESCE(jsonb_agg(to_jsonb(b) ORDER BY id),'[]') FROM publish_batches b WHERE task_id='{t}'),
+    'jobs',(SELECT COALESCE(jsonb_agg(to_jsonb(j) ORDER BY platform),'[]') FROM publish_jobs j WHERE task_id='{t}'),
+    'events',(SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY aggregate_id),'[]') FROM outbox_events e WHERE aggregate_id IN (SELECT id::text FROM publish_jobs WHERE task_id='{t}')),
+    'ops',(SELECT COALESCE(jsonb_agg(to_jsonb(o) ORDER BY operation_key),'[]') FROM operation_inbox o WHERE task_id='{t}' OR operation_key IN(SELECT operation_key FROM publish_jobs WHERE task_id='{t}')),
+    'flows',(SELECT count(*) FROM vr2_workflows WHERE task_id='{t}'),
+    'assets',(SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY id),'[]') FROM assets a WHERE task_id='{t}'),
+    'storage',(SELECT COALESCE(jsonb_agg(to_jsonb(o) ORDER BY storage_key),'[]') FROM storage_objects o WHERE storage_key LIKE 'v2/render/{t}/%'),
+    'refs',(SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY owner_type,owner_id,role),'[]') FROM storage_object_refs r WHERE storage_key LIKE 'v2/render/{t}/%'))"""))
+
+def validate(s):
+    t=s["task"];b=s["batches"][0]
+    assert len(s["batches"])==1 and len(s["jobs"])==len(s["events"])==len(s["ops"])==2 and s["flows"]==0,s
+    assert t["status"]=="publishing" and t["active_publish_batch_id"]==b["id"]
+    assert t["publish_review_fingerprint"]==FP and t["publish_review_result"]==REVIEW and t["publish_review_approved"]
+    assert b["state"]=="active" and b["request_json"]=={"runtime":"rust-mixed-v1","fingerprint":fp(body(t["id"])),"platforms":["xiaohongshu","kuaishou"],"auto_parent":None}
+    for job in s["jobs"]:
+        p=job["platform"];account=A if p=="xiaohongshu" else B
+        assert job["account_id"]==account and job["state"]=="submitting" and job["batch_id"]==b["id"]
+        assert job["meta_json"]=={"platform":p,"account_id":account,"account_name":"fixture-"+p,"video":{"type":"storage","key":body(t["id"])["video_key"]},"cover":None,"meta":META,"platform_options":{}}
+        event=next(e for e in s["events"] if e["operation_key"]==job["operation_key"])
+        op=next(o for o in s["ops"] if o["operation_key"]==job["operation_key"])
+        assert event["status"]=="native_pending" and event["args_json"]=={"args":[job["id"]],"queue":"social_publish"}
+        assert op["runtime_engine"]=="rust-sau-publish" and op["status"]=="pending" and op["request_json"]=={"job_id":job["id"]}
+        assert all(row.get("lease_owner") is None and row.get("lease_until") is None for row in (job,event,op))
+        assert event["attempt_count"]==op["attempt_count"]==0
+    assert len(s["refs"])==1 and s["refs"][0]["owner_type"]=="task"
+
+def trace_check(path,probe):
+    lines=path.read_text(errors="replace").splitlines()
+    execs=[l for l in lines if "execve(" in l or "execveat(" in l]
+    assert execs and str(f.RUST) in execs[0]
+    assert all(f'execve("{probe}"' in l for l in execs[1:]),execs
+    conns=[l for l in lines if "connect(" in l]
+    assert conns and all(("AF_UNIX" in l and ".s.PGSQL.5432" in l) or ("AF_UNIX" in l and 'sun_path="/var/run/nscd/socket"' in l and "= -1 ENOENT" in l) for l in conns),conns
+
+def main():
+    pa=argparse.ArgumentParser();pa.add_argument("--fixture-netns",action="store_true",required=True);pa.add_argument("--baseline",action="store_true");a=pa.parse_args()
+    assert len(f.sh("ip","-o","link","show").splitlines())==1 and not f.sh("ip","route","show")
+    orig=f.env_for;rust=c=None
+    with tempfile.TemporaryDirectory(prefix="vr-sau-mixed-") as tmp:
+        root=pathlib.Path(tmp);probe=root/"fixture-ffprobe"
+        probe.write_text("""#!/bin/sh
+[ "$#" = 7 ] && [ "$1" = "-v" ] && [ "$2" = "error" ] && [ "$3" = "-show_entries" ] && [ "$5" = "-of" ] && [ "$6" = "json" ] || exit 8
+case "$7" in /tmp/vr-sau-mixed-*/v2/render/*/fixture.mp4) ;; *) exit 9 ;; esac
+IFS= read -r bytes < "$7" || exit 10
+[ "$bytes" = "synthetic-sau-mixed-p1" ] || exit 11
+printf '%s\n' '{"format":{"duration":"1.0"},"streams":[{"codec_type":"video"}]}'
+""");probe.chmod(0o700)
+        f.env_for=lambda rt,db:dict(orig(rt,db),VIDEOROLL_V2_FFPROBE=str(probe),VIDEOROLL_V2_ENABLE_SAU_PUBLISH="true",VIDEOROLL_V2_SOCIAL_PUBLISHER_URL="http://127.0.0.1:9",VIDEOROLL_V2_SAU_STORAGE_ROOT=str(rt),INTERNAL_API_SECRET="synthetic-fixture-secret-only",VIDEOROLL_V2_NATIVE_OUTBOX_ONLY="true",VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH="true",VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH="true")
+        try:
+            db=init(root)
+            marker=uuid4().hex;f.sql(f"CREATE TABLE sau_mixed_fixture_marker(marker text PRIMARY KEY);INSERT INTO sau_mixed_fixture_marker VALUES('{marker}')")
+            for p,id in (("xiaohongshu",A),("kuaishou",B)):
+                f.sql(f"INSERT INTO accounts(id,platform,name,secrets_encrypted,is_active,check_state) VALUES('{id}','{p}','fixture-{p}','',true,'valid')")
+            f.sql(f"INSERT INTO app_settings(key,value_json,version) VALUES('publish.platforms',{js({'xiaohongshu':True,'kuaishou':True})},1),('publish.review.settings',{js(RULES)},1)")
+            rust=start_trace(root,db);c=f.start(f.C,root,db)
+            def rust_call(t):return req(rust[2],t,body(t))[:2]
+            def c_call(t):return req(c[2],t,body(t))[:2]
+            t=seed(root);before=state(t)
+            x=rust_call(t);print("ORIGINAL",x,flush=True);assert x[0]==200,x
+            after=state(t);validate(after);assert after["assets"]==before["assets"] and after["refs"]==before["refs"] and after["storage"]==before["storage"]
+            assert c_call(t)==x and state(t)==after
+            print("PASS original positive two-SAU native mixed fixture / C existing receipt replay; no credentials/model/worker",flush=True)
+        finally:
+            if c:f.stop(c)
+            if rust:stop_trace(rust);trace_check(rust[3],probe)
+            if f.created:subprocess.run(["docker","rm","-f","-v",f.CONTAINER],stdout=subprocess.DEVNULL,check=True)
+if __name__=="__main__":main()
