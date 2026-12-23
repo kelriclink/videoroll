@@ -11,18 +11,23 @@
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
 | `orchestrator_api` | 132 | 83 | 6 | 43 |
-| `subtitle_service` | 55 | 5 | 1 | 49 |
+| `subtitle_service` | 55 | 9 | 1 | 45 |
 | `youtube_ingest` | 9 | 9 | 0 | 0 |
 | `bilibili_publisher` | 10 | 3 | 0 | 7 |
 | `social_publisher` | 9 | 0 | 0 | 9 |
 | `egress_gateway` | 2 | 0 | 0 | 2 |
-| **合计** | **217** | **100** | **7** | **110** |
+| **合计** | **217** | **104** | **7** | **106** |
 
 当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
 
 最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
 
 迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+
+### 本次迁移记录：字幕词典更新与删除
+- 编码前逐项核对 Rust `subtitle_dictionary_v1.rs::{allow_write,SourceUpdate,put_source,delete_source,EntryUpdate,put_entry,delete_entry,Source,Entry::value}` 及 router、`legacy_service_v1.rs::guard`、`legacy_contracts.rs::service_router`、`error.rs::AppError`、`migrations/vr_schema/auto_migrate.py` 的 sources/entries/import_batches 级联约束、原 `python_rust_subtitle_render_diff.py` 更新/禁用/删除 fixture、`contract_orchestrator_v6.py`、`DictionaryPage.tsx` 前端。
+- C 在原两种 HTTP 鉴权后接入 PUT/DELETE sources/{id} 与 entries/{id}。保留 `VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES=true|1` 显式写 gate、Option null/空对象无写入、优先级 [-1000,1000]、Unicode trim、未知字段忽略、类型/重复已知字段拒绝、业务 400/404/409 detail、原 source 更新 RETURNING、entry 更新后同事务读取并提交，删除依原 PG FK cascade，不额外更改 entry_count/usage_count。共用原读投影，未复制 schema 或增加配置。
+- `subtitle_dictionary_write_differential.py`：单个隔离 PG18 原 schema，Rust/C 真 API+standalone 每种入口 25 组更新/拒绝/重复删除/删除后读取状态请求，逐步对比 response 和完整表快照（updated_at 按同一 mutation/未变边界归一），默认禁用写 gate、匿名与错误 HMAC 均拒绝且 DB 不变；Debug 构建通过。未迁移 create/import/lookup/promote；尚未覆盖所有 MIME/非 canonical UUID/typed extractor 文本形状与全部并发竞态，故 inventory_only。
 
 ### 本次迁移记录：字幕词典只读管理
 - 编码前对照 Rust `subtitle_dictionary_v1.rs::{Source,Entry,Entry::value,source_value,sources,entries,presets,router}`、原 bootstrap SQL 的 `translation_dictionary_sources/entries`、`legacy_contracts.rs::service_router`、`legacy_service_v1.rs::{Boundary,guard}`、`parity.rs::V1_ADAPTERS`、原 `python_rust_subtitle_render_diff.py` dictionary fixture、`contract_orchestrator_v6.py` gateway 及 `src/web/src/pages/DictionaryPage.tsx` 的请求。GET 不触发写权限 gate、不更新使用量，复用原参数绑定查询、优先级/更新时间、source_id、语言、enabled、domain、关键词、limit/offset，保留 arbitrary JSON metadata/tags/aliases/examples 及翻译字符串原值；剔除 Unicode 空白和非字符串翻译，与 Rust 相同。

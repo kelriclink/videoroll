@@ -8,4 +8,8 @@ bool vr_dictionary_sources(vr_db_pool *db, const char *enabled, const char *term
 bool vr_dictionary_entries(vr_db_pool *db, const char *const filters[8],
                             char **response, vr_error *error);
 const char *vr_dictionary_presets(void);
+/* Original opt-in update/delete subresource; returns HTTP status. */
+int vr_dictionary_write(vr_db_pool *db,bool entry,bool deleting,const char *id,
+                        const char *raw,size_t raw_length,char **response,
+                        const char **detail,vr_error *error);
 #endif

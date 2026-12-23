@@ -1853,6 +1853,44 @@ static bool subtitle_dictionary_read_route(const vr_route_contract *route) {
          strcmp(route->handler,"list_dictionary_entries_view")==0);
 }
 
+static int subtitle_dictionary_write_handler(struct lws *wsi, vr_http_session *session,
+                                             const vr_http_context *context,const char *path,
+                                             const char *handler) {
+    const bool entry=strcmp(handler,"update_dictionary_entry_view")==0 ||
+                     strcmp(handler,"delete_dictionary_entry_view")==0;
+    const bool deleting=strcmp(session->method,"DELETE")==0;
+    const char *prefix=entry?"/subtitle/dictionaries/entries/":"/subtitle/dictionaries/sources/";
+    if (strncmp(path,prefix,strlen(prefix))!=0 || !valid_uuid_text(path+strlen(prefix)))
+        return queue_response(wsi,session,400,"{\"detail\":\"invalid dictionary UUID\"}");
+    if (!deleting) {
+        char media[VR_HTTP_HEADER_CAPACITY];
+        if (!copy_header(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,media))
+            return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
+        size_t len=strcspn(media,";");
+        while (len>0 && (media[len-1]==' ' || media[len-1]=='\t')) --len;
+        bool json_type=(len==16 && strncasecmp(media,"application/json",16)==0) ||
+            (len>17 && strncasecmp(media,"application/",12)==0 &&
+             strncasecmp(media+len-5,"+json",5)==0);
+        if (!json_type) return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
+    }
+    char *response=NULL;
+    const char *detail=NULL;
+    vr_error error;
+    int status=vr_dictionary_write(context->database,entry,deleting,path+strlen(prefix),
+                         session->request_body,session->request_body_length,&response,&detail,&error);
+    if (status!=200) return queue_render_management_detail(wsi,session,(unsigned)status,detail);
+    int result=queue_response(wsi,session,200,response);
+    free(response);
+    return result;
+}
+static bool subtitle_dictionary_write_route(const vr_route_contract *route) {
+    return strcmp(route->service,"subtitle_service")==0 &&
+        (strcmp(route->handler,"update_dictionary_source_view")==0 ||
+         strcmp(route->handler,"delete_dictionary_source_view")==0 ||
+         strcmp(route->handler,"update_dictionary_entry_view")==0 ||
+         strcmp(route->handler,"delete_dictionary_entry_view")==0);
+}
+
 static bool execution_uuid_from_path(const char *path, char output[37]) {
     static const char prefix[] = "/render-management/executions/";
     const char *segment;
@@ -3288,6 +3326,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
                                   "{\"detail\":\"Not Found\"}");
         }
+        if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
         if (strcmp(route->service, "bilibili_publisher") == 0 && strcmp(path,"/bilibili/publish/settings")==0)
             return bilibili_settings_handler(wsi,session,context);
@@ -3480,6 +3519,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
     if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
     if (strcmp(route->service, "subtitle_service") == 0 &&
         (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
