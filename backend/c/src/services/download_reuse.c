@@ -501,10 +501,11 @@ static int open_recovery_parent(const char *root, const char *key, vr_error *err
  * historical checksum/path proof; Index-Echo is deliberately not claimed. */
 static bool ordinary_download(vr_db_pool *database, const vr_config *config,
                               const char *task_id, const char *workflow_id, bool acquire,
-                              bool *settled, vr_error *error) {
+                              const vr_download_job_lease *selected, bool *settled, vr_error *error) {
     *settled = false;
     const char *backend = getenv("VIDEOROLL_V2_DUBBING_BACKEND");
-    if (backend && strcmp(backend,"index-echo")==0) return true;
+    if (backend && strcmp(backend,"index-echo")==0) return selected ?
+        vr_download_worker_scope_defer(database,selected,"Index-Echo execution not migrated",error) : true;
     if (!uuid_text(task_id) || !uuid_text(workflow_id)) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"task and workflow must be UUIDs");
         return false;
@@ -515,13 +516,17 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     vr_db_result *row=NULL;
     vr_db_transaction *tx=NULL;
     vr_download_job_lease lease={0};
-    bool claimed=false, suspended=false, okay=false, fresh=false, historical=false;
+    bool claimed=selected!=NULL, suspended=false, okay=false, fresh=false, historical=false;
+    if (selected) lease=*selected;
+    const char *outside_scope=NULL;
     bool mapped_failure=false, invalid_dispatch=false;
     vr_error dispatch_error={0};
     char *candidate_key=NULL;
     vr_youtube_downloaded_info *info=NULL;
     vr_youtube_downloaded_cover *cover=NULL;
     int fd=-1, destination=-1;
+    verification_guard guard={database,config,&lease,&suspended,0.0,0.0};
+    if (selected && !verification_active(&guard,error)) goto done;
     if (!vr_db_query_params(database,
         "SELECT a.id::text,a.storage_key,a.sha256,a.size_bytes::text,t.source_type::text,t.source_url"
         " FROM tasks t JOIN vr2_workflows w ON w.task_id=t.id"
@@ -534,7 +539,11 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         " AND NOT COALESCE(w.configuration->'manual_download_only'='true'::jsonb,false)"
         " AND NOT (w.configuration ? 'source_recovery')",
         3,(const char *const[]){task_id,workflow_id,acquire?"true":"false"},&row,error)) goto done;
-    if (vr_db_result_rows(row)==0U) { okay=true; goto done; }
+    if (vr_db_result_rows(row)==0U) {
+        if (selected) outside_scope="ordinary workflow changed after claim";
+        else okay=true;
+        goto done;
+    }
     for (size_t i=0;i<N;++i) {
         const char *value=vr_db_result_value(row,0,i,NULL);
         if (value && !(fields[i]=strdup(value))) {
@@ -573,14 +582,21 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         if (acquire && uuid_text(id) && strcasecmp(id,task_id)!=0) {
             vr_error_set(&dispatch_error,VR_ERROR_CONFLICT,"source storage key does not belong to task");
             invalid_dispatch=true;
-        } else {okay=true;goto done;}
+        } else {
+            if (selected) outside_scope="registered media namespace not migrated";
+            else okay=true;
+            goto done;
+        }
     }
     uint64_t opened_size=0,size=0;
     if (!fresh && !invalid_dispatch) {
         fd=vr_storage_open_file(config->storage_root,fields[KEY],&opened_size,error);
         if (fd<0) {
             if (error->code!=VR_ERROR_NOT_FOUND) {
-                if (!acquire || !error->system_errno) goto done;
+                if (!acquire || !error->system_errno) {
+                    if (selected && !error->system_errno) outside_scope="registered media path not safely readable";
+                    goto done;
+                }
                 /* Definite syscall failure can settle under the scoped lease,
                  * without guessing that a registered inaccessible file is absent. */
                 dispatch_error=*error;invalid_dispatch=true;
@@ -591,14 +607,15 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
             }
         } else if (opened_size==0) {
             /* Never let a downloader overwrite even an empty historical path. */
-            okay=true;goto done;
+            if (selected) outside_scope="empty registered media path requires reconciliation";
+            else okay=true;
+            goto done;
         }
     }
-    if (!vr_download_claim_ordinary(database,task_id,workflow_id,config->job_lease_seconds,
+    if (!selected && !vr_download_claim_ordinary(database,task_id,workflow_id,config->job_lease_seconds,
                                    &lease,&claimed,error)) goto done;
     if (!claimed) {okay=true;goto done;}
     if (invalid_dispatch) {*error=dispatch_error;mapped_failure=true;goto done;}
-    verification_guard guard={database,config,&lease,&suspended,0.0,0.0};
     const bool transferred=fresh||historical;
     if (historical) {
         if (!fields[SHA] || strlen(fields[SHA])!=64U ||
@@ -857,6 +874,7 @@ done:
         vr_error original=*error;
         if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
         if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
+        if (outside_scope) return vr_download_worker_scope_defer(database,&lease,outside_scope,error);
         if (original.system_errno==ENOSPC)
             return vr_download_worker_defer(database,&lease,"disk space unavailable",error);
         if (original.system_errno) {
@@ -878,13 +896,29 @@ done:
 bool vr_download_ordinary_reuse(vr_db_pool *database, const vr_config *config,
                                 const char *task_id, const char *workflow_id,
                                 bool *settled, vr_error *error) {
-    return ordinary_download(database,config,task_id,workflow_id,false,settled,error);
+    return ordinary_download(database,config,task_id,workflow_id,false,NULL,settled,error);
 }
 
 bool vr_download_ordinary_run(vr_db_pool *database, const vr_config *config,
                                const char *task_id, const char *workflow_id,
                                bool *settled, vr_error *error) {
-    return ordinary_download(database,config,task_id,workflow_id,true,settled,error);
+    return ordinary_download(database,config,task_id,workflow_id,true,NULL,settled,error);
+}
+
+bool vr_download_ordinary_tick(vr_db_pool *database, const vr_config *config,
+                               bool *processed, bool *settled, vr_error *error) {
+    vr_download_job_lease lease={0};
+    if (!database || !config || !processed || !settled || !error) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid ordinary tick arguments");
+        return false;
+    }
+    *processed=false; *settled=false;
+    /* Rust permits cooperative pause only for local execution. Do not claim
+     * under the not-yet-migrated remote worker dispatch configuration. */
+    if (config->remote_renderer_enabled || config->worker_gateway) return true;
+    if (!vr_download_claim_ordinary_next(database,config->job_lease_seconds,&lease,processed,error)) return false;
+    if (!*processed) return true;
+    return ordinary_download(database,config,lease.task_id,lease.workflow_id,true,&lease,settled,error);
 }
 
 /* A bounded recovery-worker checkpoint: use an already completed source only.

@@ -30,6 +30,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
+    (void)printf("  %s download-ordinary-tick\n", program);
     (void)printf("  %s download-recovery-checkpoint TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-tick TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-run TASK_ID WORKFLOW_ID\n", program);
@@ -219,6 +220,32 @@ static int download_reuse(const char *task_id, const char *workflow_id, bool rec
 #endif
 }
 
+static int download_ordinary_tick(void) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error;
+    vr_db_pool *database=NULL;
+    bool processed=false, settled=false;
+    if (!vr_config_load(&config,&error) ||
+        !vr_db_pool_open(config.database_url,1U,10U,&database,&error)) {
+        (void)fprintf(stderr,"ordinary download tick setup: %s\n",error.message);
+        return 1;
+    }
+    bool okay=vr_download_ordinary_tick(database,&config,&processed,&settled,&error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr,"ordinary download tick: %s\n",error.message);
+        return 1;
+    }
+    (void)printf("ordinary download processed: %s; settled: %s\n",
+                 processed?"yes":"no",settled?"yes":"no");
+    return 0;
+#else
+    (void)fprintf(stderr,"download-ordinary-tick requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
@@ -248,6 +275,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "download-ordinary-reuse") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], false, false, false, true);
+    }
+    if (strcmp(argv[1], "download-ordinary-tick") == 0 && argc == 2) {
+        return download_ordinary_tick();
     }
     if (strcmp(argv[1], "download-ordinary-run") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], false, false, true, true);

@@ -88,6 +88,10 @@ bool vr_download_worker_fail(vr_db_pool *database, const vr_download_job_lease *
                              const char *message, vr_error *error);
 bool vr_download_worker_defer(vr_db_pool *database, const vr_download_job_lease *lease,
                               const char *infrastructure, vr_error *error);
+/* Migration-only bounded fallback for an unsupported ordinary path. Refund
+ * the exact lease, delay 60s, preserve previous errors, no circuit breaker. */
+bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_lease *lease,
+                                    const char *reason, vr_error *error);
 /* Read the original durable global queue pause gate. */
 bool vr_download_queue_paused(vr_db_pool *database, bool *paused, vr_error *error);
 /* Renew only a live, current-generation YouTube download lease. */

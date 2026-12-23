@@ -265,14 +265,15 @@ static bool download_settlement_command(vr_db_transaction *tx, const char *sql,
 }
 
 static bool download_worker_settle(vr_db_pool *database, const vr_download_job_lease *lease,
-                                   bool failure, const char *message, vr_error *error) {
+                                   bool failure, bool outside_scope, const char *message, vr_error *error) {
     vr_db_transaction *tx = NULL;
     vr_db_result *row = NULL;
     bool okay = false, triggered = false;
     char gen[16], attempt[16], delay[16];
     if (database == NULL || lease == NULL || error == NULL || lease->generation < 1 ||
         (failure && message == NULL) ||
-        (!failure && message != NULL && strcmp(message,"upstream connection unavailable") != 0 &&
+        (outside_scope && (!message || !*message || failure)) ||
+        (!failure && !outside_scope && message != NULL && strcmp(message,"upstream connection unavailable") != 0 &&
                                         strcmp(message,"disk space unavailable") != 0)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid download worker settlement");
         return false;
@@ -338,13 +339,13 @@ static bool download_worker_settle(vr_db_pool *database, const vr_download_job_l
             "UPDATE operation_inbox SET status='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL,"
             " attempt_count=GREATEST(0,attempt_count-1),available_at=now()+CASE WHEN $2::text IS NULL"
             " THEN interval '0 seconds' ELSE interval '60 seconds' END,"
-            " last_error=COALESCE($2,last_error),updated_at=now() WHERE id=$1::uuid AND runtime_engine='rust-v2'",
-            2,(const char *const[]){lease->job_id,message},true,error) ||
+            " last_error=CASE WHEN $3::boolean THEN last_error ELSE COALESCE($2,last_error) END,updated_at=now() WHERE id=$1::uuid AND runtime_engine='rust-v2'",
+            3,(const char *const[]){lease->job_id,message,outside_scope?"true":"false"},true,error) ||
             !download_settlement_command(tx,
             "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
             " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,$3::text,jsonb_build_object('stage','download','reason',$4::text))",
-            4,(const char *const[]){lease->workflow_id,lease->job_id,message?"job.infrastructure_deferred":"job.global_paused",message},true,error)) goto done;
-        if (message && !failure_record_queue_error(tx,lease->task_id,"download",message,strlen(message),&triggered)) {
+            4,(const char *const[]){lease->workflow_id,lease->job_id,outside_scope?"job.ordinary_scope_deferred":message?"job.infrastructure_deferred":"job.global_paused",message},true,error)) goto done;
+        if (message && !outside_scope && !failure_record_queue_error(tx,lease->task_id,"download",message,strlen(message),&triggered)) {
             vr_error_set(error,VR_ERROR_INTERNAL,"unable to record infrastructure deferral"); goto done;
         }
     }
@@ -361,12 +362,17 @@ done:
 
 bool vr_download_worker_fail(vr_db_pool *database, const vr_download_job_lease *lease,
                              const char *message, vr_error *error) {
-    return download_worker_settle(database,lease,true,message,error);
+    return download_worker_settle(database,lease,true,false,message,error);
 }
 
 bool vr_download_worker_defer(vr_db_pool *database, const vr_download_job_lease *lease,
                               const char *infrastructure, vr_error *error) {
-    return download_worker_settle(database,lease,false,infrastructure,error);
+    return download_worker_settle(database,lease,false,false,infrastructure,error);
+}
+
+bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_lease *lease,
+                                    const char *reason, vr_error *error) {
+    return download_worker_settle(database,lease,false,true,reason,error);
 }
 
 bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,
