@@ -24,4 +24,11 @@ bool vr_subtitle_embedding_response(vr_embedding_response_kind kind,
                                      const char *json, size_t json_length,
                                      vr_embedding_vector *out, vr_error *error);
 
+/* Returns an owned, bounded pgvector-style literal in the original Rust
+ * representation. The pure RAG variant also rejects all-zero vectors. */
+bool vr_subtitle_embedding_vector_literal(const vr_embedding_vector *vector,
+                                           char **literal, vr_error *error);
+bool vr_subtitle_embedding_rag_literal(const vr_embedding_vector *vector,
+                                       char **literal, vr_error *error);
+
 #endif

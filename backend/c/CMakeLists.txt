@@ -128,6 +128,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_queue.c
         src/services/subtitle_embedding_runtime.c
         src/services/subtitle_embedding_vector.c
+        src/services/subtitle_embedding_literal.c
         src/services/subtitle_embedding_models.c
         src/services/subtitle_agent_skills.c
         src/services/subtitle_agents.c
@@ -210,6 +211,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_egress_resolver_stage_test tests/egress_resolver_stage.c)
     target_link_libraries(vr_egress_resolver_stage_test PRIVATE vr_egress_policy)
     target_compile_options(vr_egress_resolver_stage_test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_subtitle_embedding_literal_test tests/subtitle_embedding_literal.c)
+    target_link_libraries(vr_subtitle_embedding_literal_test PRIVATE vr_services)
+    target_compile_options(vr_subtitle_embedding_literal_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_subtitle_embedding_vector_test tests/subtitle_embedding_vector.c)
     target_link_libraries(vr_subtitle_embedding_vector_test PRIVATE vr_services)
