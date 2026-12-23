@@ -4541,6 +4541,45 @@ static int subtitle_report_handler(struct lws *wsi,vr_http_session *session,
         context_mode?VR_FS_SUBTITLE_CONTEXT:VR_FS_SUBTITLE_QUALITY,canonical);
 }
 
+/* Only the remaining GET browser wildcard uses this refusal decision.
+ * Original legacy_allowed + native_extension; no transport or concrete
+ * handler changes. The path has already been normalized by LWS, which
+ * must be fixed at raw ingress separately. */
+static bool subtitle_browser_get_allowed(const char *path) {
+    static const char *const paths[]={
+        "/subtitle/settings","/subtitle/models","/subtitle/task_queue",
+        "/subtitle/asr/settings","/subtitle/translate/settings","/subtitle/asr/runtime",
+        "/subtitle/auto/profile","/subtitle/translate/model-providers",
+        "/subtitle/hardware/intel","/subtitle/embedding/runtime","/subtitle/agents/runs",
+        "/subtitle/agent/skills","/subtitle/dictionaries/sources","/subtitle/dictionaries/entries",
+        "/subtitle/dictionaries/import-presets","/subtitle/knowledge/items",
+        "/subtitle/task_queue/broker","/subtitle/task_queue/settings",
+        "/subtitle/embedding/models","/subtitle/agents/videos"
+    };
+    for(size_t i=0;i<sizeof(paths)/sizeof(paths[0]);i++)if(!strcmp(path,paths[i]))return true;
+    if(vr_route_path_matches("/subtitle/jobs/{job_id}",path))return true;
+    if(vr_route_path_matches("/subtitle/translate/model-providers/{provider_id}/remote-models",path)) {
+        const char prefix[]="/subtitle/translate/model-providers/";
+        const char *id=path+sizeof(prefix)-1U,*end=strchr(id,'/');
+        size_t n=end?(size_t)(end-id):0U;
+        if(!n||n>128U)return false;
+        for(size_t i=0;i<n;i++) {
+            unsigned char c=(unsigned char)id[i];
+            if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'))
+                return false;
+        }
+        return true;
+    }
+    char id[37],message[VR_HTTP_PATH_CAPACITY+256U];
+    if(vr_route_path_matches("/subtitle/agents/runs/{run_id}",path))
+        return read_uuid_from_path(path,"/subtitle/agents/runs/","run_id",NULL,id,message);
+    if(vr_route_path_matches("/subtitle/tasks/{task_id}/quality",path))
+        return read_uuid_from_path(path,"/subtitle/tasks/","task_id","/quality",id,message);
+    if(vr_route_path_matches("/subtitle/tasks/{task_id}/translation-context",path))
+        return read_uuid_from_path(path,"/subtitle/tasks/","task_id","/translation-context",id,message);
+    return false;
+}
+
 static int remote_models_handler(struct lws *wsi,vr_http_session *session,
                                   vr_http_context *context,const char *path) {
     static const char prefix[]="/subtitle/translate/model-providers/";
@@ -5371,6 +5410,13 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         !strcmp(route->handler,"proxy_youtube_browser_operation"))
         return queue_response(wsi,session,HTTP_STATUS_NOT_FOUND,
                               "{\"detail\":\"youtube browser operation not found\"}");
+    if (!strcmp(session->method,"GET") &&
+        !strcmp(route->service,"orchestrator_api") &&
+        !strcmp(route->handler,"proxy_subtitle_browser_operation") &&
+        !subtitle_browser_get_allowed(path))
+        return queue_response(wsi,session,404U,
+            "{\"detail\":\"subtitle browser operation not found\"}");
+
     if (subtitle_agent_route(route)) return subtitle_agent_handler(wsi,session,context,path,route->handler);
     if (strcmp(route->service,"subtitle_service")==0 &&
         (strcmp(route->handler,"get_task_subtitle_quality")==0 || strcmp(route->handler,"get_task_translation_context")==0 ||
