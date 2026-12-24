@@ -504,6 +504,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_subtitle_intel_projection_test PRIVATE include)
     target_link_libraries(vr_subtitle_intel_projection_test PRIVATE vr_yyjson PkgConfig::ICU_UC m)
     target_compile_options(vr_subtitle_intel_projection_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    # Synthetic virtual Whisper upload accounting; no multipart or filesystem.
+    add_executable(vr_whisper_upload_wire_test tests/whisper_upload_wire.c src/services/whisper_upload_wire.c)
+    target_include_directories(vr_whisper_upload_wire_test PRIVATE include)
+    target_link_libraries(vr_whisper_upload_wire_test PRIVATE vr_yyjson PkgConfig::ICU_UC)
+    target_compile_options(vr_whisper_upload_wire_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # CPU/memory/cgroup/disk-only projection, no runtime HTTP/diagnostic route.
     add_executable(vr_system_resource_local_test tests/system_resource_local.c src/services/system_resource_local.c)
     target_include_directories(vr_system_resource_local_test PRIVATE include)
