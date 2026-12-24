@@ -319,6 +319,15 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_desktop_grants_transaction_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Debug-only explicit target; validation of fixture HTTP headers only.
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        # Dormant V2 event read core: only the explicit disposable-DB
+        # fixture links it; no live V2 router/server/install target.
+        add_library(vr_workflow_event_read STATIC EXCLUDE_FROM_ALL src/services/workflow_event_read.c)
+        target_include_directories(vr_workflow_event_read PUBLIC include)
+        target_link_libraries(vr_workflow_event_read PUBLIC vr_db vr_app)
+        target_compile_options(vr_workflow_event_read PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        add_executable(vr_workflow_event_read_fixture EXCLUDE_FROM_ALL tests/workflow_event_read_fixture.c)
+        target_link_libraries(vr_workflow_event_read_fixture PRIVATE vr_workflow_event_read)
+        target_compile_options(vr_workflow_event_read_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         add_executable(vr_desktop_grants_headers_fixture EXCLUDE_FROM_ALL tests/desktop_grants_headers_fixture.c)
         target_link_libraries(vr_desktop_grants_headers_fixture PRIVATE vr_services vr_external_deps)
         target_compile_options(vr_desktop_grants_headers_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
