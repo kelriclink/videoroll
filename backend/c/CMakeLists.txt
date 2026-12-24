@@ -345,6 +345,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
         tests/rag_context_driver.c src/services/rag_context_fixture.c)
     target_link_libraries(vr_rag_context_driver PRIVATE vr_services vr_crypto)
     target_compile_options(vr_rag_context_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Dormant typed fictional marker counters; no real text or telemetry linkage.
+    add_executable(vr_trace_counter_fixture EXCLUDE_FROM_ALL
+        tests/trace_counter_fixture.c src/services/trace_counter_fixture.c)
+    target_include_directories(vr_trace_counter_fixture PRIVATE include)
+    target_link_libraries(vr_trace_counter_fixture PRIVATE vr_yyjson)
+    target_compile_options(vr_trace_counter_fixture PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     # Dormant pure synthetic Index result / virtual event ledger only.
     add_executable(vr_index_event_fixture EXCLUDE_FROM_ALL
         tests/index_event_fixture.c src/services/index_event_fixture.c)
