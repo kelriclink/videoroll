@@ -15,6 +15,7 @@ option(VR_WITH_EGRESS_FETCH_CONTRACT_TEST "Build offline noninstallable egress f
 option(VR_WITH_REALTIME_CONTRACT_TEST "Build offline noninstallable realtime protocol contract test" OFF)
 option(VR_WITH_WHISPER_ZIP_FIXTURE_TEST "Build private synthetic-only Whisper ZIP extraction test" OFF)
 option(VR_WITH_CATALOG_PAYLOAD_FIXTURE_TEST "Build standalone synthetic-only catalog payload receipt test" OFF)
+option(VR_WITH_TRANSLATION_RECEIPT_FIXTURE_TEST "Build standalone synthetic translation receipt fixture" OFF)
 
 include(cmake/Dependencies.cmake)
 
@@ -1007,6 +1008,14 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_include_directories(vr_catalog_virtual_receipts_test PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}")
         target_link_libraries(vr_catalog_virtual_receipts_test PRIVATE vr_yyjson PkgConfig::ICU_UC)
         target_compile_options(vr_catalog_virtual_receipts_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    endif()
+    # Dormant opt-in translation receipt; only pure extracted fragments.
+    if(VR_WITH_TRANSLATION_RECEIPT_FIXTURE_TEST)
+        include(cmake/TranslationReceiptFixture.cmake)
+        add_executable(vr_translation_virtual_receipt_test tests/translation_virtual_receipt.c src/services/translation_virtual_receipt.c src/app/error.c)
+        target_include_directories(vr_translation_virtual_receipt_test PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}")
+        target_link_libraries(vr_translation_virtual_receipt_test PRIVATE vr_yyjson PkgConfig::ICU_UC)
+        target_compile_options(vr_translation_virtual_receipt_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     endif()
     # Marker-gated private Unix PG no-op rebuild fixture; never link to HTTP.
     add_executable(vr_knowledge_rebuild_noop_fixture_test tests/knowledge_rebuild_noop_fixture.c src/services/knowledge_rebuild_noop_fixture.c)
