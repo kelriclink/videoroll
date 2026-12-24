@@ -902,3 +902,40 @@ full source-extracted fixture (synthetic proc/cgroup/device and fake
 command executables, fixed clock), fixes the supplied parallelism to 8
 to match C, and checks both entire enabled/disabled output objects.
 No real host telemetry, production DB, or live route access.
+
+### Independent owned NVIDIA JSON subcache (synthetic only)
+
+Rust `nvidia_sample` holds its own mutex, reuses both valid public values
+and literal null for 10 seconds after completion, and stamps the cache
+only after the two synthetic-query results have been decoded; native
+query failure publishes null. The outer `sample` holds the 3s
+device-key cache separately, so even a new Intel key or failed full
+sample must not re-probe an already fresh NVIDIA result. A cancellation
+during the later full sample may leave the earlier completed NVIDIA
+result in cache. Original actual commands and process-role acquisition
+remain deliberately out of this component.
+
+`vr_resource_cache_create_json_nvidia` adds an opt-in two-callback owned
+JSON mode alongside the previously tested token and local-only modes.
+The worker alone holds the independent bounded immutable NVIDIA fragment;
+a full sampler borrows it only for the callback and copies it into its
+owned result. The fragment is completion-stamped and independent of
+Intel key. A successful literal null is a cached unavailable sample;
+internal callback failure or empty/oversize owned text is not cached.
+Both callbacks must return valid public JSON and transfer even error
+buffers; cache enforces ownership and byte cap as in local-only mode,
+not JSON parsing or hardware-data validity. Cancellation before the
+NVIDIA completion check does not publish late data; a cancellation
+after that independent check may retain the completed probe even if
+full completion fails. Old full values remain independent owned snapshots
+and survive NVIDIA replacement and shutdown. No live caller changed,
+no device or command probe, no new route or registry state.
+
+Dedicated pure test checks 15 actual owned values against original
+Rust source-derived TTL/key/null oracle, completion stamp independent
+of request-start time, failure and oversized refusal, literal null reuse,
+retention across replacement/drain, a cancelled blocked probe and a
+timed-out full callback after independent probe completion. Existing
+token and local-only cache regression must be rerun after this shared
+coordinator change; full fixture and local/DB integration behavior
+otherwise unchanged.

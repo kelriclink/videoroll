@@ -419,6 +419,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_system_resource_cache_test PRIVATE include)
     target_link_libraries(vr_system_resource_cache_test PRIVATE Threads::Threads)
     target_compile_options(vr_system_resource_cache_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    # Owned public NVIDIA JSON subcache, synthetic callbacks only.
+    add_executable(vr_system_resource_owned_nvidia_test tests/system_resource_owned_nvidia.c src/services/system_resource_cache.c)
+    target_include_directories(vr_system_resource_owned_nvidia_test PRIVATE include)
+    target_link_libraries(vr_system_resource_owned_nvidia_test PRIVATE Threads::Threads)
+    target_compile_options(vr_system_resource_owned_nvidia_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     # Synthetic DTO envelope + shared cache, not a live resource route.
     add_executable(vr_system_resource_envelope_test tests/system_resource_envelope.c tests/system_resource_fixture.c
         src/services/system_resource_envelope.c src/services/system_resource_local.c src/services/system_resource_local_collect.c src/services/system_resource_parallelism.c

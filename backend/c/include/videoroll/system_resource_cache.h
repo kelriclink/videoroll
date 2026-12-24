@@ -32,6 +32,20 @@ typedef bool (*vr_resource_cache_json_sampler)(void *arg,const char *device_key,
     int64_t deadline,const atomic_bool *cancelled,char **body);
 vr_resource_cache *vr_resource_cache_create_json(unsigned int capacity,vr_resource_cache_clock clock,
     vr_resource_cache_json_sampler sampler,void *arg);
+/* Opt-in synthetic owned NVIDIA subcache: probe returns an owned public
+ * JSON fragment including the literal "null" for a completed unavailable
+ * query. FALSE means internal failure, not native unavailable, and does
+ * not replace cache. Full sampler borrows that immutable JSON only for
+ * the callback and must copy any data into its owned complete result.
+ * Both callbacks obey the same absolute deadline and ownership caps.
+ * Completed NVIDIA values are keyed independently of Intel, TTL 10s.
+ */
+typedef bool (*vr_resource_cache_nvidia_json_sampler)(void *arg,int64_t deadline,
+    const atomic_bool *cancelled,char **body);
+typedef bool (*vr_resource_cache_full_json_sampler)(void *arg,const char *device_key,
+    int64_t deadline,const atomic_bool *cancelled,const char *nvidia_json,char **body);
+vr_resource_cache *vr_resource_cache_create_json_nvidia(unsigned int capacity,vr_resource_cache_clock clock,
+    vr_resource_cache_nvidia_json_sampler nvidia,vr_resource_cache_full_json_sampler sampler,void *arg);
 /* Every successful poll with non-NULL out returns one owned reference,
  * valid after freeing job/cache; release it exactly once. Wrong-mode
  * polling is rejected. Immutable string is borrowed from that reference. */
