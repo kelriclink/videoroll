@@ -959,6 +959,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_embedding_snapshot_composition_test PRIVATE include)
     target_link_libraries(vr_embedding_snapshot_composition_test PRIVATE vr_yyjson PkgConfig::ICU_UC)
     target_compile_options(vr_embedding_snapshot_composition_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    # Dormant non-Echo outer virtual receipt, no service control or side effects.
+    add_executable(vr_dubbing_virtual_outer_test tests/dubbing_virtual_outer.c src/services/dubbing_virtual_outer.c)
+    target_include_directories(vr_dubbing_virtual_outer_test PRIVATE include)
+    target_link_libraries(vr_dubbing_virtual_outer_test PRIVATE vr_yyjson)
+    target_compile_options(vr_dubbing_virtual_outer_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # Marker-gated private Unix PG no-op rebuild fixture; never link to HTTP.
     add_executable(vr_knowledge_rebuild_noop_fixture_test tests/knowledge_rebuild_noop_fixture.c src/services/knowledge_rebuild_noop_fixture.c)
     target_include_directories(vr_knowledge_rebuild_noop_fixture_test PRIVATE include)
