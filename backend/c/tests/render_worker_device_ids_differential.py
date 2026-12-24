@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Actual GET render worker structural membership, both engines.
-Only nonnumeric composite ID qualification changes; scalar and numeric
-containing composite semantics and worker-update response remain untouched.
+Nonnumeric, and integer-only scalar/composite IDs are qualified.
+Ordinary strings/null/bools and update response remain untouched.
+Float and out-of-range integer ID candidates have explicit residual holds.
 Synthetic durable rows, no heartbeat, telemetry, credential or render work.
 """
 import argparse
@@ -32,6 +33,16 @@ def main():
         root=Path(tmp)
         try:
             db=init(root)
+            # jsonb_out and version-1 binary wire text share canonical
+            # rendering. Integer -0 normalizes to 0; its scaled counterpart
+            # stays a float spelling. This proves the SQL qualification basis.
+            wire=json.loads(f.sql("""SELECT jsonb_agg(jsonb_build_array(v::text,
+              convert_from(substring(jsonb_send(v) FROM 2),'UTF8')) ORDER BY ord)
+              FROM unnest(ARRAY['-0'::jsonb,'-0.0'::jsonb,'1'::jsonb,'1.0'::jsonb,
+              '1e0'::jsonb,'-9223372036854775808'::jsonb,'18446744073709551615'::jsonb,
+              '{"z":1,"a":[0,1.0]}'::jsonb]) WITH ORDINALITY AS n(v,ord)"""))
+            assert wire==[[s,s] for s in ("0","0.0","1","1.0","1","-9223372036854775808",
+                                          "18446744073709551615",'{"a": [0, 1.0], "z": 1}')],wire
             for engine in ("python","rust-v2"):
                 expected={}
                 def seed(devices,disabled,*,resources=None,labels=None):
@@ -43,6 +54,27 @@ def main():
                         '2099-01-01T00:00:{n:02}.123450Z',{js(resources)},{js(labels)},'{engine}',4,1)""")
                     expected[ident]=(resources,labels)
                     return ident
+                # Distinct ordinary cases avoid another disabled ID
+                # accidentally satisfying a membership assertion.
+                integers=[
+                    (1,[1.0],True),(2,[2],False),(-1,[-1.0],True),(-2,[-2],False),
+                    (0,[-0.0],True),(0,[0],False),
+                    (-9223372036854775808,[-9223372036854775808],False),
+                    (9223372036854775807,[9223372036854775807],False),
+                    (9223372036854775808,[9223372036854775808],False),
+                    (18446744073709551615,[18446744073709551615],False),
+                    (18446744073709551615,[18446744073709551614],True),
+                    ({"gpu":{"index":1}},[{"gpu":{"index":1,"vendor":"x"}}],True),
+                    ({"gpu":{"index":1}},[{"gpu":{"index":1.0}}],True),
+                    ({"gpu":{"index":1},"name":"GPU"},[{"name":"GPU","gpu":{"index":1}}],False),
+                    ([["x",2]],[[["x",2,"y"]]],True),([1,2],[[2,1]],True),
+                    ([1,1],[[1]],True),([1,1],[[1,1]],False),
+                    ([{"i":1}],[[{"i":1.0}]],True),([{"i":-9223372036854775808}],[[{"i":-9223372036854775808}]],False),
+                    ({"i":18446744073709551615},[{"i":18446744073709551615}],False),
+                    (7,[[7]],True),(1,["1"],True),
+                    ({"integer":1,"name":"é"},[{"name":"e\u0301","integer":1}],True)
+                ]
+                integer_workers={seed([{"id":ident}],disabled):on for ident,disabled,on in integers}
                 objects=[
                     {"case":"subset-object","id":{"gpu":"0"},"status":"busy","enabled":False},
                     {"case":"exact-object","id":{"vendor":"x","gpu":"0"},"status":"busy"},
@@ -100,13 +132,20 @@ def main():
                     assert [d["enabled"] for d in by_id[empty]["resources"]["devices"]]==[False,False,True,True]
                     assert all(d["enabled"] for d in by_id[invalid]["resources"]["devices"])
                     assert by_id[plain]["resources"]=={"devices":[]}
+                    for ident,on in integer_workers.items():
+                        d=by_id[ident]["resources"]["devices"][0]
+                        assert d["enabled"]==on and d["status"]==("idle" if on else "disabled"),d
                     assert snapshot()==before
-                    print("PASS",engine,len(dev),"actual worker device projections, exact nested/order/duplicate/empty and scalar controls",flush=True)
-                    # Explicitly prove numeric-containing composite IDs are
-                    # NOT qualified by the new path, including deeply nested
-                    # numbers. Existing subset behavior remains a known hold.
-                    residual=seed([{"id":{"gpu":{"index":1}}},{"id":[["x",2]]}],
-                                  [{"gpu":{"index":1,"vendor":"x"}},[["x",2,"y"]]])
+                    print("PASS",engine,len(dev)+len(integer_workers),"actual worker device projections incl exact integer bounds/scale, nested/order/duplicate/empty and scalar controls",flush=True)
+                    # Explicitly prove candidate IDs containing floats or
+                    # out-of-range integer numbers are NOT qualified. Preserve
+                    # existing JSONB containment only for these known holds.
+                    residual=seed([{"id":{"gpu":{"index":1.5}}},{"id":[["x",2.5]]},
+                                   {"id":4.0},{"id":[18446744073709551616]},
+                                   {"id":{"index":-9223372036854777856}}],
+                                  [{"gpu":{"index":1.5,"vendor":"x"}},[["x",2.5,"y"]],
+                                   4,[18446744073709551616,"y"],
+                                   {"index":-9223372036854777856,"vendor":"x"}])
                     before_residual=snapshot()
                     rx,cy=[f.request(inst[2],"/api/v1/render-management/workers") for inst in instances]
                     assert rx[0]==cy[0]==200
@@ -116,7 +155,7 @@ def main():
                     assert all(d["enabled"] and d["status"]=="idle" for d in rdev),rdev
                     assert cdev==[dict(d,enabled=False,status="disabled") for d in rdev],cdev
                     assert snapshot()==before_residual
-                    print("HOLD",engine,"numeric-containing composite subset behavior retained",flush=True)
+                    print("HOLD",engine,"float/out-of-range numeric candidate behavior retained",flush=True)
                 finally:
                     f.env_for=old_env
                     try:

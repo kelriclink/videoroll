@@ -116,18 +116,25 @@ static const char worker_read_query[] =
         "    ELSE '[]'::jsonb END) WITH ORDINALITY AS item(value,ordinality)"
         "  CROSS JOIN LATERAL (SELECT COALESCE((item.value ? 'id'"
         "    AND jsonb_typeof(c.labels->'disabled_render_device_ids')='array'"
-        /* Rust Vec<Value>::contains uses exact structural equality, not
-         * JSONB subset containment. Qualify only GET composite IDs without
-         * numbers: JSONB numeric equality does not preserve serde's number
-         * variants. Keep update responses and unqualified IDs unchanged. */
+        /* Rust Vec<Value>::contains uses exact structural equality. PG's
+         * JSONB output and binary wire use the same canonical JSON text.
+         * For GET IDs with only representable integer numeric leaves, text
+         * equality preserves serde's integer/float variants (1 vs 1.0),
+         * object key normalization and array order/duplicates. Zero has
+         * canonical PG sign; reject a hypothetical noncanonical -0.
+         * Keep update responses and float/out-of-range IDs unchanged. */
         "    AND CASE WHEN $2::uuid IS NULL"
-        "      AND jsonb_typeof(item.value->'id') IN ('array','object')"
-        "      AND NOT jsonb_path_exists(item.value->'id',"
-        "        'strict $.** ? (@.type() == \"number\")')"
+        "      AND jsonb_typeof(item.value->'id') IN ('array','object','number')"
+        "      AND NOT EXISTS (SELECT 1 FROM jsonb_path_query(item.value->'id',"
+        "        'strict $.** ? (@.type() == \"number\")') AS n(value)"
+        "        WHERE NOT (n.value::text ~ '^(0|-?[1-9][0-9]*)$'"
+        "          AND n.value::numeric BETWEEN -9223372036854775808::numeric"
+        "                                   AND 18446744073709551615::numeric))"
         "      THEN EXISTS (SELECT 1 FROM jsonb_array_elements(CASE"
         "        WHEN jsonb_typeof(c.labels->'disabled_render_device_ids')='array'"
         "        THEN c.labels->'disabled_render_device_ids' ELSE '[]'::jsonb END)"
-        "        AS disabled_item(value) WHERE disabled_item.value=item.value->'id')"
+        "        AS disabled_item(value) WHERE disabled_item.value::text COLLATE \"C\"="
+        "          (item.value->'id')::text COLLATE \"C\")"
         "      ELSE c.labels->'disabled_render_device_ids' @>"
         "        jsonb_build_array(item.value->'id') END),false) AS disabled) flags"
         "  WHERE jsonb_typeof(item.value)='object'"
