@@ -10,11 +10,32 @@
 #define VR_ALERTS_MAX_JSON_BYTES (4U * 1024U * 1024U)
 #define VR_ALERTS_DETAILS_MAX_BYTES (64U * 1024U)
 
-#define ALERT_JSON_FIELDS \
+#define ALERT_JSON_BASE_FIELDS \
     "'id',id::text,'fingerprint',fingerprint,'source',source,'severity',severity," \
     "'status',status,'title',title,'message',message,'details',details_json," \
-    "'occurrence_count',occurrence_count,'first_seen_at',first_seen_at," \
-    "'last_seen_at',last_seen_at,'acknowledged_at',acknowledged_at,'resolved_at',resolved_at"
+    "'occurrence_count',occurrence_count"
+#define ALERT_JSON_FIELDS ALERT_JSON_BASE_FIELDS \
+    ",'first_seen_at',first_seen_at,'last_seen_at',last_seen_at," \
+    "'acknowledged_at',acknowledged_at,'resolved_at',resolved_at"
+
+/* GET only: the original decodes selected timestamps as Chrono Utc,
+ * emitting AutoSi 0/3/6 fractional digits with Z. Guard dates outside the
+ * qualified four-digit UTC years rather than misrepresent extended/BC
+ * or nonfinite timestamps. Opaque details and mutation DTOs stay intact. */
+#define ALERT_GET_MICROS(field) "to_char(" field " AT TIME ZONE 'UTC','US')"
+#define ALERT_GET_TIMESTAMP(field) \
+    "(to_char(" field " AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS')||" \
+    " CASE WHEN " ALERT_GET_MICROS(field) "='000000' THEN ''" \
+    " WHEN right(" ALERT_GET_MICROS(field) ",3)='000' THEN '.'||left(" \
+    ALERT_GET_MICROS(field) ",3) ELSE '.'||" ALERT_GET_MICROS(field) " END||'Z')"
+#define ALERT_GET_UNQUALIFIED(field) \
+    "(" field " IS NOT NULL AND (NOT isfinite(" field ") OR extract(year FROM " field \
+    " AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999))"
+#define ALERT_GET_FIELDS ALERT_JSON_BASE_FIELDS \
+    ",'first_seen_at'," ALERT_GET_TIMESTAMP("first_seen_at") \
+    ",'last_seen_at'," ALERT_GET_TIMESTAMP("last_seen_at") \
+    ",'acknowledged_at'," ALERT_GET_TIMESTAMP("acknowledged_at") \
+    ",'resolved_at'," ALERT_GET_TIMESTAMP("resolved_at")
 
 static bool copy_json_result(const vr_db_result *result, size_t row,
                              char **json, size_t *json_length,
@@ -165,13 +186,17 @@ bool vr_alerts_list_json(vr_db_pool *database, const char *status,
                          const char *task_id, int64_t limit,
                          char **json, size_t *json_length, vr_error *error) {
     static const char query[] =
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object(" ALERT_JSON_FIELDS ")"
-        " ORDER BY last_seen_at DESC,id),'[]'::jsonb)::text"
-        " FROM (SELECT * FROM alert_events"
+        "WITH selected AS MATERIALIZED (SELECT * FROM alert_events"
         " WHERE ($1::text='all' OR ($1::text='active' AND status IN ('open','acknowledged'))"
         " OR status=$1::text)"
         " AND ($2::uuid IS NULL OR details_json->>'task_id'=$2::uuid::text)"
-        " ORDER BY last_seen_at DESC,id LIMIT $3::integer) alerts";
+        " ORDER BY last_seen_at DESC,id LIMIT $3::integer)"
+        " SELECT CASE WHEN EXISTS(SELECT 1 FROM selected WHERE"
+        " first_seen_at IS NULL OR last_seen_at IS NULL OR"
+        ALERT_GET_UNQUALIFIED("first_seen_at") " OR " ALERT_GET_UNQUALIFIED("last_seen_at") " OR "
+        ALERT_GET_UNQUALIFIED("acknowledged_at") " OR " ALERT_GET_UNQUALIFIED("resolved_at") ")"
+        " THEN NULL ELSE (SELECT COALESCE(jsonb_agg(jsonb_build_object(" ALERT_GET_FIELDS ")"
+        " ORDER BY last_seen_at DESC,id),'[]'::jsonb)::text FROM selected) END";
     char limit_text[32];
     const char *parameters[3];
     if (database == NULL || status == NULL || limit < 1 || limit > 1000 ||
@@ -186,8 +211,15 @@ bool vr_alerts_list_json(vr_db_pool *database, const char *status,
     parameters[0] = status;
     parameters[1] = task_id;
     parameters[2] = limit_text;
-    return query_json(database, query, 3, parameters, false,
-                      json, json_length, error);
+    if (!query_json(database, query, 3, parameters, false,
+                    json, json_length, error)) {
+        /* This list always returns an array (even if empty). SQL NULL is
+         * the selected-date guard, not a missing resource. */
+        if (error != NULL && error->code == VR_ERROR_NOT_FOUND)
+            vr_error_set(error, VR_ERROR_INTERNAL, "alert timestamp exceeds qualified conversion bounds");
+        return false;
+    }
+    return true;
 }
 
 bool vr_alerts_report_json(vr_db_pool *database, const char *request_body,

@@ -2268,16 +2268,52 @@ static int alerts_handler(struct lws *wsi, vr_http_session *session,
         char status[64] = "all";
         char raw_limit[64];
         char raw_task_id[64];
+        char canonical_task_id[37];
         char *end = NULL;
         int64_t limit = 200;
-        int status_length;
+        int status_length = -1;
         int limit_length;
-        int task_id_length;
+        int task_id_length = -1;
         const char *task_id = NULL;
-        status_length = lws_get_urlarg_by_name_safe(wsi, "status", status,
-                                                     (int)sizeof(status));
+        /* The pinned LWS helper writes into its destination even when
+         * no key matches, and returns -1 on an oversized fragment as well.
+         * Scan these two GET filters directly, retaining first matches.
+         * A missing status really defaults to 'all'; never silently drop
+         * a requested task filter because a preceding fragment was long. */
+        for (int index = 0;; ++index) {
+            char fragment[VR_HTTP_HEADER_CAPACITY];
+            const int length = lws_hdr_copy_fragment(wsi, fragment, (int)sizeof(fragment),
+                                                     WSI_TOKEN_HTTP_URI_ARGS, index);
+            if (length < 0) {
+                if (lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) > 0)
+                    return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                          "{\"detail\":\"invalid alert request\"}");
+                break;
+            }
+            const size_t n = (size_t)length;
+            const char *eq = memchr(fragment, '=', n);
+            const size_t name_length = eq ? (size_t)(eq - fragment) : n;
+            const char *value = eq ? eq + 1 : fragment + n;
+            const size_t value_length = n - (size_t)(value - fragment);
+            if (status_length < 0 && name_length == 6U &&
+                memcmp(fragment, "status", 6U) == 0) {
+                status_length = (int)value_length;
+                if (value_length < sizeof(status)) {
+                    memcpy(status, value, value_length);
+                    status[value_length] = '\0';
+                }
+            } else if (task_id_length < 0 && name_length == 7U &&
+                       memcmp(fragment, "task_id", 7U) == 0) {
+                task_id_length = (int)value_length;
+                if (value_length < sizeof(raw_task_id)) {
+                    memcpy(raw_task_id, value, value_length);
+                    raw_task_id[value_length] = '\0';
+                }
+            }
+        }
         if (status_length >= 0 &&
             (status_length == 0 || (size_t)status_length >= sizeof(status) - 1U ||
+             memchr(status, '\0', (size_t)status_length) != NULL ||
              !valid_alert_status(status))) {
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                                   "{\"detail\":\"invalid alert status\"}");
@@ -2298,14 +2334,26 @@ static int alerts_handler(struct lws *wsi, vr_http_session *session,
             }
             limit = (int64_t)parsed;
         }
-        task_id_length = lws_get_urlarg_by_name_safe(wsi, "task_id", raw_task_id,
-                                                      (int)sizeof(raw_task_id));
         if (task_id_length >= 0) {
-            if (task_id_length != 36 || !valid_uuid_text(raw_task_id)) {
+            unsigned char bytes[16];
+            static const char hex[] = "0123456789abcdef";
+            size_t at = 0U;
+            /* Rust Query<Option<Uuid>> accepts canonical, compact, braced
+             * and URN inputs. Normalize only this read filter so the SQL
+             * still compares persisted details_json task_id as exact text. */
+            if ((size_t)task_id_length >= sizeof(raw_task_id) ||
+                !vr_agent_uuid_parse(raw_task_id, (size_t)task_id_length, bytes)) {
                 return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                                       "{\"detail\":\"invalid task_id\"}");
             }
-            task_id = raw_task_id;
+            for (size_t i = 0U; i < sizeof(bytes); ++i) {
+                if (i == 4U || i == 6U || i == 8U || i == 10U)
+                    canonical_task_id[at++] = '-';
+                canonical_task_id[at++] = hex[bytes[i] >> 4U];
+                canonical_task_id[at++] = hex[bytes[i] & 15U];
+            }
+            canonical_task_id[at] = '\0';
+            task_id = canonical_task_id;
         }
         if (!vr_alerts_list_json(context->database, status, task_id, limit,
                                  &response, &response_length, &error)) {
