@@ -2822,13 +2822,84 @@ static bool subtitle_knowledge_route(const vr_route_contract *route) {
          strcmp(route->handler,"delete_knowledge_item_view")==0);
 }
 
-static bool agent_bool_query(struct lws *wsi,const char *name,bool *out) {
-    char raw[128];
-    int n=lws_get_urlarg_by_name_safe(wsi,name,raw,sizeof(raw));
-    *out=false;
-    if (n<0) return true;
-    if (strcmp(raw,"true")==0) { *out=true; return true; }
-    return strcmp(raw,"false")==0;
+/* Reuse the existing AgentVideoQuery decimal parser for AgentQuery.
+ * Iterate the same already-decoded LWS query fragments in order so
+ * known duplicate fields are refused before parsing duplicate values. */
+static const char *agent_video_integer(const char *raw,size_t n,int64_t *out);
+static int agent_runs_query(struct lws *wsi,char status[65],char task_id[37],
+                            int64_t *limit,int64_t *offset,bool *descendants,
+                            bool *unassigned,bool *summary,char error[160]){
+    static const char *const keys[]={"status","limit","include_descendants","task_id",
+                                    "unassigned","offset","summary"};
+    enum {K_STATUS,K_LIMIT,K_DESCENDANTS,K_TASK,K_UNASSIGNED,K_OFFSET,K_SUMMARY,K_COUNT};
+    bool found[K_COUNT]={0};
+    char raw_status[VR_HTTP_HEADER_CAPACITY];size_t status_len=0U;
+    status[0]=0;task_id[0]=0;*limit=30;*offset=0;
+    *descendants=false;*unassigned=false;*summary=false;
+    for(int index=0;;index++){
+        char fragment[VR_HTTP_HEADER_CAPACITY];
+        int len=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_URI_ARGS,index);
+        if(len<0){
+            if(lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_URI_ARGS,index)>0)goto malformed;
+            break;
+        }
+        size_t n=(size_t)len;
+        const char *eq=memchr(fragment,'=',n);
+        size_t name_len=eq?(size_t)(eq-fragment):n;
+        for(size_t k=0;k<K_COUNT;k++){
+            if(name_len!=strlen(keys[k])||memcmp(fragment,keys[k],name_len))continue;
+            if(found[k]){
+                (void)snprintf(error,160,"Failed to deserialize query string: duplicate field `%s`",keys[k]);
+                return 400;
+            }
+            found[k]=true;
+            const char *value=eq?eq+1:fragment+n;
+            size_t vlen=n-(size_t)(value-fragment);
+            if(k==K_STATUS){memcpy(raw_status,value,vlen);status_len=vlen;}
+            else if(k==K_LIMIT||k==K_OFFSET){
+                const char *why=agent_video_integer(value,vlen,k==K_LIMIT?limit:offset);
+                if(why){
+                    (void)snprintf(error,160,"Failed to deserialize query string: %s: %s",keys[k],why);
+                    return 400;
+                }
+            }else if(k==K_TASK){
+                /* uuid::parse_str accepts canonical, simple, braced and
+                 * case-insensitive URN forms. Canonicalize only a valid
+                 * query value, not an HTTP route path. */
+                unsigned char bytes[16];
+                if(!vr_agent_uuid_parse(value,vlen,bytes))goto malformed;
+                static const char hex[]="0123456789abcdef";size_t at=0U;
+                for(size_t i=0;i<16U;i++){
+                    if(i==4U||i==6U||i==8U||i==10U)task_id[at++]='-';
+                    task_id[at++]=hex[bytes[i]>>4U];task_id[at++]=hex[bytes[i]&15U];
+                }
+                task_id[at]=0;
+            }else{
+                bool value_bool=false;
+                if(vlen==4U&&!memcmp(value,"true",4U))value_bool=true;
+                else if(vlen!=5U||memcmp(value,"false",5U)){
+                    (void)snprintf(error,160,"Failed to deserialize query string: %s: provided string was not `true` or `false`",keys[k]);
+                    return 400;
+                }
+                if(k==K_DESCENDANTS)*descendants=value_bool;
+                else if(k==K_UNASSIGNED)*unassigned=value_bool;
+                else *summary=value_bool;
+            }
+            break;
+        }
+    }
+    if(found[K_STATUS]){
+        size_t start=0,trimmed=0;
+        if(!vr_management_trim_unicode_space(raw_status,status_len,&start,&trimmed)||trimmed>64U)return 422;
+        for(int32_t i=0;i<(int32_t)trimmed;){
+            UChar32 cp;U8_NEXT((const uint8_t*)raw_status+start,i,(int32_t)trimmed,cp);
+            if(cp<0||u_charType(cp)==U_CONTROL_CHAR)return 422;
+        }
+        memcpy(status,raw_status+start,trimmed);status[trimmed]=0;
+    }
+    return 200;
+malformed:
+    (void)snprintf(error,160,"Failed to deserialize query string");return 400;
 }
 
 static bool subtitle_agent_route(const vr_route_contract *route) {
@@ -2839,7 +2910,7 @@ static bool subtitle_agent_route(const vr_route_contract *route) {
 static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
                                   const vr_http_context *context,const char *path,
                                   const char *handler) {
-    char status[2048],task_id[64],limit_s[32],offset_s[32];
+    char status[65],task_id[37],limit_s[32],offset_s[32],query_error[160];
     const char *filters[6]={NULL};
     const char *id=NULL,*detail=NULL;
     bool descendants=false,unassigned=false,summary=false;
@@ -2854,25 +2925,11 @@ static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
         }
         id=path+sizeof(prefix)-1;
     } else {
-        if (!dictionary_query_text(wsi,"status",status,&filters[0]) ||
-            !query_optional_uuid(wsi,"task_id",task_id,&filters[2]) ||
-            !query_bounded_i64(wsi,"limit",30,INT64_MIN,INT64_MAX,&limit) ||
-            !query_bounded_i64(wsi,"offset",0,INT64_MIN,INT64_MAX,&offset) ||
-            !agent_bool_query(wsi,"include_descendants",&descendants) ||
-            !agent_bool_query(wsi,"unassigned",&unassigned) ||
-            !agent_bool_query(wsi,"summary",&summary))
-            return queue_response(wsi,session,400,"{\"detail\":\"invalid agent query\"}");
-        if (filters[0] && !*filters[0]) filters[0]=NULL;
-        if (filters[0]) {
-            int32_t n=(int32_t)strlen(status);
-            bool invalid=n>64;
-            for (int32_t i=0;i<n;) {
-                UChar32 cp;
-                U8_NEXT((const uint8_t *)status,i,n,cp);
-                if (cp<0 || u_charType(cp)==U_CONTROL_CHAR) invalid=true;
-            }
-            if (invalid) return queue_render_management_detail(wsi,session,400,"invalid input: invalid agent status filter");
-        }
+        int query_status=agent_runs_query(wsi,status,task_id,&limit,&offset,&descendants,
+                                          &unassigned,&summary,query_error);
+        if(query_status==422)return queue_render_management_detail(wsi,session,400,"invalid input: invalid agent status filter");
+        if(query_status!=200)return queue_response_with_type(wsi,session,400U,query_error,"text/plain; charset=utf-8",NULL,NULL);
+        filters[0]=*status?status:NULL;filters[2]=*task_id?task_id:NULL;
         if (limit<1) limit=1;
         if (limit>100) limit=100;
         if (offset<0) offset=0;

@@ -96,6 +96,49 @@ def main():
                         assert data[R1]["result"]=={"created_at":"opaque"} and data[R1]["finished_at"] is None
                         assert all("checkpoint" not in x and "normalized_term" not in x for x in a[1])
                 print("PASS",path,flush=True)
+            # Valid original UUID query forms (not route path aliases).
+            forms=[TASK,TASK.replace("-",""),"{"+TASK+"}","urn:uuid:"+TASK,"UrN:UuId:"+TASK]
+            for ri,ci,prefix,headers in ((0,2,"/api/v1",read.API),(1,3,"",read.HEADER)):
+                def compare_query(query,exact=True):
+                    a=read.call(instances[ri][2],prefix+P+query,headers)
+                    b=read.call(instances[ci][2],prefix+P+query,headers)
+                    assert a[0]==b[0],(query,a,b)
+                    if exact:assert a==b,(query,a,b)
+                    return a,b
+                canonical=compare_query("?"+urlencode({"task_id":TASK}))[0]
+                assert canonical[0]==200 and {row["id"] for row in canonical[1]}=={R1,R2,R3}
+                for task in forms:
+                    a,_=compare_query("?"+urlencode({"task_id":task}))
+                    assert a==canonical,(task,a,canonical)
+                    a,_=compare_query("?"+urlencode({"task_id":task,"summary":"true","limit":2}))
+                    assert a[0]==200 and len(a[1])==2 and all(r["steps"]==[] and r["result"]=={} for r in a[1])
+                a,_=compare_query("?task_id="+MISSING.replace("-",""))
+                assert a==(200,[])
+                a,_=compare_query("?unknown=a&unknown=b")
+                assert a[0]==200 and len(a[1])==5
+                # A known duplicate is rejected before its second value,
+                # even if that value is an invalid integer/UUID/bool.
+                duplicates=[("status","running","failed"),("limit","1","bad"),
+                    ("include_descendants","false","bogus"),("task_id",TASK,"bad"),
+                    ("unassigned","false","bad"),("offset","0","bad"),("summary","true","bad")]
+                for key,first,second in duplicates:
+                    q="?"+urlencode([(key,first),(key,second)])
+                    a,_=compare_query(q)
+                    assert a==(400,"Failed to deserialize query string: duplicate field `"+key+"`"),(q,a)
+                for q,want in (
+                    ("?limit=1&limit=2&offset=bad","duplicate field `limit`"),
+                    ("?status=&status=failed","duplicate field `status`"),
+                    ("?limit=bad&limit=1","limit: invalid digit found in string"),
+                    ("?status="+("x"*65)+"&limit=bad","limit: invalid digit found in string")):
+                    a,_=compare_query(q)
+                    assert a==(400,"Failed to deserialize query string: "+want),(q,a)
+                # UUID framework diagnostic has crate-specific detail;
+                # preserve plain status/class without claiming exact message.
+                for q in ("?task_id=", "?task_id=invalid&task_id="+TASK):
+                    a,b=compare_query(q,exact=False)
+                    assert a[0]==400 and isinstance(a[1],str) and isinstance(b[1],str),(q,a,b)
+                assert before==snapshot()
+                print("PASS",prefix,"UUID query formats/filter DTO, all 7 duplicate fields, typed/order precedence and ignored unknowns",flush=True)
             for i in (0,2):
                 assert read.call(instances[i][2],"/api/v1"+P,{})[0]==401
             for i in (1,3):
