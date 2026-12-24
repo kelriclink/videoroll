@@ -483,6 +483,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_sau_canonical_policy_test PRIVATE include)
     target_link_libraries(vr_sau_canonical_policy_test PRIVATE vr_yyjson vr_crypto)
     target_compile_options(vr_sau_canonical_policy_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+    # Configured Intel post-invoke DTO, synthetic returned Values only.
+    add_executable(vr_subtitle_intel_projection_test tests/subtitle_intel_projection.c src/services/subtitle_intel_projection.c)
+    target_include_directories(vr_subtitle_intel_projection_test PRIVATE include)
+    target_link_libraries(vr_subtitle_intel_projection_test PRIVATE vr_yyjson PkgConfig::ICU_UC m)
+    target_compile_options(vr_subtitle_intel_projection_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # CPU/memory/cgroup/disk-only projection, no runtime HTTP/diagnostic route.
     add_executable(vr_system_resource_local_test tests/system_resource_local.c src/services/system_resource_local.c)
     target_include_directories(vr_system_resource_local_test PRIVATE include)
