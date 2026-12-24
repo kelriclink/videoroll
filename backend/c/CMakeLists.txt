@@ -557,6 +557,14 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_executable(vr_terminal_report_fixture EXCLUDE_FROM_ALL tests/terminal_report_fixture.c)
         target_link_libraries(vr_terminal_report_fixture PRIVATE vr_terminal_report_fixture_core)
         target_compile_options(vr_terminal_report_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        # Dormant hypothetical workdir display report overlay, no operation.
+        add_library(vr_workdir_report_fixture_core STATIC EXCLUDE_FROM_ALL src/services/workdir_report_fixture.c)
+        target_include_directories(vr_workdir_report_fixture_core PUBLIC include)
+        target_link_libraries(vr_workdir_report_fixture_core PUBLIC vr_yyjson PkgConfig::ICU_UC)
+        target_compile_options(vr_workdir_report_fixture_core PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        add_executable(vr_workdir_report_fixture EXCLUDE_FROM_ALL tests/workdir_report_fixture.c)
+        target_link_libraries(vr_workdir_report_fixture PRIVATE vr_workdir_report_fixture_core)
+        target_compile_options(vr_workdir_report_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant V2 event read core: only the explicit disposable-DB
         # fixture links it; no live V2 router/server/install target.
         add_library(vr_workflow_event_read STATIC EXCLUDE_FROM_ALL src/services/workflow_event_read.c)
