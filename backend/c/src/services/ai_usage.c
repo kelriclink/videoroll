@@ -353,6 +353,24 @@ done:
     return succeeded;
 }
 
+/* Rust summary USD is a typed f64, not an opaque JSONB numeric. PG's
+ * round-trip double text needs a decimal marker when lexically integral;
+ * JSON (not JSONB) aggregation preserves that marker in the response. */
+#define USAGE_USD_TEXT(micros) "(" micros "::double precision/1000000.0)::text"
+#define USAGE_USD_JSON(micros) \
+    "(CASE WHEN " USAGE_USD_TEXT(micros) " ~ '^-?[0-9]+$' THEN " \
+    USAGE_USD_TEXT(micros) "||'.0' ELSE " USAGE_USD_TEXT(micros) " END)::json"
+#define USAGE_DATE_OK(date) \
+    "(isfinite(" date ") AND " date ">='0001-01-01T00:00:00Z'::timestamptz" \
+    " AND " date "<'10000-01-01T00:00:00Z'::timestamptz)"
+#define USAGE_DATE_JSON(date) \
+    "CASE WHEN " USAGE_DATE_OK(date) " THEN " \
+    "to_char(" date " AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS')||" \
+    " CASE WHEN extract(microseconds from " date ")::bigint%1000000=0 THEN 'Z'" \
+    " WHEN extract(microseconds from " date ")::bigint%1000=0 THEN" \
+    " to_char(" date " AT TIME ZONE 'UTC','.MS\"Z\"') ELSE" \
+    " to_char(" date " AT TIME ZONE 'UTC','.US\"Z\"') END END"
+
 bool vr_ai_usage_summary_json(vr_db_pool *database, int64_t hours,
                               int64_t recent_limit, char **json,
                               size_t *json_length, vr_error *error) {
@@ -420,11 +438,11 @@ bool vr_ai_usage_summary_json(vr_db_pool *database, int64_t hours,
         " COALESCE(SUM(cost),0)::numeric)) AS cost,COALESCE(SUM(priced),0)::bigint AS priced"
         " FROM model_totals"
         "), by_model AS ("
-        " SELECT COALESCE(jsonb_agg(jsonb_build_object('provider',provider,'model',model,"
+        " SELECT COALESCE(json_agg(json_build_object('provider',provider,'model',model,"
         " 'requests',requests,'failures',failures,'input_tokens',input_tokens,"
         " 'output_tokens',output_tokens,'total_tokens',total_tokens,"
-        " 'estimated_cost_usd',CASE WHEN priced>0 THEN cost::double precision/1000000.0 END)"
-        " ORDER BY requests DESC,provider,model),'[]'::jsonb) AS value FROM model_totals";
+        " 'estimated_cost_usd',CASE WHEN priced>0 THEN " USAGE_USD_JSON("cost") " END)"
+        " ORDER BY requests DESC,provider COLLATE \"C\",model COLLATE \"C\"),'[]'::json) AS value FROM model_totals";
     static const char query_suffix[] =
         "), by_status AS ("
         " SELECT COALESCE(jsonb_agg(jsonb_build_object('status_code',status_code,'count',count)"
@@ -456,26 +474,33 @@ bool vr_ai_usage_summary_json(vr_db_pool *database, int64_t hours,
         " WHEN mod(floor(GREATEST(raw_cost,0.0))::numeric,2)=0"
         " THEN floor(GREATEST(raw_cost,0.0))::numeric"
         " ELSE floor(GREATEST(raw_cost,0.0))::numeric+1 END)::bigint END AS reconstructed"
-        " FROM recent_raw r"
+        " FROM recent_raw r";
+    static const char query_projection[] =
         "), recent AS ("
-        " SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id::text,'task_id',task_id::text,"
+        " SELECT COALESCE(json_agg(json_build_object('id',id::text,'task_id',task_id::text,"
         " 'provider',provider,'model',model,'operation',operation,'success',success,"
         " 'status_code',status_code,'input_tokens',input_tokens,'output_tokens',output_tokens,"
         " 'total_tokens',total_tokens,'latency_ms',latency_ms,"
         " 'estimated_cost_usd',CASE WHEN estimated_cost_microusd IS NOT NULL"
-        " THEN estimated_cost_microusd::double precision/1000000.0"
-        " WHEN reconstructed IS NOT NULL THEN reconstructed::double precision/1000000.0 END,"
-        " 'error_type',error_type,'error_message',error_message,'created_at',created_at)"
-        " ORDER BY created_at DESC,id DESC),'[]'::jsonb) AS value FROM recent_estimates"
+        " THEN " USAGE_USD_JSON("estimated_cost_microusd")
+        " WHEN reconstructed IS NOT NULL THEN " USAGE_USD_JSON("reconstructed") " END,"
+        " 'error_type',error_type,'error_message',error_message,'created_at'," USAGE_DATE_JSON("created_at") ")"
+        " ORDER BY created_at DESC,id DESC),'[]'::json) AS value,"
+        " COALESCE(bool_and(" USAGE_DATE_OK("created_at") "),true) AS dates_ok,"
+        " COALESCE(bool_or(estimated_cost_microusd IS NOT NULL OR reconstructed IS NOT NULL),false) AS has_priced"
+        " FROM recent_estimates"
         ")"
-        " SELECT jsonb_build_object('hours',$1::integer,'requests',t.requests,"
+        " SELECT CASE WHEN r.dates_ok AND ((t.priced=0 AND NOT r.has_priced)"
+        " OR current_setting('extra_float_digits')::integer>0) THEN"
+        " json_build_object('hours',$1::integer,'requests',t.requests,"
         " 'successes',t.requests-t.failures,'failures',t.failures,"
         " 'input_tokens',t.input_tokens,'output_tokens',t.output_tokens,'total_tokens',t.total_tokens,"
         " 'priced_requests',t.priced,'estimated_cost_usd',CASE WHEN t.priced>0"
-        " THEN t.cost::double precision/1000000.0 END,"
-        " 'by_model',m.value,'by_status',s.value,'recent',r.value)::text"
+        " THEN " USAGE_USD_JSON("t.cost") " END,"
+        " 'by_model',m.value,'by_status',s.value,'recent',r.value)::text END"
         " FROM totals t CROSS JOIN by_model m CROSS JOIN by_status s CROSS JOIN recent r";
-    char query[8192];
+    /* Expanded typed wire projections add fixed SQL text, not user input. */
+    char query[12288];
     char hours_text[24];
     char limit_text[24];
     const char *parameters[2];
@@ -487,7 +512,7 @@ bool vr_ai_usage_summary_json(vr_db_pool *database, int64_t hours,
     }
     *json = NULL;
     *json_length = 0U;
-    query_length = snprintf(query, sizeof(query), "%s%s", query_prefix, query_suffix);
+    query_length = snprintf(query, sizeof(query), "%s%s%s", query_prefix, query_suffix, query_projection);
     if (query_length < 0 || (size_t)query_length >= sizeof(query)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to format AI usage SQL");
         return false;
