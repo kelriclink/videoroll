@@ -891,6 +891,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_asr_option_diagnostic_test PRIVATE include)
     target_link_libraries(vr_asr_option_diagnostic_test PRIVATE vr_yyjson)
     target_compile_options(vr_asr_option_diagnostic_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    # Dormant terminal upload marker receipt; reuses pure wire accounting only.
+    add_executable(vr_upload_terminal_fixture_test tests/upload_terminal_fixture.c src/services/upload_terminal_fixture.c src/services/whisper_upload_wire.c)
+    target_include_directories(vr_upload_terminal_fixture_test PRIVATE include)
+    target_link_libraries(vr_upload_terminal_fixture_test PRIVATE vr_yyjson PkgConfig::ICU_UC)
+    target_compile_options(vr_upload_terminal_fixture_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # Marker-gated private Unix PG no-op rebuild fixture; never link to HTTP.
     add_executable(vr_knowledge_rebuild_noop_fixture_test tests/knowledge_rebuild_noop_fixture.c src/services/knowledge_rebuild_noop_fixture.c)
     target_include_directories(vr_knowledge_rebuild_noop_fixture_test PRIVATE include)
