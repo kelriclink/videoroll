@@ -85,6 +85,19 @@ def main():
               ({},{"translate_model_provider_id":"legacy","translate_model_id":"model"},{"providers":[PROVIDER]}),
               ({},{"translate_model_provider_id":"index_translate","translate_model_id":"Index-Translate-35B-A3B"},{"providers":[PROVIDER]}),
               ({},PROFILE,{"providers":"bad"}),
+              # Typed real values in ordinary GET, with opaque exceptions.
+              ({"rag_min_score":1,"rag_dictionary_min_quality":1,"rag_agent_timeout_seconds":120,
+                "index_timeout_seconds":90,"rag_embedding_timeout_seconds":8,"index_temperature":1},None,None),
+              ({"rag_min_score":0,"rag_dictionary_min_quality":0,"rag_agent_timeout_seconds":0,
+                "index_timeout_seconds":0,"rag_embedding_timeout_seconds":0,"index_temperature":None},None,None),
+              ({"rag_min_score":"bad","rag_dictionary_min_quality":True,"rag_agent_timeout_seconds":None,
+                "index_timeout_seconds":False,"rag_embedding_openai":{"timeout_seconds":False},
+                "rag_embedding_timeout_seconds":9.0,"index_temperature":0.0},None,None),
+              ({"rag_embedding_openai":{"timeout_seconds":9},"rag_embedding_timeout_seconds":7},
+               PROFILE,{"providers":[dict(PROVIDER,models=[dict(MODEL,temperature=1)])]}),
+              ({"rag_embedding_openai":{"timeout_seconds":0},"rag_embedding_timeout_seconds":7},
+               PROFILE,{"providers":[dict(PROVIDER,timeout_seconds=7.0,models=[dict(MODEL,temperature={"opaque":[1,1.0]})])]}),
+              ({"rag_agent_timeout_seconds":9007199254740993,"index_timeout_seconds":-9007199254740993},None,None),
               ({},None,{"providers":[{}]*201}),
             ]
             for i,(raw,profile,catalog) in enumerate(cases):
@@ -94,10 +107,10 @@ def main():
                     a=read.call(instances[ri][2],prefix+P,headers)
                     b=read.call(instances[ci][2],prefix+P,headers)
                     assert a[0]==b[0]==expected,(i,a,b)
-                    assert a==b,(i,{k:(a[1].get(k),b[1].get(k)) for k in a[1] if a[1].get(k)!=b[1].get(k)})
+                    assert read.wire_equal(a[1],b[1]),(i,{k:(a[1].get(k),b[1].get(k)) for k in a[1] if not read.wire_equal(a[1].get(k),b[1].get(k))})
                     assert SECRET not in repr(a) and SECRET not in repr(b)
                     if expected==200: assert len(a[1])==65
-                    if i==0: assert a[1]==DEFAULTS
+                    if i==0: assert read.wire_equal(a[1],DEFAULTS)
                     if i==11: assert a[1]["openai_api_key_set"] and a[1]["openai_model"]=="model"
                     if i==12: assert a[1]["openai_base_url"] is None and a[1]["openai_temperature"] is None
                 assert before==snapshot()
@@ -110,7 +123,7 @@ def main():
             error=(500,{"detail":"internal server error"})
             seed(None,None,None)
             baseline=read.call(instances[0][2],"/api/v1"+P,read.API)
-            assert baseline==(200,DEFAULTS)
+            assert baseline[0]==200 and read.wire_equal(baseline[1],DEFAULTS)
             def put(key,expression):
                 fixture.sql("INSERT INTO app_settings(key,value_json,version) VALUES('"+key+"',"+
                             expression+",7) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=7")
@@ -119,7 +132,8 @@ def main():
                 for ri,ci,prefix,headers in entries:
                     a=read.call(instances[ri][2],prefix+P,headers)
                     b=read.call(instances[ci][2],prefix+P,headers)
-                    assert a==want and b==(want if c_want is None else c_want),(a,b,want,c_want)
+                    expected=want if c_want is None else c_want
+                    assert a[0]==want[0] and read.wire_equal(a[1],want[1]) and b[0]==expected[0] and read.wire_equal(b[1],expected[1]),(a,b,want,c_want)
                     assert SECRET not in repr(a) and SECRET not in repr(b)
                     assert before==snapshot()
             for key in keys:
@@ -137,6 +151,13 @@ def main():
                                    "jsonb_build_object('ignored',repeat('x',4194304))"):
                     put(key,expression);paired(baseline,error)
                 seed(None,None,None)
+            # C-only selected subnormal hold; ignored number/default behavior
+            # and the prior full Value bounds are independent of this guard.
+            seed({"index_timeout_seconds":1e-309},None,None)
+            before=snapshot()
+            for _,ci,prefix,headers in entries:
+                assert read.call(instances[ci][2],prefix+P,headers)==error
+            assert before==snapshot()
             # Provider count is a business error only after all three
             # Values qualify (including the catalog's own ignored fields).
             seed({},PROFILE,{"providers":[{}]*201})

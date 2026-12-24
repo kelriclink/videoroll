@@ -103,6 +103,40 @@ static bool copy(vr_json_document *out,const char *k,const vr_json_document *src
                  vr_json_value v,vr_error *e) {
     return v?vr_json_object_copy_value(out,k,src,v,e):vr_json_object_set_null(out,k,e);
 }
+/* Rust GET view writes f64-valued fields, including integral values. Keep
+ * the legacy base/PUT projection untouched and opaque JSON Value fields out
+ * of this conversion. Extreme selected decimal parsing remains unqualified. */
+static bool real_value(vr_json_document *out,const char *key,double number,vr_error *e) {
+    if (!isfinite(number) || fabs(number)>1e308 ||
+        (number!=0.0 && fabs(number)<1e-308)) {
+        vr_error_set(e,VR_ERROR_INTERNAL,"translation settings real projection unavailable");
+        return false;
+    }
+    yyjson_mut_doc *real=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root=real?yyjson_mut_real(real,number):NULL;
+    char *raw=NULL;size_t length=0;
+    vr_json_document *converted=NULL;
+    if (root) {
+        yyjson_mut_doc_set_root(real,root);
+        raw=yyjson_mut_write(real,0,&length);
+    }
+    bool okay=raw && vr_json_parse(raw,length,SETTINGS_MAX,&converted,e) &&
+        copy(out,key,converted,vr_json_root_value(converted),e);
+    free(raw);yyjson_mut_doc_free(real);vr_json_document_free(converted);
+    return okay;
+}
+static bool get_real_defaults(vr_json_document *out,vr_error *e) {
+    /* The original canonical defaults use real tokens for these six fields
+     * (other real defaults already have a fraction). Later opaque overrides
+     * are copied unchanged, including selected openai_timeout_seconds. */
+    static const struct {const char *key;double number;} fields[]={
+        {"index_temperature",0.0},{"index_timeout_seconds",120.0},
+        {"openai_timeout_seconds",180.0},{"rag_embedding_timeout_seconds",60.0},
+        {"rag_dictionary_min_quality",0.0},{"rag_agent_timeout_seconds",120.0}};
+    for (size_t i=0;i<sizeof(fields)/sizeof(*fields);i++)
+        if (!real_value(out,fields[i].key,fields[i].number,e)) return false;
+    return true;
+}
 static bool equals(const vr_json_document *d,vr_json_value v,const char *s,size_t n) {
     const char *t; size_t len;
     return vr_json_value_is_string(d,v,&t,&len) && len==n && !memcmp(t,s,n);
@@ -187,7 +221,7 @@ static bool normalized_url(vr_json_document *out,const char *s,size_t n,vr_error
     bool okay=vr_json_object_set_string(out,"rag_embedding_base_url",raw,n,e);
     free(raw);return okay;
 }
-static bool base_view(vr_json_document *out,const vr_json_document *d,vr_error *e) {
+static bool base_view(vr_json_document *out,const vr_json_document *d,bool typed_real,vr_error *e) {
     vr_json_value r=vr_json_root_value(d);
     if (!vr_json_value_is_object(d,r)) return true;
     static const char *const picks[]={"default_provider","default_target_lang","default_style",
@@ -215,7 +249,8 @@ static bool base_view(vr_json_document *out,const vr_json_document *d,vr_error *
     }
     for (size_t i=0;i<sizeof(nums)/sizeof(*nums);i++) {
         vr_json_value v=field(d,r,nums[i]); double n;
-        if (vr_json_value_number(d,v,&n) && n!=0.0 && !copy(out,nums[i],d,v,e)) return false;
+        if (vr_json_value_number(d,v,&n) && n!=0.0 &&
+            !(typed_real?real_value(out,nums[i],n,e):copy(out,nums[i],d,v,e))) return false;
     }
     vr_json_value temp=field(d,r,"index_temperature");
     if (temp && !vr_json_value_is_null(d,temp) && !copy(out,"index_temperature",d,temp,e)) return false;
@@ -248,7 +283,8 @@ static bool base_view(vr_json_document *out,const vr_json_document *d,vr_error *
     if (!normalized_url(out,s,n,e)) return false;
     vr_json_value timeout=field(d,embed,"timeout_seconds");double timeout_n;
     if (!present(d,timeout)) timeout=field(d,r,"rag_embedding_timeout_seconds");
-    return !vr_json_value_number(d,timeout,&timeout_n) || timeout_n==0.0 || copy(out,"rag_embedding_timeout_seconds",d,timeout,e);
+    return !vr_json_value_number(d,timeout,&timeout_n) || timeout_n==0.0 ||
+        (typed_real?real_value(out,"rag_embedding_timeout_seconds",timeout_n,e):copy(out,"rag_embedding_timeout_seconds",d,timeout,e));
 }
 static bool selected_view(vr_json_document *out,const vr_json_document *profile,
                           const vr_json_document *cat,vr_error *e) {
@@ -293,7 +329,7 @@ bool vr_subtitle_translate_base_view_json(const char *raw,size_t length,char **r
     *response=NULL;size_t n;
     bool okay=vr_json_parse(raw,length,SETTINGS_MAX,&in,e) &&
         vr_json_parse(defaults,strlen(defaults),SETTINGS_MAX,&out,e) &&
-        base_view(out,in,e) && vr_json_write(out,response,&n,e);
+        base_view(out,in,false,e) && vr_json_write(out,response,&n,e);
     vr_json_document_free(in);vr_json_document_free(out);return okay;
 }
 int vr_subtitle_translate_settings_read(vr_db_pool *db,char **response,const char **detail,vr_error *e) {
@@ -331,7 +367,7 @@ int vr_subtitle_translate_settings_read(vr_db_pool *db,char **response,const cha
     }
     size_t n;
     if (vr_json_parse(defaults,strlen(defaults),SETTINGS_MAX,&out,e) &&
-        base_view(out,in[0],e) && selected_view(out,in[1],in[2],e) &&
+        get_real_defaults(out,e) && base_view(out,in[0],true,e) && selected_view(out,in[1],in[2],e) &&
         vr_json_write(out,response,&n,e)) code=200;
 done:
     vr_db_result_free(res);
@@ -598,7 +634,7 @@ int vr_subtitle_translate_settings_write(vr_db_pool *db,const char *body,size_t 
         code=400;*detail="invalid input: provider catalog exceeds configured limit";goto done;
     }
     size_t n;
-    if(vr_json_parse(defaults,strlen(defaults),SETTINGS_MAX,&out,e)&&base_view(out,view_inputs[0],e)&&
+    if(vr_json_parse(defaults,strlen(defaults),SETTINGS_MAX,&out,e)&&base_view(out,view_inputs[0],false,e)&&
        selected_view(out,view_inputs[1],view_inputs[2],e)&&vr_json_write(out,response,&n,e))code=200;
 done:
     vr_db_result_free(res);if(tx)vr_db_transaction_rollback(tx);
