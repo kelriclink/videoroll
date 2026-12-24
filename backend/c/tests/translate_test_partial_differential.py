@@ -49,7 +49,7 @@ def oversized_metadata(rust,c,prefix,headers,profile,entry,mock):
     for _ in range(200):nested={"x":nested}
     valid={"id":"m"}
     models=[
-       (dict(valid,context_window=nested,max_output_tokens=101),501,False),
+       (dict(valid,context_window=nested,max_output_tokens=101),500,True),
        (dict(valid,context_window=huge,max_output_tokens=101),501,False),
        (dict(valid,context_window="+"+zeros+"100",max_output_tokens=101),400,True),
        (dict(valid,context_window=100,max_output_tokens="+"+zeros+"101"),400,True),
@@ -64,12 +64,63 @@ def oversized_metadata(rust,c,prefix,headers,profile,entry,mock):
         if compare:
             a=call(rust,prefix,headers,{"text":"bounded metadata"});assert a==b,(a,b)
         assert fingerprint()==before and mock.calls==0
-    for prof,status in [(dict(profile,translate_provider=huge),502),(dict(profile,translate_model_id=huge),501),(dict(profile,translate_provider=nested),501)]:
+    for prof,status in [(dict(profile,translate_provider=huge),502),(dict(profile,translate_model_id=huge),501),(dict(profile,translate_provider=nested),500)]:
         large_setting("subtitle.auto_profile",prof);large_setting("subtitle.model_providers",{"providers":[entry]})
         before=fingerprint();mock.calls=0
-        assert call(c,prefix,headers,{"text":"bounded mode"})[0]==status
+        b=call(c,prefix,headers,{"text":"bounded mode"})
+        assert b[0]==status
+        if status==500:assert call(rust,prefix,headers,{"text":"bounded mode"})==b
         assert fingerprint()==before and mock.calls==0
     print("PASS SQL-bounded malformed/nested/oversize metadata, long leading-zero token parity, mode/id bound, no calls/writes",prefix,flush=True)
+def whole_value_qualification(rust,c,prefix,headers,profile,entry,mock):
+    keys=("subtitle.translate","subtitle.auto_profile","subtitle.model_providers")
+    invalid=(500,{"detail":"internal server error"})
+    held=(501,{"detail":"translation test model transport is not migrated yet"})
+    deep="["*200+"0"+"]"*200
+    def reset(prof=profile):
+        setting(keys[0],{});setting(keys[1],prof)
+        setting(keys[2],{"providers":[entry]})
+    def inject(key,raw):
+        # Raw SQL numeric syntax is required: JSONB stores 1e309, while
+        # Rust's complete Value decode cannot represent it in f64.
+        f.sql(f"UPDATE app_settings SET value_json=jsonb_set(value_json,ARRAY['ignored'],"
+              f"{f.literal(raw)}::jsonb) WHERE key={f.literal(key)}")
+    def check(expected,body={"text":"qualified"},paired=True):
+        before=fingerprint();mock.calls=0
+        b=call(c,prefix,headers,body)
+        assert b==expected,(b,expected)
+        if paired:assert call(rust,prefix,headers,body)==b
+        assert fingerprint()==before and mock.calls==0
+    for key in keys:
+        for raw in ("1e309","-1e309",deep):
+            reset();inject(key,raw);check(invalid)
+        reset()
+        f.sql(f"UPDATE app_settings SET value_json='1e309'::jsonb WHERE key={f.literal(key)}")
+        check(invalid)
+    # Body validation precedes malformed settings. Both settings/profile
+    # precede mode; the catalog is only consulted on valid OpenAI selection.
+    reset();inject(keys[0],"1e309")
+    check((400,{"detail":"invalid input: text is required"}),{"text":""})
+    reset(dict(profile,translate_provider="unsupported"));inject(keys[1],"1e309");check(invalid)
+    reset(dict(profile,translate_provider="index_translate"));inject(keys[0],"1e309");check(invalid)
+    reset(dict(profile,translate_provider="unsupported"));inject(keys[2],"1e309")
+    check((502,{"detail":"upstream temporarily unavailable"}))
+    reset(dict(profile,translate_model_id=""));inject(keys[2],"1e309")
+    check((400,{"detail":"invalid input: select a model in the global model service settings"}))
+    # Confirm valid ignored values do not block the original metadata guard.
+    reset(dict(profile,translate_model_provider_id="missing"))
+    inject(keys[2],'{"nested":[null,1e200,{"opaque":"fixture-only"}]}')
+    check((404,{"detail":"resource not found: selected translation provider was removed"}))
+    # Conservative holds are C-only. No valid Rust request is allowed
+    # to reach credential resolution or the mock merely to prove a hold.
+    for key in keys:
+        reset();inject(key,"1.2e308");check(held,paired=False)
+    reset()
+    f.sql("UPDATE app_settings SET value_json=jsonb_set(value_json,ARRAY['ignored'],"
+          "to_jsonb(repeat('x',8388609))) WHERE key='subtitle.translate'")
+    check(held,paired=False)
+    print("PASS 18 whole-Value/precedence exact pairs, 4 conservative no-wire holds",prefix,flush=True)
+
 def main():
     mock=ThreadingHTTPServer(("127.0.0.1",0),Mock);mock.calls=0
     threading.Thread(target=mock.serve_forever,daemon=True).start()
@@ -139,6 +190,7 @@ def main():
                 if not fast:print("PASS",len(cases),"exact pre-secret invalid status/business DTO; type/syntax status, valid501 and no model/usage",prefix,flush=True)
                 if os.environ.get("VIDEOROLL_TRANSLATE_METADATA_ONLY")!="regression":
                     oversized_metadata(instances[ri][2],instances[ci][2],prefix,headers,profile,entry,mock)
+                    whole_value_qualification(instances[ri][2],instances[ci][2],prefix,headers,profile,entry,mock)
     finally:
         for i in reversed(instances):f.stop(i)
         mock.shutdown();mock.server_close()

@@ -208,6 +208,18 @@ bool vr_translate_test_response(const vr_translate_test_input *in,bool index,yyj
 done:yyjson_doc_free(doc);return ok;
 }
 
+/* Original settings::effective and providers::read_catalog decode every
+ * JSONB Value, not only selected fields. Qualify that decode in PostgreSQL
+ * before projecting any fields; arbitrary credential-bearing settings
+ * never cross libpq. The 8 MiB root bound preserves the historical >2 MiB
+ * valid scalar tests; near-f64 values are conservative holds, not a claim
+ * that serde would reject them. */
+#define TRANSLATE_VALUE_QUALIFICATION(v) \
+    "CASE WHEN octet_length(" v "::text)>8388608 THEN 'bounded' " \
+    "WHEN jsonb_path_exists(" v ",'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') " \
+    "OR jsonb_path_exists(" v ",'strict $.** ? (@.type() == \"number\" && (@ >= 2e308 || @ <= -2e308))') THEN 'invalid' " \
+    "WHEN jsonb_path_exists(" v ",'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'bounded' ELSE 'ok' END"
+
 /* Deliberately read projections instead of entire app_settings/catalog JSON.
  * This partial handler must not obtain raw API key envelopes, decode legacy
  * secrets, resolve URLs, invoke transport, or write AI usage events. */
@@ -231,21 +243,34 @@ int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
      * Oversized provider/model identifiers are outside admitted configuration
      * limits: keep supported diagnostics at 501 rather than truncate IDs. */
     if(!vr_db_query_params(db,
-        "SELECT COALESCE((SELECT jsonb_build_object('translate_provider',"
-        "CASE WHEN jsonb_typeof(value_json->'translate_provider')='string' THEN"
-        " CASE WHEN octet_length(value_json->>'translate_provider')<=16 THEN value_json->>'translate_provider' ELSE '__unsupported__' END END,"
-        "'translate_model_provider_id',CASE WHEN jsonb_typeof(value_json->'translate_model_provider_id')='string'"
-        " AND octet_length(value_json->>'translate_model_provider_id')<=4096 THEN value_json->>'translate_model_provider_id' END,"
-        "'translate_model_id',CASE WHEN jsonb_typeof(value_json->'translate_model_id')='string'"
-        " AND octet_length(value_json->>'translate_model_id')<=4096 THEN value_json->>'translate_model_id' END,"
-        "'selection_oversized',COALESCE((jsonb_typeof(value_json->'translate_model_provider_id')='string'"
-        " AND octet_length(value_json->>'translate_model_provider_id')>4096) OR"
-        " (jsonb_typeof(value_json->'translate_model_id')='string' AND octet_length(value_json->>'translate_model_id')>4096),false))"
-        " FROM app_settings WHERE key='subtitle.auto_profile'),'{}'::jsonb)::text,"
-        "COALESCE((SELECT jsonb_build_object('default_provider',CASE WHEN jsonb_typeof(value_json->'default_provider')='string' THEN"
-        " CASE WHEN octet_length(value_json->>'default_provider')<=16 THEN value_json->>'default_provider' ELSE '__unsupported__' END END)"
-        " FROM app_settings WHERE key='subtitle.translate'),'{}'::jsonb)::text",0,NULL,&res,e))goto done;
-    size_t pn,sn;const char *p=vr_db_result_value(res,0,0,&pn),*s=vr_db_result_value(res,0,1,&sn);
+        "WITH raw AS MATERIALIZED (SELECT "
+        "COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.translate'),'{}'::jsonb) AS s,"
+        "COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'),'{}'::jsonb) AS p),"
+        "qualified AS MATERIALIZED (SELECT s,p," TRANSLATE_VALUE_QUALIFICATION("s") " AS s_state,"
+        TRANSLATE_VALUE_QUALIFICATION("p") " AS p_state FROM raw)"
+        " SELECT s_state,p_state,CASE WHEN s_state='ok' AND p_state='ok' THEN jsonb_build_object('translate_provider',"
+        "CASE WHEN jsonb_typeof(p->'translate_provider')='string' THEN"
+        " CASE WHEN octet_length(p->>'translate_provider')<=16 THEN p->>'translate_provider' ELSE '__unsupported__' END END,"
+        "'translate_model_provider_id',CASE WHEN jsonb_typeof(p->'translate_model_provider_id')='string'"
+        " AND octet_length(p->>'translate_model_provider_id')<=4096 THEN p->>'translate_model_provider_id' END,"
+        "'translate_model_id',CASE WHEN jsonb_typeof(p->'translate_model_id')='string'"
+        " AND octet_length(p->>'translate_model_id')<=4096 THEN p->>'translate_model_id' END,"
+        "'selection_oversized',COALESCE((jsonb_typeof(p->'translate_model_provider_id')='string'"
+        " AND octet_length(p->>'translate_model_provider_id')>4096) OR"
+        " (jsonb_typeof(p->'translate_model_id')='string' AND octet_length(p->>'translate_model_id')>4096),false))::text END,"
+        "CASE WHEN s_state='ok' AND p_state='ok' THEN jsonb_build_object('default_provider',CASE WHEN jsonb_typeof(s->'default_provider')='string' THEN"
+        " CASE WHEN octet_length(s->>'default_provider')<=16 THEN s->>'default_provider' ELSE '__unsupported__' END END)::text END"
+        " FROM qualified",0,NULL,&res,e))goto done;
+    /* Original settings is read before profile, and only then mode. Any
+     * known invalid Value is a database error; held valid-ish settings
+     * do not proceed to model selection. */
+    for(size_t column=0;column<2U;++column){
+        const char *qualification=vr_db_result_value(res,0,column,NULL);
+        if(!qualification)goto done;
+        if(!strcmp(qualification,"bounded")){code=501;*detail="translation test model transport is not migrated yet";goto done;}
+        if(strcmp(qualification,"ok"))goto done;
+    }
+    size_t pn,sn;const char *p=vr_db_result_value(res,0,2,&pn),*s=vr_db_result_value(res,0,3,&sn);
     if(!p||!s||pn>65536U||sn>256U)goto done;
     profile=yyjson_read(p,pn,0);settings=yyjson_read(s,sn,0);
     if(!profile||!settings)goto done;
@@ -267,8 +292,9 @@ int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
      * later row cannot satisfy a missing model on the first row. No key,
      * base URL string or catalog item is returned across the DB boundary. */
     if(!vr_db_query_params(db,
-        "WITH raw AS(SELECT COALESCE((SELECT value_json->'providers' FROM app_settings WHERE key='subtitle.model_providers'),'[]'::jsonb) AS v),"
-        "rows AS(SELECT CASE WHEN jsonb_typeof(v)='array' THEN v ELSE '[]'::jsonb END AS v FROM raw),"
+        "WITH raw AS MATERIALIZED (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.model_providers'),'{}'::jsonb) AS root),"
+        "qualified AS MATERIALIZED (SELECT root," TRANSLATE_VALUE_QUALIFICATION("root") " AS qualification FROM raw),"
+        "rows AS MATERIALIZED (SELECT qualification,CASE WHEN qualification='ok' AND jsonb_typeof(root->'providers')='array' THEN root->'providers' ELSE '[]'::jsonb END AS v FROM qualified),"
         "p AS(SELECT item FROM rows CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_array_length(v)<=200 THEN v ELSE '[]'::jsonb END) WITH ORDINALITY AS a(item,ord)"
         " WHERE jsonb_array_length(v)<=200 AND jsonb_typeof(item->'id')='string' AND item->>'id'=$1 ORDER BY ord LIMIT 1),"
         "m AS(SELECT value AS item FROM p CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(item->'models')='array'"
@@ -277,7 +303,7 @@ int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
         "token_values AS(SELECT item->'context_window' AS ctx,item->'max_output_tokens' AS output FROM m),"
         "token_text AS(SELECT ctx,output,CASE WHEN jsonb_typeof(ctx)='string' THEN ltrim(ltrim(ctx#>>'{}','+'),'0') END AS ctx_digits,"
         " CASE WHEN jsonb_typeof(output)='string' THEN ltrim(ltrim(output#>>'{}','+'),'0') END AS output_digits FROM token_values)"
-        " SELECT jsonb_build_object('count',jsonb_array_length(rows.v),'provider_found',EXISTS(SELECT 1 FROM p),"
+        " SELECT jsonb_build_object('qualification',rows.qualification,'count',jsonb_array_length(rows.v),'provider_found',EXISTS(SELECT 1 FROM p),"
         "'model_found',EXISTS(SELECT 1 FROM m),'base_url_present',COALESCE((SELECT jsonb_typeof(item->'base_url')='string' FROM p),false),"
         "'api_type_ok',COALESCE((SELECT CASE WHEN jsonb_typeof(item->'api_type')='string' THEN item->>'api_type' IN ('openai','cerebras') ELSE true END FROM p),false),"
         /* JSON-safe positive integer strings can have leading zeros. Filter
@@ -292,6 +318,10 @@ int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
     if(!m||n>1024U)goto done;
     meta=yyjson_read(m,n,0);if(!meta)goto done;
     yyjson_val *r=yyjson_doc_get_root(meta);
+    const char *qualification=yyjson_get_str(yyjson_obj_get(r,"qualification"));
+    if(!qualification)goto done;
+    if(!strcmp(qualification,"bounded")){code=501;*detail="translation test model transport is not migrated yet";goto done;}
+    if(strcmp(qualification,"ok"))goto done;
     if(yyjson_get_uint(yyjson_obj_get(r,"count"))>200U){code=400;*detail="invalid input: provider catalog exceeds configured limit";goto done;}
     if(!yyjson_get_bool(yyjson_obj_get(r,"provider_found"))){code=404;*detail="resource not found: selected translation provider was removed";goto done;}
     if(!yyjson_get_bool(yyjson_obj_get(r,"model_found"))){code=404;*detail="resource not found: selected translation model was removed";goto done;}
