@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "videoroll/download_runtime.h"
+#include "videoroll/worker_policy.h"
 
 #include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
@@ -1095,6 +1096,7 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     vr_db_transaction *tx = NULL;
     vr_download_job_lease lease;
     bool claimed = false, okay = false, staged = false, suspended = false;
+    bool recovery_hash_enospc = false;
     int fd = -1, dir = -1;
     uint64_t opened_size = 0, size = 0;
     int64_t duration;
@@ -1216,7 +1218,13 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
         vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to inspect recovery checkpoint"); goto done;
     }
     verification_guard guard = {database,config,&lease,&suspended,0.0,0.0};
-    if (!vr_storage_fd_sha256_controlled(fd,sha,&size,worker?verification_active:NULL,&guard,error)) goto done;
+    if (!vr_storage_fd_sha256_controlled(fd,sha,&size,worker?verification_active:NULL,&guard,error)) {
+        /* Only the original digest read's preserved OS errno is proven here.
+         * Other I/O, transfer and metadata error paths stay in their current
+         * migration scope. No downloader diagnostic or status is classified. */
+        recovery_hash_enospc = error->system_errno == ENOSPC;
+        goto done;
+    }
     (void)snprintf(bytes, sizeof(bytes), "%" PRIu64, size);
     const bool mismatch = size == 0U || size != opened_size || strcmp(fields[HASH], sha) != 0 ||
         strcmp(fields[SIZE], bytes) != 0;
@@ -1370,6 +1378,10 @@ done:
         vr_error original = *error;
         if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
         if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
+        if (allow_download && recovery_hash_enospc &&
+            vr_worker_interruptible(VR_WORKER_STAGE_DOWNLOAD,config->remote_renderer_enabled,
+                                    config->worker_gateway != NULL))
+            return vr_download_worker_defer_io(database,&lease,&original,error);
         /* C errors for unmigrated database/IO conditions are not equivalent
          * to Rust's typed errors. Leave those to the expiry/recovery path. */
         if (original.code != VR_ERROR_CONFLICT && original.code != VR_ERROR_UNAVAILABLE &&
