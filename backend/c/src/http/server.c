@@ -5367,6 +5367,47 @@ static int sau_native_session_handler(struct lws *wsi,vr_http_session *session,v
     }
     return start_deferred_job(wsi,session,context,true,NULL,id,false,false,false,false,false,true);
 }
+/* Axum Multipart validates only the media header, then wraps the body in a
+ * lazy stream. In the disabled original handler, next_field is never called.
+ * Qualify the canonical one-boundary subset only; do not consume even one
+ * byte of an import body, and hold ambiguous MIME variants as unsupported. */
+static int sau_native_import_disabled(struct lws *wsi,vr_http_session *session){
+    static const char boundary_error[]="Invalid `boundary` for `multipart/form-data` request";
+    static const char hold[]="{\"detail\":\"C native SAU operation is not migrated yet\"}";
+    /* Rust Path<String> is extracted before Multipart, including UTF-8. */
+    int32_t n=(int32_t)strlen(session->path),at=0;
+    while(at<n){UChar32 cp;U8_NEXT((const uint8_t*)session->path,at,n,cp);
+        if(cp<0)return sau_native_reply(wsi,session,400U,
+            "Invalid URL: Invalid UTF-8 in `account_id`","text/plain; charset=utf-8");}
+    if(lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE)<=0)
+        return sau_native_reply(wsi,session,400U,boundary_error,"text/plain; charset=utf-8");
+    char media[VR_HTTP_HEADER_CAPACITY];
+    if(!first_strict_content_type(wsi,media)||lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,1)>0)
+        return sau_native_reply(wsi,session,501U,hold,"application/json");
+    if(!strcasecmp(media,"application/json")||!strcasecmp(media,"text/plain")||
+       !strcasecmp(media,"application/x-www-form-urlencoded")||!strcasecmp(media,"multipart/form-data"))
+        return sau_native_reply(wsi,session,400U,boundary_error,"text/plain; charset=utf-8");
+    static const char prefix[]="multipart/form-data;";
+    if(strncasecmp(media,prefix,sizeof(prefix)-1U))
+        return sau_native_reply(wsi,session,501U,hold,"application/json");
+    const char *p=media+sizeof(prefix)-1U;
+    while(*p==' ')++p;
+    if(strncasecmp(p,"boundary=",9U))return sau_native_reply(wsi,session,501U,hold,"application/json");
+    p+=9U;size_t len=strlen(p);
+    if(*p=='"'){
+        if(len<2U||p[len-1U]!='"')return sau_native_reply(wsi,session,501U,hold,"application/json");
+        ++p;len-=2U;
+    }
+    /* Exact bounded header-only grammar. The shared dictionary token
+     * parser excludes bare underscore, which original mime accepts. */
+    bool canonical=len>0U&&len<=70U;
+    for(size_t i=0;canonical&&i<len;++i){unsigned char c=(unsigned char)p[i];
+        canonical=(c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_';}
+    if(!canonical)return sau_native_reply(wsi,session,501U,hold,"application/json");
+    /* C startup always rejects enabled native check: no enabled branch. */
+    return sau_native_reply(wsi,session,409U,
+        "{\"detail\":\"conflict: native SAU account check worker not explicitly enabled\"}","application/json");
+}
 static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_context *context) {
     if(!strcmp(session->path,"/health")){
         if(!strcmp(session->method,"GET"))return queue_response(wsi,session,200U,"{\"status\":\"ok\",\"driver\":\"sau\"}");
@@ -5376,7 +5417,8 @@ static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_
     bool accounts=!strcmp(session->path,"/accounts");
     bool login_session=vr_route_path_matches("/login-sessions/{session_id}",session->path);
     bool recheck=vr_route_path_matches("/accounts/{account_id}/check",session->path);
-    bool supported_path=accounts||vr_route_path_matches("/accounts/{account_id}",session->path)||
+    bool account_resource=vr_route_path_matches("/accounts/{account_id}",session->path);
+    bool supported_path=accounts||account_resource||
         recheck||
         login_session||
         vr_route_path_matches("/sau/{platform}/publish",session->path);
@@ -5399,6 +5441,8 @@ static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_
         return sau_native_reply(wsi,session,409U,
             "{\"detail\":\"conflict: native SAU account check worker not explicitly enabled\"}","application/json");
     }
+    if(account_resource&&!strcmp(session->method,"POST"))
+        return sau_native_import_disabled(wsi,session);
     if(accounts)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
     return sau_native_reply(wsi,session,501U,"{\"detail\":\"C native SAU operation is not migrated yet\"}","application/json");
 }

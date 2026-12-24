@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual native Rust/C SAU read-only standalone health/account fixture.
 No real accounts, credentials, check/login/publish/outbox/browser; no external.
-Disposable full-schema PG18, random local ports. Only disabled recheck refusal is implemented; other unsupported mutations 501.
+Disposable full-schema PG18, random local ports. Only disabled recheck and header-only import refusals are implemented; other unsupported mutations 501.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -382,8 +382,30 @@ def main():
                     assert status not in (200,409),(p,status)
                 assert snapshot()==before
                 print("PASS disabled native SAU recheck exact no-effect UUID validation and auth",flush=True)
+                # Axum Multipart extracts only the header; its lazy body is
+                # untouched by disabled import. Never send a credential body.
+                invalid_boundary=Response(400,"text/plain; charset=utf-8",b"Invalid `boundary` for `multipart/form-data` request",())
+                canonical_media=("multipart/form-data; boundary=fixture","multipart/form-data;boundary=fixture-123_ABC",'multipart/form-data; boundary="fixture-abc"',"Multipart/Form-Data; BOUNDARY=fixture")
+                for platform in ("douyin","kuaishou","xiaohongshu","bilibili","unknown","%E7%A7%91%E6%8A%80"):
+                    path=f"/accounts/{platform}"
+                    for media in canonical_media:
+                        header=dict(AUTH,**{"Content-Type":media})
+                        a,b=[call(base,path+"?ignored=1","POST",header) for base in bases];assert a==b==disabled,(path,media,a,b)
+                    for media in (None,"application/json","text/plain","application/x-www-form-urlencoded","multipart/form-data"):
+                        header=AUTH if media is None else dict(AUTH,**{"Content-Type":media})
+                        a,b=[call(base,path,"POST",header) for base in bases];assert a==b==invalid_boundary,(path,media,a,b)
+                    for token,status in ((None,401),("wrong",403)):
+                        header={"Content-Type":canonical_media[0]}
+                        if token is not None:header["x-videoroll-internal-token"]=token
+                        a,b=[call(base,path,"POST",header) for base in bases];assert a==b and a.status==status
+                # Ambiguous/unsupported MIME variants stay at 501; original
+                # multer may accept more than the C canonical subset.
+                for media in ('multipart/form-data; boundary="a b"',"multipart/form-data; boundary=a; boundary=b","multipart/form-data; boundary=a; x=y","multipart/form-data; boundary="+"a"*71):
+                    assert call(bases[1],"/accounts/douyin","POST",dict(AUTH,**{"Content-Type":media})).status==501
+                assert snapshot()==before
+                print("PASS disabled native SAU import header-only canonical/malformed MIME and auth",flush=True)
                 # Other routes remain unavailable in C. DO NOT call Rust mutators.
-                for method,path in (("POST","/accounts/douyin"),
+                for method,path in (
                                     ("DELETE",f"/accounts/{ids[0]}"),("POST","/login-sessions/douyin"),
                                     ("POST","/sau/douyin/publish"),("DELETE",f"/login-sessions/{session_ids[0]}")):
                     assert call(bases[1],path,method,AUTH).status==501
@@ -437,7 +459,9 @@ def main():
                         assert request(ports[1],"/health")==json_response(200,HEALTH)
                         assert request(ports[1],path,AUTH)==json_response(503,{"detail":"social account service busy"})
                         start=time.monotonic()
-                        for base in bases:assert call(base,f"/accounts/{ids[0]}/check","POST",AUTH,b"")==disabled
+                        for base in bases:
+                            assert call(base,f"/accounts/{ids[0]}/check","POST",AUTH,b"")==disabled
+                            assert call(base,"/accounts/douyin","POST",dict(AUTH,**{"Content-Type":"multipart/form-data; boundary=fixture"}))==disabled
                         assert time.monotonic()-start<1.5
                         p.stdin.write("ROLLBACK;\n");p.stdin.flush()
                         assert jobs[0].result(timeout=5)==c

@@ -150,7 +150,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"social_publisher", "GET", "/accounts", "list_accounts", "list[SocialAccountRead]", "implemented", "inventory_only", false},
     {"social_publisher", "DELETE", "/accounts/{account_id}", "delete_account", NULL, "not_started", "inventory_only", false},
     {"social_publisher", "POST", "/accounts/{account_id}/check", "recheck_account", "SocialAccountImportResponse", "partial", "inventory_only", false},
-    {"social_publisher", "POST", "/accounts/{platform}", "import_account", "SocialAccountImportResponse", "not_started", "inventory_only", false},
+    {"social_publisher", "POST", "/accounts/{platform}", "import_account", "SocialAccountImportResponse", "partial", "inventory_only", false},
     {"social_publisher", "GET", "/health", "health", NULL, "implemented", "inventory_only", false},
     {"social_publisher", "POST", "/login-sessions/{platform}", "start_login_session", "SocialLoginSessionRead", "not_started", "inventory_only", false},
     {"social_publisher", "DELETE", "/login-sessions/{session_id}", "cancel_login_session", "SocialLoginSessionRead", "not_started", "inventory_only", false},
