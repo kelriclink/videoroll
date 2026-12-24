@@ -14,7 +14,7 @@ The extra raw-number parse inspects only the known sources field; typed
 confidence retains normal f64 behavior and ignored fields are not walked.
 Depth is checked before write gate; unsupported serialization only after
 typed validation, gate and ordered semantic checks. No model calls.
-  
+
 This change leaves the actual HTTP route at the existing 501 valid-body
 hold. Prior source-compatible no-key constraint and DB locking are not
 broadened. The dormant private fixture checks exact row state against the
