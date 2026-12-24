@@ -55,6 +55,8 @@ static int claim_manual_download(int argc, char **argv) {
     bool okay = next ? vr_download_claim_ordinary_next(database, seconds, &lease, &claimed, &error)
         : strcmp(argv[1], "claim-ordinary") == 0
         ? vr_download_claim_ordinary(database, argv[3], argv[4], seconds, &lease, &claimed, &error)
+        : strcmp(argv[1], "claim-recovery") == 0
+        ? vr_download_claim_recovery(database, argv[3], argv[4], seconds, &lease, &claimed, &error)
         : vr_download_claim_manual(database, argv[3], argv[4], seconds, &lease, &claimed, &error);
     vr_db_pool_close(database);
     if (!okay) {
@@ -316,7 +318,7 @@ int main(int argc, char **argv) {
                      strcmp(argv[1],"reclaim-paused-media")==0)) return reconcile_exhausted(argc,argv);
     if (argc > 1 && (strcmp(argv[1],"fail")==0 || strcmp(argv[1],"defer")==0)) return settle_download(argc,argv);
     if (argc > 1 && strcmp(argv[1], "record") == 0) return record_progress(argc, argv);
-    if (argc > 1 && (strcmp(argv[1], "claim") == 0 || strcmp(argv[1], "claim-ordinary") == 0 || strcmp(argv[1], "claim-ordinary-next") == 0)) return claim_manual_download(argc, argv);
+    if (argc > 1 && (strcmp(argv[1], "claim") == 0 || strcmp(argv[1], "claim-ordinary") == 0 || strcmp(argv[1], "claim-ordinary-next") == 0 || strcmp(argv[1], "claim-recovery") == 0)) return claim_manual_download(argc, argv);
     if (argc > 1 && strcmp(argv[1], "heartbeat") == 0) return heartbeat_download(argc, argv);
     if (argc > 1 && strcmp(argv[1], "attempt") == 0) return run_youtube_attempt(argc, argv);
     if (argc > 1 && strcmp(argv[1], "run") == 0) return run_youtube_download(argc, argv);
