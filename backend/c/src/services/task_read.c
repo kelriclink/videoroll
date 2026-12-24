@@ -973,8 +973,12 @@ vr_task_read_status vr_task_publish_jobs_json(vr_db_pool *database,
         " 'error',p2.last_error,'dub_job_id',p2.dubbing_job_id,'cid',p2.uploaded_cid,"
         " 'retry_supported',p2.state='failed') FROM vr2_bilibili_p2_appends p2"
         " WHERE p2.publish_job_id=v2_source.id AND p2.task_id=v2_source.task_id),"
+        /* Rust Value::as_i64 rejects unsigned/float-only numbers even
+         * when numerically greater than one. Actual P2 append evidence
+         * remains authoritative over this legacy multipart fallback. */
         " CASE WHEN jsonb_typeof(result->'parts')='number'"
-        " AND (result->>'parts') ~ '^[0-9]+$' AND (result->>'parts')::numeric>1"
+        " AND (result->>'parts') ~ '^[0-9]+$'"
+        " AND (result->>'parts')::numeric BETWEEN 2 AND 9223372036854775807::numeric"
         " THEN jsonb_build_object('state','published','retry_supported',false) ELSE NULL END),"
         " 'external_id',result->'external_id','external_url',result->'external_url',"
         " 'tag_analysis',result->'tag_analysis','activity',result->'activity',"
