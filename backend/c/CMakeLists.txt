@@ -310,6 +310,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_subtitle_embedding_literal_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_embedding_literal_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_agent_terms_driver EXCLUDE_FROM_ALL
+        tests/agent_terms_driver.c src/services/agent_terms_fixture.c)
+    target_link_libraries(vr_agent_terms_driver PRIVATE vr_services)
+    target_compile_options(vr_agent_terms_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_rag_context_driver EXCLUDE_FROM_ALL
         tests/rag_context_driver.c src/services/rag_context_fixture.c)
     target_link_libraries(vr_rag_context_driver PRIVATE vr_services vr_crypto)
