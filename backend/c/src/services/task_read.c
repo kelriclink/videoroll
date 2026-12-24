@@ -1062,6 +1062,11 @@ vr_task_read_status vr_task_publish_jobs_json(vr_db_pool *database,
     return VR_TASK_READ_OK;
 }
 
+/* Rust str::trim uses the Unicode White_Space property, exactly these
+ * 25 code points. PostgreSQL [[:space:]] is locale-dependent; btrim
+ * with an explicit UTF-8 character set also preserves internal spaces. */
+#define VR_BATCH_TRIM(expr) "btrim(" expr ",U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000')"
+
 vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
                                                  const char *task_id,
                                                  long long limit,
@@ -1081,25 +1086,26 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
         " messages AS (SELECT j.batch_id,j.outcome_key,j.id,j.state,"
         " CASE WHEN jsonb_typeof(j.response_json)='object' THEN COALESCE("
         " CASE WHEN jsonb_typeof(j.response_json->'error')='string'"
-        " THEN NULLIF(regexp_replace(j.response_json->>'error','^[[:space:]]+|[[:space:]]+$','','g'),'') END,"
+        " THEN NULLIF(" VR_BATCH_TRIM("j.response_json->>'error'") ",'') END,"
         " CASE WHEN jsonb_typeof(j.response_json->'message')='string'"
-        " THEN NULLIF(regexp_replace(j.response_json->>'message','^[[:space:]]+|[[:space:]]+$','','g'),'') END,"
+        " THEN NULLIF(" VR_BATCH_TRIM("j.response_json->>'message'") ",'') END,"
         " CASE WHEN jsonb_typeof(j.response_json->'detail')='string'"
-        " THEN NULLIF(regexp_replace(j.response_json->>'detail','^[[:space:]]+|[[:space:]]+$','','g'),'') END"
+        " THEN NULLIF(" VR_BATCH_TRIM("j.response_json->>'detail'") ",'') END";
+    static const char query_part_extras[] =
         " ) ELSE NULL END AS message,"
         " CASE WHEN jsonb_typeof(j.response_json)='object' THEN array_remove(ARRAY["
         " CASE WHEN jsonb_typeof(j.response_json->'code') IN ('string','number')"
-        " AND NULLIF(regexp_replace(j.response_json->>'code','^[[:space:]]+|[[:space:]]+$','','g'),'')"
-        " IS NOT NULL AND regexp_replace(j.response_json->>'code','^[[:space:]]+|[[:space:]]+$','','g')<>'0'"
-        " THEN 'code=' || regexp_replace(j.response_json->>'code','^[[:space:]]+|[[:space:]]+$','','g') END,"
+        " AND NULLIF(" VR_BATCH_TRIM("j.response_json->>'code'") ",'')"
+        " IS NOT NULL AND " VR_BATCH_TRIM("j.response_json->>'code'") "<>'0'"
+        " THEN 'code=' || " VR_BATCH_TRIM("j.response_json->>'code'") " END,"
         " CASE WHEN jsonb_typeof(j.response_json->'status_code') IN ('string','number')"
-        " AND NULLIF(regexp_replace(j.response_json->>'status_code','^[[:space:]]+|[[:space:]]+$','','g'),'')"
-        " IS NOT NULL AND regexp_replace(j.response_json->>'status_code','^[[:space:]]+|[[:space:]]+$','','g')<>'0'"
-        " THEN 'status_code=' || regexp_replace(j.response_json->>'status_code','^[[:space:]]+|[[:space:]]+$','','g') END,"
+        " AND NULLIF(" VR_BATCH_TRIM("j.response_json->>'status_code'") ",'')"
+        " IS NOT NULL AND " VR_BATCH_TRIM("j.response_json->>'status_code'") "<>'0'"
+        " THEN 'status_code=' || " VR_BATCH_TRIM("j.response_json->>'status_code'") " END,"
         " CASE WHEN jsonb_typeof(j.response_json->'v_voucher') IN ('string','number')"
-        " AND NULLIF(regexp_replace(j.response_json->>'v_voucher','^[[:space:]]+|[[:space:]]+$','','g'),'')"
-        " IS NOT NULL AND regexp_replace(j.response_json->>'v_voucher','^[[:space:]]+|[[:space:]]+$','','g')<>'0'"
-        " THEN 'v_voucher=' || regexp_replace(j.response_json->>'v_voucher','^[[:space:]]+|[[:space:]]+$','','g') END"
+        " AND NULLIF(" VR_BATCH_TRIM("j.response_json->>'v_voucher'") ",'')"
+        " IS NOT NULL AND " VR_BATCH_TRIM("j.response_json->>'v_voucher'") "<>'0'"
+        " THEN 'v_voucher=' || " VR_BATCH_TRIM("j.response_json->>'v_voucher'") " END"
         " ]::text[],NULL::text) ELSE ARRAY[]::text[] END AS extras"
         " FROM raw_jobs j),"
         " job_outcomes AS (SELECT batch_id,jsonb_object_agg(outcome_key,jsonb_build_object("
@@ -1120,7 +1126,7 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
         VR_UTC_TIMESTAMP("b.finished_at") ",'created_at'," VR_UTC_TIMESTAMP("b.created_at")
         ",'updated_at'," VR_UTC_TIMESTAMP("b.updated_at") ") ORDER BY b.created_at DESC)::text,'[]') END"
         " FROM batches b LEFT JOIN job_outcomes j ON j.batch_id=b.id";
-    char query[sizeof(query_part_one) + sizeof(query_part_two) - 1U];
+    char query[sizeof(query_part_one) + sizeof(query_part_extras) + sizeof(query_part_two) - 2U];
     char limit_text[32];
     const char *parameters[2];
     bool not_found = false;
@@ -1132,7 +1138,9 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
     }
     memset(payload, 0, sizeof(*payload));
     memcpy(query, query_part_one, sizeof(query_part_one) - 1U);
-    memcpy(query + sizeof(query_part_one) - 1U, query_part_two, sizeof(query_part_two));
+    memcpy(query + sizeof(query_part_one) - 1U, query_part_extras, sizeof(query_part_extras) - 1U);
+    memcpy(query + sizeof(query_part_one) + sizeof(query_part_extras) - 2U,
+           query_part_two, sizeof(query_part_two));
     length = snprintf(limit_text, sizeof(limit_text), "%lld", limit);
     if (length < 0 || (size_t)length >= sizeof(limit_text)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "publish batch limit serialization failed");
@@ -1151,6 +1159,8 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
     vr_error_clear(error);
     return VR_TASK_READ_OK;
 }
+
+#undef VR_BATCH_TRIM
 
 vr_task_read_status vr_task_publish_meta_json(vr_db_pool *database,
                                               const char *storage_root,
