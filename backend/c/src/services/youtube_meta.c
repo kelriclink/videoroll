@@ -8,6 +8,7 @@
 #include "videoroll/settings_youtube.h"
 #include "videoroll/storage.h"
 #include "videoroll/youtube_sources.h"
+#include "youtube_asset_time.h"
 
 #include <curl/curl.h>
 #include <errno.h>
@@ -1039,11 +1040,14 @@ done:
 static bool latest_metadata(vr_db_pool *database, const char *storage_root,
                             const char *task_id, vr_json_document **metadata,
                             vr_json_document **asset, bool *found,
-                            vr_error *error) {
+                            bool *time_bounded,vr_error *error) {
     static const char query[] =
         "SELECT json_build_object('id',id,'task_id',task_id,'kind',kind::text,"
         "'storage_key',storage_key,'sha256',sha256,'size_bytes',size_bytes,"
-        "'duration_ms',duration_ms,'created_at',created_at)::text,storage_key"
+        "'duration_ms',duration_ms,'created_at',"
+        " CASE WHEN (" VR_YT_ASSET_TIME_GUARD("created_at") ")='ok' THEN "
+        VR_YT_UTC_TIMESTAMP("created_at") " END)::text,storage_key,"
+        VR_YT_ASSET_TIME_GUARD("created_at")
         " FROM assets WHERE task_id=$1::uuid AND kind='metadata_json'::asset_kind"
         " ORDER BY created_at DESC,id DESC LIMIT 1";
     vr_db_result *row = NULL;
@@ -1053,11 +1057,19 @@ static bool latest_metadata(vr_db_pool *database, const char *storage_root,
     *metadata = NULL;
     *asset = NULL;
     *found = false;
+    *time_bounded = false;
     if (!vr_db_query_params(database, query, 1, (const char *const[]){task_id},
                             &row, error)) goto done;
     if (vr_db_result_rows(row) == 0U) {
         okay = true;
         goto done;
+    }
+    const char *guard=vr_db_result_value(row,0U,2U,NULL);
+    if (!guard || strcmp(guard,"ok")) {
+        *time_bounded=guard && !strcmp(guard,"bounded");
+        vr_error_set(error,*time_bounded?VR_ERROR_UNAVAILABLE:VR_ERROR_INTERNAL,
+                     *time_bounded?"YouTube metadata asset timestamp exceeds qualified conversion bounds":
+                     "YouTube metadata asset timestamp cannot decode as Chrono UTC");goto done;
     }
     const char *asset_json = vr_db_result_value(row, 0U, 0U, NULL);
     const char *storage_key = vr_db_result_value(row, 0U, 1U, NULL);
@@ -1140,7 +1152,9 @@ int vr_task_youtube_metadata_fetch(vr_db_pool *database, const vr_config *config
                                    const char *task_id, char **response,
                                    vr_error *error) {
     static const char task_sql[] =
-        "SELECT t.source_type::text,t.source_url FROM tasks t WHERE t.id=$1::uuid"
+        "SELECT t.source_type::text,t.source_url,"
+        " CASE WHEN " VR_YT_UTC_INVALID("t.created_at") " OR " VR_YT_UTC_INVALID("t.updated_at")
+        " THEN 'invalid' ELSE 'ok' END FROM tasks t WHERE t.id=$1::uuid"
         " AND (t.runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows v"
         " WHERE v.task_id=t.id))";
     static const char ownership_sql[] =
@@ -1160,12 +1174,15 @@ int vr_task_youtube_metadata_fetch(vr_db_pool *database, const vr_config *config
         " ELSE app_settings.value_json END,version=CASE"
         " WHEN NULLIF(trim(app_settings.value_json->>'source_title'),'') IS NULL"
         " THEN app_settings.version+1 ELSE app_settings.version END,updated_at=now()";
+    /* Existing fresh write is unchanged; only its ordinary now() receipt
+     * projection must use the same original AssetInfo UTC wire format as
+     * cached replay, so a fresh receipt remains equal to the later cache. */
     static const char asset_sql[] =
         "INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes)"
         " VALUES($1::uuid,$2::uuid,'metadata_json'::asset_kind,$3,$4,$5::bigint)"
         " RETURNING json_build_object('id',id,'task_id',task_id,'kind',kind::text,"
         "'storage_key',storage_key,'sha256',sha256,'size_bytes',size_bytes,"
-        "'duration_ms',duration_ms,'created_at',created_at)::text";
+        "'duration_ms',duration_ms,'created_at'," VR_YT_UTC_TIMESTAMP("created_at") ")::text";
     vr_db_result *task = NULL;
     vr_db_result *row = NULL;
     vr_db_transaction *transaction = NULL;
@@ -1192,6 +1209,7 @@ int vr_task_youtube_metadata_fetch(vr_db_pool *database, const vr_config *config
     bool file_written = false;
     bool committed = false;
     bool found = false;
+    bool time_bounded = false;
     bool succeeded = false;
     int status = 500;
     vr_error_clear(error);
@@ -1221,6 +1239,10 @@ int vr_task_youtube_metadata_fetch(vr_db_pool *database, const vr_config *config
         status = 404;
         goto done;
     }
+    const char *task_time=vr_db_result_value(task,0U,2U,NULL);
+    if (!task_time || strcmp(task_time,"ok")) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"YouTube task timestamps cannot decode as Chrono UTC");goto done;
+    }
     const char *source_type = vr_db_result_value(task, 0U, 0U, NULL);
     if (source_type == NULL || strcmp(source_type, "youtube") != 0) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "not a YouTube task");
@@ -1246,8 +1268,8 @@ int vr_task_youtube_metadata_fetch(vr_db_pool *database, const vr_config *config
     vr_db_result_free(task);
     task = NULL;
     if (!latest_metadata(database, config->storage_root, task_id_lower,
-                         &metadata, &asset, &found, error)) {
-        status = error_status(error);
+                         &metadata, &asset, &found, &time_bounded,error)) {
+        status = time_bounded?503:error_status(error);
         goto done;
     }
     if (found) {

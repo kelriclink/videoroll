@@ -8,6 +8,7 @@
 #include "videoroll/storage.h"
 #include "videoroll/youtube_meta.h"
 #include "videoroll/youtube_sources.h"
+#include "youtube_asset_time.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,7 +148,10 @@ static int latest_asset_json(vr_db_pool *database, const char *task_id,
     static const char sql[] =
         "SELECT jsonb_build_object('id',id,'kind',kind::text,"
         "'storage_key',storage_key,'sha256',sha256,'size_bytes',size_bytes,"
-        "'duration_ms',duration_ms,'created_at',created_at)::text"
+        "'duration_ms',duration_ms,'created_at',"
+        " CASE WHEN (" VR_YT_ASSET_TIME_GUARD("created_at") ")='ok' THEN "
+        VR_YT_UTC_TIMESTAMP("created_at") " END)::text,"
+        VR_YT_ASSET_TIME_GUARD("created_at")
         " FROM assets WHERE task_id=$1::uuid AND kind::text=$2::text"
         " ORDER BY created_at DESC,id DESC LIMIT 1";
     vr_db_result *result = NULL;
@@ -157,7 +161,7 @@ static int latest_asset_json(vr_db_pool *database, const char *task_id,
     if (!vr_db_query_params(database, sql, 2,
             (const char *const[]){task_id, kind}, &result, error)) return -1;
     if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
-        vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 1U) {
+        vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 2U) {
         vr_db_result_free(result);
         vr_error_set(error, VR_ERROR_INTERNAL,
                      "YouTube media asset lookup returned an invalid result");
@@ -166,6 +170,15 @@ static int latest_asset_json(vr_db_pool *database, const char *task_id,
     if (vr_db_result_rows(result) == 0U) {
         vr_db_result_free(result);
         return 0;
+    }
+    const char *guard = vr_db_result_value(result, 0U, 1U, NULL);
+    if (!guard || strcmp(guard,"ok")) {
+        bool bounded=guard && !strcmp(guard,"bounded");
+        vr_db_result_free(result);
+        vr_error_set(error,bounded?VR_ERROR_UNAVAILABLE:VR_ERROR_INTERNAL,
+                     bounded?"YouTube asset timestamp exceeds qualified conversion bounds":
+                     "YouTube asset timestamp cannot decode as Chrono UTC");
+        return bounded?-2:-1;
     }
     value = vr_db_result_value(result, 0U, 0U, &length);
     if (value == NULL || (*asset_json = malloc(length + 1U)) == NULL) {
@@ -622,8 +635,10 @@ int vr_task_youtube_download_json(vr_db_pool *database,
                                   char **json,
                                   vr_error *error) {
     static const char task_sql[] =
-        "SELECT source_type::text,source_url,upper(status::text),COALESCE(runtime_owner,'')"
-        " FROM tasks WHERE id=$1::uuid";
+        "SELECT source_type::text,source_url,upper(status::text),COALESCE(runtime_owner,''),"
+        " CASE WHEN " VR_YT_UTC_INVALID("created_at") " OR " VR_YT_UTC_INVALID("updated_at")
+        " THEN 'invalid' ELSE 'ok' END FROM tasks t WHERE id=$1::uuid"
+        " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows v WHERE v.task_id=t.id))";
     static const char legacy_sql[] =
         "SELECT status FROM operation_inbox WHERE operation_key=$1::text LIMIT 1";
     static const char latest_job_sql[] =
@@ -663,8 +678,12 @@ int vr_task_youtube_download_json(vr_db_pool *database,
         vr_db_result_free(row);
         row = NULL;
         status = direct_error(database, 404, "resource not found: ",
-                              "task not found", json, error);
+                              "V2 task not found", json, error);
         goto done;
+    }
+    const char *task_time = vr_db_result_value(row, 0U, 4U, NULL);
+    if (!task_time || strcmp(task_time,"ok")) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "YouTube task timestamps cannot decode as Chrono UTC");goto done;
     }
     value = vr_db_result_value(row, 0U, 0U, NULL);
     if (value == NULL || strlen(value) >= sizeof(source_type)) {
@@ -736,6 +755,9 @@ int vr_task_youtube_download_json(vr_db_pool *database,
 
     asset_result = latest_asset_json(database, task_id, "video_raw",
                                      &raw_asset, error);
+    if (asset_result == -2) {
+        status=direct_error(database,503,"","YouTube asset timestamp exceeds qualified conversion bounds",json,error);goto done;
+    }
     if (asset_result < 0) goto done;
     if (asset_result == 1) {
         vr_json_document *document = NULL;
@@ -764,9 +786,16 @@ int vr_task_youtube_download_json(vr_db_pool *database,
         if (present > 0) {
             status = vr_task_youtube_metadata_fetch(database, config, task_id,
                                                     &metadata, error);
+            if (status == 503) {
+                status=direct_error(database,503,"","YouTube metadata asset timestamp exceeds qualified conversion bounds",json,error);goto done;
+            }
             if (status != 200 || metadata == NULL) goto done;
+            status=500; /* subsequent receipt qualification must succeed */
             asset_result = latest_asset_json(database, task_id, "cover_image",
                                              &cover_asset, error);
+            if (asset_result == -2) {
+                status=direct_error(database,503,"","YouTube asset timestamp exceeds qualified conversion bounds",json,error);goto done;
+            }
             if (asset_result < 0) goto done;
             if (asset_result == 1) {
                 vr_json_document *cover_doc = NULL;
