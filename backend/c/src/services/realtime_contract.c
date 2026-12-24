@@ -254,3 +254,104 @@ bool vr_realtime_snapshot(const char *topic,const char *data,size_t n,const char
     if(!strcmp(topic,"publishing")){add_value(&b,"entity_id",last(root,"id"));add_string(&b,"occurred_at",at);}
     add_value(&b,"data",root);bool ok=finish(&b,out);yyjson_doc_free(d);return ok;
 }
+
+/* Pure original login poll state, intentionally separate from actual
+ * listener, login DB projection and timers. DB JSONB/serde Value yields
+ * unique keys; hold inconsistent caller input rather than infer a DTO. */
+#define LOGIN_POLL_BYTES (1024U*1024U)
+#define LOGIN_POLL_NODES 4096U
+
+void vr_realtime_login_clear(vr_realtime_login_cache *cache){
+    if(!cache)return;
+    for(size_t i=0;i<3U;++i){free(cache->last[i]);cache->last[i]=NULL;}
+}
+static int login_platform(yyjson_val *row){
+    slice platform=str(last(row,"platform"));
+    return eq(platform,"douyin")?0:eq(platform,"xiaohongshu")?1:eq(platform,"kuaishou")?2:-1;
+}
+static bool login_value_valid(yyjson_val *v,size_t *budget){
+    if(!*budget)return false;
+    --*budget;
+    size_t i,max;
+    yyjson_val *key,*item;
+    if(yyjson_is_obj(v)){
+        if(yyjson_obj_size(v)>*budget)return false;
+        yyjson_obj_foreach(v,i,max,key,item){
+            slice k=str(key);
+            if(yyjson_obj_getn(v,k.s,k.n)!=item||!login_value_valid(item,budget))return false;
+        }
+    }else if(yyjson_is_arr(v)){
+        if(yyjson_arr_size(v)>*budget)return false;
+        yyjson_arr_foreach(v,i,max,item)if(!login_value_valid(item,budget))return false;
+    }
+    return true;
+}
+/* serde_json::Number equality is typed (integer != real); its two
+ * finite real zeros compare equal. yyjson's generic number equality
+ * crosses numeric representations, so only use it for other scalars. */
+static bool login_value_equal(yyjson_val *a,yyjson_val *b){
+    if(!a||!b||yyjson_get_type(a)!=yyjson_get_type(b))return false;
+    if(yyjson_is_num(a)){
+        if(yyjson_is_real(a)||yyjson_is_real(b))
+            return yyjson_is_real(a)&&yyjson_is_real(b)&&yyjson_get_real(a)==yyjson_get_real(b);
+        bool an=yyjson_is_sint(a)&&yyjson_get_sint(a)<0;
+        bool bn=yyjson_is_sint(b)&&yyjson_get_sint(b)<0;
+        if(an||bn)return an&&bn&&yyjson_get_sint(a)==yyjson_get_sint(b);
+        uint64_t av=yyjson_is_sint(a)?(uint64_t)yyjson_get_sint(a):yyjson_get_uint(a);
+        uint64_t bv=yyjson_is_sint(b)?(uint64_t)yyjson_get_sint(b):yyjson_get_uint(b);
+        return av==bv;
+    }
+    size_t i,max;
+    yyjson_val *key,*item;
+    if(yyjson_is_obj(a)){
+        if(yyjson_obj_size(a)!=yyjson_obj_size(b))return false;
+        yyjson_obj_foreach(a,i,max,key,item){
+            slice k=str(key);
+            if(!login_value_equal(item,yyjson_obj_getn(b,k.s,k.n)))return false;
+        }
+        return true;
+    }
+    if(yyjson_is_arr(a)){
+        if(yyjson_arr_size(a)!=yyjson_arr_size(b))return false;
+        yyjson_arr_iter other=yyjson_arr_iter_with(b);
+        yyjson_arr_foreach(a,i,max,item)if(!login_value_equal(item,yyjson_arr_iter_next(&other)))return false;
+        return true;
+    }
+    return yyjson_equals(a,b);
+}
+bool vr_realtime_login_poll(vr_realtime_login_cache *cache,const vr_realtime_state *state,
+                            const char *raw,size_t n,vr_realtime_login_emit emit,void *ctx){
+    if(!cache||!state||!emit)return false;
+    if(!vr_realtime_has_topic(&state->subscribed,"publishing"))return true;
+    if(n>LOGIN_POLL_BYTES)return false;
+    yyjson_doc *doc=parse(raw,n);
+    if(!doc)return false;
+    yyjson_val *rows=yyjson_doc_get_root(doc),*row;
+    bool okay=false,seen[3]={false,false,false};
+    char *serialized[3]={NULL,NULL,NULL};
+    size_t lengths[3]={0,0,0},i,max,budget=LOGIN_POLL_NODES;
+    if(!yyjson_is_arr(rows)||yyjson_arr_size(rows)>3U||!login_value_valid(rows,&budget))goto done;
+    yyjson_arr_foreach(rows,i,max,row){
+        int slot=login_platform(row);
+        if(!yyjson_is_obj(row)||slot<0||seen[slot])goto done;
+        seen[slot]=true;
+        serialized[slot]=yyjson_val_write(row,0,&lengths[slot]);
+        if(!serialized[slot]||lengths[slot]>LOGIN_POLL_BYTES)goto done;
+    }
+    yyjson_arr_foreach(rows,i,max,row){
+        int slot=login_platform(row);
+        if(cache->last[slot]){
+            yyjson_doc *old=parse(cache->last[slot],strlen(cache->last[slot]));
+            if(!old)goto done;
+            bool equal=login_value_equal(row,yyjson_doc_get_root(old));
+            yyjson_doc_free(old);
+            if(equal)continue;
+        }
+        if(!emit(ctx,serialized[slot],lengths[slot]))goto done;
+        free(cache->last[slot]);cache->last[slot]=serialized[slot];serialized[slot]=NULL;
+    }
+    okay=true;
+done:
+    for(size_t j=0;j<3U;++j)free(serialized[j]);
+    yyjson_doc_free(doc);return okay;
+}

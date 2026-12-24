@@ -50,9 +50,14 @@ Native yyjson/ICU, libcurl URL parser only (no transport):
   normalized for comparison, ack/resync exact sorted.
 - Ready/heartbeat/resync/error/event envelopes with synthetic fixed
   UUID/timestamp and injected resource/queue/login JSON. Publishing
-  clear-login boolean computed from original subscription transition;
-  actual login snapshot dedup/SQL and periodic timing not implemented
-  by codec. Resource envelope previously independently verified in
+  clear-login boolean computed from original subscription transition.
+  Separate offline login cache now matches the original per-platform
+  Value comparison/order and acknowledges a row only after successful
+  synthetic send; absent rows retain the previous value. Bounded,
+  already-projected unique-platform/key DTO input only (36 exact
+  source-extracted Rust oracle cases, 7 conservative no-effect holds).
+  Not integrated with WS fixture, SQL or periodic timing. Resource
+  envelope previously independently verified in
   SYSTEM_RESOURCES_PLAN; no live resource sampling.
 - Origin uses strict ASCII HTTP(S), no raw whitespace/control/percent,
   userinfo/query/fragment/dot-normalized path, numeric valid port.
