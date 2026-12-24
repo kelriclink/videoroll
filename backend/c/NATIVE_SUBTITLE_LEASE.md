@@ -447,3 +447,68 @@ private Unix socket-only process trace verified, owned container and
 copied binaries removed. This is narrowly scoped synthetic Worker
 integration evidence, not a claim of full route contract verification
 or production Worker migration.
+
+### Fresh header and mirror startup (restricted fixture)
+
+In Rust `media/asr.rs::start_original_subtitle_job` the absent canonical
+log receives exactly `asr: native subtitle job {job} started\n` via
+`atomic_write` (1645–1692), with its own Task→Workflow→Job lock, clock
+fence and commit before the mirror INSERT in `original_job_transaction`.
+The later `original_log` append and mutable asset registration are separate
+and deliberately **not migrated** by this increment.
+
+Separate `startup_fresh_log` configuration and private Unix fixture driver
+permit only the exact synthetic claimed local work item, dummy model/endpoint,
+raw ledger key (never open raw media), no preexisting current mirror, and
+globally absent log asset/registry. The existing no-follow no-replace stream
+installs the fixed header under the lock/clock fence; a pinned read-only
+archive fd verifies the exact bytes and current single-link inode before
+commit and across the second, separately locked mirror transaction.
+The no-replace boundary is narrower than Rust's atomic rename, and no
+unrelated file is adopted or overwritten. Before attempted header commit,
+rollback may remove only the owned inode; after any attempted header commit,
+retain it, including failure/uncertainty or subsequent mirror failure.
+No checksum ledger, mutable append, log asset registration, settlement,
+production dispatch, route, provider selection or schema change.
+The preexisting immutable startup path keeps its original proof requirements.
+
+The proposed `native_subtitle_fresh_log_differential.py` observes the actual
+Rust Worker at a private BEFORE INSERT barrier: the exact header exists,
+and neither current mirror nor log ledger is yet committed. Original
+historical SRT reuse permits the Rust oracle to finish without opening raw
+media; compare only that observed header and captured startup mirror with
+C's two-transaction startup, **not** the later Rust append/settlement.
+C uses a synthetic claimed work item (B64 proved actual claim separately).
+The new driver additionally requires an actual namespace distinct from the
+outer runner's captured pre-unshare namespace and PID 1 with only interface
+lo; the outer runner and Python assert no IPv4/IPv6 routes and lo up.
+Before the service write it queries a dedicated identity table with exactly
+one random marker, created only in the owned private PG by the harness.
+Missing/wrong identity and same-namespace claims are refused. This is
+defense in depth alongside exact DSN, socket and root checks, not a
+general-purpose DB authorization mechanism.
+The suite also checks replay refusal, foreign/existing/symlink/hardlink/
+directory/parent-symlink/ledger and registry collisions, stale/expired and
+lock-wait lease, mirror INSERT and deferred mirror COMMIT failure retaining
+the header, same-content inode replacement, private Unix refusal and
+temporary-file cleanup. Ambiguous initial-header COMMIT outcome is handled
+conservatively in source, not claimed injected/tested.
+
+Run evidence (base 127166119c6b7530623ebda7a686108949597ad8):
+offline -j1 C target build wc_job_4ujGvnmir5WhK6l- terminal 0;
+actual private differential wc_job_gYN8FEnXeKEuWPby terminal 0.
+Rust SHA256 9a1e6b1b4d35d5d0f35c94174af7edcf3ba76d4108bbfcf89aea953a73e4a38d
+from exact 8c265a10d8cf5ad646abe5a055201677ab93a3a2
+(wc_job_b2qdiPoTUsgyb6ZP terminal 0); every change from that revision
+to this base was under backend/c. Test-driver SHA256
+cec74bd1e0184252b530227e39d22468fe03d23ee6fe445a168c28548f6a935f.
+Source and copied hashes matched before and after. Actual Rust startup
+prefix and full mirror INSERT matched C's two-transaction header/mirror;
+C did not register a log or settle the stage; replay refused. Scoped
+ownership/lease/lock-wait/mirror INSERT and deferred COMMIT rollback/
+changed-inode/private-identity guards passed with no temporary remnants.
+Actual parent/PID1-distinct namespace had only lo up with no IPv4/IPv6
+routes; private Unix PG process traces verified, owned container and
+copied binaries removed. This evidence is scoped to the synthetic
+startup/header phase; no mutable log registration, full Worker migration
+or full route contract verification is claimed.

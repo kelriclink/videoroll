@@ -46,6 +46,10 @@ bool vr_native_subtitle_refresh_fixture_start(vr_db_pool *db,const char *storage
  * immutable log. Explicit fixture endpoint/model + workflow marker. */
 bool vr_native_subtitle_insert_fixture_start(vr_db_pool *db,const char *storage_root,
     const vr_native_subtitle_lease *lease,vr_error *error);
+/* Synthetic-only absent header creation + separate new mirror INSERT.
+ * No mutable append, asset/registry registration, completion or dispatch. */
+bool vr_native_subtitle_insert_fixture_fresh_log_start(vr_db_pool *db,const char *storage_root,
+    const vr_native_subtitle_lease *lease,vr_error *error);
 /* Existing registered current-job canonical snapshot recovery only.
  * Verifies bounded snapshot/SRT/optional ASS proof; no generation/registration. */
 bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *storage_root,
