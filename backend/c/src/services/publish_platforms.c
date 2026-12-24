@@ -53,8 +53,17 @@ static bool copy_response(vr_db_result *result, char **json, vr_error *error) {
 bool vr_publish_platforms_json(vr_db_pool *database, const vr_config *config,
                                const char *platform, bool enabled,
                                char **json, vr_error *error) {
+    /* Original GET settings::effective materializes all JSONB as serde
+     * Value before inspecting booleans. Do not silently project a valid
+     * DTO around an invalid ignored field. Keep PUT's query untouched.
+     * Size/ambiguous extreme holds are conservative, not exact serde
+     * failures; only the four booleans ever leave the database. */
     static const char read_query[] = PLATFORM_CTE
-        " SELECT jsonb_build_object('platforms',value)::text FROM normalized";
+        " SELECT CASE WHEN octet_length(raw.value::text)>2097152 THEN NULL "
+        " WHEN jsonb_path_exists(raw.value,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') "
+        " OR jsonb_path_exists(raw.value,'strict $.** ? (@.type() == \"number\" && (@ >= 1e309 || @ <= -1e309))') THEN NULL "
+        " WHEN jsonb_path_exists(raw.value,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN NULL "
+        " ELSE jsonb_build_object('platforms',normalized.value)::text END FROM normalized CROSS JOIN raw";
     static const char update_query[] = PLATFORM_CTE
         " INSERT INTO app_settings(key,value_json,version)"
         " SELECT 'publish.platforms',jsonb_set(value,ARRAY[$2]::text[],"

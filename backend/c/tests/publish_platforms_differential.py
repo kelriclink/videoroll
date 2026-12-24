@@ -105,7 +105,42 @@ def stop(instance):
         proc.wait()
     log.close()
 
+def typed_get(c,rust,enabled_gate):
+    def put(expression):
+        sql("INSERT INTO app_settings(key,value_json,version) VALUES('publish.platforms',"+
+            expression+",7) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=7")
+    def fingerprint():
+        return sql("SELECT md5(to_jsonb(a)::text) FROM app_settings a WHERE key='publish.platforms'")
+    expected=dict(DEFAULTS,bilibili=False,douyin=enabled_gate)
+    error=(500,{"detail":"internal server error"})
+    def pair(want):
+        before=fingerprint();a,b=call(rust),call(c)
+        assert a==b==want,(a,b,want)
+        assert fingerprint()==before
+    reset(None);pair((200,{"platforms":DEFAULTS}))
+    for expression in ("'null'::jsonb","'true'::jsonb","'42'::jsonb","'[]'::jsonb","'\"str\"'::jsonb"):
+        put(expression);pair((200,{"platforms":DEFAULTS}))
+    put("""'{"bilibili":true,"bilibili":false,"douyin":true,"ignored":{"nested":[null,1,{"k":"值"}]}}'::jsonb""")
+    pair((200,{"platforms":expected}))
+    for depth,valid in ((125,True),(126,True),(127,False),(150,False)):
+        put("jsonb_build_object('bilibili',false,'douyin',true,'ignored',(repeat('[',"+
+            str(depth)+")||'0'||repeat(']',"+str(depth)+"))::jsonb)")
+        pair((200,{"platforms":expected}) if valid else error)
+    for value in ("1e309","-1e309"):
+        put("jsonb_build_object('bilibili',false,'douyin',true,'ignored',"+value+"::numeric)")
+        pair(error)
+    # A conservative C-only hold for qualified-size/ambiguous extremes.
+    # Rust still returns the four normalized flags; C generic500 does
+    # not expose or copy the ignored JSONB field.
+    for expression in ("jsonb_build_object('bilibili',false,'douyin',true,'ignored',1.1e308::numeric)",
+                       "jsonb_build_object('bilibili',false,'douyin',true,'ignored',repeat('x',2097152))"):
+        put(expression);before=fingerprint()
+        assert call(rust)==(200,{"platforms":expected}) and call(c)==error
+        assert fingerprint()==before
+    print("PASS typed whole-JSONB GET gate:",enabled_gate,flush=True)
+
 def exercise(c, rust, enabled_gate):
+    typed_get(c,rust,enabled_gate)
     for initial in (None, {"bilibili": "false", "douyin": True},
                     {"bilibili": False, "xiaohongshu": True, "extra": "ignored"},
                     ["invalid legacy object"]):
