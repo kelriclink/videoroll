@@ -180,7 +180,7 @@ static bool scalar_boundary(unsigned char c){
     return c==' '||c=='\t'||c=='\n'||c=='\r'||c=='"'||c=='['||c==']'||c=='{'||c=='}'||c==','||c==':';
 }
 /* The original serde_json default depth limit is 127 open containers. */
-static bool depth_ok(const unsigned char *s,size_t n){
+static bool depth_ok(const unsigned char *s,size_t n,bool complete){
     size_t depth=0;bool quote=false,escape=false;
     for(size_t i=0;i<n;++i){
         unsigned char c=s[i];
@@ -189,28 +189,69 @@ static bool depth_ok(const unsigned char *s,size_t n){
         else if(c=='{'||c=='['){if(++depth>=128U)return false;}
         else if(c=='}'||c==']'){if(!depth)return false;--depth;}
     }
-    return !quote&&!depth;
+    return !complete||(!quote&&!depth);
+}
+vr_resource_pmu_result vr_resource_pmu_feed(vr_resource_pmu_prefix *state,
+    const unsigned char *stream,size_t length,char **body){
+    if(!body)return VR_PMU_ERROR;
+    *body=NULL;
+    if(!state||!stream||length>PMU_CAP||length<state->previous_len||
+       state->offset>length||state->seen>=2U)return VR_PMU_INVALID;
+    state->previous_len=length;
+    while(state->seen<2U){
+        size_t offset=state->offset;
+        while(offset<length&&(ascii_space(stream[offset])||stream[offset]=='['||stream[offset]==','))++offset;
+        state->offset=offset;
+        if(offset==length)return VR_PMU_MORE;
+        yyjson_read_err error;
+        /* yyjson leaves the buffer unchanged without READ_INSITU. Rust's
+         * stream deserializer similarly retries the remaining prefix. */
+        yyjson_doc *doc=yyjson_read_opts((char*)stream+offset,length-offset,YYJSON_READ_STOP_WHEN_DONE,NULL,&error);
+        if(!doc){
+            if(error.code==YYJSON_READ_ERROR_MEMORY_ALLOCATION)return VR_PMU_ERROR;
+            return error.code==YYJSON_READ_ERROR_UNEXPECTED_END&&depth_ok(stream+offset,length-offset,false)
+                ?VR_PMU_MORE:VR_PMU_INVALID;
+        }
+        size_t n=yyjson_doc_get_read_size(doc);
+        unsigned char first=stream[offset];
+        bool self=first=='['||first=='{'||first=='"';
+        if(!n||n>length-offset||!depth_ok(stream+offset,n,true)||
+            (!self&&offset+n<length&&!scalar_boundary(stream[offset+n]))){
+            yyjson_doc_free(doc);return VR_PMU_INVALID;
+        }
+        state->offset+=n;
+        if(++state->seen==2U){
+            build b={yyjson_mut_doc_new(NULL),true};
+            if(!b.doc){yyjson_doc_free(doc);return VR_PMU_ERROR;}
+            yyjson_mut_val *result=engines(&b,yyjson_doc_get_root(doc));
+            yyjson_doc_free(doc);
+            return finish(&b,result,body)?VR_PMU_DONE:VR_PMU_ERROR;
+        }
+        yyjson_doc_free(doc);
+    }
+    return VR_PMU_INVALID;
 }
 bool vr_resource_pmu_project(const unsigned char *stream,size_t length,char **body){
     if(!body)return false;
-    *body=NULL;build b={yyjson_mut_doc_new(NULL),true};if(!b.doc)return false;
-    yyjson_mut_val *result=NULL;
-    if(stream&&length<=PMU_CAP){
-        size_t offset=0;
-        for(unsigned int seen=0;seen<2U;++seen){
-            while(offset<length&&(ascii_space(stream[offset])||stream[offset]=='['||stream[offset]==','))++offset;
-            if(offset==length)break;
-            yyjson_doc *doc=yyjson_read((const char*)stream+offset,length-offset,YYJSON_READ_STOP_WHEN_DONE);
-            if(!doc)break;
-            size_t n=yyjson_doc_get_read_size(doc);
-            unsigned char first=stream[offset];
-            bool self=first=='['||first=='{'||first=='"';
-            if(!n||n>length-offset||!depth_ok(stream+offset,n)||
-                (!self&&offset+n<length&&!scalar_boundary(stream[offset+n]))){yyjson_doc_free(doc);break;}
-            offset+=n;
-            if(seen==1U)result=engines(&b,yyjson_doc_get_root(doc));
-            yyjson_doc_free(doc);
-        }
-    }
-    return finish(&b,result?result:nullv(&b),body);
+    *body=NULL;vr_resource_pmu_prefix state={0};
+    vr_resource_pmu_result status=vr_resource_pmu_feed(&state,stream,length,body);
+    if(status==VR_PMU_DONE)return true;
+    if(status==VR_PMU_ERROR)return false;
+    build b={yyjson_mut_doc_new(NULL),true};if(!b.doc)return false;
+    return finish(&b,nullv(&b),body);
+}
+typedef struct {vr_resource_pmu_prefix state;char *body;} pmu_context;
+static vr_resource_probe_stream_step consume_pmu(void *arg,const unsigned char *raw,size_t len){
+    pmu_context *ctx=arg;
+    vr_resource_pmu_result status=vr_resource_pmu_feed(&ctx->state,raw,len,&ctx->body);
+    return status==VR_PMU_MORE?VR_PROBE_STREAM_MORE:
+        status==VR_PMU_DONE?VR_PROBE_STREAM_DONE:VR_PROBE_STREAM_REJECT;
+}
+vr_resource_probe_result vr_resource_pmu_test_sample(const char *bin,const char *ns,
+    const char *device,const atomic_bool *cancelled,char **body){
+    if(!body)return VR_PROBE_UNAVAILABLE;
+    *body=NULL;pmu_context ctx={0};
+    vr_resource_probe_result result=vr_resource_probe_test_pmu_stream(bin,ns,device,cancelled,consume_pmu,&ctx);
+    if(result==VR_PROBE_OK)*body=ctx.body;else free(ctx.body);
+    return result;
 }

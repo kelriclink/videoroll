@@ -41,7 +41,7 @@ static bytes command(const char *bin,const char *ns,vr_resource_probe_kind kind,
 struct vr_resource_test_fixture {
     const char *bin,*ns;atomic_int_fast64_t now;bool real_clock;int proc,cg,proc_self;
     vr_resource_envelope_input in;vr_resource_local_input local;
-    bytes files[7],gpu,procs;
+    bytes files[6],gpu,procs;
     char *snapshots[3];
     unsigned int nv_calls,full_calls;
 };
@@ -73,7 +73,14 @@ static bool full_collect(void *arg,const char *device,const atomic_bool *cancel,
     f->local.df_root=text(root);f->local.df_media=text(media);
     f->in.device_key=device;f->in.gpu=nv.is_null?NULL:f->gpu.p;f->in.gpu_len=f->gpu.n;
     f->in.procs=f->procs.p;f->in.procs_len=f->procs.n;
+    /* Only a detected Intel metadata specimen reaches the trusted fake
+     * executable. Device path admission occurs again before spawn. */
+    char *pmu_json=NULL;
+    if(device&&f->in.intel_exists&&f->in.intel_vendor&&!strcmp(f->in.intel_vendor,"0x8086"))
+        (void)vr_resource_pmu_test_sample(f->bin,f->ns,device,cancel,&pmu_json);
+    f->in.pmu_json=pmu_json;
     bool ok=vr_resource_envelope_project(&f->in,&f->snapshots[f->full_calls]);
+    free(pmu_json);f->in.pmu_json=NULL;
     free(root.p);free(media.p);
     vr_resource_local_snapshot_clear(&snapshot);
     f->local=(vr_resource_local_input){.media_path="/synthetic media;not-a-shell",.parallelism=cores};
@@ -107,15 +114,15 @@ vr_resource_test_fixture *vr_resource_test_fixture_new(const char *root,const ch
     fixture *f=calloc(1,sizeof(*f));
     if(!f){close(self);close(proc);close(cg);close(dir);return NULL;}
     f->bin=bin;f->ns=ns;f->proc=proc;f->cg=cg;f->proc_self=self;f->real_clock=real_clock;atomic_init(&f->now,0);
-    static const char *names[]={"vendor","pci","slot","driver","pmu","readiness","exists"};
-    for(size_t i=0;i<7U;++i)f->files[i]=file(dir,names[i],i==5U?4097U:CAP);
+    static const char *names[]={"vendor","pci","slot","driver","readiness","exists"};
+    for(size_t i=0;i<6U;++i)f->files[i]=file(dir,names[i],i==4U?4097U:CAP);
     close(dir);for(size_t i=0;i<4U;++i)trim(&f->files[i]);
     f->local=(vr_resource_local_input){.media_path="/synthetic media;not-a-shell"};
     static const unsigned char r1[]="synthetic CUDA_ASR",r2[]="synthetic demucs",r3[]="synthetic resident";
     static const vr_resource_role_specimen roles[]={{1,r1,sizeof(r1)-1U},{2,r2,sizeof(r2)-1U},{3,r3,sizeof(r3)-1U}};
     f->in=(vr_resource_envelope_input){.local=&f->local,.sampled_at="2026-12-23T06:00:00+00:00",.nvidia_at="2026-12-23T06:00:00Z",
-        .intel_exists=f->files[6].p!=NULL,.intel_vendor=text(f->files[0]),.intel_pci=text(f->files[1]),.intel_slot=text(f->files[2]),.intel_driver=text(f->files[3]),
-        .pmu=f->files[4].p,.pmu_len=f->files[4].n,.readiness=f->files[5].p,.readiness_len=f->files[5].n,.roles=roles,.role_count=3U,.now=1000};
+        .intel_exists=f->files[5].p!=NULL,.intel_vendor=text(f->files[0]),.intel_pci=text(f->files[1]),.intel_slot=text(f->files[2]),.intel_driver=text(f->files[3]),
+        .readiness=f->files[4].p,.readiness_len=f->files[4].n,.roles=roles,.role_count=3U,.now=1000};
     return f;
 }
 vr_resource_cache *vr_resource_test_fixture_cache(vr_resource_test_fixture *f,unsigned int capacity){
@@ -128,7 +135,7 @@ void vr_resource_test_fixture_counts(const vr_resource_test_fixture *f,unsigned 
 void vr_resource_test_fixture_free(vr_resource_test_fixture *f){
     if(!f)return;
     close(f->proc_self);close(f->proc);close(f->cg);
-    for(size_t i=0;i<7U;++i)free(f->files[i].p);
+    for(size_t i=0;i<6U;++i)free(f->files[i].p);
     for(size_t i=0;i<3U;++i)free(f->snapshots[i]);
     free(f->gpu.p);free(f->procs.p);free(f);
 }

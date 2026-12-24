@@ -46,7 +46,7 @@ static yyjson_mut_val *intel(build *b,const vr_resource_envelope_input *in){
     bool available=exists&&in->intel_vendor&&!strcmp(in->intel_vendor,"0x8086");
     const char *detail=!valid?"渲染设备路径无效":!exists?"未找到渲染设备":!available?"不是可识别的 Intel GPU":"已检测到 Intel 硬件；PMU 不可用或采样超时";
     yyjson_mut_val *o=obj(b),*eng=arr(b);bool supported=false;double max=0.;
-    char *model=NULL,*pci_id=NULL,*pmu_json=NULL;
+    char *model=NULL,*pci_id=NULL;
     if(available){
         if(in->intel_pci){
             if(strnlen(in->intel_pci,TEXT_CAP+1U)>TEXT_CAP)b->ok=false;
@@ -55,9 +55,8 @@ static yyjson_mut_val *intel(build *b,const vr_resource_envelope_input *in){
                 if(asprintf(&model,"Intel GPU (%s)",in->intel_pci)<0||asprintf(&pci_id,"8086:%s",pci)<0)b->ok=false;
             }
         }
-        if(!vr_resource_pmu_project(in->pmu,in->pmu_len,&pmu_json))b->ok=false;
-        if(pmu_json){
-            yyjson_doc *d=yyjson_read(pmu_json,strlen(pmu_json),0);
+        if(in->pmu_json){
+            yyjson_doc *d=yyjson_read(in->pmu_json,strlen(in->pmu_json),0);
             if(!d)b->ok=false;
             else{
                 yyjson_val *v=yyjson_doc_get_root(d);
@@ -76,7 +75,7 @@ static yyjson_mut_val *intel(build *b,const vr_resource_envelope_input *in){
     add(b,o,"driver",strv(b,available?in->intel_driver:NULL));add(b,o,"pci_slot",strv(b,available?in->intel_slot:NULL));
     add(b,o,"pci_id",strv(b,pci_id));add(b,o,"usage_supported",boolv(b,supported));
     add(b,o,"usage_percent",supported?realv(b,max):nullv(b));add(b,o,"engines",eng);add(b,o,"detail",strv(b,detail));
-    free(model);free(pci_id);free(pmu_json);return o;
+    free(model);free(pci_id);return o;
 }
 static bool finish(build *b,yyjson_mut_val *root,char **body){
     if(b->ok&&root){size_t n=0;yyjson_mut_doc_set_root(b->doc,root);*body=yyjson_mut_write(b->doc,0,&n);if(n>ENVELOPE_CAP){free(*body);*body=NULL;}}

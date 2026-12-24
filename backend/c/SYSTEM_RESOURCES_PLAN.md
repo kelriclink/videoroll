@@ -542,3 +542,66 @@ route, WS, auth or hardware activation. Actual CPU affinity estimate
 and hierarchy primitives still lack live trusted FD acquisition and
 absolute deadline/cancel integration for arbitrary host hierarchy;
 GPU collectors and original concurrent probe timing remain unresolved.
+
+### Intel PMU actual synthetic streaming child and envelope integration
+
+Source reviewed: `rust/src/system_resources.rs` `pmu_engines`,
+`pmu_sample`, `gpu_sample`, `sample_uncached` and `sample` (effective
+`subtitle.auto_profile` lookup, device key, completion-age 3s cache;
+independent 10s NVIDIA cache), `realtime.rs` resource event, and the
+frontend `src/web/src/api/renderManagement.ts` ResourceSnapshot and
+10s fetch. Existing GPU metadata qualification, CPU/local projections,
+and off-loop private cache stay unchanged. The original PMU starts
+`intel_gpu_top -J -s 200 -d drm:<device> -o -`; the first report may
+only initialize, and the second successfully parsed value terminates
+even if its engine projection is null. The parser skips original ASCII
+whitespace, '[' and ',' between values; scalar stream-boundary rules,
+max depth127, duplicate-last engine keys (sorted), units, finite 0-100
+percent and private client/PID suppression remain enforced.
+
+Native `vr_resource_pmu_feed` parses append-only prefixes with the
+existing yyjson public API (no in-situ writes), explicit MORE/DONE/
+INVALID/ERROR. It retains original consumed offset and number of
+complete values; incomplete input reattempts the remaining prefix, as
+original Rust does. Terminal null is a successful projection distinct
+from EOF/incomplete or syntax refusal; trailing bytes after the second
+value are not interpreted. A hard 512KiB accumulated read cap is tested
+*before* parsing each incoming chunk, including a whole read crossing
+the cap; reads are at most 8192 bytes. The original single-buffer
+projection delegates to the same parser. yyjson may fail earlier on a
+malformed raw UTF-8 string byte than serde validates the completed
+string; this is a conservative refusal, never a successful projection.
+
+The existing private synthetic probe supervisor now supports exactly
+the trusted fixture's `intel_gpu_top` path (no host PATH), validated
+`/dev/dri/renderD<ASCII decimal>` argument, fixed original argv,
+sanitized environment and FD inheritance. It consumes each nonblocking
+pipe read before the child exits and immediately kills/reaps the
+proven-owned process group at a terminal sample/refusal. Its monotonic
+2s deadline and cancellation remain bounded; successful parsed null
+does not wait for stdout close or child exit. No raw output returned by
+the PMU adapter; only the public JSON fragment. The private envelope
+fixture calls the actual synthetic child only for detected Intel
+metadata (device admission again precedes spawn), passes the projected
+fragment to envelope composition, never reinterprets raw bytes across
+chunk boundaries. Its original Rust oracle now executes the original
+async PMU with only the executable path substituted to the marked,
+private, fake bin directory; no real GPU or host read.
+
+`system_resource_pmu_stream_differential.py`: 2248 exact source-
+extracted Rust/C per-chunk traces, two explicitly verified earlier
+safe invalid-UTF8 refusals (no projection either side), every split
+on short vectors, duplicate/depth/Unicode/number/literal/terminal null,
+8192 and 512KiB boundary cases, and 8 actual original async fake
+Intel process scenarios (early second sample/null/malformed, ignored
+trailing invalid byte, EOF, 2s timeout, exact cap and oversize).
+Cancellation, descendant-group kill/reap, invalid device and missing
+namespace/fixture admission also pass. Existing 19 NVIDIA/45 buffered
+Intel projections, ten full original ResourceSample/event envelopes,
+private LWS full JSON/concurrency/health/auth/disconnect/drain and
+12 original fake command/role cases plus existing external-reap
+ownership guards rerun. No real hardware, runtime route or production
+configuration touched. The full route remains not_started / 501;
+trusted live local-device and kernel mount/FD acquisition, total
+deadline and parallel probe orchestration, authenticated public
+HTTP/WS/cache lifecycle and deployment acceptance remain separate.

@@ -10,8 +10,11 @@ typedef struct {
     const char *sampled_at,*nvidia_at,*device_key;
     bool intel_exists;
     const char *intel_vendor,*intel_pci,*intel_slot,*intel_driver;
-    const unsigned char *pmu,*gpu,*procs,*readiness;
-    size_t pmu_len,gpu_len,procs_len,readiness_len;
+    /* Already projected public engine array/null from the bounded PMU
+     * child adapter; NULL indicates unavailable. Never transport raw stdout. */
+    const char *pmu_json;
+    const unsigned char *gpu,*procs,*readiness;
+    size_t gpu_len,procs_len,readiness_len;
     const vr_resource_role_specimen *roles;
     size_t role_count;
     int64_t now;

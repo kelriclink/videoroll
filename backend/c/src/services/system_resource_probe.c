@@ -17,6 +17,8 @@
 #include <unicode/utf8.h>
 
 #define CAP (128U*1024U)
+#define PMU_CAP (512U*1024U)
+#define PMU_CHUNK 8192U
 #define DEADLINE_MS 2000LL
 static bool stopped(const atomic_bool *flag){return flag&&atomic_load(flag);}
 static int64_t now_ms(void){
@@ -76,8 +78,9 @@ static int reap_group(pid_t child){
 static bool set_pipe_nonblocking(int fd){
     int flags=fcntl(fd,F_GETFL);return flags>=0&&fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0;
 }
-vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *ns,
-    vr_resource_probe_kind kind,const char *path,const atomic_bool *cancelled,char **output,size_t *length){
+static vr_resource_probe_result probe_run(const char *dir,const char *ns,
+    vr_resource_probe_kind kind,const char *path,const atomic_bool *cancelled,char **output,size_t *length,
+    vr_resource_probe_stream_consumer consume,void *consumer_arg){
     if(!output||!length)return VR_PROBE_UNAVAILABLE;
     *output=NULL;*length=0;
     if(stopped(cancelled))return VR_PROBE_CANCELLED;
@@ -86,6 +89,9 @@ vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *
     if(sigaction(SIGCHLD,NULL,&current)||current.sa_handler!=SIG_DFL||
        (current.sa_flags&SA_NOCLDWAIT))return VR_PROBE_UNAVAILABLE;
     const char *name=NULL,*query=NULL;
+    bool streaming=kind==VR_PROBE_INTEL_PMU;
+    if(streaming!=!!consume)return VR_PROBE_UNAVAILABLE;
+    char drm[4097U+4U];
     switch(kind){
     case VR_PROBE_DF:
         if(!path||strnlen(path,4097U)>4096U||!utf8(path,strlen(path)))return VR_PROBE_UNAVAILABLE;
@@ -94,6 +100,14 @@ vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *
         name="nvidia-smi";query="--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw";break;
     case VR_PROBE_NVIDIA_PROCESSES:
         name="nvidia-smi";query="--query-compute-apps=pid,used_memory";break;
+    case VR_PROBE_INTEL_PMU: {
+        static const char prefix[]="/dev/dri/renderD";
+        if(!path||strnlen(path,4097U)>4096U||strncmp(path,prefix,sizeof(prefix)-1U))return VR_PROBE_UNAVAILABLE;
+        const char *suffix=path+sizeof(prefix)-1U;
+        if(!*suffix||strspn(suffix,"0123456789")!=strlen(suffix))return VR_PROBE_UNAVAILABLE;
+        if(snprintf(drm,sizeof(drm),"drm:%s",path)<0)return VR_PROBE_UNAVAILABLE;
+        name="intel_gpu_top";break;
+    }
     default:return VR_PROBE_UNAVAILABLE;
     }
     char *program=NULL;
@@ -108,6 +122,7 @@ vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *
     }
     char *args_df[]={program,"-Pk","--",(char*)path,NULL};
     char *args_nv[]={program,(char*)query,"--format=csv,noheader,nounits",NULL};
+    char *args_pmu[]={program,"-J","-s","200","-d",drm,"-o","-",NULL};
     char *env[]={"LC_ALL=C",NULL};
     posix_spawn_file_actions_t actions;posix_spawnattr_t attr;pid_t pid=0;
     bool actions_ok=false,attr_ok=false;
@@ -121,12 +136,13 @@ vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *
     if(!rc)rc=posix_spawnattr_setpgroup(&attr,0);
     int64_t begin=now_ms();
     if(!rc&&begin<0)rc=EINVAL;
-    if(!rc)rc=posix_spawn(&pid,program,&actions,&attr,kind==VR_PROBE_DF?args_df:args_nv,env);
+    if(!rc)rc=posix_spawn(&pid,program,&actions,&attr,streaming?args_pmu:kind==VR_PROBE_DF?args_df:args_nv,env);
     if(attr_ok)posix_spawnattr_destroy(&attr);
     if(actions_ok)posix_spawn_file_actions_destroy(&actions);
     close(pipefd[1]);free(program);
     if(rc||pid<=1){close(pipefd[0]);return VR_PROBE_UNAVAILABLE;}
-    char *bytes=malloc(CAP+1U);size_t used=0;bool eof=false;
+    size_t cap=streaming?PMU_CAP:CAP;
+    char *bytes=malloc(cap+(streaming?PMU_CHUNK:1U));size_t used=0;bool eof=false;
     vr_resource_probe_result result=VR_PROBE_UNAVAILABLE;
     if(!bytes)goto done;
     for(;;){
@@ -134,13 +150,18 @@ vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *
         int64_t now=now_ms();
         if(now<0||now-begin>=DEADLINE_MS){result=VR_PROBE_TIMEOUT;break;}
         if(!eof){
-            ssize_t n=read(pipefd[0],bytes+used,CAP+1U-used);
+            ssize_t n=read(pipefd[0],bytes+used,streaming?PMU_CHUNK:cap+1U-used);
             if(n>0){
                 used+=(size_t)n;
-                if(used>CAP){result=VR_PROBE_TOO_LARGE;break;}
+                if(used>cap){result=VR_PROBE_TOO_LARGE;break;}
+                if(streaming){
+                    vr_resource_probe_stream_step step=consume(consumer_arg,(const unsigned char*)bytes,used);
+                    if(step==VR_PROBE_STREAM_DONE){result=VR_PROBE_OK;break;}
+                    if(step!=VR_PROBE_STREAM_MORE)break;
+                }
                 continue;
             }
-            if(!n)eof=true;
+            if(!n){if(streaming)break;eof=true;}
             else if(errno==EINTR)continue;
             else if(errno!=EAGAIN&&errno!=EWOULDBLOCK)break;
         }
@@ -168,9 +189,19 @@ vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *
 done:
     close(pipefd[0]);
     if(pid<=1||reap_group(pid)!=0)result=VR_PROBE_UNAVAILABLE;
-    if(result==VR_PROBE_OK){bytes[used]=0;*output=bytes;*length=used;}
+    if(result==VR_PROBE_OK&&!streaming){bytes[used]=0;*output=bytes;*length=used;}
     else free(bytes);
     return result;
+}
+
+vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *ns,
+    vr_resource_probe_kind kind,const char *path,const atomic_bool *cancelled,char **output,size_t *length){
+    return probe_run(dir,ns,kind,path,cancelled,output,length,NULL,NULL);
+}
+vr_resource_probe_result vr_resource_probe_test_pmu_stream(const char *dir,const char *ns,
+    const char *device,const atomic_bool *cancelled,vr_resource_probe_stream_consumer consume,void *arg){
+    char *raw=NULL;size_t length=0;
+    return probe_run(dir,ns,VR_PROBE_INTEL_PMU,device,cancelled,&raw,&length,consume,arg);
 }
 
 

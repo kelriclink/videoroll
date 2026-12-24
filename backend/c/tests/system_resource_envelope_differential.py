@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test-only full resource envelope with original Rust sample_uncached.
 Private mount/PID/user namespace, synthetic /proc/cgroup, fake df/NVIDIA,
-synthetic Intel metadata/path and buffered PMU; fixed injected clock.
+synthetic Intel metadata/path and actual fake streaming PMU; fixed injected clock.
 No real hardware, user cmdline, actual readiness, DB, API or WS.
 """
 import json,os,subprocess,sys,tempfile
@@ -11,8 +11,11 @@ C=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else REPO/"backend/c/.deps/cmak
 SRC=(REPO/"rust/src/system_resources.rs").read_text()
 REALTIME=(REPO/"rust/src/realtime.rs").read_text()
 CORE=SRC[SRC.index("fn parse_meminfo("):SRC.index("/// The first intel_gpu_top")]
-start=SRC.index("            loop {\n                while offset")
-INNER=SRC[start:SRC.index("        }\n    })",start)]
+PMU=SRC[SRC.index("async fn pmu_sample("):SRC.index("async fn gpu_sample(")]
+# The private fixture is the only executable; keep original async parser,
+# argv, limits, early return and kill/wait intact.
+assert 'Command::new("/usr/bin/intel_gpu_top")' in PMU
+PMU=PMU.replace('Command::new("/usr/bin/intel_gpu_top")','Command::new("./mounted/intel_gpu_top")')
 GPU=SRC[SRC.index("async fn gpu_sample("):SRC.index("// Bounded, read-only host probes.")]
 GPU=GPU.replace("fs::metadata(device)","fs::metadata(\"exists\")").replace('std::path::PathBuf::from(format!("/sys/class/drm/renderD{name}/device"))','std::path::PathBuf::from("sys")')
 assert "/sys/class/drm" not in GPU and "metadata(device)" not in GPU
@@ -35,17 +38,9 @@ ORACLE=r'''
 #![allow(unused_variables)]
 use serde_json::{Value,json};
 use std::{collections::HashMap,path::Path,time::{Duration,Instant}};
-use tokio::{fs,sync::Mutex};
+use tokio::{fs,io::AsyncReadExt,sync::Mutex};
 type AppResult<T>=Result<T,()>;
-''' + CORE + r'''
-async fn pmu_sample(_device:&str)->Option<Vec<Value>>{
- let raw=fs::read("pmu").await.ok()?;
- if raw.len()>512*1024{return None;}
- let(mut offset,mut seen)=(0,0);
-''' + INNER + r'''
- None
-}
-''' + GPU + NVIDIA + DISK + CUDA + SAMPLE + r'''
+''' + CORE + PMU + GPU + NVIDIA + DISK + CUDA + SAMPLE + r'''
 async fn run(){
  let args:Vec<String>=std::env::args().collect();
  let device=if args[1]=="N"{None}else{Some(&args[1][1..])};
@@ -129,6 +124,13 @@ case "$1" in
 *) exit 99;;
 esac
 ''');nv.chmod(0o700)
+    pmu=bindir/"intel_gpu_top";pmu.write_text('''#!/bin/sh
+[ "$#" = 7 ] && [ "$1" = -J ] && [ "$2" = -s ] && [ "$3" = 200 ] && [ "$4" = -d ] && [ "$6" = -o ] && [ "$7" = - ] || exit 99
+case "$5" in
+drm:/dev/dri/renderD128|drm:/dev/dri/renderD129) exec /usr/bin/cat pmu;;
+*) exit 99;;
+esac
+''');pmu.chmod(0o700)
 def mount_synthetic(root,ns,pidns,netns=None):
     # Pin the private child only; never mutate host affinity.
     allowed=sorted(os.sched_getaffinity(0));assert allowed
@@ -143,6 +145,7 @@ def mount_synthetic(root,ns,pidns,netns=None):
     assert Path("/proc/stat").read_text()==(root/"cpu_start").read_text()
     assert Path("/sys/fs/cgroup/.vr_envelope_mount").read_text()=="synthetic-only"
     assert (mounted/"nvidia-smi").stat().st_ino==(root/"bin/nvidia-smi").stat().st_ino
+    assert (mounted/"intel_gpu_top").stat().st_ino==(root/"bin/intel_gpu_top").stat().st_ino
     return mounted
 def inside(root,rust,c,key,hostns,hostpid):
     ns=os.readlink("/proc/self/ns/mnt");pidns=os.readlink("/proc/self/ns/pid")

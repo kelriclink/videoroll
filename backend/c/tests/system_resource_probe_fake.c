@@ -15,6 +15,9 @@ static int valid_args(int argc,char **argv){
         return argc==3&&!strcmp(argv[2],"--format=csv,noheader,nounits")&&
             (!strcmp(argv[1],"--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw")||
              !strcmp(argv[1],"--query-compute-apps=pid,used_memory"));
+    if(!strcmp(name,"intel_gpu_top"))
+        return argc==8&&!strcmp(argv[1],"-J")&&!strcmp(argv[2],"-s")&&!strcmp(argv[3],"200")&&
+            !strcmp(argv[4],"-d")&&!strcmp(argv[5],"drm:/dev/dri/renderD128")&&!strcmp(argv[6],"-o")&&!strcmp(argv[7],"-");
     return 0;
 }
 static void pidfile(const char *name){
@@ -27,6 +30,34 @@ int main(int argc,char **argv){
     if(!fgets(mode,sizeof(mode),f)){fclose(f);return 99;}fclose(f);
     mode[strcspn(mode,"\r\n")]=0;
     pidfile("leader.pid");
+    if(!strncmp(mode,"pmu_",4U)){
+        static const char selected[]="[{}, {\"engines\":{\"Video\":{\"busy\":25.5,\"unit\":\"%\"}},\"clients\":[{\"pid\":7}]}]";
+        if(!strcmp(mode,"pmu_split")){
+            for(size_t i=0;i<sizeof(selected)-1U;++i){
+                if(fputc(selected[i],stdout)==EOF||fflush(stdout))return 1;
+                struct timespec t={.tv_nsec=500000L};(void)nanosleep(&t,NULL);
+            }
+            sleep(20);return 0;
+        }
+        if(!strcmp(mode,"pmu_null")){printf("[{},null,%s",selected);fflush(stdout);sleep(20);return 0;}
+        if(!strcmp(mode,"pmu_malformed")){printf("[{},bad");fflush(stdout);sleep(20);return 0;}
+        if(!strcmp(mode,"pmu_truncated")){printf("[{}, {");return 0;}
+        if(!strcmp(mode,"pmu_timeout")){printf("[{}, {");fflush(stdout);sleep(20);return 0;}
+        if(!strcmp(mode,"pmu_cap")||!strcmp(mode,"pmu_oversize")){
+            size_t n=512U*1024U-(!strcmp(mode,"pmu_cap")?sizeof(selected)-1U:0U);
+            char block[1024];memset(block,' ',sizeof(block));
+            while(n){size_t part=n<sizeof(block)?n:sizeof(block);if(fwrite(block,1,part,stdout)!=part)return 1;n-=part;}
+            printf("%s",selected);return 0;
+        }
+        if(!strcmp(mode,"pmu_descendant")){
+            pid_t pid=fork();if(pid<0)return 99;
+            if(!pid){pidfile("child.pid");sleep(20);_exit(0);}
+            for(unsigned int i=0;i<100U;++i){if(access("child.pid",F_OK)==0)break;struct timespec t={.tv_nsec=1000000L};(void)nanosleep(&t,NULL);}
+            printf("%s",selected);fflush(stdout);sleep(20);return 0;
+        }
+        if(!strcmp(mode,"pmu_trailing")){printf("%s",selected);fputc(0xff,stdout);fflush(stdout);sleep(20);return 0;}
+        return 99;
+    }
     if(!strcmp(mode,"envfd")){
         if(getenv("VR_PROBE_LEAK_SENTINEL")||fcntl(199,F_GETFD)!=-1||errno!=EBADF)return 98;
         printf("synthetic\n");return 0;
