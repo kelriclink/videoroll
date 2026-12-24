@@ -692,6 +692,33 @@ done:
     return okay;
 }
 
+/* Global maintenance, distinct from the per-attempt trace interruption:
+ * original Rust checks checkpoint native_job_id/native_lease and the live
+ * subtitle job + running workflow only. Do not add owner/task/generation
+ * predicates or change checkpoint, lease metadata, or history. */
+bool vr_worker_reap_translation_traces(vr_db_pool *database,unsigned long *changed,vr_error *error) {
+    static const char query[] =
+        "WITH stale AS ("
+        " SELECT r.id FROM translation_agent_runs r WHERE r.status='running' AND r.agent_type='subtitle_translation_thinking'"
+        " AND r.checkpoint ? 'native_job_id' AND r.updated_at<now()-interval '15 seconds'"
+        " AND NOT EXISTS(SELECT 1 FROM operation_inbox j JOIN pipeline_runs w ON w.id=j.workflow_id"
+        " WHERE j.id::text=r.checkpoint->>'native_job_id' AND j.runtime_engine='rust-v2' AND j.stage='subtitle'"
+        " AND j.lease_token::text=r.checkpoint->>'native_lease' AND j.status='running' AND j.lease_until>now() AND w.state='running')"
+        " ORDER BY r.updated_at LIMIT 100 FOR UPDATE OF r SKIP LOCKED)"
+        " UPDATE translation_agent_runs r SET status='interrupted',error='worker interrupted',finished_at=now(),updated_at=now() FROM stale WHERE r.id=stale.id";
+    vr_db_result *rows=NULL;
+    if (!database || !changed || !error) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid translation trace maintenance arguments");
+        return false;
+    }
+    *changed=0UL;
+    if (!vr_db_query_params(database,query,0,NULL,&rows,error)) return false;
+    bool okay=vr_db_result_affected_rows(rows,changed);
+    vr_db_result_free(rows);
+    if (!okay) vr_error_set(error,VR_ERROR_INTERNAL,"invalid translation trace maintenance result");
+    return okay;
+}
+
 bool vr_worker_requeue_expired_subtitles(vr_db_pool *database,unsigned long *changed,vr_error *error) {
     static const char query[] =
         "WITH candidates AS ("

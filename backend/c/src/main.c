@@ -3,6 +3,7 @@
 #ifdef VR_HAVE_BACKEND_LIBRARIES
 #include "videoroll/db.h"
 #include "videoroll/download_reuse.h"
+#include "videoroll/download_runtime.h"
 #include "videoroll/http_server.h"
 #include "videoroll/historical_p2_render.h"
 #include "videoroll/render_recovery.h"
@@ -31,6 +32,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-tick\n", program);
+    (void)printf("  %s worker-maintenance-tick\n", program);
     (void)printf("  %s download-recovery-checkpoint TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-tick TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-run TASK_ID WORKFLOW_ID\n", program);
@@ -257,6 +259,47 @@ static int download_ordinary_tick(void) {
 #endif
 }
 
+/* One explicit DB-only maintenance iteration, not a worker daemon.
+ * Match the Rust periodic maintenance order and fail-soft stage execution;
+ * return failure after all stages if any failed. */
+static int worker_maintenance_tick(void) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error;
+    vr_db_pool *database=NULL;
+    if (!vr_config_load(&config,&error) ||
+        !vr_db_pool_open(config.database_url,1U,10U,&database,&error)) {
+        (void)fprintf(stderr,"worker maintenance setup: %s\n",error.message);
+        return 1;
+    }
+    static const struct {
+        const char *label;
+        bool (*run)(vr_db_pool *,unsigned long *,vr_error *);
+    } stages[] = {
+        {"expired subtitle requeue",vr_worker_requeue_expired_subtitles},
+        {"paused media reclaim",vr_worker_reclaim_paused_media},
+        {"exhausted job reconcile",vr_worker_reconcile_exhausted},
+        {"translation trace reap",vr_worker_reap_translation_traces}
+    };
+    int status=0;
+    for (size_t i=0;i<sizeof(stages)/sizeof(stages[0]);++i) {
+        unsigned long changed=0UL;
+        vr_error_clear(&error);
+        if (stages[i].run(database,&changed,&error))
+            (void)printf("%s: %lu\n",stages[i].label,changed);
+        else {
+            (void)fprintf(stderr,"%s: %s\n",stages[i].label,error.message);
+            status=1;
+        }
+    }
+    vr_db_pool_close(database);
+    return status;
+#else
+    (void)fprintf(stderr,"worker-maintenance-tick requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
@@ -286,6 +329,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "download-ordinary-reuse") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], false, false, false, true);
+    }
+    if (strcmp(argv[1], "worker-maintenance-tick") == 0 && argc == 2) {
+        return worker_maintenance_tick();
     }
     if (strcmp(argv[1], "download-ordinary-tick") == 0 && argc == 2) {
         return download_ordinary_tick();
