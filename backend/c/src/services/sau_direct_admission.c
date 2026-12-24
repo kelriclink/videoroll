@@ -1,0 +1,283 @@
+/* Source: sau_publish_native_v1::publish, normalize_meta, read_receipt,
+ * enqueue, sau_worker_native_v1::enqueue, sau_login_native_v1::ensure_not_logging_in.
+ * Dormant native-only no-batch XHS/Kuaishou subset. No provider, file,
+ * external HTTP or worker calls. */
+#define _POSIX_C_SOURCE 200809L
+#include "videoroll/sau_direct_admission.h"
+#include "videoroll/agent_verification.h"
+#include "videoroll/management.h"
+#include "videoroll/storage.h"
+#include "videoroll/crypto.h"
+#include "yyjson.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+
+typedef struct {
+    char task[37],account[37],platform[16];
+    char *video_key,*video_type,*cover_key,*cover_type,*meta,*options;
+} request;
+static void clear(request *r){
+    free(r->video_key);free(r->video_type);free(r->cover_key);free(r->cover_type);
+    free(r->meta);free(r->options);memset(r,0,sizeof *r);
+}
+static int fail(vr_error *e,int status,const char *detail){
+    vr_error_set(e,status==404?VR_ERROR_NOT_FOUND:status==409?VR_ERROR_CONFLICT:status==400?VR_ERROR_INVALID_ARGUMENT:VR_ERROR_INTERNAL,"%s",detail);
+    return status;
+}
+static bool valid_integer(const char *s,size_t n){
+    bool neg=n&&s[0]=='-';size_t i=neg?1U:0U;uint64_t v=0,limit=neg?UINT64_C(9223372036854775808):UINT64_MAX;
+    if(i==n||(neg&&n==2&&s[1]=='0'))return false;
+    for(;i<n;i++){unsigned char c=(unsigned char)s[i];if(c<'0'||c>'9')return false;unsigned d=c-'0';if(v>(limit-d)/10U)return false;v=v*10U+d;}
+    return true;
+}
+/* Raw lexical numbers are checked before normalization. Duplicate members
+ * and embedded NUL are intentionally held instead of changing typed or
+ * nested Value semantics. The bounded subset does not claim all serde JSON. */
+static bool shape(yyjson_val *v,unsigned depth){
+    if(!v||depth>64U)return false;
+    if(yyjson_is_raw(v))return valid_integer(yyjson_get_raw(v),yyjson_get_len(v));
+    if(yyjson_is_str(v))return !memchr(yyjson_get_str(v),0,yyjson_get_len(v));
+    if(yyjson_is_arr(v)){
+        if(yyjson_arr_size(v)>1024U)return false;
+        yyjson_arr_iter it=yyjson_arr_iter_with(v);yyjson_val *x;
+        while((x=yyjson_arr_iter_next(&it)))if(!shape(x,depth+1U))return false;
+    }else if(yyjson_is_obj(v)){
+        if(yyjson_obj_size(v)>128U)return false;
+        yyjson_obj_iter it=yyjson_obj_iter_with(v);yyjson_val *key;
+        while((key=yyjson_obj_iter_next(&it))){
+            size_t n=yyjson_get_len(key);const char *s=yyjson_get_str(key);
+            if(memchr(s,0,n))return false;
+            yyjson_obj_iter rest=it;yyjson_val *other;
+            while((other=yyjson_obj_iter_next(&rest)))if(yyjson_get_len(other)==n&&!memcmp(yyjson_get_str(other),s,n))return false;
+            if(!shape(yyjson_obj_iter_get_val(key),depth+1U))return false;
+        }
+    }
+    return true;
+}
+static bool uuid(yyjson_val *v,char out[37]){
+    if(!yyjson_is_str(v))return false;
+    unsigned char b[16];const char *s=yyjson_get_str(v);
+    if(!vr_agent_uuid_parse(s,yyjson_get_len(v),b))return false;
+    return snprintf(out,37,"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15])==36;
+}
+static char *text(yyjson_val *v){
+    if(yyjson_is_str(v))return strndup(yyjson_get_str(v),yyjson_get_len(v));
+    if(yyjson_is_raw(v))return strndup(yyjson_get_raw(v),yyjson_get_len(v));
+    return strdup("");
+}
+static char *trim(const char *s,size_t n){
+    size_t start=0,len=0;if(!vr_management_trim_unicode_space(s,n,&start,&len))return NULL;
+    return strndup(s+start,len);
+}
+typedef struct {char *tag[256];size_t n;} taglist;
+static void tags_free(taglist *t){for(size_t i=0;i<t->n;i++)free(t->tag[i]);}
+static bool ascii_equal(const char *a,const char *b){
+    while(*a&&*b){
+        unsigned char x=(unsigned char)*a++,y=(unsigned char)*b++;
+        if(x>='A'&&x<='Z')x=(unsigned char)(x+32U);
+        if(y>='A'&&y<='Z')y=(unsigned char)(y+32U);
+        if(x!=y)return false;
+    }
+    return *a==*b;
+}
+static int tag_add(taglist *t,const char *raw,size_t n){
+    char *s=trim(raw,n);if(!s)return 500;
+    char *start=s;while(*start=='#')start++;
+    /* ASCII case folding is exact; broader Unicode folding is held. */
+    for(const unsigned char *p=(const unsigned char*)start;*p;p++)if(*p>=128U){free(s);return 501;}
+    if(!*start){free(s);return 200;}
+    for(size_t i=0;i<t->n;i++)if(ascii_equal(t->tag[i],start)){free(s);return 200;}
+    if(t->n==256U){free(s);return 501;}
+    memmove(s,start,strlen(start)+1);t->tag[t->n++]=s;return 200;
+}
+static int normalize(yyjson_val *meta,const char *platform,char **out,vr_error *e){
+    if(!yyjson_is_obj(meta))return fail(e,400,"invalid input: meta must be a JSON object <=64 KiB");
+    size_t len=0;char *encoded=yyjson_val_write(meta,0,&len);
+    if(!encoded)return fail(e,500,"internal server error");
+    if(len>65536U){free(encoded);return fail(e,400,"invalid input: meta must be a JSON object <=64 KiB");}
+    free(encoded);
+    char *raw=text(yyjson_obj_get(meta,"title"));char *title=raw?trim(raw,strlen(raw)):NULL;free(raw);
+    if(!title)return fail(e,500,"internal server error");
+    if(!*title){free(title);return fail(e,400,"invalid input: meta.title is required");}
+    raw=text(yyjson_obj_get(meta,"desc"));
+    if(raw&&!*raw){free(raw);raw=text(yyjson_obj_get(meta,"description"));}
+    char *desc=raw?trim(raw,strlen(raw)):NULL;free(raw);
+    taglist t={0};int status=500;yyjson_mut_doc *doc=NULL;
+    if(!desc)goto done;
+    yyjson_val *tags=yyjson_obj_get(meta,"tags");
+    if(yyjson_is_arr(tags)){
+        yyjson_arr_iter it=yyjson_arr_iter_with(tags);yyjson_val *v;
+        while((v=yyjson_arr_iter_next(&it))){
+            status=500;raw=text(v);if(!raw)goto done;
+            status=tag_add(&t,raw,strlen(raw));free(raw);if(status!=200)goto done;
+        }
+    }else{
+        raw=text(tags);if(!raw)goto done;
+        size_t n=strlen(raw),start=0,i=0;
+        while(i<n){
+            size_t delim=raw[i]==','?1U:(i+3U<=n&&!memcmp(raw+i,"\xef\xbc\x8c",3U))?3U:0U;
+            if(!delim){i++;continue;}
+            status=tag_add(&t,raw+start,i-start);if(status!=200){free(raw);goto done;}
+            i+=delim;start=i;
+        }
+        status=tag_add(&t,raw+start,n-start);free(raw);if(status!=200)goto done;
+    }
+    if(!strcmp(platform,"xiaohongshu")&&t.n>10U){status=400;goto done;}
+    status=500;doc=yyjson_mut_doc_new(NULL);yyjson_mut_val *obj=doc?yyjson_mut_obj(doc):NULL,*arr=doc?yyjson_mut_arr(doc):NULL;
+    if(!obj||!arr||!yyjson_mut_obj_add_strcpy(doc,obj,"title",title)||!yyjson_mut_obj_add_strcpy(doc,obj,"desc",desc)||!yyjson_mut_obj_add_val(doc,obj,"tags",arr))goto done;
+    for(size_t i=0;i<t.n;i++)if(!yyjson_mut_arr_add_strcpy(doc,arr,t.tag[i]))goto done;
+    yyjson_mut_doc_set_root(doc,obj);*out=yyjson_mut_write(doc,0,NULL);if(*out)status=200;
+done:
+    yyjson_mut_doc_free(doc);tags_free(&t);free(title);free(desc);
+    if(status==400)return fail(e,400,"invalid input: xiaohongshu accepts at most 10 tags");
+    if(status!=200)return fail(e,status,status==501?"canonical SAU tag subset exceeded":"internal server error");
+    return 200;
+}
+static int ref(yyjson_val *v,char **kind,char **key,vr_error *e){
+    yyjson_val *k=yyjson_obj_get(v,"type"),*p=yyjson_obj_get(v,"key");
+    if(!yyjson_is_obj(v)||!yyjson_is_str(p)||(k&&!yyjson_is_str(k)))return fail(e,501,"canonical SAU typed media reference required");
+    const char *s=k?yyjson_get_str(k):"storage";
+    if(strcmp(s,"storage")&&strcmp(s,"s3"))return fail(e,400,"invalid input: unsupported media reference type");
+    if(!vr_storage_key_valid(yyjson_get_str(p),yyjson_get_len(p)))return fail(e,400,"invalid input: invalid storage key");
+    *kind=strdup(s);*key=strndup(yyjson_get_str(p),yyjson_get_len(p));
+    if(!*kind||!*key)return fail(e,500,"internal server error");
+    return 200;
+}
+static int parse(const char *path,const char *json,size_t len,request *r,vr_error *e){
+    if(strcmp(path,"xiaohongshu")&&strcmp(path,"kuaishou")){
+        char *canonical=trim(path,strlen(path));
+        if(!canonical)return fail(e,500,"internal server error");
+        bool recognized=ascii_equal(canonical,"xiaohongshu")||ascii_equal(canonical,"kuaishou")||ascii_equal(canonical,"douyin");
+        free(canonical);
+        return fail(e,recognized?501:400,recognized?"canonical SAU path/platform subset not qualified":"invalid input: publish platform mismatch");
+    }
+    if(!json||!len||len>131072U)return fail(e,501,"canonical SAU request budget exceeded");
+    yyjson_doc *d=yyjson_read(json,len,YYJSON_READ_NUMBER_AS_RAW);yyjson_val *v=d?yyjson_doc_get_root(d):NULL;
+    int status=501;const char *detail="canonical SAU typed JSON subset required";
+    if(!yyjson_is_obj(v)||!shape(v,0))goto done;
+    yyjson_val *p=yyjson_obj_get(v,"platform"),*retry=yyjson_obj_get(v,"force_retry"),*batch=yyjson_obj_get(v,"batch_id"),*meta=yyjson_obj_get(v,"meta");
+    if(!yyjson_is_str(p)||!uuid(yyjson_obj_get(v,"task_id"),r->task)||!uuid(yyjson_obj_get(v,"account_id"),r->account)||(retry&&!yyjson_is_bool(retry)))goto done;
+    if(strcmp(path,yyjson_get_str(p))){status=400;detail="invalid input: publish platform mismatch";goto done;}
+    if(retry&&yyjson_get_bool(retry)){status=409;detail="conflict: unknown receipt requires independent reconciliation; force retry disabled";goto done;}
+    if(batch&&!yyjson_is_null(batch)){detail="canonical SAU explicit batch not yet qualified";goto done;}
+    snprintf(r->platform,sizeof r->platform,"%s",path);
+    status=ref(yyjson_obj_get(v,"video"),&r->video_type,&r->video_key,e);if(status!=200)goto owned_error;
+    yyjson_val *cover=yyjson_obj_get(v,"cover");
+    if(cover&&!yyjson_is_null(cover)){status=ref(cover,&r->cover_type,&r->cover_key,e);if(status!=200)goto owned_error;}
+    if(!meta){status=501;goto done;}
+    status=normalize(meta,path,&r->meta,e);if(status!=200)goto owned_error;
+    yyjson_val *options=yyjson_obj_get(v,"platform_options");
+    size_t n=0;r->options=options?yyjson_val_write(options,0,&n):strdup("{}");
+    if(!r->options){status=500;detail="internal server error";goto done;}
+    if(options&&(!yyjson_is_obj(options)||n>16384U)){status=400;detail="invalid input: platform_options must be a JSON object <=16 KiB";goto done;}
+    status=200;
+done:
+    if(status!=200)fail(e,status,detail);
+owned_error:
+    yyjson_doc_free(d);return status;
+}
+static bool uuid4(char out[37]){
+    unsigned char b[16];if(!vr_crypto_random_bytes(b,sizeof(b)))return false;
+    b[6]=(unsigned char)((b[6]&15U)|64U);b[8]=(unsigned char)((b[8]&63U)|128U);
+    return snprintf(out,37,"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15])==36;
+}
+static bool col(vr_db_result *r,size_t i,const char *s){
+    size_t n=0;const char *v=vr_db_result_value(r,0,i,&n);return v&&n==strlen(s)&&!memcmp(v,s,n);
+}
+static bool query(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_db_result **r,vr_error *err){bool ok=vr_db_transaction_query(tx,sql,n,p,r,err);return ok;}
+static bool command(vr_db_transaction *tx,const char *sql,int n,const char *const p[],bool row,vr_error *err){
+    vr_db_result *r=NULL;unsigned long changed=0;
+    bool ok=query(tx,sql,n,p,&r,err)&&(!row||(vr_db_result_affected_rows(r,&changed)&&changed==1));vr_db_result_free(r);return ok;
+}
+static bool pred(vr_db_transaction *tx,const char *sql,int n,const char *const p[],bool *v,vr_error *err){
+    vr_db_result *r=NULL;bool ok=query(tx,sql,n,p,&r,err)&&vr_db_result_rows(r)==1&&(col(r,0,"t")||col(r,0,"f"));
+    if(ok)*v=col(r,0,"t");
+    vr_db_result_free(r);return ok;
+}
+
+static bool receipt(vr_db_transaction *tx,const char *job,char **body,vr_error *e){
+    const char *p[]={job};vr_db_result *r=NULL;size_t n=0;
+    bool ok=query(tx,"SELECT jsonb_build_object('job_id',id,'platform',platform::text,'state',state::text,'external_id',external_id,'external_url',external_url,'response',response_json)::text FROM publish_jobs WHERE id=$1::uuid",1,p,&r,e)&&vr_db_result_rows(r)==1;
+    const char *s=ok?vr_db_result_value(r,0,0,&n):NULL;
+    *body=s?strndup(s,n):NULL;vr_db_result_free(r);return *body!=NULL;
+}
+static unsigned enqueue(vr_db_transaction *tx,const char *job,vr_error *e,const char **detail){
+    char key[64],event[37],op[37];vr_db_result *r=NULL;size_t n=0;
+    bool found=false;unsigned status=500;char *actual=NULL;
+    snprintf(key,sizeof(key),"publish-job:%s",job);
+    if(!uuid4(event)||!uuid4(op))goto done;
+    const char *p[]={job,key};
+    if(!query(tx,"UPDATE publish_jobs SET operation_key=COALESCE(NULLIF(operation_key,''),$2) WHERE id=$1::uuid RETURNING operation_key",2,p,&r,e)||vr_db_result_rows(r)!=1)goto done;
+    const char *s=vr_db_result_value(r,0,0,&n);if(!s||!(actual=strndup(s,n)))goto done;
+    const char *ev[]={event,job,actual};
+    if(!command(tx,"INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,task_name,args_json,operation_key,status) SELECT $1::uuid,'publish.dispatch','publish_job',$2::text,'social_publisher.process_job',jsonb_build_object('args',jsonb_build_array($2::text),'queue','social_publish'),$3::text,'native_pending' WHERE NOT EXISTS(SELECT 1 FROM outbox_events WHERE operation_key=$3::text)",3,ev,false,e))goto done;
+    const char *keyp[]={actual};
+    if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM outbox_events WHERE operation_key=$1 AND status IN('native_pending','native_running','native_completed'))",1,keyp,&found,e))goto done;
+    if(!found){status=409;*detail="conflict: legacy SAU dispatch exists; drain or reconcile it before native cutover";goto done;}
+    const char *oq[]={op,actual,job};
+    if(!command(tx,"INSERT INTO operation_inbox(id,operation_key,runtime_engine,status,request_json) VALUES($1::uuid,$2,'rust-sau-publish','pending',jsonb_build_object('job_id',$3::uuid)) ON CONFLICT(operation_key) DO NOTHING",3,oq,false,e))goto done;
+    if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE operation_key=$1 AND runtime_engine='rust-sau-publish')",1,keyp,&found,e))goto done;
+    if(!found){status=409;*detail="conflict: legacy operation owns SAU dispatch";goto done;}
+    status=200;
+done: free(actual);vr_db_result_free(r);return status;
+}
+static int admit(vr_db_pool *db,const request *q,char **body,vr_error *e){
+    char job[37];vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    bool found=false,published=false,repair=false;char *name=NULL;
+    unsigned status=500;const char *detail="internal server error";
+    const char *p[]={q->task};
+    if(!vr_db_transaction_begin(db,&tx,e))goto done;
+    if(!query(tx,"SELECT status::text,runtime_owner,source_license::text FROM tasks WHERE id=$1::uuid FOR UPDATE",1,p,&r,e))goto done;
+    if(!vr_db_result_rows(r)){status=404;detail="resource not found: task not found";goto done;}
+    if(!col(r,1,"rust")||col(r,2,"unknown")){status=409;detail="conflict: native SAU publication requires a Rust-owned licensed task";goto done;}
+    published=col(r,0,"published");bool canceled=col(r,0,"canceled");
+    vr_db_result_free(r);r=NULL;
+    const char *ap[]={q->account};
+    if(!query(tx,"SELECT platform::text,is_active,check_state,name FROM accounts WHERE id=$1::uuid FOR UPDATE",1,ap,&r,e))goto done;
+    if(!vr_db_result_rows(r)||!col(r,0,q->platform)||!col(r,1,"t")){status=400;detail="invalid input: active account for platform not found";goto done;}
+    if(!col(r,2,"valid")){status=400;detail="invalid input: social account must be validated before publishing";goto done;}
+    size_t n=0;const char *v=vr_db_result_value(r,0,3,&n);if(!v||!(name=strndup(v,n)))goto done;
+    vr_db_result_free(r);r=NULL;
+    const char *login[]={q->platform,name};
+    if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE runtime_engine='rust-sau-login' AND status IN('pending','processing') AND request_json->>'platform'=$1 AND request_json->>'account_name'=$2)",2,login,&found,e))goto done;
+    if(found){status=409;detail="conflict: account is busy; wait for browser login";goto done;}
+    const char *prior[]={q->task,q->account,q->platform};
+    if(!query(tx,"SELECT id::text,(state::text='submitting' AND started_at IS NULL AND lease_until IS NULL) FROM publish_jobs WHERE task_id=$1::uuid AND platform::text=$3 AND account_id=$2::uuid AND state::text IN('submitting','submitted','unknown','published') ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",3,prior,&r,e))goto done;
+    if(vr_db_result_rows(r)){
+        size_t m=0;const char *s=vr_db_result_value(r,0,0,&m);if(!s||m!=36)goto done;memcpy(job,s,36);job[36]=0;repair=col(r,1,"t");vr_db_result_free(r);r=NULL;
+        if(repair){status=enqueue(tx,job,e,&detail);if(status!=200)goto done;status=500;}
+    }else{
+        vr_db_result_free(r);r=NULL;
+        if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1')",1,p,&found,e))goto done;
+        if(found){status=409;detail="conflict: mixed batch owns all admission; use publish_all";goto done;}
+        if(canceled){status=409;detail="conflict: canceled task cannot be submitted";goto done;}
+        const char *vp[]={q->task,q->video_key};
+        if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND storage_key=$2 AND kind::text IN('video_raw','video_final','video_dubbed'))",2,vp,&found,e))goto done;
+        if(!found){status=400;detail="invalid input: video asset does not belong to task";goto done;}
+        if(q->cover_key){
+            const char *cp[]={q->task,q->cover_key};
+            if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND storage_key=$2 AND kind::text='cover_image')",2,cp,&found,e))goto done;
+            if(!found){status=400;detail="invalid input: cover asset does not belong to task";goto done;}
+        }
+        if(!uuid4(job))goto done;
+        const char *pj[]={job,q->task,q->account,q->video_type,q->video_key,q->cover_type,q->cover_key,q->meta,q->options,name};
+        if(!command(tx,"INSERT INTO publish_jobs(id,task_id,platform,account_id,cover_key,meta_json,state) SELECT $1::uuid,$2::uuid,platform,id,$7::text,jsonb_build_object('platform',platform,'account_id',id,'account_name',$10::text,'video',jsonb_build_object('type',$4::text,'key',$5::text),'cover',CASE WHEN $7::text IS NULL THEN NULL ELSE jsonb_build_object('type',$6::text,'key',$7::text) END,'meta',$8::jsonb,'platform_options',$9::jsonb),'submitting' FROM accounts WHERE id=$3::uuid",10,pj,true,e))goto done;
+        status=enqueue(tx,job,e,&detail);if(status!=200)goto done;status=500;
+        if(!published&&!command(tx,"UPDATE tasks SET status='publishing',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid",1,p,true,e))goto done;
+    }
+    if(!receipt(tx,job,body,e))goto done;
+    if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}tx=NULL;status=200;
+done:
+    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);free(name);
+    if(status!=200){free(*body);*body=NULL;return fail(e,(int)status,detail);}
+    return 200;
+}
+int vr_sau_direct_admission(vr_db_pool *db,const char *path,const char *json,size_t len,char **response,vr_error *e){
+    if(!response||!db||!path)return fail(e,500,"internal server error");
+    *response=NULL;request q={0};int status=parse(path,json,len,&q,e);
+    if(status==200)status=admit(db,&q,response,e);
+    clear(&q);return status;
+}

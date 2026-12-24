@@ -13,7 +13,7 @@ SECRET="synthetic-sau-intake-fixture-hmac-only"
 TOKEN="v1."+hmac.new(SECRET.encode(),b"videoroll-internal-service:v1",hashlib.sha256).hexdigest()
 META={"title":"Fixed fixture direct SAU","desc":"Fixture description","tags":["fixture"]}
 ROOT=f.ROOT
-RUST=ROOT/"rust/.deps/sau-intake-target/release/examples/sau_intake_fixture"
+RUST=pathlib.Path(os.environ.get("VR_SAU_INTAKE_ROUTER_BINARY",ROOT/"rust/.deps/sau-intake-target/release/examples/sau_intake_fixture"))
 DRIVER=f.C.parent/"vr_sau_direct_intake_driver"
 TARGETS=[{"platform":"xiaohongshu","account_id":A,"key":"xiaohongshu:"+A}]
 

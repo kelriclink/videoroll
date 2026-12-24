@@ -106,6 +106,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/manual_publish_guard.c
         src/services/publish_all_guard.c
         src/services/social_publish_read.c
+        src/services/sau_direct_admission.c
         src/services/bili_p2_admission.c
         src/services/sau_native_read.c
         src/services/publish_meta.c

@@ -1,6 +1,7 @@
 /* Test-only fixed native SAU admission; never run a publisher. */
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/db.h"
+#include "videoroll/sau_direct_admission.h"
 #include "videoroll/crypto.h"
 #include "videoroll/storage.h"
 #include "videoroll/agent_verification.h"
@@ -186,7 +187,8 @@ static bool private_net(void){
 int main(int argc,char **argv){
     const char *url=getenv("VR_SAU_INTAKE_FIXTURE_DATABASE_URL"),*root=getenv("VR_SAU_INTAKE_FIXTURE_ROOT"),*marker=getenv("VR_SAU_INTAKE_FIXTURE_MARKER");
     struct stat st;vr_db_pool *db=NULL;vr_db_result *r=NULL;vr_error err;unsigned char id[16];
-    if((argc!=2&&argc!=3)||(argc==3&&(strlen(argv[2])!=36U||!vr_agent_uuid_parse(argv[2],36U,id)))||strlen(argv[1])!=36U||!vr_agent_uuid_parse(argv[1],36U,id)||!fixture_root(root)||
+    bool typed=argc==4&&!strcmp(argv[1],"--typed");
+    if((!typed&&((argc!=2&&argc!=3)||(argc==3&&(strlen(argv[2])!=36U||!vr_agent_uuid_parse(argv[2],36U,id)))||strlen(argv[1])!=36U||!vr_agent_uuid_parse(argv[1],36U,id)))||!fixture_root(root)||
        lstat(root,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&077U)||
        !marker||strlen(marker)!=32||!hex32(marker)||!exact_fixture_url(url,root)||!clean_pg_env()||!private_net()||!private_socket(root)||
        !vr_db_pool_open(url,2,3,&db,&err))return 2;
@@ -194,5 +196,10 @@ int main(int argc,char **argv){
     bool guard=vr_db_query_params(db,"SELECT 1 FROM sau_direct_intake_fixture_marker WHERE marker=$1",1,p,&r,&err)&&vr_db_result_rows(r)==1;
     vr_db_result_free(r);
     if(!guard){vr_db_pool_close(db);return 2;}
-    run(db,argv[1],argc==3?argv[2]:NULL);vr_db_pool_close(db);return 0;
+    if(typed){
+        char *body=NULL;int code=vr_sau_direct_admission(db,argv[2],argv[3],strlen(argv[3]),&body,&err);
+        if(code==200)printf("{\"status\":200,\"body\":%s}\n",body);
+        else printf("{\"status\":%d,\"body\":{\"detail\":\"%s\"}}\n",code,err.message);
+        free(body);
+    }else run(db,argv[1],argc==3?argv[2]:NULL);vr_db_pool_close(db);return 0;
 }
