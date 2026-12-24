@@ -352,6 +352,47 @@ done:
     return valid;
 }
 
+/* serde RemoteRequest decodes every known typed field before license,
+ * URL and proof semantics. First-key lookup must never admit a duplicate
+ * known key to the idempotency ledger. Unknown keys (including duplicates)
+ * retain the existing ignored behavior. This is a rejection-only guard:
+ * the existing object-only/finite JSON parser and 32 KiB cap stay. */
+static bool remote_request_shape(const vr_json_document *document,vr_error *error){
+    if(!vr_json_root_is_object(document))goto invalid;
+    static const char *const names[]={"url","license","proof_url","auto_publish"};
+    vr_json_value root=vr_json_root_value(document);
+    for(size_t i=0;i<sizeof(names)/sizeof(names[0]);++i){
+        if(vr_json_object_key_count(document,names[i])>1U)goto invalid;
+        vr_json_value v=vr_json_object_get_value(document,root,names[i]);
+        if(!v){if(i==0U)goto invalid;continue;}
+        if(i>=2U&&vr_json_value_is_null(document,v))continue;
+        if(i==3U){
+            bool value;
+            if(!vr_json_value_is_bool(document,v,&value))goto invalid;
+        }else{
+            const char *value;size_t n;
+            if(!vr_json_value_is_string(document,v,&value,&n))goto invalid;
+        }
+    }
+    return true;
+invalid:
+    vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,
+                 "invalid input: remote YouTube request must be valid JSON");
+    return false;
+}
+
+/* Pure testable shape admission, not semantic/authorization or dispatch. */
+bool vr_remote_youtube_request_shape(const char *body,size_t length,vr_error *error){
+    vr_json_document *doc=NULL;
+    if(!vr_json_parse(body,length,VR_REMOTE_MAX_BODY,&doc,error)){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,
+                     "invalid input: remote YouTube request must be valid JSON");
+        return false;
+    }
+    bool okay=remote_request_shape(doc,error);
+    vr_json_document_free(doc);return okay;
+}
+
 static bool parse_request(const char *body, size_t body_length,
                           char **url, char **license, char **proof,
                           bool *has_auto_publish, bool *auto_publish,
@@ -382,14 +423,10 @@ static bool parse_request(const char *body, size_t body_length,
     if (body == NULL) body = "";
     if (!vr_json_parse(body, body_length, VR_REMOTE_MAX_BODY, &document, error)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                     "remote YouTube request must be valid JSON");
+                     "invalid input: remote YouTube request must be valid JSON");
         goto done;
     }
-    if (!vr_json_root_is_object(document)) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                     "remote YouTube request must be an object");
-        goto done;
-    }
+    if (!remote_request_shape(document,error)) goto done;
     if (!vr_json_object_string(document, "url", &raw_url, &url_length) ||
         memchr(raw_url, '\0', url_length) != NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "url must be a string");
@@ -412,6 +449,23 @@ static bool parse_request(const char *body, size_t body_length,
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid YouTube license");
         goto done;
     }
+    /* Original semantic precedence after typed decode: license -> URL -> proof.
+     * Existing validators and successful canonical payload are unchanged. */
+    *url = malloc(url_length + 1U);
+    *license = malloc(license_length + 1U);
+    if (*url == NULL || *license == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
+                     "unable to allocate remote YouTube request");
+        goto done;
+    }
+    memcpy(*url, raw_url, url_length);
+    (*url)[url_length] = '\0';
+    memcpy(*license, raw_license, license_length);
+    (*license)[license_length] = '\0';
+    {
+        char video_id[12];
+        if (!vr_youtube_video_id_from_url(*url, video_id, error)) goto done;
+    }
     if (vr_json_object_has(document, "proof_url") &&
         !vr_json_object_is_null(document, "proof_url")) {
         if (!vr_json_object_string(document, "proof_url", &raw_proof, &proof_length) ||
@@ -432,21 +486,6 @@ static bool parse_request(const char *body, size_t body_length,
             }
             *has_auto_publish = true;
         }
-    }
-    *url = malloc(url_length + 1U);
-    *license = malloc(license_length + 1U);
-    if (*url == NULL || *license == NULL) {
-        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
-                     "unable to allocate remote YouTube request");
-        goto done;
-    }
-    memcpy(*url, raw_url, url_length);
-    (*url)[url_length] = '\0';
-    memcpy(*license, raw_license, license_length);
-    (*license)[license_length] = '\0';
-    {
-        char video_id[12];
-        if (!vr_youtube_video_id_from_url(*url, video_id, error)) goto done;
     }
     if (!vr_json_parse("{}", 2U, 2U, &normalized, error) ||
         !vr_json_object_set_string(normalized, "url", *url, url_length, error) ||
@@ -479,6 +518,13 @@ done:
     vr_json_document_free(canonical_document);
     free(normalized_json);
     if (!succeeded) {
+        if(error&&error->code==VR_ERROR_INVALID_ARGUMENT&&
+           strncmp(error->message,"invalid input: ",15U)!=0){
+            char detail[sizeof(error->message)];
+            memcpy(detail,error->message,sizeof(detail));
+            detail[sizeof(detail)-1U]=0;
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid input: %s",detail);
+        }
         free(*url); *url = NULL;
         free(*license); *license = NULL;
         free(*proof); *proof = NULL;

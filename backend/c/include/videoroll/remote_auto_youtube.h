@@ -5,6 +5,9 @@
 
 #include <stddef.h>
 
+/* Pure typed shape rejection. No credentials, URL, ledger or dispatch. */
+bool vr_remote_youtube_request_shape(const char *body,size_t length,vr_error *error);
+
 /* Handles the public Bearer-authenticated POST route. Returns an HTTP status. */
 int vr_remote_auto_youtube_post(vr_db_pool *database,
                                 const char *authorization_header,
