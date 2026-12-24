@@ -869,3 +869,36 @@ failure despite fresh cache, held table lock timeout and rollback
 with transaction-local settings restored, cancellation, cached
 same key after recovery. No true host/GPU/DB production access,
 no route registration, no full ResourceSample claimed.
+
+### Owned full synthetic envelope from the guarded local collector
+
+The original Rust `sample_uncached` projects CPU/memory/cgroup and a disk
+pair together with Intel, NVIDIA, CUDA readiness and completion timestamp
+into one eight-key object. `sample` reads the profile first, uses the
+optional device as the 3s cache key and stores the completed object.
+The existing owned local sampler instead returned only a local fragment;
+the older whole-envelope fixture composed input snapshots outside it.
+
+`vr_resource_full_fixture_create` is a separate dormant test-only
+composition. It uses the actual bounded trusted FD collector on each
+cache miss, attaches caller-retained immutable synthetic disk specimens,
+then invokes the already Rust-compared envelope projector to transfer the
+complete JSON into the owned cache. No actual GPU, readiness or command
+read is added. An enabled device key must match its specific supplemental
+fixture key, while absent profile means a null Intel object. No unrelated
+key borrows fixture data, no failed/deadline/cancelled result gets
+published. The inherited owned cache 64KiB bound remains a conservative
+hold on large complete samples. The existing local-only target and DB
+settings loader remain unchanged. This is not actual full resource
+sampling: separate NVIDIA 10s probing cache, disk commands and device
+metadata/readiness acquisition remain pending, as do live route/WS gates.
+
+The dedicated target wraps every C read to static synthetic bytes only,
+opens actual guarded proc FDs in a private PID/mount/user namespace,
+and tests profile-before-cache, shared immutable values, changed key,
+foreign metadata-key refusal, retained cache on failure, short deadline,
+cold cancellation and retained refs after drain. The original Rust oracle uses the previous
+full source-extracted fixture (synthetic proc/cgroup/device and fake
+command executables, fixed clock), fixes the supplied parallelism to 8
+to match C, and checks both entire enabled/disabled output objects.
+No real host telemetry, production DB, or live route access.
