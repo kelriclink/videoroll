@@ -212,7 +212,7 @@ try:
           "pgvector/pgvector:pg18")
     created = True
     for _ in range(120):
-        if subprocess.run(["docker", "exec", CONTAINER, "pg_isready", "-U", "postgres"],
+        if subprocess.run(["docker", "exec", CONTAINER, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             break
         time.sleep(.25)
