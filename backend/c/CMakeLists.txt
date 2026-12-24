@@ -347,6 +347,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
         tests/rag_context_driver.c src/services/rag_context_fixture.c)
     target_link_libraries(vr_rag_context_driver PRIVATE vr_services vr_crypto)
     target_compile_options(vr_rag_context_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Dormant fictional scalar-count/weight/fallback diagnostics only.
+    add_executable(vr_segment_count_fixture EXCLUDE_FROM_ALL
+        tests/segment_count_fixture.c src/services/segment_count_fixture.c)
+    target_include_directories(vr_segment_count_fixture PRIVATE include)
+    target_link_libraries(vr_segment_count_fixture PRIVATE vr_yyjson m)
+    target_compile_options(vr_segment_count_fixture PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     # Dormant fictional numeric stitch retained-count diagnostics only.
     add_executable(vr_stitch_count_fixture EXCLUDE_FROM_ALL
         tests/stitch_count_fixture.c src/services/stitch_count_fixture.c)
