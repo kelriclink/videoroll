@@ -12,6 +12,8 @@ from pathlib import Path
 
 token = os.environ["VIDEOROLL_V2_INTERNAL_TOKEN"]
 database = os.environ["VIDEOROLL_TEST_DB"]
+container = os.environ.get("VIDEOROLL_TEST_CONTAINER", "videoroll-worker-test")
+assert container == "videoroll-worker-test" or container.startswith("videoroll-c-recovery-test-")
 root = Path(os.environ["VIDEOROLL_V2_STORAGE_ROOT"])
 base = os.environ.get("VIDEOROLL_TEST_V1_BASE", "http://127.0.0.1:18080/api/v1")
 tracked_tasks = []
@@ -20,7 +22,7 @@ tracked_tasks = []
 def sql(statement):
     return subprocess.check_output(
         [
-            "docker", "exec", "videoroll-worker-test", "psql", "-U", "postgres",
+            "docker", "exec", container, "psql", "-U", "postgres",
             "-d", database, "-Atq", "-v", "ON_ERROR_STOP=1", "-c", statement,
         ],
         text=True,
@@ -165,9 +167,12 @@ try:
         "YOUTUBE_DOWNLOAD_RETRIES_EXHAUSTED", body
 
     python_owned = seed(owner="python")
-    assert post(python_owned) == (404, {
-        "detail": "resource not found: V2-owned task not found"
-    })
+    # Rust read_task treats unadopted Python ownership as not found,
+    # and the enqueue facade maps that to the structured 409 response.
+    assert post(python_owned) == (409, {"detail": {
+        "code": "YOUTUBE_DOWNLOAD_ENQUEUE_REJECTED",
+        "message": "YouTube task not found",
+    }})
     assert post(str(uuid.uuid4())) == (409, {"detail": {
         "code": "YOUTUBE_DOWNLOAD_ENQUEUE_REJECTED",
         "message": "YouTube task not found",

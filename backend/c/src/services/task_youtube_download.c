@@ -1004,9 +1004,20 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
                                           const char *task_id,
                                           char **json,
                                           vr_error *error) {
+    /* read_task's V1Task eagerly decodes both timestamps before any
+     * eligibility decision. SQLx binary chrono decode cannot represent
+     * PostgreSQL infinity or UTC years beyond 262142; PostgreSQL's
+     * earliest finite year is within Chrono MIN_UTC. This route never
+     * serializes these timestamps, so no RFC3339 formatting limit. */
     static const char task_sql[] =
-        "SELECT source_type::text,upper(status::text),runtime_owner"
-        " FROM tasks WHERE id=$1::uuid FOR UPDATE";
+        "SELECT source_type::text,upper(status::text),runtime_owner,"
+        " CASE WHEN created_at IS NULL OR updated_at IS NULL"
+        " OR NOT isfinite(created_at) OR NOT isfinite(updated_at) THEN 'invalid'"
+        " WHEN extract(year FROM created_at AT TIME ZONE 'UTC')>262142"
+        " OR extract(year FROM updated_at AT TIME ZONE 'UTC')>262142 THEN 'invalid'"
+        " ELSE 'ok' END"
+        " FROM tasks t WHERE id=$1::uuid"
+        " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows v WHERE v.task_id=t.id)) FOR UPDATE";
     static const char legacy_sql[] =
         "SELECT status FROM operation_inbox WHERE operation_key=$1::text LIMIT 1";
     static const char latest_job_sql[] =
@@ -1014,7 +1025,10 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
         " WHERE j.task_id=$1::uuid AND j.stage='download'"
         " ORDER BY w.generation DESC,j.created_at DESC LIMIT 1";
     static const char latest_asset_sql[] =
-        "SELECT storage_key FROM assets WHERE task_id=$1::uuid"
+        "SELECT storage_key,"
+        " CASE WHEN created_at IS NULL OR NOT isfinite(created_at) THEN 'invalid'"
+        " WHEN extract(year FROM created_at AT TIME ZONE 'UTC')>262142 THEN 'invalid'"
+        " ELSE 'ok' END FROM assets WHERE task_id=$1::uuid"
         " AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1";
     static const char latest_workflow_sql[] =
         "SELECT state,current_stage,configuration @> $2::jsonb"
@@ -1064,7 +1078,7 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
     if (!vr_db_transaction_query(transaction, task_sql, 1,
             (const char *const[]){task_id}, &result, error)) goto done;
     if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
-        vr_db_result_columns(result) != 3U || vr_db_result_rows(result) > 1U) {
+        vr_db_result_columns(result) != 4U || vr_db_result_rows(result) > 1U) {
         vr_error_set(error, VR_ERROR_INTERNAL,
                      "YouTube download task lookup returned an invalid result");
         goto done;
@@ -1080,6 +1094,11 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
     const char *source_type = vr_db_result_value(result, 0U, 0U, NULL);
     const char *task_status = vr_db_result_value(result, 0U, 1U, NULL);
     const char *runtime_owner = vr_db_result_value(result, 0U, 2U, NULL);
+    const char *timestamp_guard = vr_db_result_value(result, 0U, 3U, NULL);
+    if (!timestamp_guard || strcmp(timestamp_guard, "ok") != 0) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "YouTube download task timestamps cannot decode as Chrono UTC");goto done;
+    }
     if (source_type == NULL || task_status == NULL || runtime_owner == NULL) {
         vr_error_set(error, VR_ERROR_INTERNAL,
                      "YouTube download task fields are incomplete");
@@ -1140,6 +1159,13 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
             if (!vr_db_transaction_query(transaction, latest_asset_sql, 1,
                     (const char *const[]){task_id}, &result, error)) goto done;
             const char *raw_key = vr_db_result_value(result, 0U, 0U, NULL);
+            if (vr_db_result_rows(result) == 1U) {
+                const char *asset_guard = vr_db_result_value(result, 0U, 1U, NULL);
+                if (!asset_guard || strcmp(asset_guard, "ok") != 0) {
+                    vr_error_set(error, VR_ERROR_INTERNAL,
+                                 "YouTube latest raw asset timestamp cannot decode as Chrono UTC");goto done;
+                }
+            }
             bool has_raw_key = raw_key != NULL;
             char *raw_copy = raw_key == NULL ? NULL : strdup(raw_key);
             vr_db_result_free(result);
