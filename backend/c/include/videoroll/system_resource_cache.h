@@ -1,6 +1,7 @@
 #ifndef VIDEOROLL_SYSTEM_RESOURCE_CACHE_H
 #define VIDEOROLL_SYSTEM_RESOURCE_CACHE_H
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
 /* Dormant synthetic-only single-worker coordinator. Tokens are not real
@@ -20,6 +21,25 @@ typedef bool (*vr_resource_cache_snapshot_fixture)(void *arg,const char *device_
     vr_resource_nvidia_token nvidia,uint64_t *out);
 vr_resource_cache *vr_resource_cache_create(unsigned int capacity,vr_resource_cache_clock clock,
     vr_resource_cache_nvidia_fixture nvidia,vr_resource_cache_snapshot_fixture snapshot,void *arg);
+/* Owned immutable bounded JSON mode uses the same FIFO/TTL coordinator,
+ * without NVIDIA-token fixtures. Callback returns malloc-owned NUL
+ * terminated complete JSON (<=64KiB), in the clock's absolute deadline
+ * domain, and transfers it even on failure. It must not retain/mutate it.
+ * No persistent cache publication from abandoned callbacks.
+ */
+typedef struct vr_resource_json_snapshot vr_resource_json_snapshot;
+typedef bool (*vr_resource_cache_json_sampler)(void *arg,const char *device_key,
+    int64_t deadline,const atomic_bool *cancelled,char **body);
+vr_resource_cache *vr_resource_cache_create_json(unsigned int capacity,vr_resource_cache_clock clock,
+    vr_resource_cache_json_sampler sampler,void *arg);
+/* Every successful poll with non-NULL out returns one owned reference,
+ * valid after freeing job/cache; release it exactly once. Wrong-mode
+ * polling is rejected. Immutable string is borrowed from that reference. */
+bool vr_resource_cache_is_json(const vr_resource_cache *);
+vr_resource_cache_state vr_resource_cache_poll_json(vr_resource_cache_job *,int64_t now_ms,
+    vr_resource_json_snapshot **out);
+const char *vr_resource_json_snapshot_body(const vr_resource_json_snapshot *);
+void vr_resource_json_snapshot_release(vr_resource_json_snapshot *);
 /* Caller owns returned handle; NULL plus immediate status if rejected.
  * timeout_ms 1..10000, same monotonic clock domain used by poll.
  * NULL key distinct from any present UTF-8 key (opaque string <=4096).

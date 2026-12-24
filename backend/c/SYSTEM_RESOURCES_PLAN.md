@@ -746,3 +746,61 @@ resource envelope and private LWS fixture, and actual kernel root
 identity regression are rerun. No real host telemetry, live
 production route/HTTP/WS/GPU/DB or service change; GET
 /system/resources still not_started, no contract status promotion.
+
+### Owned local snapshot cache and opt-in sampler
+
+Original `sample(state)` reads `settings::effective("subtitle.auto_profile")`
+on every request, derives the optional Intel device key, then uses the
+single awaited FIFO-like mutex and a completion-stamped 3s snapshot
+cache. NVIDIA has its separate 10s completed cache. An effective setting
+failure does not return the previous cached snapshot. Original resource
+event and HTTP callers share the same sample function.
+
+The existing bounded single-worker cache now has an opt-in immutable
+JSON mode alongside its unchanged synthetic token API. A sampler must
+transfer allocated complete NUL-terminated JSON <=64KiB or failure (its
+provided buffer is freed on failure/late cancellation/expiry). It
+receives the job's absolute deadline in the supplied monotonic clock
+domain. JSON mode has no NVIDIA token callbacks: this is only a local
+fragment, not the full GPU/disk ResourceSample. Queue/worker capacity
+1..8, FIFO key recheck, optional key distinction, completion TTL and
+pending/cancel/timeout/stopping state use the same coordinator.
+Cache and successful job each own separate refcounted immutable value;
+each successful value poll transfers a further caller ref. Value
+retention survives cache replacement/job release/worker shutdown until
+last explicit release; no raw pointer cast into token. On a failed
+completion CAS, no cache publication and owned job-held ref is released
+when job drains. Old token mode remains independently tested.
+Outstanding caller-held references are intentionally caller-owned,
+not constrained by queue occupancy; each value itself is bounded.
+
+`vr_resource_local_sampler_create` is an actual opt-in adapter using
+trusted proc/optional cgroup2 roots, caller-supplied parallelism and
+`vr_resource_local_collect_kernel` with the actual job deadline, then
+the existing pure local JSON projection. There is no disk command,
+GPU/device read, NVIDIA or CUDA readiness path. Caller retains source
+context/opaque owned roots until shutdown/drain. A profile-loader
+callback is invoked on every request before cache admission, even
+fresh hit; it transfers NUL-terminated effective profile (missing row
+represented as {}; callback failure or invalid JSON fails). Existing
+Rust-compared key projector handles bool/UTF8/default and env string;
+embedded NUL key/oversize fail closed. Callback is an off-event-loop
+dependency-injection boundary for future DB loader, not a live DB
+adapter. The elapsed profile read/key projection is deducted from the
+request timeout; the callback itself must be bounded by its caller.
+No original full ResourceSample or production HTTP/WS claimed.
+
+Tests use actual pinned kernel collector on fresh private proc,
+with all read calls linker-wrapped to synthetic content and no real
+read forwarding; original cgroup2 wrapped fixture still verifies
+private read-only v2 root and zero reads through fake mounts. Owned
+mode shows two submitted requests share one local value while both
+profile loads run; profile failure despite fresh cache, distinct key
+refresh, and both held values still accessible after job/manager drain.
+Independent fake-clock owned cache checks exact completion TTL,
+null/empty key, replacement retention, capacity/backpressure, cancelled
+and timed-out callbacks not published, oversize and failure refusal.
+Original token cache TTL/key/failure/cancellation/drain remains in
+parallel with actual Rust source-derived TTL decision regression.
+No actual host metric content, model/platform, production change, or
+new route registration; GET /system/resources remains not_started.

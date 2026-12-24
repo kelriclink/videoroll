@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/system_resource_cache.h"
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +11,29 @@
 #define KEY_CAP 4096U
 #define FULL_TTL 3000U
 #define NVIDIA_TTL 10000U
+#define JSON_CAP (64U*1024U)
 typedef struct {bool present;char text[KEY_CAP+1U];} key;
+struct vr_resource_json_snapshot {atomic_uint refs;char *body;};
+static vr_resource_json_snapshot *json_new(char *body){
+    if(!body)return NULL;
+    size_t n=strnlen(body,JSON_CAP+1U);
+    if(!n||n>JSON_CAP){free(body);return NULL;}
+    vr_resource_json_snapshot *s=malloc(sizeof(*s));
+    if(!s){free(body);return NULL;}
+    atomic_init(&s->refs,1U);s->body=body;return s;
+}
+static bool json_retain(vr_resource_json_snapshot *s){
+    if(!s)return false;
+    unsigned int n=atomic_load_explicit(&s->refs,memory_order_relaxed);
+    while(n&&n<UINT_MAX)
+        if(atomic_compare_exchange_weak_explicit(&s->refs,&n,n+1U,memory_order_relaxed,memory_order_relaxed))return true;
+    return false;
+}
+void vr_resource_json_snapshot_release(vr_resource_json_snapshot *s){
+    if(s&&atomic_fetch_sub_explicit(&s->refs,1U,memory_order_acq_rel)==1U){free(s->body);free(s);}
+}
+const char *vr_resource_json_snapshot_body(const vr_resource_json_snapshot *s){return s?s->body:NULL;}
+
 struct vr_resource_cache_job {
     atomic_uint refs;
     atomic_int state;
@@ -18,6 +41,7 @@ struct vr_resource_cache_job {
     int64_t deadline;
     key device;
     vr_resource_snapshot_token value;
+    bool json_mode;vr_resource_json_snapshot *json;
 };
 struct vr_resource_cache {
     pthread_mutex_t lock;
@@ -29,6 +53,7 @@ struct vr_resource_cache {
     vr_resource_cache_clock clock;
     vr_resource_cache_nvidia_fixture nvidia;
     vr_resource_cache_snapshot_fixture snapshot;
+    vr_resource_cache_json_sampler sampler;vr_resource_json_snapshot *full_json;
     void *arg;
     bool full_valid,nvidia_valid;
     int64_t full_at,nvidia_at;
@@ -46,7 +71,7 @@ static bool set_key(key *out,const char *s){
     out->present=true;memcpy(out->text,s,n+1U);return true;
 }
 static void unref(vr_resource_cache_job *job){
-    if(job&&atomic_fetch_sub_explicit(&job->refs,1U,memory_order_acq_rel)==1U)free(job);
+    if(job&&atomic_fetch_sub_explicit(&job->refs,1U,memory_order_acq_rel)==1U){vr_resource_json_snapshot_release(job->json);free(job);}
 }
 static vr_resource_cache_state state(vr_resource_cache_job *job){
     return (vr_resource_cache_state)atomic_load_explicit(&job->state,memory_order_acquire);
@@ -65,6 +90,12 @@ static vr_resource_cache_state expire(vr_resource_cache_job *job,int64_t now){
  * or completion wins; only successful completion may publish full cache. */
 static bool succeed(vr_resource_cache_job *job,vr_resource_snapshot_token value){
     job->value=value;
+    int expected=VR_RESOURCE_PENDING;
+    return atomic_compare_exchange_strong_explicit(&job->state,&expected,VR_RESOURCE_OK,memory_order_release,memory_order_relaxed);
+}
+static bool succeed_json(vr_resource_cache_job *job,vr_resource_json_snapshot *value){
+    if(!json_retain(value))return false;
+    job->json=value; /* job owns a ref even if cancellation wins CAS */
     int expected=VR_RESOURCE_PENDING;
     return atomic_compare_exchange_strong_explicit(&job->state,&expected,VR_RESOURCE_OK,memory_order_release,memory_order_relaxed);
 }
@@ -96,7 +127,23 @@ static void process(vr_resource_cache *c,vr_resource_cache_job *job){
     int64_t now=c->clock(c->arg);
     if(expire(job,now)!=VR_RESOURCE_PENDING)return;
     if(c->full_valid&&same_key(&c->full_key,&job->device)&&fresh(now,c->full_at,FULL_TTL)){
-        (void)succeed(job,c->full_value);return;
+        if(c->sampler){if(!succeed_json(job,c->full_json))failed(job);}
+        else (void)succeed(job,c->full_value);
+        return;
+    }
+    if(c->sampler){
+        char *body=NULL;
+        bool okay=c->sampler(c->arg,job->device.present?job->device.text:NULL,job->deadline,&job->cancelled,&body);
+        now=c->clock(c->arg);
+        if(expire(job,now)!=VR_RESOURCE_PENDING){free(body);return;}
+        vr_resource_json_snapshot *value=okay?json_new(body):NULL;
+        if(!okay)free(body);
+        if(!value){failed(job);return;}
+        if(succeed_json(job,value)){
+            vr_resource_json_snapshot_release(c->full_json);
+            c->full_json=value;c->full_valid=true;c->full_at=now;c->full_key=job->device;
+        }else{vr_resource_json_snapshot_release(value);failed(job);}
+        return;
     }
     vr_resource_nvidia_token nv;
     if(c->nvidia_valid&&fresh(now,c->nvidia_at,NVIDIA_TTL))nv=c->nvidia_value;
@@ -138,9 +185,10 @@ static void *run(void *arg){
         pthread_cond_broadcast(&c->wake);
     }
 }
-vr_resource_cache *vr_resource_cache_create(unsigned int capacity,vr_resource_cache_clock clock,
-    vr_resource_cache_nvidia_fixture nvidia,vr_resource_cache_snapshot_fixture snapshot,void *arg){
-    if(!capacity||capacity>MAX_CAP||!clock||!nvidia||!snapshot)return NULL;
+static vr_resource_cache *create(unsigned int capacity,vr_resource_cache_clock clock,
+    vr_resource_cache_nvidia_fixture nvidia,vr_resource_cache_snapshot_fixture snapshot,
+    vr_resource_cache_json_sampler sampler,void *arg){
+    if(!capacity||capacity>MAX_CAP||!clock||(!sampler&&(!nvidia||!snapshot)))return NULL;
     vr_resource_cache *c=calloc(1,sizeof(*c));if(!c)return NULL;
     if(pthread_mutex_init(&c->lock,NULL)){free(c);return NULL;}
     pthread_condattr_t attr;int rc=pthread_condattr_init(&attr);
@@ -149,9 +197,18 @@ vr_resource_cache *vr_resource_cache_create(unsigned int capacity,vr_resource_ca
     if(!rc)rc=pthread_cond_init(&c->wake,&attr);
     pthread_condattr_destroy(&attr);
     if(rc){pthread_mutex_destroy(&c->lock);free(c);return NULL;}
-    c->capacity=capacity;c->clock=clock;c->nvidia=nvidia;c->snapshot=snapshot;c->arg=arg;
+    c->capacity=capacity;c->clock=clock;c->nvidia=nvidia;c->snapshot=snapshot;c->sampler=sampler;c->arg=arg;
     if(pthread_create(&c->thread,NULL,run,c)){pthread_cond_destroy(&c->wake);pthread_mutex_destroy(&c->lock);free(c);return NULL;}
     return c;
+}
+vr_resource_cache *vr_resource_cache_create(unsigned int capacity,vr_resource_cache_clock clock,
+    vr_resource_cache_nvidia_fixture nvidia,vr_resource_cache_snapshot_fixture snapshot,void *arg){
+    return create(capacity,clock,nvidia,snapshot,NULL,arg);
+}
+vr_resource_cache *vr_resource_cache_create_json(unsigned int capacity,vr_resource_cache_clock clock,
+    vr_resource_cache_json_sampler sampler,void *arg){
+    if(!sampler)return NULL;
+    return create(capacity,clock,NULL,NULL,sampler,arg);
 }
 vr_resource_cache_job *vr_resource_cache_submit(vr_resource_cache *c,const char *device,uint32_t timeout,
     vr_resource_cache_state *immediate){
@@ -169,7 +226,7 @@ vr_resource_cache_job *vr_resource_cache_submit(vr_resource_cache *c,const char 
     vr_resource_cache_job *job=calloc(1,sizeof(*job));
     if(!job){pthread_mutex_unlock(&c->lock);return NULL;}
     atomic_init(&job->refs,2U);atomic_init(&job->state,VR_RESOURCE_PENDING);atomic_init(&job->cancelled,false);
-    job->deadline=now+(int64_t)timeout;job->device=k;
+    job->deadline=now+(int64_t)timeout;job->device=k;job->json_mode=c->sampler!=NULL;
     c->queue[c->count++]=job;
     pthread_cond_signal(&c->wake);
     pthread_mutex_unlock(&c->lock);
@@ -177,9 +234,17 @@ vr_resource_cache_job *vr_resource_cache_submit(vr_resource_cache *c,const char 
     return job;
 }
 vr_resource_cache_state vr_resource_cache_poll(vr_resource_cache_job *job,int64_t now,vr_resource_snapshot_token *out){
-    if(!job)return VR_RESOURCE_FAILED;
+    if(!job||job->json_mode)return VR_RESOURCE_FAILED;
     vr_resource_cache_state r=expire(job,now);
     if(r==VR_RESOURCE_OK&&out)*out=job->value;
+    return r;
+}
+bool vr_resource_cache_is_json(const vr_resource_cache *c){return c&&c->sampler!=NULL;}
+vr_resource_cache_state vr_resource_cache_poll_json(vr_resource_cache_job *job,int64_t now,vr_resource_json_snapshot **out){
+    if(out)*out=NULL;
+    if(!job||!job->json_mode)return VR_RESOURCE_FAILED;
+    vr_resource_cache_state r=expire(job,now);
+    if(r==VR_RESOURCE_OK&&out){if(!json_retain(job->json))return VR_RESOURCE_FAILED;*out=job->json;}
     return r;
 }
 void vr_resource_cache_cancel(vr_resource_cache_job *job){abandon(job,VR_RESOURCE_CANCELLED);}
@@ -207,5 +272,5 @@ bool vr_resource_cache_destroy(vr_resource_cache *c){
     pthread_mutex_lock(&c->lock);bool done=c->stopping&&c->exited;pthread_mutex_unlock(&c->lock);
     if(!done)return false;
     if(pthread_join(c->thread,NULL))return false;
-    pthread_cond_destroy(&c->wake);pthread_mutex_destroy(&c->lock);free(c);return true;
+    vr_resource_json_snapshot_release(c->full_json);pthread_cond_destroy(&c->wake);pthread_mutex_destroy(&c->lock);free(c);return true;
 }

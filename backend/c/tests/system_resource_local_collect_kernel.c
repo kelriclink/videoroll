@@ -95,12 +95,55 @@ static void normal(const vr_resource_kernel_fd *proc,const vr_resource_kernel_fd
 static void join(char *dst,size_t cap,const char *base,const char *name){
     int n=snprintf(dst,cap,"%s/%s",base,name);assert(n>0&&(size_t)n<cap);
 }
+#ifdef VR_RESOURCE_OWNED_CACHE_TEST
+#include "videoroll/system_resource_local_sampler.h"
+#include <time.h>
+typedef struct {unsigned calls;bool enabled,fail;} profile_fixture;
+static bool profile(void *arg,char **out){
+    profile_fixture *f=arg;++f->calls;*out=strdup(f->enabled?"{\"use_intel_gpu\":true}":"{}");
+    return *out&&!f->fail;
+}
+static vr_resource_json_snapshot *wait_json(vr_resource_cache_job *job){
+    vr_resource_json_snapshot *value=NULL;
+    for(unsigned i=0;i<3000U;++i){
+        vr_resource_cache_state status=vr_resource_cache_poll_json(job,vr_resource_local_monotonic_ms(),&value);
+        if(status!=VR_RESOURCE_PENDING){assert(status==VR_RESOURCE_OK&&value);return value;}
+        struct timespec t={.tv_nsec=1000000L};(void)nanosleep(&t,NULL);
+    }
+    assert(!"owned job timeout");return NULL;
+}
+static void owned_fixture(const vr_resource_kernel_fd *proc){
+    vr_resource_local_sampler sampler={proc,NULL,8U};
+    vr_resource_cache *cache=vr_resource_local_sampler_create(4U,&sampler);assert(cache);
+    profile_fixture f={0};vr_resource_cache_state state;
+    reset();add("/proc/stat",stat_a);add("/proc/stat",stat_b);add("/proc/meminfo",mem);add("/proc/loadavg",load);
+    vr_resource_cache_job *a=vr_resource_local_sampler_submit(cache,profile,&f,NULL,0U,2000U,&state);assert(a);
+    vr_resource_cache_job *b=vr_resource_local_sampler_submit(cache,profile,&f,NULL,0U,2000U,&state);assert(b);
+    vr_resource_json_snapshot *first=wait_json(a),*second=wait_json(b);
+    assert(first==second&&index_at==count&&f.calls==2U);
+    vr_resource_cache_job_free(a);vr_resource_cache_job_free(b);vr_resource_json_snapshot_release(second);
+    f.fail=true;
+    assert(!vr_resource_local_sampler_submit(cache,profile,&f,NULL,0U,2000U,&state)&&state==VR_RESOURCE_FAILED);
+    assert(f.calls==3U);f.fail=false;f.enabled=true;
+    reset();add("/proc/stat",stat_a);add("/proc/stat",stat_b);add("/proc/meminfo",mem);add("/proc/loadavg",load);
+    a=vr_resource_local_sampler_submit(cache,profile,&f,NULL,0U,2000U,&state);assert(a);
+    second=wait_json(a);assert(second!=first&&index_at==count&&f.calls==4U);
+    vr_resource_cache_job_free(a);
+    vr_resource_cache_stop(cache);assert(vr_resource_cache_wait_stopped(cache,3000U));assert(vr_resource_cache_destroy(cache));
+    assert(!strcmp(vr_resource_json_snapshot_body(first),vr_resource_json_snapshot_body(second)));
+    vr_resource_json_snapshot_release(first);vr_resource_json_snapshot_release(second);
+    puts("PASS actual owned local JSON sampler shared profile-before-cache, failure-held fresh cache, key change, retained refs after drain");
+}
+#endif
 int main(int argc,char **argv){
     assert(argc==3);different_ns("/proc/self/ns/mnt",argv[1]);different_ns("/proc/self/ns/pid",argv[2]);assert(getpid()==1);
     vr_resource_kernel_fd *proc=vr_resource_kernel_root_open(VR_RESOURCE_PROC_ROOT);assert(proc);
     vr_resource_kernel_fd *process=vr_resource_kernel_proc_process(proc);assert(process);
     assert(vr_resource_kernel_is_proc_root(proc)&&!vr_resource_kernel_is_proc_root(process));
     normal(proc,NULL,0U,false);
+#ifdef VR_RESOURCE_OWNED_CACHE_TEST
+    owned_fixture(proc);
+#endif
     vr_resource_local_snapshot out;
     reset();
     assert(vr_resource_local_collect_kernel(process,NULL,8U,deadline(1000),NULL,&out)==VR_LOCAL_COLLECT_FAILED);
