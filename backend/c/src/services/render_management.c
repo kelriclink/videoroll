@@ -116,8 +116,20 @@ static const char worker_read_query[] =
         "    ELSE '[]'::jsonb END) WITH ORDINALITY AS item(value,ordinality)"
         "  CROSS JOIN LATERAL (SELECT COALESCE((item.value ? 'id'"
         "    AND jsonb_typeof(c.labels->'disabled_render_device_ids')='array'"
-        "    AND c.labels->'disabled_render_device_ids' @>"
-        "        jsonb_build_array(item.value->'id')),false) AS disabled) flags"
+        /* Rust Vec<Value>::contains uses exact structural equality, not
+         * JSONB subset containment. Qualify only GET composite IDs without
+         * numbers: JSONB numeric equality does not preserve serde's number
+         * variants. Keep update responses and unqualified IDs unchanged. */
+        "    AND CASE WHEN $2::uuid IS NULL"
+        "      AND jsonb_typeof(item.value->'id') IN ('array','object')"
+        "      AND NOT jsonb_path_exists(item.value->'id',"
+        "        'strict $.** ? (@.type() == \"number\")')"
+        "      THEN EXISTS (SELECT 1 FROM jsonb_array_elements(CASE"
+        "        WHEN jsonb_typeof(c.labels->'disabled_render_device_ids')='array'"
+        "        THEN c.labels->'disabled_render_device_ids' ELSE '[]'::jsonb END)"
+        "        AS disabled_item(value) WHERE disabled_item.value=item.value->'id')"
+        "      ELSE c.labels->'disabled_render_device_ids' @>"
+        "        jsonb_build_array(item.value->'id') END),false) AS disabled) flags"
         "  WHERE jsonb_typeof(item.value)='object'"
         " ) devices ON true"
         "), payloads AS ("
