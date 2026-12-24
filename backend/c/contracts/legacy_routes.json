@@ -2055,7 +2055,7 @@
       "handler": "test_cloudflare_workers_ai",
       "operation_id": null,
       "response_model": "CloudflareWorkersAITestResponse",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -2068,7 +2068,7 @@
       "handler": "test_external_whisper",
       "operation_id": null,
       "response_model": "ExternalWhisperTestResponse",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -2081,7 +2081,7 @@
       "handler": "test_groq_whisper",
       "operation_id": null,
       "response_model": "GroqWhisperTestResponse",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
