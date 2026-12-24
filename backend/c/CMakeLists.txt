@@ -543,6 +543,14 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_executable(vr_publish_batch_coverage_fixture EXCLUDE_FROM_ALL tests/publish_batch_coverage_fixture.c)
         target_link_libraries(vr_publish_batch_coverage_fixture PRIVATE vr_publish_batch_coverage_fixture_core)
         target_compile_options(vr_publish_batch_coverage_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        # Dormant hypothetical terminal storage numeric report, no cleanup operation.
+        add_library(vr_terminal_report_fixture_core STATIC EXCLUDE_FROM_ALL src/services/terminal_report_fixture.c)
+        target_include_directories(vr_terminal_report_fixture_core PUBLIC include)
+        target_link_libraries(vr_terminal_report_fixture_core PUBLIC vr_yyjson)
+        target_compile_options(vr_terminal_report_fixture_core PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        add_executable(vr_terminal_report_fixture EXCLUDE_FROM_ALL tests/terminal_report_fixture.c)
+        target_link_libraries(vr_terminal_report_fixture PRIVATE vr_terminal_report_fixture_core)
+        target_compile_options(vr_terminal_report_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant V2 event read core: only the explicit disposable-DB
         # fixture links it; no live V2 router/server/install target.
         add_library(vr_workflow_event_read STATIC EXCLUDE_FROM_ALL src/services/workflow_event_read.c)
