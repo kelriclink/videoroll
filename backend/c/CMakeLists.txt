@@ -310,6 +310,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_subtitle_embedding_literal_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_embedding_literal_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_subtitle_embedding_text_fixture EXCLUDE_FROM_ALL
+        tests/subtitle_embedding_text_fixture.c src/services/subtitle_embedding_text.c)
+    target_link_libraries(vr_subtitle_embedding_text_fixture PRIVATE vr_services vr_crypto)
+    target_compile_options(vr_subtitle_embedding_text_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_subtitle_embedding_vector_test tests/subtitle_embedding_vector.c)
     target_link_libraries(vr_subtitle_embedding_vector_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_embedding_vector_test PRIVATE
