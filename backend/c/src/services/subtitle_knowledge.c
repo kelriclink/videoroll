@@ -3,24 +3,48 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Chrono DateTime<Utc> uses Z and 0/3/6 fractional digits for PG microseconds.
- * Format only typed DTO columns; never rewrite timestamps embedded in JSON.
- * Keep the unformatted timestamptz values for the original chronological order. */
+/* GET Knowledge DTO: Chrono's UTC AutoSi fractional precision and
+ * serde's f64 JSON number/null semantics. Keep raw timestamp columns for
+ * ORDER BY; opaque aliases/sources are not recursively rewritten. */
+#define KNOWLEDGE_UTC_US(column) "to_char((" column ") AT TIME ZONE 'UTC','US')"
 #define KNOWLEDGE_UTC_TIMESTAMP(column) \
-    "to_char(" column " AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS')||" \
-    " CASE WHEN extract(microseconds from " column ")::bigint%1000000=0 THEN 'Z'" \
-    " WHEN extract(microseconds from " column ")::bigint%1000=0 THEN" \
-    " to_char(" column " AT TIME ZONE 'UTC','.MS\"Z\"') ELSE" \
-    " to_char(" column " AT TIME ZONE 'UTC','.US\"Z\"') END"
+    "(to_char((" column ") AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') ||" \
+    " CASE WHEN " KNOWLEDGE_UTC_US(column) "='000000' THEN ''" \
+    " WHEN right(" KNOWLEDGE_UTC_US(column) ",3)='000' THEN '.'||left(" KNOWLEDGE_UTC_US(column) ",3)" \
+    " ELSE '.'||" KNOWLEDGE_UTC_US(column) " END ||'Z')"
+#define KNOWLEDGE_DATE_OK(column) \
+    "(COALESCE(isfinite(" column ") AND extract(year FROM (" column ") AT TIME ZONE 'UTC') BETWEEN 1 AND 9999,false))"
+#define KNOWLEDGE_CONFIDENCE_OK \
+    "(COALESCE(CASE WHEN row.confidence::text IN ('NaN','Infinity','-Infinity') THEN true" \
+    " ELSE current_setting('extra_float_digits')::int>=1 AND abs(row.confidence)<=1e308::float8" \
+    " AND (row.confidence=0 OR abs(row.confidence)>=1e-308::float8) END,false))"
+#define KNOWLEDGE_READ_OK \
+    "(" KNOWLEDGE_DATE_OK("row.created_at") " AND " KNOWLEDGE_DATE_OK("row.updated_at") \
+    " AND (row.last_verified_at IS NULL OR " KNOWLEDGE_DATE_OK("row.last_verified_at") ")" \
+    " AND " KNOWLEDGE_CONFIDENCE_OK ")"
+#define KNOWLEDGE_CONFIDENCE \
+    "(CASE WHEN row.confidence::text IN ('NaN','Infinity','-Infinity') THEN 'null'::json" \
+    " WHEN row.confidence::text ~ '^-?[0-9]+$' THEN (row.confidence::text||'.0')::json" \
+    " ELSE row.confidence::text::json END)"
+/* json rather than jsonb keeps the typed float lexical form (including
+ * ordinary integral values and negative zero). These are exactly the
+ * original nineteen public fields, never embedding vectors/hashes. */
+#define KNOWLEDGE_READ_FIELDS \
+    "'id',row.id,'item_type',row.item_type,'term',row.term,'translation',row.translation," \
+    "'target_lang',row.target_lang,'domain',row.domain,'aliases',row.aliases," \
+    "'title',row.title,'content',row.content,'description',row.description,'sources',row.sources," \
+    "'confidence'," KNOWLEDGE_CONFIDENCE ",'status',row.status,'created_by',row.created_by," \
+    "'usage_count',row.usage_count,'embedding_model',row.embedding_model," \
+    "'last_verified_at'," KNOWLEDGE_UTC_TIMESTAMP("row.last_verified_at") \
+    ",'created_at'," KNOWLEDGE_UTC_TIMESTAMP("row.created_at") \
+    ",'updated_at'," KNOWLEDGE_UTC_TIMESTAMP("row.updated_at")
 
 bool vr_knowledge_list(vr_db_pool *db,const char *const filters[6],
                        char **response,vr_error *error) {
     static const char sql[]=
-        "SELECT COALESCE(jsonb_agg((to_jsonb(row)||jsonb_build_object("
-        "'created_at'," KNOWLEDGE_UTC_TIMESTAMP("row.created_at")
-        ",'updated_at'," KNOWLEDGE_UTC_TIMESTAMP("row.updated_at")
-        ",'last_verified_at'," KNOWLEDGE_UTC_TIMESTAMP("row.last_verified_at")
-        ")) ORDER BY row.updated_at DESC,row.created_at DESC),'[]'::jsonb)::text"
+        "SELECT CASE WHEN COALESCE(bool_and(" KNOWLEDGE_READ_OK "),true) THEN"
+        " COALESCE(json_agg(json_build_object(" KNOWLEDGE_READ_FIELDS ") ORDER BY row.updated_at DESC,row.created_at DESC)"
+        " FILTER (WHERE " KNOWLEDGE_READ_OK "),'[]'::json)::text END"
         " FROM (SELECT id,item_type,term,translation,target_lang,domain,"
         " CASE WHEN jsonb_typeof(aliases)='array' THEN aliases ELSE '[]'::jsonb END AS aliases,"
         "title,content,description,"
@@ -38,10 +62,13 @@ bool vr_knowledge_list(vr_db_pool *db,const char *const filters[6],
     if (!vr_db_query_params(db,sql,6,filters,&result,error)) return false;
     size_t length=0;
     const char *value=vr_db_result_rows(result)>0?vr_db_result_value(result,0,0,&length):NULL;
-    if (value) {
-        *response=malloc(length+1);
-        if (*response) memcpy(*response,value,length+1);
+    if (!value) {
+        vr_db_result_free(result);
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"knowledge read contains an unqualified typed value");
+        return false;
     }
+    *response=malloc(length+1);
+    if (*response) memcpy(*response,value,length+1);
     vr_db_result_free(result);
     if (!*response) {
         vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"knowledge projection unavailable");
