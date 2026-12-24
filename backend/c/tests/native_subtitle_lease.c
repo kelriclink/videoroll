@@ -178,7 +178,77 @@ done:
     if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
     printf("{\"claimed\":%s,\"settled\":%s}\n",claimed?"true":"false",claimed?"true":"false");return 0;
 }
+/* Separate Unix-only fixture entry: do not widen the existing TCP fixture
+ * or production worker. The expected DSN contains the sole private socket
+ * directory, encoded with literal %2F separators, and no extra options. */
+static bool tick_new_boundary(const char *dsn,const char *root) {
+    static const char prefix[]="postgresql://postgres:";
+    static const char root_prefix[]="/tmp/vr-native-subtitle-tick-new-";
+    const char *endpoint=getenv("VIDEOROLL_V2_ASR_ENDPOINT"),*model=getenv("VIDEOROLL_V2_ASR_MODEL");
+    if(!endpoint||strcmp(endpoint,"http://127.0.0.1:1/audio/transcriptions")||
+       !model||strcmp(model,"synthetic-subtitle-start-v1")||
+       strncmp(root,root_prefix,sizeof(root_prefix)-1U)||strncmp(dsn,prefix,sizeof(prefix)-1U))return false;
+    for(char **entry=environ;entry&&*entry;++entry)
+        if((*entry)[0]=='P'&&(*entry)[1]=='G')return false;
+    const char *name=root+sizeof(root_prefix)-1U;
+    if(!*name||strlen(name)>20U||strspn(name,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")!=strlen(name))return false;
+    struct stat st;
+    if(lstat(root,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&07777)!=0700)return false;
+    char dir[108],sock[108],suffix[160];
+    int n=snprintf(dir,sizeof(dir),"%s/pg",root);
+    /* The postgres image may chown the mounted socket directory;
+     * ownership is fenced by the private parent, not the container UID. */
+    if(n<0||(size_t)n>=sizeof(dir)||lstat(dir,&st)||!S_ISDIR(st.st_mode))return false;
+    n=snprintf(sock,sizeof(sock),"%s/.s.PGSQL.5432",dir);
+    if(n<0||(size_t)n>=sizeof(sock)||lstat(sock,&st)||!S_ISSOCK(st.st_mode))return false;
+    n=snprintf(suffix,sizeof(suffix),"@localhost/postgres?host=%%2Ftmp%%2Fvr-native-subtitle-tick-new-%s%%2Fpg",name);
+    if(n<0||(size_t)n>=sizeof(suffix))return false;
+    const char *p=dsn+sizeof(prefix)-1U;
+    return strlen(p)>=32U&&strspn(p,"0123456789abcdef")==32U&&!strcmp(p+32U,suffix);
+}
+
+static int fixture_tick_new(int argc,char **argv) {
+    if(argc!=9||strcmp(argv[6],"SYNTHETIC_SUBTITLE_FIXTURE_V1")||
+       strlen(argv[3])!=36U||strlen(argv[4])!=36U||strlen(argv[7])!=36U||
+       !argv[8][0]||!tick_new_boundary(argv[2],argv[5])) {
+        fputs("synthetic Unix-only startup tick boundary required\n",stderr);return 2;
+    }
+    char key[80];
+    int n=snprintf(key,sizeof(key),"sub/%s/historical.srt",argv[3]);
+    if(n<0||(size_t)n>=sizeof(key)||strcmp(key,argv[8]))return 2;
+    vr_db_pool *db=NULL;vr_error e;vr_native_subtitle_lease lease={0};
+    bool allowed=false,claimed=false,paused=false,held=false,okay=false;
+    if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
+    const char *args[]={argv[3],argv[4]};
+    const char *preflight="SELECT EXISTS(SELECT 1 FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id"
+        " WHERE w.id=$2::uuid AND t.id=$1::uuid AND t.source_type='local' AND t.runtime_owner='rust'"
+        " AND w.configuration='{\"auto_publish\":false,\"auto_dub_p2\":false,\"auto_publish_platforms\":[],"
+        "\"subtitle\":{\"youtube_subtitle_mode\":\"off\"},\"native_subtitle_fixture_v1\":\"startup_new\"}'::jsonb"
+        " AND (SELECT count(*) FROM vr2_jobs j WHERE j.workflow_id=w.id AND j.task_id=t.id AND j.stage='subtitle')=1)";
+    if(!fixture_flag(db,preflight,2,args,&allowed,&e))goto done;
+    if(!allowed){vr_error_set(&e,VR_ERROR_CONFLICT,"synthetic startup tick marker/evidence required");goto done;}
+    if(!vr_native_subtitle_claim(db,argv[3],argv[4],180U,&lease,&claimed,&e))goto done;
+    if(!claimed){okay=true;goto done;}
+    if(!fixture_flag(db,"SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings"
+        " WHERE key='workflow.global_pause'),false)",0,NULL,&paused,&e))goto done;
+    if(!paused&&!vr_native_subtitle_heartbeat(db,lease.job_id,lease.lease_token,180U,&held,&e))goto done;
+    /* Rust starts the original mirror within the stage future. Trace
+     * interruption follows stage execution, before terminal settlement. */
+    bool started=!paused&&held&&vr_native_subtitle_insert_fixture_start(db,argv[5],&lease,&e);
+    uint64_t interrupted=0;vr_error trace_error;
+    if(!vr_native_subtitle_interrupt_trace(db,&lease,&interrupted,&trace_error))
+        fprintf(stderr,"fixture trace cleanup unavailable: %s\n",trace_error.message);
+    if(!paused&&!held){vr_error_set(&e,VR_ERROR_CONFLICT,"worker lease lost during fixture stage");goto done;}
+    if(paused)okay=vr_native_subtitle_defer(db,&lease,VR_SUBTITLE_DEFER_GLOBAL_PAUSE,&e);
+    else if(started)
+        okay=vr_native_subtitle_complete_reused_srt(db,argv[5],&lease,argv[7],argv[8],&e);
+done:
+    vr_db_pool_close(db);
+    if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
+    printf("{\"claimed\":%s,\"settled\":%s}\n",claimed?"true":"false",claimed?"true":"false");return 0;
+}
 int main(int argc,char **argv) {
+    if(argc>1&&!strcmp(argv[1],"fixture-tick-new"))return fixture_tick_new(argc,argv);
     if(argc>1&&!strcmp(argv[1],"fixture-tick"))return fixture_tick(argc,argv);
     if(argc>1&&(!strcmp(argv[1],"complete-snapshot")||!strcmp(argv[1],"fixture-start")||!strcmp(argv[1],"fixture-start-new")))return complete_snapshot(argc,argv);
     if(argc>1&&!strcmp(argv[1],"register-srt"))return register_srt(argc,argv);

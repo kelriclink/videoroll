@@ -401,3 +401,49 @@ PG* variable names, alternate root/symlink/mode or missing markers. The
 no-connect guard verifies rejected fixture CLI calls never reach libpq's
 connect path; this is defense in depth, not DB identity attestation. Existing
 CLI modes are unchanged.
+
+### New-mirror one-shot composition (test driver only)
+
+The separate `fixture-tick-new` command composes existing transactions:
+scoped claim, pause/heartbeat, real startup INSERT, trace interruption,
+and historical SRT completion. The ordering follows
+`rust/src/executor.rs::execute` (Subtitle dispatch),
+`media/asr.rs::process` / `start_original_subtitle_job` /
+`process_inner` (startup then historical SRT early return),
+and `executor.rs::worker_loop_inner` (drop stage and interrupt traces
+before settlement). The prior split-process startup test already proves
+the request INSERT and receipt separately; the new increment is the same
+one-shot lifecycle with no fake subtitle mirror-start trigger. The
+observation-only capture trigger and existing trace fixture arming still
+serve the synthetic oracle. No production Worker dispatcher is added.
+
+The new command has a separate strict private Unix-only DSN boundary:
+fixed encoded socket directory under an owned 0700 non-symlink temporary
+root, existing socket, no extra URI options or inherited PG variables,
+fixed dummy endpoint/model, exact workflow marker and fixed historical
+SRT key. The proposed differential uses the previously reviewed private
+PostgreSQL runner (cached image, network none, private socket, no published
+ports) and fresh loopback-only namespace; trace verifies executable
+arguments and only private PG Unix connections, with no unread raw-media
+open. It compares actual Rust scoped Worker and C test-driver receipt,
+startup projection, claim event, trace state, historical ledger, pending
+Render, and replay, plus local boundary refusal and changed lease.
+No real provider/media/model/render/publish, general resume/retranslate,
+physical log creation, production route or schema change.
+
+Run evidence (base 404ff3de0d92bdaaa84b39873d307e5a0ec24881):
+offline -j1 C target build wc_job_HWXPTlEB0M9x8wHC terminal 0;
+actual private differential wc_job_BmDl7zlCBjJc3zMq terminal 0.
+Rust binary SHA256 9a1e6b1b4d35d5d0f35c94174af7edcf3ba76d4108bbfcf89aea953a73e4a38d
+was built from 8c265a10d8cf5ad646abe5a055201677ab93a3a2
+(wc_job_b2qdiPoTUsgyb6ZP terminal 0); every change from that revision
+to this base was under backend/c, with identical Rust sources and
+dependencies. Test-driver SHA256 b3c17a086dc3fb6fbbbe200c3725cedec59e6dffc0b6b6cfc6c542ae726bac75.
+Both original and copied binary hashes matched before and after execution;
+the runner confirmed a distinct parent/PID1 network namespace with only
+loopback up and no IPv4/IPv6 routes. Actual Rust/C lifecycle and no-op
+replay matched, boundary refusals and changed-lease hold passed,
+private Unix socket-only process trace verified, owned container and
+copied binaries removed. This is narrowly scoped synthetic Worker
+integration evidence, not a claim of full route contract verification
+or production Worker migration.
