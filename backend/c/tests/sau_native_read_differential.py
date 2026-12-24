@@ -172,6 +172,88 @@ def timestamp_qualification(root,bases,ports):
     assert snapshot()==old
     print("PASS single-statement account timestamp qualification: valid null/year bounds, invalid safe500/hold503, filtered isolation and severity priority",flush=True)
 
+def session_qualification(root,bases,ports):
+    """Whole stored Value qualification in PG; no additional raw field returns."""
+    old=snapshot()
+    hold=json_response(503,{"detail":"service unavailable: login session JSONB or timestamp exceeds qualified conversion bounds"})
+    fail=json_response(500,{"detail":"internal server error"})
+    req={"platform":"douyin","account_name":"fixture","browser_url":"/social-login/test","snapshot":SECRET_SENTINEL}
+    res={"state":"running","message":"fixture","private":SECRET_SENTINEL}
+    def js(v):return f.literal(json.dumps(v,ensure_ascii=False))+"::jsonb"
+    def add(request_json=None,result_json=None,engine="rust-sau-login",created="2026-01-01 00:00:00+00",finished=None):
+        id=str(uuid4())
+        finished=f.literal(finished) if finished else "NULL"
+        f.sql(f"INSERT INTO operation_inbox(id,operation_key,runtime_engine,status,request_json,result_json,created_at,completed_at) VALUES('{id}','qualified:{id}','{engine}','completed',{request_json if request_json is not None else js(req)},{result_json if result_json is not None else js(res)},{f.literal(created)},{finished})")
+        return id
+    def remove(id):f.sql(f"DELETE FROM operation_inbox WHERE id='{id}'")
+    def path(id):return "/login-sessions/"+id
+    def assert_no_change(before):assert snapshot()==before
+    def rust_invalid(p):
+        log=root/f"{RUST.name}.log";prior=log.read_text(errors="replace").count("panicked")
+        try:out=call(bases[0],p,headers=AUTH)
+        except (RemoteDisconnected,ConnectionResetError):
+            assert log.read_text(errors="replace").count("panicked")>prior
+        else:assert out==fail,out
+        assert call(bases[0],"/health")==json_response(200,HEALTH)
+    def paired_valid(id):
+        before=snapshot();a,b=compare(ports,path(id),AUTH)
+        assert a==b and a.status==200 and set(a.body)=={"id","platform","account_name","state","message","browser_url","created_at","finished_at"}
+        assert SECRET_SENTINEL not in str(a.body) and SECRET_SENTINEL not in str(b.body)
+        assert_no_change(before);remove(id)
+    def paired_bad(id,expected,original_bad=True):
+        before=snapshot();p=path(id)
+        if original_bad:rust_invalid(p)
+        else:assert call(bases[0],p,headers=AUTH).status==200
+        assert call(bases[1],p,headers=AUTH)==expected
+        assert call(bases[1],p,"HEAD",AUTH).status==expected.status
+        assert call(bases[1],p).status==401
+        assert_no_change(before);remove(id)
+    # Null/scalar/array JSONB and DTO state fallback are valid serde Values.
+    for rq,rs in ((js(req),"NULL"),("'null'::jsonb","'null'::jsonb"),("'true'::jsonb","'false'::jsonb"),
+                  ("'[]'::jsonb","'[1,2]'::jsonb"),(js({"platform":{"nested":"fixture"},"account_name":1,"browser_url":False}),js({"state":1,"message":{"nested":[1,2]}})),
+                  (js({"ignored":[-(2**63),2**64-1],"account_name":"escaped \" brace ]"}),js(res))):
+        paired_valid(add(rq,rs))
+    for created,finished in (("0001-01-01 00:00:00+00","9999-12-31 23:59:59.123456+00"),
+                             ("9999-12-31 23:59:59.123+00","0001-01-01 00:00:00+00")):
+        paired_valid(add(created=created,finished=finished))
+    # Outer object + N arrays: 127 containers valid, 128 invalid.
+    for field in (0,1):
+        for n in (126,127):
+            payload=f"jsonb_build_object('ignored',(repeat('[',{n})||'0'||repeat(']',{n}))::jsonb)"
+            vals=[None,None];vals[field]=payload
+            id=add(*vals)
+            if n==126:paired_valid(id)
+            else:paired_bad(id,fail)
+        for numeric in ("1e309","-2e308"):
+            vals=[None,None];vals[field]=f"jsonb_build_object('ignored','{numeric}'::jsonb)"
+            paired_bad(add(*vals),fail)
+        for numeric in ("1.5","18446744073709551616","-9223372036854775809"):
+            vals=[None,None];vals[field]=f"jsonb_build_object('ignored','{numeric}'::jsonb)"
+            paired_bad(add(*vals),hold,False)
+        for length in (262142,262143):
+            vals=[None,None];vals[field]=f"to_jsonb(repeat('x',{length}))"
+            id=add(*vals)
+            column=("request_json","result_json")[field]
+            assert f.sql(f"SELECT octet_length({column}::text) FROM operation_inbox WHERE id='{id}'")==str(length+2)
+            if length==262142:paired_valid(id)
+            else:paired_bad(id,hold,False)
+    for stamp in ("infinity","-infinity","294000-01-01 00:00:00+00"):
+        paired_bad(add(created=stamp),fail)
+        paired_bad(add(finished=stamp),fail)
+    for stamp in ("10000-01-01 00:00:00+00","0001-01-01 00:00:00+00 BC"):
+        paired_bad(add(created=stamp),hold,False)
+        paired_bad(add(finished=stamp),hold,False)
+    # Invalid data in the other bounded root or timestamp dominates a hold.
+    paired_bad(add("jsonb_build_object('ignored',1.5)","jsonb_build_object('ignored','1e309'::jsonb)"),fail)
+    paired_bad(add("jsonb_build_object('ignored',repeat('x',262145))","jsonb_build_object('ignored','1e309'::jsonb)"),fail)
+    paired_bad(add("jsonb_build_object('ignored',1.5)",finished="infinity"),fail)
+    # Filter before qualification, even if a foreign row has invalid values.
+    id=add("jsonb_build_object('ignored','1e309'::jsonb)",engine="rust-sau-check",created="infinity");before=snapshot()
+    a,b=compare(ports,path(id),AUTH);assert a==b==json_response(404,{"detail":"resource not found: login session not found"})
+    assert_no_change(before);remove(id)
+    assert snapshot()==old
+    print("PASS login GET same-snapshot full JSONB/Chrono guard, private fields remain in DB, safe errors and qualified DTO parity",flush=True)
+
 def main():
     try:
         db=f.initialize()
@@ -280,6 +362,7 @@ def main():
                     assert status!=200,(p,status)
                 assert snapshot()==before
                 print("PASS native read-only login session DTO, filter, UUID, HMAC, no mutation",flush=True)
+                session_qualification(root,bases,ports)
                 # Other routes remain unavailable in C. DO NOT call Rust mutators.
                 for method,path in (("POST","/accounts/douyin"),("POST",f"/accounts/{ids[0]}/check"),
                                     ("DELETE",f"/accounts/{ids[0]}"),("POST","/login-sessions/douyin"),
@@ -328,7 +411,7 @@ def main():
                         jobs=[pool.submit(request,ports[1],"/accounts",AUTH),pool.submit(request,ports[1],path,AUTH)]
                         deadline=time.monotonic()+2;count=None
                         while time.monotonic()<deadline:
-                            count=f.sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query LIKE 'WITH selected AS MATERIALIZED (SELECT id,platform,name,is_active,check_state,last_checked_at,last_check_message,rotated_at,%' OR query LIKE 'SELECT jsonb_build_object(%')")
+                            count=f.sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query LIKE 'WITH selected AS MATERIALIZED (SELECT id,platform,name,is_active,check_state,last_checked_at,last_check_message,rotated_at,%' OR query LIKE 'WITH RECURSIVE selected AS MATERIALIZED (SELECT id,request_json,result_json,created_at,completed_at %')")
                             if count=="2":break
                             time.sleep(.02)
                         assert count=="2" and not any(j.done() for j in jobs)

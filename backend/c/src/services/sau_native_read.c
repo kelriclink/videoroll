@@ -73,6 +73,40 @@ static const char session_query[]=
         "'created_at'," TS("created_at") ",'finished_at'," TS("completed_at") ")::text "
         "FROM operation_inbox WHERE id=$1::uuid AND runtime_engine='rust-sau-login'";
 
+/* GET must validate the entire stored serde_json Value, but unlike the
+ * mutation receipt helper it never transfers raw request/result JSONB into
+ * C. Traverse bounded values inside PostgreSQL; one snapshot supplies both
+ * severity and the original public DTO. 256 KiB per value is intentionally
+ * tighter than the lexical mutation guard because recursive SQL may
+ * materialize ancestors. A depth-128 container is terminal invalid. */
+static const char session_read_query[]=
+    "WITH RECURSIVE selected AS MATERIALIZED (SELECT id,request_json,result_json,created_at,completed_at "
+    "FROM operation_inbox WHERE id=$1::uuid AND runtime_engine='rust-sau-login'),"
+    "roots AS MATERIALIZED (SELECT v.node,octet_length(v.node::text) AS bytes FROM selected "
+    "CROSS JOIN LATERAL (VALUES(request_json),(result_json)) AS v(node) WHERE v.node IS NOT NULL),"
+    "walk(node,depth) AS (SELECT node,CASE WHEN jsonb_typeof(node) IN ('object','array') THEN 1 ELSE 0 END "
+    "FROM roots WHERE bytes<=262144 UNION ALL "
+    "SELECT c.node,w.depth+CASE WHEN jsonb_typeof(c.node) IN ('object','array') THEN 1 ELSE 0 END FROM walk w "
+    "CROSS JOIN LATERAL ("
+    "SELECT value AS node FROM jsonb_each(CASE WHEN jsonb_typeof(w.node)='object' THEN w.node ELSE '{}'::jsonb END) "
+    "UNION ALL SELECT value AS node FROM jsonb_array_elements(CASE WHEN jsonb_typeof(w.node)='array' THEN w.node ELSE '[]'::jsonb END)"
+    ") c WHERE w.depth<128),"
+    "severity AS (SELECT GREATEST("
+    "COALESCE((SELECT max(CASE WHEN bytes>262144 THEN 1 ELSE 0 END) FROM roots),0),"
+    "COALESCE((SELECT max(CASE WHEN depth>=128 THEN 2 WHEN jsonb_typeof(node)='number' THEN "
+    "CASE WHEN abs(node::text::numeric)>=2e308::numeric THEN 2 "
+    "WHEN node::text !~ '^-?(0|[1-9][0-9]*)$' OR node::text='-0' "
+    "OR node::text::numeric NOT BETWEEN -9223372036854775808::numeric AND 18446744073709551615::numeric THEN 1 ELSE 0 END "
+    "ELSE 0 END) FROM walk),0),"
+    "CASE WHEN request_json IS NULL OR created_at IS NULL THEN 2 ELSE 0 END,"
+    ACCOUNT_TS_SEVERITY("created_at") "," ACCOUNT_TS_SEVERITY("completed_at") ") AS value FROM selected) "
+    "SELECT severity.value::text,CASE WHEN severity.value=0 THEN jsonb_build_object('id',id,'platform',request_json->'platform',"
+    "'account_name',request_json->'account_name','state',CASE WHEN "
+    "jsonb_typeof(result_json->'state')='string' THEN result_json->'state' ELSE to_jsonb('starting'::text) END,"
+    "'message',result_json->'message','browser_url',request_json->'browser_url',"
+    "'created_at'," TS("created_at") ",'finished_at'," TS("completed_at") ")::text END "
+    "FROM selected CROSS JOIN severity";
+
 unsigned int vr_sau_native_session(vr_db_pool *db,const char *id,const atomic_bool *cancelled,char **body){
     *body=NULL;
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;vr_error error;unsigned int status=500U;
@@ -80,13 +114,22 @@ unsigned int vr_sau_native_session(vr_db_pool *db,const char *id,const atomic_bo
        !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3s'",0,NULL,&r,&error))goto done;
     vr_db_result_free(r);r=NULL;
     if((cancelled&&atomic_load(cancelled))||
-       !vr_db_transaction_query(tx,session_query,1,(const char *const[]){id},&r,&error))goto done;
+       !vr_db_transaction_query(tx,session_read_query,1,(const char *const[]){id},&r,&error))goto done;
     if(vr_db_result_rows(r)==0U){
         *body=strdup("{\"detail\":\"resource not found: login session not found\"}");
         if(*body)status=404U;
         goto done;
     }
-    size_t length=0;const char *value=vr_db_result_value(r,0,0,&length);
+    if(vr_db_result_rows(r)!=1U)goto done;
+    const char *severity=vr_db_result_value(r,0,0,NULL);
+    if(!severity||(cancelled&&atomic_load(cancelled)))goto done;
+    if(!strcmp(severity,"1")){
+        *body=strdup("{\"detail\":\"service unavailable: login session JSONB or timestamp exceeds qualified conversion bounds\"}");
+        if(*body)status=503U;
+        goto done;
+    }
+    if(strcmp(severity,"0"))goto done;
+    size_t length=0;const char *value=vr_db_result_value(r,0,1,&length);
     if(!value||length>4U*1024U*1024U||(cancelled&&atomic_load(cancelled)))goto done;
     *body=strdup(value);if(*body)status=200U;
 done:
