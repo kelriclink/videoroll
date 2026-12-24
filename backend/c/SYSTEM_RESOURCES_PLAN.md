@@ -804,3 +804,68 @@ Original token cache TTL/key/failure/cancellation/drain remains in
 parallel with actual Rust source-derived TTL decision regression.
 No actual host metric content, model/platform, production change, or
 new route registration; GET /system/resources remains not_started.
+
+### Actual effective resource settings loader (read-only, no live route)
+
+Original source `rust/src/settings.rs::effective` selects raw
+`value_json` for a single key, missing row becomes {}. Resource
+`sample` indexes the entire decoded serde_json Value, and only
+literal boolean true at use_intel_gpu enables its optional device
+key; a failure in the ignored parts of the stored Value is still
+a failure **before** considering the fresh 3s cache. Existing C
+`subtitle_auto_profile_read` normalizes public defaults and is
+not equivalent. New `system_resource_settings.c` calls the fixed
+key in a single read-only PostgreSQL snapshot. It does not return
+the raw profile, and does not use the normalizing API.
+
+The SQL materialized bounded row + recursive JSONB walk validates
+the entire stored Value before selecting its bool. Require UTF8
+server/client encodings, canonical JSONB text <=1MiB, <=32768
+visited value nodes and <=127 nested containers, matching the
+serde default container limit. Numeric jsonb text must be
+canonical finite decimal without exponent and <=128 chars:
+all such numbers are within the finite normal magnitude range
+of serde's float/integer decode; conservatively hold larger
+or ambiguous numerics even if Rust could accept. PostgreSQL
+JSONB validates JSON/UTF8 strings/keys and canonicalizes duplicate
+keys. Recursive expansion stops at depth128; input byte/node/depth
+guards hold oversized values, and exactly two boolean result
+columns (valid/enabled) leave the DB. No raw secret/data key or
+ignored value transferred to C. Byte cap is on the canonical
+text when materialized in PostgreSQL, not a hard pre-decompression
+server-memory guarantee. Valid false and missing row produce {}.
+JSON true at root or string true is not enabled.
+
+Loader uses caller's absolute monotonic deadline <=10s and
+cancellation gates, read-only transaction, server statement and
+lock timeouts scoped via transaction-local set_config derived from
+remaining milliseconds, then commit or rollback; failures never
+yield a profile, no persistent session config. Existing synchronous
+libpq acquire/BEGIN/query/COMMIT/ROLLBACK cannot promise a hard
+client-side I/O deadline or cancel in-flight network I/O; server
+timeout and post-operation gates are explicit, no live route
+claim. Caller must run off-loop; caller cancellation after job
+returned uses existing cache cancel API. Actual
+`vr_resource_local_sampler_submit_db` invokes the loader through
+the existing profile-before-cache adapter every request, deducts
+profile work from admission budget, and holds stale/fresh cache
+on read/guard error (no new job and no stale reply).
+
+Private disposable PG fixture requires the harness-minted loopback
+DSN with randomized password/ephemeral port, exact expected URL and
+orchestrator network namespace (not a fresh network namespace), rejects
+all PG* libpq environment overrides before connect, and verifies the
+random synthetic marker before writes. The harness scrubs PG* and
+tests refusal without gate and with a PGHOSTADDR override.
+Private disposable PG fixture tests original source serde Value
+decode/key projection on synthetic stored JSONB text (never real
+settings); exact missing/null/nonobject/string/bool/true/duplicate/
+Unicode/ignored overflow/depth boundary, deliberate finite/byte/node
+cap holds. Only minimal bool is returned by actual C loader; rows
+unchanged. Separate actual DB-to-cache admission test injects a
+synthetic local JSON fragment, does not sample host metrics:
+fresh hit still reads profile, true key refresh, ignored overflow
+failure despite fresh cache, held table lock timeout and rollback
+with transaction-local settings restored, cancellation, cached
+same key after recovery. No true host/GPU/DB production access,
+no route registration, no full ResourceSample claimed.
