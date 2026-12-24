@@ -345,6 +345,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
         tests/rag_context_driver.c src/services/rag_context_fixture.c)
     target_link_libraries(vr_rag_context_driver PRIVATE vr_services vr_crypto)
     target_compile_options(vr_rag_context_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Dormant fictional ASR geometry and equality diagnostics only.
+    add_executable(vr_asr_geometry_fixture EXCLUDE_FROM_ALL
+        tests/asr_geometry_fixture.c src/services/asr_geometry_fixture.c)
+    target_include_directories(vr_asr_geometry_fixture PRIVATE include)
+    target_link_libraries(vr_asr_geometry_fixture PRIVATE vr_yyjson m)
+    target_compile_options(vr_asr_geometry_fixture PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     # Dormant typed fictional marker counters; no real text or telemetry linkage.
     add_executable(vr_trace_counter_fixture EXCLUDE_FROM_ALL
         tests/trace_counter_fixture.c src/services/trace_counter_fixture.c)
