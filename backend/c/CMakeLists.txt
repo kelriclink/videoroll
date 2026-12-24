@@ -147,6 +147,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_auto_profile.c
         src/services/subtitle_asr_settings.c
         src/services/subtitle_asr_test.c
+        src/services/subtitle_model_proxy_test.c
         src/services/subtitle_intel_hardware.c
         src/services/subtitle_queue.c
         src/services/subtitle_embedding_runtime.c
@@ -495,6 +496,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_remote_youtube_request_shape_test tests/remote_youtube_request_shape.c)
     target_link_libraries(vr_remote_youtube_request_shape_test PRIVATE vr_services)
     target_compile_options(vr_remote_youtube_request_shape_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    add_executable(vr_subtitle_model_proxy_typed_test tests/subtitle_model_proxy_typed.c)
+    target_link_libraries(vr_subtitle_model_proxy_typed_test PRIVATE vr_services)
+    target_compile_options(vr_subtitle_model_proxy_typed_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     add_executable(vr_download_progress_test tests/download_progress.c)
     target_link_libraries(vr_download_progress_test PRIVATE vr_services)
     target_compile_options(vr_download_progress_test PRIVATE

@@ -193,7 +193,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"subtitle_service", "POST", "/subtitle/knowledge/rebuild-embeddings", "rebuild_knowledge_embeddings_view", "KnowledgeEmbeddingRebuildResponse", "not_started", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/models", "list_whisper_models", "list[WhisperModelInfo]", "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/models/download", "download_whisper_model", "WhisperModelInfo", "not_started", "inventory_only", true},
-    {"subtitle_service", "POST", "/subtitle/models/proxy/test", "test_model_download_proxy", "ModelDownloadProxyTestResponse", "not_started", "inventory_only", true},
+    {"subtitle_service", "POST", "/subtitle/models/proxy/test", "test_model_download_proxy", "ModelDownloadProxyTestResponse", "partial", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/models/upload", "upload_whisper_model", "WhisperModelInfo", "not_started", "inventory_only", true},
     {"subtitle_service", "DELETE", "/subtitle/models/{name}", "delete_whisper_model", NULL, "not_started", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/settings", "get_subtitle_settings_view", "WhisperSettingsRead", "implemented", "inventory_only", true},
