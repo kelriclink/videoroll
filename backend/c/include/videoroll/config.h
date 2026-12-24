@@ -54,10 +54,14 @@ typedef struct {
     bool source_scanner_enabled;
     bool remote_renderer_enabled;
     bool compat_writes_allowed;
+    /* Optional exclusive filesystem listener; role TCP bind must be absent. */
+    const char *http_socket_path;
 } vr_config;
 
 /* Environment strings are borrowed and must not be changed after load. */
 bool vr_config_load(vr_config *config, vr_error *error);
+/* Lexical path validation only; actual owner/permissions checked at HTTP startup. */
+bool vr_config_socket_path_valid(const char *path);
 /* Standalone egress role has no orchestrator DB/storage/token dependency. */
 bool vr_config_load_egress(vr_config *config, vr_error *error);
 /* Standalone read-only social publisher. No browser/check/login/publish. */

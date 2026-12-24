@@ -80,11 +80,14 @@ static int config_check(void) {
         (void)fprintf(stderr, "configuration error: %s\n", error.message);
         return 2;
     }
-    (void)printf("configuration valid: bind=%s:%u workers=%u secure_cookies=%s\n",
-                 config.bind_host,
-                 (unsigned int)config.bind_port,
-                 (unsigned int)config.worker_count,
-                 config.secure_cookies ? "true" : "false");
+    if(config.http_socket_path)
+        (void)printf("configuration valid: exclusive filesystem socket=%s workers=%u secure_cookies=%s\n",
+                     config.http_socket_path,(unsigned int)config.worker_count,
+                     config.secure_cookies ? "true" : "false");
+    else
+        (void)printf("configuration valid: bind=%s:%u workers=%u secure_cookies=%s\n",
+                     config.bind_host,(unsigned int)config.bind_port,(unsigned int)config.worker_count,
+                     config.secure_cookies ? "true" : "false");
     return 0;
 }
 

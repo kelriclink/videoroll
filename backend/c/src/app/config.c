@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/un.h>
 
 static const char *env_nonempty(const char *name) {
     const char *value = getenv(name);
@@ -122,6 +123,42 @@ static bool parse_bind(const char *text, char *host, size_t host_capacity, uint1
     return parse_port(port_text, port);
 }
 
+bool vr_config_socket_path_valid(const char *path) {
+    if(!path || path[0]!='/' || path[1]=='\0')return false;
+    const size_t n=strlen(path);
+    if(n>=sizeof(((struct sockaddr_un *)0)->sun_path) ||
+       n<7U || strcmp(path+n-5U,".sock"))return false;
+    /* No abstract socket, traversal, alternate separators, empty segments,
+     * controls, relative paths or non-ASCII names. At least one directory
+     * segment separates the leaf from the root. */
+    bool have_dir=false;
+    const char *segment=path+1;
+    for(const char *c=segment;;++c){
+        const unsigned char ch=(unsigned char)*c;
+        if(ch=='/'||ch=='\0'){
+            const size_t len=(size_t)(c-segment);
+            if(!len||(len==1U&&segment[0]=='.')||
+               (len==2U&&segment[0]=='.'&&segment[1]=='.'))return false;
+            if(!ch)return have_dir&&len>5U;
+            have_dir=true;segment=c+1;
+        }else if(!((ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||
+                   (ch>='0'&&ch<='9')||ch=='_'||ch=='-'||ch=='.'))return false;
+    }
+}
+
+static bool select_http_socket(vr_config *config,const char *explicit_bind,
+                               vr_error *error) {
+    const char *path=getenv("VIDEOROLL_V2_HTTP_SOCKET");
+    if(!path)return true;
+    if(explicit_bind || !vr_config_socket_path_valid(path)){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
+            "VIDEOROLL_V2_HTTP_SOCKET requires an absolute safe filesystem .sock path and no explicit role TCP bind");
+        return false;
+    }
+    config->http_socket_path=path;
+    return true;
+}
+
 bool vr_config_load_egress(vr_config *config, vr_error *error) {
     if (config == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "config output must not be NULL");
@@ -131,6 +168,8 @@ bool vr_config_load_egress(vr_config *config, vr_error *error) {
     config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");
     if (!vr_config_validate_internal_service(config, error)) return false;
     const char *bind = getenv("VIDEOROLL_V2_EGRESS_BIND");
+    if(!select_http_socket(config,bind,error))return false;
+    if(config->http_socket_path){vr_error_clear(error);return true;}
     if (bind == NULL) bind = "127.0.0.1:8020";
     if (!parse_bind(bind, config->bind_host, sizeof(config->bind_host), &config->bind_port)) {
         vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
@@ -171,6 +210,8 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
         return false;
     }
     const char *bind=getenv("VIDEOROLL_V2_SAU_BIND");
+    if(!select_http_socket(config,bind,error))return false;
+    if(config->http_socket_path){vr_error_clear(error);return true;}
     if(!bind)bind="127.0.0.1:18087";
     if(!parse_bind(bind,config->bind_host,sizeof(config->bind_host),&config->bind_port)){
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"VIDEOROLL_V2_SAU_BIND must be an IPv4 or bracketed IPv6 socket address");
@@ -243,13 +284,16 @@ bool vr_config_load(vr_config *config, vr_error *error) {
     }
 
     bind = getenv("VIDEOROLL_V2_BIND");
-    if (bind == NULL) {
-        bind = "127.0.0.1:18080";
-    }
-    if (!parse_bind(bind, config->bind_host, sizeof(config->bind_host), &config->bind_port)) {
-        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
-                     "VIDEOROLL_V2_BIND must be an IPv4 or bracketed IPv6 socket address");
-        return false;
+    if(!select_http_socket(config,bind,error))return false;
+    if(!config->http_socket_path){
+        if (bind == NULL) {
+            bind = "127.0.0.1:18080";
+        }
+        if (!parse_bind(bind, config->bind_host, sizeof(config->bind_host), &config->bind_port)) {
+            vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                         "VIDEOROLL_V2_BIND must be an IPv4 or bracketed IPv6 socket address");
+            return false;
+        }
     }
 
     config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");

@@ -82,6 +82,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/file.h>
+#include <sys/xattr.h>
 #include <errno.h>
 #include <unistd.h>
 #include <unicode/utf8.h>
@@ -6574,6 +6580,119 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     }
 }
 
+/* Opt-in filesystem listener. The role owner and root are trusted; the
+ * gate group gets connect/search, never directory write. No client can
+ * substitute a path component through a symlink or writable ancestor. */
+static bool uds_ancestor_ok(const struct stat *st) {
+    return S_ISDIR(st->st_mode) &&
+        (st->st_uid==0U || st->st_uid==geteuid()) &&
+        (st->st_mode&0022U)==0U;
+}
+static bool uds_no_acl_fd(int fd,const char *name) {
+    return fgetxattr(fd,name,NULL,0)<0&&(errno==ENODATA||errno==EOPNOTSUPP);
+}
+static bool uds_no_acl_path(const char *path) {
+    return lgetxattr(path,"system.posix_acl_access",NULL,0)<0&&
+        (errno==ENODATA||errno==EOPNOTSUPP);
+}
+static bool uds_empty_directory(int fd) {
+    /* Use an independent directory open; a dup shares readdir offset
+     * and could leave a later emptiness check accidentally at EOF. */
+    int copy=openat(fd,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if(copy<0)return false;
+    DIR *dir=fdopendir(copy);
+    if(!dir){(void)close(copy);return false;}
+    bool empty=true;struct dirent *entry;
+    errno=0;
+    while((entry=readdir(dir))!=NULL){
+        if(strcmp(entry->d_name,".")&&strcmp(entry->d_name,"..")){empty=false;break;}
+    }
+    if(errno)empty=false;
+    if(closedir(dir)!=0)empty=false;
+    return empty;
+}
+static int uds_open_parent(const char *path,vr_error *error) {
+    if(!vr_config_socket_path_valid(path)||geteuid()==0U||getegid()==0U)goto invalid;
+    char copy[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    memcpy(copy,path,strlen(path)+1U);
+    int fd=open("/",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0)goto invalid;
+    struct stat st;
+    if(fstat(fd,&st)!=0||!uds_ancestor_ok(&st))goto close_invalid;
+    char *segment=copy+1,*slash=NULL;
+    while((slash=strchr(segment,'/'))!=NULL){
+        *slash='\0';
+        int next=openat(fd,segment,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+        if(next<0)goto close_invalid;
+        (void)close(fd);fd=next;
+        if(fstat(fd,&st)!=0||!uds_ancestor_ok(&st))goto close_invalid;
+        segment=slash+1;
+    }
+    if(st.st_uid!=geteuid()||st.st_gid!=getegid()||
+       (st.st_mode&07777U)!=0750U||
+       !uds_no_acl_fd(fd,"system.posix_acl_access")||
+       !uds_no_acl_fd(fd,"system.posix_acl_default")||
+       flock(fd,LOCK_EX|LOCK_NB)!=0)goto close_invalid;
+    /* Hold the dedicated directory lock for this listener's lifetime so
+     * cooperating starts cannot race LWS's socket creation/unlink. Fail
+     * closed even for a stale socket or dangling symlink. */
+    if(fstatat(fd,segment,&st,AT_SYMLINK_NOFOLLOW)==0||errno!=ENOENT||
+       !uds_empty_directory(fd))goto close_invalid;
+    return fd;
+close_invalid:
+    (void)close(fd);
+invalid:
+    vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
+        "exclusive HTTP socket requires nonroot role identity, trusted real ancestors, exclusive empty ACL-free owner/group 0750 parent and absent socket path");
+    return -1;
+}
+static bool uds_parent_mode(int fd,mode_t mode) {
+    struct stat st;
+    return fchmod(fd,mode)==0&&fstat(fd,&st)==0&&S_ISDIR(st.st_mode)&&
+        st.st_uid==geteuid()&&st.st_gid==getegid()&&(st.st_mode&07777U)==mode&&
+        uds_no_acl_fd(fd,"system.posix_acl_access")&&uds_no_acl_fd(fd,"system.posix_acl_default");
+}
+static void uds_restore_empty(int fd) {
+    /* After a failed startup, restore shared traversal only when no
+     * residual entry exists. Otherwise leave private for administrator
+     * inspection; a stale path or interrupted startup is not repaired. */
+    if(uds_empty_directory(fd)&&uds_parent_mode(fd,0750))return;
+    (void)uds_parent_mode(fd,0700);
+}
+static bool uds_owned_socket(const struct stat *st) {
+    return S_ISSOCK(st->st_mode)&&st->st_uid==geteuid()&&st->st_gid==getegid();
+}
+static bool same_inode(const struct stat *a,const struct stat *b) {
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino;
+}
+static bool uds_publish(int fd,const char *path,struct stat *owned,vr_error *error) {
+    const char *leaf=strrchr(path,'/')+1;
+    struct stat first,absolute,last;
+    /* LWS 4.3.5 unconditionally chmods a bound UDS to 0660 inside
+     * context creation. Parent is hidden at 0700 while we verify the
+     * socket; the gate cannot traverse it yet. */
+    if(fstatat(fd,leaf,&first,AT_SYMLINK_NOFOLLOW)!=0||!uds_owned_socket(&first)||
+       ((first.st_mode&07777U)!=0700U&&(first.st_mode&07777U)!=0600U&&
+        (first.st_mode&07777U)!=0660U)||
+       lstat(path,&absolute)!=0||!same_inode(&first,&absolute)||!uds_no_acl_path(path)||
+       fchmodat(fd,leaf,0660,AT_SYMLINK_NOFOLLOW)!=0||
+       fstatat(fd,leaf,&last,AT_SYMLINK_NOFOLLOW)!=0||!uds_owned_socket(&last)||
+       !same_inode(&first,&last)||(last.st_mode&07777U)!=0660U||
+       lstat(path,&absolute)!=0||!same_inode(&last,&absolute)||!uds_no_acl_path(path)){
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to verify and publish exclusive HTTP filesystem socket");
+        return false;
+    }
+    *owned=last;return true;
+}
+static void uds_cleanup(int fd,const char *path,const struct stat *owned) {
+    const char *leaf=strrchr(path,'/')+1;
+    struct stat current;
+    /* LWS may remove the socket at destruction. If it did not, remove
+     * only the exact verified inode in the still-open trusted parent. */
+    if(fstatat(fd,leaf,&current,AT_SYMLINK_NOFOLLOW)==0&&uds_owned_socket(&current)&&
+       same_inode(&current,owned))(void)unlinkat(fd,leaf,0);
+}
+
 int vr_http_server_run(const vr_config *config, vr_db_pool *database,
                        const char *service_role, vr_error *error) {
     static const struct lws_protocols protocols[] = {
@@ -6588,6 +6707,8 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     vr_http_queue_state queue_state;
     char service_token[68];
     int service_result = 0;
+    int uds_parent=-1;
+    struct stat uds_socket;
 
     if (config == NULL || service_role == NULL ||
         (database == NULL && strcmp(service_role,"egress_gateway") != 0)) {
@@ -6622,7 +6743,24 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     info.uid = (uid_t)-1;
     info.gid = (gid_t)-1;
     info.options = LWS_SERVER_OPTION_VALIDATE_UTF8;
+    if(config->http_socket_path){
+        if(config->bind_port!=0U||config->bind_host[0]!='\0'){
+            vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"exclusive HTTP filesystem socket cannot also bind TCP");
+            return -1;
+        }
+#ifdef LWS_WITH_UNIX_SOCK
+        info.options|=LWS_SERVER_OPTION_UNIX_SOCK;
+        info.iface=config->http_socket_path;
+        info.port=0;
+#else
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"libwebsockets filesystem socket support is unavailable");
+        return -1;
+#endif
+    }
 
+    /* A stop delivered during listener creation must not be lost by
+     * resetting the flag after bind/publication. */
+    vr_stop_requested=0;
     memset(&action, 0, sizeof(action));
     action.sa_handler = request_stop;
     sigemptyset(&action.sa_mask);
@@ -6635,14 +6773,63 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         return -1;
     }
     lws_set_log_level(LLL_ERR | LLL_WARN, NULL);
+    if(config->http_socket_path){
+        uds_parent=uds_open_parent(config->http_socket_path,error);
+        if(uds_parent<0){
+            (void)pthread_mutex_destroy(&queue_state.db_lane);
+            return -1;
+        }
+        if(!uds_parent_mode(uds_parent,0700)){
+            uds_restore_empty(uds_parent);
+            (void)close(uds_parent);
+            vr_error_set(error,VR_ERROR_INTERNAL,"unable to hide exclusive HTTP socket parent");
+            (void)pthread_mutex_destroy(&queue_state.db_lane);
+            return -1;
+        }
+    }
+    /* Role startup is single-threaded before the HTTP event loop and
+     * deferred jobs. Restore its original umask immediately after bind,
+     * even on failure. Never retry with a TCP listener. */
+    mode_t saved_umask=0;
+    if(uds_parent>=0)saved_umask=umask(0077);
     context = lws_create_context(&info);
+    if(uds_parent>=0)(void)umask(saved_umask);
     if (context == NULL) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to create libwebsockets context");
+        if(uds_parent>=0){
+            uds_restore_empty(uds_parent);
+            (void)close(uds_parent);
+        }
         (void)pthread_mutex_destroy(&queue_state.db_lane);
         return -1;
     }
+    if(uds_parent>=0){
+        if(vr_stop_requested){
+            lws_context_destroy(context);
+            uds_restore_empty(uds_parent);
+            (void)close(uds_parent);
+            (void)pthread_mutex_destroy(&queue_state.db_lane);
+            return 0;
+        }
+        if(!uds_publish(uds_parent,config->http_socket_path,&uds_socket,error)){
+            lws_context_destroy(context);
+            uds_restore_empty(uds_parent);
+            (void)close(uds_parent);
+            (void)pthread_mutex_destroy(&queue_state.db_lane);
+            return -1;
+        }
+        if(!uds_parent_mode(uds_parent,0750)){
+            (void)uds_parent_mode(uds_parent,0700);
+            lws_context_destroy(context);
+            uds_cleanup(uds_parent,config->http_socket_path,&uds_socket);
+            uds_restore_empty(uds_parent);
+            (void)close(uds_parent);
+            vr_error_set(error,VR_ERROR_INTERNAL,"unable to publish exclusive HTTP socket parent");
+            (void)pthread_mutex_destroy(&queue_state.db_lane);
+            return -1;
+        }
+    }
 
-    vr_stop_requested = 0;
     while (!vr_stop_requested) {
         service_result = lws_service(context, 250);
         if (service_result < 0) {
@@ -6653,6 +6840,15 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     atomic_store(&bili_state.stopping,true);
     atomic_store(&queue_state.stopping,true);
     lws_context_destroy(context);
+    if(uds_parent>=0){
+        uds_cleanup(uds_parent,config->http_socket_path,&uds_socket);
+        if(!uds_empty_directory(uds_parent)){
+            (void)uds_parent_mode(uds_parent,0700);
+            vr_error_set(error,VR_ERROR_INTERNAL,"exclusive HTTP socket directory not empty after shutdown");
+            service_result=-1;
+        }
+        (void)close(uds_parent);
+    }
     /* Context destruction cancels every deferred job. Keep DB and stack alive until all drain. */
     while (atomic_load(&http_context.workdir_inflight) != 0U ||
            atomic_load(&bili_state.inflight) != 0U ||

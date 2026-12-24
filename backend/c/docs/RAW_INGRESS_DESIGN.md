@@ -326,3 +326,147 @@ It does NOT give a security boundary if gate and backend share the
 same broad videoroll uid/group, or if worker is granted backend group.
 Future real gate must enforce raw route and original auth before
 forwarding; socat proof is intentionally no such gate.
+
+## Actual C exclusive filesystem listener candidate (cb148b8b base)
+
+Source reviewed before changing listener setup: `src/app/config.c` generic,
+egress and SAU configuration loaders, `src/main.c::run_role`, `src/http/server.c::vr_http_server_run`,
+installed LWS 4.3.5 public `LWS_SERVER_OPTION_UNIX_SOCK` / iface and
+existing isolated `raw_ingress_uds_probe`. Tracked Rust role and Nginx
+configuration read: no live config or credentials. The shared actual C
+listener now has an explicit opt-in `VIDEOROLL_V2_HTTP_SOCKET`. The
+selected role TCP bind environment variable must be entirely absent
+(even an empty explicit value conflicts). Default TCP behavior unchanged.
+The generic app, standalone Bilibili/subtitle/YouTube, egress and SAU
+roles retain exact existing auth and handlers; no new route, mutation,
+network or secret access. Worker CLI has no listener. The existing
+config-check reports lexical socket selection only, not runtime ACL proof.
+
+The candidate accepts only an absolute ASCII filesystem .sock path with
+nonempty ordinary segments, no dot/dot-dot/repeated slash, abstract name,
+control, backslash, or length >= platform sockaddr_un.sun_path. Backend
+startup must run nonroot uid/gid, walk every directory component using
+openat O_DIRECTORY|O_NOFOLLOW; each ancestor root- or backend-owned and
+not group/other writable. Dedicated immediate parent must be backend
+effective uid/gid, exactly0750, empty, no access/default POSIX ACL, and exclusive
+nonblocking directory flock held through listener lifetime. Reject any
+pre-existing leaf including stale socket, file and dangling symlink, never
+intentionally unlink arbitrary pre-existing entries. Dedicated parent lock
+serializes cooperating C starts even with different leaf names. Use local
+POSIX filesystem (/run preferred) and trusted mount topology; root, role
+owner, same UID or mount-capable actor is outside this boundary. No claim
+against privileged or noncooperating same-owner path replacement.
+
+The installed library option sets iface to the filesystem path and port0
+with UNIX_SOCK, no simultaneous/alternate TCP listener and no fallback.
+Trace of the real LWS 4.3.5 listener showed it unlinks the absent path
+twice before bind and chmods the new socket to0660 internally, regardless
+of restrictive process umask. Therefore hold directory FD/flock, require
+the empty dedicated parent and hide it at0700 before library creation.
+Create under umask0077 and restore the original process umask immediately
+(before event loop/deferred jobs). Verify actual socket owned by backend
+uid/gid, initial mode0600/0700/0660, absolute and held-directory inode
+identity, no ACL, then chmod0660 without following symlink and reverify
+inode/owner/mode/ACL. Only then publish parent0750. The gate group cannot
+traverse the hidden directory, replace the protected socket, or connect
+without dedicated backend role group membership. If verification fails,
+destroy context and refuse startup; restore shared parent traversal only
+if the held parent is proven empty. Otherwise keep0700 for operator
+inspection; never retry TCP. On shutdown installed LWS automatically
+unlinks its path; if it leaves a residual leaf, remove only exact verified
+owned socket inode in held parent; if directory is not empty hide and
+fail. Library's own unlink is protected by trusted owner/root and held
+directory lock, not proof against malicious same-owner/root changes. A
+crash can leave stale path, and interrupted startup can leave parent0700;
+administrator must inspect the exact stopped role, then clean/recreate
+its dedicated parent. No automatic stale removal or untrusted directory
+permission widening. Dedicated role UID/GID and distinct gate supplemental
+group must be arranged externally, excluding worker and other local
+identities. No users/groups/systemd/Caddy/production changes in this batch.
+
+Fixture `tests/http_uds_actual.py` runs actual C egress (no DB, no
+transport since /fetch still501) with a generated /run directory and
+numeric dropped child identity in private empty net namespace. Tests
+startup refusal, access/default ACL, ownership/permissions, concurrent
+startup gate/worker probes, gate-only Unix-socket reachability, no TCP listener, second-start/stale refusal, auth and
+graceful/crash cleanup. Direct encoded /health alias remains accepted;
+UDS by itself is explicitly **not raw ingress correction**. Other actual
+HTTP roles share the implementation; need their own isolated DB-backed
+acceptance, Caddy raw guard and deployment review. The existing
+trusted-proxy/source-IP logic uses a TCP peer address, so UDS health
+does not establish worker local-enroll/proxy-source-IP semantics. Do not
+blindly trust forwarded data or claim that these are qualified.
+
+### Remaining ingress topology / reusable config contract
+
+* The tracked `deploy/rust-native/run-role.sh` binds API18080, Bilibili18082,
+  subtitle18083, YouTube18084, egress18086, SAU18087, worker has no listener.
+  Existing dependent worker readiness checks explicitly target these
+  TCP ports; retain compatibility only by placing per-role raw gates on
+  those old loopback addresses before pointing clients at the C sockets,
+  with distinct role listeners. Do not give workers backend socket groups.
+* Public raw gate must be **first ingress** before Nginx rewrites; make
+  Web upstream reachable only through gate-owned endpoint, or implement
+  equivalent pre-normalization admission there. Tracked Nginx maps
+  /api/*=>/api/v1/*, preserves /api/v1 and /render-workers/v1; separate
+  /api/render-workers/v1 original alias via native worker router. Do not
+  accidentally expose /api/v2, /api/v1/render-workers or private HMAC
+  and desktop routes. SPA, ffplayout and noVNC remain separate. Nginx
+  internal /internal/desktop-auth rewrites to fixed /desktop/authorize
+  with scoped grant and resource; never allow public access to that
+  control endpoint or trust client X-Original-URI/desktop grants.
+* Generate per-role method+raw literal pattern allow-list from explicit
+  audited concrete routes, not broad catchalls and never from decoded
+  path. Parse first literal '?' as separator once. Typed dynamic
+  parameters must have reviewed exact grammar; previous generic ASCII
+  plus percent-encoded UUID experimental guard is conservative and not
+  full device catchall/provider/Unicode legacy compatibility. Hold
+  unqualified routes explicitly. Do not reconstruct normalized target
+  and present it as original; downstream original auth still enforced.
+* All caller paths need raw-gate coverage (public browser/login/health,
+  both worker roots/enroll/claim/artifacts Range/output/progress/heartbeat,
+  HMAC services/egress/SAU, local worker and readiness paths, WebSocket
+  and task multipart cover/video). Actual Caddy H1 and H2C fixtures proof
+  is not TLS/H2/H3 proof. Use isolated TLS certificate+client, explicit
+  negotiated protocol checks, no fallback, no real DNS/ACME, and assert
+  raw alias no-write snapshots across transports and direct bypass
+  EACCES/absence. If any preceding proxy/CDN/Tunnel normalizes raw target
+  before gate, the proof is invalid and deployment still blocked.
+* Confirm actual path/role separation, upload/stream/Range, timeout,
+  disconnect, duplicated auth header, forwarded-header regeneration
+  and local-enroll/source-IP semantics before cutover. Privileged root
+  and compromised gate can bypass; user/gate group and socket parent
+  properties alone are not network or application authentication.
+
+Actual evidence on exact cb148b8b worktree: independent full Debug CMake
+-j1 job wc_job_YrXveBVzf7Sg-Tm6 exited0; inventory 217, 153 implemented,
+32 partial, 73 allow-list, 0 verified (base predates separate HMAC route
+change). First actual fixture wc_job_wgzcXR3qksYtOrSJ failed closed because
+LWS itself chmods0660 before return. Private strace confirmed initial
+unlink/bind/chmod; revised hidden-parent publish barrier then passed
+strict rebuild+actual noDB fixture wc_job_ndcfaK7m8wA8OR_- exit0. Concurrent
+startup gate observed hidden mode twice, reached socket only after
+publication; worker observed hidden twice and all 6513 attempted connects
+denied. No TCP listener in the exact child empty network namespace; both
+ACL fixtures tested, no group/users installed; regular file, nonempty
+parent, symlink, stale socket, concurrent same-directory second start
+and wrong mode/ownership rejected. Normal shutdown removes socket, kill
+leaves stale socket which is refused. Separate successful private strace
+showed flock -> fchmod(parent0700) -> umask077 -> library AF_UNIX bind and
+chmod0660 -> restored umask -> held/absolute inode+ACL verification ->
+fchmodat2(...,0660,AT_SYMLINK_NOFOLLOW) -> fchmod(parent0750) -> library
+unlink on SIGTERM -> absence observed. Actual /fetch unchanged401/403/501
+with synthetic HMAC, encoded /health alias still reaches200. This is
+exclusive bind capability evidence only, not raw-path admission, all-role
+network acceptance or production deployment.
+
+Additional fixture job wc_job_dJhpsD6DfPXXtryk exit0 included wrong parent
+GID and SAU config conflict/read-only refusal before DB access (API
+config-check default TCP unchanged). The final source also initializes
+stop flag before installing handler, so stop during bind isn't reset
+after publication; when seen while hidden, destroy and restore only
+empty parent. Exact final rebuild+noDB actual job wc_job_7m64Q-ob_TG86I-n
+exit0, gate hidden observation1 and connect after 248 attempts, worker
+6583 attempts all denied, all contract statistics unchanged. Crash after
+verified publication tested; interruption while hidden is a documented
+fail-closed recovery condition, not a separately injected fixture.
