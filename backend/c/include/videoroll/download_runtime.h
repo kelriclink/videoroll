@@ -88,6 +88,12 @@ bool vr_download_worker_fail(vr_db_pool *database, const vr_download_job_lease *
                              const char *message, vr_error *error);
 bool vr_download_worker_defer(vr_db_pool *database, const vr_download_job_lease *lease,
                               const char *infrastructure, vr_error *error);
+/* Typed syscall-origin failure only. Currently ENOSPC is the sole proven
+ * I/O deferral; other errors are rejected before any settlement. The caller
+ * must already have selected a local interruptible path, dropped all stage
+ * guards, and handled pause and out-of-scope precedence. */
+bool vr_download_worker_defer_io(vr_db_pool *database, const vr_download_job_lease *lease,
+                                 const vr_error *io_failure, vr_error *error);
 /* Migration-only bounded fallback for an unsupported ordinary path. Refund
  * the exact lease, delay 60s, preserve previous errors, no circuit breaker. */
 bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_lease *lease,

@@ -4,6 +4,7 @@
 #include "render_receipt.h"
 
 #include "videoroll/download_runtime.h"
+#include "videoroll/worker_policy.h"
 #include "videoroll/native_subtitle_lease.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
@@ -552,6 +553,27 @@ bool vr_download_worker_fail(vr_db_pool *database, const vr_download_job_lease *
 bool vr_download_worker_defer(vr_db_pool *database, const vr_download_job_lease *lease,
                               const char *infrastructure, vr_error *error) {
     return download_worker_settle(database,lease,false,false,infrastructure,error);
+}
+
+/* Adapter for the already qualified syscall errno path. Do not map
+ * VR_ERROR_UNAVAILABLE, text, HTTP status or downloader diagnostics to
+ * Rust Upstream predicates. Preserve the existing fenced SQL function. */
+bool vr_download_worker_defer_io(vr_db_pool *database, const vr_download_job_lease *lease,
+                                 const vr_error *io_failure, vr_error *error) {
+    if (!database || !lease || !error || !io_failure || !io_failure->system_errno) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid typed download I/O deferral");
+        return false;
+    }
+    const vr_worker_fault fault={
+        .kind=VR_WORKER_FAULT_IO,
+        .io_errno=io_failure->system_errno
+    };
+    const char *reason=vr_worker_infrastructure_reason(VR_WORKER_STAGE_DOWNLOAD,&fault);
+    if (!reason) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"download I/O failure is not deferrable");
+        return false;
+    }
+    return vr_download_worker_defer(database,lease,reason,error);
 }
 
 bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_lease *lease,

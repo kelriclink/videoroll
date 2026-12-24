@@ -36,3 +36,42 @@ semantics (e.g. HTTP 5030 matches HTTP 503).
 reqwest predicate mapping, HTTP, DB, worker-loop, timer, cancellation or
 production end-to-end test. No route status, schema, production runtime,
 provider, platform or external network changes.
+
+## Typed download I/O settlement adapter
+
+Follow-up qualification: original `executor::worker_loop_inner` defers
+known infrastructure only after dropping stage guards, after pause and
+before ordinary failure; `infrastructure_reason` uses actual
+`AppError::Io` OS errno. Original `scheduler::defer_claim` checks running
+lease/task/workflow/stage/generation and local ownership, clears native
+lease, refunds one attempt, delays 60s, writes original reason and event
+and records the queue failure. The C `download_worker_settle` implements
+the existing scoped SQL transaction with exact locked lease and canonical
+allow-listed reasons. No SQL is changed by this adapter.
+
+The C `ordinary_download` already checks `original.system_errno==ENOSPC`
+after releasing the file/transaction guards and after pause and its
+migration-only unsupported-scope branch. It now routes that exact
+branch through `vr_download_worker_defer_io`, which accepts only a
+`vr_error` carrying an actual syscall errno and uses the typed
+`vr_worker_infrastructure_reason` before calling the prior SQL
+settlement. `vr_error_set` clears errno; `vr_error_set_io` preserves the
+syscall-origin value. Unknown I/O remains ordinary failure/recovery
+according to the existing branch. No other call site is wired; in
+particular historical recovery and synchronous HTTP manual download
+remain unchanged. No flattened diagnostic/status is upgraded into
+transport evidence.
+
+`worker_defer_io_oracle.py` compiles the actual adapter extracted from
+worker_failure.c with real error.c and worker_policy.c, strict C17 flags
+and a fake settlement. 756 combinations of error kinds, six messages,
+absent/non-ENOSPC/ENOSPC errno and successful/failed SQL delegate
+results passed, plus five clear/null guards. The test also verifies the
+single call site and preserved pause/scope/ENOSPC order. This proves
+only adapter selection and result propagation, not DB behavior.
+Existing 22,680-case classifier oracle and strict syntax-only compile
+of both changed C translation units passed. Final integration should
+rerun `download_ordinary_io_differential.py` with disposable PG and
+synthetic local fault injection (covers ENOSPC mkdir/read, EACCES/EIO
+ordinary failure, and misleading downloader text). No production
+process, database, network, media source or route state was touched.

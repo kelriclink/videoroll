@@ -941,7 +941,7 @@ done:
         if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
         if (outside_scope) return vr_download_worker_scope_defer(database,&lease,outside_scope,error);
         if (original.system_errno==ENOSPC)
-            return vr_download_worker_defer(database,&lease,"disk space unavailable",error);
+            return vr_download_worker_defer_io(database,&lease,&original,error);
         if (original.system_errno) {
             char message[384];
             (void)snprintf(message,sizeof(message),"file error: %s (os error %d)",
