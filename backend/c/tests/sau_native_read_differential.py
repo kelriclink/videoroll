@@ -94,6 +94,84 @@ def snapshot():
     'operations',(SELECT jsonb_agg(to_jsonb(o) ORDER BY id) FROM operation_inbox o),
     'publishes',(SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM publish_jobs p))::text""")
 
+def timestamp_qualification(root,bases,ports):
+    """Only synthetic rows; one-statement filtered aggregate must not leak partial DTO."""
+    old=snapshot()
+    hold=json_response(503,{"detail":"service unavailable: account timestamp exceeds qualified conversion bounds"})
+    failure=json_response(500,{"detail":"internal server error"})
+    def add(platform,first=None,second=None):
+        id=str(uuid4())
+        def ts(v):return f.literal(v) if v is not None else "NULL"
+        f.sql(f"INSERT INTO accounts(id,platform,name,secrets_encrypted,last_checked_at,rotated_at) VALUES('{id}','{platform}','timestamp-{id}',{f.literal(SECRET_SENTINEL)},{ts(first)},{ts(second)})")
+        return id
+    def remove(id):f.sql(f"DELETE FROM accounts WHERE id='{id}'")
+    def rust_invalid(path):
+        log_path=root/f"{RUST.name}.log"
+        prior=log_path.read_text(errors="replace").count("panicked")
+        try:
+            out=call(bases[0],path,headers=AUTH)
+        except (RemoteDisconnected,ConnectionResetError):
+            # SQLx/Chrono may panic on infinity/out-of-range, closing only
+            # this HTTP connection. C deliberately emits safe 500 instead.
+            log=log_path.read_text(errors="replace")
+            assert log.count("panicked")>prior
+        else:assert out==failure,out
+        assert call(bases[0],"/health")==json_response(200,HEALTH)
+    # All valid including exact fractional precision, UTC boundary and null.
+    for first,second in ((None,None),("0001-01-01 00:00:00+00","9999-12-31 23:59:59.123456+00"),
+                         ("9999-12-31 23:59:59.123+00","0001-01-01 00:00:00+00")):
+        id=add("douyin",first,second);before=snapshot()
+        a,b=compare(ports,"/accounts?platform=douyin",AUTH)
+        assert a==b and a.status==200 and len([x for x in a.body if x["id"]==id])==1
+        assert snapshot()==before;remove(id)
+    # Invalid excluded rows never influence selected social platform aggregate.
+    excluded=add("bilibili","infinity","294000-01-01")
+    before=snapshot()
+    a,b=compare(ports,"/accounts",AUTH);assert a==b and a.status==200
+    assert snapshot()==before;remove(excluded)
+    for bad in ("infinity","-infinity","294000-01-01 00:00:00+00"):
+        for col in (0,1):
+            values=[None,None];values[col]=bad
+            id=add("douyin",*values);before=snapshot()
+            rust_invalid("/accounts");rust_invalid("/accounts?platform=douyin")
+            assert call(bases[1],"/accounts",headers=AUTH)==failure
+            assert call(bases[1],"/accounts?platform=douyin",headers=AUTH)==failure
+            assert call(bases[1],"/accounts?platform=douyin","HEAD",AUTH).status==500
+            a,b=compare(ports,"/accounts?platform=kuaishou",AUTH);assert a==b and a.status==200
+            assert call(bases[1],"/accounts").status==401
+            assert snapshot()==before;remove(id)
+    for valid_unqualified in ("10000-01-01 00:00:00+00","0001-01-01 00:00:00+00 BC"):
+        for col in (0,1):
+            values=[None,None];values[col]=valid_unqualified
+            id=add("douyin",*values);before=snapshot()
+            a=call(bases[0],"/accounts?platform=douyin",headers=AUTH);assert a.status==200
+            assert call(bases[1],"/accounts?platform=douyin",headers=AUTH)==hold
+            assert call(bases[1],"/accounts",headers=AUTH)==hold
+            assert call(bases[1],"/accounts","HEAD",AUTH).status==503
+            a,b=compare(ports,"/accounts?platform=xiaohongshu",AUTH);assert a==b and a.status==200
+            assert snapshot()==before;remove(id)
+    # Severity must be ordered by decode validity, not numeric HTTP code.
+    both=add("douyin","infinity","10000-01-01");other=add("kuaishou","10000-01-01",None)
+    before=snapshot()
+    assert call(bases[1],"/accounts",headers=AUTH)==failure
+    assert call(bases[1],"/accounts?platform=douyin",headers=AUTH)==failure
+    assert call(bases[1],"/accounts?platform=kuaishou",headers=AUTH)==hold
+    assert snapshot()==before;remove(both);remove(other)
+    # Qualified empty filtered set remains [] even if other rows are malformed.
+    id=add("douyin","infinity",None)
+    f.sql("UPDATE accounts SET platform='bilibili' WHERE platform='xiaohongshu'")
+    try:
+        before=snapshot()
+        a,b=compare(ports,"/accounts?platform=xiaohongshu",AUTH);assert a==b==json_response(200,[])
+        assert snapshot()==before
+    finally:
+        # Initial Bili account is named Bili; only original social xiaohongshu
+        # row was temporarily reassigned in this disposable fixture.
+        f.sql("UPDATE accounts SET platform='xiaohongshu' WHERE platform='bilibili' AND name='小红书'")
+        remove(id)
+    assert snapshot()==old
+    print("PASS single-statement account timestamp qualification: valid null/year bounds, invalid safe500/hold503, filtered isolation and severity priority",flush=True)
+
 def main():
     try:
         db=f.initialize()
@@ -179,6 +257,7 @@ def main():
                     except RemoteDisconnected:assert index==1
                     else:assert response.status==400,response
                 for base in bases:assert call(base,"/accounts","HEAD",AUTH)==Response(200,"application/json",b"",())
+                timestamp_qualification(root,bases,ports)
                 # Native session GET reads durable status even with login runtime disabled.
                 # No snapshot, private result, or synthetic credential may escape.
                 for sid in session_ids[:4]:
@@ -223,7 +302,7 @@ def main():
                         jobs=[pool.submit(request,ports[1],"/accounts",AUTH) for _ in range(2)]
                         deadline=time.monotonic()+2
                         while time.monotonic()<deadline:
-                            count=f.sql("SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT COALESCE(jsonb_agg(jsonb_build_object%' AND wait_event_type='Lock'")
+                            count=f.sql("SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'WITH selected AS MATERIALIZED (SELECT id,platform,name,is_active,check_state,last_checked_at,last_check_message,rotated_at,%' AND wait_event_type='Lock'")
                             if count=="2":break
                             time.sleep(.02)
                         assert count=="2" and not any(j.done() for j in jobs)
@@ -249,7 +328,7 @@ def main():
                         jobs=[pool.submit(request,ports[1],"/accounts",AUTH),pool.submit(request,ports[1],path,AUTH)]
                         deadline=time.monotonic()+2;count=None
                         while time.monotonic()<deadline:
-                            count=f.sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query LIKE 'SELECT COALESCE(jsonb_agg(jsonb_build_object%' OR query LIKE 'SELECT jsonb_build_object(%')")
+                            count=f.sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND (query LIKE 'WITH selected AS MATERIALIZED (SELECT id,platform,name,is_active,check_state,last_checked_at,last_check_message,rotated_at,%' OR query LIKE 'SELECT jsonb_build_object(%')")
                             if count=="2":break
                             time.sleep(.02)
                         assert count=="2" and not any(j.done() for j in jobs)

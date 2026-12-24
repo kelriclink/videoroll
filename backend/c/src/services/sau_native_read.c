@@ -14,14 +14,26 @@
     " WHEN right(to_char(" field " AT TIME ZONE 'UTC','US'),3)='000' THEN '.'||to_char(" field " AT TIME ZONE 'UTC','MS')" \
     " ELSE '.'||to_char(" field " AT TIME ZONE 'UTC','US') END||'Z'"
 
+/* Severity ordering is independent of HTTP status numbers: an invalid
+ * Chrono value dominates a merely unqualified valid year. Only nullable
+ * public account timestamps are examined, never credentials. */
+#define ACCOUNT_TS_SEVERITY(field) "CASE WHEN " field " IS NULL THEN 0" \
+    " WHEN NOT isfinite(" field ") THEN 2" \
+    " WHEN extract(year FROM " field " AT TIME ZONE 'UTC')>262142 THEN 2" \
+    " WHEN extract(year FROM " field " AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 1 ELSE 0 END"
+
 unsigned int vr_sau_native_accounts(vr_db_pool *db,const char *platform,const atomic_bool *cancelled,char **body){
     static const char query[]=
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'platform',platform::text,'name',name,"
+        "WITH selected AS MATERIALIZED (SELECT id,platform,name,is_active,check_state,last_checked_at,last_check_message,rotated_at,"
+        "GREATEST(" ACCOUNT_TS_SEVERITY("last_checked_at") "," ACCOUNT_TS_SEVERITY("rotated_at") ") AS severity "
+        "FROM accounts WHERE platform::text IN ('douyin','xiaohongshu','kuaishou') "
+        "AND ($1::text IS NULL OR platform::text=$1)) "
+        "SELECT COALESCE(max(severity),0)::text,"
+        "CASE WHEN COALESCE(max(severity),0)=0 THEN COALESCE(jsonb_agg(jsonb_build_object('id',id,'platform',platform::text,'name',name,"
         "'is_active',is_active,'check_state',check_state,'last_checked_at'," TS("last_checked_at")
         ",'last_check_message',last_check_message,'rotated_at'," TS("rotated_at")
-        ") ORDER BY platform::text,name),'[]'::jsonb)::text "
-        "FROM accounts WHERE platform::text IN ('douyin','xiaohongshu','kuaishou') "
-        "AND ($1::text IS NULL OR platform::text=$1)";
+        ") ORDER BY platform::text,name) FILTER (WHERE severity=0),'[]'::jsonb)::text END "
+        "FROM selected";
     *body=NULL;
     if(platform&&strcmp(platform,"douyin")&&strcmp(platform,"xiaohongshu")&&strcmp(platform,"kuaishou")){
         *body=strdup("{\"detail\":\"invalid input: unsupported social platform\"}");return *body?400U:500U;
@@ -33,8 +45,16 @@ unsigned int vr_sau_native_accounts(vr_db_pool *db,const char *platform,const at
     if((cancelled&&atomic_load(cancelled))||
        !vr_db_transaction_query(tx,query,1,(const char *const[]){platform},&r,&error)||
        vr_db_result_rows(r)!=1U)goto done;
+    const char *severity=vr_db_result_value(r,0,0,NULL);
+    if(!severity||(cancelled&&atomic_load(cancelled)))goto done;
+    if(!strcmp(severity,"1")){
+        *body=strdup("{\"detail\":\"service unavailable: account timestamp exceeds qualified conversion bounds\"}");
+        if(*body)status=503U;
+        goto done;
+    }
+    if(strcmp(severity,"0"))goto done;
     size_t length=0;
-    const char *value=vr_db_result_value(r,0,0,&length);
+    const char *value=vr_db_result_value(r,0,1,&length);
     if(!value||length>4U*1024U*1024U||(cancelled&&atomic_load(cancelled)))goto done;
     *body=strdup(value);if(*body)status=200U;
 done:
