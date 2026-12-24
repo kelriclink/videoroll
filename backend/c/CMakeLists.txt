@@ -310,6 +310,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_subtitle_embedding_literal_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_embedding_literal_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_rag_synthetic_rank_fixture EXCLUDE_FROM_ALL
+        tests/rag_synthetic_rank_fixture.c src/services/rag_synthetic_rank.c)
+    target_include_directories(vr_rag_synthetic_rank_fixture PRIVATE include)
+    target_link_libraries(vr_rag_synthetic_rank_fixture PRIVATE vr_yyjson m)
+    target_compile_options(vr_rag_synthetic_rank_fixture PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     add_executable(vr_rag_lexical_score_fixture EXCLUDE_FROM_ALL
         tests/rag_lexical_score_fixture.c src/services/rag_lexical_score.c)
     target_include_directories(vr_rag_lexical_score_fixture PRIVATE include)
