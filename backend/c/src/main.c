@@ -34,6 +34,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-tick\n", program);
     (void)printf("  %s worker-maintenance-tick\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
+    (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
     (void)printf("  %s download-recovery-checkpoint TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-tick TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-run TASK_ID WORKFLOW_ID\n", program);
@@ -338,6 +339,31 @@ static int worker_reboot_recovery_tick(void) {
 #endif
 }
 
+static int recover_failed_subtitle(const char *job_id) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error;
+    vr_db_pool *database=NULL;
+    if (!vr_config_load(&config,&error) ||
+        !vr_db_pool_open(config.database_url,1U,10U,&database,&error)) {
+        (void)fprintf(stderr,"failed subtitle recovery setup: %s\n",error.message);
+        return 1;
+    }
+    bool okay=vr_worker_recover_failed_subtitle(database,config.storage_root,job_id,&error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr,"failed subtitle recovery: %s\n",error.message);
+        return 1;
+    }
+    (void)printf("subtitle checkpoint recovery admitted\n");
+    return 0;
+#else
+    (void)job_id;
+    (void)fprintf(stderr,"recover-failed-subtitle requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
@@ -367,6 +393,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "download-ordinary-reuse") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], false, false, false, true);
+    }
+    if (strcmp(argv[1], "recover-failed-subtitle") == 0 && argc == 3) {
+        return recover_failed_subtitle(argv[2]);
     }
     if (strcmp(argv[1], "worker-reboot-recovery-tick") == 0 && argc == 2) {
         return worker_reboot_recovery_tick();

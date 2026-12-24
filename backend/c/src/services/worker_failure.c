@@ -9,12 +9,14 @@
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
+#include "videoroll/storage.h"
 
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
@@ -688,6 +690,135 @@ static bool worker_requeue_lease(vr_db_pool *database,const char *sql,
     if (okay) *changed=total;
 done:
     vr_db_result_free(result);
+    if (tx) vr_db_transaction_rollback(tx);
+    return okay;
+}
+
+/* Explicit operator checkpoint admission: only the reversible subtitle
+ * branch of Scheduler::recover_failed_media. Never enters dubbing or a
+ * publication path, never starts a worker or creates/replaces media. */
+bool vr_worker_recover_failed_subtitle(vr_db_pool *database,const char *storage_root,
+    const char *job_id,vr_error *error) {
+    static const char exhausted[]="stage attempt budget exhausted after worker lease expiry";
+    static const char translation[]="stage is not available: translation is not a JSON object";
+    vr_db_transaction *tx=NULL;
+    vr_db_result *row=NULL;
+    bool okay=false,is_null=false;
+    char task[37],flow[37],attempts[16],key[1025];
+    const char *reason=NULL;
+    int fd=-1;
+    if (!database || !storage_root || !job_id || !error) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid failed subtitle recovery arguments");
+        return false;
+    }
+    if (!vr_db_transaction_begin(database,&tx,error)) goto done;
+    if (!vr_db_transaction_query(tx,"SELECT task_id::text,workflow_id::text FROM vr2_jobs WHERE id=$1::uuid",
+        1,(const char *const[]){job_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto missing;
+    if (!failure_cell_copy(row,0,0,task,sizeof(task),false,&is_null) ||
+        !failure_cell_copy(row,0,1,flow,sizeof(flow),false,&is_null)) goto invalid;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE",
+        1,(const char *const[]){task},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto missing;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM pipeline_runs WHERE id=$1::uuid FOR UPDATE",
+        1,(const char *const[]){flow},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto missing;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "SELECT j.stage,j.attempts::text,j.last_error,"
+        /* Rust decodes the entire configuration into serde_json::Value
+         * before selecting even the subtitle branch. Bound projection
+         * inside PG without retrieving arbitrary opaque configuration. */
+        " CASE WHEN octet_length(w.configuration::text)>2097152 THEN 'bounded'"
+        " WHEN jsonb_path_exists(w.configuration,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+        " OR jsonb_path_exists(w.configuration,'strict $.** ? (@.type() == \"number\" && (@ >= 2e308 || @ <= -2e308))') THEN 'invalid'"
+        " WHEN jsonb_path_exists(w.configuration,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'bounded'"
+        " ELSE 'ok' END,t.status::text AS task_status"
+        " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
+        " WHERE j.id=$1::uuid AND j.state='failed' AND j.lease_token IS NULL AND j.lease_until IS NULL"
+        " AND j.attempts>=j.max_attempts AND w.state='failed' AND w.generation=j.generation AND w.current_stage=j.stage"
+        " AND t.runtime_owner='rust' AND t.stopped_status IS NULL AND t.source_license::text<>'unknown'"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_jobs other WHERE other.task_id=t.id AND other.state IN ('pending','running','awaiting','unknown'))"
+        " AND NOT EXISTS(SELECT 1 FROM publish_batches b WHERE b.task_id=t.id AND b.state::text<>'succeeded')"
+        " FOR UPDATE OF j",1,(const char *const[]){job_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"failed operation is not safely recoverable");goto done;
+    }
+    const char *stage=vr_db_result_value(row,0,0,NULL);
+    const char *detail=vr_db_result_value(row,0,2,NULL);
+    const char *configuration=vr_db_result_value(row,0,3,NULL);
+    const char *status=vr_db_result_value(row,0,4,NULL);
+    if (!stage || !detail || !status || !configuration ||
+        !failure_cell_copy(row,0,1,attempts,sizeof(attempts),false,&is_null)) goto invalid;
+    if (!strcmp(configuration,"invalid")) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"failed subtitle workflow configuration cannot decode as serde JSON Value");goto done;
+    }
+    if (!strcmp(configuration,"bounded")) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"failed subtitle workflow configuration exceeds safe decode proof");goto done;
+    }
+    if (strcmp(configuration,"ok")) goto invalid;
+    if (!strcmp(detail,exhausted)) reason=exhausted;
+    else if (!strcmp(detail,translation)) reason=translation;
+    if (strcmp(stage,"subtitle") || strcmp(status,"failed") || !reason) goto ineligible;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "SELECT (EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid) OR"
+        " EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1::uuid))::text",
+        1,(const char *const[]){task},&row,error)) goto done;
+    const char *published=vr_db_result_value(row,0,0,NULL);
+    if (!published || vr_db_result_rows(row)!=1U) goto invalid;
+    if (strcmp(published,"false")!=0) goto ineligible;
+    vr_db_result_free(row);row=NULL;
+    /* Preserve the latest raw row choice (not the newest existing file).
+     * Only regular, nonempty media is required, not SHA or size agreement. */
+    if (!vr_db_transaction_query(tx,
+        "SELECT DISTINCT ON (kind) storage_key FROM assets WHERE task_id=$1::uuid"
+        " AND (kind::text='video_raw' OR ($2='dubbing' AND kind::text='subtitle_srt'))"
+        " ORDER BY kind,created_at DESC,id DESC",2,(const char *const[]){task,"subtitle"},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"required source assets missing");goto done;
+    }
+    if (!failure_cell_copy(row,0,0,key,sizeof(key),false,&is_null)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid storage key");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    uint64_t size=0;
+    fd=vr_storage_open_file(storage_root,key,&size,error);
+    if (fd<0 && error->code==VR_ERROR_INVALID_ARGUMENT) goto done;
+    if (fd<0 || size==0U) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"required source file absent");goto done;
+    }
+    /* The safe descriptor remains open through commit; no content read or
+     * mutation and no claim of a filesystem/DB atomic admission fence. */
+    if (!download_settlement_command(tx,
+        "UPDATE vr2_jobs SET state='pending',attempts=0,last_error=NULL,finished_at=NULL,available_at=now(),updated_at=now() WHERE id=$1::uuid AND state='failed'",
+        1,(const char *const[]){job_id},true,error) ||
+        !download_settlement_command(tx,
+        "UPDATE vr2_workflows SET state='running',last_error=NULL,updated_at=now() WHERE id=$1::uuid AND state='failed'",
+        1,(const char *const[]){flow},true,error) ||
+        !download_settlement_command(tx,
+        "UPDATE subtitle_jobs SET status='queued',error_message=NULL,lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now() WHERE id=$1::uuid AND status::text='failed'",
+        1,(const char *const[]){job_id},false,error) ||
+        !download_settlement_command(tx,
+        "UPDATE tasks SET status='downloaded'::task_status,error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid AND status='failed'::task_status",
+        1,(const char *const[]){task},true,error) ||
+        !download_settlement_command(tx,
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.operator_recovered',"
+        " jsonb_build_object('stage','subtitle','previous_attempts',$3::integer,'previous_error',$4::text))",
+        4,(const char *const[]){flow,job_id,attempts,reason},true,error)) goto done;
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
+ineligible:
+    vr_error_set(error,VR_ERROR_CONFLICT,"failure or publication evidence does not permit checkpoint recovery");goto done;
+missing:
+    vr_error_set(error,VR_ERROR_NOT_FOUND,"failed operation or parent not found");goto done;
+invalid:
+    vr_error_set(error,VR_ERROR_INTERNAL,"invalid failed subtitle recovery row");
+done:
+    if (fd>=0) (void)close(fd);
+    vr_db_result_free(row);
     if (tx) vr_db_transaction_rollback(tx);
     return okay;
 }
