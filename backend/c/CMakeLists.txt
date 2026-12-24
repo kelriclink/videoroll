@@ -322,6 +322,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
         tests/agent_gate_driver.c src/services/agent_gate_fixture.c)
     target_link_libraries(vr_agent_gate_driver PRIVATE vr_services)
     target_compile_options(vr_agent_gate_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_agent_serial_virtual_driver EXCLUDE_FROM_ALL
+        tests/agent_serial_virtual_driver.c src/services/agent_serial_virtual_fixture.c)
+    target_include_directories(vr_agent_serial_virtual_driver PRIVATE include)
+    target_link_libraries(vr_agent_serial_virtual_driver PRIVATE vr_yyjson)
+    target_compile_options(vr_agent_serial_virtual_driver PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     add_executable(vr_agent_evidence_projection_driver EXCLUDE_FROM_ALL
         tests/agent_evidence_projection_driver.c src/services/agent_evidence_projection_fixture.c)
     target_include_directories(vr_agent_evidence_projection_driver PRIVATE include)
