@@ -229,3 +229,70 @@ done:
     if(status==500U){free(*body);*body=NULL;}
     return status;
 }
+
+/* Typed soft-disable only. The original DELETE holds the account lock
+ * until commit; active browser login takes priority over check/publish.
+ * Its response is static, so never load secrets, timestamps, or whole
+ * login JSONB into C. No HTTP registration until ingress qualification. */
+unsigned int vr_sau_native_account_disable(vr_db_pool *db,const char *id,const atomic_bool *cancelled,char **body){
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;vr_db_result *account=NULL;
+    vr_error error;unsigned int status=500U;
+    const char *params[]={id},*platform,*state,*name,*value;
+    const char *conflict=NULL;
+    bool checking=false;
+    *body=NULL;
+    if(!id||(cancelled&&atomic_load(cancelled))||!vr_db_transaction_begin(db,&tx,&error)||
+       !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3s'",0,NULL,&r,&error))goto done;
+    vr_db_result_free(r);r=NULL;
+    if((cancelled&&atomic_load(cancelled))||
+       !vr_db_transaction_query(tx,"SELECT platform::text AS platform,check_state FROM accounts WHERE id=$1::uuid FOR UPDATE",1,params,&r,&error))goto done;
+    if(vr_db_result_rows(r)==0U)goto missing;
+    if(vr_db_result_rows(r)!=1U)goto done;
+    platform=vr_db_result_value(r,0,0,NULL);
+    if(!platform)goto done;
+    if(strcmp(platform,"douyin")&&strcmp(platform,"xiaohongshu")&&strcmp(platform,"kuaishou"))goto missing;
+    state=vr_db_result_value(r,0,1,NULL);
+    if(!state)goto done;
+    checking=!strcmp(state,"checking");
+    vr_db_result_free(r);r=NULL;
+    if((cancelled&&atomic_load(cancelled))||
+       !vr_db_transaction_query(tx,"SELECT platform::text AS platform,name FROM accounts WHERE id=$1::uuid",1,params,&account,&error)||
+       vr_db_result_rows(account)!=1U)goto done;
+    platform=vr_db_result_value(account,0,0,NULL);
+    name=vr_db_result_value(account,0,1,NULL);
+    if(!platform||!name)goto done;
+    if(!vr_db_transaction_query(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE runtime_engine='rust-sau-login' "
+       "AND status IN ('pending','processing') AND request_json->>'platform'=$1 AND request_json->>'account_name'=$2)",
+       2,(const char *const[]){platform,name},&r,&error)||vr_db_result_rows(r)!=1U)goto done;
+    value=vr_db_result_value(r,0,0,NULL);
+    if(!value)goto done;
+    if(!strcmp(value,"t")){conflict="{\"detail\":\"conflict: account is busy; wait for browser login\"}";goto busy;}
+    if(strcmp(value,"f"))goto done;
+    vr_db_result_free(r);r=NULL;
+    if((cancelled&&atomic_load(cancelled))||
+       !vr_db_transaction_query(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE account_id=$1::uuid AND state::text='submitting')",1,params,&r,&error)||
+       vr_db_result_rows(r)!=1U)goto done;
+    value=vr_db_result_value(r,0,0,NULL);
+    if(!value||(strcmp(value,"t")&&strcmp(value,"f")))goto done;
+    if(checking||!strcmp(value,"t")){conflict="{\"detail\":\"conflict: account is busy; wait for the current check or publish job\"}";goto busy;}
+    vr_db_result_free(r);r=NULL;
+    if((cancelled&&atomic_load(cancelled))||
+       !vr_db_transaction_query(tx,"UPDATE accounts SET is_active=false,secrets_encrypted='',check_state='unchecked',last_check_message=NULL WHERE id=$1::uuid",1,params,&r,&error)||
+       (cancelled&&atomic_load(cancelled)))goto done;
+    *body=strdup("{\"ok\":true}");
+    if(!*body)goto done;
+    if(!vr_db_transaction_commit(tx,&error)){tx=NULL;goto done;}
+    tx=NULL;status=200U;goto done;
+missing:
+    *body=strdup("{\"detail\":\"resource not found: social account not found\"}");
+    if(*body)status=404U;
+    goto done;
+busy:
+    *body=strdup(conflict);
+    if(*body)status=409U;
+done:
+    vr_db_result_free(account);vr_db_result_free(r);
+    if(tx)vr_db_transaction_rollback(tx);
+    if(status==500U){free(*body);*body=NULL;}
+    return status;
+}
