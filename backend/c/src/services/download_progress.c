@@ -673,7 +673,7 @@ static bool runtime_identity(char *host, size_t host_capacity,
 
 static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
                               const char *workflow_id, unsigned int lease_seconds, const char *claim_kind,
-                              bool unscoped, vr_download_job_lease *lease, bool *claimed,
+                              bool unscoped, const char *const *raw_proof, vr_download_job_lease *lease, bool *claimed,
                               vr_error *error) {
     static const char admission_lock_sql[] =
         "SELECT pg_try_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))";
@@ -706,6 +706,17 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         " AND t.status::text NOT IN ('published','publishing') AND t.stopped_status IS NULL)"
         " OR ($6::text='manual' AND w.configuration->'manual_download_only'='true'::jsonb"
         " AND NOT (w.configuration ? 'source_recovery'))"
+        " OR ($6::text='manual-enqueued' AND t.source_type::text='youtube'"
+        " AND t.source_url=$11::text AND w.configuration->'manual_download_only'='true'::jsonb"
+        " AND w.configuration->'manual_download_enqueued'='true'::jsonb"
+        " AND NOT (w.configuration ? 'source_recovery')"
+        " AND EXISTS(SELECT 1 FROM assets a WHERE a.id=$7::uuid AND a.task_id=t.id"
+        " AND a.kind='video_raw'::asset_kind AND a.storage_key=$8 AND a.sha256=$9"
+        " AND a.size_bytes=$10::bigint AND a.id=(SELECT id FROM assets WHERE task_id=t.id"
+        " AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1))"
+        " AND (SELECT count(*) FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind AND storage_key=$8)=1"
+        " AND NOT EXISTS(SELECT 1 FROM operation_inbox op WHERE op.operation_key='youtube-download:'||t.id::text"
+        " AND op.status IN ('pending','queued','processing','unknown')))"
         " OR ($6::text='ordinary' AND NOT COALESCE(w.configuration->'manual_download_only'='true'::jsonb,false)"
         " AND NOT (w.configuration ? 'source_recovery')))"
         " AND ((j.state='pending' AND j.available_at<=now()) OR"
@@ -755,7 +766,7 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
     }
     vr_error_clear(error);
     const char *backend = getenv("VIDEOROLL_V2_DUBBING_BACKEND");
-    if (unscoped && backend && strcmp(backend,"index-echo")==0) return true;
+    if ((unscoped || raw_proof) && backend && strcmp(backend,"index-echo")==0) return true;
     if (!runtime_identity(host, sizeof(host), boot_id, sizeof(boot_id),
                           &has_boot_id, error) ||
         !vr_db_transaction_begin(database, &transaction, error)) goto done;
@@ -821,9 +832,12 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
     (void)snprintf(lease_seconds_text, sizeof(lease_seconds_text), "%u",
                    lease_seconds);
     const char *boot_value = has_boot_id ? boot_id : NULL;
-    if (!vr_db_transaction_query(transaction, claim_sql, 6,
+    if (!vr_db_transaction_query(transaction, claim_sql, 11,
             (const char *const[]){task_id, workflow_id, lease_seconds_text,
-                                  boot_value, host, claim_kind}, &result, error)) goto done;
+                                  boot_value, host, claim_kind,
+                                  raw_proof?raw_proof[0]:NULL,raw_proof?raw_proof[1]:NULL,
+                                  raw_proof?raw_proof[2]:NULL,raw_proof?raw_proof[3]:NULL,
+                                  raw_proof?raw_proof[4]:NULL}, &result, error)) goto done;
     if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
         vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 7U) {
         vr_error_set(error, VR_ERROR_INTERNAL, "manual download claim returned invalid rows");
@@ -886,7 +900,19 @@ bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
                               vr_download_job_lease *lease, bool *claimed,
                               vr_error *error) {
     return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
-                                 "manual", false, lease, claimed, error);
+                                 "manual", false, NULL, lease, claimed, error);
+}
+
+bool vr_download_claim_manual_enqueued(vr_db_pool *database, const char *task_id,
+    const char *workflow_id, unsigned int lease_seconds, const char *const raw_proof[5],
+    vr_download_job_lease *lease, bool *claimed, vr_error *error) {
+    if (!raw_proof || !raw_proof[0] || !raw_proof[1] || !raw_proof[2] ||
+        !raw_proof[3] || !raw_proof[4]) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"manual enqueued claim requires exact raw proof");
+        return false;
+    }
+    return download_claim_scoped(database,task_id,workflow_id,lease_seconds,
+                                 "manual-enqueued",false,raw_proof,lease,claimed,error);
 }
 
 bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
@@ -894,7 +920,7 @@ bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
                                 vr_download_job_lease *lease, bool *claimed,
                                 vr_error *error) {
     return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
-                                 "recovery", false, lease, claimed, error);
+                                 "recovery", false, NULL, lease, claimed, error);
 }
 
 bool vr_download_claim_ordinary(vr_db_pool *database, const char *task_id,
@@ -902,14 +928,14 @@ bool vr_download_claim_ordinary(vr_db_pool *database, const char *task_id,
                                 vr_download_job_lease *lease, bool *claimed,
                                 vr_error *error) {
     return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
-                                 "ordinary", false, lease, claimed, error);
+                                 "ordinary", false, NULL, lease, claimed, error);
 }
 
 bool vr_download_claim_ordinary_next(vr_db_pool *database, unsigned int lease_seconds,
                                      vr_download_job_lease *lease, bool *claimed,
                                      vr_error *error) {
     return download_claim_scoped(database, NULL, NULL, lease_seconds,
-                                 "ordinary", true, lease, claimed, error);
+                                 "ordinary", true, NULL, lease, claimed, error);
 }
 
 bool vr_download_queue_paused(vr_db_pool *database, bool *paused, vr_error *error) {

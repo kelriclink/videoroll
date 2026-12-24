@@ -61,6 +61,11 @@ bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
                               const char *workflow_id, unsigned int lease_seconds,
                               vr_download_job_lease *lease, bool *claimed,
                               vr_error *error);
+/* Explicit manual-enqueued reuse only. Proof is asset id, key, SHA, size, URL;
+ * the same latest asset and enqueue flags must still be present at claim. */
+bool vr_download_claim_manual_enqueued(vr_db_pool *database, const char *task_id,
+    const char *workflow_id, unsigned int lease_seconds, const char *const raw_proof[5],
+    vr_download_job_lease *lease, bool *claimed, vr_error *error);
 /* Same scheduler admission fence, only for an explicit source-recovery generation. */
 bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
                                 const char *workflow_id, unsigned int lease_seconds,

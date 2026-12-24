@@ -21,6 +21,11 @@ bool vr_download_reuse(vr_db_pool *database, const vr_config *config,
                        const char *task_id, const char *workflow_id,
                        bool *settled, vr_error *error);
 
+/* Run one scoped enqueued manual Download reuse only. Never transfer a file. */
+bool vr_download_manual_enqueued_reuse(vr_db_pool *database, const vr_config *config,
+                                      const char *task_id, const char *workflow_id,
+                                      bool *settled, vr_error *error);
+
 /* Run one ordinary Worker attempt for a registered task-owned raw asset.
  * Only supported task-owned namespaces and non-Echo workflows; never starts
  * external download or subtitle work. */

@@ -29,6 +29,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s render-tick\n", program);
     (void)printf("  %s historical-p2-tick\n", program);
     (void)printf("  %s download-reuse TASK_ID WORKFLOW_ID\n", program);
+    (void)printf("  %s download-manual-enqueued-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-tick\n", program);
@@ -239,6 +240,32 @@ static int download_reuse(const char *task_id, const char *workflow_id, bool rec
 #endif
 }
 
+static int download_manual_enqueued_reuse(const char *task_id,const char *workflow_id) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error;
+    vr_db_pool *database=NULL;
+    bool settled=false;
+    if (!vr_config_load(&config,&error) ||
+        !vr_db_pool_open(config.database_url,1U,10U,&database,&error)) {
+        (void)fprintf(stderr,"manual enqueued reuse setup: %s\n",error.message);
+        return 1;
+    }
+    bool okay=vr_download_manual_enqueued_reuse(database,&config,task_id,workflow_id,&settled,&error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr,"manual enqueued reuse: %s\n",error.message);
+        return 1;
+    }
+    (void)printf("manual enqueued download settled: %s\n",settled?"yes":"no");
+    return 0;
+#else
+    (void)task_id;(void)workflow_id;
+    (void)fprintf(stderr,"manual enqueued reuse requires backend libraries\n");
+    return 2;
+#endif
+}
+
 static int download_ordinary_tick(void) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     vr_config config;
@@ -410,6 +437,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "download-ordinary-tick") == 0 && argc == 2) {
         return download_ordinary_tick();
+    }
+    if (strcmp(argv[1], "download-manual-enqueued-reuse") == 0 && argc == 4) {
+        return download_manual_enqueued_reuse(argv[2],argv[3]);
     }
     if (strcmp(argv[1], "download-ordinary-run") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], false, false, true, true);
