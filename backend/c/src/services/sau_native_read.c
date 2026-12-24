@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_native_read.h"
+#include "videoroll/management.h"
+#include <unicode/utf8.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -143,6 +146,59 @@ static unsigned int session_full_guard(vr_db_result *r){
     return status;
 }
 
+/* Full final receipt decode/qualification shared by typed start and cancel. */
+static unsigned int session_receipt(vr_db_transaction *tx,const char *id,const atomic_bool *cancelled,char **body,vr_error *error){
+    vr_db_result *r=NULL;unsigned int status=500U;size_t length=0;const char *value=NULL;
+    const char *params[]={id};
+    /* Validate the post-update values (never the overwritten old result).
+     * Fetch no more than 4 MiB per field, and distinguish true SQL NULL. */
+    static const char full_values[]=
+        "SELECT CASE WHEN octet_length(request_json::text)<=4194304 THEN request_json::text END,"
+        "CASE WHEN octet_length(result_json::text)<=4194304 THEN result_json::text END,"
+        "request_json IS NULL,result_json IS NULL,"
+        /* PostgreSQL infinity and years > Chrono MAX_UTC's 262142 are
+         * known SQLx decode failures. Other non-four-digit UTC years
+         * are deliberately held, rather than claiming RFC3339 parity. */
+        "CASE WHEN created_at IS NULL OR NOT isfinite(created_at) THEN 500 "
+        "WHEN extract(year FROM created_at AT TIME ZONE 'UTC')>262142 THEN 500 "
+        "WHEN extract(year FROM created_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 503 ELSE 200 END,"
+        "CASE WHEN completed_at IS NULL THEN 200 WHEN NOT isfinite(completed_at) THEN 500 "
+        "WHEN extract(year FROM completed_at AT TIME ZONE 'UTC')>262142 THEN 500 "
+        "WHEN extract(year FROM completed_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 503 ELSE 200 END "
+        "FROM operation_inbox "
+        "WHERE id=$1::uuid AND runtime_engine='rust-sau-login'";
+    if(!vr_db_transaction_query(tx,full_values,1,params,&r,error)||vr_db_result_rows(r)!=1U)goto done;
+    unsigned int guarded=session_full_guard(r);
+    for(size_t col=4U;col<6U;col++){
+        size_t n=0;
+        const char *flag=vr_db_result_value(r,0,col,&n);
+        if(!flag||n!=3U||!memcmp(flag,"500",3))guarded=500U;
+        else if(guarded!=500U&&memcmp(flag,"200",3))guarded=503U;
+    }
+    vr_db_result_free(r);r=NULL;
+    if(guarded!=200U){
+        if(guarded==503U){
+            *body=strdup("{\"detail\":\"service unavailable: login session JSONB or timestamp exceeds qualified conversion bounds\"}");
+            if(*body)status=503U;
+        }
+        goto done;
+    }
+    if(!vr_db_transaction_query(tx,session_query,1,params,&r,error)||vr_db_result_rows(r)!=1U)goto done;
+    value=vr_db_result_value(r,0,0,&length);
+    if(!value||(cancelled&&atomic_load(cancelled)))goto done;
+    if(length>4U*1024U*1024U){
+        *body=strdup("{\"detail\":\"service unavailable: login session DTO exceeds qualified size bound\"}");
+        if(*body)status=503U;
+        goto done;
+    }
+    *body=strdup(value);
+    if(!*body)goto done;
+    status=200U;
+done:
+    vr_db_result_free(r);
+    return status;
+}
+
 /* Rust login::cancel, typed transaction only. The raw HTTP mutation ingress
  * is not qualified: do not dispatch this function from any HTTP route. */
 unsigned int vr_sau_native_session_cancel(vr_db_pool *db,const char *id,const atomic_bool *cancelled,char **body){
@@ -177,49 +233,9 @@ unsigned int vr_sau_native_session_cancel(vr_db_pool *db,const char *id,const at
            !vr_db_result_affected_rows(r,&rows)||rows!=1UL)goto done;
         vr_db_result_free(r);r=NULL;
     }
-    /* Validate the post-update values (never the overwritten old result).
-     * Fetch no more than 4 MiB per field, and distinguish true SQL NULL. */
-    static const char full_values[]=
-        "SELECT CASE WHEN octet_length(request_json::text)<=4194304 THEN request_json::text END,"
-        "CASE WHEN octet_length(result_json::text)<=4194304 THEN result_json::text END,"
-        "request_json IS NULL,result_json IS NULL,"
-        /* PostgreSQL infinity and years > Chrono MAX_UTC's 262142 are
-         * known SQLx decode failures. Other non-four-digit UTC years
-         * are deliberately held, rather than claiming RFC3339 parity. */
-        "CASE WHEN created_at IS NULL OR NOT isfinite(created_at) THEN 500 "
-        "WHEN extract(year FROM created_at AT TIME ZONE 'UTC')>262142 THEN 500 "
-        "WHEN extract(year FROM created_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 503 ELSE 200 END,"
-        "CASE WHEN completed_at IS NULL THEN 200 WHEN NOT isfinite(completed_at) THEN 500 "
-        "WHEN extract(year FROM completed_at AT TIME ZONE 'UTC')>262142 THEN 500 "
-        "WHEN extract(year FROM completed_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 503 ELSE 200 END "
-        "FROM operation_inbox "
-        "WHERE id=$1::uuid AND runtime_engine='rust-sau-login'";
-    if(!vr_db_transaction_query(tx,full_values,1,params,&r,&error)||vr_db_result_rows(r)!=1U)goto done;
-    unsigned int guarded=session_full_guard(r);
-    for(size_t col=4U;col<6U;col++){
-        size_t n=0;
-        const char *flag=vr_db_result_value(r,0,col,&n);
-        if(!flag||n!=3U||!memcmp(flag,"500",3))guarded=500U;
-        else if(guarded!=500U&&memcmp(flag,"200",3))guarded=503U;
-    }
-    vr_db_result_free(r);r=NULL;
-    if(guarded!=200U){
-        if(guarded==503U){
-            *body=strdup("{\"detail\":\"service unavailable: login session JSONB or timestamp exceeds qualified conversion bounds\"}");
-            if(*body)status=503U;
-        }
-        goto done;
-    }
-    if(!vr_db_transaction_query(tx,session_query,1,params,&r,&error)||vr_db_result_rows(r)!=1U)goto done;
-    value=vr_db_result_value(r,0,0,&length);
-    if(!value||(cancelled&&atomic_load(cancelled)))goto done;
-    if(length>4U*1024U*1024U){
-        *body=strdup("{\"detail\":\"service unavailable: login session DTO exceeds qualified size bound\"}");
-        if(*body)status=503U;
-        goto done;
-    }
-    *body=strdup(value);
-    if(!*body)goto done;
+    status=session_receipt(tx,id,cancelled,body,&error);
+    if(status!=200U)goto done;
+    status=500U;
     /* Commit consumes transaction, on either result. Never return failed
      * commit's speculative DTO to the caller. */
     if(!vr_db_transaction_commit(tx,&error)){tx=NULL;goto done;}
@@ -292,6 +308,126 @@ busy:
     if(*body)status=409U;
 done:
     vr_db_result_free(account);vr_db_result_free(r);
+    if(tx)vr_db_transaction_rollback(tx);
+    if(status==500U){free(*body);*body=NULL;}
+    return status;
+}
+
+static bool ascii_alnum(unsigned char c){
+    return (c>='0'&&c<='9')||(c>='a'&&c<='z')||(c>='A'&&c<='Z');
+}
+static bool trim_ascii(const char *raw,char out[65],bool name){
+    size_t at=0,n=0;
+    if(!raw||!vr_management_trim_unicode_space(raw,strlen(raw),&at,&n)||!n||n>64U)return false;
+    for(size_t i=0;i<n;i++){
+        unsigned char c=(unsigned char)raw[at+i];
+        if(name&&(!ascii_alnum(c)&&(!i||(c!='.'&&c!='_'&&c!='-'))))return false;
+        if(!name&&(c>='A'&&c<='Z'))c=(unsigned char)(c-'A'+'a');
+        out[i]=(char)c;
+    }
+    out[n]='\0';return true;
+}
+static bool login_url(const char *s){
+    if(!s||strncmp(s,"/social-login/",14U)||strchr(s,'\\'))return false;
+    size_t n=strlen(s);
+    /* Explicit conservative size bound for fixture-safe config only. */
+    if(n>4096U)return false;
+    int32_t i=0;
+    while(i<(int32_t)n){
+        UChar32 cp;U8_NEXT((const uint8_t *)s,i,(int32_t)n,cp);
+        if(cp<0||cp<=31||(cp>=127&&cp<=159))return false;
+    }
+    return true;
+}
+static int bool_row(vr_db_result *r){
+    const char *v=vr_db_result_rows(r)==1U?vr_db_result_value(r,0,0,NULL):NULL;
+    return !v?-1:!strcmp(v,"t")?1:!strcmp(v,"f")?0:-1;
+}
+
+/* Actual Rust admission, not the browser/runtime. Caller supplies already
+ * decoded NUL-free typed strings and an explicitly enabled validated config.
+ * This remains dormant; no worker and no HTTP registration. */
+unsigned int vr_sau_native_session_start(vr_db_pool *db,bool enabled,const char *raw_platform,const char *raw_name,
+    const char *url,const atomic_bool *cancelled,char **body){
+    static const char default_url[]="/social-login/vnc.html?autoconnect=1&resize=scale&path=/social-login/websockify";
+    char p[65],n[65],key[180],id[37];
+    const char *detail=NULL;unsigned int status=500U;
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL,*account=NULL;vr_error error;char *snapshot=NULL;
+    *body=NULL;
+    if(!enabled){detail="{\"detail\":\"conflict: native SAU browser login not explicitly enabled\"}";status=409U;goto response;}
+    if(!trim_ascii(raw_platform,p,false)||(strcmp(p,"douyin")&&strcmp(p,"xiaohongshu")&&strcmp(p,"kuaishou"))){
+        detail="{\"detail\":\"invalid input: unsupported social platform\"}";status=400U;goto response;
+    }
+    if(!trim_ascii(raw_name,n,true)){detail="{\"detail\":\"invalid input: invalid account name\"}";status=400U;goto response;}
+    if(!url)url=default_url;
+    if(!login_url(url)){detail="{\"detail\":\"service unavailable: login config URL outside qualified bounds\"}";status=503U;goto response;}
+    if((cancelled&&atomic_load(cancelled))||!vr_db_transaction_begin(db,&tx,&error)||
+       !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3s'",0,NULL,&r,&error))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtextextended('videoroll:sau-login-global',0))",0,NULL,&r,&error))goto done;
+    vr_db_result_free(r);r=NULL;
+    if((cancelled&&atomic_load(cancelled))||!vr_db_transaction_query(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE runtime_engine='rust-sau-login' AND status IN ('pending','processing'))",0,NULL,&r,&error))goto done;
+    int active=bool_row(r);
+    if(active<0)goto done;
+    if(active){detail="{\"detail\":\"conflict: another browser login session is already active\"}";goto conflict;}
+    vr_db_result_free(r);r=NULL;
+    int k=snprintf(key,sizeof(key),"videoroll:sau-account:%s:%s",p,n);
+    if(k<0||(size_t)k>=sizeof(key)||!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtextextended($1,0))",1,(const char *const[]){key},&r,&error))goto done;
+    vr_db_result_free(r);r=NULL;
+    if((cancelled&&atomic_load(cancelled))||
+       !vr_db_transaction_query(tx,"SELECT id::text,check_state FROM accounts WHERE platform::text=$1 AND name=$2 FOR UPDATE",2,(const char *const[]){p,n},&account,&error))goto done;
+    size_t count=vr_db_result_rows(account);
+    if(count>1U)goto done;
+    if(count==1U){
+        const char *aid=vr_db_result_value(account,0,0,NULL),*check=vr_db_result_value(account,0,1,NULL);
+        if(!aid||!check)goto done;
+        /* Re-select locked account's platform/name as in account_busy.
+         * Only SQL predicate consumes request JSONB; credentials never read. */
+        if(!vr_db_transaction_query(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox o JOIN accounts a ON a.id=$1::uuid "
+            "WHERE o.runtime_engine='rust-sau-login' AND o.status IN ('pending','processing') AND o.request_json->>'platform'=a.platform::text AND o.request_json->>'account_name'=a.name)",1,(const char *const[]){aid},&r,&error))goto done;
+        int busy=bool_row(r);
+        if(busy<0)goto done;
+        if(busy){detail="{\"detail\":\"conflict: account is busy; wait for browser login\"}";goto conflict;}
+        vr_db_result_free(r);r=NULL;
+        if(!vr_db_transaction_query(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE account_id=$1::uuid AND state::text='submitting')",1,(const char *const[]){aid},&r,&error))goto done;
+        busy=bool_row(r);
+        if(busy<0)goto done;
+        if(busy||!strcmp(check,"checking")){detail="{\"detail\":\"conflict: account is busy; wait for the current check or publish job\"}";goto conflict;}
+        if(!strcmp(check,"queued")){detail="{\"detail\":\"conflict: account has a queued check\"}";goto conflict;}
+        vr_db_result_free(r);r=NULL;
+        if(!vr_db_transaction_query(tx,"SELECT CASE WHEN rotated_at IS NULL THEN 200 WHEN NOT isfinite(rotated_at) THEN 500 "
+            "WHEN extract(year FROM rotated_at AT TIME ZONE 'UTC')>262142 THEN 500 WHEN extract(year FROM rotated_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 503 ELSE 200 END,"
+            "jsonb_build_object('id',id,'rotated_at'," TS("rotated_at") ",'is_active',is_active,'check_state',check_state)::text FROM accounts WHERE id=$1::uuid",
+            1,(const char *const[]){aid},&r,&error)||vr_db_result_rows(r)!=1U)goto done;
+        const char *guard=vr_db_result_value(r,0,0,NULL),*value=vr_db_result_value(r,0,1,NULL);
+        if(!guard||!value)goto done;
+        if(!strcmp(guard,"503")){status=503U;detail="{\"detail\":\"service unavailable: login snapshot timestamp exceeds qualified conversion bounds\"}";goto response;}
+        if(strcmp(guard,"200"))goto done;
+        snapshot=strdup(value);
+        vr_db_result_free(r);r=NULL;
+    }else snapshot=strdup("null");
+    if(!snapshot||(cancelled&&atomic_load(cancelled)))goto done;
+    /* SQL generates one v4 UUID (materialized CTE), used for both identity and key. */
+    if(!vr_db_transaction_query(tx,"WITH fresh AS MATERIALIZED (SELECT gen_random_uuid() AS id) "
+        "INSERT INTO operation_inbox(id,operation_key,runtime_engine,status,request_json,result_json) "
+        "SELECT id,'sau-login:'||id::text,'rust-sau-login','pending',jsonb_build_object('platform',$1::text,'account_name',$2::text,'browser_url',$3::text,'snapshot',$4::jsonb),"
+        "'{\"state\":\"starting\",\"message\":null}'::jsonb FROM fresh RETURNING id::text",4,(const char *const[]){p,n,url,snapshot},&r,&error)||vr_db_result_rows(r)!=1U)goto done;
+    const char *uuid=vr_db_result_value(r,0,0,NULL);
+    if(!uuid||strlen(uuid)!=36U)goto done;
+    memcpy(id,uuid,37U);
+    vr_db_result_free(r);r=NULL;
+    status=session_receipt(tx,id,cancelled,body,&error);
+    if(status!=200U)goto done;
+    status=500U;
+    if(!vr_db_transaction_commit(tx,&error)){tx=NULL;goto done;}
+    tx=NULL;status=200U;goto done;
+conflict:
+    status=409U;
+response:
+    *body=strdup(detail);
+    if(!*body)status=500U;
+done:
+    free(snapshot);vr_db_result_free(account);vr_db_result_free(r);
     if(tx)vr_db_transaction_rollback(tx);
     if(status==500U){free(*body);*body=NULL;}
     return status;

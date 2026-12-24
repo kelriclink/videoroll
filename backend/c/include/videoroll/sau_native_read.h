@@ -8,4 +8,6 @@ unsigned int vr_sau_native_session(vr_db_pool *,const char *id,const atomic_bool
 /* Typed mutation core only: no HTTP registration until raw ingress gate qualifies. */
 unsigned int vr_sau_native_session_cancel(vr_db_pool *,const char *id,const atomic_bool *,char **body);
 unsigned int vr_sau_native_account_disable(vr_db_pool *,const char *id,const atomic_bool *,char **body);
+/* Typed start admission only; cfg is explicit, no browser execution. */
+unsigned int vr_sau_native_session_start(vr_db_pool *,bool enabled,const char *platform,const char *name,const char *browser_url,const atomic_bool *,char **body);
 #endif

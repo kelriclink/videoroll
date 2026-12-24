@@ -48,13 +48,17 @@ def state(t):
        'events',(SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY id),'[]') FROM outbox_events e WHERE aggregate_id IN(SELECT id::text FROM publish_jobs WHERE task_id='{t}')),
        'ops',(SELECT COALESCE(jsonb_agg(to_jsonb(o) ORDER BY id),'[]') FROM operation_inbox o WHERE task_id='{t}' OR operation_key IN(SELECT operation_key FROM publish_jobs WHERE task_id='{t}')),
        'assets',(SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY id),'[]') FROM assets a WHERE task_id='{t}'))"""))
-def launch(root,db,marker):
+def launch(root,db,marker,*,login_start=False,browser_url=None):
     with socket.socket() as s:s.bind(("127.0.0.1",0));port=s.getsockname()[1]
     env={"HOME":str(root),"PATH":os.environ["PATH"],"VR_SAU_INTAKE_FIXTURE_ROOT":str(root),"VR_SAU_INTAKE_FIXTURE_DATABASE_URL":db,
          "VR_SAU_INTAKE_FIXTURE_MARKER":marker,"VR_SAU_INTAKE_FIXTURE_BIND":f"127.0.0.1:{port}",
          "VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK":"true","VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH":"true",
          "VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN":"false","VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX":"false",
          "VIDEOROLL_V2_NATIVE_OUTBOX_ONLY":"true","VIDEOROLL_V2_STORAGE_ROOT":str(root)}
+    if login_start:
+        env["VR_SAU_INTAKE_FIXTURE_LOGIN_START"]="true"
+        env["VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN"]="true"
+        if browser_url is not None:env["SOCIAL_LOGIN_BROWSER_URL"]=browser_url
     trace=root/"rust.trace";log=(root/"rust.log").open("wb")
     p=subprocess.Popen(["strace","-f","-qq","-s","256","-e","trace=execve,execveat,connect","-o",str(trace),str(RUST)],env=env,stdout=log,stderr=log,start_new_session=True)
     for _ in range(100):

@@ -19,9 +19,12 @@ fn verify(root:&str,url:&str,marker:&str)->Result<()> {
     let net=fs::read_to_string("/proc/net/dev")?;
     let mut interfaces=net.lines().skip(2).filter_map(|l|l.split_once(':').map(|(n,_)|n.trim()));
     ensure!(interfaces.next()==Some("lo") && interfaces.next().is_none());
+    let login=match env::var("VR_SAU_INTAKE_FIXTURE_LOGIN_START").ok().as_deref(){
+        None=> "false", Some("true")=> "true", _=>bail!("unexpected fixture login admission flag"),
+    };
     for (k,v) in [
         ("VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK","true"),("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH","true"),
-        ("VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN","false"),("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX","false"),
+        ("VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN",login),("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX","false"),
         ("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY","true"),("VIDEOROLL_V2_STORAGE_ROOT",root)] {
         ensure!(env::var(k).ok().as_deref()==Some(v),"unexpected fixture flags");
     }
