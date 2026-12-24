@@ -581,6 +581,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_local_embedding_receipt_test PRIVATE include)
     target_link_libraries(vr_local_embedding_receipt_test PRIVATE vr_json PkgConfig::ICU_UC m)
     target_compile_options(vr_local_embedding_receipt_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    # Snapshot finalization simulator: abstract virtual tokens only.
+    add_executable(vr_model_finalize_virtual_test tests/model_finalize_virtual.c src/services/model_finalize_virtual.c)
+    target_include_directories(vr_model_finalize_virtual_test PRIVATE include)
+    target_link_libraries(vr_model_finalize_virtual_test PRIVATE vr_yyjson)
+    target_compile_options(vr_model_finalize_virtual_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # CPU/memory/cgroup/disk-only projection, no runtime HTTP/diagnostic route.
     add_executable(vr_system_resource_local_test tests/system_resource_local.c src/services/system_resource_local.c)
     target_include_directories(vr_system_resource_local_test PRIVATE include)
