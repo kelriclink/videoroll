@@ -605,3 +605,74 @@ configuration touched. The full route remains not_started / 501;
 trusted live local-device and kernel mount/FD acquisition, total
 deadline and parallel probe orchestration, authenticated public
 HTTP/WS/cache lifecycle and deployment acceptance remain separate.
+
+### Trusted Linux kernel root FD acquisition (dormant provider)
+
+The original `rust/src/system_resources.rs` reads fixed `/proc/stat`,
+`/proc/meminfo`, `/proc/loadavg`, cgroup v2 root memory/cpu quota then
+v1 memory/cpu fallback; native Rust std available_parallelism also
+consults the current process's cgroup membership and mount info.
+Previous C `system_resource_local_collect.c` and
+`system_resource_parallelism.c` deliberately accepted injected private
+test directory FDs and used nonblocking nofollow opens. Those opens
+alone do **not** exclude a regular file or directory bind mounted
+inside a trusted root. They remain unchanged for synthetic fixtures.
+
+New `system_resource_kernel_fd.c` implements actual Linux kernel-FD
+admission, independent of test markers. Root names are a closed enum:
+`/proc`, `/sys/fs/cgroup`, and the explicitly named v1 cpu,
+cpu,cpuacct, memory controller paths. Fixed absolute root acquisition
+uses `openat2` with O_PATH/NOFOLLOW/CLOEXEC/DIRECTORY and
+RESOLVE_NO_SYMLINKS/NO_MAGICLINKS (root acquisition itself must cross
+its mount). `fstatfs` requires PROC_SUPER_MAGIC or CGROUP{,2}_SUPER_MAGIC
+as appropriate; `statx` on pinned FD with AT_EMPTY_PATH additionally
+requires type, inode, STATX_MNT_ID and supported STATX_ATTR_MOUNT_ROOT.
+Proc root additionally needs the kernel root inode 1 and the current
+process's numeric PID matching `readlinkat("self")`; it never follows
+the self symlink. Current process acquisition is a numeric directory
+open on that same pinned mount.
+
+Only one nonempty basename <=255 bytes per child; reject "."/"..",
+slash, symlink/magic link and cross-mount lookups with
+RESOLVE_BENEATH|NO_SYMLINKS|NO_MAGICLINKS|NO_XDEV. Directory handles
+are O_PATH, regular file handles nonblocking readonly. Verify each
+child's actual type, filesystem magic, mount ID against its parent;
+parent identity also checked again before every open. Handles own
+their descriptor; no path reopen after root acquisition, no unguarded
+fallback if syscall/attribute support unavailable. Borrowed directory
+FDs are only for identity/introspection; never pass these to old
+synthetic unguarded collectors. A future live collector must route
+every fixed-file/subdirectory/membership-component open through this
+provider, enforce the collection deadline, and separately review the
+mount namespace/device trust and v1 controller mapping. Unsupported
+or ambiguous layouts (including a v1 tmpfs aggregator) are held; only
+explicit controller mount paths are candidate v1 roots, not proof of
+controller membership. No arbitrary mountinfo-supplied path follows.
+
+Tests run in a separate user/mount/PID namespace with a freshly
+mounted proc for its PID namespace; only actual FD identity and open
+admission are tested, **no proc/cgroup metric contents are read**.
+Same-FS proc file bind, foreign regular/FIFO bind, foreign PID
+directory overmount, magic/symlink/traversal/refused file type,
+wrong filesystem roots, fake ordinary roots and proc-subtree root
+bind are rejected. Pinned original proc and process FDs continue
+to open their own mount's verified children across a path overmount.
+Fresh additional private cgroup namespace plus an actual newly
+mounted read-only cgroup2 at a temporary empty directory, then a
+private bind to fixed /sys/fs/cgroup, provides a positive kernel
+identity test including readonly flag and no-cross-mount child
+checks; no cgroup controller/member modifications or content reads.
+This proves the new private namespace's visible cgroup2 mount,
+not the enclosing host's cgroup tree. Whole genuine kernel filesystem
+bind roots can be valid; FS/mount identity does not establish the
+global cgroup root or controller membership. v1 kernel positive
+qualification remains unperformed; fake ordinary/symlink/FIFO v1
+candidate roots are denied. If new cgroup namespace/mount is
+unavailable on another runner, the test reports explicit skipped
+positive qualification rather than probing its existing real mount.
+
+This module is built only in a dedicated private identity test
+target. The original C local collector and parallelism fixtures
+remain separate and are regression-tested. No production route,
+database, HTTP, real GPU, host metric, or deployment change; the
+217-route counts and GET /system/resources not_started stay unchanged.
