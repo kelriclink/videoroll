@@ -2391,11 +2391,22 @@ int vr_subtitle_job_get(vr_db_pool *database, const char *job_id,
         " ('audio_wav','segments_json','subtitle_srt','subtitle_ass','video_final','log')),'[]'::jsonb))::text FROM picked p";
     vr_db_result *row = NULL;
     char id[37];
+    unsigned char parsed[16];
+    static const char hex[] = "0123456789abcdef";
     *response = NULL;
-    if (!vr_subtitle_uuid(job_id, strlen(job_id), id)) {
+    /* Rust Path<Uuid> accepts a case-insensitive URN prefix. Keep this
+     * read-side parser local: mutation request UUID validation is unchanged. */
+    if (!vr_agent_uuid_parse(job_id, strlen(job_id), parsed)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid subtitle job UUID");
         return 400;
     }
+    size_t pos = 0U;
+    for (size_t i = 0U; i < sizeof(parsed); ++i) {
+        if (i == 4U || i == 6U || i == 8U || i == 10U) id[pos++] = '-';
+        id[pos++] = hex[parsed[i] >> 4U];
+        id[pos++] = hex[parsed[i] & 15U];
+    }
+    id[pos] = '\0';
     if (!vr_db_query_params(database, sql, 1, (const char *const[]){id}, &row, error)) return 500;
     int code = 500;
     if (vr_db_result_rows(row) == 0U) {
