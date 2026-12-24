@@ -3,6 +3,7 @@
 import argparse,json,os,pathlib,subprocess,tempfile
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
+from http.client import RemoteDisconnected
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 import sau_direct_intake_fixture as h
@@ -15,7 +16,11 @@ def raw_request(port,p,body):
     req=Request(f"http://127.0.0.1:{port}/sau/{p}/publish",headers={"Content-Type":"application/json","x-videoroll-internal-token":h.TOKEN},data=body if isinstance(body,bytes) else json.dumps(body,ensure_ascii=False).encode(),method="POST")
     try:r=urlopen(req,timeout=12)
     except HTTPError as e:r=e
-    with r:return r.status,json.load(r)
+    with r:
+        raw=r.read()
+        try:value=json.loads(raw)
+        except ValueError:value=raw.decode("utf-8","replace")
+        return r.status,value
 
 def driver(root,db,marker,p,body):
     env={"PATH":os.environ["PATH"],"VR_SAU_INTAKE_FIXTURE_ROOT":str(root),
@@ -143,6 +148,64 @@ def main():
                         assert out==(500,{"detail":"internal server error"}) and h.state(t)==snap
                 finally:f.sql(f"DROP TRIGGER fixture_typed_fail ON {table}")
             f.sql("DROP FUNCTION fixture_typed_fail()")
+            # Whole original DTO is decoded before semantic mismatch or force retry.
+            for bad in (
+                lambda b:{k:v for k,v in {**b,"force_retry":True}.items() if k!="video"},
+                lambda b:{k:v for k,v in {**b,"force_retry":True}.items() if k!="meta"},
+                lambda b:{**b,"force_retry":True,"cover":{"type":"storage"}},
+                lambda b:{**b,"force_retry":True,"batch_id":"not-a-uuid"},
+                lambda b:{**b,"platform":"kuaishou","video":{"type":False,"key":"x"}},
+                lambda b:{**b,"platform":"kuaishou","task_id":"bad"}
+            ):
+                t=h.task();body=bad(make(t,"xiaohongshu",A));before=h.state(t)
+                rr=raw_request(port,"xiaohongshu",body);cr=driver(root,db,marker,"xiaohongshu",body)
+                assert rr[0]==422 and cr[0]==501 and h.state(t)==before,(rr,cr)
+            # Rust decodes full historical JSONB response (not only selected
+            # keys) after admission/repair. Known impossible serde values
+            # must roll back even after enqueue and operation key assignment.
+            for raw in ("["*128+"0"+"]"*128,"1e309","-1e309",'{"fraction":0.5,"deep":'+ "["*127+"0"+"]"*127+"}"):
+                for state in ("submitting","published"):
+                    t=h.task();body=make(t,"xiaohongshu",A);j=h.prior(t,status=state)
+                    f.sql(f"UPDATE publish_jobs SET response_json={f.literal(raw)}::jsonb WHERE id='{j}'")
+                    before=h.state(t);rr=raw_request(port,"xiaohongshu",body);cr=driver(root,db,marker,"xiaohongshu",body)
+                    assert rr==cr==(500,{"detail":"internal server error"}) and h.state(t)==before,(raw[:40],state,rr,cr)
+            for raw in ("null","["*127+"0"+"]"*127,'{"a":18446744073709551615,"b":-9223372036854775808}','{"nested":{"a":true,"b":[]}}'):
+                rt=h.task();ct=h.task();rb=make(rt,"xiaohongshu",A);cb=make(ct,"xiaohongshu",A)
+                for t in (rt,ct):
+                    j=h.prior(t);f.sql(f"UPDATE publish_jobs SET response_json={f.literal(raw)}::jsonb WHERE id='{j}'")
+                rr=raw_request(port,"xiaohongshu",rb);cr=driver(root,db,marker,"xiaohongshu",cb)
+                assert rr[0]==cr[0]==200 and normalize(h.state(rt),rt)==normalize(h.state(ct),ct),(raw[:50],rr,cr)
+            for expr in ("NULL","to_jsonb(repeat('x',131073))","'1e308'::jsonb","'0.5'::jsonb"):
+                t=h.task();body=make(t,"xiaohongshu",A);j=h.prior(t)
+                f.sql(f"UPDATE publish_jobs SET response_json={expr} WHERE id='{j}'")
+                before=h.state(t);cr=driver(root,db,marker,"xiaohongshu",body)
+                if expr=="NULL":
+                    assert cr[0]==200 and raw_request(port,"xiaohongshu",body)==cr
+                else:assert cr[0]==501 and h.state(t)==before
+            # Chrono decoding in Rust only on submitting + started_at,
+            # then lease_until if started_at NULL. Inactive branches must
+            # not be rejected simply because a different field is unusual.
+            for col in ("started_at","lease_until"):
+                for ts in ("infinity","-infinity"):
+                    t=h.task();body=make(t,"xiaohongshu",A);j=h.prior(t)
+                    f.sql(f"UPDATE publish_jobs SET {col}='{ts}' WHERE id='{j}'")
+                    before=h.state(t)
+                    prior_panics=(root/"rust.log").read_text().count("NaiveDateTime + TimeDelta")
+                    try:rr=raw_request(port,"xiaohongshu",body)
+                    except RemoteDisconnected:rr="disconnect"
+                    cr=driver(root,db,marker,"xiaohongshu",body)
+                    # SQLx binary chrono overflow panics in the original
+                    # task; C refuses safely rather than dropping HTTP.
+                    assert rr=="disconnect" and (root/"rust.log").read_text().count("NaiveDateTime + TimeDelta")>prior_panics and cr==(500,{"detail":"internal server error"}) and h.state(t)==before,(col,ts,rr,cr)
+            for state,started,col in (("submitting",True,"lease_until"),("unknown",False,"started_at"),("published",False,"lease_until")):
+                t=h.task();body=make(t,"xiaohongshu",A);j=h.prior(t,status=state,started=started)
+                f.sql(f"UPDATE publish_jobs SET {col}='infinity' WHERE id='{j}'")
+                before=h.state(t);rr=raw_request(port,"xiaohongshu",body);cr=driver(root,db,marker,"xiaohongshu",body)
+                assert rr==cr and rr[0]==200 and h.state(t)==before,(state,col,rr,cr)
+            t=h.task();body=make(t,"xiaohongshu",A);j=h.prior(t)
+            f.sql(f"UPDATE publish_jobs SET lease_until='280000-01-01' WHERE id='{j}'")
+            before=h.state(t);assert driver(root,db,marker,"xiaohongshu",body)[0]==501 and h.state(t)==before
+            print("PASS typed whole DTO precedence, historical receipt depth/range/NULL/hold rollback, and chrono short-circuit order",flush=True)
             print("PASS typed native exact historical replay/repair and legacy collision, account validation, mixed ownership, six-way concurrent intake, immediate/deferred rollback",flush=True)
             print("PASS typed XHS/Kuaishou actual canonical admission: four new/replay pairs; 15 exact no-write refusals; five unsupported no-write holds; original prior receipt ownership ordering",flush=True)
         finally:

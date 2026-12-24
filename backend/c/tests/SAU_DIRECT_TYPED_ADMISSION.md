@@ -62,3 +62,36 @@ owner-only /tmp root exact Unix socket URI with marker, fixed original
 synthetic HMAC router, loopback-only namespace; trace verifies each
 execution sees only the disposable Unix socket, no worker/network or
 real credential. Prior fixed driver entry remains unchanged.
+
+Independent review hardening: require every original typed request field
+(including required meta/video and optional cover/batch UUID) before
+handler semantic mismatch/force retry checks. Unqualified Axum extractor
+errors are held 501, not falsely matched to a later handler response.
+The dormant transaction uses 5-second per-statement and 3-second lock
+limits, not a total transaction deadline; these are safety bounds, not
+Rust waiting-time parity. Account name and existing operation key are
+bounded at 4096 bytes. Receipt guard runs after repair but before commit:
+full historical response_json SQL NULL or valid bounded integer Value is
+allowed; actual depth >=128 or definitely overflowing 310+ decimal digit
+integral magnitude is refused 500, after rolling back any earlier enqueue.
+Intermediate values (including 2e308, which may be original 500), fractional
+or otherwise ambiguous numeric serialization, and excessive response/receipt
+size are 501 no-write holds. Do not claim exact behavior for these held
+values. Chrono started_at is considered only for submitting jobs;
+lease_until is decoded only if started_at is NULL. SQLx 0.8.6 binary
+chrono decoding can panic on infinity (chrono 0.4.45 NaiveDateTime +
+TimeDelta overflow), while C returns controlled 500 with no mutation.
+Other finite dates beyond canonical years 1..9999 hold501 if decoded;
+unused fields on terminal or already-started receipts are not filtered.
+
+Actual hardened serial suite exit0: six malformed full-DTO precedence
+cases (Rust 422, C501 held), eight historical depth/range decode errors
+(never-started repair and terminal rows, Rust/C500 exact with full rows
+unchanged), four valid bounded response rows (including depth127 and
+integer extremes), NULL replay and three oversized/ambiguous holds.
+Four explicit infinity scenarios verified original panic log and connection
+closure vs controlled C500, all unchanged; three ignored timestamp cases
+confirmed exact successful original/C response and subsequent healthy
+router use. One out-of-range finite timestamp held501. Full prior typed
+suite and fixed no-batch/explicit-batch fixture regression passed serially
+on same final build (one disposable PG at a time). No live HTTP route.

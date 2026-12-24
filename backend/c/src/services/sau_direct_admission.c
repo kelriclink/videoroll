@@ -146,28 +146,37 @@ static int ref(yyjson_val *v,char **kind,char **key,vr_error *e){
     if(!*kind||!*key)return fail(e,500,"internal server error");
     return 200;
 }
+static bool typed_ref(yyjson_val *v){
+    if(!yyjson_is_obj(v))return false;
+    yyjson_val *kind=yyjson_obj_get(v,"type");
+    return yyjson_is_str(yyjson_obj_get(v,"key"))&&(!kind||yyjson_is_str(kind));
+}
 static int parse(const char *path,const char *json,size_t len,request *r,vr_error *e){
-    if(strcmp(path,"xiaohongshu")&&strcmp(path,"kuaishou")){
-        char *canonical=trim(path,strlen(path));
-        if(!canonical)return fail(e,500,"internal server error");
-        bool recognized=ascii_equal(canonical,"xiaohongshu")||ascii_equal(canonical,"kuaishou")||ascii_equal(canonical,"douyin");
-        free(canonical);
-        return fail(e,recognized?501:400,recognized?"canonical SAU path/platform subset not qualified":"invalid input: publish platform mismatch");
-    }
     if(!json||!len||len>131072U)return fail(e,501,"canonical SAU request budget exceeded");
     yyjson_doc *d=yyjson_read(json,len,YYJSON_READ_NUMBER_AS_RAW);yyjson_val *v=d?yyjson_doc_get_root(d):NULL;
     int status=501;const char *detail="canonical SAU typed JSON subset required";
     if(!yyjson_is_obj(v)||!shape(v,0))goto done;
     yyjson_val *p=yyjson_obj_get(v,"platform"),*retry=yyjson_obj_get(v,"force_retry"),*batch=yyjson_obj_get(v,"batch_id"),*meta=yyjson_obj_get(v,"meta");
-    if(!yyjson_is_str(p)||!uuid(yyjson_obj_get(v,"task_id"),r->task)||!uuid(yyjson_obj_get(v,"account_id"),r->account)||(retry&&!yyjson_is_bool(retry)))goto done;
+    /* Axum decodes every typed field before the handler's semantic
+     * platform and force_retry checks. Unqualified extractor errors hold501. */
+    yyjson_val *cover=yyjson_obj_get(v,"cover"),*video=yyjson_obj_get(v,"video");
+    char batch_id[37];
+    if(!yyjson_is_str(p)||!uuid(yyjson_obj_get(v,"task_id"),r->task)||!uuid(yyjson_obj_get(v,"account_id"),r->account)||
+       (retry&&!yyjson_is_bool(retry))||!meta||!typed_ref(video)||
+       (cover&&!yyjson_is_null(cover)&&!typed_ref(cover))||
+       (batch&&!yyjson_is_null(batch)&&!uuid(batch,batch_id)))goto done;
+    if(strcmp(path,"xiaohongshu")&&strcmp(path,"kuaishou")){
+        char *canonical=trim(path,strlen(path));
+        if(!canonical){status=500;detail="internal server error";goto done;}
+        bool recognized=ascii_equal(canonical,"xiaohongshu")||ascii_equal(canonical,"kuaishou")||ascii_equal(canonical,"douyin");
+        free(canonical);status=recognized?501:400;detail=recognized?"canonical SAU path/platform subset not qualified":"invalid input: publish platform mismatch";goto done;
+    }
     if(strcmp(path,yyjson_get_str(p))){status=400;detail="invalid input: publish platform mismatch";goto done;}
     if(retry&&yyjson_get_bool(retry)){status=409;detail="conflict: unknown receipt requires independent reconciliation; force retry disabled";goto done;}
     if(batch&&!yyjson_is_null(batch)){detail="canonical SAU explicit batch not yet qualified";goto done;}
     snprintf(r->platform,sizeof r->platform,"%s",path);
-    status=ref(yyjson_obj_get(v,"video"),&r->video_type,&r->video_key,e);if(status!=200)goto owned_error;
-    yyjson_val *cover=yyjson_obj_get(v,"cover");
+    status=ref(video,&r->video_type,&r->video_key,e);if(status!=200)goto owned_error;
     if(cover&&!yyjson_is_null(cover)){status=ref(cover,&r->cover_type,&r->cover_key,e);if(status!=200)goto owned_error;}
-    if(!meta){status=501;goto done;}
     status=normalize(meta,path,&r->meta,e);if(status!=200)goto owned_error;
     yyjson_val *options=yyjson_obj_get(v,"platform_options");
     size_t n=0;r->options=options?yyjson_val_write(options,0,&n):strdup("{}");
@@ -198,11 +207,56 @@ static bool pred(vr_db_transaction *tx,const char *sql,int n,const char *const p
     vr_db_result_free(r);return ok;
 }
 
-static bool receipt(vr_db_transaction *tx,const char *job,char **body,vr_error *e){
-    const char *p[]={job};vr_db_result *r=NULL;size_t n=0;
-    bool ok=query(tx,"SELECT jsonb_build_object('job_id',id,'platform',platform::text,'state',state::text,'external_id',external_id,'external_url',external_url,'response',response_json)::text FROM publish_jobs WHERE id=$1::uuid",1,p,&r,e)&&vr_db_result_rows(r)==1;
-    const char *s=ok?vr_db_result_value(r,0,0,&n):NULL;
-    *body=s?strndup(s,n):NULL;vr_db_result_free(r);return *body!=NULL;
+/* PostgreSQL JSONB text can exceed serde_json::Value's default depth
+ * or f64 range even though PostgreSQL accepts it. Check complete response
+ * before receipt serialization/commit, after admission/repair as Rust
+ * does. The transaction rolls back if decoding is unsafe. */
+static int receipt_value(yyjson_val *v,unsigned depth){
+    if(yyjson_is_raw(v)){
+        size_t n=yyjson_get_len(v);const char *s=yyjson_get_raw(v);
+        if(valid_integer(s,n))return 200;
+        /* PostgreSQL numeric::text expands 1e309 to 310 decimal digits.
+         * Anything with >=310 integral digits and no exponent is surely
+         * beyond finite f64. Near extrema/fractions hold501 instead. */
+        size_t i=(n&&s[0]=='-')?1U:0U,start=i;
+        while(i<n&&s[i]>='0'&&s[i]<='9')i++;
+        if(i-start>=310U&&(i==n||s[i]=='.'))return 500;
+        return 501;
+    }
+    int status=200;
+    if(yyjson_is_arr(v)||yyjson_is_obj(v)){
+        if(depth>=128U)return 500;
+        if(yyjson_is_arr(v)){
+            yyjson_arr_iter it=yyjson_arr_iter_with(v);yyjson_val *item;
+            while((item=yyjson_arr_iter_next(&it))){
+                int rc=receipt_value(item,depth+1U);if(rc==500)return rc;if(rc!=200)status=rc;
+            }
+        }else{
+            yyjson_obj_iter it=yyjson_obj_iter_with(v);yyjson_val *key;
+            while((key=yyjson_obj_iter_next(&it))){
+                int rc=receipt_value(yyjson_obj_iter_get_val(key),depth+1U);if(rc==500)return rc;if(rc!=200)status=rc;
+            }
+        }
+    }
+    return status;
+}
+static unsigned receipt(vr_db_transaction *tx,const char *job,char **body,vr_error *e,const char **detail){
+    const char *p[]={job};vr_db_result *r=NULL;size_t n=0;unsigned status=500;yyjson_doc *doc=NULL;
+    if(!query(tx,"SELECT response_json IS NULL,CASE WHEN octet_length(response_json::text)<=131072 THEN response_json::text END FROM publish_jobs WHERE id=$1::uuid",1,p,&r,e)||vr_db_result_rows(r)!=1)goto done;
+    if(!col(r,0,"t")){
+        const char *raw=vr_db_result_value(r,0,1,&n);
+        if(!raw){status=501;*detail="historical SAU response exceeds canonical receipt budget";goto done;}
+        doc=yyjson_read(raw,n,YYJSON_READ_NUMBER_AS_RAW);
+        if(!doc){status=501;*detail="historical SAU response parse not qualified";goto done;}
+        int rc=receipt_value(yyjson_doc_get_root(doc),1U);
+        if(rc!=200){status=(unsigned)rc;if(rc==501)*detail="historical SAU numeric receipt not qualified";goto done;}
+    }
+    vr_db_result_free(r);r=NULL;
+    if(!query(tx,"SELECT CASE WHEN octet_length(v::text)<=262144 THEN v::text END FROM (SELECT jsonb_build_object('job_id',id,'platform',platform::text,'state',state::text,'external_id',external_id,'external_url',external_url,'response',response_json) AS v FROM publish_jobs WHERE id=$1::uuid) receipt",1,p,&r,e)||vr_db_result_rows(r)!=1)goto done;
+    const char *s=vr_db_result_value(r,0,0,&n);
+    if(!s){status=501;*detail="historical SAU receipt exceeds canonical budget";goto done;}
+    *body=strndup(s,n);if(*body)status=200;
+done:yyjson_doc_free(doc);vr_db_result_free(r);return status;
 }
 static unsigned enqueue(vr_db_transaction *tx,const char *job,vr_error *e,const char **detail){
     char key[64],event[37],op[37];vr_db_result *r=NULL;size_t n=0;
@@ -210,8 +264,8 @@ static unsigned enqueue(vr_db_transaction *tx,const char *job,vr_error *e,const 
     snprintf(key,sizeof(key),"publish-job:%s",job);
     if(!uuid4(event)||!uuid4(op))goto done;
     const char *p[]={job,key};
-    if(!query(tx,"UPDATE publish_jobs SET operation_key=COALESCE(NULLIF(operation_key,''),$2) WHERE id=$1::uuid RETURNING operation_key",2,p,&r,e)||vr_db_result_rows(r)!=1)goto done;
-    const char *s=vr_db_result_value(r,0,0,&n);if(!s||!(actual=strndup(s,n)))goto done;
+    if(!query(tx,"UPDATE publish_jobs SET operation_key=COALESCE(NULLIF(operation_key,''),$2) WHERE id=$1::uuid RETURNING CASE WHEN octet_length(operation_key)<=4096 THEN operation_key END",2,p,&r,e)||vr_db_result_rows(r)!=1)goto done;
+    const char *s=vr_db_result_value(r,0,0,&n);if(!s){status=501;*detail="historical SAU operation key exceeds canonical budget";goto done;}if(!(actual=strndup(s,n)))goto done;
     const char *ev[]={event,job,actual};
     if(!command(tx,"INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,task_name,args_json,operation_key,status) SELECT $1::uuid,'publish.dispatch','publish_job',$2::text,'social_publisher.process_job',jsonb_build_object('args',jsonb_build_array($2::text),'queue','social_publish'),$3::text,'native_pending' WHERE NOT EXISTS(SELECT 1 FROM outbox_events WHERE operation_key=$3::text)",3,ev,false,e))goto done;
     const char *keyp[]={actual};
@@ -229,25 +283,34 @@ static int admit(vr_db_pool *db,const request *q,char **body,vr_error *e){
     bool found=false,published=false,repair=false;char *name=NULL;
     unsigned status=500;const char *detail="internal server error";
     const char *p[]={q->task};
-    if(!vr_db_transaction_begin(db,&tx,e))goto done;
+    if(!vr_db_transaction_begin(db,&tx,e)||!command(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,false,e)||!command(tx,"SET LOCAL lock_timeout='3000ms'",0,NULL,false,e))goto done;
     if(!query(tx,"SELECT status::text,runtime_owner,source_license::text FROM tasks WHERE id=$1::uuid FOR UPDATE",1,p,&r,e))goto done;
     if(!vr_db_result_rows(r)){status=404;detail="resource not found: task not found";goto done;}
     if(!col(r,1,"rust")||col(r,2,"unknown")){status=409;detail="conflict: native SAU publication requires a Rust-owned licensed task";goto done;}
     published=col(r,0,"published");bool canceled=col(r,0,"canceled");
     vr_db_result_free(r);r=NULL;
     const char *ap[]={q->account};
-    if(!query(tx,"SELECT platform::text,is_active,check_state,name FROM accounts WHERE id=$1::uuid FOR UPDATE",1,ap,&r,e))goto done;
+    if(!query(tx,"SELECT platform::text,is_active,check_state,CASE WHEN octet_length(name)<=4096 THEN name END FROM accounts WHERE id=$1::uuid FOR UPDATE",1,ap,&r,e))goto done;
     if(!vr_db_result_rows(r)||!col(r,0,q->platform)||!col(r,1,"t")){status=400;detail="invalid input: active account for platform not found";goto done;}
     if(!col(r,2,"valid")){status=400;detail="invalid input: social account must be validated before publishing";goto done;}
-    size_t n=0;const char *v=vr_db_result_value(r,0,3,&n);if(!v||!(name=strndup(v,n)))goto done;
+    size_t n=0;const char *v=vr_db_result_value(r,0,3,&n);if(!v){status=501;detail="SAU account name exceeds canonical budget";goto done;}if(!(name=strndup(v,n)))goto done;
     vr_db_result_free(r);r=NULL;
     const char *login[]={q->platform,name};
     if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE runtime_engine='rust-sau-login' AND status IN('pending','processing') AND request_json->>'platform'=$1 AND request_json->>'account_name'=$2)",2,login,&found,e))goto done;
     if(found){status=409;detail="conflict: account is busy; wait for browser login";goto done;}
     const char *prior[]={q->task,q->account,q->platform};
-    if(!query(tx,"SELECT id::text,(state::text='submitting' AND started_at IS NULL AND lease_until IS NULL) FROM publish_jobs WHERE task_id=$1::uuid AND platform::text=$3 AND account_id=$2::uuid AND state::text IN('submitting','submitted','unknown','published') ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",3,prior,&r,e))goto done;
+    if(!query(tx,"SELECT id::text,state::text,CASE WHEN started_at IS NULL THEN 'null' WHEN NOT isfinite(started_at) THEN 'invalid' WHEN EXTRACT(YEAR FROM started_at) BETWEEN 1 AND 9999 THEN 'finite' ELSE 'held' END,CASE WHEN lease_until IS NULL THEN 'null' WHEN NOT isfinite(lease_until) THEN 'invalid' WHEN EXTRACT(YEAR FROM lease_until) BETWEEN 1 AND 9999 THEN 'finite' ELSE 'held' END FROM publish_jobs WHERE task_id=$1::uuid AND platform::text=$3 AND account_id=$2::uuid AND state::text IN('submitting','submitted','unknown','published') ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",3,prior,&r,e))goto done;
     if(vr_db_result_rows(r)){
-        size_t m=0;const char *s=vr_db_result_value(r,0,0,&m);if(!s||m!=36)goto done;memcpy(job,s,36);job[36]=0;repair=col(r,1,"t");vr_db_result_free(r);r=NULL;
+        size_t m=0;const char *s=vr_db_result_value(r,0,0,&m);if(!s||m!=36)goto done;memcpy(job,s,36);job[36]=0;
+        /* Original lazily decodes chrono started_at for submitting,
+         * then lease_until only when started_at is NULL. Infinity is
+         * out of chrono range; other unusual dates held conservatively. */
+        if(col(r,1,"submitting")){
+            if(col(r,2,"invalid")||(col(r,2,"null")&&col(r,3,"invalid"))){status=500;goto done;}
+            if(col(r,2,"held")||(col(r,2,"null")&&col(r,3,"held"))){status=501;detail="historical SAU timestamp not qualified";goto done;}
+            repair=col(r,2,"null")&&col(r,3,"null");
+        }
+        vr_db_result_free(r);r=NULL;
         if(repair){status=enqueue(tx,job,e,&detail);if(status!=200)goto done;status=500;}
     }else{
         vr_db_result_free(r);r=NULL;
@@ -268,7 +331,7 @@ static int admit(vr_db_pool *db,const request *q,char **body,vr_error *e){
         status=enqueue(tx,job,e,&detail);if(status!=200)goto done;status=500;
         if(!published&&!command(tx,"UPDATE tasks SET status='publishing',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid",1,p,true,e))goto done;
     }
-    if(!receipt(tx,job,body,e))goto done;
+    status=receipt(tx,job,body,e,&detail);if(status!=200)goto done;status=500;
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}tx=NULL;status=200;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);free(name);
