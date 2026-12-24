@@ -102,6 +102,55 @@ def main():
                     if i==12: assert a[1]["openai_base_url"] is None and a[1]["openai_temperature"] is None
                 assert before==snapshot()
                 print("PASS",i,expected,flush=True)
+            # Each original SELECT deserializes a full Value before ignored
+            # fields and provider selection are considered. Seed PostgreSQL
+            # numeric/deep Values directly rather than via Python floats.
+            entries=((0,2,"/api/v1",read.API),(1,3,"",read.HEADER))
+            keys=("subtitle.translate","subtitle.auto_profile","subtitle.model_providers")
+            error=(500,{"detail":"internal server error"})
+            seed(None,None,None)
+            baseline=read.call(instances[0][2],"/api/v1"+P,read.API)
+            assert baseline==(200,DEFAULTS)
+            def put(key,expression):
+                fixture.sql("INSERT INTO app_settings(key,value_json,version) VALUES('"+key+"',"+
+                            expression+",7) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=7")
+            def paired(want,c_want=None):
+                before=snapshot()
+                for ri,ci,prefix,headers in entries:
+                    a=read.call(instances[ri][2],prefix+P,headers)
+                    b=read.call(instances[ci][2],prefix+P,headers)
+                    assert a==want and b==(want if c_want is None else c_want),(a,b,want,c_want)
+                    assert SECRET not in repr(a) and SECRET not in repr(b)
+                    assert before==snapshot()
+            for key in keys:
+                for expression in ("'null'::jsonb","'true'::jsonb","'42'::jsonb",
+                                   "'\"text\"'::jsonb","'[]'::jsonb"):
+                    put(key,expression);paired(baseline)
+                for depth in (125,126,127,150):
+                    put(key,"jsonb_build_object('ignored',(repeat('[',"+str(depth)+")||'0'||repeat(']',"+str(depth)+"))::jsonb)")
+                    paired(error if depth>=127 else baseline)
+                for number in ("1e309","-1e309"):
+                    put(key,"jsonb_build_object('ignored',"+number+"::numeric)")
+                    paired(error)
+                for expression in ("jsonb_build_object('ignored',1.1e308::numeric)",
+                                   "jsonb_build_object('ignored',-1.1e308::numeric)",
+                                   "jsonb_build_object('ignored',repeat('x',4194304))"):
+                    put(key,expression);paired(baseline,error)
+                seed(None,None,None)
+            # Provider count is a business error only after all three
+            # Values qualify (including the catalog's own ignored fields).
+            seed({},PROFILE,{"providers":[{}]*201})
+            too_many=read.call(instances[0][2],"/api/v1"+P,read.API)
+            assert too_many==(400,{"detail":"invalid input: provider catalog exceeds configured limit"})
+            paired(too_many)
+            for key in keys:
+                seed({},PROFILE,{"providers":[{}]*201})
+                if key==keys[2]:
+                    put(key,"jsonb_build_object('providers',(SELECT jsonb_agg('{}'::jsonb) FROM generate_series(1,201)),'ignored',1e309::numeric)")
+                else:
+                    put(key,"jsonb_build_object('ignored',1e309::numeric)")
+                paired(error)
+            print("PASS three complete GET Values, roots/depth/overflow/bounds and catalog precedence",flush=True)
             seed({},PROFILE,{"providers":[PROVIDER]});before=snapshot()
             for i in (0,2): assert read.call(instances[i][2],"/api/v1"+P,{})[0]==401
             for i in (1,3):

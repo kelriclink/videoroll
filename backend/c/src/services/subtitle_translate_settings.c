@@ -14,6 +14,7 @@
 #include <unicode/ucasemap.h>
 
 #define SETTINGS_MAX (4U*1024U*1024U)
+_Static_assert(SETTINGS_MAX==4194304U,"update GET SQL byte limit with SETTINGS_MAX");
 /* Parity fixture checks every default against the canonical Rust JSON. */
 static const char defaults[] =
     "{\"default_provider\":\"openai\","
@@ -300,14 +301,29 @@ int vr_subtitle_translate_settings_read(vr_db_pool *db,char **response,const cha
     vr_json_document *in[3]={NULL},*out=NULL;
     *response=NULL; *detail="internal server error";
     int code=500;
-    if (!vr_db_query_params(db,
-        "SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.translate'),'{}')::text,"
-        "COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'),'{}')::text,"
-        "COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.model_providers'),'{}')::text",
-        0,NULL,&res,e)) return 500;
+    /* Rust read/selected_view deserializes all three complete Values, even
+     * if no selection matches and the offending field is never projected.
+     * Preserve the existing single-statement snapshot and per-row byte
+     * bound. Qualify every Value before the catalog size/business check.
+     * Text materialization below is not a hard PostgreSQL memory limit. */
+    static const char query[]=
+        "WITH stored AS (SELECT requested.ord,COALESCE(a.value_json,'{}'::jsonb) AS value"
+        " FROM (VALUES (0,'subtitle.translate'),(1,'subtitle.auto_profile'),"
+        " (2,'subtitle.model_providers')) AS requested(ord,key)"
+        " LEFT JOIN app_settings a ON a.key=requested.key)"
+        " SELECT CASE WHEN octet_length(value::text)>4194304 THEN NULL"
+        " WHEN jsonb_path_exists(value,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+        " OR jsonb_path_exists(value,'strict $.** ? (@.type() == \"number\" && (@ >= 1e309 || @ <= -1e309))') THEN NULL"
+        " WHEN jsonb_path_exists(value,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN NULL"
+        " ELSE value::text END FROM stored ORDER BY ord";
+    if (!vr_db_query_params(db,query,0,NULL,&res,e)) return 500;
     for (size_t i=0;i<3;i++) {
-        size_t n; const char *s=vr_db_result_value(res,0,i,&n);
-        if (!s || !vr_json_parse(s,n,SETTINGS_MAX,&in[i],e)) goto done;
+        size_t n; const char *s=vr_db_result_value(res,i,0,&n);
+        if (!s) {
+            vr_error_set(e,VR_ERROR_INTERNAL,"subtitle translation settings value exceeds qualified bounds");
+            goto done;
+        }
+        if (!vr_json_parse(s,n,SETTINGS_MAX,&in[i],e)) goto done;
     }
     vr_json_value rows=field(in[2],vr_json_root_value(in[2]),"providers");
     if (vr_json_value_is_array(in[2],rows) && vr_json_value_size(in[2],rows)>200) {
