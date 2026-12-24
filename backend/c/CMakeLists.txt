@@ -837,6 +837,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_model_proxy_result_fixture_test PRIVATE include)
     target_link_libraries(vr_model_proxy_result_fixture_test PRIVATE vr_yyjson)
     target_compile_options(vr_model_proxy_result_fixture_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    # Dormant virtual embedding outcome ledger, direct pure parser only.
+    add_executable(vr_embedding_virtual_receipts_test tests/embedding_virtual_receipts.c src/services/embedding_virtual_receipts.c src/services/subtitle_embedding_vector.c)
+    target_include_directories(vr_embedding_virtual_receipts_test PRIVATE include)
+    target_link_libraries(vr_embedding_virtual_receipts_test PRIVATE vr_json vr_yyjson)
+    target_compile_options(vr_embedding_virtual_receipts_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # Marker-gated private Unix PG no-op rebuild fixture; never link to HTTP.
     add_executable(vr_knowledge_rebuild_noop_fixture_test tests/knowledge_rebuild_noop_fixture.c src/services/knowledge_rebuild_noop_fixture.c)
     target_include_directories(vr_knowledge_rebuild_noop_fixture_test PRIVATE include)
