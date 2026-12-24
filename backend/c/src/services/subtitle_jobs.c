@@ -587,6 +587,23 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " OR COALESCE(lower(trim(split_part(created_by,';',1)))"
         " IN ('auto_youtube','youtube_home_scan','youtube_task_restart'),false)"
         " FROM tasks t WHERE t.id=$1::uuid FOR UPDATE OF t";
+    /* Selective retranslation's original V1Task visibility and eager
+     * Chrono timestamp decode precede terminal and snapshot checks.
+     * Keep shared request/action modes unchanged. This path does not
+     * serialize the task timestamps, so all Chrono-valid finite years
+     * representable by PostgreSQL are acceptable. */
+    static const char retranslate_task_sql[] =
+        "SELECT lower(t.status::text),t.runtime_owner,"
+        " COALESCE(lower(trim(origin_kind)) IN ('auto_youtube','youtube_home_scan','youtube_task_restart'),false)"
+        " OR COALESCE(lower(trim(split_part(created_by,';',1)))"
+        " IN ('auto_youtube','youtube_home_scan','youtube_task_restart'),false),"
+        " CASE WHEN t.created_at IS NULL OR t.updated_at IS NULL"
+        " OR NOT isfinite(t.created_at) OR NOT isfinite(t.updated_at) THEN 'invalid'"
+        " WHEN extract(year FROM t.created_at AT TIME ZONE 'UTC')>262142"
+        " OR extract(year FROM t.updated_at AT TIME ZONE 'UTC')>262142 THEN 'invalid'"
+        " ELSE 'ok' END FROM tasks t WHERE t.id=$1::uuid"
+        " AND (t.runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows v WHERE v.task_id=t.id))"
+        " FOR UPDATE OF t";
     static const char legacy_sql[] =
         "SELECT jsonb_build_object('job_id',id,'status',status::text)::text"
         " FROM subtitle_jobs WHERE task_id=$1::uuid AND status::text IN ('queued','running')"
@@ -695,14 +712,20 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     if (!vr_subtitle_read_request(body, length, &request, error)) goto done;
     const char *const task[] = {request.task_id};
     if (!vr_db_transaction_begin(database, &tx, error) ||
-        !vr_db_transaction_query(tx, task_sql, 1, task, &row, error)) goto done;
+        !vr_db_transaction_query(tx, action_mode==1?retranslate_task_sql:task_sql, 1, task, &row, error)) goto done;
     if (vr_db_result_rows(row) != 1U) {
         vr_error_set(error, VR_ERROR_NOT_FOUND, "V2 task not found");
         goto done;
     }
+    if (action_mode==1) {
+        const char *time_guard=vr_db_result_value(row,0U,3U,NULL);
+        if (!time_guard || strcmp(time_guard,"ok")) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"retranslation task timestamps cannot decode as Chrono UTC");goto done;
+        }
+    }
     const char *status = vr_db_result_value(row, 0U, 0U, NULL);
     if (strcmp(status, "published") == 0 || strcmp(status, "canceled") == 0 || strcmp(status, "publishing") == 0) {
-        vr_error_set(error, VR_ERROR_CONFLICT, "task is stopped or already publishing/published");
+        vr_error_set(error, VR_ERROR_CONFLICT,action_mode==1?"stopped or published task cannot retranslate":"task is stopped or already publishing/published");
         goto done;
     }
     const char *owner = vr_db_result_value(row, 0U, 1U, NULL);
