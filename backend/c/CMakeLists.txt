@@ -580,6 +580,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_executable(vr_sau_check_label_fixture EXCLUDE_FROM_ALL tests/sau_check_label_fixture.c)
         target_link_libraries(vr_sau_check_label_fixture PRIVATE vr_sau_check_label_fixture_core vr_yyjson)
         target_compile_options(vr_sau_check_label_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        # Dormant fictional SAU post-observation labels, no actual login or saved account.
+        add_library(vr_sau_login_label_fixture_core STATIC EXCLUDE_FROM_ALL src/services/sau_login_label_fixture.c)
+        target_include_directories(vr_sau_login_label_fixture_core PUBLIC include)
+        target_compile_options(vr_sau_login_label_fixture_core PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        add_executable(vr_sau_login_label_fixture EXCLUDE_FROM_ALL tests/sau_login_label_fixture.c)
+        target_link_libraries(vr_sau_login_label_fixture PRIVATE vr_sau_login_label_fixture_core vr_yyjson)
+        target_compile_options(vr_sau_login_label_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant V2 event read core: only the explicit disposable-DB
         # fixture links it; no live V2 router/server/install target.
         add_library(vr_workflow_event_read STATIC EXCLUDE_FROM_ALL src/services/workflow_event_read.c)
