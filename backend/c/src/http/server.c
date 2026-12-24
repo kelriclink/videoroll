@@ -223,9 +223,9 @@ static void *workdir_job_run(void *argument) {
     if(job->kind==VR_FS_KNOWLEDGE_VALIDATE||job->kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE){
         const char *detail=NULL;
         job->status=(unsigned int)(job->kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE
-            ?vr_knowledge_import_validate(job->dictionary_boundary,job->request_body,job->request_length,&job->cancelled,&detail)
+            ?vr_knowledge_import_validate(job->dictionary_boundary,job->request_body,job->request_length,&job->cancelled,&job->body,&detail)
             :vr_knowledge_upsert_validate(job->request_body,job->request_length,&job->cancelled,&detail,&job->plain_error));
-        if(detail){
+        if(detail&&!job->body){
             if(job->plain_error)job->body=strdup(detail);
             else{
                 char message[256];

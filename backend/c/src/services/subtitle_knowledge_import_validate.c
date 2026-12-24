@@ -1,13 +1,17 @@
 #include "videoroll/subtitle_knowledge_import_validate.h"
 #include "videoroll/subtitle_knowledge_import_rows.h"
+#include "videoroll/subtitle_knowledge_validate.h"
 #include "videoroll/dictionary_import_core.h"
 #include "videoroll/management.h"
 #include "yyjson.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unicode/utf8.h>
 
 #define KNOWLEDGE_IMPORT_ROWS 2000U
+#define KNOWLEDGE_IMPORT_SHAPE_MAX 524288U
+#define KNOWLEDGE_IMPORT_NO_EFFECT "knowledge import requires parser, embedding and persistence parity"
 typedef struct {
     const char *file;size_t file_len;
     char filename[256],format[21],lang[41],domain[201];
@@ -78,36 +82,123 @@ static const char *format_resolve(const form *f){
     if(eq_ascii_lower(s,n,"srt"))return "srt";
     return NULL;
 }
-static bool value_depth(yyjson_val *value,unsigned ancestors,const atomic_bool *cancelled){
+static bool value_depth(yyjson_val *value,unsigned ancestors,const atomic_bool *cancelled,bool *uncertain){
     if(!alive(cancelled))return false;
+    if(yyjson_is_num(value)){
+        double n=yyjson_get_num(value);
+        if(n>1e308||n< -1e308)*uncertain=true;
+    }
     if(!yyjson_is_obj(value)&&!yyjson_is_arr(value))return true;
     if(ancestors>=127U)return false;
     size_t i,n;yyjson_val *k,*v;
-    if(yyjson_is_arr(value)){yyjson_arr_foreach(value,i,n,v)if(!value_depth(v,ancestors+1U,cancelled))return false;}
-    else {yyjson_obj_foreach(value,i,n,k,v)if(!value_depth(v,ancestors+1U,cancelled))return false;}
+    if(yyjson_is_arr(value)){yyjson_arr_foreach(value,i,n,v)if(!value_depth(v,ancestors+1U,cancelled,uncertain))return false;}
+    else {yyjson_obj_foreach(value,i,n,k,v)if(!value_depth(v,ancestors+1U,cancelled,uncertain))return false;}
     return true;
 }
-static int json_guard(const char *s,size_t n,const atomic_bool *cancelled,const char **detail){
+static bool key_is(yyjson_val *v,const char *key){
+    return yyjson_is_str(v)&&yyjson_get_len(v)==strlen(key)&&!memcmp(yyjson_get_str(v),key,strlen(key));
+}
+/* Only errors proven to precede Rust create()'s first external/DB
+ * operation can enter a zero-effect receipt. Near-bound confidence
+ * conversions are deliberately held (C and Rust float rounding need not
+ * agree); exact type/kind/source errors use fixed original messages. */
+static bool qualified_error(yyjson_val *row,const char *detail){
+    static const char *fixed[]={
+        "invalid input: knowledge import item schema invalid",
+        "invalid input: item_type must be term or document",
+        "invalid input: term is required for term items",
+        "invalid input: translation is required for term items",
+        "invalid input: title or content is required for document items"
+    };
+    if(!detail)return false;
+    for(size_t i=0;i<sizeof(fixed)/sizeof(*fixed);i++)if(!strcmp(detail,fixed[i]))return true;
+    yyjson_val *k,*v,*confidence=NULL;size_t i,n;
+    yyjson_obj_foreach(row,i,n,k,v)if(key_is(k,"confidence"))confidence=v;
+    /* Rust checks confidence before sources. Even if the C conversion
+     * landed inside [0,1], do not claim a sources error when an explicit
+     * confidence may have rounded differently in Rust. */
+    if(!strcmp(detail,"invalid input: sources must contain objects"))return !confidence;
+    if(strcmp(detail,"invalid input: confidence must be between 0 and 1")||
+       !yyjson_is_num(confidence))return false;
+    double value=yyjson_get_num(confidence);
+    return value< -1e-6||value>1.000001;
+}
+/* No DB, config, provider or callback exists on this path. Do not
+ * serialize a receipt until every parsed row proves skipped/invalid;
+ * any eligible or uncertain row holds the ENTIRE batch at 501. */
+static int zero_effect_receipt(const char *format,const form *f,yyjson_val *entries,
+                               size_t parsed,char **response,const char **detail){
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root=doc?yyjson_mut_obj(doc):NULL,*errors=doc?yyjson_mut_arr(doc):NULL;
+    size_t skipped=0,failed=0,index=0,i,n;
+    int status=500;
+    *detail="internal server error";
+    if(!root||!errors)goto done;
+    yyjson_mut_doc_set_root(doc,root);
+    yyjson_val *row;
+    if(entries){
+        yyjson_arr_foreach(entries,i,n,row){
+            if(!yyjson_is_obj(row))continue;
+            ++index;
+            if(!alive(f->cancelled)){status=503;*detail="knowledge import interrupted";goto done;}
+            size_t len=0;char *raw=yyjson_val_write(row,0,&len);
+            if(!raw)goto done;
+            char *prepared=NULL;const char *row_detail=NULL;
+            int code=vr_knowledge_import_prepare_row(raw,len,f->lang,f->lang_len,
+                     f->domain,f->domain_len,f->cancelled,&prepared,&row_detail);
+            free(raw);free(prepared);
+            if(code==204){++skipped;continue;}
+            if(!alive(f->cancelled)){status=503;*detail="knowledge import interrupted";goto done;}
+            if(code!=400||!qualified_error(row,row_detail)){
+                status=501;*detail=KNOWLEDGE_IMPORT_NO_EFFECT;goto done;
+            }
+            if(++failed<=50U){
+                char position[16];int written=snprintf(position,sizeof(position),"%zu",index);
+                yyjson_mut_val *item=yyjson_mut_obj(doc);
+                if(written<=0||(size_t)written>=sizeof(position)||!item||
+                   !yyjson_mut_obj_add_strcpy(doc,item,"row",position)||
+                   !yyjson_mut_obj_add_strcpy(doc,item,"error",row_detail)||
+                   !yyjson_mut_arr_append(errors,item))goto done;
+            }
+        }
+    }
+    if(index!=parsed||!yyjson_mut_obj_add_strcpy(doc,root,"format",format)||
+       !yyjson_mut_obj_add_uint(doc,root,"parsed",parsed)||
+       !yyjson_mut_obj_add_uint(doc,root,"imported",0U)||
+       !yyjson_mut_obj_add_uint(doc,root,"failed",failed)||
+       !yyjson_mut_obj_add_uint(doc,root,"skipped",skipped)||
+       !yyjson_mut_obj_add_val(doc,root,"ids",yyjson_mut_arr(doc))||
+       !yyjson_mut_obj_add_val(doc,root,"errors",errors))goto done;
+    if(!alive(f->cancelled)){status=503;*detail="knowledge import interrupted";goto done;}
+    *response=yyjson_mut_write(doc,0,NULL);
+    if(*response){status=200;*detail=NULL;}
+done:
+    yyjson_mut_doc_free(doc);return status;
+}
+static int json_read(const char *s,size_t n,const form *f,char **response,const char **detail){
     yyjson_doc *doc=yyjson_read(s,n,0);
     if(!doc){*detail="invalid input: invalid knowledge import JSON";return 400;}
-    yyjson_val *root=yyjson_doc_get_root(doc),*entries=root,*k,*v;size_t i,count;int status=501;
-    if(!value_depth(root,0U,cancelled)){*detail="invalid input: invalid knowledge import JSON";status=400;goto done;}
+    yyjson_val *root=yyjson_doc_get_root(doc),*entries=root,*k,*v;size_t i,count;
+    int status=501;bool uncertain=false;
+    if(!value_depth(root,0U,f->cancelled,&uncertain)){*detail="invalid input: invalid knowledge import JSON";status=400;goto done;}
     if(yyjson_is_obj(root)){
-        yyjson_obj_foreach(root,i,count,k,v)if(yyjson_is_str(k)&&yyjson_get_len(k)==5U&&!memcmp(yyjson_get_str(k),"items",5U))entries=v;
+        yyjson_obj_foreach(root,i,count,k,v)if(key_is(k,"items"))entries=v;
     }
     if(!yyjson_is_arr(entries)){*detail="invalid input: JSON import must be an array or object with items array";status=400;goto done;}
     size_t objects=0;
     yyjson_arr_foreach(entries,i,count,v){
-        if(!alive(cancelled))break;
-        if(yyjson_is_obj(v)&&++objects>KNOWLEDGE_IMPORT_ROWS){*detail="invalid input: knowledge import contains more than 2000 items";status=400;break;}
+        if(!alive(f->cancelled))goto done;
+        if(yyjson_is_obj(v)&&++objects>KNOWLEDGE_IMPORT_ROWS){*detail="invalid input: knowledge import contains more than 2000 items";status=400;goto done;}
     }
+    if(!uncertain&&yyjson_doc_get_val_count(doc)<=KNOWLEDGE_IMPORT_SHAPE_MAX)
+        status=zero_effect_receipt("json",f,entries,objects,response,detail);
 done:
     yyjson_doc_free(doc);return status;
 }
 int vr_knowledge_import_validate(const char *boundary,const char *body,size_t length,
-                                  const atomic_bool *cancelled,const char **detail){
-    if(!detail)return 500;
-    *detail="knowledge import requires parser, embedding and persistence parity";
+                                  const atomic_bool *cancelled,char **response,const char **detail){
+    if(!response||!detail)return 500;
+    *response=NULL;*detail=KNOWLEDGE_IMPORT_NO_EFFECT;
     if(!alive(cancelled)){*detail="knowledge import interrupted";return 503;}
     const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
     if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){*detail="conflict: V1 knowledge writes disabled";return 409;}
@@ -122,15 +213,27 @@ int vr_knowledge_import_validate(const char *boundary,const char *body,size_t le
     if(n>=3U&&!memcmp(data,"\xef\xbb\xbf",3U)){data+=3U;n-=3U;}
     if(!utf8(data,n)){*detail="invalid input: knowledge import file must be UTF-8";return 400;}
     status=501;
-    if(!strcmp(format,"json"))status=json_guard(data,n,cancelled,detail);
+    if(!strcmp(format,"json"))status=json_read(data,n,&f,response,detail);
     if(!strcmp(format,"csv")||!strcmp(format,"srt")){
-        /* Pure parser takes original raw file, strips initial BOM exactly
-         * once (CSV reader additionally strips its own leading BOM). */
+        /* Validate/count the complete file before any receipt. Nonempty
+         * SRT produces eligible document rows, so it always holds. */
+        size_t count=0;
         int parsed=vr_knowledge_import_rows(format,f.filename,f.file,f.file_len,
-             f.lang,f.lang_len,f.domain,f.domain_len,cancelled,NULL,NULL,detail);
+             f.lang,f.lang_len,f.domain,f.domain_len,cancelled,NULL,&count,detail);
         if(parsed!=200)status=parsed;
-        else *detail="knowledge import requires parser, embedding and persistence parity";
+        else if(!count)status=zero_effect_receipt(format,&f,NULL,0U,response,detail);
+        else if(!strcmp(format,"csv")){
+            char *rows=NULL;size_t again=0;
+            parsed=vr_knowledge_import_rows(format,f.filename,f.file,f.file_len,
+                 f.lang,f.lang_len,f.domain,f.domain_len,cancelled,&rows,&again,detail);
+            yyjson_doc *doc=parsed==200&&rows&&count==again?yyjson_read(rows,strlen(rows),0):NULL;
+            if(doc&&yyjson_doc_get_val_count(doc)<=KNOWLEDGE_IMPORT_SHAPE_MAX&&
+               yyjson_is_arr(yyjson_doc_get_root(doc)))
+                status=zero_effect_receipt(format,&f,yyjson_doc_get_root(doc),count,response,detail);
+            else *detail=KNOWLEDGE_IMPORT_NO_EFFECT;
+            yyjson_doc_free(doc);free(rows);
+        }else *detail=KNOWLEDGE_IMPORT_NO_EFFECT;
     }
-    if(!alive(cancelled)){*detail="knowledge import interrupted";return 503;}
+    if(!alive(cancelled)){free(*response);*response=NULL;*detail="knowledge import interrupted";return 503;}
     return status;
 }

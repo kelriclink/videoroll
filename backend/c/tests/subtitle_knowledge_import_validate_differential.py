@@ -63,11 +63,42 @@ def main():
             ]
             valid=[
                 upload(b'[{"term":"synthetic","translation":"fixture"}]',"a.json"),
-                upload(b"[]","a.txt",("import_format",b" JSON ",None)),
-                upload(b"\xef\xbb\xbf[]","a.JSON"),
-                upload(b"[]","a.csv",("import_format",b"csv",None),("import_format",b"auto",None)),
                 upload(b"1\r\n00:00:00,000 --> 00:00:01,000\r\ncue\r\n","a.srt"),
                 upload(b"term,translation\nsynthetic,fixture\n","a.csv"),
+                upload(b'[{},{"item_type":"bad"},{"term":"synthetic","translation":"fixture"}]',"a.json"),
+                upload(b'[{"term":"x","translation":"y","confidence":1.000000000000001}]',"a.json"),
+                upload(b'[{"ignored":1.1e308}]',"a.json"),
+                upload(b'[{"term":"x","translation":"y","confidence":1.00000000000000001,"sources":[0]}]',"a.json"),
+                upload(b'[{"term":"x","translation":"y","confidence":0.5,"sources":[0]}]',"a.json"),
+            ]
+            def result(fmt,parsed,skipped,errors=(),failed=None):
+                return {"format":fmt,"parsed":parsed,"imported":0,"failed":len(errors) if failed is None else failed,
+                        "skipped":skipped,"ids":[],"errors":[{"row":str(i),"error":"invalid input: "+msg} for i,msg in errors]}
+            def json_upload(data):return upload(json.dumps(data,ensure_ascii=False).encode(),"a.json")
+            no_effect=[
+                (upload(b"[]","a.txt",("import_format",b" JSON ",None)),result("json",0,0)),
+                (upload(b"\xef\xbb\xbf[]","a.JSON"),result("json",0,0)),
+                (upload(b"[]","a.csv",("import_format",b"csv",None),("import_format",b"auto",None)),result("csv",0,0)),
+                (upload(b"term,translation\n","a.csv"),result("csv",0,0)),
+                (upload(b"1\r\n00:00:00,000 --> 00:00:01,000\r\n\r\n","a.srt"),result("srt",0,0)),
+                (upload(b"","a.srt"),result("srt",0,0)),
+                (json_upload([None,1,"x",[],True]),result("json",0,0)),
+                (json_upload({"items":[{},None,{"term":"x"},{"item_type":"document","content":"　"}]}),result("json",3,3)),
+                (json_upload([{"term":"　","translation":"x"},{"translation":"x"},{"item_type":None}]),result("json",3,3)),
+                (upload(b'{"items":[{"term":"eligible","translation":"x"}],"items":[{}]}',"a.json"),result("json",1,1)),
+                (upload(b'[{"term":"eligible","term":"","translation":"x"}]',"a.json"),result("json",1,1)),
+                (upload(b"term,translation\n ,x\nx, \n","a.csv"),result("csv",2,2)),
+                (json_upload([{},None,{"item_type":"bad"},{"term":"x","translation":"y","aliases":7},
+                             {"term":"x","translation":"y","sources":[0]},{"term":"x","translation":"y","confidence":2},
+                             {"term":"x","translation":"y","confidence":-1}]),
+                 result("json",6,1,[(2,"item_type must be term or document"),(3,"knowledge import item schema invalid"),
+                     (4,"sources must contain objects"),(5,"confidence must be between 0 and 1"),(6,"confidence must be between 0 and 1")])),
+                (json_upload([{"term":"x","translation":"y","confidence":2,"sources":[0]}]),
+                 result("json",1,0,[(1,"confidence must be between 0 and 1")])),
+                (upload(b"item_type,term,translation,confidence\nterm,x,y,0.5\n","a.csv"),
+                 result("csv",1,0,[(1,"knowledge import item schema invalid")])),
+                (json_upload([{}]+[{"item_type":"bad"}]*53+[None,{}]),
+                 result("json",55,2,[(i,"item_type must be term or document") for i in range(2,52)],53)),
             ]
             for gate in ("false","true"):
                 fixture.env_for=lambda r,d:dict(original(r,d),VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES=gate,SUBTITLE_RAG_EMBEDDING_API_KEY="synthetic-trap")
@@ -87,6 +118,14 @@ def main():
                 for raw,msg in invalid:
                     if gate=="true":compare(raw,400,"invalid input: "+msg)
                     elif len(raw)<=65536:compare(raw,409,"conflict: V1 knowledge writes disabled")
+                for raw,want in no_effect:
+                    if gate=="false":compare(raw,409,"conflict: V1 knowledge writes disabled")
+                    else:
+                        for ri,ci,prefix,headers in pairs:
+                            a=post(batch[ri][2],prefix+P,headers,raw,MIME)
+                            b=post(batch[ci][2],prefix+P,headers,raw,MIME)
+                            assert a==b==(200,"application/json",want),(raw[:90],a,b,want)
+                            assert not HITS and snapshot()==before
                 for raw in valid:
                     if gate=="false":compare(raw,409,"conflict: V1 knowledge writes disabled")
                     else:
@@ -117,7 +156,7 @@ def main():
                         else:raise AssertionError("receive slot leaked after disconnect")
                     print("PASS partial receive saturation / health / disconnect releases slot",flush=True)
                 assert not HITS and snapshot()==before
-                print("PASS",gate,sum(1 for raw,_ in invalid if gate=="true" or len(raw)<=65536),"metadata/JSON/SRT/size rejects exact, valid gated or 501, MIME/auth, no model/DB writes",flush=True)
+                print("PASS",gate,sum(1 for raw,_ in invalid if gate=="true" or len(raw)<=65536),"metadata/JSON/SRT/size rejects exact,",len(no_effect),"no-effect receipts gated or exact, eligible/uncertain gated or501, MIME/auth, no model/DB writes",flush=True)
                 for i in reversed(batch):fixture.stop(i);instances.remove(i)
     finally:
         for i in reversed(instances):fixture.stop(i)
