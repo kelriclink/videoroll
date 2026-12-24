@@ -4,6 +4,7 @@
 #include "videoroll/storage.h"
 #include "videoroll/dubbing_status.h"
 #include "videoroll/task_publish_reconcile.h"
+#include "videoroll/agent_verification.h"
 
 #include <inttypes.h>
 #include <errno.h>
@@ -1692,6 +1693,27 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
     static const char render_retry[]=
         "SELECT EXISTS(SELECT 1 FROM render_executions WHERE runtime_engine='rust-v2' AND mode='dub_burn_in'"
         " AND job_id=$1::uuid AND task_id=$2::uuid)";
+    /* Original retry_render_only decodes the complete render_spec Value
+     * then tests identity, model UUID and four-artifact shape before any
+     * storage access. Project only bounded structural evidence. No positive
+     * render retry or even file proof is admitted by this preflight. */
+    static const char render_retry_initial[]=
+        "SELECT CASE WHEN render_spec IS NULL THEN 'invalid'"
+        " WHEN octet_length(render_spec::text)>2097152 THEN 'bounded'"
+        " WHEN jsonb_path_exists(render_spec,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+        " OR jsonb_path_exists(render_spec,'strict $.** ? (@.type() == \"number\" && (@ >= 2e308 || @ <= -2e308))') THEN 'invalid'"
+        " WHEN jsonb_path_exists(render_spec,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'bounded'"
+        " ELSE 'ok' END,"
+        " COALESCE(render_spec->'mode'='\"dub_burn_in\"'::jsonb"
+        " AND render_spec->'task_id'=to_jsonb(task_id::text)"
+        " AND render_spec->'render_job_id'=to_jsonb(job_id::text)"
+        " AND CASE WHEN jsonb_typeof(render_spec->'artifacts')='array'"
+        " THEN jsonb_array_length(render_spec->'artifacts')=4 ELSE false END,false)::text,"
+        " CASE WHEN jsonb_typeof(render_spec#>'{request,dubbing_model_job_id}')='string'"
+        " AND octet_length(render_spec#>>'{request,dubbing_model_job_id}') IN (32,36,38,45)"
+        " THEN render_spec#>>'{request,dubbing_model_job_id}' END"
+        " FROM render_executions WHERE runtime_engine='rust-v2' AND mode='dub_burn_in'"
+        " AND job_id=$1::uuid AND task_id=$2::uuid";
     static const char insert_sql[]=
         "WITH prev AS (SELECT generation,configuration FROM vr2_workflows WHERE task_id=$1::uuid"
         " ORDER BY generation DESC LIMIT 1),base AS (SELECT COALESCE((SELECT generation FROM prev),0)+1 generation,"
@@ -1722,15 +1744,45 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
     if (!database || !runtime || !task_id || !job_id || !response || !error) return 500;
     *response=NULL;vr_error_clear(error);
     if (cancelled && atomic_load(cancelled)) return 503;
-    if (!vr_db_query_params(database,"SELECT id FROM tasks t WHERE id=$1::uuid"
+    if (!vr_db_query_params(database,"SELECT id,"
+        " CASE WHEN created_at IS NULL OR updated_at IS NULL"
+        " OR NOT isfinite(created_at) OR NOT isfinite(updated_at) THEN 'invalid'"
+        " WHEN extract(year FROM created_at AT TIME ZONE 'UTC')>262142"
+        " OR extract(year FROM updated_at AT TIME ZONE 'UTC')>262142 THEN 'invalid'"
+        " ELSE 'ok' END FROM tasks t WHERE id=$1::uuid"
         " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
         1,(const char *const[]){task_id},&row,error)) goto done;
     if (!vr_db_result_rows(row)) {
         status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
     }
+    /* V1Task eagerly decodes its timestamps before retry_render_only.
+     * Qualify only this new render-only preflight path; leave the existing
+     * non-render retry branch unchanged in this change. */
+    const char *task_time=vr_db_result_value(row,0U,1U,NULL);
+    bool render_task_time_ok=task_time && !strcmp(task_time,"ok");
     vr_db_result_free(row);row=NULL;
-    if (!handoff_bool(database,NULL,render_retry,2,(const char *const[]){job_id,task_id},&yes,error)) goto done;
-    if (yes) goto render_only;
+    if (!vr_db_query_params(database,render_retry_initial,2,
+        (const char *const[]){job_id,task_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)>1U) goto done;
+    if (vr_db_result_rows(row)==1U) {
+        if (!render_task_time_ok) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"render-only retry task timestamps cannot decode as Chrono UTC");goto done;
+        }
+        const char *guard=vr_db_result_value(row,0U,0U,NULL);
+        if (!guard || strcmp(guard,"ok")) {
+            if (guard && !strcmp(guard,"bounded")) goto render_only;
+            vr_error_set(error,VR_ERROR_INTERNAL,"render-only retry spec cannot decode as serde JSON Value");goto done;
+        }
+        const char *identity=vr_db_result_value(row,0U,1U,NULL);
+        size_t model_length=0U;
+        const char *model=vr_db_result_value(row,0U,2U,&model_length);
+        unsigned char model_uuid[16];
+        if (!identity || strcmp(identity,"true") || !vr_agent_uuid_parse(model,model_length,model_uuid)) {
+            status=409;vr_error_set(error,VR_ERROR_CONFLICT,"P2 retry requires intact original audio handoff evidence");goto done;
+        }
+        goto render_only;
+    }
+    vr_db_result_free(row);row=NULL;
     if (!vr_db_query_params(database,
         "SELECT j.state,w.id::text,j.result#>>'{quality_review,status}',"
         " CASE WHEN jsonb_typeof(COALESCE(w.configuration#>'{dubbing,provider}',w.configuration#>'{dubbing,tts_provider}'))='string'"

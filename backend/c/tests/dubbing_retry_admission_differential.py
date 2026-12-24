@@ -137,7 +137,8 @@ def main():
             sql(f"INSERT INTO vr2_render_executions(id,job_id,task_id,workflow_id,state,mode,render_spec)"
                 f" VALUES('{e}','{x[2]}','{x[0]}','{x[1]}','failed','dub_burn_in','{{\"fixture\":true}}')")
             before_exec=sql(f"SELECT row_to_json(e)::text FROM render_executions e WHERE id='{e}'")
-            expect(cp,x,reject("P2 render-only retry requires original audio handoff verification"))
+            expect(rp,x,reject("P2 retry requires intact original audio handoff evidence"))
+            expect(cp,x,reject("P2 retry requires intact original audio handoff evidence"))
             assert sql(f"SELECT row_to_json(e)::text FROM render_executions e WHERE id='{e}'")==before_exec
             x=seed();sql(f"UPDATE tasks SET status='published' WHERE id='{x[0]}'")
             expect(cp,x,reject("post-publication retry requires original confirmed P1 reconciliation"))
