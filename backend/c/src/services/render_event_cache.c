@@ -462,6 +462,147 @@ done:
     return status;
 }
 
+
+/* Dormant synthetic ffprobe-style metadata projection and rate calculation.
+ * Only caller-supplied fictional JSON; no probe/process/device/media workload. */
+typedef struct {
+    uint32_t width,height,bit_depth;
+    double duration,fps;
+    span rate,pixel_format;
+    yyjson_val *stream;
+} synthetic_render_info;
+typedef enum {INFO_OK,INFO_NO_STREAM,INFO_NO_DURATION,INFO_BAD_DIMENSIONS,INFO_HOLD} info_result;
+static bool json_u64_exact(yyjson_val *v,uint64_t *out){
+    number x;
+    if(!read_number(v,&x)||x.negative||x.decimal)return false;
+    *out=x.magnitude;return true;
+}
+static yyjson_val *first_video_stream(yyjson_val *probe){
+    yyjson_val *streams=last(probe,"streams"),*row;size_t i,n;
+    if(yyjson_is_arr(streams)){
+        yyjson_arr_foreach(streams,i,n,row)
+            if(eq(string(last(row,"codec_type")),"video"))return row;
+    }
+    return NULL;
+}
+static uint32_t clamped_dim(yyjson_val *stream,const char *key){
+    uint64_t n;
+    if(!json_u64_exact(last(stream,key),&n))return 0U;
+    return n>UINT32_MAX?UINT32_MAX:(uint32_t)n;
+}
+static uint32_t pixel_depth(span pixel_format,yyjson_val *raw){
+    uint64_t n;
+    uint32_t depth=0U;
+    span text=string(raw);
+    if(text.s)(void)band_u32(text,&depth);
+    else if(json_u64_exact(raw,&n))depth=(uint32_t)n; /* Rust u64 as u32 wraps. */
+    if(depth>=8U&&depth<=16U)return depth;
+    span pixel=trim(pixel_format,true,true);
+    if(find_tag(pixel,0U,"p010",true)!=pixel.n||find_tag(pixel,0U,"p10le",true)!=pixel.n)return 10U;
+    if(find_tag(pixel,0U,"p012",true)!=pixel.n||find_tag(pixel,0U,"p12le",true)!=pixel.n)return 12U;
+    if(find_tag(pixel,0U,"p016",true)!=pixel.n||find_tag(pixel,0U,"p16le",true)!=pixel.n)return 16U;
+    static const unsigned int depths[]={16U,14U,12U,10U,9U};
+    for(size_t i=0U;i<sizeof(depths)/sizeof(depths[0]);++i){
+        char tag[8];int nchar=snprintf(tag,sizeof(tag),"p%u",depths[i]);
+        if(nchar>0&&find_tag(pixel,0U,tag,true)!=pixel.n)return depths[i];
+    }
+    static const char *const rgb[]={"rgb48","bgr48","rgba64","bgra64"};
+    for(size_t i=0U;i<sizeof(rgb)/sizeof(rgb[0]);++i)
+        if(find_tag(pixel,0U,rgb[i],true)==0U&&pixel.n>=strlen(rgb[i]))return 16U;
+    return 8U;
+}
+static info_result read_synthetic_render_info(yyjson_val *probe,synthetic_render_info *out){
+    synthetic_render_info x={0};
+    x.stream=first_video_stream(probe);
+    if(!x.stream)return INFO_NO_STREAM;
+    yyjson_val *raw=last(last(probe,"format"),"duration");
+    span duration=string(raw);
+    if(duration.s){
+        numeric result=band_float(duration,&x.duration);
+        if(result==HOLD)return INFO_HOLD;
+        if(result!=VALID)return INFO_NO_DURATION;
+    }else if(!real(raw,&x.duration))return INFO_NO_DURATION;
+    if(!isfinite(x.duration)||x.duration<=0.0)return INFO_NO_DURATION;
+    x.pixel_format=string(last(x.stream,"pix_fmt"));
+    if(!x.pixel_format.s)x.pixel_format=(span){"yuv420p",7U};
+    x.bit_depth=pixel_depth(x.pixel_format,last(x.stream,"bits_per_raw_sample"));
+    static const char *const rates[]={"avg_frame_rate","r_frame_rate"};
+    x.rate=(span){"30/1",4U};x.fps=30.0;
+    for(size_t i=0U;i<sizeof(rates)/sizeof(rates[0]);++i){
+        span rate=string(last(x.stream,rates[i]));
+        if(!rate.s)continue;
+        double fps;
+        numeric result=rational(rate,&fps);
+        if(result==HOLD)return INFO_HOLD;
+        if(result==VALID){x.rate=rate;x.fps=fps;break;}
+    }
+    x.width=clamped_dim(x.stream,"width");x.height=clamped_dim(x.stream,"height");
+    if(!x.width||!x.height)return INFO_BAD_DIMENSIONS;
+    *out=x;return INFO_OK;
+}
+static int synthetic_info_body(yyjson_val *probe,yyjson_mut_doc *doc,yyjson_mut_val **body,vr_error *e){
+    synthetic_render_info x;
+    switch(read_synthetic_render_info(probe,&x)){
+        case INFO_NO_STREAM:return fail(e,503,"ffprobe video stream missing");
+        case INFO_NO_DURATION:return fail(e,503,"ffprobe video duration missing");
+        case INFO_BAD_DIMENSIONS:return fail(e,503,"ffprobe video dimensions invalid");
+        case INFO_HOLD:return fail(e,503,"synthetic render metadata numeric outside qualified bounds");
+        case INFO_OK:break;
+    }
+    *body=yyjson_mut_obj(doc);
+    if(!*body||!yyjson_mut_obj_add_uint(doc,*body,"width",x.width)||
+       !yyjson_mut_obj_add_uint(doc,*body,"height",x.height)||
+       !yyjson_mut_obj_add_real(doc,*body,"duration_seconds",x.duration)||
+       !yyjson_mut_obj_add_uint(doc,*body,"bit_depth",x.bit_depth)||
+       !yyjson_mut_obj_add_val(doc,*body,"frame_rate",yyjson_mut_strncpy(doc,x.rate.s,x.rate.n))||
+       !yyjson_mut_obj_add_val(doc,*body,"pixel_format",yyjson_mut_strncpy(doc,x.pixel_format.s,x.pixel_format.n)))
+        return fail(e,500,"unable to allocate synthetic render metadata projection");
+    return 200;
+}
+static bool optional_value(yyjson_val *v){return !v||yyjson_is_null(v);}
+static int synthetic_adaptive_bitrate(bool av1,yyjson_val *profile,yyjson_val *probe,
+                                      yyjson_mut_doc *doc,yyjson_mut_val **body,vr_error *e){
+    span codec=string(last(profile,"video_codec"));
+    yyjson_val *quality=last(profile,"video_crf"),*control_value=last(profile,"rate_control");
+    span control=string(control_value);
+    uint64_t q;
+    if(!yyjson_is_obj(profile)||!codec.s||
+       (!optional_value(quality)&&(!json_u64_exact(quality,&q)||q>UINT8_MAX))||
+       (!optional_value(control_value)&&!control.s))
+        return fail(e,503,"synthetic render profile outside qualified typed fields");
+    double bpp;
+    if(av1){
+        if(!eq(codec,"av1")||!optional_value(quality)||(control.s&&!eq(control,"auto")))goto none;
+        bpp=0.016;
+    }else{
+        if(!eq(control,"auto"))goto none;
+        if(eq(codec,"hevc")||eq(codec,"h265"))bpp=0.024;
+        else if(eq(codec,"h264")||eq(codec,"avc"))bpp=0.032;
+        else goto none;
+    }
+    synthetic_render_info x;
+    info_result result=read_synthetic_render_info(probe,&x);
+    if(result==INFO_HOLD)return fail(e,503,"synthetic render metadata numeric outside qualified bounds");
+    if(result!=INFO_OK)goto none;
+    yyjson_val *rate_value=last(x.stream,"bit_rate");
+    uint64_t source;
+    span rate=string(rate_value);
+    if(!json_u64_exact(rate_value,&source)&&(!rate.s||!unsigned_decimal(rate,&source)))goto none;
+    if(!source||source>UINT64_C(120000000)||!isfinite(x.fps)||x.fps<=0.0||x.fps>240.0)goto none;
+    double raw_floor=ceil((double)x.width*(double)x.height*x.fps*bpp);
+    uint64_t floor=raw_floor>=18446744073709551616.0?UINT64_MAX:(uint64_t)raw_floor;
+    uint64_t scaled=source*3U,headroom=scaled/2U+scaled%2U;
+    uint64_t target=headroom>floor?headroom:floor;
+    if(target<250000U)target=250000U;
+    if(target>120000000U)target=120000000U;
+    target=(target/1000U+(target%1000U!=0U?1U:0U))*1000U;
+    *body=yyjson_mut_uint(doc,target);
+    return *body?200:fail(e,500,"unable to allocate synthetic adaptive rate");
+none:
+    *body=yyjson_mut_null(doc);
+    return *body?200:fail(e,500,"unable to allocate synthetic adaptive rate");
+}
+
 int vr_render_event_cache(const char *raw,size_t length,char **response,vr_error *error){
     *response=NULL;
     if(length>INPUT_MAX)return fail(error,503,"synthetic event cache input exceeds qualified bounds");
@@ -473,6 +614,14 @@ int vr_render_event_cache(const char *raw,size_t length,char **response,vr_error
     out=yyjson_mut_doc_new(NULL);if(!out){status=fail(error,500,"unable to allocate event cache projection");goto done;}
     span text=string(last(root,"text"));
     if(eq(op,"static")&&text.s){body=yyjson_mut_bool(out,ass_static(text));status=body?200:500;}
+    else if(eq(op,"render_info")){
+        status=synthetic_info_body(last(root,"probe"),out,&body,error);
+        if(status!=200)goto done;
+    }
+    else if(eq(op,"adaptive_av1")||eq(op,"adaptive_nvenc")){
+        status=synthetic_adaptive_bitrate(eq(op,"adaptive_av1"),last(root,"profile"),last(root,"probe"),out,&body,error);
+        if(status!=200)goto done;
+    }
     else if(eq(op,"band")&&text.s){
         uint32_t width,height;
         if(!band_json_u32(last(root,"width"),&width)||!band_json_u32(last(root,"height"),&height)){
