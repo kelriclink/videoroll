@@ -940,3 +940,66 @@ existing destination, cleanup and conservative whitespace/Unicode holds.
 Additional private-only entry/wire/expanded caps, cancellation, marker
 and existing-stage guards. No live models, database, transport, service
 or outside archive files.
+
+### B64: scoped manual-enqueued existing-raw reuse and Worker lifecycle evidence
+
+- Source-first scope: Rust `legacy_missing_actions_v1.rs` creates
+  `manual_download_only` + `manual_download_enqueued`; `executor.rs` uses
+  the native download stage and `scheduler.rs` completes a manual-only
+  workflow without admitting Subtitle. C now has a separate explicitly
+  scoped `download-manual-enqueued-reuse` command for a verified existing
+  local raw asset, with atomic claim eligibility for both flags and exact
+  current task/workflow/generation/asset evidence. The claim, pause/cap,
+  live lease, pre/post identity/hash/size checks and terminal settlement
+  remain fenced; ordinary, synchronous and recovery selectors remain distinct.
+  It does not download new media, start a daemon, or admit Subtitle/publish.
+  Unsupported inputs are held rather than treated as completed downloads.
+- Candidate `484ce5e25946357efcbead4f82723da4d51dcc65` independently reviewed;
+  offline build `wc_job_NdqrmIvP7Oww1fBX` terminal 0; synthetic actual Rust/C
+  manual worker comparison `wc_job_0mvyp0bNSWFr09Ox` terminal 0: 4 paired
+  cases (native/legacy verified raw, expired claim, exhausted fake probe),
+  11 conservative scope holds, initial pause/resume, evidence drift and
+  concurrent lease exclusion/expiry. No actual transfer or real media.
+- Shared old claim SQL regression checked exact baseline 404ff3de and
+  patched candidate, same test-only recovery selector. Both builds terminal 0
+  (`wc_job_2-3i8JUsn9-DXf4K`, `wc_job_q1FsTApxfyqoEma_`). First run
+  `wc_job_Zm-x22tzcokV-Ll6` terminal 1 before any completed pair because
+  two synthetic seed timestamp defaults differed; independently reviewed
+  fixture-only fixed seed correction preserves all full comparison assertions.
+  Corrected `wc_job_HDQd6p7FQHDZ1iSC` terminal 0, 42/42 base/patched claim
+  pairs exact: manual, ordinary scoped/next, recovery and eligibility/flags,
+  generation/ownership, lease/pause/caps, ordering and scope holds. Compares
+  normalized job/inbox/event projections and receipt linkage, not whole
+  task/workflow/settings state or transfer behavior. Immutable regression
+  candidate `1e5a66a0111043f98aeda66995757d0014f2c75b` independently reviewed.
+- Subtitle test-driver-only candidate `7183d2d3955fee057b6ad9cf31fe0d45a018d002`
+  composes actual claim, heartbeat, real startup mirror insertion, trace
+  interruption and historical SRT settlement into pending Render, removing
+  artificial mirror creation from the tested lifecycle. Repeat/no-op,
+  changed lease, exact private Unix boundary guards verified. Actual
+  `wc_job_BmDl7zlCBjJc3zMq` terminal 0; see NATIVE_SUBTITLE_LEASE.md for
+  exact candidate evidence. No fresh inference, production route/worker wiring,
+  raw media or model access is claimed.
+- Integrated exact stable patches `6233302c`, `952af4e9`, `07111d44` onto
+  9b4188fc; independently verified 11 final blobs, no registry change.
+  Merged source `07111d449ec5668f1d645c5d93a7fce5e91c95ce` offline Debug
+  build, download progress unit, 217-route audit and Python syntax checks
+  `wc_job_NWX3BAbinoVEMSG0` terminal 0. Exact reference Rust SHA256
+  `9a1e6b1b4d35d5d0f35c94174af7edcf3ba76d4108bbfcf89aea953a73e4a38d`;
+  merged C `f2825f0178bb40f1b0b4ab84013f708204f889aadef07de53e789f7ec2a5cc98`;
+  merged subtitle driver `b2eeff64e3a62fd6b1e3704806300f716f7f8d404ad4149f5fcb69b6f691513f`;
+  merged download driver `04170ded0b9a115c04950dd473489f94d5261fc6dfb591a2459de3e7e6f68d29`;
+  retained exact-base test driver `042f53392ca4879c419ed86d881b31e51989b4394e85e55440025cca46f59450`.
+  Sequential merged isolated actual tests all terminal 0:
+  subtitle `wc_job_BEO1qavkkTJtvqlm`, manual download worker
+  `wc_job_HE-yyRMuToUJo_1o` (4 exact pairs and 11 scope holds plus pause,
+  drift and lease competition), old claim `wc_job_zLg1OgqpR3hwFuJd`
+  (42 exact base/merged pairs). Exact sources and binary SHA fences,
+  private PG Unix-socket traces and owned fixture cleanup passed. All are
+  bounded synthetic fixtures, not live production operations.
+- Route inventory remains 153 implemented, 43 partial, 21 not started;
+  0/217 contract_verified. Async manual enqueue remains partial: fresh transfer,
+  the normal scheduler/daemon and complete Rust behavior are not enabled
+  by this scoped existing-raw runner. Subtitle Worker remains partial.
+  No deployment, production routing, automatic invocation, raw ingress change,
+  or full-route certification is claimed.
