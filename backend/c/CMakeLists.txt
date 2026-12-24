@@ -330,6 +330,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
         tests/rag_context_driver.c src/services/rag_context_fixture.c)
     target_link_libraries(vr_rag_context_driver PRIVATE vr_services vr_crypto)
     target_compile_options(vr_rag_context_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_rag_original_hit_driver EXCLUDE_FROM_ALL
+        tests/rag_original_hit_driver.c src/services/rag_original_hit_fixture.c)
+    target_include_directories(vr_rag_original_hit_driver PRIVATE include)
+    target_link_libraries(vr_rag_original_hit_driver PRIVATE vr_yyjson PkgConfig::ICU_UC m)
+    target_compile_options(vr_rag_original_hit_driver PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     add_executable(vr_rag_synthetic_rank_fixture EXCLUDE_FROM_ALL
         tests/rag_synthetic_rank_fixture.c src/services/rag_synthetic_rank.c)
     target_include_directories(vr_rag_synthetic_rank_fixture PRIVATE include)
