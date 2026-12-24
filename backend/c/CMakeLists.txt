@@ -530,6 +530,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_whisper_upload_wire_test PRIVATE include)
     target_link_libraries(vr_whisper_upload_wire_test PRIVATE vr_yyjson PkgConfig::ICU_UC)
     target_compile_options(vr_whisper_upload_wire_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    # Synthetic local embedding test post-load receipt; existing pure decoder.
+    add_executable(vr_local_embedding_receipt_test tests/local_embedding_receipt.c src/services/local_embedding_receipt.c src/services/subtitle_embedding_vector.c)
+    target_include_directories(vr_local_embedding_receipt_test PRIVATE include)
+    target_link_libraries(vr_local_embedding_receipt_test PRIVATE vr_json PkgConfig::ICU_UC m)
+    target_compile_options(vr_local_embedding_receipt_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # CPU/memory/cgroup/disk-only projection, no runtime HTTP/diagnostic route.
     add_executable(vr_system_resource_local_test tests/system_resource_local.c src/services/system_resource_local.c)
     target_include_directories(vr_system_resource_local_test PRIVATE include)
