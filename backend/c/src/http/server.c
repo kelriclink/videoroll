@@ -111,7 +111,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -306,6 +306,8 @@ static void *workdir_job_run(void *argument) {
                 vr_json_document_free(doc);
             }
         }
+    } else if (job->kind == VR_FS_BILI_JOB_READ) {
+        job->status=vr_bilibili_job_read(context->database,job->job_id,&job->cancelled,&job->body);
     } else if (job->kind == VR_FS_BILI_ACCOUNTS_READ) {
         job->status=vr_bilibili_accounts_read(context->database,&job->cancelled,&job->body);
     } else if (job->kind == VR_FS_SOCIAL_JOBS_READ) {
@@ -1968,30 +1970,6 @@ static int poll_bili_job(struct lws *wsi,vr_http_session *session){
     }
     int result=queue_response(wsi,session,status,payload);
     bili_job_unref(job);return result;
-}
-
-static int bilibili_job_handler(struct lws *wsi,vr_http_session *session,
-                                const vr_http_context *context,const char *path) {
-    static const char prefix[]="/bilibili/publish/jobs/";
-    if(strncmp(path,prefix,sizeof(prefix)-1U))return queue_response(wsi,session,404U,"{\"detail\":\"Not Found\"}");
-    const char *raw=path+sizeof(prefix)-1U;
-    size_t len=strlen(raw);
-    char id[37];
-    if(len==45U&&!memcmp(raw,"urn:uuid:",9U)){raw+=9U;len-=9U;}
-    else if(len==38U&&raw[0]=='{'&&raw[37]=='}'){raw++;len-=2U;}
-    if(len==36U){memcpy(id,raw,36U);id[36]=0;}
-    else if(len==32U){
-        size_t j=0;
-        for(size_t i=0;i<36U;i++)id[i]=(i==8U||i==13U||i==18U||i==23U)?'-':raw[j++];
-        id[36]=0;
-    }else return queue_response(wsi,session,400U,"{\"detail\":\"invalid UUID\"}");
-    if(!valid_uuid_text(id))return queue_response(wsi,session,400U,"{\"detail\":\"invalid UUID\"}");
-    char *payload=NULL;vr_error error;
-    int status=vr_bilibili_job_read(context->database,id,&payload,&error);
-    if(status!=200)return queue_response(wsi,session,(unsigned int)status,status==404?
-                       "{\"detail\":\"resource not found: job not found\"}":
-                       "{\"detail\":\"internal server error\"}");
-    int result=queue_response(wsi,session,200,payload);free(payload);return result;
 }
 
 static int bilibili_settings_handler(struct lws *wsi, vr_http_session *session,
@@ -4730,6 +4708,10 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         size_t n=strlen(platform);
         if(n<sizeof(job->provider_id))memcpy(job->provider_id,platform,n+1U);
     } else job->platform = platform;
+    if(kind==VR_FS_BILI_JOB_READ){
+        if(!job_id){free(job);atomic_fetch_sub(counter,1U);return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");}
+        memcpy(job->job_id,job_id,sizeof(job->job_id));
+    }
     if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE || kind==VR_FS_MANUAL_PUBLISH || kind==VR_FS_P2_APPEND || kind==VR_FS_P2_READ || kind==VR_FS_PUBLISH_ALL || kind==VR_FS_REVIEW_RUN || kind==VR_FS_SOCIAL_JOBS_READ) {
         if (!task_id || ((kind==VR_FS_DUB_RETRY||kind==VR_FS_P2_APPEND||kind==VR_FS_P2_READ) && !job_id)) {
             free(job);atomic_fetch_sub(counter,1U);
@@ -4786,6 +4768,15 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, discovery ? 70 : 40);
     lws_set_timer_usecs(wsi, VR_WORKDIR_POLL_USECS);
     return 0;
+}
+
+static int bilibili_job_handler(struct lws *wsi,vr_http_session *session,
+                                vr_http_context *context,const char *path){
+    char id[37],message[VR_HTTP_PATH_CAPACITY+256U];
+    if(!read_uuid_from_path(path,"/bilibili/publish/jobs/","job_id",NULL,id,message))
+        return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
+    return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,
+                                   VR_FS_BILI_JOB_READ,NULL,id);
 }
 
 static int start_deferred_job(struct lws *wsi, vr_http_session *session,
@@ -5177,7 +5168,7 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->kind != VR_FS_PUBLISH_ALL && job->kind != VR_FS_REVIEW_RUN && job->kind != VR_FS_DICTIONARY_PROMOTE_VALIDATE && job->kind != VR_FS_KNOWLEDGE_IMPORT_VALIDATE && job->kind != VR_FS_SOCIAL_JOBS_READ && job->kind != VR_FS_BILI_ACCOUNTS_READ && job->status == 503U;
+    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->kind != VR_FS_PUBLISH_ALL && job->kind != VR_FS_REVIEW_RUN && job->kind != VR_FS_DICTIONARY_PROMOTE_VALIDATE && job->kind != VR_FS_KNOWLEDGE_IMPORT_VALIDATE && job->kind != VR_FS_SOCIAL_JOBS_READ && job->kind != VR_FS_BILI_ACCOUNTS_READ && job->kind != VR_FS_BILI_JOB_READ && job->status == 503U;
     const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
     unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
     const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")

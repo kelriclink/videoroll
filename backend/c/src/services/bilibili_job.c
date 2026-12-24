@@ -10,30 +10,54 @@
     " THEN '.'||to_char(" field " AT TIME ZONE 'UTC','MS')" \
     " ELSE '.'||to_char(" field " AT TIME ZONE 'UTC','US') END||'Z'"
 
-int vr_bilibili_job_read(vr_db_pool *db,const char *job_id,char **response,vr_error *error){
-    static const char sql[]=
-        "SELECT jsonb_build_object('id',id,'task_id',task_id,'state',state::text,"
-        "'aid',aid,'bvid',bvid,'created_at'," TIMESTAMP("created_at")
-        ",'updated_at'," TIMESTAMP("updated_at") ")::text FROM publish_jobs WHERE id=$1::uuid";
-    vr_db_result *row=NULL;int status=500;size_t n=0;
-    *response=NULL;
-    if(!vr_db_query_params(db,sql,1,(const char *const[]){job_id},&row,error))goto done;
-    if(!vr_db_result_rows(row)){status=404;goto done;}
-    const char *value=vr_db_result_value(row,0,0,&n);
-    if(!value||n>2U*1024U*1024U)goto done;
-    *response=malloc(n+1U);
-    if(!*response){vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"allocation failed");goto done;}
-    memcpy(*response,value,n);(*response)[n]=0;status=200;
-done:
-    vr_db_result_free(row);return status;
-}
-
-/* Rust list_named_accounts: public fields only, ordered by name. The DB
- * computes presence of the stored credential; no raw value reaches C. */
 #define TS_SEVERITY(field) "CASE WHEN " field " IS NULL THEN 0" \
     " WHEN NOT isfinite(" field ") THEN 2" \
     " WHEN extract(year FROM " field " AT TIME ZONE 'UTC')>262142 THEN 2" \
     " WHEN extract(year FROM " field " AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 1 ELSE 0 END"
+
+/* Original publish_job selects only its seven public fields by UUID (not
+ * platform), requiring both Chrono timestamps. Keep qualification and
+ * projection in one bounded, read-only snapshot on a deferred worker. */
+unsigned int vr_bilibili_job_read(vr_db_pool *db,const char *job_id,const atomic_bool *cancel,char **response){
+    static const char sql[]=
+        "WITH selected AS MATERIALIZED (SELECT id,task_id,state,aid,bvid,created_at,updated_at,"
+        "GREATEST(CASE WHEN task_id IS NULL OR state IS NULL OR created_at IS NULL OR updated_at IS NULL THEN 2 ELSE 0 END,"
+        TS_SEVERITY("created_at") "," TS_SEVERITY("updated_at") ") AS severity FROM publish_jobs WHERE id=$1::uuid),"
+        "projected AS (SELECT severity,CASE WHEN severity=0 THEN jsonb_build_object('id',id,'task_id',task_id,'state',state::text,"
+        "'aid',aid,'bvid',bvid,'created_at'," TIMESTAMP("created_at") ",'updated_at'," TIMESTAMP("updated_at") ")::text END AS body FROM selected)"
+        " SELECT severity::text,CASE WHEN octet_length(body)<=2097152 THEN body END FROM projected";
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;vr_error error;unsigned int status=500U;
+    *response=NULL;
+    if((cancel&&atomic_load(cancel))||!vr_db_transaction_begin(db,&tx,&error)||
+       !vr_db_transaction_query(tx,"SET TRANSACTION READ ONLY",0,NULL,&r,&error))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3s'",0,NULL,&r,&error))goto done;
+    vr_db_result_free(r);r=NULL;
+    if((cancel&&atomic_load(cancel))||!vr_db_transaction_query(tx,sql,1,(const char *const[]){job_id},&r,&error)||
+       (cancel&&atomic_load(cancel)))goto done;
+    if(!vr_db_result_rows(r)){
+        *response=strdup("{\"detail\":\"resource not found: job not found\"}");if(*response)status=404U;goto done;
+    }
+    if(vr_db_result_rows(r)!=1U)goto done;
+    const char *severity=vr_db_result_value(r,0,0,NULL);
+    if(!severity)goto done;
+    if(!strcmp(severity,"1")){
+        *response=strdup("{\"detail\":\"service unavailable: Bilibili receipt timestamp exceeds qualified bounds\"}");
+        if(*response)status=503U;
+        goto done;
+    }
+    if(strcmp(severity,"0"))goto done;
+    size_t n=0;const char *value=vr_db_result_value(r,0,1,&n);
+    if(!value||n>2U*1024U*1024U||(cancel&&atomic_load(cancel)))goto done;
+    *response=malloc(n+1U);if(!*response)goto done;
+    memcpy(*response,value,n);(*response)[n]=0;status=200U;
+done:
+    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
+    return status;
+}
+
+/* Rust list_named_accounts: public fields only, ordered by name. The DB
+ * computes presence of the stored credential; no raw value reaches C. */
 unsigned int vr_bilibili_accounts_read(vr_db_pool *db,const atomic_bool *cancel,char **response){
     static const char query[]=
         "WITH selected AS MATERIALIZED (SELECT id,name,is_active,check_state,last_checked_at,rotated_at,"
