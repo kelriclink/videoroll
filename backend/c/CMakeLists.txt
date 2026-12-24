@@ -329,6 +329,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
         tests/subtitle_embedding_text_fixture.c src/services/subtitle_embedding_text.c)
     target_link_libraries(vr_subtitle_embedding_text_fixture PRIVATE vr_services vr_crypto)
     target_compile_options(vr_subtitle_embedding_text_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Synthetic knowledge-create vector bind tuple only, no SQL/model.
+    add_executable(vr_knowledge_vector_bind_test EXCLUDE_FROM_ALL
+        tests/knowledge_vector_bind.c src/services/knowledge_vector_bind.c src/services/subtitle_embedding_text.c)
+    target_link_libraries(vr_knowledge_vector_bind_test PRIVATE vr_services vr_crypto)
+    target_compile_options(vr_knowledge_vector_bind_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     add_executable(vr_subtitle_embedding_vector_test tests/subtitle_embedding_vector.c)
     target_link_libraries(vr_subtitle_embedding_vector_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_embedding_vector_test PRIVATE
