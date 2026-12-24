@@ -63,10 +63,10 @@ def main():
                     for auth,hmac in ((False,True),(True,False)):
                         r,c=pair(path,service,auth,hmac)
                         assert r==c and r[0] in (401,403),(path,r,c)
-            # Native extension is genuinely allowed, but not yet present in
-            # C legacy catalogue. Do not mislabel it as forbidden.
+            # Native extension is implemented on the existing orchestrator wildcard;
+            # it remains outside the standalone publisher service allow-list.
             r,c=pair("/bilibili/accounts")
-            assert r==(200,{"accounts":[]}) and c in (r,(501,{"detail":"C handler is not migrated yet"})),(r,c)
+            assert r==(200,{"accounts":[]}) and (c==r or (args.baseline and c==(501,{"detail":"C handler is not migrated yet"}))), (r,c)
             assert pair("/bilibili/accounts",True)==[(404,{"detail":"Not Found"})]*2
             # Known LWS pre-handler raw alias normalization: exact route may
             # receive a decoded static segment or collapsed dot/slash. No
