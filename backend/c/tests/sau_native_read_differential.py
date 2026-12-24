@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual native Rust/C SAU read-only standalone health/account fixture.
 No real accounts, credentials, check/login/publish/outbox/browser; no external.
-Disposable full-schema PG18, random local ports. C unsupported mutations 501.
+Disposable full-schema PG18, random local ports. Only disabled recheck refusal is implemented; other unsupported mutations 501.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -363,8 +363,27 @@ def main():
                 assert snapshot()==before
                 print("PASS native read-only login session DTO, filter, UUID, HMAC, no mutation",flush=True)
                 session_qualification(root,bases,ports)
+                # Original recheck's disabled gate precedes all DB/credential
+                # work, even for unknown/inactive/wrong-platform accounts.
+                disabled=json_response(409,{"detail":"conflict: native SAU account check worker not explicitly enabled"})
+                for suffix in (*ids,str(uuid4()),ids[0].upper(),ids[0].replace("-",""),"%7B"+ids[0]+"%7D","urn:uuid:"+ids[0]):
+                    path=f"/accounts/{suffix}/check"
+                    for base in bases:
+                        assert call(base,path,"POST",AUTH,b"")==disabled
+                        assert call(base,path+"?ignored=1","POST",AUTH,b"")==disabled
+                for suffix in ("bogus",ids[0]+"%3Fsuffix","%E7%A7%91%E6%8A%80"):
+                    path=f"/accounts/{suffix}/check"
+                    a,b=[call(base,path,"POST",AUTH,b"") for base in bases]
+                    assert a==b and a.status==400,(path,a,b)
+                    for header,status in (({},401),({"x-videoroll-internal-token":"wrong"},403)):
+                        a,b=[call(base,path,"POST",header,b"") for base in bases];assert a==b and a.status==status
+                for p in ports:
+                    status,_,_=raw_http(p,f"/accounts/{ids[0]}%00suffix/check","POST",TOKEN.encode())
+                    assert status not in (200,409),(p,status)
+                assert snapshot()==before
+                print("PASS disabled native SAU recheck exact no-effect UUID validation and auth",flush=True)
                 # Other routes remain unavailable in C. DO NOT call Rust mutators.
-                for method,path in (("POST","/accounts/douyin"),("POST",f"/accounts/{ids[0]}/check"),
+                for method,path in (("POST","/accounts/douyin"),
                                     ("DELETE",f"/accounts/{ids[0]}"),("POST","/login-sessions/douyin"),
                                     ("POST","/sau/douyin/publish"),("DELETE",f"/login-sessions/{session_ids[0]}")):
                     assert call(bases[1],path,method,AUTH).status==501
@@ -417,6 +436,9 @@ def main():
                         assert count=="2" and not any(j.done() for j in jobs)
                         assert request(ports[1],"/health")==json_response(200,HEALTH)
                         assert request(ports[1],path,AUTH)==json_response(503,{"detail":"social account service busy"})
+                        start=time.monotonic()
+                        for base in bases:assert call(base,f"/accounts/{ids[0]}/check","POST",AUTH,b"")==disabled
+                        assert time.monotonic()-start<1.5
                         p.stdin.write("ROLLBACK;\n");p.stdin.flush()
                         assert jobs[0].result(timeout=5)==c
                         assert jobs[1].result(timeout=5)==request(ports[0],path,AUTH)

@@ -5337,8 +5337,9 @@ static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_
     }
     bool accounts=!strcmp(session->path,"/accounts");
     bool login_session=vr_route_path_matches("/login-sessions/{session_id}",session->path);
+    bool recheck=vr_route_path_matches("/accounts/{account_id}/check",session->path);
     bool supported_path=accounts||vr_route_path_matches("/accounts/{account_id}",session->path)||
-        vr_route_path_matches("/accounts/{account_id}/check",session->path)||
+        recheck||
         login_session||
         vr_route_path_matches("/sau/{platform}/publish",session->path);
     if(!supported_path)return queue_header_only(wsi,404U,0U,NULL,NULL);
@@ -5349,6 +5350,17 @@ static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_
         return sau_native_accounts_handler(wsi,session,context);
     if(login_session&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
         return sau_native_session_handler(wsi,session,context);
+    /* Rust recheck first extracts Path<Uuid>, then rejects unless its check
+     * runtime was enabled. C startup forbids that runtime unconditionally:
+     * only this disabled/no-effect branch is reachable. Never read the body,
+     * query a row or enqueue anything, even if a decoded path aliases it. */
+    if(recheck&&!strcmp(session->method,"POST")){
+        char id[37],message[VR_HTTP_PATH_CAPACITY+256U];
+        if(!read_uuid_from_path(session->path,"/accounts/","account_id","/check",id,message))
+            return sau_native_reply(wsi,session,400U,message,"text/plain; charset=utf-8");
+        return sau_native_reply(wsi,session,409U,
+            "{\"detail\":\"conflict: native SAU account check worker not explicitly enabled\"}","application/json");
+    }
     if(accounts)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
     return sau_native_reply(wsi,session,501U,"{\"detail\":\"C native SAU operation is not migrated yet\"}","application/json");
 }
