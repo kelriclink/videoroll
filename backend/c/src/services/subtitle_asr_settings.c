@@ -3,6 +3,7 @@
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "videoroll/secret_compat.h"
+#include "subtitle_asr_stored_json.h"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -226,7 +227,7 @@ bool vr_subtitle_asr_settings_read(vr_db_pool *db,char **response,vr_error *e) {
     if (!vr_db_query_params(db,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.asr'),'{}'::jsonb)::text",
                             0,NULL,&res,e)) return false;
     size_t n=0;const char *s=vr_db_result_value(res,0,0,&n);
-    bool okay=s && vr_json_parse(s,n,ASR_MAX,&raw,e) && vr_json_parse("{}",2,ASR_MAX,&out,e) &&
+    bool okay=s && vr_asr_stored_json_parse(s,n,ASR_MAX,&raw,e) && vr_json_parse("{}",2,ASR_MAX,&out,e) &&
         view(out,raw,true,e) && vr_json_write(out,response,&n,e);
     vr_db_result_free(res);vr_json_document_free(raw);vr_json_document_free(out);return okay;
 }
