@@ -350,6 +350,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
         tests/knowledge_vector_bind.c src/services/knowledge_vector_bind.c src/services/subtitle_embedding_text.c)
     target_link_libraries(vr_knowledge_vector_bind_test PRIVATE vr_services vr_crypto)
     target_compile_options(vr_knowledge_vector_bind_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    # Synthetic vector-aware dictionary promotion internal row only.
+    add_executable(vr_dictionary_vector_row_test EXCLUDE_FROM_ALL
+        tests/dictionary_vector_row.c src/services/dictionary_vector_row.c
+        src/services/knowledge_vector_bind.c src/services/subtitle_embedding_text.c)
+    target_link_libraries(vr_dictionary_vector_row_test PRIVATE vr_services vr_crypto)
+    target_compile_options(vr_dictionary_vector_row_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     add_executable(vr_subtitle_embedding_vector_test tests/subtitle_embedding_vector.c)
     target_link_libraries(vr_subtitle_embedding_vector_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_embedding_vector_test PRIVATE
