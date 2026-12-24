@@ -66,6 +66,7 @@ def main():
             rows=[item("plain",base+"/api/v1","dbplain:v1:fixture-secret"),
                   item("encrypted",base+"/api",crypt),item("wrong-key",base,other),
                   item("none",base,""),item("newline",base,"dbplain:v1:bad\r\nkey"),
+                  item("edge-token",base,"dbplain:v1:"+"x"*8192),
                   item("large-token",base,"dbplain:v1:"+"x"*8193),
                   item("control-token",base,Fernet(key).encrypt(b"bad\x01token").decode()),
                   item("public", "https://example.com/v1","gAAAAbogus"),
@@ -100,6 +101,8 @@ def main():
                 start=len(mock.hits);status,data=pair(id,200)
                 assert data["models"]==sorted(data["models"]) and data["details"]["a"]=={"context_window":1000,"max_output_tokens":None}
                 assert mock.hits[start:]==[(path,None if id=="none" else "Bearer fixture-secret")]*2,mock.hits[start:]
+            count=len(mock.hits);pair("edge-token",200)
+            assert len(mock.hits)==count+2 and all(hit[0]=="/v1/models" and len(hit[1])==8192+7 for hit in mock.hits[count:])
             count=len(mock.hits)
             for id,want in (("wrong-key",502),("newline",400),("large-token",400),("control-token",502)):pair(id,want)
             assert len(mock.hits)==count

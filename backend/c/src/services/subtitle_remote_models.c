@@ -3,6 +3,8 @@
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include <curl/curl.h>
+#include <errno.h>
+#include <time.h>
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -272,47 +274,117 @@ done:
     return detail?reply(response,code,detail):code;
 }
 #endif
+/* Unlike the projection-only query, original read_catalog deserializes the
+ * entire JSONB Value. Bound materialization in PG; distinguish known serde
+ * failures from conservative C-specific budgets. No raw catalog or arbitrary
+ * URL/credential is returned. */
+#define CATALOG_PROOF_SQL \
+    "CASE WHEN octet_length(value_json::text)>2097152 THEN 'bounded' " \
+    "WHEN jsonb_path_exists(value_json,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') " \
+    "OR jsonb_path_exists(value_json,'strict $.** ? (@.type() == \"number\" && (@ >= 1e309 || @ <= -1e309))') THEN 'invalid' " \
+    "WHEN jsonb_path_exists(value_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'bounded' " \
+    "ELSE 'ok' END"
+#define CATALOG_CTE \
+    "WITH raw AS MATERIALIZED (SELECT " CATALOG_PROOF_SQL " AS proof,value_json FROM app_settings WHERE key='subtitle.model_providers')," \
+    " saved AS (SELECT CASE WHEN proof='ok' AND jsonb_typeof(value_json->'providers')='array' " \
+    "THEN value_json->'providers' ELSE '[]'::jsonb END AS rows FROM raw)," \
+    " candidates AS (SELECT item,ord FROM saved CROSS JOIN LATERAL jsonb_array_elements(rows) WITH ORDINALITY e(item,ord))," \
+    " item AS (SELECT item FROM candidates WHERE jsonb_typeof(item->'id')='string' AND item->>'id'=$1 ORDER BY ord LIMIT 1)"
+static int64_t catalog_now_ms(void) {
+    struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;
+    return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
+}
+static bool catalog_alive(const atomic_bool *cancel) {
+    return !cancel||!atomic_load(cancel);
+}
+static bool catalog_lock(pthread_mutex_t *lane,const atomic_bool *cancel) {
+    int64_t now=catalog_now_ms();
+    if(!lane||now<0)return false;
+    int64_t deadline=now+3000;
+    while(catalog_alive(cancel)){
+        int rc=pthread_mutex_trylock(lane);
+        if(!rc)return true;
+        now=catalog_now_ms();if(rc!=EBUSY||now<0||now>=deadline)return false;
+        const struct timespec pause={.tv_nsec=10000000L};(void)nanosleep(&pause,NULL);
+    }
+    return false;
+}
+static bool catalog_set(vr_db_transaction *tx,const char *sql,vr_error *e) {
+    vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,0,NULL,&r,e);
+    vr_db_result_free(r);return ok;
+}
 int vr_subtitle_remote_models_read(vr_db_pool *db,pthread_mutex_t *lane,const char *id,const atomic_bool *cancel,char **response,vr_error *error) {
     *response=NULL;
     if(!id||!*id||strlen(id)>128U)return reply(response,400,"invalid input: remote provider ID invalid");
-    if(cancel&&atomic_load(cancel))return reply(response,502,"upstream temporarily unavailable");
-    /* Only target row and count; default build doesn't even select secret. */
-    static const char sql[]=
-      "WITH saved AS (SELECT CASE WHEN jsonb_typeof(value_json->'providers')='array' THEN value_json->'providers' ELSE '[]'::jsonb END AS rows FROM app_settings WHERE key='subtitle.model_providers'),"
-      " candidates AS (SELECT item,ord FROM saved CROSS JOIN LATERAL jsonb_array_elements(rows) WITH ORDINALITY e(item,ord)),"
-      " item AS (SELECT item FROM candidates WHERE jsonb_typeof(item->'id')='string' AND item->>'id'=$1 ORDER BY ord LIMIT 1)"
-      " SELECT (SELECT count(*) FROM candidates)::text,EXISTS(SELECT 1 FROM item)::text,"
-      " (SELECT CASE WHEN jsonb_typeof(item->'base_url')='string' THEN item->>'base_url' END FROM item)"
-#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
-      ",(SELECT CASE WHEN jsonb_typeof(item->'api_key_enc')='string' THEN item->>'api_key_enc' ELSE '' END FROM item)"
-#endif
-      ;
+    if(!catalog_alive(cancel))return reply(response,503,"remote model catalog interrupted or busy");
+    static const char sql[]=CATALOG_CTE
+        " SELECT COALESCE((SELECT proof FROM raw),'ok'),(SELECT count(*) FROM candidates)::text,"
+        " EXISTS(SELECT 1 FROM item)::text,"
+        " (SELECT CASE WHEN jsonb_typeof(item->'base_url')='string' THEN "
+        " CASE WHEN octet_length(item->>'base_url')<=2048 THEN 'ok' ELSE 'long' END ELSE 'missing' END FROM item),"
+        " (SELECT CASE WHEN jsonb_typeof(item->'base_url')='string' AND octet_length(item->>'base_url')<=2048 THEN item->>'base_url' END FROM item)";
+    if(!catalog_lock(lane,cancel))return reply(response,503,"remote model catalog interrupted or busy");
     vr_db_result *r=NULL;
-    if(!lane || pthread_mutex_lock(lane)!=0)return reply(response,500,"internal server error");
-    vr_db_transaction *tx=NULL;vr_db_result *set=NULL;
-    bool queried=(!cancel||!atomic_load(cancel)) && vr_db_transaction_begin(db,&tx,error);
-    if(queried)queried=vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&set,error);
-    vr_db_result_free(set);
-    if(queried)queried=vr_db_transaction_query(tx,sql,1,&id,&r,error);
-    if(tx)vr_db_transaction_rollback(tx);
-    (void)pthread_mutex_unlock(lane);
-    if(!queried){vr_db_result_free(r);return reply(response,500,"internal server error");}
+    vr_db_transaction *tx=NULL;
+    int code=500;const char *detail="internal server error";char *url=NULL;
+    bool mock=false;
+#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
+    char *encoded=NULL;size_t encoded_n=0;
+#endif
+    if(!catalog_alive(cancel))goto interrupted;
+    if(!vr_db_transaction_begin(db,&tx,error)||
+       !catalog_set(tx,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",error)||
+       !catalog_set(tx,"SET LOCAL statement_timeout='3000ms'",error)||
+       !vr_db_transaction_query(tx,sql,1,&id,&r,error))goto done;
+    if(!catalog_alive(cancel))goto interrupted;
     size_t base_n=0;
-    const char *n=vr_db_result_value(r,0,0,NULL),*exists=vr_db_result_value(r,0,1,NULL);
-    const char *base=vr_db_result_value(r,0,2,&base_n);
-    int code=500;const char *detail="internal server error";
-    char *url=NULL;bool mock=false;
-    if(n&&strtoull(n,NULL,10)>200U){code=400;detail="invalid input: provider catalog exceeds configured limit";}
-    else if(!exists||strcmp(exists,"true")){code=400;detail="invalid input: save the provider before fetching remote models";}
-    else if(!base){code=400;detail="invalid input: remote provider URL missing";}
-    else code=endpoint(base,base_n,&url,&mock,&detail);
+    const char *proof=vr_db_result_value(r,0,0,NULL),
+        *count=vr_db_result_value(r,0,1,NULL),*exists=vr_db_result_value(r,0,2,NULL),
+        *base_state=vr_db_result_value(r,0,3,NULL),*base=vr_db_result_value(r,0,4,&base_n);
+    if(!proof||!count||!exists)goto done;
+    if(!strcmp(proof,"invalid"))goto done;
+    if(strcmp(proof,"ok")){code=503;detail="remote model provider catalog exceeds qualified bounds";goto done;}
+    if(strtoull(count,NULL,10)>200U){code=400;detail="invalid input: provider catalog exceeds configured limit";goto done;}
+    if(strcmp(exists,"true")){code=400;detail="invalid input: save the provider before fetching remote models";goto done;}
+    if(!base_state||!strcmp(base_state,"missing")){code=400;detail="invalid input: remote provider URL missing";goto done;}
+    if(!strcmp(base_state,"long")){code=400;detail="invalid input: remote provider URL invalid";goto done;}
+    if(strcmp(base_state,"ok")||!base)goto done;
+    code=endpoint(base,base_n,&url,&mock,&detail);
 #ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
     if(code==200&&mock) {
-        size_t enc_len=0;const char *enc=vr_db_result_value(r,0,3,&enc_len);
-        code=fetch_mock(url,enc?enc:"",enc?enc_len:0U,cancel,response,error);
-        detail=NULL;
+        /* A second read is pinned to the same read-only snapshot. No key
+         * projection on missing, rejected, public or disabled origins. */
+        static const char key_sql[]=CATALOG_CTE
+            " SELECT CASE WHEN jsonb_typeof(item->'api_key_enc')='string' "
+            "THEN item->>'api_key_enc' ELSE '' END FROM item";
+        vr_db_result_free(r);r=NULL;
+        if(!catalog_alive(cancel))goto interrupted;
+        if(!vr_db_transaction_query(tx,key_sql,1,&id,&r,error)||vr_db_result_rows(r)!=1){
+            code=500;detail="internal server error";goto done;
+        }
+        const char *enc=vr_db_result_value(r,0,0,&encoded_n);
+        if(!enc||!(encoded=malloc(encoded_n+1U))){
+            code=500;detail="internal server error";goto done;
+        }
+        memcpy(encoded,enc,encoded_n);encoded[encoded_n]=0;
     }
 #endif
-    free(url);vr_db_result_free(r);
+    if(!catalog_alive(cancel))goto interrupted;
+    goto done;
+interrupted:
+    code=503;detail="remote model catalog interrupted or busy";
+done:
+    vr_db_result_free(r);
+    if(tx)vr_db_transaction_rollback(tx);
+    (void)pthread_mutex_unlock(lane);
+#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
+    if(code==200&&mock&&encoded) {
+        if(catalog_alive(cancel)){
+            code=fetch_mock(url,encoded,encoded_n,cancel,response,error);detail=NULL;
+        }else{code=503;detail="remote model catalog interrupted or busy";}
+    }
+    if(encoded){vr_crypto_clear(encoded,encoded_n);free(encoded);}
+#endif
+    free(url);
     return detail?reply(response,code,detail):code;
 }
