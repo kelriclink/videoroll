@@ -2851,6 +2851,49 @@ static bool knowledge_exact_query(struct lws *wsi,const char *name,
     return true;
 }
 
+/* Filters has Option<i64> pagination fields. Preserve their received
+ * order for Axum Query rejection, without changing the shared query helpers
+ * or the legacy bounds/decoding of knowledge text filters. */
+static bool knowledge_pagination(struct lws *wsi,int64_t *limit,int64_t *offset,
+                                 char error[160]) {
+    static const char *const keys[]={"limit","offset"};
+    bool found[2]={false,false};
+    *limit=100;
+    *offset=0;
+    error[0]='\0';
+    for(int index=0;;index++){
+        char fragment[VR_HTTP_HEADER_CAPACITY];
+        int len=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),
+                                      WSI_TOKEN_HTTP_URI_ARGS,index);
+        if(len<0){
+            if(lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_URI_ARGS,index)>0)return false;
+            break;
+        }
+        size_t n=(size_t)len;
+        const char *eq=memchr(fragment,'=',n);
+        size_t name_len=eq?(size_t)(eq-fragment):n;
+        for(size_t k=0;k<2U;k++){
+            if(name_len!=strlen(keys[k])||memcmp(fragment,keys[k],name_len))continue;
+            if(found[k]){
+                (void)snprintf(error,160,"Failed to deserialize query string: duplicate field `%s`",keys[k]);
+                return false;
+            }
+            found[k]=true;
+            const char *value=eq?eq+1:fragment+n;
+            const char *why=agent_video_integer(value,n-(size_t)(value-fragment),
+                                                k==0U?limit:offset);
+            if(why){
+                (void)snprintf(error,160,"Failed to deserialize query string: %s: %s",keys[k],why);
+                return false;
+            }
+            break;
+        }
+    }
+    *limit=*limit<1?1:*limit>500?500:*limit;
+    if(*offset<0)*offset=0;
+    return true;
+}
+
 static int subtitle_knowledge_handler(struct lws *wsi,vr_http_session *session,
                                       const vr_http_context *context,const char *path) {
     if (strcmp(session->method,"DELETE")==0) {
@@ -2871,11 +2914,15 @@ static int subtitle_knowledge_handler(struct lws *wsi,vr_http_session *session,
     if (!knowledge_exact_query(wsi,"item_type",type,&filters[0]) ||
         !knowledge_exact_query(wsi,"status",status,&filters[1]) ||
         !dictionary_query_text(wsi,"q",query,&filters[2]) ||
-        !dictionary_query_text(wsi,"domain",domain,&filters[3]) ||
-        !query_execution_limit(wsi,&limit) ||
-        !query_bounded_i64(wsi,"offset",0,INT64_MIN,INT64_MAX,&offset))
+        !dictionary_query_text(wsi,"domain",domain,&filters[3]))
         return queue_response(wsi,session,400,"{\"detail\":\"invalid knowledge query\"}");
-    if (offset<0) offset=0;
+    char query_error[160];
+    if (!knowledge_pagination(wsi,&limit,&offset,query_error)) {
+        if (query_error[0])
+            return queue_response_with_type(wsi,session,400,query_error,
+                                            "text/plain; charset=utf-8",NULL,NULL);
+        return queue_response(wsi,session,400,"{\"detail\":\"invalid knowledge query\"}");
+    }
     (void)snprintf(limit_buf,sizeof(limit_buf),"%lld",(long long)limit);
     (void)snprintf(offset_buf,sizeof(offset_buf),"%lld",(long long)offset);
     filters[4]=limit_buf; filters[5]=offset_buf;

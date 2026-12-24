@@ -2,7 +2,7 @@
 """Actual canonical GET knowledge/items Rust/C, isolated synthetic PG only.
 
 No API mutation, provider/model, external network, path-alias probing, or
-full contract_verified assertion. A known query-error wire gap is reported.
+full contract_verified assertion. Scoped canonical pagination errors are compared.
 """
 import argparse
 import hashlib
@@ -85,17 +85,27 @@ class Fixture:
         self.container=command(self.docker("run","-d","--pull=never","--network","none","--name",self.name,
                        "--label","vr.fixture="+self.label,"-v",str(self.sock)+":/var/run/postgresql",
                        "-e","POSTGRES_PASSWORD="+self.password,"pgvector/pgvector:pg18"),self.env)
+        assert len(self.container)==64 and all(c in "0123456789abcdef" for c in self.container)
         assert self.inspect()==self.container
+        # The entrypoint can expose a temporary init server before exec'ing final postgres.
+        deadline=time.monotonic()+60
         for _ in range(120):
-            p=subprocess.run(self.docker("exec",self.container,"pg_isready","-h","/var/run/postgresql","-U","postgres"),
-                             env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
-            if p.returncode==0 and (self.sock/".s.PGSQL.5432").exists():break
+            if time.monotonic()>=deadline:raise RuntimeError("private final PostgreSQL readiness deadline")
+            pid=subprocess.run(self.docker("exec",self.container,"cat","/proc/1/comm"),
+                               env=self.env,capture_output=True,timeout=5)
+            if pid.returncode==0 and pid.stdout.strip()==b"postgres" and not pid.stderr.strip():
+                p=subprocess.run(self.docker("exec",self.container,"pg_isready","-h","/var/run/postgresql","-U","postgres"),
+                                 env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
+                if p.returncode==0 and (self.sock/".s.PGSQL.5432").exists():break
             time.sleep(.25)
-        else:raise RuntimeError("private synthetic PG unavailable")
+        else:raise RuntimeError("private final PostgreSQL unavailable")
         for file in [ROOT/"rust/tests/bootstrap_legacy_for_integration.sql",*sorted((ROOT/"rust/migrations").glob("*.sql"))]:
             with file.open("rb") as source:
-                checked(self.docker("exec","-i",self.container,"psql","-U","postgres","-q","-v","ON_ERROR_STOP=1"),
-                        self.env,stdin=source,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+                try:
+                    checked(self.docker("exec","-i",self.container,"psql","-U","postgres","-q","-v","ON_ERROR_STOP=1"),
+                            self.env,stdin=source,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(f"private psql failed: stage={file.name} rc={exc.returncode}") from None
         self.db=f"postgresql://postgres:{self.password}@localhost/postgres?host="+quote(str(self.sock),safe="")
     def sql(self,statement):
         assert self.container and self.inspect()==self.container
@@ -234,20 +244,19 @@ def seed_bulk(f):
 def verify_pair(f,instances):
     entries=[("api","/api/v1",API_HEADER,f.token,instances[0],instances[1]),
              ("service","",SERVICE_HEADER,f.hmac,instances[2],instances[3])]
-    counts={"exact":0,"query_wire_gap":0}
-    def pair(entry,params,expected_status=200,auth="correct",before=None,gap=False):
+    counts={"exact":0,"pagination_error_exact":0}
+    def pair(entry,params,expected_status=200,auth="correct",before=None,error=None):
         name,prefix,header,token,r,c=entry
         path=prefix+ROUTE+("?" + urlencode(params) if params else "")
         headers={header:token if auth=="correct" else "fixture-wrong-token"} if auth!="missing" else {}
         a,b=[request(inst[2],path,headers) for inst in (r,c)]
         assert a[0]==b[0]==expected_status,(name,params,auth,a[0],b[0])
-        if gap:
-            # Known canonical malformed query wire difference; never count as exact.
-            assert a[1] and a[1].startswith("text/plain") and isinstance(a[2],str) and a[2]
-            assert b[1]=="application/json" and b[2]=={"detail":"invalid knowledge query"}
-            assert not wire(a,b)
-            counts["query_wire_gap"]+=1
-            print("KNOWN_QUERY_WIRE_GAP",name,params,a[1],b[1],flush=True)
+        if error is not None:
+            expected="Failed to deserialize query string: "+error
+            assert a[1]==b[1]=="text/plain; charset=utf-8",(name,params,a,b)
+            assert a[2]==b[2]==expected,(name,params,a,b,expected)
+            counts["pagination_error_exact"]+=1
+            counts["exact"]+=1
         else:
             assert a[1]==b[1]=="application/json" and wire(a[2],b[2]),(name,params,auth,a,b)
             counts["exact"]+=1
@@ -284,7 +293,35 @@ def verify_pair(f,instances):
                 assert by[c]["last_verified_at"] is None
         pair(e,{},401,auth="missing",before=before)
         pair(e,{},401 if e[0]=="api" else 403,auth="wrong",before=before)
-        for q in ("limit","offset"):pair(e,{q:"nope"},400,before=before,gap=True)
+        for field in ("limit","offset"):
+            for raw,reason in (
+                ("nope","invalid digit found in string"),
+                ("","cannot parse integer from empty string"),
+                ("+","invalid digit found in string"),
+                ("-","invalid digit found in string"),
+                (" 1","invalid digit found in string"),
+                ("1 ","invalid digit found in string"),
+                ("9223372036854775808","number too large to fit in target type"),
+                ("-9223372036854775809","number too small to fit in target type"),
+            ):
+                pair(e,{field:raw},400,before=before,error=field+": "+reason)
+            pair(e,[(field,"1"),(field,"2")],400,before=before,
+                 error="duplicate field `"+field+"`")
+            pair(e,[(field,"1"),(field,"nope")],400,before=before,
+                 error="duplicate field `"+field+"`")
+            pair(e,[(field,"nope"),(field,"1")],400,before=before,
+                 error=field+": invalid digit found in string")
+        for first,second in (("limit","offset"),("offset","limit")):
+            pair(e,[(first,"nope"),(second,"")],400,before=before,
+                 error=first+": invalid digit found in string")
+        for params,ids in (
+            ({"limit":"+1","offset":"+1"},[a]),
+            ({"limit":"-9223372036854775808","offset":"-9223372036854775808"},[b]),
+            ({"limit":"9223372036854775807"},[b,a,c]),
+            ({"offset":"9223372036854775807"},[]),
+            ({"limit":"0"*70+"1","offset":"0"*70+"1"},[a]),
+        ):
+            assert [x["id"] for x in pair(e,params,before=before)]==ids
     tags=seed_wire(f);before=f.snapshot()
     for e in entries:
         rows=pair(e,{"domain":"wire"},before=before)
@@ -301,7 +338,7 @@ def verify_pair(f,instances):
             rows=pair(e,{"domain":"bulk-fixture",**params},before=before)
             assert len(rows)==n and (not n or rows[0]["term"]==f"bulk-marker-{first}")
     print("CANONICAL_KNOWLEDGE_GET",json.dumps(counts,sort_keys=True),flush=True)
-    print("FULL_CONTRACT_NOT_VERIFIED: canonical GET only; query wire discrepancy and raw ingress untested",flush=True)
+    print("FULL_CONTRACT_NOT_VERIFIED: canonical GET only; other query/transport behavior and raw ingress untested",flush=True)
 
 def main():
     p=argparse.ArgumentParser()
