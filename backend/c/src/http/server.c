@@ -1334,12 +1334,11 @@ static int add_task_asset_to_playout(struct lws *wsi, vr_http_session *session,
     return queued;
 }
 
+static const char *agent_video_integer(const char *raw,size_t n,int64_t *out);
 static int list_task_subtitle_jobs(struct lws *wsi, vr_http_session *session,
                                    const vr_http_context *context, const char *path) {
     char task_id[37];
-    char limit_value[32];
-    long long limit;
-    bool limit_provided;
+    int64_t limit = 50;
     vr_json_payload payload = {0};
     vr_error error;
     vr_task_read_status result;
@@ -1349,12 +1348,36 @@ static int list_task_subtitle_jobs(struct lws *wsi, vr_http_session *session,
         return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
                                         "text/plain; charset=utf-8", NULL, NULL);
     }
-    if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid limit query parameter\"}");
+    /* LimitQuery uses Option<i64>; preserve decoded-field input order,
+     * including valid long decimal zero padding. Other shared query_limit
+     * callers are intentionally unchanged. */
+    bool found = false;
+    char fragment[VR_HTTP_HEADER_CAPACITY];
+    for (int i = 0;; ++i) {
+        int len = lws_hdr_copy_fragment(wsi, fragment, (int)sizeof(fragment),
+                                        WSI_TOKEN_HTTP_URI_ARGS, i);
+        if (len < 0) {
+            if (lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, i) > 0)
+                return queue_response_with_type(wsi, session, 400U,
+                    "Failed to deserialize query string", "text/plain; charset=utf-8", NULL, NULL);
+            break;
+        }
+        if (len < 5 || memcmp(fragment, "limit", 5U) || (len != 5 && fragment[5] != '=')) continue;
+        if (found)
+            return queue_response_with_type(wsi, session, 400U,
+                "Failed to deserialize query string: duplicate field `limit`", "text/plain; charset=utf-8", NULL, NULL);
+        found = true;
+        size_t prefix = len == 5 ? 5U : 6U;
+        int64_t parsed = 0;
+        const char *why = agent_video_integer(fragment + prefix, (size_t)len - prefix, &parsed);
+        if (why) {
+            char message[160];
+            (void)snprintf(message, sizeof(message), "Failed to deserialize query string: limit: %s", why);
+            return queue_response_with_type(wsi, session, 400U, message,
+                                            "text/plain; charset=utf-8", NULL, NULL);
+        }
+        limit = parsed < 1 ? 1 : parsed > 500 ? 500 : parsed;
     }
-    (void)limit_provided;
-    (void)limit_value;
     result = vr_task_subtitle_jobs_json(context->database, task_id, limit,
                                         &payload, &error);
     return respond_task_read(wsi, session, result, &payload);
@@ -2825,7 +2848,6 @@ static bool subtitle_knowledge_route(const vr_route_contract *route) {
 /* Reuse the existing AgentVideoQuery decimal parser for AgentQuery.
  * Iterate the same already-decoded LWS query fragments in order so
  * known duplicate fields are refused before parsing duplicate values. */
-static const char *agent_video_integer(const char *raw,size_t n,int64_t *out);
 static int agent_runs_query(struct lws *wsi,char status[65],char task_id[37],
                             int64_t *limit,int64_t *offset,bool *descendants,
                             bool *unassigned,bool *summary,char error[160]){
