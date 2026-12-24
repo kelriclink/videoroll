@@ -319,6 +319,14 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_desktop_grants_transaction_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Debug-only explicit target; validation of fixture HTTP headers only.
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        # Dormant offline tag resolution/provenance core, synthetic fixture only.
+        add_library(vr_bilibili_tag_resolution_core STATIC EXCLUDE_FROM_ALL src/services/bilibili_tag_resolution_core.c)
+        target_include_directories(vr_bilibili_tag_resolution_core PUBLIC include)
+        target_link_libraries(vr_bilibili_tag_resolution_core PUBLIC vr_json vr_yyjson PkgConfig::ICU_UC)
+        target_compile_options(vr_bilibili_tag_resolution_core PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        add_executable(vr_bilibili_tag_resolution_fixture EXCLUDE_FROM_ALL tests/bilibili_tag_resolution_fixture.c)
+        target_link_libraries(vr_bilibili_tag_resolution_fixture PRIVATE vr_bilibili_tag_resolution_core)
+        target_compile_options(vr_bilibili_tag_resolution_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant offline review window/response core, synthetic fixture only.
         add_library(vr_publish_review_model_core STATIC EXCLUDE_FROM_ALL src/services/publish_review_model_core.c)
         target_include_directories(vr_publish_review_model_core PUBLIC include)
