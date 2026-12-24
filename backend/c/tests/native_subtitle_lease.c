@@ -313,7 +313,41 @@ static int fixture_fresh_log_start(int argc,char **argv) {
     if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
     puts("{\"header_created\":true,\"mirror_started\":true}");return 0;
 }
+/* Synthetic continuation only: the opaque inode survives both startup
+ * commits in this process. An optional private advisory observation
+ * barrier is after startup and before append; it cannot manufacture a mirror. */
+static int fixture_fresh_log_append(int argc,char **argv) {
+    const char *marker=getenv("VIDEOROLL_B65_PRIVATE_ID");
+    if(argc!=12||strcmp(argv[10],"SYNTHETIC_SUBTITLE_FRESH_LOG_APPEND_V1")||
+       (strcmp(argv[11],"direct")&&strcmp(argv[11],"barrier"))||
+       !canonical_fixture_uuid(argv[3])||!canonical_fixture_uuid(argv[4])||
+       !canonical_fixture_uuid(argv[5])||!canonical_fixture_uuid(argv[6])||
+       strlen(argv[8])>=sizeof(((vr_native_subtitle_lease*)0)->operation_key)||
+       strcmp(argv[7],"2")||!tick_new_boundary(argv[2],argv[9])||
+       !fixture_fresh_netns()||!marker||strlen(marker)!=64U||
+       strspn(marker,"0123456789abcdef")!=64U)return 2;
+    char op[64];int n=snprintf(op,sizeof(op),"ordinary-test:%s",argv[5]);
+    if(n<0||(size_t)n>=sizeof(op)||strcmp(op,argv[8]))return 2;
+    vr_native_subtitle_lease lease={0};lease.generation=2;
+    memcpy(lease.task_id,argv[3],37U);memcpy(lease.workflow_id,argv[4],37U);
+    memcpy(lease.job_id,argv[5],37U);memcpy(lease.lease_token,argv[6],37U);
+    strcpy(lease.operation_key,argv[8]);
+    vr_db_pool *db=NULL;vr_error e;vr_db_result *row=NULL;
+    vr_native_subtitle_fixture_owned_log *owned=NULL;
+    if(!vr_db_pool_open(argv[2],1U,10U,&db,&e)){fprintf(stderr,"%s\n",e.message);return 1;}
+    bool okay=fixture_fresh_db_identity(db,marker,&e)&&
+        vr_native_subtitle_fixture_owned_log_start(db,argv[9],&lease,&owned,&e);
+    if(okay&&!strcmp(argv[11],"barrier"))
+        okay=vr_db_query_params(db,"SELECT pg_advisory_xact_lock(66006001)",0,NULL,&row,&e);
+    vr_db_result_free(row);
+    if(okay)okay=vr_native_subtitle_fixture_owned_log_append(db,owned,&e);
+    vr_native_subtitle_fixture_owned_log_finish(owned);
+    vr_db_pool_close(db);
+    if(!okay){fprintf(stderr,"%s\n",e.message);return 1;}
+    puts("{\"header_created\":true,\"mirror_started\":true,\"log_registered\":true}");return 0;
+}
 int main(int argc,char **argv) {
+    if(argc>1&&!strcmp(argv[1],"fixture-start-fresh-log-append"))return fixture_fresh_log_append(argc,argv);
     if(argc>1&&!strcmp(argv[1],"fixture-start-fresh-log"))return fixture_fresh_log_start(argc,argv);
     if(argc>1&&!strcmp(argv[1],"fixture-tick-new"))return fixture_tick_new(argc,argv);
     if(argc>1&&!strcmp(argv[1],"fixture-tick"))return fixture_tick(argc,argv);

@@ -15,6 +15,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 static bool uuid_text(const char *s) {
     if (!s || strlen(s)!=36U) return false;
@@ -544,7 +545,7 @@ static bool snapshot_live(vr_db_transaction *tx,const char *const p[],vr_error *
 /* Verify the freshly installed attempt-owned inode, not just matching bytes. */
 static bool fresh_log_identity(const char *root,const char *key,int owned,
     const char *header,size_t n,vr_error *error) {
-    struct stat a,b,c;uint64_t size=0;int fd=-1,again=-1;bool okay=false;char data[128];
+    struct stat a,b,c;uint64_t size=0;int fd=-1,again=-1;bool okay=false;char data[256];
     if(n==0U||n>=sizeof(data)||fstat(owned,&a)!=0||!S_ISREG(a.st_mode)||
        a.st_nlink!=1||a.st_size<0||(uint64_t)a.st_size!=n)goto mismatch;
     fd=vr_storage_open_file(root,key,&size,error);
@@ -573,12 +574,24 @@ static bool fresh_log_unregistered(vr_db_transaction *tx,const char *key,vr_erro
     vr_db_result_free(r);return okay;
 }
 
+/* Opaque same-process ownership: only the fresh creation path can mint it.
+ * Never reconstruct a context from an existing mutable log name or digest. */
+struct vr_native_subtitle_fixture_owned_log {
+    vr_db_pool *db;
+    char *root;
+    vr_native_subtitle_lease lease;
+    vr_storage_new_file *installed;
+    int fd;
+    bool append_attempted;
+};
+
 /* Original asr::start_original_subtitle_job INSERT/conflict branches.
  * Deliberately synthetic ordinary configuration and existing immutable log.
  * New-row request is the exact original defaults for one synthetic model,
  * not general profile/provider resolution. No production dispatcher. */
 static bool fixture_start(vr_db_pool *db,const char *root,
-    const vr_native_subtitle_lease *lease,bool create,bool fresh,vr_error *error) {
+    const vr_native_subtitle_lease *lease,bool create,bool fresh,
+    vr_native_subtitle_fixture_owned_log *retained,vr_error *error) {
     vr_db_transaction *tx=NULL;vr_db_result *row=NULL;bool okay=false,header_commit_attempted=false;
     vr_storage_new_stream *stream=NULL;vr_storage_new_file *installed=NULL;int owned_fd=-1;
     char task[37],job[37],gen[16],log[100],raw[80],sha[65],verified[65],size[32],header[128];
@@ -630,7 +643,7 @@ begin:
        " '{\"auto_publish\":false,\"auto_dub_p2\":false,\"auto_publish_platforms\":[],"
        "\"subtitle\":{\"youtube_subtitle_mode\":\"off\"}}'::jsonb||"
        " jsonb_build_object('native_subtitle_fixture_v1',$4::text)) FOR UPDATE",
-       4,(const char *const[]){task,p[1],gen,fresh?"startup_fresh_log":create?"startup_new":"startup"},&row,error))goto done;
+       4,(const char *const[]){task,p[1],gen,retained?"startup_fresh_log_append":fresh?"startup_fresh_log":create?"startup_new":"startup"},&row,error))goto done;
     vr_db_result_free(row);row=NULL;
     if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
        " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
@@ -744,6 +757,13 @@ conflict:
     vr_error_set(error,VR_ERROR_CONFLICT,"fixture subtitle startup evidence mismatched or unsupported");
 done:
     vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);
+    if(okay&&retained) {
+        if(!fresh||!header_commit_attempted||!installed||owned_fd<0) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"owned fixture log handoff unavailable");okay=false;
+        } else {
+            retained->fd=owned_fd;retained->installed=installed;owned_fd=-1;installed=NULL;
+        }
+    }
     if(owned_fd>=0)(void)close(owned_fd);
     if(stream)(void)vr_storage_new_stream_abort(&stream,NULL);
     if(installed) {
@@ -756,16 +776,143 @@ done:
 }
 bool vr_native_subtitle_refresh_fixture_start(vr_db_pool *db,const char *root,
     const vr_native_subtitle_lease *lease,vr_error *error) {
-    return fixture_start(db,root,lease,false,false,error);
+    return fixture_start(db,root,lease,false,false,NULL,error);
 }
 bool vr_native_subtitle_insert_fixture_start(vr_db_pool *db,const char *root,
     const vr_native_subtitle_lease *lease,vr_error *error) {
-    return fixture_start(db,root,lease,true,false,error);
+    return fixture_start(db,root,lease,true,false,NULL,error);
 }
 bool vr_native_subtitle_insert_fixture_fresh_log_start(vr_db_pool *db,const char *root,
     const vr_native_subtitle_lease *lease,vr_error *error) {
-    return fixture_start(db,root,lease,true,true,error);
+    return fixture_start(db,root,lease,true,true,NULL,error);
 }
+void vr_native_subtitle_fixture_owned_log_finish(vr_native_subtitle_fixture_owned_log *owned) {
+    if(!owned)return;
+    if(owned->fd>=0)(void)close(owned->fd);
+    if(owned->installed)(void)vr_storage_new_file_finish(owned->installed,true,NULL);
+    free(owned->root);free(owned);
+}
+
+bool vr_native_subtitle_fixture_owned_log_start(vr_db_pool *db,const char *root,
+    const vr_native_subtitle_lease *lease,vr_native_subtitle_fixture_owned_log **out,vr_error *error) {
+    if(out)*out=NULL;
+    if(!db||!root||!lease||!out||!error) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid owned fixture log startup");return false;
+    }
+    vr_native_subtitle_fixture_owned_log *owned=calloc(1U,sizeof(*owned));
+    if(!owned){vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"owned fixture log allocation failed");return false;}
+    owned->fd=-1;owned->db=db;owned->root=strdup(root);owned->lease=*lease;
+    if(!owned->root) {
+        vr_native_subtitle_fixture_owned_log_finish(owned);
+        vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"owned fixture log root allocation failed");return false;
+    }
+    if(!fixture_start(db,root,lease,true,true,owned,error)){
+        vr_native_subtitle_fixture_owned_log_finish(owned);return false;
+    }
+    *out=owned;return true;
+}
+
+static bool fixture_finished_line(char line[128],size_t *length,vr_error *error) {
+    struct timespec ts;struct tm utc;char base[32],fraction[16]="";
+    if(clock_gettime(CLOCK_REALTIME,&ts)!=0||!gmtime_r(&ts.tv_sec,&utc)||
+       !strftime(base,sizeof(base),"%Y-%m-%dT%H:%M:%S",&utc))goto invalid;
+    if(ts.tv_nsec!=0L) {
+        int n;
+        if(ts.tv_nsec%1000000L==0L)n=snprintf(fraction,sizeof(fraction),".%03ld",ts.tv_nsec/1000000L);
+        else if(ts.tv_nsec%1000L==0L)n=snprintf(fraction,sizeof(fraction),".%06ld",ts.tv_nsec/1000L);
+        else n=snprintf(fraction,sizeof(fraction),".%09ld",ts.tv_nsec);
+        if(n<0||(size_t)n>=sizeof(fraction))goto invalid;
+    }
+    int n=snprintf(line,128,"%s%s+00:00 subtitle processing finished; cues=0\n",base,fraction);
+    if(n<0||n>=128)goto invalid;
+    *length=(size_t)n;return true;
+invalid:
+    vr_error_set(error,VR_ERROR_INTERNAL,"synthetic log UTC timestamp unavailable");return false;
+}
+
+typedef struct {
+    vr_db_transaction *tx;
+    const char *const *params;
+} fixture_append_guard;
+static bool fixture_append_live(void *context,vr_error *error) {
+    fixture_append_guard *guard=context;
+    return snapshot_live(guard->tx,guard->params,error);
+}
+
+/* Original asr::original_log first-success append and the corresponding
+ * mutable legacy asset ledger only. No stage outcome, provider or media.
+ * Every error after an attempted append preserves the already committed
+ * header and any appended bytes; an uncertain COMMIT is never retried. */
+bool vr_native_subtitle_fixture_owned_log_append(vr_db_pool *db,
+    vr_native_subtitle_fixture_owned_log *owned,vr_error *error) {
+    if(!db||!owned||!error||db!=owned->db||!owned->installed||owned->fd<0||owned->append_attempted) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"owned fixture log not appendable");return false;
+    }
+    owned->append_attempted=true;
+    const vr_native_subtitle_lease *lease=&owned->lease;
+    char task[37],job[37],gen[16],log[100],raw[80],header[128],line[128],whole[256];
+    for(size_t i=0;i<36U;++i){task[i]=(char)tolower((unsigned char)lease->task_id[i]);job[i]=(char)tolower((unsigned char)lease->job_id[i]);}
+    task[36]='\0';job[36]='\0';
+    snprintf(gen,sizeof(gen),"%d",lease->generation);
+    snprintf(log,sizeof(log),"log/%s/subtitle_%s.log",task,job);
+    snprintf(raw,sizeof(raw),"raw/%s/unread-source.mp4",task);
+    int head=snprintf(header,sizeof(header),"asr: native subtitle job %s started\n",job);
+    if(head<0||(size_t)head>=sizeof(header)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"synthetic header unavailable");return false;
+    }
+    const size_t header_n=(size_t)head;size_t line_n=0;
+    const char *p[]={task,lease->workflow_id,job,lease->lease_token,gen,lease->operation_key};
+    vr_db_transaction *tx=NULL;vr_db_result *row=NULL;bool okay=false;
+    if(!vr_db_transaction_begin(db,&tx,error))goto done;
+    if(!srt_row(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' AND source_type='local'"
+       " AND stopped_status IS NULL AND status NOT IN ('canceled','publishing','published') FOR UPDATE",1,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_row(tx,"SELECT id FROM vr2_workflows WHERE id=$2::uuid AND task_id=$1::uuid AND generation=$3::integer"
+       " AND state='running' AND current_stage='subtitle' AND configuration="
+       " '{\"auto_publish\":false,\"auto_dub_p2\":false,\"auto_publish_platforms\":[],"
+       "\"subtitle\":{\"youtube_subtitle_mode\":\"off\"},\"native_subtitle_fixture_v1\":\"startup_fresh_log_append\"}'::jsonb FOR UPDATE",
+       3,(const char *const[]){task,p[1],gen},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!srt_row(tx,"SELECT id FROM vr2_jobs WHERE task_id=$1::uuid AND workflow_id=$2::uuid"
+       " AND id=$3::uuid AND lease_token=$4::uuid AND generation=$5::integer AND operation_key=$6"
+       " AND stage='subtitle' AND state='running' FOR UPDATE",6,p,&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!snapshot_live(tx,p,error))goto done;
+    if(!srt_row(tx,"SELECT s.id FROM subtitle_jobs s WHERE s.task_id=$1::uuid AND s.id=$2::uuid"
+       " AND s.operation_key=$3 AND s.status::text='running' AND s.lease_owner=$4::uuid::text"
+       " AND s.lease_until>clock_timestamp() AND s.logs_key=$5 AND s.request_json#>>'{input,type}'='storage'"
+       " AND s.request_json#>>'{input,key}'=$6"
+       " AND $6=(SELECT storage_key FROM assets a WHERE a.task_id=$1::uuid AND kind='video_raw'"
+       " ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE) FOR UPDATE",
+       6,(const char *const[]){task,job,p[5],p[3],log,raw},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!fresh_log_unregistered(tx,log,error)||!snapshot_live(tx,p,error)||
+       !fresh_log_identity(owned->root,log,owned->fd,header,header_n,error)||
+       !snapshot_live(tx,p,error)||!fixture_finished_line(line,&line_n,error))goto done;
+    memcpy(whole,header,header_n);memcpy(whole+header_n,line,line_n);
+    fixture_append_guard guard={tx,p};
+    if(!vr_storage_new_file_append_owned(owned->installed,owned->fd,header,header_n,line,line_n,
+       fixture_append_live,&guard,error)||
+       !fresh_log_identity(owned->root,log,owned->fd,whole,header_n+line_n,error)||
+       !snapshot_live(tx,p,error)||!fresh_log_unregistered(tx,log,error))goto done;
+    if(!srt_command(tx,"INSERT INTO assets(id,task_id,kind,storage_key)"
+       " SELECT gen_random_uuid(),$1::uuid,'log'::asset_kind,$2"
+       " WHERE NOT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='log'::asset_kind AND storage_key=$2)",
+       2,(const char *const[]){task,log},true,error))goto done;
+    if(!srt_row(tx,"SELECT 1 WHERE (SELECT count(*) FROM assets WHERE storage_key=$2)=1"
+       " AND EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='log' AND storage_key=$2"
+       " AND sha256 IS NULL AND size_bytes IS NULL AND duration_ms IS NULL)"
+       " AND NOT EXISTS(SELECT 1 FROM storage_objects WHERE storage_key=$2)",
+       2,(const char *const[]){task,log},&row,error))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!fresh_log_identity(owned->root,log,owned->fd,whole,header_n+line_n,error)||
+       !snapshot_live(tx,p,error))goto done;
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;
+done:
+    vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);
+    return okay;
+}
+
 static bool snapshot_depth(const char *raw,size_t n) {
     unsigned d=0;bool quoted=false,escaped=false;
     for(size_t i=0;i<n;++i) {

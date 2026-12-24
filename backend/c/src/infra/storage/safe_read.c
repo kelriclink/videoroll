@@ -459,6 +459,7 @@ struct vr_storage_new_file {
     int directory;
     dev_t device;
     ino_t inode;
+    bool append_attempted;
     char name[VR_STORAGE_KEY_LIMIT+1U];
 };
 
@@ -468,11 +469,64 @@ static bool same_installed_file(const vr_storage_new_file *file) {
         S_ISREG(current.st_mode) && current.st_dev==file->device && current.st_ino==file->inode;
 }
 
+/* Bounded append to an inode created by this attempt, never a path-only
+ * mutable file. Failure may leave an appended prefix; there is deliberately
+ * no truncation, unlink, or retry after an attempted write. */
+bool vr_storage_new_file_append_owned(vr_storage_new_file *file,int archive_fd,
+    const char *prefix,size_t prefix_n,const char *suffix,size_t suffix_n,
+    vr_storage_digest_guard guard,void *guard_context,vr_error *error) {
+    if(!file||file->append_attempted||archive_fd<0||!prefix||!suffix||!guard||prefix_n==0U||prefix_n>128U||
+       suffix_n==0U||suffix_n>128U) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid owned append");return false;
+    }
+    int fd=-1;bool okay=false;struct stat a,b;char data[256];ssize_t n;
+    if(!same_installed_file(file)||fstat(archive_fd,&a)!=0||!S_ISREG(a.st_mode)||
+       a.st_dev!=file->device||a.st_ino!=file->inode||a.st_nlink!=1||
+       a.st_size<0||(uint64_t)a.st_size!=prefix_n)goto conflict;
+    fd=openat(file->directory,file->name,O_RDWR|O_APPEND|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    if(fd<0)goto io;
+    if(fstat(fd,&b)!=0||!S_ISREG(b.st_mode)||b.st_dev!=file->device||
+       b.st_ino!=file->inode||b.st_nlink!=1||b.st_size!=a.st_size)goto conflict;
+    do {n=pread(fd,data,prefix_n,0);}while(n<0&&errno==EINTR);
+    if(n<0)goto io;
+    if((size_t)n!=prefix_n||memcmp(data,prefix,prefix_n)||!same_installed_file(file))goto conflict;
+    if(!guard(guard_context,error))goto done;
+    if(fstat(fd,&b)!=0||b.st_dev!=a.st_dev||b.st_ino!=a.st_ino||b.st_nlink!=1||
+       b.st_size!=a.st_size||b.st_mtim.tv_sec!=a.st_mtim.tv_sec||
+       b.st_mtim.tv_nsec!=a.st_mtim.tv_nsec||b.st_ctim.tv_sec!=a.st_ctim.tv_sec||
+       b.st_ctim.tv_nsec!=a.st_ctim.tv_nsec||!same_installed_file(file))goto conflict;
+    /* A single bounded O_APPEND write; do not retry a short write.
+     * Even a later caller cannot roll back this inode destructively. */
+    file->append_attempted=true;
+    do {n=write(fd,suffix,suffix_n);}while(n<0&&errno==EINTR);
+    if(n<0||(size_t)n!=suffix_n||fsync(fd)!=0)goto io;
+    const size_t total=prefix_n+suffix_n;
+    if(fstat(fd,&b)!=0||!S_ISREG(b.st_mode)||b.st_dev!=file->device||
+       b.st_ino!=file->inode||b.st_nlink!=1||b.st_size<0||
+       (uint64_t)b.st_size!=total||!same_installed_file(file))goto conflict;
+    if(fstat(archive_fd,&a)!=0||a.st_dev!=b.st_dev||a.st_ino!=b.st_ino||
+       a.st_nlink!=1||a.st_size!=b.st_size)goto conflict;
+    do {n=pread(fd,data,total,0);}while(n<0&&errno==EINTR);
+    if(n<0)goto io;
+    if((size_t)n!=total||memcmp(data,prefix,prefix_n)||
+       memcmp(data+prefix_n,suffix,suffix_n)||!same_installed_file(file))goto conflict;
+    if(close(fd)!=0){fd=-1;goto io;}fd=-1;
+    vr_error_clear(error);okay=true;goto done;
+conflict:
+    vr_error_set(error,VR_ERROR_CONFLICT,"owned append inode or bytes changed");goto done;
+io:
+    vr_error_set(error,VR_ERROR_INTERNAL,"owned append unavailable");
+done:
+    if(fd>=0)(void)close(fd);
+    return okay;
+}
+
 bool vr_storage_new_file_finish(vr_storage_new_file *file,bool keep,vr_error *error) {
     vr_error_clear(error);
     if (file==NULL) return true;
-    bool okay=true;
-    if (!keep) {
+    const bool retained_after_append=!keep&&file->append_attempted;
+    bool okay=!retained_after_append;
+    if (!keep&&!retained_after_append) {
         if (same_installed_file(file)) {
             if (unlinkat(file->directory,file->name,0)!=0 || fsync(file->directory)!=0) okay=false;
         } else {
@@ -482,7 +536,8 @@ bool vr_storage_new_file_finish(vr_storage_new_file *file,bool keep,vr_error *er
         }
     }
     (void)close(file->directory);free(file);
-    if (!okay) vr_error_set(error,VR_ERROR_INTERNAL,"new storage file rollback unavailable");
+    if (!okay) vr_error_set(error,VR_ERROR_INTERNAL,
+        retained_after_append?"owned append bytes retained":"new storage file rollback unavailable");
     return okay;
 }
 

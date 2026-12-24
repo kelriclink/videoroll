@@ -512,3 +512,67 @@ routes; private Unix PG process traces verified, owned container and
 copied binaries removed. This evidence is scoped to the synthetic
 startup/header phase; no mutable log registration, full Worker migration
 or full route contract verification is claimed.
+
+### Owned fresh log append and mutable ledger (restricted fixture)
+
+Rust `media/asr.rs::original_log` (3242–3260) uses
+`original_job_transaction` to fence the worker lease, skips immutable
+previous-release log assets, appends UTC RFC3339 plus the fixed message,
+flushes, then inserts the mutable legacy `assets` log row if absent.
+`process` (3318–3347) uses the success line
+`subtitle processing finished; cues=0\n` for the historical reuse receipt
+and treats logging errors as best effort. This increment is the first
+synthetic log operation only, not classification or completion of a stage.
+
+A separate `startup_fresh_log_append` marker keeps the opaque newly
+installed file handle and read-only archive FD through both committed
+startup transactions, then performs a third independent transaction.
+The old B65 mode still releases them at startup. This new fixture context
+cannot be recreated from a named path, and can attempt append only once.
+Lock Task→Workflow→Job, current same-lease mirror and its exact raw/log
+keys, checking generation/operation and current clock after waits.
+Require global absence of log asset/registry. The bounded append helper
+accepts only the opaque attempt-owned inode and archive FD, exact header
+and line; pinned-directory `openat` with no-follow/nonblocking/append,
+same regular single-link inode and exact pre/post bytes. The mandatory
+lease guard rechecks the clock after opening/reading, immediately before
+the attempted write. Verify canonical
+path identity before and after append/ledger insert. A short or failed
+write, inode change, insert failure, or uncertain commit never truncates
+or unlinks committed header or attempted bytes. The owned storage handle
+itself blocks a repeated write or destructive finish after an append
+attempt. Do not retry. Initial
+header creation remains atomic no-replace; append itself is mutable.
+
+The fixed UTC success line is the only admitted payload. Register exactly
+one legacy `assets` row with task/kind/log key and NULL SHA256, size and
+duration; no storage registry entry. Existing mutable/immutable/foreign
+ledger or any registry entry is refused, intentionally narrower than
+Rust's arbitrary repeat append. C leaves native job and mirror running;
+a log-operation error is not a scheduler outcome. No model, raw media,
+real render/publish, production route or Worker wiring.
+
+The proposed `native_subtitle_owned_log_differential.py` observes actual
+Rust historical trial startup then final two-line log, and compares C's
+startup projection, UTC timestamp within the run, normalized header and
+fixed suffix, one nullable mutable ledger and no registry. C does not
+settle. The prior private Unix/namespace and random identity checks are
+required. A test-driver-only private advisory observation lock separates
+the committed mirror from append for extra bytes/inode/hardlink/parent
+symlink, lease and mirror pin, ledger/registry collisions, real Task lock
+wait crossing expiry, known INSERT/deferred COMMIT failures retaining
+the appended line, no retry/duplicate registration and boundary refusals.
+Partial write/unknown commit are conservative source design only, not
+injected claims; no disk-filling or production calls. The exact candidate
+was independently reviewed and the isolated build passed. After Link
+reconnected, the stopped fixture from the interrupted run (LOST, not
+counted as a pass) and its uniquely attached anonymous volume were
+removed by exact identity. The actual Rust/C rerun
+`wc_job_gCMcjAp-TDMyzAN9` exited 0: positive two-line comparison, all
+scoped post-start guards, private Unix PostgreSQL trace and owned fixture
+cleanup passed. B65 startup and storage-unit regression
+`wc_job_CiIYKWC_OIJ0WFyj` exited 0. Both runs verified identical pre/post
+binary and source hashes, isolated namespaces with no routes and no live
+media/model/account operations. This remains restricted fixture evidence;
+no full Worker phase, stage settlement or complete route contract is
+claimed.

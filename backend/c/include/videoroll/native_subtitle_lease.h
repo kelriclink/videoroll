@@ -50,6 +50,15 @@ bool vr_native_subtitle_insert_fixture_start(vr_db_pool *db,const char *storage_
  * No mutable append, asset/registry registration, completion or dispatch. */
 bool vr_native_subtitle_insert_fixture_fresh_log_start(vr_db_pool *db,const char *storage_root,
     const vr_native_subtitle_lease *lease,vr_error *error);
+/* Synthetic-only same-process fresh log ownership. Append is one fixed
+ * original success line and mutable log ledger; never a path reopen or
+ * stage completion. Finish always retains committed/attempted bytes. */
+typedef struct vr_native_subtitle_fixture_owned_log vr_native_subtitle_fixture_owned_log;
+bool vr_native_subtitle_fixture_owned_log_start(vr_db_pool *db,const char *root,
+    const vr_native_subtitle_lease *lease,vr_native_subtitle_fixture_owned_log **out,vr_error *error);
+bool vr_native_subtitle_fixture_owned_log_append(vr_db_pool *db,
+    vr_native_subtitle_fixture_owned_log *owned,vr_error *error);
+void vr_native_subtitle_fixture_owned_log_finish(vr_native_subtitle_fixture_owned_log *owned);
 /* Existing registered current-job canonical snapshot recovery only.
  * Verifies bounded snapshot/SRT/optional ASS proof; no generation/registration. */
 bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *storage_root,

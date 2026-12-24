@@ -45,6 +45,13 @@ typedef struct vr_storage_new_file vr_storage_new_file;
 bool vr_storage_install_new(const char *storage_root,const char *storage_key,
                             const char *contents,size_t contents_length,
                             vr_storage_new_file **installed,vr_error *error);
+/* Only an attempt-owned newly installed inode with its pinned archive FD.
+ * Prefix and append are each bounded to 128 bytes; no replacement, adoption
+ * of a preexisting path, repeat append, or destructive finish after an
+ * attempted append (even when the write reports an error). */
+bool vr_storage_new_file_append_owned(vr_storage_new_file *installed,int archive_fd,
+    const char *prefix,size_t prefix_n,const char *suffix,size_t suffix_n,
+    vr_storage_digest_guard guard,void *guard_context,vr_error *error);
 bool vr_storage_new_file_finish(vr_storage_new_file *installed,bool keep,vr_error *error);
 
 /* Incremental no-replace writer under the same trusted-directory invariant.
