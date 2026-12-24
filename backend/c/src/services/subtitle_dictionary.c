@@ -18,14 +18,52 @@
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 
-#define ENTRY_FIELDS \
+#define ENTRY_COMMON_FIELDS \
 "'id',e.id,'source_id',e.source_id,'source_name',e.source_name,'source_slug',e.source_slug," \
 "'source_lang',e.source_lang,'target_lang',e.target_lang,'term',e.term,'normalized_term',e.normalized_term," \
 "'translations',t.translations,'translation',COALESCE(t.translations->>0,'')," \
 "'translation_text',e.translation_text,'pos',e.pos,'definition',e.definition,'domain',e.domain," \
-"'tags',e.tags,'aliases',e.aliases,'examples',e.examples,'metadata',e.metadata,'quality',e.quality," \
+"'tags',e.tags,'aliases',e.aliases,'examples',e.examples,'metadata',e.metadata,"
+#define ENTRY_TAIL_FIELDS \
 "'enabled',e.enabled,'usage_count',e.usage_count,'license',e.license,'license_url',e.license_url," \
-"'source_url',e.source_url,'attribution',e.attribution,'created_at',e.created_at,'updated_at',e.updated_at"
+"'source_url',e.source_url,'attribution',e.attribution,"
+/* Existing mutation/lookup projection remains the same SQL field order.
+ * Typed GET formatting is intentionally separate from those callers. */
+#define ENTRY_FIELDS ENTRY_COMMON_FIELDS "'quality',e.quality," ENTRY_TAIL_FIELDS \
+"'created_at',e.created_at,'updated_at',e.updated_at"
+
+/* Rust Chrono DateTime<Utc> serde AutoSi: UTC with 0,3,6 fractional digits.
+ * Only type-known top-level timestamps are formatted. Keep raw DateTime
+ * columns for selection and sort. Conservative holds for out-of-proof
+ * years, infinity and null; never silently drop an unqualified row. */
+#define DICT_UTC_US(expr) "to_char((" expr ") AT TIME ZONE 'UTC','US')"
+#define DICT_UTC(expr) \
+ "(to_char((" expr ") AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') ||" \
+ " CASE WHEN " DICT_UTC_US(expr) "='000000' THEN ''" \
+ " WHEN right(" DICT_UTC_US(expr) ",3)='000' THEN '.'||left(" DICT_UTC_US(expr) ",3)" \
+ " ELSE '.'||" DICT_UTC_US(expr) " END ||'Z')"
+#define DICT_DATE_OK(expr) \
+ "(COALESCE(isfinite(" expr ") AND extract(year FROM (" expr ") AT TIME ZONE 'UTC') BETWEEN 1 AND 9999,false))"
+#define DICT_DATES_OK(alias) \
+ "(" DICT_DATE_OK(alias ".created_at") " AND " DICT_DATE_OK(alias ".updated_at") ")"
+
+/* Rust json! serializes nonfinite f64 as null; ordinary integral f64
+ * remains a floating JSON number (e.g. 1.0). json, not jsonb, preserves
+ * the lexical float, including negative zero and exponent spelling.
+ * PostgreSQL float8 text is a roundtrip representation under the
+ * normal extra_float_digits setting. Hold extremes conservatively. */
+#define ENTRY_READ_QUALITY_OK \
+ "(COALESCE(CASE WHEN e.quality::text IN ('NaN','Infinity','-Infinity') THEN true" \
+ " ELSE current_setting('extra_float_digits')::int>=1 AND abs(e.quality)<=1e308::float8" \
+ " AND (e.quality=0 OR abs(e.quality)>=1e-308::float8) END,false))"
+#define ENTRY_READ_OK "(" DICT_DATES_OK("e") " AND " ENTRY_READ_QUALITY_OK ")"
+#define ENTRY_READ_QUALITY \
+ "(CASE WHEN e.quality::text IN ('NaN','Infinity','-Infinity') THEN 'null'::json" \
+ " WHEN e.quality::text ~ '^-?[0-9]+$' THEN (e.quality::text||'.0')::json" \
+ " ELSE e.quality::text::json END)"
+#define ENTRY_READ_FIELDS ENTRY_COMMON_FIELDS "'quality'," ENTRY_READ_QUALITY "," ENTRY_TAIL_FIELDS \
+ "'created_at'," DICT_UTC("e.created_at") ",'updated_at'," DICT_UTC("e.updated_at")
+
 #define ENTRY_TRANSLATIONS \
 " CROSS JOIN LATERAL (SELECT COALESCE(jsonb_agg(v ORDER BY ord),'[]'::jsonb) AS translations" \
 " FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.translations)='array' THEN e.translations ELSE '[]'::jsonb END)" \
@@ -45,11 +83,14 @@ static bool query(vr_db_pool *db, const char *sql, int count,
     *response = NULL;
     if (!vr_db_query_params(db, sql, count, params, &result, error)) return false;
     const char *value = vr_db_result_rows(result)>0 ? vr_db_result_value(result, 0, 0, NULL) : NULL;
-    if (value) {
-        size_t length = strlen(value);
-        *response = malloc(length + 1);
-        if (*response) memcpy(*response, value, length + 1);
+    if (!value) {
+        vr_db_result_free(result);
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "dictionary read contains an unqualified typed value");
+        return false;
     }
+    size_t length = strlen(value);
+    *response = malloc(length + 1);
+    if (*response) memcpy(*response, value, length + 1);
     vr_db_result_free(result);
     if (!*response) {
         vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "dictionary projection unavailable");
@@ -61,7 +102,10 @@ static bool query(vr_db_pool *db, const char *sql, int count,
 bool vr_dictionary_sources(vr_db_pool *db, const char *enabled, const char *term,
                             const char *limit, char **response, vr_error *error) {
     const char *sql =
-        "SELECT COALESCE(jsonb_agg(to_jsonb(row) ORDER BY row.priority DESC,row.updated_at DESC,row.name),'[]'::jsonb)::text "
+        "SELECT CASE WHEN COALESCE(bool_and(" DICT_DATES_OK("row") "),true) THEN"
+        " COALESCE(jsonb_agg(to_jsonb(row)||jsonb_build_object('created_at'," DICT_UTC("row.created_at")
+        " ,'updated_at'," DICT_UTC("row.updated_at") ") ORDER BY row.priority DESC,row.updated_at DESC,row.name)"
+        " FILTER (WHERE " DICT_DATES_OK("row") "),'[]'::jsonb)::text END "
         "FROM (SELECT " SOURCE_FIELDS " "
         "FROM translation_dictionary_sources WHERE ($1::bool IS NULL OR enabled=$1)"
         " AND ($2::text IS NULL OR name ILIKE ('%'||$2||'%') OR slug ILIKE ('%'||$2||'%')"
@@ -83,8 +127,9 @@ bool vr_dictionary_entries(vr_db_pool *db, const char *const filters[8],
         " AND ($5::text IS NULL OR e.domain ILIKE ('%'||$5||'%') OR s.domain ILIKE ('%'||$5||'%'))"
         " AND ($6::bool IS NULL OR e.enabled=$6)"
         " ORDER BY s.priority DESC,e.updated_at DESC LIMIT $7::bigint OFFSET $8::bigint)"
-        " SELECT COALESCE(jsonb_agg(jsonb_build_object(" ENTRY_FIELDS ")"
-        " ORDER BY e.priority DESC,e.updated_at DESC),'[]'::jsonb)::text FROM selected e"
+        " SELECT CASE WHEN COALESCE(bool_and(" ENTRY_READ_OK "),true) THEN"
+        " COALESCE(json_agg(json_build_object(" ENTRY_READ_FIELDS ") ORDER BY e.priority DESC,e.updated_at DESC)"
+        " FILTER (WHERE " ENTRY_READ_OK "),'[]'::json)::text END FROM selected e"
         ENTRY_TRANSLATIONS;
     return query(db,sql,8,filters,response,error);
 }
