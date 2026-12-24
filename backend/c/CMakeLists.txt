@@ -847,6 +847,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_embedding_virtual_receipts_test PRIVATE include)
     target_link_libraries(vr_embedding_virtual_receipts_test PRIVATE vr_json vr_yyjson)
     target_compile_options(vr_embedding_virtual_receipts_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    # Dormant synthetic ASR receipt fallback and DTO; no real transport.
+    add_executable(vr_asr_virtual_receipts_test tests/asr_virtual_receipts.c src/services/asr_virtual_receipts.c src/services/subtitle_asr_success.c)
+    target_include_directories(vr_asr_virtual_receipts_test PRIVATE include)
+    target_link_libraries(vr_asr_virtual_receipts_test PRIVATE vr_yyjson PkgConfig::ICU_UC m)
+    target_compile_options(vr_asr_virtual_receipts_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # Marker-gated private Unix PG no-op rebuild fixture; never link to HTTP.
     add_executable(vr_knowledge_rebuild_noop_fixture_test tests/knowledge_rebuild_noop_fixture.c src/services/knowledge_rebuild_noop_fixture.c)
     target_include_directories(vr_knowledge_rebuild_noop_fixture_test PRIVATE include)
