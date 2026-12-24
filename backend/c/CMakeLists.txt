@@ -360,6 +360,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/knowledge_vector_bind.c src/services/subtitle_embedding_text.c)
     target_link_libraries(vr_dictionary_vector_row_test PRIVATE vr_services vr_crypto)
     target_compile_options(vr_dictionary_vector_row_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
+    # Synthetic virtual knowledge rebuild batch loop only, no SQL/model.
+    add_executable(vr_rebuild_virtual_batch_test EXCLUDE_FROM_ALL
+        tests/rebuild_virtual_batch.c src/services/rebuild_virtual_batch.c src/services/subtitle_embedding_text.c)
+    target_link_libraries(vr_rebuild_virtual_batch_test PRIVATE vr_services vr_crypto)
+    target_compile_options(vr_rebuild_virtual_batch_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     add_executable(vr_subtitle_embedding_vector_test tests/subtitle_embedding_vector.c)
     target_link_libraries(vr_subtitle_embedding_vector_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_embedding_vector_test PRIVATE
