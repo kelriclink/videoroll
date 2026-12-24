@@ -10,7 +10,7 @@ Rust branch. The C module is linked into vr_services but not referenced
 from runtime/HTTP. Only the existing private synthetic driver invokes
 it with --typed and a full request JSON.
 
-Scope: canonical path xiaohongshu/kuaishou, native-only no batch and existing explicit batch, actual
+Scope: canonical path xiaohongshu/kuaishou/douyin, native-only no batch and existing explicit batch, actual
 task/account IDs, media reference defaults/storage/s3 and optional cover,
 actual metadata title/desc/tag normalization and platform_options. Typed
 UUID uses shared UUID parser/formatter, storage key uses shared UTF-8
@@ -20,7 +20,7 @@ integer text and comma/fullwidth-comma tag lists. Nested options retain
 integer Value and object/array shapes. Raw numbers are inspected before
 conversion; float/exponent/negative zero, out-of-range, duplicate JSON
 members, embedded NUL, depth >64, oversized request or non-ASCII tag
-folding are conservatively held 501. Douyin normalization, noncanonical
+folding are conservatively held 501. Noncanonical
 path aliases, unsupported typed/extractor shapes
 are also held, not claimed as exact Axum status/body parity. Canonical
 semantic validation errors from original matched exactly in tests.
@@ -131,3 +131,31 @@ The fixture schema declares expected_targets NOT NULL; SQL NULL guard is
 defensive and not exercised. Exact equal created_at/id tie ordering uses
 the original ORDER BY CASE,created_at DESC,id DESC; separate tie fixture
 not run. No live service or worker verification.
+
+
+## Canonical Douyin extension
+Original Rust normalize_meta: LF-delimited author prefixes, per-line Unicode
+trim, repeated 熟肉 prefix removal with empty fallback after initial required
+title validation, six ordered separator suffix candidates with UTF-8 boundary
+check, original author-only description truncated at 1000 Unicode scalar values
+then trimmed, case-insensitive videoroll removal and four-tag limit. This
+canonical core permits exact equal UTF-8 suffix bytes and ASCII-only
+candidate/author case comparison. Otherwise a differing Unicode candidate
+whose separator and valid byte boundary could permit lowercasing equality
+returns 501 without admission; no Unicode version parity claim. Non-ASCII
+tags and unsupported typed request shapes remain held; original raw-path
+aliases remain excluded. All task/account/batch admission guards, historical
+receipt decode, enqueue repair, rollback and ownership are unchanged.
+Use sau_direct_typed_douyin_differential.py --fixture-netns with the same
+private native-only Rust router/PG marker and trace guards. No actual browser,
+platform worker, publication, HTTP registration or real credentials.
+
+
+Actual isolated canonical Douyin differential and all three prior typed-batch,
+typed no-batch, and fixed driver suites passed serially on the final compiled
+C driver. New fixture checks 20 successful new/replay pairs (full normalized
+rows and exact metadata, including batch and published task preservation),
+14 exact no-write semantic refusals, two unsupported Unicode no-write holds,
+three historical full-row copy/rebind/repair comparisons, six simultaneous
+cross-engine callers, and four immediate/deferred transaction rollback cases.
+Private PG and native-only router cleaned after each suite; no live route.

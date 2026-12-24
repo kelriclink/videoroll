@@ -1,6 +1,6 @@
 /* Source: sau_publish_native_v1::publish, normalize_meta, read_receipt,
  * enqueue, sau_worker_native_v1::enqueue, sau_login_native_v1::ensure_not_logging_in.
- * Dormant native-only XHS/Kuaishou subset. No provider, file,
+ * Dormant native-only canonical social platform subset. No provider, file,
  * external HTTP or worker calls. */
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_direct_admission.h"
@@ -93,6 +93,87 @@ static int tag_add(taglist *t,const char *raw,size_t n){
     if(t->n==256U){free(s);return 501;}
     memmove(s,start,strlen(start)+1);t->tag[t->n++]=s;return 200;
 }
+/* Rust normalize_meta Douyin branch. Input is already valid UTF-8
+ * and title/description have been trimmed. Author lines use LF (CRLF
+ * is handled by the per-line trim), not generic Unicode line breaks. */
+static bool ascii_only(const char *s){
+    for(const unsigned char *p=(const unsigned char*)s;*p;p++)if(*p>=128U)return false;
+    return true;
+}
+static int normalize_douyin(char **title,char **desc,taglist *tags){
+    static const char *prefixes[]={"原作者：","原作者:","博主：","博主:","作者：","作者:","UP：","UP:"};
+    static const char *separators[]={" - "," — "," – ","-","—","–"};
+    char *author=NULL;
+    const char *p=*desc;
+    while(*p&&!author){
+        const char *end=strchr(p,'\n');
+        char *line=trim(p,end?(size_t)(end-p):strlen(p));
+        if(!line)return 500;
+        for(size_t i=0;i<sizeof(prefixes)/sizeof(*prefixes);i++){
+            size_t n=strlen(prefixes[i]);
+            if(strncmp(line,prefixes[i],n))continue;
+            char *value=trim(line+n,strlen(line+n));
+            if(!value){free(line);return 500;}
+            if(*value){author=value;break;}
+            free(value);
+        }
+        free(line);if(!end)break;p=end+1;
+    }
+    const char *marker="【熟肉】";size_t marker_len=strlen(marker);
+    while(!strncmp(*title,marker,marker_len)){
+        char *rest=trim(*title+marker_len,strlen(*title+marker_len));
+        if(!rest){free(author);return 500;}
+        free(*title);*title=rest;
+    }
+    if(!**title){
+        char *fallback=strdup("未命名");
+        if(!fallback){free(author);return 500;}
+        free(*title);*title=fallback;
+    }
+    if(author){
+        size_t n=strlen(*title),an=strlen(author);
+        for(size_t i=0;i<sizeof(separators)/sizeof(*separators);i++){
+            size_t sn=strlen(separators[i]);
+            if(n<sn+an)continue;
+            size_t cut=n-sn-an;const char *tail=*title+cut;
+            /* split_at_checked rejects a continuation-byte boundary. */
+            if(((unsigned char)*tail&0xc0U)==0x80U||memcmp(tail,separators[i],sn))continue;
+            char *head=trim(*title,cut);
+            if(!head){free(author);return 500;}
+            if(!*head){free(head);continue;}
+            const char *candidate=tail+sn;
+            if(!strcmp(candidate,author)||(ascii_only(candidate)&&ascii_only(author)&&ascii_equal(candidate,author))){
+                free(*title);*title=head;break;
+            }
+            free(head);
+            /* Unicode lowercasing is not qualified for differing strings.
+             * Exact byte identity above avoids changing Rust's result. */
+            if(!ascii_only(candidate)||!ascii_only(author)){free(author);return 501;}
+        }
+    }
+    const char *value=author?author:"未提供",*label="原作者：";
+    size_t len=strlen(label)+strlen(value);
+    char *out=malloc(len+1U);
+    if(!out){free(author);return 500;}
+    snprintf(out,len+1U,"%s%s",label,value);
+    size_t i=0,scalars=0;
+    while(i<len){
+        unsigned char c=(unsigned char)out[i];
+        if((c&0xc0U)!=0x80U){if(scalars==1000U)break;scalars++;}
+        i++;
+    }
+    out[i]=0;
+    char *trimmed=trim(out,i);free(out);free(author);
+    if(!trimmed)return 500;
+    free(*desc);*desc=trimmed;
+    size_t kept=0;
+    for(size_t k=0;k<tags->n;k++){
+        if(ascii_equal(tags->tag[k],"videoroll")||kept==4U)free(tags->tag[k]);
+        else tags->tag[kept++]=tags->tag[k];
+    }
+    tags->n=kept;
+    return 200;
+}
 static int normalize(yyjson_val *meta,const char *platform,char **out,vr_error *e){
     if(!yyjson_is_obj(meta))return fail(e,400,"invalid input: meta must be a JSON object <=64 KiB");
     size_t len=0;char *encoded=yyjson_val_write(meta,0,&len);
@@ -125,6 +206,7 @@ static int normalize(yyjson_val *meta,const char *platform,char **out,vr_error *
         }
         status=tag_add(&t,raw+start,n-start);free(raw);if(status!=200)goto done;
     }
+    if(!strcmp(platform,"douyin")){status=normalize_douyin(&title,&desc,&t);if(status!=200)goto done;}
     if(!strcmp(platform,"xiaohongshu")&&t.n>10U){status=400;goto done;}
     status=500;doc=yyjson_mut_doc_new(NULL);yyjson_mut_val *obj=doc?yyjson_mut_obj(doc):NULL,*arr=doc?yyjson_mut_arr(doc):NULL;
     if(!obj||!arr||!yyjson_mut_obj_add_strcpy(doc,obj,"title",title)||!yyjson_mut_obj_add_strcpy(doc,obj,"desc",desc)||!yyjson_mut_obj_add_val(doc,obj,"tags",arr))goto done;
@@ -133,7 +215,7 @@ static int normalize(yyjson_val *meta,const char *platform,char **out,vr_error *
 done:
     yyjson_mut_doc_free(doc);tags_free(&t);free(title);free(desc);
     if(status==400)return fail(e,400,"invalid input: xiaohongshu accepts at most 10 tags");
-    if(status!=200)return fail(e,status,status==501?"canonical SAU tag subset exceeded":"internal server error");
+    if(status!=200)return fail(e,status,status==501?(!strcmp(platform,"douyin")?"canonical SAU metadata subset exceeded":"canonical SAU tag subset exceeded"):"internal server error");
     return 200;
 }
 static int ref(yyjson_val *v,char **kind,char **key,vr_error *e){
@@ -164,7 +246,7 @@ static int parse(const char *path,const char *json,size_t len,request *r,vr_erro
        (retry&&!yyjson_is_bool(retry))||!meta||!typed_ref(video)||
        (cover&&!yyjson_is_null(cover)&&!typed_ref(cover))||
        (batch&&!yyjson_is_null(batch)&&!uuid(batch,r->batch)))goto done;
-    if(strcmp(path,"xiaohongshu")&&strcmp(path,"kuaishou")){
+    if(strcmp(path,"xiaohongshu")&&strcmp(path,"kuaishou")&&strcmp(path,"douyin")){
         char *canonical=trim(path,strlen(path));
         if(!canonical){status=500;detail="internal server error";goto done;}
         bool recognized=ascii_equal(canonical,"xiaohongshu")||ascii_equal(canonical,"kuaishou")||ascii_equal(canonical,"douyin");
