@@ -169,6 +169,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/worker_claim.c
         src/services/worker_completion.c
         src/services/worker_failure.c
+        src/services/worker_policy.c
         src/services/worker_output_upload.c
         src/services/youtube_meta.c
         src/services/youtube_home_feed.c
