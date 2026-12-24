@@ -22,6 +22,8 @@ struct vr_resource_kernel_fd {
     uint64_t mount;
     uint64_t inode;
     vr_resource_kernel_type type;
+    vr_resource_kernel_root origin;
+    bool root_handle;
 };
 
 static int guarded_open(int parent,const char *name,int flags,uint64_t resolve){
@@ -58,10 +60,11 @@ static bool still_pinned(const vr_resource_kernel_fd *h,vr_resource_kernel_type 
     return h&&h->type==type&&identity(h->fd,type,&magic,&mount,&ino,false)&&
         magic==h->magic&&mount==h->mount&&ino==h->inode;
 }
-static vr_resource_kernel_fd *own(int fd,long magic,uint64_t mount,uint64_t ino,vr_resource_kernel_type type){
+static vr_resource_kernel_fd *own(int fd,long magic,uint64_t mount,uint64_t ino,
+    vr_resource_kernel_type type,vr_resource_kernel_root origin,bool root_handle){
     vr_resource_kernel_fd *h=malloc(sizeof(*h));
     if(!h){close(fd);return NULL;}
-    *h=(vr_resource_kernel_fd){.fd=fd,.magic=magic,.mount=mount,.inode=ino,.type=type};
+    *h=(vr_resource_kernel_fd){.fd=fd,.magic=magic,.mount=mount,.inode=ino,.type=type,.origin=origin,.root_handle=root_handle};
     return h;
 }
 static bool own_proc_pid(int fd,char expected[32]){
@@ -97,7 +100,7 @@ vr_resource_kernel_fd *vr_resource_kernel_root_open(vr_resource_kernel_root whic
         else valid=magic==(long)CGROUP_SUPER_MAGIC;
     }
     if(!valid){close(fd);return NULL;}
-    return own(fd,magic,mount,ino,VR_RESOURCE_KERNEL_DIRECTORY);
+    return own(fd,magic,mount,ino,VR_RESOURCE_KERNEL_DIRECTORY,which,true);
 }
 static bool component_ok(const char *name){
     if(!name)return false;
@@ -118,12 +121,23 @@ vr_resource_kernel_fd *vr_resource_kernel_child(const vr_resource_kernel_fd *par
     if(!identity(fd,type,&magic,&mount,&ino,false)||magic!=parent->magic||mount!=parent->mount){
         close(fd);return NULL;
     }
-    return own(fd,magic,mount,ino,type);
+    return own(fd,magic,mount,ino,type,parent->origin,false);
+}
+static bool proc_root_pid(const vr_resource_kernel_fd *proc,char pid[32]){
+    return proc&&proc->root_handle&&proc->origin==VR_RESOURCE_PROC_ROOT&&
+        still_pinned(proc,VR_RESOURCE_KERNEL_DIRECTORY)&&proc->magic==(long)PROC_SUPER_MAGIC&&
+        proc->inode==PROC_ROOT_INO&&own_proc_pid(proc->fd,pid);
+}
+bool vr_resource_kernel_is_proc_root(const vr_resource_kernel_fd *proc){
+    char pid[32];return proc_root_pid(proc,pid);
+}
+bool vr_resource_kernel_is_cgroup2_root(const vr_resource_kernel_fd *cg){
+    return cg&&cg->root_handle&&cg->origin==VR_RESOURCE_CGROUP_ROOT&&
+        still_pinned(cg,VR_RESOURCE_KERNEL_DIRECTORY)&&cg->magic==(long)CGROUP2_SUPER_MAGIC;
 }
 vr_resource_kernel_fd *vr_resource_kernel_proc_process(const vr_resource_kernel_fd *proc){
     char pid[32];
-    if(!still_pinned(proc,VR_RESOURCE_KERNEL_DIRECTORY)||proc->magic!=(long)PROC_SUPER_MAGIC||
-        proc->inode!=PROC_ROOT_INO||!own_proc_pid(proc->fd,pid))return NULL;
+    if(!proc_root_pid(proc,pid))return NULL;
     return vr_resource_kernel_child(proc,pid,VR_RESOURCE_KERNEL_DIRECTORY);
 }
 int vr_resource_kernel_borrow(const vr_resource_kernel_fd *h){return h?h->fd:-1;}

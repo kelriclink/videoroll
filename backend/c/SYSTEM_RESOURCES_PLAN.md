@@ -676,3 +676,73 @@ target. The original C local collector and parallelism fixtures
 remain separate and are regression-tested. No production route,
 database, HTTP, real GPU, host metric, or deployment change; the
 217-route counts and GET /system/resources not_started stay unchanged.
+
+### Opt-in bounded kernel local collector (not a live route)
+
+Original source reviewed: `rust/src/system_resources.rs`
+`parse_meminfo/mem_view/cgroup_view/cgroup_memory/cpu_snapshot/
+cpu_percent/cpu_sample/cpu_cores/sample_uncached/sample` and
+`realtime.rs` resource snapshot event. First CPU snapshot must parse
+before the original 50ms second sample; Linux guest counters are
+already counted in user/nice. Memory uses KiB x1024 saturating
+conversion, MemAvailable, v2 max/current (clamp used to total), and
+v1 fallback in the original. CPU cores uses supplied OS parallelism
+then root v2 quota floor/min before v1 fallback; invalid/unlimited
+does not invent a quota. Load average first three values; original
+host read failures leave unavailable fields. Existing C projection
+and its public ResourceSnapshot shape remain unchanged.
+
+`vr_resource_local_collect_kernel` is a genuine opt-in acquisition
+function on previously acquired opaque kernel root handles. Provider
+stores root-origin role and root-vs-child tag; revalidates pinned
+proc FS/mount/inode/current numeric PID and cgroup2 FS/mount.
+Required proc root, optional cgroup2 root; process-directory handles,
+wrong root role, missing proc or an unqualified v1 root fail before
+any metric read. Actual v1 controller root mapping/qualification is
+outstanding: kernel opt-in never performs v1 lookup, while old
+synthetic collector retains original fallback. Caller's OS
+parallelism estimate is still supplied, not sampled here.
+
+The fixed field mapping in the kernel adapter has only stat,
+meminfo, loadavg; memory.max/current and cpu.max. Every open goes
+through `vr_resource_kernel_child` (strict openat2/no-link/no-cross-
+mount and actual FS/mount/type check); only the verified regular FD
+is borrowed for read, then its owned handle is closed. No arbitrary
+path or raw directory input, no bypass into legacy openat.
+`system_resource_local_collect_core` shares exactly the bounded
+acquisition/delay/snapshot ownership between the old private
+synthetic adapter and kernel mode: 512KiB proc stat/meminfo,
+4096 byte smaller fields, cap+1 whole-field rejection, embedded
+NUL refusal, EINTR handling, 50ms monotonic CPU delay, cancellation
+and absolute deadline checks around file operations, at most 10s
+from call. Snapshot cleared on failure/cancel/timeout, missing or
+rejected ordinary metric becomes unavailable rather than fake.
+Legacy synthetic v1 subdirectory opened once only on its original
+v2 fallback, with cancellation/deadline checked after opening.
+Kernel pseudo-files use nonblocking read but this still cannot
+promise a hard timeout if the kernel syscall itself stalls; total
+parallel probe orchestration remains a separate requirement.
+
+The private test executable links `--wrap=read` and the wrapper
+has **no real-read forwarding**. A freshly mounted private proc
+still may expose host-global CPU/memory/load data, so even in
+that namespace **no actual metric contents are read**. Instead
+each actual verified kernel FD is checked by readlink path and
+fstatfs/type, then receives exact known synthetic byte fragments
+including EINTR, never reads from the file. A separate private
+cgroup namespace and newly mounted read-only cgroup2 verifies
+all three actual v2 field FDs (mask 7 on this runner), no cgroup
+writes. If absent on another runner, only actual available
+fields can be admitted; never substitute synthetic mounted files
+for kernel trust. Three source-extracted Rust pure DTO comparisons
+(proc only, v2 capped, v2 unlimited) with injected bytes/caller
+parallelism are exact. Additional wrong-role/root, pre-cancel,
+in-read cancel, expiry/oversized deadline, not taking second CPU
+sample when first invalid, NUL/cap, observed 50ms second sample
+and all target private regular/FIFO/same-FS bind overmounts with
+**zero read calls** verify the actual guarded acquisition path.
+Old 5 original Rust/C local snapshots, original synthetic full
+resource envelope and private LWS fixture, and actual kernel root
+identity regression are rerun. No real host telemetry, live
+production route/HTTP/WS/GPU/DB or service change; GET
+/system/resources still not_started, no contract status promotion.

@@ -431,6 +431,15 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_system_resource_kernel_fd_test tests/system_resource_kernel_fd.c src/services/system_resource_kernel_fd.c)
     target_include_directories(vr_system_resource_kernel_fd_test PRIVATE include)
     target_compile_options(vr_system_resource_kernel_fd_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    # Actual pinned kernel local collector, test linker wraps every read
+    # with synthetic bytes. Never read host-global metric contents.
+    add_executable(vr_system_resource_kernel_collect_test tests/system_resource_local_collect_kernel.c
+        src/services/system_resource_local_collect_kernel.c src/services/system_resource_kernel_fd.c
+        src/services/system_resource_local_collect.c src/services/system_resource_local.c)
+    target_include_directories(vr_system_resource_kernel_collect_test PRIVATE include)
+    target_link_libraries(vr_system_resource_kernel_collect_test PRIVATE vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
+    target_link_options(vr_system_resource_kernel_collect_test PRIVATE -Wl,--wrap=read)
+    target_compile_options(vr_system_resource_kernel_collect_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     # Dormant native fixed-file local collector with synthetic fd fixtures.
     add_executable(vr_system_resource_collect_test tests/system_resource_local_collect.c src/services/system_resource_local_collect.c src/services/system_resource_local.c)
     target_include_directories(vr_system_resource_collect_test PRIVATE include)

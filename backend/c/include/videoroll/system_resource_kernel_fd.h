@@ -21,6 +21,11 @@ typedef enum {
 typedef enum {VR_RESOURCE_KERNEL_DIRECTORY,VR_RESOURCE_KERNEL_REGULAR} vr_resource_kernel_type;
 
 vr_resource_kernel_fd *vr_resource_kernel_root_open(vr_resource_kernel_root);
+/* Actual acquired root role, revalidated on pinned FD (not a child handle
+ * or arbitrary fd of the same filesystem). cgroup2 only until the v1
+ * controller mapping is qualified. */
+bool vr_resource_kernel_is_proc_root(const vr_resource_kernel_fd *);
+bool vr_resource_kernel_is_cgroup2_root(const vr_resource_kernel_fd *);
 /* Numeric current process directory on the verified proc root mount.
  * /proc/self is readlink-checked only, never followed to acquire a FD.
  */
