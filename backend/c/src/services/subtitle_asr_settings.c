@@ -87,11 +87,19 @@ static bool secret_set(const vr_json_document *d,vr_json_value obj,const char *e
 }
 /* No decryption/credential projection. Numeric nonfinite env values match
  * serde_json::json! (null), finite values serialized with double precision. */
-static bool set_double(vr_json_document *out,const char *k,double n,vr_error *error) {
+static bool set_double(vr_json_document *out,const char *k,double n,
+                       bool preserve_real,vr_error *error) {
     if (!isfinite(n)) return vr_json_object_set_null(out,k,error);
     char raw[64];int len=snprintf(raw,sizeof(raw),"%.17g",n);
     vr_json_document *value=NULL;
-    if (len<=0 || len>=(int)sizeof(raw) || !vr_json_parse(raw,(size_t)len,sizeof(raw),&value,error)) return false;
+    if (len<=0 || len>=(int)sizeof(raw)) return false;
+    /* GET Rust DTO fields use f64, including real integral values and -0.0.
+     * Keep the historical write-response projection unchanged. */
+    if (preserve_real && !strpbrk(raw,".eE")) {
+        if ((size_t)len+2U>=sizeof(raw)) return false;
+        memcpy(raw+len,".0",3U);len+=2;
+    }
+    if (!vr_json_parse(raw,(size_t)len,sizeof(raw),&value,error)) return false;
     bool okay=vr_json_object_copy_value(out,k,value,vr_json_root_value(value),error);
     vr_json_document_free(value);return okay;
 }
@@ -122,7 +130,7 @@ static bool set_url(vr_json_document *out,text t,vr_error *e) {
     bool okay=vr_json_object_set_string(out,"external_whisper_base_url",raw,limit((text){raw,n},2048),e);
     free(raw);return okay;
 }
-static bool view(vr_json_document *out,const vr_json_document *d,vr_error *e) {
+static bool view(vr_json_document *out,const vr_json_document *d,bool preserve_reals,vr_error *e) {
     vr_json_value r=vr_json_root_value(d);
     text engine=string(d,r,"default_engine",env("SUBTITLE_ASR_ENGINE","cuda-whisper"));
     bool retired=eq(engine,"faster-whisper");
@@ -148,7 +156,7 @@ static bool view(vr_json_document *out,const vr_json_document *d,vr_error *e) {
     int64_t idle=integer(d,r,"cuda_idle_unload_seconds",0,0,300,true);
 #define TEXT(k,t,max) do {text x=(t);if (!vr_json_object_set_string(out,k,x.s,limit(x,max),e)) return false;} while (0)
 #define INT(k,v) do {if (!vr_json_object_set_i64(out,k,(v),e)) return false;} while (0)
-#define NUM(k,v) do {if (!set_double(out,k,(v),e)) return false;} while (0)
+#define NUM(k,v) do {if (!set_double(out,k,(v),preserve_reals,e)) return false;} while (0)
 #define BOOL(k,v) do {if (!vr_json_object_set_bool(out,k,(v),e)) return false;} while (0)
 #define ROOT_TEXT(k,f,max) TEXT(k,string(d,r,k,f),max)
 #define ROOT_INT(k,f,lo,hi) INT(k,integer(d,r,k,f,lo,hi,true))
@@ -219,7 +227,7 @@ bool vr_subtitle_asr_settings_read(vr_db_pool *db,char **response,vr_error *e) {
                             0,NULL,&res,e)) return false;
     size_t n=0;const char *s=vr_db_result_value(res,0,0,&n);
     bool okay=s && vr_json_parse(s,n,ASR_MAX,&raw,e) && vr_json_parse("{}",2,ASR_MAX,&out,e) &&
-        view(out,raw,e) && vr_json_write(out,response,&n,e);
+        view(out,raw,true,e) && vr_json_write(out,response,&n,e);
     vr_db_result_free(res);vr_json_document_free(raw);vr_json_document_free(out);return okay;
 }
 
@@ -601,7 +609,7 @@ int vr_subtitle_asr_settings_write(vr_db_pool *db,const char *body,size_t length
     }
     if (!vr_json_write(stored[0],&buffer,&bytes,e) ||
         !vr_json_parse(buffer,bytes,ASR_MAX,&snapshot,e) ||
-        !vr_json_parse("{}",2,ASR_MAX,&out,e) || !view(out,snapshot,e)) goto done;
+        !vr_json_parse("{}",2,ASR_MAX,&out,e) || !view(out,snapshot,false,e)) goto done;
     /* Allocate public output before committing so failed formatting cannot
      * accidentally leave a mutation behind. Exactly original version=2. */
     size_t response_length;
