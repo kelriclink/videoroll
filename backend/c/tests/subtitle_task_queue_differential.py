@@ -83,6 +83,31 @@ def main():
             before=broker.snapshot()
             for suffix in ("","?limit=0","?limit=1","?limit=2","?limit=2000","?limit=3000","?limit=-1","?ignored=1"):
                 status,data=pair(P+suffix);assert status==200,(status,data)
+            # Rust decimal i64 accepts arbitrarily many leading zeros
+            # inside the existing request bound; padded values must return
+            # the same successful queue DTO as their canonical equivalents.
+            zeros="0"*100
+            for raw,canonical in ((zeros+"1","1"),(zeros+"2","2"),(zeros,"0"),
+                                  ("-"+zeros+"1","-1"),("-"+zeros,"0"),
+                                  (zeros+"9223372036854775807","2000"),
+                                  ("-"+zeros+"9223372036854775808","1"),
+                                  ("%2B"+zeros+"2","2")):
+                expected=pair(P+"?limit="+canonical)
+                actual=pair(P+"?limit="+raw)
+                assert expected[0]==actual[0]==200,(raw,expected,actual)
+                compare(expected[1],actual[1])
+            for suffix,reason in (("?limit="+zeros+"9223372036854775808","limit: number too large to fit in target type"),
+                                  ("?limit=-"+zeros+"9223372036854775809","limit: number too small to fit in target type"),
+                                  ("?limit=bad&limit=1","limit: invalid digit found in string"),
+                                  ("?limit=&limit=1","limit: cannot parse integer from empty string"),
+                                  ("?limit=1&limit=bad","duplicate field `limit`"),
+                                  ("?limit="+zeros+"1&limit=2","duplicate field `limit`")):
+                assert pair(P+suffix)==(400,"Failed to deserialize query string: "+reason)
+            expected=pair(P+"?limit=2")
+            actual=pair(P+"?ignored=x&ignored=y&limit="+zeros+"2")
+            assert expected[0]==actual[0]==200
+            compare(expected[1],actual[1])
+            print("PASS padded task_queue i64 success DTO, boundary/duplicate typed ordering, ignored keys",flush=True)
             status,data=pair(P)
             ids={r["task_id"] for r in data["tasks"]}
             assert set(tasks[:4]+tasks[6:])<=ids and not set(tasks[4:6])&ids

@@ -3041,8 +3041,12 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     bool task_queue=strcmp(handler,"get_task_queue")==0;
     int64_t limit=200;
     if (task_queue) {
-        char fragment[VR_HTTP_HEADER_CAPACITY],raw[64];
-        unsigned int count=0;
+        /* QueueQuery is Option<i64>. Keep the existing bounded decoded
+         * fragment source but consume each known field in input order.
+         * A valid i64 can have many leading zeroes; no secondary 64-byte
+         * string limit or strtoll truncation is needed. */
+        char fragment[VR_HTTP_HEADER_CAPACITY];
+        bool found=false;
         for (int i=0;;++i) {
             int len=lws_hdr_copy_fragment(wsi,fragment,(int)sizeof(fragment),WSI_TOKEN_HTTP_URI_ARGS,i);
             if (len<0) {
@@ -3050,29 +3054,19 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
                     return queue_response_with_type(wsi,session,400U,"Failed to deserialize query string","text/plain; charset=utf-8",NULL,NULL);
                 break;
             }
-            if (len>=5 && !memcmp(fragment,"limit",5U) && (len==5 || fragment[5]=='=')) ++count;
-        }
-        const char *invalid=NULL;
-        if (count>1U) invalid="duplicate field `limit`";
-        else if (count==1U) {
-            int len=lws_get_urlarg_by_name_safe(wsi,"limit",raw,(int)sizeof(raw));
-            char *end=NULL;
-            errno=0;
-            if (len<=0) invalid="limit: cannot parse integer from empty string";
-            else if ((size_t)len>=sizeof(raw)-1U || memchr(raw,'\0',(size_t)len) ||
-                     (raw[0]!='+' && raw[0]!='-' && (raw[0]<'0'||raw[0]>'9')))
-                invalid="limit: invalid digit found in string";
-            else {
-                long long parsed=strtoll(raw,&end,10);
-                if (!end || end==raw || *end!='\0') invalid="limit: invalid digit found in string";
-                else if (errno==ERANGE) invalid=raw[0]=='-'?"limit: number too small to fit in target type":"limit: number too large to fit in target type";
-                else limit=parsed==0?200:parsed<1?1:parsed>2000?2000:parsed;
+            if (len<5 || memcmp(fragment,"limit",5U) || (len!=5 && fragment[5]!='=')) continue;
+            if (found)
+                return queue_response_with_type(wsi,session,400U,"Failed to deserialize query string: duplicate field `limit`","text/plain; charset=utf-8",NULL,NULL);
+            found=true;
+            size_t prefix=len==5?5U:6U;
+            int64_t parsed=0;
+            const char *why=agent_video_integer(fragment+prefix,(size_t)len-prefix,&parsed);
+            if(why){
+                char message[160];
+                (void)snprintf(message,sizeof(message),"Failed to deserialize query string: limit: %s",why);
+                return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
             }
-        }
-        if (invalid) {
-            char message[160];
-            (void)snprintf(message,sizeof(message),"Failed to deserialize query string: %s",invalid);
-            return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
+            limit=parsed==0?200:parsed<1?1:parsed>2000?2000:parsed;
         }
     }
     const bool translation=strcmp(handler,"put_translate_settings_view")==0||strcmp(handler,"get_translate_settings_view")==0;
