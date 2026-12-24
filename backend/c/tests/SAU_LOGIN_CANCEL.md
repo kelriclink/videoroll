@@ -1,0 +1,57 @@
+# Standalone native SAU typed login cancellation
+
+Source contract: `rust/src/sau_login_native_v1.rs` `session`, `dto`, `cancel`,
+`claim`, and `canceled`; `sau_account_native_v1.rs` protected standalone
+router/HMAC; orchestrator `social_accounts.rs` UUID path and sidecar proxy;
+`src/web/src/pages/SettingsPublishPage.tsx` DELETE/canceling UI; native login
+isolated tests including pending cancellation, processing cancellation and
+completed replay. The C proxy and standalone read contracts already exist.
+
+`vr_sau_native_session_cancel` is a real typed database transaction core:
+select and lock only the requested UUID under the login engine; pending →
+completed with canceled DTO and both timestamps (leaves other fields
+untouched), processing → canceling result and updated_at only, terminal or
+other statuses unchanged. Read the same public DTO projection as the
+standalone GET under the same transaction; return only after commit, with
+rollback on errors. Foreign-engine and absent UUID return exact 404. The core
+accepts already-validated UUID input and has no login-enable gate (the Rust
+cancel also allows inactive login configuration). It does not launch, stop,
+signal or otherwise manipulate a login/browser process, credentials, worker
+or platform. Existing C cancellation flag, query timeout and DTO response size
+bound are conservative local boundaries, not claims of arbitrary slow/huge
+request parity.
+
+This function is intentionally NOT wired into any HTTP mutation route.
+Standalone raw LWS mutation alias safety and typed auth/UUID/error transport
+must be qualified before activation. No route count change. Orchestrator
+proxy and production worker remain unchanged.
+
+Actual tests: strict C17 compile with -Werror; independent changed C object
+and test driver linked with read-only base archives; original Rust router-only
+example source unchanged at the comparison baseline. Test target Debug
+EXCLUDE_FROM_ALL. Same private loopback namespace, random Docker PG18 instance
+with network none, strict dummy socket DSN, owner-only fixture root and marker,
+no ambient PG environment, fixed synthetic HMAC, strace connection/exec checks
+as the direct intake fixture. No native checker or browser runtime started.
+Preserve the original one-active-login unique index; Rust and C paired states
+are seeded sequentially. Fixed all seed-time defaults rather than masking
+unrelated differences in full-row comparisons.
+
+Actual differential exit0: seven full-row states including terminal null and
+non-string result state; 4 absent/wrong-engine cases; Rust missing/bad HMAC
+refusal; 6 concurrent cross-language pending cancels converge to one exact
+terminal DTO/timestamp; 8 statement/deferred update failure tests prove no
+row changes; bad URI, PG override and wrong-marker guards. Exact POST/DELETE
+HTTP parity is not claimed because C typed fixture has no HTTP inlet.
+
+Reproduce after building the already-defined Rust example and explicit C
+test target in an isolated checkout:
+
+    cd rust && cargo build --offline --release --example sau_intake_fixture --target-dir .deps/sau-intake-target
+    cd ..
+    cmake -S backend/c -B backend/c/.deps/cmake-debug -DCMAKE_BUILD_TYPE=Debug
+    cmake --build backend/c/.deps/cmake-debug --target vr_sau_login_cancel_driver -j1
+    unshare -n -- sh -c 'ip link set lo up; VIDEOROLL_RUST_TEST_BINARY=$PWD/rust/.deps/sau-intake-target/release/examples/sau_intake_fixture VIDEOROLL_SAU_LOGIN_CANCEL_FIXTURE=$PWD/backend/c/.deps/cmake-debug/vr_sau_login_cancel_driver python3 -u backend/c/tests/sau_login_cancel_differential.py --fixture-netns'
+
+Source-only scope: standalone cancel typed core, not start, claim, worker,
+account checks, real browser handling or production routing.
