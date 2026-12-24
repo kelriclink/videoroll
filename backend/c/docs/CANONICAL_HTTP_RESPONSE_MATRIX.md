@@ -82,3 +82,52 @@ of 361 comparisons. Four templates had no mismatch in the qualified
 cases (import-presets and the three render-management reads); knowledge
 items and ASR settings retain the above discrepancies. These observations
 are separate from full-contract certification, which remains 0/217.
+
+## B63 closure of the 28 B62 canonical GET discrepancies
+
+B63 changes two scoped read paths, without changing the V1 inventory or
+claiming full contract verification. Knowledge pagination rejects malformed
+canonical integer queries with the original Axum 400 status, plain-text
+MIME and field-specific body; defaults and clamping remain unchanged. ASR
+settings now apply the original whole-stored-JSON depth boundary (127 open
+containers, counting the root) before the existing JSON parser, retaining the
+4 MiB cap and existing generic 500 response. The shared legacy ASR settings
+read also uses this parser; the hardware-dependent legacy route is not tested.
+
+| Qualified canonical GET | B62 | B63 combined binary | Notes |
+| --- | ---: | ---: | --- |
+| Knowledge items (API and standalone) | 64 exact / 68 | 122 / 122 exact | All four prior gaps closed; 48 exact pagination rejection comparisons; 54 additional cases total. |
+| ASR settings (API and standalone) | 170 exact / 194 | 194 / 194 exact | All 24 prior status/DTO gaps closed; two synthetic environment profiles, whole-Value boundary. |
+
+Individual candidate runs: ASR `wc_job_3h2sAzSs--zmCAZx` terminal 0
+(full offline C build and 29 local guard fixtures), `wc_job_Yz4_-W1wESq0Vbe9`
+terminal 0 (194 exact); candidate commit `3f1e477fef0b3cb635578137fac66092d8012525`.
+Knowledge build `wc_job_eI5uQC9UipQNl5Bz` terminal 0; two fixture initialization
+attempts `wc_job_SkbmNU1qNhgdYCkk` and `wc_job_I7e49CbqRcwvq5vZ` terminal 1
+before HTTP, excluded. The independently reviewed fixture-only final-PID1
+readiness guard corrected initialization; `wc_job_e5DYIhwbQvpdgvSz` terminal 0,
+122 exact including 48 pagination errors. Candidate commit
+`da18444fdfb0231673ffd64a93534f1c26420c07`.
+
+Both exact reviewed patches were integrated onto base `16d1d5a4` at
+`4eac1ece` and `404ff3de0d92bdaaa84b39873d307e5a0ec24881`. Combined offline
+Debug build, download progress unit and 217-route audit:
+`wc_job_ibHNwD6B_3z2tPjT` terminal 0. Matching exact-source Rust binary SHA256
+`9a1e6b1b4d35d5d0f35c94174af7edcf3ba76d4108bbfcf89aea953a73e4a38d` and rebuilt
+combined C SHA256
+`578c3ba415432ba960a352476ed5238e1769a5bd578ca872070995cae63741c3`.
+Combined binary actual wire regressions were run sequentially:
+ASR `wc_job_nQkJbigRDRDnQe2F` terminal 0 (194 exact, 54 private PG Unix
+socket connects and eight failed nscd checks); knowledge
+`wc_job_V2Ee-yKugiquZgKx` terminal 0 (122 exact, 48 pagination errors).
+Owned private fixture cleanup, process/socket trace, exact binary post-hashes
+and source fences passed on both; no real production DB, model, or account
+was used, and no production deployment was performed.
+
+B63 combined binary: **316/316** exact qualified comparisons, zero observed
+differences in these two suites. The 28 B62 observed differences are closed
+in their repeated cases. The other B62 import-presets/render-management
+cases (99 exact) remain prior-binary evidence, not a claimed combined run.
+Canonical response qualification remains distinct from complete route
+contract verification: 153 implemented, 43 partial, 21 not started,
+0/217 contract_verified. No raw-path or alternate ingress behavior is claimed.
