@@ -148,11 +148,54 @@ static char *aliases_value(const vr_json_document *doc,vr_json_value v){
 done:
     yyjson_mut_doc_free(a.doc);return result;
 }
+/* A typed outer Upsert and its sources Vec consume two serde recursion
+ * levels. Only sources contain recursive serde_json::Value; unknown DTO
+ * fields are ignored instead of materialized as a Value. */
+static bool source_depth(yyjson_val *v,unsigned ancestors){
+    if(!yyjson_is_arr(v)&&!yyjson_is_obj(v))return true;
+    if(ancestors>=127U)return false;
+    size_t i,n;yyjson_val *key,*item;
+    if(yyjson_is_arr(v)){
+        yyjson_arr_foreach(v,i,n,item)if(!source_depth(item,ancestors+1U))return false;
+    }else{
+        yyjson_obj_foreach(v,i,n,key,item)if(!source_depth(item,ancestors+1U))return false;
+    }
+    return true;
+}
+/* Parse numeric lexemes raw before the ordinary yyjson reader can turn
+ * -0 into 0 or canonicalize a real with different serde rounding.
+ * Only signed/unsigned 64-bit integers are qualified for persistence.
+ * JSONB resolves plain duplicate keys last-wins, like serde Value;
+ * reject NUL even in overwritten keys/values to avoid PG parse errors. */
+static bool source_exact(yyjson_val *v){
+    if(yyjson_is_raw(v)){
+        const char *s=yyjson_get_raw(v);size_t n=yyjson_get_len(v),i=0;
+        if(!s||!n)return false;
+        bool neg=s[0]=='-';if(neg)++i;
+        uint64_t x=0,max=neg?(uint64_t)INT64_MAX+1U:UINT64_MAX;
+        if(i==n)return false;
+        for(;i<n;++i){
+            if(s[i]<'0'||s[i]>'9')return false;
+            unsigned d=(unsigned)(s[i]-'0');
+            if(x>(max-d)/10U)return false;
+            x=x*10U+d;
+        }
+        return !neg||x!=0;
+    }
+    if(yyjson_is_str(v))return !memchr(yyjson_get_str(v),0,yyjson_get_len(v));
+    size_t i,n;yyjson_val *key,*item;
+    if(yyjson_is_arr(v)){
+        yyjson_arr_foreach(v,i,n,item)if(!source_exact(item))return false;
+    }else if(yyjson_is_obj(v)){
+        yyjson_obj_foreach(v,i,n,key,item)if(!source_exact(key)||!source_exact(item))return false;
+    }
+    return true;
+}
 int vr_knowledge_term_prepare(const char *raw,size_t length,vr_knowledge_term_row *row,
                               const char **detail,vr_error *error){
     if(!row||!detail)return 500;
     memset(row,0,sizeof(*row));*detail="internal server error";vr_error_clear(error);
-    vr_json_document *doc=NULL;int status=500;
+    vr_json_document *doc=NULL;yyjson_doc *lexical=NULL;yyjson_val *raw_sources=NULL;int status=500;
     static const char *const keys[]={"item_type","target_lang","term","translation","domain","aliases","title","content",
                                      "description","sources","confidence","status","created_by"};
     static const char *const defaults[]={"term","zh","","","",NULL,"","","",NULL,NULL,"approved","manual"};
@@ -183,6 +226,14 @@ int vr_knowledge_term_prepare(const char *raw,size_t length,vr_knowledge_term_ro
     if(values[9]&&!vr_json_value_is_array(doc,values[9]))goto invalid;
     if(values[10]&&!vr_json_value_number(doc,values[10],&confidence))goto invalid;
     if(trailing){status=400;*detail="invalid JSON request";goto done;}
+    if(values[9]){
+        lexical=yyjson_read(raw,length,YYJSON_READ_NUMBER_AS_RAW);
+        if(!lexical){status=400;*detail="invalid JSON request";goto done;}
+        yyjson_val *r=yyjson_doc_get_root(lexical);
+        raw_sources=yyjson_is_obj(r)?yyjson_obj_get(r,"sources"):yyjson_arr_get(r,9U);
+        if(!yyjson_is_arr(raw_sources)){status=422;*detail="invalid knowledge upsert body";goto done;}
+        if(!source_depth(raw_sources,1U)){status=400;*detail="invalid JSON request";goto done;}
+    }
     const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
     if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){
         status=409;*detail="conflict: V1 knowledge writes disabled";goto done;
@@ -195,6 +246,9 @@ int vr_knowledge_term_prepare(const char *raw,size_t length,vr_knowledge_term_ro
     if(document&&blank(text[6])&&blank(text[7])){*detail="invalid input: title or content is required for document items";goto done;}
     if(!isfinite(confidence)||confidence<0.||confidence>1.){*detail="invalid input: confidence must be between 0 and 1";goto done;}
     if(values[9]&&!vr_json_array_visit(doc,values[9],typed_source,NULL)){*detail="invalid input: sources must contain objects";goto done;}
+    if(raw_sources&&!source_exact(raw_sources)){
+        status=501;*detail="knowledge source serialization is not qualified";goto done;
+    }
     status=500;*detail="internal server error";
     row->kind=strdup(term?"term":"document");row->target_lang=trim_or(text[1],"zh");
     row->term=vr_knowledge_term_trim(text[2].s,text[2].n);row->translation=vr_knowledge_term_trim(text[3].s,text[3].n);
@@ -215,7 +269,7 @@ invalid:
     status=422;*detail="invalid knowledge upsert body";
 done:
     if(status!=200)vr_knowledge_term_row_clear(row);
-    vr_json_document_free(doc);return status;
+    yyjson_doc_free(lexical);vr_json_document_free(doc);return status;
 }
 int64_t vr_knowledge_term_now_ms(void){
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;

@@ -120,6 +120,43 @@ def dictionary_empty_policy(port,cc):
     c=cc(body,policy="dictionary");d=cc(body,policy="dictionary")
     assert c[0]==d[0]==200 and c[1]["id"]==d[1]["id"]
     assert rust_state==base.normalized(base.state()["knowledge"])
+def source_serialization_guard(rc,cc):
+    # Known recursive sources consume serde recursion levels; unknown
+    # fields are skipped by typed DTO deserialization.
+    for depth,expected in ((123,200),(124,200),(125,400),(150,400)):
+        raw=(b'{"term":"depth","translation":"x","sources":[{"v":'+
+             b'['*depth+b'1'+b']'*depth+b'}]}')
+        base.seed();a=rc(raw);base.seed();before=base.state();b=cc(raw)
+        assert a[0]==b[0]==expected,(depth,a,b)
+        if expected==400:assert before==base.state()
+    raw=b'{"term":"ignored","translation":"x","ignored":'+b'['*150+b'1'+b']'*150+b'}'
+    base.seed();a=rc(raw);base.seed();b=cc(raw);assert a[0]==b[0]==200,(a,b)
+    # Exact integer extrema and duplicates persist the same JSONB as Rust;
+    # confidence remains an ordinary typed f64, not a source token.
+    raw=(b'{"term":"int","translation":"x","confidence":0.85,"sources":'
+         b'[{"max":18446744073709551615,"min":-9223372036854775808,'
+         b'"x":"-0 2.3","x":1,"nested":[0,{"x":1,"x":2}]}]}')
+    base.seed();a=rc(raw);assert a[0]==200,a
+    want=base.normalized(base.state()["knowledge"])
+    base.seed();b=cc(raw);assert b[0]==200,b
+    assert want==base.normalized(base.state()["knowledge"])
+    for literal in (b'1.0',b'-0',b'1e-5',b'18446744073709551616',
+                    b'-9223372036854775809',b'"\\u0000"'):
+        raw=b'{"term":"held","translation":"x","sources":[{"nested":[{"x":'+literal+b'}]}]}'
+        base.seed();before=base.state();held=cc(raw)
+        assert held[0]==501 and before==base.state(),(literal,held)
+    # An unsafe overwritten value is deliberately held even though
+    # serde last-wins could theoretically make the final value exact.
+    overwritten=b'{"term":"x","translation":"y","sources":[{"x":-0,"x":1}]}'
+    base.seed();before=base.state()
+    assert cc(overwritten)[0]==501 and before==base.state()
+    assert cc(overwritten,gate="false")[0]==409 and before==base.state()
+    invalid=b'{"term":" ","translation":"y","sources":[{"x":-0}]}'
+    assert cc(invalid)[0]==400 and before==base.state()
+    raw=b'{"term":"x","translation":"y","sources":[{"v":'+b'['*125+b'1'+b']'*125+b'}]}'
+    assert cc(raw,gate="false")[0]==400 and before==base.state()
+    print("PASS known source-depth boundary, ignored unknown depth, exact integer/duplicate JSONB and six unsafe literal no-write holds")
+
 def guard_negative(db,root):
     env=dict(fixture.env_for(root,db),VR_KNOWLEDGE_TERM_TEST_ONLY="1")
     with socket.socket() as sentinel:
@@ -148,6 +185,7 @@ def main():
             a=sequence(rc);b=sequence(cc)
             for i,(x,y) in enumerate(zip(a,b)):assert x==y,(i,x,y)
             concurrent_new(rc,cc);dictionary_empty_policy(port,cc)
+            source_serialization_guard(rc,cc)
             base.seed();before=base.state()
             assert cc({"term":"x","translation":"y"},gate="false")[0]==409
             assert cc({"term":4},gate="false")[0]==422
