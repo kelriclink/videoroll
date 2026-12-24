@@ -71,11 +71,31 @@ static bool pick_int(vr_json_document *out,const char *key,const vr_json_documen
             vr_json_object_set_i64(out,key,value,error);
 }
 static bool pick_number(vr_json_document *out,const char *key,const vr_json_document *in,
-                        vr_json_value obj,const char *source,bool nonzero,vr_error *error) {
+                        vr_json_value obj,const char *source,bool nonzero,bool typed_real,vr_error *error) {
     vr_json_value value=field(in,obj,source);
     double number;
-    return !vr_json_value_number(in,value,&number) || (nonzero && number==0.0) ||
-            vr_json_object_copy_value(out,key,in,value,error);
+    if (!vr_json_value_number(in,value,&number) || (nonzero && number==0.0)) return true;
+    if (!typed_real) return vr_json_object_copy_value(out,key,in,value,error);
+    /* GET Rust uses as_f64/float_or even for stored integer Value. Convert
+     * only the two built-in real fields, never custom opaque model values.
+     * Extreme decimal parser behavior is not qualified across libraries. */
+    if (!isfinite(number) || fabs(number)>1e308 ||
+        (number!=0.0 && fabs(number)<1e-308)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"builtin provider real projection unavailable");
+        return false;
+    }
+    yyjson_mut_doc *real=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root=real?yyjson_mut_real(real,number):NULL;
+    char *raw=NULL;size_t length=0;
+    vr_json_document *converted=NULL;
+    if (root) {
+        yyjson_mut_doc_set_root(real,root);
+        raw=yyjson_mut_write(real,0,&length);
+    }
+    bool okay=raw && vr_json_parse(raw,length,CATALOG_MAX,&converted,error) &&
+        vr_json_object_copy_value(out,key,converted,vr_json_root_value(converted),error);
+    free(raw);yyjson_mut_doc_free(real);vr_json_document_free(converted);
+    return okay;
 }
 static bool pick_bool(vr_json_document *out,const char *key,const vr_json_document *in,
                       vr_json_value obj,vr_error *error) {
@@ -90,7 +110,7 @@ static bool array_copy(vr_json_document *out,const char *key,const json_buffer *
     vr_json_document_free(doc);
     return okay;
 }
-static bool builtin(const vr_json_document *in,json_buffer *catalog,vr_error *error) {
+static bool builtin(const vr_json_document *in,json_buffer *catalog,bool typed_real,vr_error *error) {
     static const char provider[]=
         "{\"id\":\"index_translate\",\"name\":\"Index-Translate（官方免费）\","
         "\"base_url\":\"https://index-translate.bilibili.com/v1\",\"api_type\":\"index_translate\","
@@ -106,8 +126,8 @@ static bool builtin(const vr_json_document *in,json_buffer *catalog,vr_error *er
     vr_json_value obj=vr_json_root_value(in);
     bool okay=parse(provider,&p,error) && parse(model,&m,error) && parse(options,&o,error) &&
         pick_int(m,"max_output_tokens",in,obj,"index_max_tokens",error) &&
-        pick_number(m,"temperature",in,obj,"index_temperature",false,error) &&
-        pick_number(p,"timeout_seconds",in,obj,"index_timeout_seconds",true,error) &&
+        pick_number(m,"temperature",in,obj,"index_temperature",false,typed_real,error) &&
+        pick_number(p,"timeout_seconds",in,obj,"index_timeout_seconds",true,typed_real,error) &&
         pick_int(p,"max_retries",in,obj,"default_max_retries",error) &&
         pick_int(o,"batch_size",in,obj,"index_batch_size",error) &&
         pick_int(o,"context_chars",in,obj,"index_context_chars",error) &&
@@ -225,8 +245,8 @@ done:
     return status;
 }
 
-int vr_subtitle_provider_catalog(vr_db_pool *db,char **response,
-                                const char **detail,vr_error *error) {
+static int provider_catalog(vr_db_pool *db,char **response,
+                            const char **detail,bool typed_real,vr_error *error) {
     vr_json_document *translate=NULL,*providers=NULL;
     json_buffer catalog={0};
     int status=500;
@@ -236,7 +256,7 @@ int vr_subtitle_provider_catalog(vr_db_pool *db,char **response,
     vr_json_value rows=field(providers,vr_json_root_value(providers),"providers");
     size_t count=vr_json_value_is_array(providers,rows)?vr_json_value_size(providers,rows):0;
     if (count>200) { *detail="invalid input: provider catalog exceeds configured limit"; status=400; goto done; }
-    if (!append(&catalog,"[",1) || !builtin(translate,&catalog,error)) goto done;
+    if (!append(&catalog,"[",1) || !builtin(translate,&catalog,typed_real,error)) goto done;
     for (size_t i=0;i<count;++i) {
         int rc=custom_provider(providers,vr_json_array_get_value(providers,rows,i),&catalog,detail,error);
         if (rc!=200) { status=rc; goto done; }
@@ -247,6 +267,11 @@ int vr_subtitle_provider_catalog(vr_db_pool *db,char **response,
 done:
     free(catalog.data); vr_json_document_free(translate); vr_json_document_free(providers);
     return status;
+}
+
+int vr_subtitle_provider_catalog(vr_db_pool *db,char **response,
+                                const char **detail,vr_error *error) {
+    return provider_catalog(db,response,detail,true,error);
 }
 
 /* Config only; normalize a synthetic/new configuration without connecting to
@@ -604,7 +629,7 @@ static int update_index(vr_db_pool *db,const char *body,size_t length,char **res
          " ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=now()",1,(const char *const[]){buffer},&res,e))goto done;
     vr_db_result_free(res);res=NULL;
     bool committed=vr_db_transaction_commit(tx,e);tx=NULL;if(!committed)goto done;
-    int result=vr_subtitle_provider_catalog(db,&catalog_raw,detail,e);
+    int result=provider_catalog(db,&catalog_raw,detail,false,e);
     if(result!=200){if(result==400){code=422;if(*detail&&!strncmp(*detail,"invalid input: ",15))*detail+=15;}goto done;}
     catalog=yyjson_read(catalog_raw,strlen(catalog_raw),0);if(!catalog)goto done;
     yyjson_val *item=yyjson_arr_get_first(yyjson_doc_get_root(catalog));

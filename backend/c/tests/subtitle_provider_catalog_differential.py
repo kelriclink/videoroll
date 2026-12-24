@@ -56,6 +56,15 @@ def main():
                                         openai_reasoning_effort="",fast_mode=0,agent_stream=None)]},200),
               (None,{"providers":[model(context_window=9007199254740991,max_output_tokens=9007199254740990)]},200),
               (None,{"providers":[changed(id=" ",name=" ",base_url=" ",timeout_seconds=-1,max_retries=-1)]},200),
+              # Built-in real fields have a typed f64 projection; the custom
+              # timeout and opaque temperature Value remain integer/object.
+              ({"index_temperature":1,"index_timeout_seconds":180},
+               {"providers":[model(temperature=1),model(temperature={"legacy":[0,1.0]})]},200),
+              ({"index_temperature":0,"index_timeout_seconds":0},None,200),
+              ({"index_temperature":"1","index_timeout_seconds":False},None,200),
+              ({"index_temperature":-1.0,"index_timeout_seconds":-180},None,200),
+              ({"index_temperature":1.0,"index_timeout_seconds":180.0},None,200),
+              ({"index_temperature":9007199254740993,"index_timeout_seconds":-9007199254740993},None,200),
               (None,{"providers":[dict(base,id="") ]},400),
               (None,{"providers":[dict(base,name=None)]},400),
               (None,{"providers":[dict(base,base_url="")]},400),
@@ -81,11 +90,19 @@ def main():
                     a=read.call(instances[ri][2],prefix+P,headers)
                     b=read.call(instances[ci][2],prefix+P,headers)
                     assert a[0]==b[0]==expected,(i,a,b)
-                    assert a==b,(i,a,b)
+                    assert read.wire_equal(a[1],b[1]),(i,a,b)
                     assert SECRET not in repr(a) and SECRET not in repr(b)
                     assert "api_key_enc" not in repr(a) and "api_key_enc" not in repr(b)
                 assert before==snapshot(),(i,"catalog changed stored settings")
                 print("PASS",i,expected,flush=True)
+            for translate in ({"index_temperature":1.7e308},{"index_timeout_seconds":1e-309}):
+                seed(translate,{"providers":[base]})
+                before=snapshot()
+                for ci,prefix,headers in ((2,"/api/v1",read.API),(3,"",read.HEADER)):
+                    reply=read.call(instances[ci][2],prefix+P,headers)
+                    assert reply[0]==500 and SECRET not in repr(reply),reply
+                assert before==snapshot()
+            print("PASS two C-only unqualified extreme real holds, GET only",flush=True)
             seed(None,{"providers":[base]})
             before=snapshot()
             for i in (0,2):assert read.call(instances[i][2],"/api/v1"+P,{})[0]==401
