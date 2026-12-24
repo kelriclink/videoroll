@@ -28,7 +28,8 @@ def service_native_adapters(repo: pathlib.Path) -> set[tuple[str, str, str]]:
     )
     if match is None:
         raise SystemExit("could not find Rust V1_ADAPTERS table")
-    adapters = set(re.findall(r'\(\s*"([A-Z]+)"\s*,\s*"([^"]+)"\s*\)', match.group(1)))
+    # Rustfmt wraps long tuples and emits a trailing comma before ')'.
+    adapters = set(re.findall(r'\(\s*"([A-Z]+)"\s*,\s*"([^"]+)"\s*,?\s*\)', match.group(1)))
     bilibili = {
         ("GET", "/bilibili/publish/settings"),
         ("PUT", "/bilibili/publish/settings"),

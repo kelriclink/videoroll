@@ -5029,18 +5029,30 @@ static int remote_models_handler(struct lws *wsi,vr_http_session *session,
     static const char prefix[]="/subtitle/translate/model-providers/";
     static const char suffix[]="/remote-models";
     size_t n=strlen(path),p=sizeof(prefix)-1U,s=sizeof(suffix)-1U;
-    if(n<=p+s || n-p-s>128U || strncmp(path,prefix,p) || strcmp(path+n-s,suffix))
+    const bool internal_service=!strcmp(context->service_role,"subtitle_service");
+    if(n<=p+s || strncmp(path,prefix,p) || strcmp(path+n-s,suffix))
         goto refused;
-    char id[129];size_t len=n-p-s;
+    size_t len=n-p-s;
+    /* The original standalone Path<String> can admit broader decoded IDs.
+     * Until the raw ingress boundary is equivalent, qualify only the
+     * same ASCII-safe identifiers as the browser gateway. */
     for(size_t i=0;i<len;i++) {
         unsigned char c=(unsigned char)path[p+i];
         if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'))goto refused;
-        id[i]=(char)c;
     }
+    if(len>128U) {
+        if(internal_service)
+            return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: remote provider ID invalid\"}");
+        goto refused;
+    }
+    char id[129];
+    memcpy(id,path+p,len);
     id[len]=0;
     return start_deferred_job_impl(wsi,session,context,false,id,NULL,false,false,false,false,false,false,VR_FS_REMOTE_MODELS,NULL,NULL);
 refused:
-    return queue_response(wsi,session,404U,"{\"detail\":\"subtitle browser operation not found\"}");
+    return queue_response(wsi,session,404U,internal_service
+        ? "{\"detail\":\"Not Found\"}"
+        : "{\"detail\":\"subtitle browser operation not found\"}");
 }
 
 static int start_dubbing_retry_job(struct lws *wsi,vr_http_session *session,vr_http_context *context,
@@ -5430,6 +5442,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
         if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
+        if (!strcmp(route->service,"subtitle_service") && !strcmp(route->handler,"remote_model_provider_models"))
+            return remote_models_handler(wsi,session,context,path);
         if (subtitle_provider_catalog_route(route)) return subtitle_provider_catalog_handler(wsi,session,context);
         if(strcmp(route->service,"subtitle_service")==0&&strcmp(route->handler,"upsert_knowledge_item_view")==0)
             return knowledge_validate_handler(wsi,session,context);

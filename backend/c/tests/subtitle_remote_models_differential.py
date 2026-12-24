@@ -85,6 +85,17 @@ def main():
             assert call(2,"public")== (501,{"detail":"remote model public HTTPS transport not migrated"})
             assert call(1,"plain")== (400,{"detail":"invalid input: remote model catalog requires HTTPS public origin"})
             assert not mock.hits,"default C and rejected targets must not touch mock"
+            services=[]
+            for name,binary in (("rust",fixture.RUST),("default",fixture.C),
+                                ("test",fixture.ROOT/"backend/c/.deps/cmake-test-remote-catalog/videoroll-c")):
+                home=root/(name+"-service");home.mkdir()
+                svc=read.service(binary,home,db);services.append(svc);instances.append(svc)
+            def hmac_call(i,id,headers=read.HEADER):
+                return read.call(services[i][2],P+quote(id,safe="")+"/remote-models",headers)
+            assert hmac_call(1,"plain")== (400,{"detail":"invalid input: remote model catalog requires HTTPS public origin"})
+            assert hmac_call(1,"public")==hmac_call(2,"public")== (501,{"detail":"remote model public HTTPS transport not migrated"})
+            for i in range(3):assert hmac_call(i,"plain",{})[0]==401
+            assert not mock.hits,"default/rejected HMAC must not touch mock"
             mock.data={"data":[{"id":"z","top_provider":{"context_length":"1000","max_completion_tokens":100}},
                                {"id":"a","context_window":1000,"max_output_tokens":1000},
                                {"id":"a","context_length":500},{"id":"b","max_output_tokens":"800"},
@@ -101,6 +112,11 @@ def main():
                 start=len(mock.hits);status,data=pair(id,200)
                 assert data["models"]==sorted(data["models"]) and data["details"]["a"]=={"context_window":1000,"max_output_tokens":None}
                 assert mock.hits[start:]==[(path,None if id=="none" else "Bearer fixture-secret")]*2,mock.hits[start:]
+            for id,path in (("encrypted","/api/v1/models"),("none","/v1/models")):
+                start=len(mock.hits)
+                a,b=hmac_call(0,id),hmac_call(2,id)
+                assert a==b and a[0]==200,(id,a,b)
+                assert mock.hits[start:]==[(path,None if id=="none" else "Bearer fixture-secret")]*2
             count=len(mock.hits);pair("edge-token",200)
             assert len(mock.hits)==count+2 and all(hit[0]=="/v1/models" and len(hit[1])==8192+7 for hit in mock.hits[count:])
             count=len(mock.hits)
@@ -115,7 +131,7 @@ def main():
             assert before==fixture.sql("SELECT value_json::text||version FROM app_settings WHERE key='subtitle.model_providers'")
             save([item(f"p{i}",base) for i in range(201)])
             for i in range(3):assert call(i,"p1")== (400,{"detail":"invalid input: provider catalog exceeds configured limit"})
-            print("PASS actual browser auth/default no-wire refusal, bounded private mock Rust/C catalog parity, encrypted synthetic tokens, HTTP/redirect/budget errors and no DB writes",flush=True)
+            print("PASS actual browser/HMAC auth/default no-wire refusal, bounded private mock Rust/C catalog parity, encrypted synthetic tokens, HTTP/redirect/budget errors and no DB writes",flush=True)
     finally:
         for instance in reversed(instances):fixture.stop(instance)
         if fixture.created:subprocess.run(["docker","rm","-f","-v",fixture.CONTAINER],check=True,stdout=subprocess.DEVNULL)

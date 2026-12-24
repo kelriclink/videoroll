@@ -36,6 +36,13 @@ def main():
             for name,binary in (("rust",fixture.RUST),("c",fixture.C)):
                 home=root/name;home.mkdir();instances.append(fixture.start(binary,home,db))
             r,c=(x[2] for x in instances)
+            services=[]
+            for binary,home in ((fixture.RUST,root/"rust"),(fixture.C,root/"c")):
+                service=read.service(binary,home,db);services.append(service);instances.append(service)
+            rs,cs=(x[2] for x in services)
+            def service_call(port,id="target",headers=read.HEADER,method="GET",query=""):
+                return read.call(port,P.removeprefix("/api/v1")+quote(id,safe="")+"/remote-models"+query,
+                                 headers,method=method)
             data=[
                 ({},400),({"providers":None},400),({"providers":"wrong"},400),
                 ({"providers":[None,3,{"id":1},{"id":"other"}]},400),
@@ -53,7 +60,8 @@ def main():
             ]
             def pair(expected,id="target"):
                 before=snapshot();a=call(r,id);b=call(c,id)
-                assert a==b and a[0]==expected,(id,a,b,expected)
+                ar,ac=service_call(rs,id),service_call(cs,id)
+                assert a==b==ar==ac and a[0]==expected,(id,a,b,ar,ac,expected)
                 assert before==snapshot()
             fixture.sql("DELETE FROM app_settings WHERE key='subtitle.model_providers'");pair(400)
             for body,expected in data:
@@ -79,25 +87,53 @@ def main():
                          "jsonb_build_object('ignored',repeat('x',2097152))"):
                 save(expr);before=snapshot()
                 a,b=call(r),call(c)
-                assert a[0]==400 and b==(503,{"detail":"remote model provider catalog exceeds qualified bounds"}),(a,b)
+                ar,ac=service_call(rs),service_call(cs)
+                assert a==ar and a[0]==400 and b==ac==(503,{"detail":"remote model provider catalog exceeds qualified bounds"}),(a,b,ar,ac)
                 assert before==snapshot()
             save(j({"providers":[literal_provider("https://example.test/v1")]}))
             before=snapshot()
-            assert call(c)==(501,{"detail":"remote model public HTTPS transport not migrated"})
+            public_hold=(501,{"detail":"remote model public HTTPS transport not migrated"})
+            assert call(c)==public_hold and service_call(cs)==public_hold
             assert read.call(c,P+"target/remote-models",{})[0]==401
             assert before==snapshot()
-            # Original Rust standalone actually mounts the route. Set a
-            # syntactically invalid empty URL *before* calling either role,
-            # ensuring original preflight rejects before DNS/HTTP.
-            save(j({"providers":[literal_provider("")]}))
-            services=[read.service(fixture.RUST,root/"rust",db),read.service(fixture.C,root/"c",db)]
-            instances.extend(services)
-            service_results=[read.call(s[2],"/subtitle/translate/model-providers/target/remote-models",read.HEADER) for s in services]
-            assert service_results==[(400,{"detail":"invalid input: remote provider URL invalid"}),
-                                     (404,{"detail":"Not Found"})],service_results
-            # This is an unresolved HMAC route gap, not parity.
-            for instance in reversed(services):fixture.stop(instance);instances.remove(instance)
+            # Every original standalone request below uses an invalid empty
+            # URL or missing ID so it cannot reach DNS, transport or key decode.
+            save(j({"providers":[literal_provider(""),{"id":"A"*128,"base_url":""},
+                                 {"id":"a-b_C1","base_url":""},{"id":"punct!","base_url":""}]}))
             before=snapshot()
+            invalid_url=(400,{"detail":"invalid input: remote provider URL invalid"})
+            not_found=(404,{"detail":"Not Found"})
+            missing=(400,{"detail":"invalid input: save the provider before fetching remote models"})
+            for id in ("target","A"*128,"a-b_C1"):
+                assert service_call(rs,id)==service_call(cs,id)==invalid_url
+            assert service_call(rs,"A"*129)==service_call(cs,"A"*129)==(400,{"detail":"invalid input: remote provider ID invalid"})
+            assert service_call(rs,"missing")==service_call(cs,"missing")==missing
+            assert service_call(rs,query="?literal=1")==service_call(cs,query="?literal=1")==invalid_url
+            for header,want in (({},(401,{"detail":"internal service credentials required"})),
+                    (read.API,(401,{"detail":"internal service credentials required"})),
+                    ({"x-videoroll-internal-token":"v1.invalid"},(403,{"detail":"invalid internal service credentials"}))):
+                assert service_call(rs,headers=header)==service_call(cs,headers=header)==want
+            for verb in ("POST","PUT","DELETE"):
+                assert service_call(rs,method=verb)==service_call(cs,method=verb)==not_found
+            for port in (rs,cs):
+                assert read.call(port,P+"target/remote-models",read.HEADER)==not_found
+            # Wrong standalone role must not gain the new route.
+            for binary in (fixture.RUST,fixture.C):
+                home=root/(binary.name+"-wrong-role");home.mkdir()
+                other=read.service(binary,home,db,role="youtube-ingest");instances.append(other)
+                assert service_call(other[2])==not_found
+                fixture.stop(other);instances.remove(other)
+            # Path<String> is broader for Rust standalone. C deliberately
+            # admits only ASCII-safe decoded IDs. Known alias mismatches are
+            # read-only observations, not raw ingress equivalence.
+            assert service_call(rs,"punct!")==invalid_url and service_call(cs,"punct!")==not_found
+            for id in ("中文","x/y"):
+                assert service_call(rs,id)==missing and service_call(cs,id)==not_found
+            alias="/subtitle/%74ranslate/model-providers/target/remote-models"
+            assert read.call(rs,alias,read.HEADER)==not_found
+            assert read.call(cs,alias,read.HEADER)==invalid_url
+            assert before==snapshot()
+            for instance in reversed(services):fixture.stop(instance);instances.remove(instance)
             # Shared DB lane has a bounded try-lock and separate statement
             # timeout, so two blocked requests must not starve the reactor.
             with locks.holder("LOCK TABLE app_settings IN ACCESS EXCLUSIVE MODE") as holder:
@@ -124,7 +160,7 @@ def main():
                 time.sleep(.25);locks.commit(holder)
             locks.wait(lambda:not locks.lock_waiting("WITH raw AS MATERIALIZED"))
             assert call(c)[0]==400 and before==snapshot()
-            print("PASS 25 actual Rust/C typed JSONB preflight pairs, C safety holds, public no-wire, auth/HMAC gap, bounded lane and cancellation recovery",flush=True)
+            print("PASS 25 actual Rust/C typed JSONB pairs in browser + HMAC, C safety holds, public no-wire, HMAC auth/roles/method/known raw mismatch, bounded lane and cancellation recovery",flush=True)
     finally:
         for instance in reversed(instances):fixture.stop(instance)
         if fixture.created:subprocess.run(["docker","rm","-f","-v",fixture.CONTAINER],check=True,stdout=subprocess.DEVNULL)

@@ -24,10 +24,11 @@ HEADER = {"x-videoroll-internal-token": "v1." +
                    hashlib.sha256).hexdigest()}
 API = {"x-videoroll-v2-internal-token": fixture.TOKEN}
 
-def call(port, endpoint, headers):
+def call(port, endpoint, headers, method='GET'):
     try:
         response = urlopen(Request(f"http://127.0.0.1:{port}{endpoint}",
-                                   headers=headers), timeout=10)
+                                   headers=headers, method=method,
+                                   data=b'{}' if method in ('POST','PUT','DELETE') else None), timeout=10)
     except HTTPError as error:
         response = error
     with response:
@@ -38,14 +39,14 @@ def call(port, endpoint, headers):
             body = body.decode("utf-8", "replace")
         return response.status, body
 
-def service(binary, root, db):
+def service(binary, root, db, role='subtitle-service'):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = dict(fixture.env_for(root, db), VIDEOROLL_V2_BIND=f"127.0.0.1:{port}",
                INTERNAL_API_SECRET=SECRET)
     log = (root / (binary.name+".service.log")).open("wb")
-    proc = subprocess.Popen([str(binary),"service","subtitle-service"],
+    proc = subprocess.Popen([str(binary),"service",role],
                             env=env, stdout=log, stderr=log)
     for _ in range(120):
         if proc.poll() is not None:
