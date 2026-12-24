@@ -811,6 +811,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_subtitle_model_proxy_typed_test tests/subtitle_model_proxy_typed.c)
     target_link_libraries(vr_subtitle_model_proxy_typed_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_model_proxy_typed_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    # Dormant synthetic model proxy result projection, strictly test-only.
+    add_executable(vr_model_proxy_result_fixture_test tests/model_proxy_result_fixture.c src/services/model_proxy_result_fixture.c)
+    target_include_directories(vr_model_proxy_result_fixture_test PRIVATE include)
+    target_link_libraries(vr_model_proxy_result_fixture_test PRIVATE vr_yyjson)
+    target_compile_options(vr_model_proxy_result_fixture_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # Marker-gated private Unix PG no-op rebuild fixture; never link to HTTP.
     add_executable(vr_knowledge_rebuild_noop_fixture_test tests/knowledge_rebuild_noop_fixture.c src/services/knowledge_rebuild_noop_fixture.c)
     target_include_directories(vr_knowledge_rebuild_noop_fixture_test PRIVATE include)
