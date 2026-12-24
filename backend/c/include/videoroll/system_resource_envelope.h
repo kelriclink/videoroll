@@ -20,6 +20,13 @@ typedef struct {
     int64_t now;
 } vr_resource_envelope_input;
 bool vr_resource_envelope_project(const vr_resource_envelope_input *,char **body);
+/* Public NVIDIA fragment produced once at its own sample timestamp,
+ * with literal null on synthetic query-unavailable. Owned JSON. */
+bool vr_resource_nvidia_envelope_project(const vr_resource_envelope_input *,char **body);
+/* Compose from immutable already-projected synthetic NVIDIA public value.
+ * No raw GPU/proc input or nvidia_at consulted; cached timestamp retained.
+ * Reject unknown shape; no actual host probe or live route. */
+bool vr_resource_envelope_project_cached_nvidia(const vr_resource_envelope_input *,const char *nvidia_json,char **body);
 /* Exact original resource event shape with injected synthetic event ID. */
 bool vr_resource_envelope_event(const char *sample,const char *event_id,char **body);
 #endif

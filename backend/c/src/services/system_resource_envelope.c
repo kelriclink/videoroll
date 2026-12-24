@@ -3,6 +3,7 @@
 #include "videoroll/system_resource_readiness.h"
 #include "yyjson.h"
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -81,22 +82,90 @@ static bool finish(build *b,yyjson_mut_val *root,char **body){
     if(b->ok&&root){size_t n=0;yyjson_mut_doc_set_root(b->doc,root);*body=yyjson_mut_write(b->doc,0,&n);if(n>ENVELOPE_CAP){free(*body);*body=NULL;}}
     yyjson_mut_doc_free(b->doc);return *body!=NULL;
 }
+/* NVIDIA public DTO validator for borrowed cached fragments. No hidden
+ * keys, arbitrary process role or nonfinite/negative metric can be copied.
+ * Strings already come from bounded synthetic producer. */
+static bool unsigned_value(yyjson_val *v,uint64_t max){
+    if(yyjson_is_uint(v))return yyjson_get_uint(v)<=max;
+    return yyjson_is_sint(v)&&yyjson_get_sint(v)>=0&&(uint64_t)yyjson_get_sint(v)<=max;
+}
+static bool same_string(yyjson_val *v,const char *s){
+    return yyjson_is_str(v)&&yyjson_get_len(v)==strlen(s)&&!memcmp(yyjson_get_str(v),s,strlen(s));
+}
+static bool allowed_role(yyjson_val *v){
+    return same_string(v,"CUDA ASR")||same_string(v,"Demucs")||
+        same_string(v,"TTS / 常驻进程")||same_string(v,"GPU 计算进程");
+}
+static bool public_nvidia(yyjson_val *root){
+    if(yyjson_is_null(root))return true;
+    if(!yyjson_is_obj(root)||yyjson_obj_size(root)!=3U)return false;
+    yyjson_val *stamp=yyjson_obj_get(root,"sampled_at"),
+        *devices=yyjson_obj_get(root,"devices"),*processes=yyjson_obj_get(root,"processes");
+    if(!yyjson_is_str(stamp)||yyjson_get_len(stamp)>TEXT_CAP||!yyjson_is_arr(devices)||
+        !yyjson_is_arr(processes)||yyjson_arr_size(processes)>64U)return false;
+    yyjson_val *row;size_t i,n;
+    static const char *const metric[]={"total_mib","used_mib","free_mib","percent","temperature_c","power_w"};
+    yyjson_arr_foreach(devices,i,n,row){
+        if(!yyjson_is_obj(row)||yyjson_obj_size(row)!=8U||
+           !unsigned_value(yyjson_obj_get(row,"index"),UINT32_MAX)||!yyjson_is_str(yyjson_obj_get(row,"name")))return false;
+        for(size_t j=0;j<sizeof(metric)/sizeof(metric[0]);++j){
+            yyjson_val *v=yyjson_obj_get(row,metric[j]);
+            if(!yyjson_is_null(v)&&(!yyjson_is_num(v)||!isfinite(yyjson_get_num(v))||yyjson_get_num(v)<0.0))return false;
+        }
+    }
+    yyjson_arr_foreach(processes,i,n,row){
+        if(!yyjson_is_obj(row)||yyjson_obj_size(row)!=3U||
+            !unsigned_value(yyjson_obj_get(row,"pid"),UINT32_MAX)||
+            !unsigned_value(yyjson_obj_get(row,"used_mib"),UINT64_MAX)||
+            !allowed_role(yyjson_obj_get(row,"role")))return false;
+    }
+    return true;
+}
+static yyjson_mut_val *cached_nvidia(build *b,const char *raw){
+    if(!raw){b->ok=false;return NULL;}
+    size_t n=strnlen(raw,ENVELOPE_CAP+1U);
+    yyjson_doc *d=n<=ENVELOPE_CAP?yyjson_read(raw,n,0):NULL;
+    if(!d){b->ok=false;return NULL;}
+    yyjson_val *v=yyjson_doc_get_root(d);
+    yyjson_mut_val *out=public_nvidia(v)?yyjson_val_mut_copy(b->doc,v):NULL;
+    yyjson_doc_free(d);
+    if(!out)b->ok=false;
+    return out;
+}
+bool vr_resource_nvidia_envelope_project(const vr_resource_envelope_input *in,char **body){
+    if(!body)return false;
+    *body=NULL;if(!in||!in->nvidia_at)return false;
+    char *nv=NULL;
+    if(!vr_resource_nvidia_project(in->gpu,in->gpu_len,in->procs,in->procs_len,in->roles,in->role_count,&nv))return false;
+    build b={yyjson_mut_doc_new(NULL),true};
+    if(!b.doc){free(nv);return false;}
+    yyjson_mut_val *root=fragment(&b,nv);free(nv);
+    if(yyjson_mut_is_obj(root))add(&b,root,"sampled_at",strv(&b,in->nvidia_at));
+    else if(!yyjson_mut_is_null(root))b.ok=false;
+    return finish(&b,root,body);
+}
+bool vr_resource_envelope_project_cached_nvidia(const vr_resource_envelope_input *in,const char *nv,char **body){
+    if(!body)return false;
+    *body=NULL;if(!in||!in->local||!in->sampled_at||!nv)return false;
+    char *local=NULL,*cuda=NULL;
+    bool okay=vr_resource_local_json(in->local,&local)&&
+        vr_resource_cuda_project(in->readiness,in->readiness_len,in->now,&cuda);
+    if(!okay){free(local);free(cuda);return false;}
+    build b={yyjson_mut_doc_new(NULL),true};
+    if(!b.doc){free(local);free(cuda);return false;}
+    yyjson_mut_val *root=fragment(&b,local),*nvidia=cached_nvidia(&b,nv),*readiness=fragment(&b,cuda);
+    if(!yyjson_mut_is_obj(root))b.ok=false;
+    add(&b,root,"sampled_at",strv(&b,in->sampled_at));add(&b,root,"intel_gpu",intel(&b,in));
+    add(&b,root,"nvidia_gpu",nvidia);add(&b,root,"cuda_readiness",readiness);
+    free(local);free(cuda);return finish(&b,root,body);
+}
 bool vr_resource_envelope_project(const vr_resource_envelope_input *in,char **body){
     if(!body)return false;
     *body=NULL;if(!in||!in->local||!in->sampled_at||!in->nvidia_at)return false;
-    char *local=NULL,*nv=NULL,*cuda=NULL;
-    bool okay=vr_resource_local_json(in->local,&local)&&
-        vr_resource_nvidia_project(in->gpu,in->gpu_len,in->procs,in->procs_len,in->roles,in->role_count,&nv)&&
-        vr_resource_cuda_project(in->readiness,in->readiness_len,in->now,&cuda);
-    if(!okay){free(local);free(nv);free(cuda);return false;}
-    build b={yyjson_mut_doc_new(NULL),true};
-    if(!b.doc){free(local);free(nv);free(cuda);return false;}
-    yyjson_mut_val *root=fragment(&b,local),*nvidia=fragment(&b,nv),*readiness=fragment(&b,cuda);
-    if(!yyjson_mut_is_obj(root))b.ok=false;
-    if(yyjson_mut_is_obj(nvidia))add(&b,nvidia,"sampled_at",strv(&b,in->nvidia_at));
-    add(&b,root,"sampled_at",strv(&b,in->sampled_at));add(&b,root,"intel_gpu",intel(&b,in));
-    add(&b,root,"nvidia_gpu",nvidia);add(&b,root,"cuda_readiness",readiness);
-    free(local);free(nv);free(cuda);return finish(&b,root,body);
+    char *nv=NULL;
+    if(!vr_resource_nvidia_envelope_project(in,&nv))return false;
+    bool okay=vr_resource_envelope_project_cached_nvidia(in,nv,body);
+    free(nv);return okay;
 }
 bool vr_resource_envelope_event(const char *sample,const char *event_id,char **body){
     if(!body)return false;

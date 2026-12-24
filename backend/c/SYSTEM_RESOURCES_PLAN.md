@@ -939,3 +939,46 @@ timed-out full callback after independent probe completion. Existing
 token and local-only cache regression must be rerun after this shared
 coordinator change; full fixture and local/DB integration behavior
 otherwise unchanged.
+
+### Cached public NVIDIA fragment in complete synthetic resource envelope
+
+Original Rust system_resources.rs::nvidia_sample builds the public
+sampled_at/devices/processes object once (or literal null), stamps its
+own 10s completion cache, and returns/clones that Value. The enclosing
+sample_uncached uses it unchanged in the full eight-field object whose
+sampled_at is independently generated; sample caches full Value by
+optional Intel device key and 3s completion TTL after profile read.
+realtime.rs::serve calls the same source. Dashboard consumes public
+NVIDIA devices/processes; TypeScript currently types the full sampled_at
+and devices/processes but not the nested NVIDIA sampled_at wire field.
+No fake host sample.
+
+New vr_resource_nvidia_envelope_project stamps the existing pure
+public NVIDIA projection at supplied synthetic probe time exactly once.
+vr_resource_envelope_project_cached_nvidia composes the full envelope
+from borrowed immutable public fragment (including previous timestamp
+or null); raw GPU/procs, role specimens and nvidia_at are not consulted
+by cached composition. It validates projected object schema (exact
+top-level and devices/processes keys, numeric ranges/type, allowed
+role, finite nonnegative metrics, 64-process limit) or literal null,
+rejects unqualified fragment, copies into owned full JSON. The old
+projector delegates both steps with its original required inputs;
+no cache lifecycle or existing raw source behavior changed. Existing
+8MiB envelope cap and independent 64KiB owned cache limit unchanged.
+No actual NVIDIA/Intel/file/FD probe, no real metric reads, DB, live
+HTTP/WS or route activation.
+
+Dedicated pure fixture combines the actual existing two-cache
+coordinator and new full projection with synthetic static local fields,
+synthetic changing NVIDIA CSV/role/timestamps, optional invalid Intel
+keys, readiness JSON and deterministic monotonic clock. Original Rust
+source-extracted nvidia_rows, process role projection (injected synthetic
+specimens instead of fs), cache hit checks, pure CPU/memory/cgroup/load/
+disk/GPU-invalid projection and full sample object (provider/timestamps
+injected) compare all 15 full values at exact TTL/key boundaries,
+literal null persistence, independent nested timestamp and new query.
+Direct fixture also verifies legacy projection unchanged when passing
+its projected fragment to new path even with raw NVIDIA inputs absent,
+unqualified fragment rejected, completed NVIDIA retained after failed
+full sample and returned owned full references survive cache drain.
+No live provider, query, file/FD/device or actual telemetry used.
