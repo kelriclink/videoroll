@@ -319,6 +319,14 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_desktop_grants_transaction_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Debug-only explicit target; validation of fixture HTTP headers only.
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        # Dormant offline review window/response core, synthetic fixture only.
+        add_library(vr_publish_review_model_core STATIC EXCLUDE_FROM_ALL src/services/publish_review_model_core.c)
+        target_include_directories(vr_publish_review_model_core PUBLIC include)
+        target_link_libraries(vr_publish_review_model_core PUBLIC vr_yyjson PkgConfig::ICU_UC m)
+        target_compile_options(vr_publish_review_model_core PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        add_executable(vr_publish_review_model_fixture EXCLUDE_FROM_ALL tests/publish_review_model_fixture.c)
+        target_link_libraries(vr_publish_review_model_fixture PRIVATE vr_publish_review_model_core)
+        target_compile_options(vr_publish_review_model_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant V2 event read core: only the explicit disposable-DB
         # fixture links it; no live V2 router/server/install target.
         add_library(vr_workflow_event_read STATIC EXCLUDE_FROM_ALL src/services/workflow_event_read.c)
