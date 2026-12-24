@@ -1,7 +1,7 @@
 #ifndef VIDEOROLL_SAU_DIRECT_ADMISSION_H
 #define VIDEOROLL_SAU_DIRECT_ADMISSION_H
 #include "videoroll/db.h"
-/* Dormant native direct no-batch canonical input/admission subset.
+/* Dormant native direct canonical input/admission subset.
  * No HTTP dispatch. Caller must ensure native-only authorization and
  * isolation. The core never launches a worker or reads credentials.
  * Returned response and error text follow the qualified original branch.

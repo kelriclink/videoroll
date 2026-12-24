@@ -91,7 +91,7 @@ def main():
             # No runtime calls for unsupported branches; refuse before any
             # transaction writes, preserve the actual task/asset rows.
             for alter in (
-                lambda x:{**x,"batch_id":str(uuid4())},
+                lambda x:{**x,"batch_id":"invalid UUID"},
                 lambda x:{**x,"meta":{"title":"test","tags":["非ASCII"]}},
                 lambda x:{**x,"platform_options":{"fraction":1.5}},
                 lambda x:{**x,"platform_options":{"x":"a\u0000b"}},

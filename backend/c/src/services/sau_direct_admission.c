@@ -1,6 +1,6 @@
 /* Source: sau_publish_native_v1::publish, normalize_meta, read_receipt,
  * enqueue, sau_worker_native_v1::enqueue, sau_login_native_v1::ensure_not_logging_in.
- * Dormant native-only no-batch XHS/Kuaishou subset. No provider, file,
+ * Dormant native-only XHS/Kuaishou subset. No provider, file,
  * external HTTP or worker calls. */
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_direct_admission.h"
@@ -16,7 +16,7 @@
 
 
 typedef struct {
-    char task[37],account[37],platform[16];
+    char task[37],account[37],batch[37],platform[16];
     char *video_key,*video_type,*cover_key,*cover_type,*meta,*options;
 } request;
 static void clear(request *r){
@@ -160,11 +160,10 @@ static int parse(const char *path,const char *json,size_t len,request *r,vr_erro
     /* Axum decodes every typed field before the handler's semantic
      * platform and force_retry checks. Unqualified extractor errors hold501. */
     yyjson_val *cover=yyjson_obj_get(v,"cover"),*video=yyjson_obj_get(v,"video");
-    char batch_id[37];
     if(!yyjson_is_str(p)||!uuid(yyjson_obj_get(v,"task_id"),r->task)||!uuid(yyjson_obj_get(v,"account_id"),r->account)||
        (retry&&!yyjson_is_bool(retry))||!meta||!typed_ref(video)||
        (cover&&!yyjson_is_null(cover)&&!typed_ref(cover))||
-       (batch&&!yyjson_is_null(batch)&&!uuid(batch,batch_id)))goto done;
+       (batch&&!yyjson_is_null(batch)&&!uuid(batch,r->batch)))goto done;
     if(strcmp(path,"xiaohongshu")&&strcmp(path,"kuaishou")){
         char *canonical=trim(path,strlen(path));
         if(!canonical){status=500;detail="internal server error";goto done;}
@@ -173,7 +172,6 @@ static int parse(const char *path,const char *json,size_t len,request *r,vr_erro
     }
     if(strcmp(path,yyjson_get_str(p))){status=400;detail="invalid input: publish platform mismatch";goto done;}
     if(retry&&yyjson_get_bool(retry)){status=409;detail="conflict: unknown receipt requires independent reconciliation; force retry disabled";goto done;}
-    if(batch&&!yyjson_is_null(batch)){detail="canonical SAU explicit batch not yet qualified";goto done;}
     snprintf(r->platform,sizeof r->platform,"%s",path);
     status=ref(video,&r->video_type,&r->video_key,e);if(status!=200)goto owned_error;
     if(cover&&!yyjson_is_null(cover)){status=ref(cover,&r->cover_type,&r->cover_key,e);if(status!=200)goto owned_error;}
@@ -240,6 +238,49 @@ static int receipt_value(yyjson_val *v,unsigned depth){
     }
     return status;
 }
+/* Full JSONB decoding precedes Rust keys validation. Scope does not
+ * invent or normalize target keys, including historical account strings. */
+static unsigned batch_targets(vr_db_transaction *tx,const request *q,vr_error *e,const char **detail){
+    const char *p[]={q->batch,q->task};
+    vr_db_result *r=NULL;yyjson_doc *doc=NULL;unsigned status=500;
+    char keys[64][513],wanted[64];size_t count=0,n=0;bool found=false;
+    if(!query(tx,"SELECT expected_targets IS NULL,CASE WHEN octet_length(expected_targets::text)<=131072 THEN expected_targets::text END FROM publish_batches WHERE id=$1::uuid AND task_id=$2::uuid FOR UPDATE",2,p,&r,e))goto done;
+    if(!vr_db_result_rows(r)){status=400;*detail="invalid input: publish batch does not belong to this task";goto done;}
+    if(col(r,0,"t"))goto done;
+    const char *raw=vr_db_result_value(r,0,1,&n);
+    if(!raw){status=501;*detail="SAU expected targets exceed canonical budget";goto done;}
+    doc=yyjson_read(raw,n,YYJSON_READ_NUMBER_AS_RAW);
+    if(!doc){status=501;*detail="SAU expected targets parse not qualified";goto done;}
+    yyjson_val *root=yyjson_doc_get_root(doc);
+    int rc=receipt_value(root,1U);
+    if(rc!=200){status=(unsigned)rc;if(rc==501)*detail="SAU target numeric decode not qualified";goto done;}
+    if(!yyjson_is_arr(root)){status=409;*detail="conflict: publish batch expected_targets must be a list";goto done;}
+    if(yyjson_arr_size(root)<1U||yyjson_arr_size(root)>64U){status=409;*detail="conflict: publish batch target count outside 1..64";goto done;}
+    snprintf(wanted,sizeof(wanted),"%s:%s",q->platform,q->account);
+    yyjson_arr_iter it=yyjson_arr_iter_with(root);yyjson_val *item;
+    while((item=yyjson_arr_iter_next(&it))){
+        yyjson_val *pv=yyjson_obj_get(item,"platform"),*av=yyjson_obj_get(item,"account_id"),*kv=yyjson_obj_get(item,"key");
+        const char *platform=yyjson_is_str(pv)?yyjson_get_str(pv):"";
+        if(strcmp(platform,"bilibili")&&strcmp(platform,"douyin")&&strcmp(platform,"xiaohongshu")&&strcmp(platform,"kuaishou")){
+            status=409;*detail="conflict: invalid original publish target platform";goto done;
+        }
+        const char *account=yyjson_is_str(av)&&yyjson_get_len(av)?yyjson_get_str(av):"default";
+        size_t plen=strlen(platform),alen=strlen(account);
+        if(plen+alen+1U>512U){status=501;*detail="SAU target key exceeds canonical budget";goto done;}
+        snprintf(keys[count],sizeof(keys[count]),"%s:%s",platform,account);
+        if(yyjson_is_str(kv)&&yyjson_get_len(kv)&&strcmp(yyjson_get_str(kv),keys[count])){
+            status=409;*detail="conflict: publish target key does not match its platform/account";goto done;
+        }
+        for(size_t i=0;i<count;i++)if(!strcmp(keys[i],keys[count])){
+            status=409;*detail="conflict: duplicate publish target in batch";goto done;
+        }
+        if(!strcmp(wanted,keys[count]))found=true;
+        count++;
+    }
+    if(!found){status=400;*detail="invalid input: publish target is not part of this batch";goto done;}
+    status=200;
+done:yyjson_doc_free(doc);vr_db_result_free(r);return status;
+}
 static unsigned receipt(vr_db_transaction *tx,const char *job,char **body,vr_error *e,const char **detail){
     const char *p[]={job};vr_db_result *r=NULL;size_t n=0;unsigned status=500;yyjson_doc *doc=NULL;
     if(!query(tx,"SELECT response_json IS NULL,CASE WHEN octet_length(response_json::text)<=131072 THEN response_json::text END FROM publish_jobs WHERE id=$1::uuid",1,p,&r,e)||vr_db_result_rows(r)!=1)goto done;
@@ -289,6 +330,7 @@ static int admit(vr_db_pool *db,const request *q,char **body,vr_error *e){
     if(!col(r,1,"rust")||col(r,2,"unknown")){status=409;detail="conflict: native SAU publication requires a Rust-owned licensed task";goto done;}
     published=col(r,0,"published");bool canceled=col(r,0,"canceled");
     vr_db_result_free(r);r=NULL;
+    if(q->batch[0]){status=batch_targets(tx,q,e,&detail);if(status!=200)goto done;status=500;}
     const char *ap[]={q->account};
     if(!query(tx,"SELECT platform::text,is_active,check_state,CASE WHEN octet_length(name)<=4096 THEN name END FROM accounts WHERE id=$1::uuid FOR UPDATE",1,ap,&r,e))goto done;
     if(!vr_db_result_rows(r)||!col(r,0,q->platform)||!col(r,1,"t")){status=400;detail="invalid input: active account for platform not found";goto done;}
@@ -298,10 +340,27 @@ static int admit(vr_db_pool *db,const request *q,char **body,vr_error *e){
     const char *login[]={q->platform,name};
     if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE runtime_engine='rust-sau-login' AND status IN('pending','processing') AND request_json->>'platform'=$1 AND request_json->>'account_name'=$2)",2,login,&found,e))goto done;
     if(found){status=409;detail="conflict: account is busy; wait for browser login";goto done;}
-    const char *prior[]={q->task,q->account,q->platform};
-    if(!query(tx,"SELECT id::text,state::text,CASE WHEN started_at IS NULL THEN 'null' WHEN NOT isfinite(started_at) THEN 'invalid' WHEN EXTRACT(YEAR FROM started_at) BETWEEN 1 AND 9999 THEN 'finite' ELSE 'held' END,CASE WHEN lease_until IS NULL THEN 'null' WHEN NOT isfinite(lease_until) THEN 'invalid' WHEN EXTRACT(YEAR FROM lease_until) BETWEEN 1 AND 9999 THEN 'finite' ELSE 'held' END FROM publish_jobs WHERE task_id=$1::uuid AND platform::text=$3 AND account_id=$2::uuid AND state::text IN('submitting','submitted','unknown','published') ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",3,prior,&r,e))goto done;
+    const char *prior[]={q->task,q->account,q->platform,q->batch[0]?q->batch:NULL};
+    if(!query(tx,"SELECT id::text,state::text,CASE WHEN started_at IS NULL THEN 'null' WHEN NOT isfinite(started_at) THEN 'invalid' WHEN EXTRACT(YEAR FROM started_at) BETWEEN 1 AND 9999 THEN 'finite' ELSE 'held' END,CASE WHEN lease_until IS NULL THEN 'null' WHEN NOT isfinite(lease_until) THEN 'invalid' WHEN EXTRACT(YEAR FROM lease_until) BETWEEN 1 AND 9999 THEN 'finite' ELSE 'held' END,batch_id::text FROM publish_jobs WHERE task_id=$1::uuid AND platform::text=$3 AND account_id=$2::uuid AND state::text IN('submitting','submitted','unknown','published') ORDER BY CASE WHEN $4::uuid IS NULL OR batch_id IS NOT DISTINCT FROM $4::uuid THEN 0 ELSE 1 END,created_at DESC,id DESC LIMIT 1 FOR UPDATE",4,prior,&r,e))goto done;
     if(vr_db_result_rows(r)){
         size_t m=0;const char *s=vr_db_result_value(r,0,0,&m);if(!s||m!=36)goto done;memcpy(job,s,36);job[36]=0;
+        char original[37];memcpy(original,job,sizeof(original));
+        if(q->batch[0]){
+            size_t bn=0;const char *existing=vr_db_result_value(r,0,4,&bn);
+            if(existing&&bn!=36U)goto done;
+            if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1')",1,p,&found,e))goto done;
+            if(!col(r,4,q->batch)){
+                if(found){status=409;detail="conflict: mixed publication receipt cannot be rebound";goto done;}
+                if(col(r,1,"submitted")||col(r,1,"published")){
+                    if(!uuid4(job))goto done;
+                    const char *copy[]={job,q->batch,original};
+                    if(!command(tx,"INSERT INTO publish_jobs(id,task_id,batch_id,platform,account_id,bili_account_id,cover_key,meta_json,state,external_id,external_url,bvid,aid,response_json,started_at,finished_at) SELECT $1::uuid,task_id,$2::uuid,platform,account_id,bili_account_id,cover_key,meta_json || jsonb_build_object('reused_from_job_id',id::text),state,external_id,external_url,bvid,aid,response_json,started_at,finished_at FROM publish_jobs WHERE id=$3::uuid",3,copy,true,e))goto done;
+                }else if(!existing){
+                    const char *bind[]={original,q->batch};
+                    if(!command(tx,"UPDATE publish_jobs SET batch_id=$2::uuid,updated_at=now() WHERE id=$1::uuid",2,bind,true,e))goto done;
+                }else{status=409;detail="conflict: prior batch has unresolved submission; reconcile before publishing";goto done;}
+            }
+        }
         /* Original lazily decodes chrono started_at for submitting,
          * then lease_until only when started_at is NULL. Infinity is
          * out of chrono range; other unusual dates held conservatively. */
@@ -311,7 +370,7 @@ static int admit(vr_db_pool *db,const request *q,char **body,vr_error *e){
             repair=col(r,2,"null")&&col(r,3,"null");
         }
         vr_db_result_free(r);r=NULL;
-        if(repair){status=enqueue(tx,job,e,&detail);if(status!=200)goto done;status=500;}
+        if(repair){status=enqueue(tx,original,e,&detail);if(status!=200)goto done;status=500;}
     }else{
         vr_db_result_free(r);r=NULL;
         if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1')",1,p,&found,e))goto done;
@@ -326,10 +385,10 @@ static int admit(vr_db_pool *db,const request *q,char **body,vr_error *e){
             if(!found){status=400;detail="invalid input: cover asset does not belong to task";goto done;}
         }
         if(!uuid4(job))goto done;
-        const char *pj[]={job,q->task,q->account,q->video_type,q->video_key,q->cover_type,q->cover_key,q->meta,q->options,name};
-        if(!command(tx,"INSERT INTO publish_jobs(id,task_id,platform,account_id,cover_key,meta_json,state) SELECT $1::uuid,$2::uuid,platform,id,$7::text,jsonb_build_object('platform',platform,'account_id',id,'account_name',$10::text,'video',jsonb_build_object('type',$4::text,'key',$5::text),'cover',CASE WHEN $7::text IS NULL THEN NULL ELSE jsonb_build_object('type',$6::text,'key',$7::text) END,'meta',$8::jsonb,'platform_options',$9::jsonb),'submitting' FROM accounts WHERE id=$3::uuid",10,pj,true,e))goto done;
+        const char *pj[]={job,q->task,q->account,q->video_type,q->video_key,q->cover_type,q->cover_key,q->meta,q->options,name,q->batch[0]?q->batch:NULL};
+        if(!command(tx,"INSERT INTO publish_jobs(id,task_id,batch_id,platform,account_id,cover_key,meta_json,state) SELECT $1::uuid,$2::uuid,$11::uuid,platform,id,$7::text,jsonb_build_object('platform',platform,'account_id',id,'account_name',$10::text,'video',jsonb_build_object('type',$4::text,'key',$5::text),'cover',CASE WHEN $7::text IS NULL THEN NULL ELSE jsonb_build_object('type',$6::text,'key',$7::text) END,'meta',$8::jsonb,'platform_options',$9::jsonb),'submitting' FROM accounts WHERE id=$3::uuid",11,pj,true,e))goto done;
         status=enqueue(tx,job,e,&detail);if(status!=200)goto done;status=500;
-        if(!published&&!command(tx,"UPDATE tasks SET status='publishing',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid",1,p,true,e))goto done;
+        if(!q->batch[0]&&!published&&!command(tx,"UPDATE tasks SET status='publishing',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid",1,p,true,e))goto done;
     }
     status=receipt(tx,job,body,e,&detail);if(status!=200)goto done;status=500;
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}tx=NULL;status=200;

@@ -10,7 +10,7 @@ Rust branch. The C module is linked into vr_services but not referenced
 from runtime/HTTP. Only the existing private synthetic driver invokes
 it with --typed and a full request JSON.
 
-Scope: canonical path xiaohongshu/kuaishou, native-only no batch, actual
+Scope: canonical path xiaohongshu/kuaishou, native-only no batch and existing explicit batch, actual
 task/account IDs, media reference defaults/storage/s3 and optional cover,
 actual metadata title/desc/tag normalization and platform_options. Typed
 UUID uses shared UUID parser/formatter, storage key uses shared UTF-8
@@ -21,7 +21,7 @@ integer Value and object/array shapes. Raw numbers are inspected before
 conversion; float/exponent/negative zero, out-of-range, duplicate JSON
 members, embedded NUL, depth >64, oversized request or non-ASCII tag
 folding are conservatively held 501. Douyin normalization, noncanonical
-path aliases, arbitrary batches and unsupported typed/extractor shapes
+path aliases, unsupported typed/extractor shapes
 are also held, not claimed as exact Axum status/body parity. Canonical
 semantic validation errors from original matched exactly in tests.
 Allocation or database error returns 500; no success is reported after
@@ -33,7 +33,7 @@ Dormant transaction follows task ownership/lock, account platform/active/
 check-state/lock, pending browser login, prior active receipt ordering,
 native-only dispatch repair and collision guards, mixed ownership, canceled
 task, actual video/cover ownership, original job/meta/outbox/inbox,
-task update only if not published, original receipt response, commit.
+task update only without explicit batch and if not published, original receipt response, commit.
 Prior receipts are found before checking actual media ownership, after
 syntax validation. Never-started/unleased submitting is the only repair.
 Legacy outbox/inbox ownership mismatch rolls back; not publish execution.
@@ -95,3 +95,39 @@ confirmed exact successful original/C response and subsequent healthy
 router use. One out-of-range finite timestamp held501. Full prior typed
 suite and fixed no-batch/explicit-batch fixture regression passed serially
 on same final build (one disposable PG at a time). No live HTTP route.
+
+
+## Existing explicit batch extension
+Original task eligibility precedes the task-owned batch lock. The complete
+expected_targets JSONB is checked for bounded serde Value decode before
+validation of every target key and membership. Exact original platform,
+nonempty account byte identity (otherwise default), optional matching string
+key and deduplication are preserved; 1..64 targets. Excess key length
+(512 bytes) and ambiguous JSON numeric/size values are held 501 before mutation.
+Prior existing batch receipt takes priority over other active receipts;
+mixed ownership prevents rebind but permits exact replay. Submitted/published
+copies retain original raw SQL metadata merge and receipt columns, do not
+dispatch anew. Unbound active receipts can rebind; other unresolved batch
+conflicts. Rebind/copy ordering precedes chrono and response guard. Explicit
+batch admission never changes task/batch state, never reconciles batch or
+calls worker; no creation, no raw HTTP route. The existing typed no-batch
+guard and fixed fixture continue to be required regression suites.
+
+New differential test: sau_direct_typed_batch_differential.py --fixture-netns
+under the same isolated router/PG and strace guards above. Three actual
+new/replay pairs, including 64-target boundary and different platform;
+9 malformed/mismatched lists, foreign batch, mismatched account, JSON
+null and three definitely invalid numeric/depth values compared original
+and C status/body with complete rows unchanged. Four bounded target
+holds (two ambiguous numbers and two size/key budgets).
+Seven historical success pairs (copy/rebind/repair/opaque deep and
+overflowing metadata, plus exact mixed receipt), exact-prior priority,
+and eight historical refusal/rollback pairs, plus mixed chrono precedence.
+Cross-engine six-way duplicate admission, competing batches and two
+accounts; outbox and deferred inbox failure for both new and historical
+repair, and publish_jobs copy/rebind trigger failures. Full normalized
+task/batch/job/event/inbox/asset row comparisons and stable replay.
+The fixture schema declares expected_targets NOT NULL; SQL NULL guard is
+defensive and not exercised. Exact equal created_at/id tie ordering uses
+the original ORDER BY CASE,created_at DESC,id DESC; separate tie fixture
+not run. No live service or worker verification.
