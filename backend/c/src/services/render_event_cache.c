@@ -603,6 +603,79 @@ none:
     return *body?200:fail(e,500,"unable to allocate synthetic adaptive rate");
 }
 
+
+/* Pure synthetic queue cost and aging score from the original Rust functions.
+ * No clock, queue, device, ticket or admission state is read or changed. */
+static double cost_clamp(double value,double low,double high){
+    if(value<low)return low;
+    if(value>high)return high;
+    return value;
+}
+static int estimated_cost_body(yyjson_val *profile,yyjson_val *probe,
+                               yyjson_mut_doc *doc,yyjson_mut_val **body,vr_error *e){
+    span codec=string(last(profile,"video_codec"));
+    if(!yyjson_is_obj(profile)||!codec.s)return fail(e,503,"synthetic cost codec outside qualified typed fields");
+    double duration=1800.0,parsed=0.0;
+    span duration_text=string(last(last(probe,"format"),"duration"));
+    if(duration_text.s){
+        numeric n=band_float(duration_text,&parsed);
+        if(n==HOLD)return fail(e,503,"synthetic cost duration outside qualified numerics");
+        if(n==VALID&&isfinite(parsed)&&parsed>0.0)duration=parsed;
+    }
+    yyjson_val *stream=first_video_stream(probe);
+    double width=1920.0,height=1080.0,fps=30.0;
+    if(stream){
+        if(real(last(stream,"width"),&parsed))width=parsed;
+        if(real(last(stream,"height"),&parsed))height=parsed;
+        span rate=string(last(stream,"avg_frame_rate")),a,b;
+        /* The estimate parses an unrestricted signed ratio without trim.
+         * This deliberately differs from render_info's positive rational parser. */
+        if(rate.s&&split_once(rate,'/',&a,&b)){
+            double numerator=0.0,denominator=0.0;
+            numeric an=band_float(a,&numerator),bn=band_float(b,&denominator);
+            if(an!=NONE&&bn!=NONE){
+                if(an==HOLD||bn==HOLD)return fail(e,503,"synthetic cost frame rate outside qualified numerics");
+                if(isfinite(numerator)&&isfinite(denominator)&&denominator!=0.0){
+                    double f=numerator/denominator;
+                    if(isfinite(f)&&f>0.0)fps=f;
+                }
+            }
+        }
+    }
+    double pixels=width*height;
+    double codec_factor=find_tag(codec,0U,"av1",true)!=codec.n?1.0:0.8;
+    double estimate=duration/2.5;
+    estimate*=cost_clamp(pixels/(1920.0*1080.0),0.25,16.0);
+    estimate*=cost_clamp(fps/30.0,0.5,4.0);
+    estimate*=codec_factor;
+    estimate=cost_clamp(estimate,1.0,86400.0);
+    if(!isfinite(estimate))return fail(e,503,"synthetic cost arithmetic outside qualified numerics");
+    *body=yyjson_mut_real(doc,estimate);
+    return *body?200:fail(e,500,"unable to allocate synthetic render cost");
+}
+static bool json_i64_exact(yyjson_val *v,int64_t *out){
+    number x;
+    if(!read_number(v,&x)||x.decimal)return false;
+    if(x.negative){
+        if(x.magnitude==0U||x.magnitude>UINT64_C(9223372036854775808))return false;
+        *out=x.magnitude==UINT64_C(9223372036854775808)?INT64_MIN:-(int64_t)x.magnitude;
+    }else{
+        if(x.magnitude>(uint64_t)INT64_MAX)return false;
+        *out=(int64_t)x.magnitude;
+    }
+    return true;
+}
+static int render_score_body(yyjson_val *root,yyjson_mut_doc *doc,yyjson_mut_val **body,vr_error *e){
+    int64_t now;
+    double seconds;
+    if(!json_i64_exact(last(root,"now_ms"),&now)||!real(last(root,"seconds"),&seconds)||!isfinite(seconds))
+        return fail(e,503,"synthetic render score outside qualified typed fields");
+    int64_t delta=(int64_t)(cost_clamp(seconds,0.0,1200.0)*1000.0);
+    int64_t score=now>INT64_MAX-delta?INT64_MAX:now+delta;
+    *body=yyjson_mut_int(doc,score);
+    return *body?200:fail(e,500,"unable to allocate synthetic render score");
+}
+
 int vr_render_event_cache(const char *raw,size_t length,char **response,vr_error *error){
     *response=NULL;
     if(length>INPUT_MAX)return fail(error,503,"synthetic event cache input exceeds qualified bounds");
@@ -614,6 +687,14 @@ int vr_render_event_cache(const char *raw,size_t length,char **response,vr_error
     out=yyjson_mut_doc_new(NULL);if(!out){status=fail(error,500,"unable to allocate event cache projection");goto done;}
     span text=string(last(root,"text"));
     if(eq(op,"static")&&text.s){body=yyjson_mut_bool(out,ass_static(text));status=body?200:500;}
+    else if(eq(op,"estimated_cost")){
+        status=estimated_cost_body(last(root,"profile"),last(root,"probe"),out,&body,error);
+        if(status!=200)goto done;
+    }
+    else if(eq(op,"render_score")){
+        status=render_score_body(root,out,&body,error);
+        if(status!=200)goto done;
+    }
     else if(eq(op,"render_info")){
         status=synthetic_info_body(last(root,"probe"),out,&body,error);
         if(status!=200)goto done;
