@@ -2430,7 +2430,7 @@ static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
     int result;
     bool succeeded;
     if (strcmp(handler, "get_ai_usage_pricing") == 0) {
-        succeeded = vr_ai_usage_pricing_json(context->database, &response,
+        succeeded = vr_ai_usage_pricing_get_json(context->database, &response,
                                              &response_length, &error);
     } else if (strcmp(handler, "put_ai_usage_pricing") == 0) {
         succeeded = vr_ai_usage_pricing_update_json(

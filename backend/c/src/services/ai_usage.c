@@ -79,6 +79,38 @@ bool vr_ai_usage_pricing_json(vr_db_pool *database, char **json,
     return query_json(database, query, 0, NULL, json, json_length, error);
 }
 
+/* operations_v1::pricing_get -> pricing_read -> settings::effective:
+ * serde first decodes the whole settings Value, including unused fields.
+ * Qualify that root in the same snapshot as the projection. For emitted
+ * model numbers, accept exact i64/u64 integers and short decimal spellings
+ * (<=15 digits, no exponent); these have an exact integer significand and
+ * denominator <=10^15 before one f64 division. Hold larger opaque numbers
+ * rather than present a different JSON number/type from serde. Neither
+ * accounting, PUT nor the summary queries call this GET-only function. */
+bool vr_ai_usage_pricing_get_json(vr_db_pool *database, char **json,
+                                  size_t *json_length, vr_error *error) {
+    static const char query[] =
+        "WITH raw AS MATERIALIZED (SELECT COALESCE((SELECT value_json "
+        "FROM app_settings WHERE key='ai.usage.pricing'),'{}'::jsonb) AS value),"
+        "candidate AS MATERIALIZED (SELECT value,CASE WHEN jsonb_typeof(value->'models')='object' "
+        "THEN value->'models' ELSE '{}'::jsonb END AS models FROM raw) "
+        "SELECT CASE WHEN octet_length(value::text)>2097152 THEN NULL "
+        "WHEN jsonb_path_exists(value,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') "
+        "OR jsonb_path_exists(value,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN NULL "
+        "WHEN EXISTS (SELECT 1 FROM jsonb_path_query(models,'strict $.** ? (@.type() == \"number\")') AS n(v) "
+        "WHERE NOT (CASE WHEN n.v::text ~ '^-?[0-9]+$' "
+        "THEN n.v::numeric BETWEEN -9223372036854775808::numeric AND 18446744073709551615::numeric "
+        "ELSE n.v::text ~ '^-?[0-9]+[.][0-9]+$' AND length(translate(n.v::text,'-.',''))<=15 END)) "
+        "THEN NULL ELSE jsonb_build_object('models',models)::text END FROM candidate";
+    if (database == NULL || json == NULL || json_length == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid AI pricing GET query");
+        return false;
+    }
+    *json = NULL;
+    *json_length = 0U;
+    return query_json(database, query, 0, NULL, json, json_length, error);
+}
+
 static bool buffer_reserve(ai_json_buffer *buffer, size_t additional,
                            vr_error *error) {
     size_t needed;
