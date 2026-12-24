@@ -97,6 +97,61 @@ def main():
                 replies=[r.result() for r in replies]
             assert all(r==replies[0] and r[0]==200 for r in replies),replies
             assert_transition(before,state(id),replies[0][1],"pending")
+            # SQLx reads the entire post-update request and result JSONB.
+            # Values outside its f64 or depth limits fail even when ignored
+            # by the public DTO. Keep the original unique active constraint.
+            def nested(n):
+                v=0
+                for _ in range(n):v=[v]
+                return v
+            for bad in (10**309,nested(128)):
+                for status,req,result in (("pending",{**REQ,"ignored":bad},None),
+                                          ("processing",{**REQ,"ignored":bad},{}),
+                                          ("completed",REQ,{"state":"succeeded","ignored":bad})):
+                    for engine in ("rust","c"):
+                        id=seed(status,req=req,result=result);before=state(id)
+                        out=request(port,id) if engine=="rust" else driver(id)
+                        assert out==(500,{"detail":"internal server error"}) and state(id)==before,(status,engine,out)
+                        f.sql(f"DELETE FROM operation_inbox WHERE id='{id}'")
+                # A pending/processing invalid OLD result is overwritten
+                # before decode; it must NOT be rejected by the new guard.
+                for status in ("pending","processing"):
+                    rows=[]
+                    for engine in ("rust","c"):
+                        id=seed(status,result={"state":"running","ignored":bad})
+                        before=state(id);out=request(port,id) if engine=="rust" else driver(id)
+                        assert out[0]==200,(status,engine,out)
+                        after=state(id);assert_transition(before,after,out[1],status)
+                        rows.append(normalize(out[1],after,id,status))
+                        f.sql(f"DELETE FROM operation_inbox WHERE id='{id}'")
+                    assert rows[0]==rows[1],status
+            # serde depth boundary: outer object plus 126 vs 127 arrays.
+            for depth,expected in ((126,200),(127,500)):
+                for engine in ("rust","c"):
+                    id=seed("pending",req={**REQ,"ignored":nested(depth)})
+                    before=state(id);out=request(port,id) if engine=="rust" else driver(id)
+                    assert out[0]==expected,(depth,engine,out)
+                    if expected==200:assert_transition(before,state(id),out[1],"pending")
+                    else:assert state(id)==before
+                    f.sql(f"DELETE FROM operation_inbox WHERE id='{id}'")
+            # Qualified integer extrema are exact; unsafe but potentially
+            # valid floats/large finite integers hold 503 before commit.
+            for raw in ({"x":1.5},{"x":2**64},{"x":-(2**63)-1}):
+                id=seed("pending",req={**REQ,"ignored":raw});before=state(id)
+                assert driver(id)[0]==503 and state(id)==before
+                f.sql(f"DELETE FROM operation_inbox WHERE id='{id}'")
+            id=seed("pending",req={**REQ,"ignored":[2**64-1,-(2**63)]})
+            before=state(id);out=driver(id);assert out[0]==200
+            assert_transition(before,state(id),out[1],"pending")
+            # Size bound is checked in SQL before pulling full text. Snapshot
+            # by row hash to avoid copying oversized private fields into test logs.
+            for col,status in (("request_json","pending"),("result_json","completed")):
+                id=seed(status)
+                f.sql(f"UPDATE operation_inbox SET {col}=jsonb_build_object('ignored',repeat('x',4194305)) WHERE id='{id}'")
+                snap=lambda:f.sql(f"SELECT md5(to_jsonb(o)::text) FROM operation_inbox o WHERE id='{id}'")
+                before=snap();assert driver(id)[0]==503 and snap()==before
+                f.sql(f"DELETE FROM operation_inbox WHERE id='{id}'")
+            print("PASS full post-update JSONB invalid numeric/depth rollbacks, old invalid overwritten, depth 127/128, integer and size/float bounds",flush=True)
             # Both statement and commit failures must leave the complete prior row intact.
             f.sql("CREATE FUNCTION fixture_cancel_fail() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'fixture cancellation rollback'; END;$$")
             for deferred in (False,True):

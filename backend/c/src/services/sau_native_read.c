@@ -2,6 +2,7 @@
 #include "videoroll/sau_native_read.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 /* Same chrono UTC fractional precision at PostgreSQL timestamp resolution:
  * 0/3/6 digits, Z suffix. SQL null remains JSON null. */
@@ -70,6 +71,78 @@ done:
     return status;
 }
 
+/* SQLx decodes the complete request and result into serde_json::Value,
+ * even when the DTO ignores some fields. JSONB already validates JSON
+ * syntax/UTF-8 and canonicalizes numeric lexemes. Scan whole text, not
+ * just selected fields, with the original 127-container depth limit.
+ *
+ * Known out-of-f64-range numeric magnitudes (>=1e309 or >=2e308)
+ * are invalid for serde_json. Other non-exact integer representations
+ * are deliberately held rather than falsely qualifying decimal rounding
+ * or large integer/f64 reserialization. A later known-invalid token
+ * dominates a conservative hold. No allocation or recursion here. */
+static unsigned int session_value_guard(const char *s,size_t n){
+    unsigned int depth=0,status=200U;
+    bool quote=false,escape=false;
+    for(size_t i=0;i<n;i++){
+        unsigned char ch=(unsigned char)s[i];
+        if(quote){
+            if(escape)escape=false;
+            else if(ch=='\\')escape=true;
+            else if(ch=='"')quote=false;
+            continue;
+        }
+        if(ch=='"'){quote=true;continue;}
+        if(ch=='{'||ch=='['){if(++depth>127U)return 500U;continue;}
+        if(ch=='}'||ch==']'){if(!depth)return 500U;--depth;continue;}
+        if(ch!='-'&&(ch<'0'||ch>'9'))continue;
+        bool neg=ch=='-';
+        size_t first=i+(neg?1U:0U),j=first;
+        uint64_t accum=0,limit=neg?UINT64_C(9223372036854775808):UINT64_MAX;
+        bool exact=true;
+        for(;j<n&&s[j]>='0'&&s[j]<='9';j++){
+            unsigned int d=(unsigned int)(s[j]-'0');
+            if(accum>(limit-d)/10U)exact=false;
+            if(exact)accum=accum*10U+d;
+        }
+        size_t digits=j-first;
+        if(!digits)return 500U;
+        /* PostgreSQL JSONB output is ordinary decimal, not exponent form. */
+        if(digits>309U||(digits==309U&&s[first]>='2'))return 500U;
+        if(neg&&digits==1U&&s[first]=='0')exact=false;
+        if(j<n&&s[j]=='.'){
+            exact=false;
+            do{j++;}while(j<n&&s[j]>='0'&&s[j]<='9');
+        }
+        if(j<n&&(s[j]=='e'||s[j]=='E')){
+            /* Not produced by JSONB; never claim parity for it. */
+            exact=false;j++;if(j<n&&(s[j]=='+'||s[j]=='-'))j++;
+            while(j<n&&s[j]>='0'&&s[j]<='9')j++;
+        }
+        if(!exact)status=503U;
+        i=j-1U;
+    }
+    return quote||depth?500U:status;
+}
+static unsigned int session_full_guard(vr_db_result *r){
+    unsigned int status=200U;
+    for(size_t col=0;col<2U;col++){
+        size_t n=0;
+        const char *s=vr_db_result_value(r,0,col,&n);
+        if(!s){
+            /* Request is nonnull. Result may be truly SQL NULL; a
+             * separate indicator distinguishes it from an oversized row. */
+            size_t k=0;const char *flag=vr_db_result_value(r,0,col+2U,&k);
+            if(col==1U&&flag&&k==1U&&flag[0]=='t')continue;
+            status=503U;continue;
+        }
+        unsigned int v=session_value_guard(s,n);
+        if(v==500U)return v;
+        if(v!=200U)status=v;
+    }
+    return status;
+}
+
 /* Rust login::cancel, typed transaction only. The raw HTTP mutation ingress
  * is not qualified: do not dispatch this function from any HTTP route. */
 unsigned int vr_sau_native_session_cancel(vr_db_pool *db,const char *id,const atomic_bool *cancelled,char **body){
@@ -104,9 +177,31 @@ unsigned int vr_sau_native_session_cancel(vr_db_pool *db,const char *id,const at
            !vr_db_result_affected_rows(r,&rows)||rows!=1UL)goto done;
         vr_db_result_free(r);r=NULL;
     }
+    /* Validate the post-update values (never the overwritten old result).
+     * Fetch no more than 4 MiB per field, and distinguish true SQL NULL. */
+    static const char full_values[]=
+        "SELECT CASE WHEN octet_length(request_json::text)<=4194304 THEN request_json::text END,"
+        "CASE WHEN octet_length(result_json::text)<=4194304 THEN result_json::text END,"
+        "request_json IS NULL,result_json IS NULL FROM operation_inbox "
+        "WHERE id=$1::uuid AND runtime_engine='rust-sau-login'";
+    if(!vr_db_transaction_query(tx,full_values,1,params,&r,&error)||vr_db_result_rows(r)!=1U)goto done;
+    unsigned int guarded=session_full_guard(r);
+    vr_db_result_free(r);r=NULL;
+    if(guarded!=200U){
+        if(guarded==503U){
+            *body=strdup("{\"detail\":\"service unavailable: login session JSONB exceeds qualified conversion bounds\"}");
+            if(*body)status=503U;
+        }
+        goto done;
+    }
     if(!vr_db_transaction_query(tx,session_query,1,params,&r,&error)||vr_db_result_rows(r)!=1U)goto done;
     value=vr_db_result_value(r,0,0,&length);
-    if(!value||length>4U*1024U*1024U||(cancelled&&atomic_load(cancelled)))goto done;
+    if(!value||(cancelled&&atomic_load(cancelled)))goto done;
+    if(length>4U*1024U*1024U){
+        *body=strdup("{\"detail\":\"service unavailable: login session DTO exceeds qualified size bound\"}");
+        if(*body)status=503U;
+        goto done;
+    }
     *body=strdup(value);
     if(!*body)goto done;
     /* Commit consumes transaction, on either result. Never return failed

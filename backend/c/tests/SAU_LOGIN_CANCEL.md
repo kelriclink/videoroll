@@ -13,7 +13,19 @@ completed with canceled DTO and both timestamps (leaves other fields
 untouched), processing → canceling result and updated_at only, terminal or
 other statuses unchanged. Read the same public DTO projection as the
 standalone GET under the same transaction; return only after commit, with
-rollback on errors. Foreign-engine and absent UUID return exact 404. The core
+rollback on errors. Foreign-engine and absent UUID return exact 404.
+The original SQLx DTO materializes the whole request and result JSONB, even
+ignored private fields, so the transaction validates both complete post-update
+values before projection/commit. Old result values overwritten by a pending
+or processing cancel are deliberately not validated. PostgreSQL emits JSONB
+numeric text in decimal; the allocation-free scanner reproduces the
+127-container depth limit and holds known impossible f64 magnitudes (at least
+1e309 or 2e308) as 500 with rollback. Other finite but not exactly qualified
+i64/u64 numbers (real/exponent/large integer) and >4 MiB whole fields/DTO are
+conservative 503 holds with no durable writes. Null result is valid, distinct
+from an oversized value. Whole fields are bounded in SQL before fetching.
+This guard is only applied to cancellation; it does not claim full numeric
+or arbitrary JSONB equivalence for the prior read route. The core
 accepts already-validated UUID input and has no login-enable gate (the Rust
 cancel also allows inactive login configuration). It does not launch, stop,
 signal or otherwise manipulate a login/browser process, credentials, worker
@@ -41,7 +53,12 @@ Actual differential exit0: seven full-row states including terminal null and
 non-string result state; 4 absent/wrong-engine cases; Rust missing/bad HMAC
 refusal; 6 concurrent cross-language pending cancels converge to one exact
 terminal DTO/timestamp; 8 statement/deferred update failure tests prove no
-row changes; bad URI, PG override and wrong-marker guards. Exact POST/DELETE
+row changes; bad URI, PG override and wrong-marker guards. Independent
+review correction adds actual full-row Rust/C comparisons for ignored request
+numeric overflow and deep nesting, invalid terminal result, rollback with
+old result overwritten success, 127/128 depth boundary, exact integer extrema,
+and conservative 503 finite numeric and oversized JSONB no-write holds.
+Exact POST/DELETE
 HTTP parity is not claimed because C typed fixture has no HTTP inlet.
 
 Reproduce after building the already-defined Rust example and explicit C
