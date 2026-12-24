@@ -154,6 +154,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_embedding_runtime.c
         src/services/subtitle_embedding_test.c
         src/services/subtitle_model_download_test.c
+        src/services/subtitle_model_delete.c
         src/services/subtitle_embedding_vector.c
         src/services/subtitle_embedding_literal.c
         src/services/subtitle_embedding_models.c

@@ -40,6 +40,7 @@
 #include "videoroll/subtitle_asr_test.h"
 #include "videoroll/subtitle_embedding_test.h"
 #include "videoroll/subtitle_model_download_test.h"
+#include "videoroll/subtitle_model_delete.h"
 #include "videoroll/subtitle_model_proxy_test.h"
 #include "videoroll/subtitle_knowledge_rebuild_preflight.h"
 #include "videoroll/subtitle_auto_profile.h"
@@ -4813,6 +4814,19 @@ static int embedding_models_list_handler(struct lws *wsi,vr_http_session *sessio
     return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS_LIST);
 }
 
+static bool subtitle_model_delete_route(const vr_route_contract *route){
+    return !strcmp(route->service,"subtitle_service")&&!strcmp(route->method,"DELETE")&&
+        (!strcmp(route->handler,"delete_whisper_model")||!strcmp(route->handler,"delete_embedding_model"));
+}
+static int subtitle_model_delete_handler(struct lws *wsi,vr_http_session *session,const char *path,const char *handler){
+    bool embedding=!strcmp(handler,"delete_embedding_model");
+    const char *prefix=embedding?"/subtitle/embedding/models/":"/subtitle/models/";
+    size_t n=strlen(prefix);
+    const char *name=path&&!strncmp(path,prefix,n)?path+n:NULL;
+    const char *body=NULL;
+    unsigned int status=vr_subtitle_model_delete_preflight(embedding,name,name?strlen(name):0U,&body);
+    return queue_response(wsi,session,status,body?body:"{\"detail\":\"internal server error\"}");
+}
 static bool subtitle_model_download_test_route(const vr_route_contract *route){
     return !strcmp(route->service,"subtitle_service")&&!strcmp(route->method,"POST")&&!strcmp(route->handler,"download_whisper_model");
 }
@@ -5586,6 +5600,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_asr_test_route(route)) return subtitle_asr_test_handler(wsi,session,context,route->handler);
         if (subtitle_embedding_test_route(route)) return subtitle_embedding_test_handler(wsi,session,context);
         if (subtitle_model_download_test_route(route)) return subtitle_model_download_test_handler(wsi,session,context);
+        if (subtitle_model_delete_route(route)) return subtitle_model_delete_handler(wsi,session,path,route->handler);
         if (subtitle_model_proxy_test_route(route)) return subtitle_model_proxy_test_handler(wsi,session,context);
         if (subtitle_knowledge_rebuild_route(route)) return subtitle_knowledge_rebuild_handler(wsi,session,context);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
@@ -6195,6 +6210,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (subtitle_asr_test_route(route)) return subtitle_asr_test_handler(wsi,session,context,route->handler);
     if (subtitle_embedding_test_route(route)) return subtitle_embedding_test_handler(wsi,session,context);
     if (subtitle_model_download_test_route(route)) return subtitle_model_download_test_handler(wsi,session,context);
+    if (subtitle_model_delete_route(route)) return subtitle_model_delete_handler(wsi,session,path,route->handler);
     if (subtitle_model_proxy_test_route(route)) return subtitle_model_proxy_test_handler(wsi,session,context);
     if (subtitle_knowledge_rebuild_route(route)) return subtitle_knowledge_rebuild_handler(wsi,session,context);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
