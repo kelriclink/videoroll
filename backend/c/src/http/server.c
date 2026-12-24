@@ -39,6 +39,7 @@
 #include "videoroll/translate_test.h"
 #include "videoroll/subtitle_asr_test.h"
 #include "videoroll/subtitle_embedding_test.h"
+#include "videoroll/subtitle_model_download_test.h"
 #include "videoroll/subtitle_model_proxy_test.h"
 #include "videoroll/subtitle_auto_profile.h"
 #include "videoroll/subtitle_asr_settings.h"
@@ -108,7 +109,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -226,7 +227,10 @@ static void *workdir_job_run(void *argument) {
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
         : job->dubbing_status ? &context->dubbing_status_inflight
         : job->discovery ? &context->discovery_inflight : &context->workdir_inflight;
-    if(job->kind==VR_FS_EMBEDDING_TEST){
+    if(job->kind==VR_FS_MODEL_DOWNLOAD_TEST){
+        job->status=(unsigned int)vr_subtitle_model_download_preflight(job->request_body,job->request_length,
+            &job->cancelled,&job->body,&job->plain_error);
+    } else if(job->kind==VR_FS_EMBEDDING_TEST){
         job->status=(unsigned int)vr_subtitle_embedding_test_preflight(job->request_body,job->request_length,
             &job->cancelled,&job->body,&job->plain_error);
     } else if(job->kind==VR_FS_MODEL_PROXY_TEST){
@@ -4740,7 +4744,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST) {
         job->request_body=session->request_body;job->request_length=session->request_body_length;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)memcpy(job->dictionary_boundary,session->dictionary_boundary,sizeof(job->dictionary_boundary));
     }
@@ -4756,7 +4760,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         /* Context PUT/dictionary import/embedding list/knowledge/promote/knowledge import body still belongs to session when no worker
          * starts; dictionary reservation is also still session-owned. Manual
          * dubbing/publish/P2 own a copy instead, which the job must release. */
-        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST) {
+        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST) {
             job->request_body=NULL;job->request_length=0U;
         }
         workdir_job_unref(job);workdir_job_unref(job); /* no thread was started */
@@ -4765,7 +4769,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
             queue_response(wsi,session,500U,body);
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST) {
         session->request_body=NULL;session->request_body_length=0U;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)session->dictionary_busy_owner=NULL;
     }
@@ -4803,6 +4807,14 @@ static int embedding_models_list_handler(struct lws *wsi,vr_http_session *sessio
     return start_workdir_job(wsi,session,context,VR_FS_EMBEDDING_MODELS_LIST);
 }
 
+static bool subtitle_model_download_test_route(const vr_route_contract *route){
+    return !strcmp(route->service,"subtitle_service")&&!strcmp(route->method,"POST")&&!strcmp(route->handler,"download_whisper_model");
+}
+static int subtitle_model_download_test_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context){
+    if(!worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
+    return start_workdir_job(wsi,session,context,VR_FS_MODEL_DOWNLOAD_TEST);
+}
 static bool subtitle_embedding_test_route(const vr_route_contract *route){
     return !strcmp(route->service,"subtitle_service")&&!strcmp(route->method,"POST")&&!strcmp(route->handler,"test_embedding");
 }
@@ -5513,6 +5525,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_asr_test_route(route)) return subtitle_asr_test_handler(wsi,session,context,route->handler);
         if (subtitle_embedding_test_route(route)) return subtitle_embedding_test_handler(wsi,session,context);
+        if (subtitle_model_download_test_route(route)) return subtitle_model_download_test_handler(wsi,session,context);
         if (subtitle_model_proxy_test_route(route)) return subtitle_model_proxy_test_handler(wsi,session,context);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
         if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);
@@ -6120,6 +6133,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_asr_test_route(route)) return subtitle_asr_test_handler(wsi,session,context,route->handler);
     if (subtitle_embedding_test_route(route)) return subtitle_embedding_test_handler(wsi,session,context);
+    if (subtitle_model_download_test_route(route)) return subtitle_model_download_test_handler(wsi,session,context);
     if (subtitle_model_proxy_test_route(route)) return subtitle_model_proxy_test_handler(wsi,session,context);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
     if (subtitle_translate_settings_route(route)) return subtitle_translate_settings_handler(wsi,session,context);

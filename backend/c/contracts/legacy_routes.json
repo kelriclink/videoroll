@@ -2471,7 +2471,7 @@
       "handler": "download_whisper_model",
       "operation_id": null,
       "response_model": "WhisperModelInfo",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
