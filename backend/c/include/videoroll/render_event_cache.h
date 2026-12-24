@@ -3,7 +3,8 @@
 #include <stddef.h>
 #include "videoroll/error.h"
 /* Dormant synthetic ASS static detection / event-cache plan. JSON op
- * static, plan, rate or timestamp. No actual ASS files/renderer/FFmpeg,
+ * static, plan, rate, timestamp or band (synthetic resized script and height).
+ * No actual ASS files/renderer/FFmpeg,
  * GPU/media/worker/storage or routes. Success yields owned JSON. */
 int vr_render_event_cache(const char *raw,size_t length,char **response,vr_error *error);
 #endif

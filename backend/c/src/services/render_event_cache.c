@@ -277,6 +277,191 @@ done:
     if(status==500)return fail(e,500,"unable to allocate event cache plan");
     return 200;
 }
+
+/* Dormant pure projection of render_optimization.rs::prepare_overlay_band.
+ * Borrowed spans refer only to the supplied synthetic JSON text; no file or
+ * renderer is accessed. Explicit resource holds bound style/line work. */
+#define MAX_BAND_STYLES 512U
+#define MAX_BAND_LOGICAL_LINES 50000U
+typedef struct {span name;double font,outline;uint32_t margin;} band_style;
+static bool same_span(span a,span b){return a.n==b.n&&!memcmp(a.s,b.s,a.n);}
+static bool ascii_eq(span s,const char *word){
+    size_t n=strlen(word);
+    return s.n==n&&find_tag(s,0U,word,true)==0U;
+}
+static bool split_once(span s,char delimiter,span *left,span *right){
+    size_t i=0U;while(i<s.n&&s.s[i]!=delimiter)++i;
+    if(i==s.n)return false;
+    *left=(span){s.s,i};*right=(span){s.s+i+1U,s.n-i-1U};return true;
+}
+/* First n-1 fields separated, last field may contain remaining commas. */
+static bool split_fields(span s,span *fields,size_t n){
+    for(size_t i=0U;i+1U<n;++i){
+        span tail;
+        if(!split_once(s,',',&fields[i],&tail))return false;
+        s=tail;
+    }
+    fields[n-1U]=s;return true;
+}
+static bool band_u32(span s,uint32_t *out){
+    uint64_t u;
+    if(!unsigned_decimal(s,&u)||u>UINT32_MAX)return false;
+    *out=(uint32_t)u;return true;
+}
+static bool band_json_u32(yyjson_val *v,uint32_t *out){
+    number x;
+    if(!read_number(v,&x)||x.negative||x.decimal||x.magnitude>UINT32_MAX)return false;
+    *out=(uint32_t)x.magnitude;return true;
+}
+static numeric band_float(span s,double *out){
+    /* The original Rust style tuple parses NaN/Inf before checking finite.
+     * A malformed other field means the whole style is skipped instead. */
+    bool negative=s.n&&s.s[0]=='-';
+    span base=s;
+    if(s.n&&(s.s[0]=='+'||s.s[0]=='-'))base=(span){s.s+1U,s.n-1U};
+    if(ascii_eq(base,"nan")){*out=NAN;return VALID;}
+    if(ascii_eq(base,"inf")||ascii_eq(base,"infinity")){
+        *out=negative?-INFINITY:INFINITY;return VALID;
+    }
+    return decimal(s,out);
+}
+static size_t lookup_band_style(const band_style *styles,size_t count,span name){
+    for(size_t i=0U;i<count;++i)if(same_span(styles[i].name,name))return i;
+    return count;
+}
+static uint32_t saturate_band_u32(double value){
+    if(!(value>0.0))return 0U;
+    if(value>=(double)UINT32_MAX)return UINT32_MAX;
+    return (uint32_t)value;
+}
+static uint32_t band_max(uint32_t a,uint32_t b){return a>b?a:b;}
+static uint32_t band_min(uint32_t a,uint32_t b){return a<b?a:b;}
+static int prepare_band(span text,uint32_t width,uint32_t height,
+                        yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *e){
+    band_style *styles=NULL;char *script=NULL;
+    int status=200;
+    *body=NULL;
+    if(!width||!height)goto none;
+    static const char *const functions[]={"\\pos","\\move","\\org","\\clip","\\iclip"};
+    for(size_t i=0U;i<sizeof(functions)/sizeof(functions[0]);++i)
+        if(function_tag(text,functions[i]))goto none;
+    for(unsigned int i=1U;i<=9U;++i){
+        char an[]="\\an0",p[]="\\p0";
+        an[3]=(char)('0'+i);p[2]=(char)('0'+i);
+        if(find_tag(text,0U,an,true)!=text.n||find_tag(text,0U,p,true)!=text.n)goto none;
+    }
+    span line,key,value;size_t pos=0U;bool got_x=false,match_y=false;
+    uint32_t res_x=0U;
+    while(next_line(text,&pos,&line)){
+        if(!split_once(line,':',&key,&value))continue;
+        key=trim(key,true,true);value=trim(value,true,true);
+        uint32_t resolution;
+        if(!got_x&&ascii_eq(key,"playresx")&&band_u32(value,&resolution)){
+            res_x=resolution;got_x=true;
+        }
+        if(ascii_eq(key,"playresy")&&band_u32(value,&resolution)&&resolution==height)match_y=true;
+    }
+    if(!got_x||res_x!=width||!match_y)goto none;
+    styles=calloc(MAX_BAND_STYLES,sizeof(*styles));
+    if(!styles){status=500;goto done;}
+    size_t count=0U;
+    pos=0U;
+    while(next_line(text,&pos,&line)){
+        if(!prefix(line,"Style: "))continue;
+        span fields[23];
+        if(!split_fields((span){line.s+7U,line.n-7U},fields,23U))continue;
+        span name=trim(fields[0],true,true);
+        double font=0.0,outline=0.0;
+        uint32_t alignment=0U,margin=0U;
+        numeric f=band_float(trim(fields[2],true,true),&font);
+        numeric o=band_float(trim(fields[16],true,true),&outline);
+        if(f==NONE||o==NONE||!band_u32(trim(fields[18],true,true),&alignment)||
+           !band_u32(trim(fields[21],true,true),&margin))continue;
+        if(f==HOLD||o==HOLD){status=503;goto done;}
+        if(!isfinite(font)||!isfinite(outline)||alignment<1U||alignment>3U)goto none;
+        size_t index=lookup_band_style(styles,count,name);
+        if(index==count){if(count>=MAX_BAND_STYLES){status=503;goto done;}++count;}
+        styles[index]=(band_style){name,font>1.0?font:1.0,outline>0.0?outline:0.0,margin};
+    }
+    size_t default_style=lookup_band_style(styles,count,(span){"Default",7U});
+    if(default_style==count)goto none;
+    double required=0.0;
+    size_t logical_count=0U;
+    pos=0U;
+    while(next_line(text,&pos,&line)){
+        if(!prefix(line,"Dialogue:"))continue;
+        span f[10];
+        if(!split_fields(line,f,10U))continue;
+        size_t current=lookup_band_style(styles,count,trim(f[3],true,true));
+        if(current==count)current=default_style;
+        uint32_t event_margin;
+        if(!band_u32(trim(f[7],true,true),&event_margin))goto none;
+        uint32_t margin=band_max(styles[current].margin,event_margin);
+        double sum=0.0;
+        span tail=f[9];
+        for(;;){
+            if(++logical_count>MAX_BAND_LOGICAL_LINES){status=503;goto done;}
+            size_t end=find_tag(tail,0U,"\\N",false);
+            span logical={tail.s,end},requested={NULL,0U};
+            size_t from=0U;
+            while(from<logical.n){
+                size_t reset=find_tag(logical,from,"{\\r",false);
+                if(reset==logical.n)break;
+                size_t start=reset+3U;
+                size_t close=find_tag(logical,start,"}",false);
+                if(close==logical.n)break;
+                span name={logical.s+start,close-start};
+                name.n=find_tag(name,0U,"\\",false);
+                name=trim(name,true,true);
+                if(name.n)requested=name; /* Last nonempty even if unknown. */
+                from=close+1U;
+            }
+            if(requested.s){
+                size_t index=lookup_band_style(styles,count,requested);
+                if(index!=count)current=index;
+            }
+            const band_style *style=&styles[current];
+            margin=band_max(margin,style->margin);
+            sum+=style->font*1.22+style->outline*2.0;
+            if(end==tail.n)break;
+            tail=(span){tail.s+end+2U,tail.n-end-2U};
+        }
+        double extent=sum+(double)margin+32.0;
+        if(extent>required)required=extent;
+    }
+    uint32_t min_band=band_max(96U,band_min(saturate_band_u32(round((double)height*0.12)),192U));
+    uint32_t band=band_min(height,band_max(min_band,saturate_band_u32(required+1.0)));
+    if(band%2U&&band<height)++band;
+    if((double)band>=(double)height*0.85)goto none;
+    /* Replacing one key costs at most 20 bytes, plus final LF. */
+    script=malloc(text.n+64U);if(!script){status=500;goto done;}
+    size_t used=0U;bool replaced=false;
+    pos=0U;
+    while(next_line(text,&pos,&line)){
+        if(!replaced&&split_once(line,':',&key,&value)&&ascii_eq(trim(key,true,true),"playresy")){
+            int n=snprintf(script+used,text.n+64U-used,"PlayResY: %" PRIu32,band);
+            if(n<0||(size_t)n>=text.n+64U-used){status=500;goto done;}
+            used+=(size_t)n;replaced=true;
+        }else{
+            if(line.n>=text.n+64U-used){status=500;goto done;}
+            memcpy(script+used,line.s,line.n);used+=line.n;
+        }
+        script[used++]='\n';
+    }
+    *body=yyjson_mut_obj(d);
+    if(!*body||!yyjson_mut_obj_add_uint(d,*body,"height",band)||
+       !yyjson_mut_obj_add_val(d,*body,"script",yyjson_mut_strncpy(d,script,used)))status=500;
+    goto done;
+none:
+    *body=yyjson_mut_null(d);
+    if(!*body)status=500;
+done:
+    free(script);free(styles);
+    if(status==503)return fail(e,503,"synthetic band styles, numerics or logical rows outside qualified bounds");
+    if(status==500)return fail(e,500,"unable to allocate synthetic overlay band projection");
+    return status;
+}
+
 int vr_render_event_cache(const char *raw,size_t length,char **response,vr_error *error){
     *response=NULL;
     if(length>INPUT_MAX)return fail(error,503,"synthetic event cache input exceeds qualified bounds");
@@ -288,6 +473,14 @@ int vr_render_event_cache(const char *raw,size_t length,char **response,vr_error
     out=yyjson_mut_doc_new(NULL);if(!out){status=fail(error,500,"unable to allocate event cache projection");goto done;}
     span text=string(last(root,"text"));
     if(eq(op,"static")&&text.s){body=yyjson_mut_bool(out,ass_static(text));status=body?200:500;}
+    else if(eq(op,"band")&&text.s){
+        uint32_t width,height;
+        if(!band_json_u32(last(root,"width"),&width)||!band_json_u32(last(root,"height"),&height)){
+            status=fail(error,503,"synthetic band dimensions outside qualified bounds");goto done;
+        }
+        status=prepare_band(text,width,height,out,&body,error);
+        if(status!=200)goto done;
+    }
     else if(eq(op,"plan")&&text.s){
         span rate=string(last(root,"rate"));double duration;
         if(!rate.s||!real(last(root,"duration"),&duration)){status=fail(error,503,"synthetic plan inputs outside qualified bounds");goto done;}
