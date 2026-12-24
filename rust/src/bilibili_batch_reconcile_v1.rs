@@ -413,3 +413,63 @@ mod tests {
         assert!(keys(&json!([{"platform":"bilibili","key":"douyin:default"}])).is_err());
     }
 }
+
+// Test-only entry point invoking the actual private transaction function.
+// No API route or production call site is added.
+#[cfg(test)]
+mod parent_settle_fixture {
+    use super::*;
+    use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
+    use std::{env, fs, os::unix::fs::{FileTypeExt, MetadataExt}, path::Path};
+
+    #[tokio::test]
+    #[ignore = "only private synthetic PG in an isolated network namespace"]
+    async fn actual_parent_settle() {
+        let val = |k| env::var(k).expect("fixture environment required");
+        let root = val("VR_B65_ROOT");
+        let tail = root.strip_prefix("/tmp/vr-b65-parent-").expect("private root");
+        assert!(tail.len()==8 && tail.bytes().all(|v|v.is_ascii_alphanumeric()||v==b'_'));
+        let marker=val("VR_B65_MARKER");
+        let password=val("VR_B65_PASSWORD");
+        for x in [&marker,&password] {
+            assert!(x.len()==32 && x.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)));
+        }
+        assert!(env::vars().all(|(k,_)|!k.starts_with("PG")));
+        let own_namespace=fs::read_link("/proc/self/ns/net").unwrap();
+        assert_ne!(own_namespace.to_string_lossy(),val("VR_B65_PARENT_NETNS"));
+        assert_ne!(own_namespace,fs::read_link("/proc/1/ns/net").unwrap());
+        let net=fs::read_to_string("/proc/net/dev").unwrap();
+        let names=net.lines().skip(2).filter_map(|l|l.split_once(':').map(|(n,_)|n.trim())).collect::<Vec<_>>();
+        assert_eq!(names,vec!["lo"]);
+        let p=Path::new(&root);
+        let root_meta=fs::symlink_metadata(p).unwrap();
+        assert!(root_meta.is_dir()&&root_meta.uid()==unsafe { libc::geteuid() }&&root_meta.mode()&0o7777==0o700);
+        let sock=p.join("pg");
+        assert!(fs::symlink_metadata(&sock).unwrap().is_dir());
+        assert!(fs::symlink_metadata(sock.join(".s.PGSQL.5432")).unwrap().file_type().is_socket());
+        let task=Uuid::parse_str(&val("VR_B65_TASK")).unwrap();
+        let batch=Uuid::parse_str(&val("VR_B65_BATCH")).unwrap();
+        let target=match val("VR_B65_TARGET").as_str(){
+            "active"=>State::Active,"succeeded"=>State::Succeeded,
+            "partial_failed"=>State::PartialFailed,"failed"=>State::Failed,_=>panic!("fixture target")
+        };
+        let raw=val("VR_B65_REQUEST");assert!(raw.len()<=4096);
+        let request:Value=serde_json::from_str(&raw).unwrap();
+        let opts=PgConnectOptions::new_without_pgpass().socket(sock).port(5432)
+            .database("postgres").username("postgres").password(&password);
+        let mut db=PgConnection::connect_with(&opts).await.expect("private fixture connection");
+        let mut tx=db.begin().await.unwrap();
+        let owned:i64=sqlx::query_scalar("SELECT count(*) FROM vr_b65_parent_fixture WHERE marker=$1")
+            .bind(&marker).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(owned,1);
+        sqlx::query("SET LOCAL statement_timeout='5000ms'").execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT t.id FROM tasks t JOIN publish_batches b ON b.task_id=t.id WHERE t.id=$1 AND b.id=$2 FOR UPDATE OF t,b")
+            .bind(task).bind(batch).fetch_one(&mut *tx).await.unwrap();
+        match settle_auto_parent(&mut tx,task,batch,&request,target).await {
+            Ok(())=>{tx.commit().await.unwrap();println!("B65_PARENT OK");}
+            Err(AppError::Conflict(text))=>{tx.rollback().await.unwrap();println!("B65_PARENT CONFLICT:{text}");}
+            Err(AppError::Database(_))=>{tx.rollback().await.unwrap();println!("B65_PARENT DB_ERROR");}
+            Err(_)=>panic!("unexpected private reducer error"),
+        }
+    }
+}
