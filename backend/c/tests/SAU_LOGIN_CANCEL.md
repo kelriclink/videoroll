@@ -24,6 +24,15 @@ numeric text in decimal; the allocation-free scanner reproduces the
 i64/u64 numbers (real/exponent/large integer) and >4 MiB whole fields/DTO are
 conservative 503 holds with no durable writes. Null result is valid, distinct
 from an oversized value. Whole fields are bounded in SQL before fetching.
+Additionally, SQLx decodes final created_at and optional completed_at into
+Chrono UTC DateTime. Nonfinite PostgreSQL timestamps and years above Chrono's
+maximum 262142 are known invalid and return safe C 500 with rollback;
+the original SQLx/Chrono path may instead panic and disconnect. Wire equality
+is not claimed in that case. Outside UTC
+years 1..9999 the conversion is conservatively held at 503 rather than
+assuming to_char reproduces extended-year RFC3339. An old invalid completion
+timestamp overwritten by pending cancellation is not checked. The timestamp
+guard is also post-update under the same row lock.
 This guard is only applied to cancellation; it does not claim full numeric
 or arbitrary JSONB equivalence for the prior read route. The core
 accepts already-validated UUID input and has no login-enable gate (the Rust
@@ -58,6 +67,11 @@ review correction adds actual full-row Rust/C comparisons for ignored request
 numeric overflow and deep nesting, invalid terminal result, rollback with
 old result overwritten success, 127/128 depth boundary, exact integer extrema,
 and conservative 503 finite numeric and oversized JSONB no-write holds.
+Additional timestamp comparison: infinity/-infinity/year294000 request row
+created_at or post-update completed_at → C500 rollback vs Rust500 or
+panic/disconnect with exact unchanged row + healthy router; old invalid
+completion overwritten by pending → success; years 1/9999 exact DTO;
+Chrono-valid year10000/1BC held by C at 503 with no mutation.
 Exact POST/DELETE
 HTTP parity is not claimed because C typed fixture has no HTTP inlet.
 

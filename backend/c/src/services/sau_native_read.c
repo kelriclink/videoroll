@@ -182,14 +182,30 @@ unsigned int vr_sau_native_session_cancel(vr_db_pool *db,const char *id,const at
     static const char full_values[]=
         "SELECT CASE WHEN octet_length(request_json::text)<=4194304 THEN request_json::text END,"
         "CASE WHEN octet_length(result_json::text)<=4194304 THEN result_json::text END,"
-        "request_json IS NULL,result_json IS NULL FROM operation_inbox "
+        "request_json IS NULL,result_json IS NULL,"
+        /* PostgreSQL infinity and years > Chrono MAX_UTC's 262142 are
+         * known SQLx decode failures. Other non-four-digit UTC years
+         * are deliberately held, rather than claiming RFC3339 parity. */
+        "CASE WHEN created_at IS NULL OR NOT isfinite(created_at) THEN 500 "
+        "WHEN extract(year FROM created_at AT TIME ZONE 'UTC')>262142 THEN 500 "
+        "WHEN extract(year FROM created_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 503 ELSE 200 END,"
+        "CASE WHEN completed_at IS NULL THEN 200 WHEN NOT isfinite(completed_at) THEN 500 "
+        "WHEN extract(year FROM completed_at AT TIME ZONE 'UTC')>262142 THEN 500 "
+        "WHEN extract(year FROM completed_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 503 ELSE 200 END "
+        "FROM operation_inbox "
         "WHERE id=$1::uuid AND runtime_engine='rust-sau-login'";
     if(!vr_db_transaction_query(tx,full_values,1,params,&r,&error)||vr_db_result_rows(r)!=1U)goto done;
     unsigned int guarded=session_full_guard(r);
+    for(size_t col=4U;col<6U;col++){
+        size_t n=0;
+        const char *flag=vr_db_result_value(r,0,col,&n);
+        if(!flag||n!=3U||!memcmp(flag,"500",3))guarded=500U;
+        else if(guarded!=500U&&memcmp(flag,"200",3))guarded=503U;
+    }
     vr_db_result_free(r);r=NULL;
     if(guarded!=200U){
         if(guarded==503U){
-            *body=strdup("{\"detail\":\"service unavailable: login session JSONB exceeds qualified conversion bounds\"}");
+            *body=strdup("{\"detail\":\"service unavailable: login session JSONB or timestamp exceeds qualified conversion bounds\"}");
             if(*body)status=503U;
         }
         goto done;

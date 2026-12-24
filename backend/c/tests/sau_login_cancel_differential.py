@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
+from http.client import RemoteDisconnected
 import sau_direct_intake_fixture as d
 import source_recovery_differential as f
 from bilibili_p2_admission_differential import init,js
@@ -152,6 +153,46 @@ def main():
                 before=snap();assert driver(id)[0]==503 and snap()==before
                 f.sql(f"DELETE FROM operation_inbox WHERE id='{id}'")
             print("PASS full post-update JSONB invalid numeric/depth rollbacks, old invalid overwritten, depth 127/128, integer and size/float bounds",flush=True)
+            # The Rust DTO also materializes both timestamps as Chrono UTC
+            # DateTime. Validate final values, not the overwritten old
+            # completion timestamp of a pending cancellation.
+            def stamp(id,col,value):
+                f.sql(f"UPDATE operation_inbox SET {col}=TIMESTAMPTZ '{value}' WHERE id='{id}'")
+            for value in ("infinity","-infinity","294000-01-01 00:00:00+00"):
+                for status,col in (("pending","created_at"),("processing","completed_at"),("completed","completed_at")):
+                    for engine in ("rust","c"):
+                        id=seed(status);stamp(id,col,value);before=state(id)
+                        try:out=request(port,id) if engine=="rust" else driver(id)
+                        except RemoteDisconnected:
+                            # SQLx/Chrono may panic on PostgreSQL infinity or
+                            # out-of-range timestamps; the original handler
+                            # drops that connection rather than returns a DTO.
+                            assert engine=="rust"
+                            out=None
+                            log=(root/"rust.log").read_text(errors="replace")
+                            assert "panicked" in log,(value,status,col,log[-400:])
+                            with urlopen(f"http://127.0.0.1:{port}/health",timeout=3) as probe:assert probe.status==200
+                        assert (out==(500,{"detail":"internal server error"}) or (engine=="rust" and out is None)) and state(id)==before,(value,status,col,engine,out)
+                        f.sql(f"DELETE FROM operation_inbox WHERE id='{id}'")
+                rows=[]
+                for engine in ("rust","c"):
+                    id=seed("pending");stamp(id,"completed_at",value);before=state(id)
+                    out=request(port,id) if engine=="rust" else driver(id)
+                    assert out[0]==200,(value,engine,out)
+                    after=state(id);assert_transition(before,after,out[1],"pending")
+                    rows.append(normalize(out[1],after,id,"pending"))
+                assert rows[0]==rows[1],value
+            for value in ("0001-01-01 00:00:00+00","9999-12-31 23:59:59.123456+00"):
+                id=seed("completed");stamp(id,"created_at",value);stamp(id,"completed_at",value);before=state(id)
+                rr=request(port,id);cr=driver(id)
+                assert rr==cr and rr[0]==200 and state(id)==before,(value,rr,cr)
+            for value in ("10000-01-01 00:00:00+00","0001-01-01 00:00:00+00 BC"):
+                for status,col in (("pending","created_at"),("completed","completed_at")):
+                    id=seed(status);stamp(id,col,value);before=state(id)
+                    assert driver(id)[0]==503 and state(id)==before
+                    rr=request(port,id);assert rr[0]==200,(value,status,col,rr)
+                    f.sql(f"DELETE FROM operation_inbox WHERE id='{id}'")
+            print("PASS final Chrono timestamp invalid rollback/overwritten-old success, valid year 1/9999 and conservative 503 years",flush=True)
             # Both statement and commit failures must leave the complete prior row intact.
             f.sql("CREATE FUNCTION fixture_cancel_fail() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'fixture cancellation rollback'; END;$$")
             for deferred in (False,True):
