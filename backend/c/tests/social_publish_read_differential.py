@@ -105,6 +105,47 @@ def main():
             before=snapshot(corrupt);x=pair("corrupt old list",corrupt);assert x[0]==500
             x=pair("corrupt old detail",corrupt,bad);assert x[0]==500 and snapshot(corrupt)==before
             if not args.baseline:
+                # Legacy list/detail decode hidden typed columns before redaction.
+                hidden=task();hid=legacy(hidden);hb2=batch(hidden)
+                for col in ("request_json","sau_platform_options"):
+                    for label,value in (("scalar","'false'::jsonb"), ("nested decimals","'{\"secret\":[1.25,-2e-30,null]} '::jsonb"),
+                                        ("depth127","(repeat('[',127)||'0'||repeat(']',127))::jsonb")):
+                        f.sql(f"UPDATE operation_inbox SET {col}={value} WHERE id='{hid}'")
+                        before=snapshot(hidden);x=pair(col+" valid "+label,hidden,hid);assert x[0]==200 and x[1]["response"] is None
+                        assert pair(col+" list "+label,hidden)[0]==200 and before==snapshot(hidden)
+                    for label,value in (("nonfinite number","'1e309'::jsonb"), ("depth128","(repeat('[',128)||'0'||repeat(']',128))::jsonb")):
+                        f.sql(f"UPDATE operation_inbox SET {col}={value} WHERE id='{hid}'")
+                        before=snapshot(hidden);assert pair(col+" invalid "+label,hidden,hid)[0]==500
+                        assert pair(col+" list invalid "+label,hidden)[0]==500 and before==snapshot(hidden)
+                    f.sql(f"UPDATE operation_inbox SET {col}='{{}}'::jsonb WHERE id='{hid}'")
+                # Valid finite numbers near the host float bound and oversized
+                # hidden fields are deliberately held, never returned as DTOs.
+                for value in ("'1.5e308'::jsonb", "to_jsonb(repeat('x',262145))"):
+                    f.sql(f"UPDATE operation_inbox SET request_json={value} WHERE id='{hid}'")
+                    before=snapshot(hidden);assert read(rust[2],hidden,hid)[0]==200
+                    assert read(c[2],hidden,hid)[0]==503 and read(c[2],hidden)[0]==503 and before==snapshot(hidden)
+                # A known invalid second field dominates a bounded first field.
+                f.sql(f"UPDATE operation_inbox SET sau_platform_options='1e309'::jsonb WHERE id='{hid}'")
+                before=snapshot(hidden);assert pair("known invalid beats hold",hidden,hid)[0]==500 and before==snapshot(hidden)
+                f.sql(f"UPDATE operation_inbox SET request_json='{{}}',sau_platform_options='{{}}' WHERE id='{hid}'")
+                # Chrono may panic on PostgreSQL infinity, so only assert safe C
+                # refusal; no Rust wire-parity claim on this unqualified case.
+                for col in ("sau_dispatched_at","sau_accepted_at","finished_at","created_at","updated_at"):
+                    f.sql(f"UPDATE operation_inbox SET {col}='infinity'::timestamptz WHERE id='{hid}'")
+                    before=snapshot(hidden);assert read(c[2],hidden,hid)[0]==500 and read(c[2],hidden)[0]==500 and before==snapshot(hidden)
+                    f.sql(f"UPDATE operation_inbox SET {col}='2026-01-01 UTC'::timestamptz WHERE id='{hid}'")
+                f.sql(f"UPDATE operation_inbox SET updated_at='10000-01-01 UTC'::timestamptz WHERE id='{hid}'")
+                before=snapshot(hidden);assert read(rust[2],hidden,hid)[0]==200 and read(c[2],hidden,hid)[0]==503 and before==snapshot(hidden)
+                f.sql(f"UPDATE operation_inbox SET request_json='1e309'::jsonb WHERE id='{hid}'")
+                native(hidden,hb2,id=hid)
+                before=snapshot(hidden);assert pair("native detail precedes invalid legacy",hidden,hid)[0]==200
+                assert pair("legacy list remains invalid",hidden)[0]==500 and before==snapshot(hidden)
+                # Legacy rows outside the original first-100 selection never
+                # influence list qualification, but detail still checks them.
+                legacy(cap,offset=101)  # 101 legacy rows; oldest is now excluded
+                f.sql(f"UPDATE operation_inbox SET request_json='1e309'::jsonb WHERE id='{ids[0]}'")
+                before=snapshot(cap);assert pair("invalid old row outside cap",cap)[0]==200
+                assert pair("invalid old detail outside cap",cap,ids[0])[0]==500 and before==snapshot(cap)
                 # Raw response_json can contain arbitrary metadata; do not return it.
                 large=task();lb=batch(large);lj=native(large,lb)
                 f.sql(f"UPDATE publish_jobs SET response_json=jsonb_build_object('receipt_verified',false,'fixture',repeat('x',2100000)) WHERE id='{lj}'")
