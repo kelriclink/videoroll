@@ -373,6 +373,14 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_desktop_grants_transaction_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Debug-only explicit target; validation of fixture HTTP headers only.
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        # Dormant synthetic native subtitle track selection and CID projection.
+        add_library(vr_bili_subtitle_plan_core STATIC EXCLUDE_FROM_ALL src/services/bili_subtitle_plan_core.c)
+        target_include_directories(vr_bili_subtitle_plan_core PUBLIC include)
+        target_link_libraries(vr_bili_subtitle_plan_core PUBLIC vr_json vr_yyjson PkgConfig::ICU_UC)
+        target_compile_options(vr_bili_subtitle_plan_core PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        add_executable(vr_bili_subtitle_plan_fixture EXCLUDE_FROM_ALL tests/bili_subtitle_plan_fixture.c)
+        target_link_libraries(vr_bili_subtitle_plan_fixture PRIVATE vr_bili_subtitle_plan_core)
+        target_compile_options(vr_bili_subtitle_plan_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant synthetic P2 read identity/reconciliation predicates only.
         add_library(vr_bili_p2_identity_core STATIC EXCLUDE_FROM_ALL src/services/bili_p2_identity_core.c)
         target_include_directories(vr_bili_p2_identity_core PUBLIC include)
