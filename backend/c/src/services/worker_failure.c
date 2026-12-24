@@ -692,6 +692,167 @@ done:
     return okay;
 }
 
+/* Preserve the Rust gateway trim only for this new startup gate; invalid
+ * or oversized process environment bytes conservatively forbid recovery. */
+bool vr_worker_reboot_topology_local(bool remote_renderer_enabled,const char *worker_gateway) {
+    if (remote_renderer_enabled) return false;
+    if (!worker_gateway) return true;
+    const size_t n=strlen(worker_gateway);
+    if (n>(size_t)INT32_MAX) return false;
+    int32_t i=0;
+    while (i<(int32_t)n) {
+        UChar32 cp;
+        U8_NEXT((const uint8_t *)worker_gateway,i,(int32_t)n,cp);
+        if (cp<0 || !u_isUWhiteSpace(cp)) return false;
+    }
+    return true;
+}
+
+/* Rust startup uses these files, not gethostname. Read the complete UTF-8
+ * value and trim Unicode whitespace as str::trim does. Oversize, embedded
+ * NUL, invalid UTF-8 or I/O failure mean no trustworthy identity. */
+static bool reboot_identity(const char *path,char *buf,size_t capacity) {
+    FILE *f=fopen(path,"rb");
+    if (!f) return false;
+    const size_t n=fread(buf,1U,capacity,f);
+    const bool complete=n<capacity && feof(f) && !ferror(f);
+    fclose(f);
+    if (!complete || memchr(buf,'\0',n)) return false;
+    int32_t first=(int32_t)n,last=0,i=0;
+    while (i<(int32_t)n) {
+        const int32_t start=i;
+        UChar32 cp;
+        U8_NEXT((const uint8_t *)buf,i,(int32_t)n,cp);
+        if (cp<0) return false;
+        if (!u_isUWhiteSpace(cp)) {
+            if (first==(int32_t)n) first=start;
+            last=i;
+        }
+    }
+    /* Empty identity has no proof of the same host or a different boot. */
+    if (last<=first) return false;
+    memmove(buf,buf+first,(size_t)(last-first));
+    buf[last-first]='\0';
+    return true;
+}
+
+static bool worker_reboot_one(vr_db_pool *database,const char *id,const char *task,
+    const char *flow,const char *token,bool *changed,vr_error *error) {
+    vr_db_transaction *tx=NULL;
+    vr_db_result *row=NULL;
+    bool okay=false;
+    *changed=false;
+    if (!vr_db_transaction_begin(database,&tx,error)) goto done;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE",
+        1,(const char *const[]){task},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto missing;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM pipeline_runs WHERE id=$1::uuid FOR UPDATE",
+        1,(const char *const[]){flow},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto missing;
+    vr_db_result_free(row);row=NULL;
+    /* Original admission is a snapshot of the claimed event, then a
+     * parent-locked, exact lease-token recheck. Expiry is not required. */
+    if (!vr_db_transaction_query(tx,
+        "UPDATE operation_inbox j SET status='pending',attempt_count=GREATEST(0,attempt_count-1),lease_token=NULL,"
+        " lease_owner=NULL,lease_until=NULL,available_at=now(),updated_at=now() FROM pipeline_runs w,tasks t"
+        " WHERE j.id=$1::uuid AND j.lease_token=$2::uuid AND j.status='running' AND j.runtime_engine='rust-v2'"
+        " AND j.stage IN ('download','subtitle','render','dubbing')"
+        " AND w.id=j.workflow_id AND w.state='running' AND w.generation=j.generation"
+        " AND t.id=j.task_id AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status RETURNING j.stage",
+        2,(const char *const[]){id,token},&row,error)) goto done;
+    const size_t updated=vr_db_result_rows(row);
+    if (updated>1U) goto invalid;
+    if (updated==1U) {
+        const char *stage=vr_db_result_value(row,0,0,NULL);
+        if (!stage) goto invalid;
+        const bool subtitle=!strcmp(stage,"subtitle");
+        char stage_copy[32];
+        if (strlen(stage)>=sizeof(stage_copy)) goto invalid;
+        strcpy(stage_copy,stage);
+        vr_db_result_free(row);row=NULL;
+        if (subtitle && !download_settlement_command(tx,
+            "UPDATE subtitle_jobs SET status='queued',lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,"
+            " updated_at=now() WHERE id=$1::uuid AND status::text='running'",
+            1,(const char *const[]){id},false,error)) goto done;
+        if (!download_settlement_command(tx,
+            "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+            " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.reboot_recovered',"
+            " jsonb_build_object('stage',$3::text,'reason','previous host boot ended'))",
+            3,(const char *const[]){flow,id,stage_copy},true,error)) goto done;
+    } else {
+        vr_db_result_free(row);row=NULL;
+    }
+    okay=vr_db_transaction_commit(tx,error);tx=NULL;
+    if (okay) *changed=updated==1U;
+    goto done;
+missing:
+    vr_error_set(error,VR_ERROR_NOT_FOUND,"previous-boot recovery parent disappeared");
+    goto done;
+invalid:
+    vr_error_set(error,VR_ERROR_INTERNAL,"invalid previous-boot recovery result");
+done:
+    vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    return okay;
+}
+
+bool vr_worker_recover_after_reboot(vr_db_pool *database,unsigned long *changed,vr_error *error) {
+    static const char query[] =
+        "SELECT j.id::text,j.task_id::text,j.workflow_id::text,j.lease_token::text FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " WHERE j.state='running' AND j.lease_token IS NOT NULL AND j.stage IN ('download','subtitle','render','dubbing')"
+        " AND w.state='running' AND w.generation=j.generation"
+        " AND EXISTS(SELECT 1 FROM workflow_events e WHERE e.workflow_id=w.id AND e.job_id=j.id AND e.kind='job.claimed'"
+        " AND e.details->>'lease_token'=j.lease_token::text AND e.details->>'host'=$1 AND e.details->>'boot_id'<>$2)"
+        /* Deliberate allocation bound: refuse entire oversized snapshot
+         * rather than silently recover a prefix of the one-shot operation. */
+        " LIMIT 100001";
+    char host[4096],boot[4096];
+    vr_db_result *rows=NULL;
+    char (*ids)[4][37]=NULL;
+    bool okay=false;
+    if (!database || !changed || !error) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid previous-boot recovery arguments");
+        return false;
+    }
+    *changed=0UL;
+    vr_error_clear(error);
+    if (!reboot_identity("/proc/sys/kernel/random/boot_id",boot,sizeof(boot)) ||
+        !reboot_identity("/etc/hostname",host,sizeof(host))) return true;
+    if (!vr_db_query_params(database,query,2,(const char *const[]){host,boot},&rows,error)) goto done;
+    const size_t count=vr_db_result_rows(rows);
+    if (vr_db_result_columns(rows)!=4U || count>100000U) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"previous-boot recovery candidate snapshot exceeds safety bound");
+        goto done;
+    }
+    if (count>0U) {
+        ids=calloc(count,sizeof(*ids));
+        if (!ids) {
+            vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"previous-boot recovery candidate allocation failed");
+            goto done;
+        }
+    }
+    for (size_t i=0;i<count;++i) for (size_t j=0;j<4U;++j) {
+        bool is_null=false;
+        if (!failure_cell_copy(rows,i,j,ids[i][j],sizeof(ids[i][j]),false,&is_null) ||
+            strlen(ids[i][j])!=36U) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"invalid previous-boot recovery identity");
+            goto done;
+        }
+    }
+    vr_db_result_free(rows);rows=NULL;
+    for (size_t i=0;i<count;++i) {
+        bool updated=false;
+        if (!worker_reboot_one(database,ids[i][0],ids[i][1],ids[i][2],ids[i][3],&updated,error)) goto done;
+        if (updated) ++*changed;
+    }
+    vr_error_clear(error);okay=true;
+done:
+    vr_db_result_free(rows);
+    free(ids);
+    return okay;
+}
+
 /* Global maintenance, distinct from the per-attempt trace interruption:
  * original Rust checks checkpoint native_job_id/native_lease and the live
  * subtitle job + running workflow only. Do not add owner/task/generation

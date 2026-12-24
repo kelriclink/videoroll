@@ -33,6 +33,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-tick\n", program);
     (void)printf("  %s worker-maintenance-tick\n", program);
+    (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s download-recovery-checkpoint TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-tick TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-run TASK_ID WORKFLOW_ID\n", program);
@@ -303,6 +304,40 @@ static int worker_maintenance_tick(void) {
 #endif
 }
 
+/* Separate explicit startup-recovery operation: never insert into periodic
+ * maintenance, never run against a gateway/remote-render topology. */
+static int worker_reboot_recovery_tick(void) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error;
+    vr_db_pool *database=NULL;
+    unsigned long changed=0UL;
+    if (!vr_config_load(&config,&error)) {
+        (void)fprintf(stderr,"worker previous-boot recovery setup: %s\n",error.message);
+        return 1;
+    }
+    if (!vr_worker_reboot_topology_local(config.remote_renderer_enabled,config.worker_gateway)) {
+        (void)printf("previous-boot recovery skipped: remote worker topology\n");
+        return 0;
+    }
+    if (!vr_db_pool_open(config.database_url,1U,10U,&database,&error)) {
+        (void)fprintf(stderr,"worker previous-boot recovery setup: %s\n",error.message);
+        return 1;
+    }
+    bool okay=vr_worker_recover_after_reboot(database,&changed,&error);
+    vr_db_pool_close(database);
+    if (!okay) {
+        (void)fprintf(stderr,"previous-boot recovery: %s\n",error.message);
+        return 1;
+    }
+    (void)printf("previous-boot recovery: %lu\n",changed);
+    return 0;
+#else
+    (void)fprintf(stderr,"worker-reboot-recovery-tick requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
@@ -332,6 +367,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "download-ordinary-reuse") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], false, false, false, true);
+    }
+    if (strcmp(argv[1], "worker-reboot-recovery-tick") == 0 && argc == 2) {
+        return worker_reboot_recovery_tick();
     }
     if (strcmp(argv[1], "worker-maintenance-tick") == 0 && argc == 2) {
         return worker_maintenance_tick();
