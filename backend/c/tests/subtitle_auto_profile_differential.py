@@ -16,7 +16,7 @@ def seed(value):
          VALUES('subtitle.auto_profile','{encoded}'::jsonb,7)
          ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=EXCLUDED.version""")
 def snapshot():
-    return fixture.sql("SELECT to_jsonb(a)::text FROM app_settings a WHERE key='subtitle.auto_profile'")
+    return fixture.sql("SELECT md5(to_jsonb(a)::text) FROM app_settings a WHERE key='subtitle.auto_profile'")
 def main():
     instances=[]
     try:
@@ -74,6 +74,47 @@ def main():
                     if i==27: assert a[1]["auto_publish_platforms"]==["douyin","bilibili","kuaishou","xiaohongshu"]
                 assert before==snapshot()
                 print("PASS",i,flush=True)
+            # The original profile_get deserializes the complete Value
+            # before dropping unknown keys. Exercise both entrypoints with
+            # raw JSONB fixtures (seed(None) means an absent row, not null).
+            def put(expression):
+                fixture.sql("INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.auto_profile',"+
+                            expression+",7) ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=7")
+            entries=((0,2,"/api/v1",read.API),(1,3,"",read.HEADER))
+            error=(500,{"detail":"internal server error"})
+            seed(None)
+            baseline=read.call(instances[0][2],"/api/v1"+P,read.API)
+            assert baseline[0]==200
+            def pair(want=None):
+                before=snapshot()
+                for ri,ci,prefix,headers in entries:
+                    a=read.call(instances[ri][2],prefix+P,headers);b=read.call(instances[ci][2],prefix+P,headers)
+                    assert a==b and (want is None or a==want),(a,b,want)
+                    assert before==snapshot()
+            for expression in ("'null'::jsonb","'true'::jsonb","'42'::jsonb","'\"text\"'::jsonb","'[]'::jsonb"):
+                put(expression);pair(baseline)
+            put("""'{"video_codec":"h264","video_codec":"av1","asr_model":null,"ignored":{"data":[null,18446744073709551615]}}'::jsonb""")
+            pair(baseline)
+            for key in ("ignored","asr_model"):
+                for depth in (125,126,127,150):
+                    put("jsonb_build_object('"+key+"',(repeat('[',"+str(depth)+")||'0'||repeat(']',"+str(depth)+"))::jsonb)")
+                    if depth>=127:pair(error)
+                    elif key=="ignored":pair(baseline)
+                    else:pair()
+            for number in ("1e309","-1e309"):
+                put("jsonb_build_object('ignored',"+number+"::numeric)")
+                pair(error)
+            # Unknown values never become response fields. The finite
+            # ambiguous magnitude and >4MiB row are C-only conservative
+            # holds, not claims that Rust rejects those inputs.
+            for expression in ("jsonb_build_object('ignored',1.1e308::numeric)",
+                               "jsonb_build_object('ignored',repeat('x',4194304))"):
+                put(expression);before=snapshot()
+                for ri,ci,prefix,headers in entries:
+                    assert read.call(instances[ri][2],prefix+P,headers)==baseline
+                    assert read.call(instances[ci][2],prefix+P,headers)==error
+                    assert before==snapshot()
+            print("PASS whole profile JSONB preflight dual entry, roots/depth/overflow/opaque and conservative holds",flush=True)
             for i in (0,2):assert read.call(instances[i][2],"/api/v1"+P,{})[0]==401
             for i in (1,3):
                 assert read.call(instances[i][2],P,{})[0]==401

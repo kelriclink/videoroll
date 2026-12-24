@@ -11,6 +11,7 @@
 #include <unicode/utf8.h>
 
 #define PROFILE_MAX (4U*1024U*1024U)
+_Static_assert(PROFILE_MAX==4194304U,"update GET SQL byte limit with PROFILE_MAX");
 static const char defaults[]=
     "{\"formats\":[\"srt\",\"ass\"],\"burn_in\":true,\"soft_sub\":false,"
     "\"ass_style\":\"clean_white\",\"video_codec\":\"av1\","
@@ -174,9 +175,22 @@ static bool normalize(vr_json_document *out,const vr_json_document *raw,vr_error
 bool vr_subtitle_auto_profile_read(vr_db_pool *db,char **response,vr_error *e) {
     vr_db_result *r=NULL;vr_json_document *raw=NULL,*out=NULL;
     *response=NULL;
-    if (!vr_db_query_params(db,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'),'{}'::jsonb)::text",
-                            0,NULL,&r,e)) return false;
+    /* Rust settings::effective deserializes the whole saved JSONB before
+     * normalized_profile can ignore unknown fields. Keep the existing
+     * PROFILE_MAX byte limit and raw Value normalization, but hold
+     * unqualified rows before transmitting their text to the parser.
+     * The SQL text materialization is not a hard PG memory limit. */
+    static const char query[]=
+        "WITH stored AS (SELECT COALESCE((SELECT value_json FROM app_settings"
+        " WHERE key='subtitle.auto_profile'),'{}'::jsonb) AS value)"
+        " SELECT CASE WHEN octet_length(value::text)>4194304 THEN NULL"
+        " WHEN jsonb_path_exists(value,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+        " OR jsonb_path_exists(value,'strict $.** ? (@.type() == \"number\" && (@ >= 1e309 || @ <= -1e309))') THEN NULL"
+        " WHEN jsonb_path_exists(value,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN NULL"
+        " ELSE value::text END FROM stored";
+    if (!vr_db_query_params(db,query,0,NULL,&r,e)) return false;
     size_t n=0;const char *s=vr_db_result_value(r,0,0,&n);
+    if(!s)vr_error_set(e,VR_ERROR_INTERNAL,"subtitle auto profile value exceeds qualified bounds");
     bool okay=s && vr_json_parse(s,n,PROFILE_MAX,&raw,e) &&
         vr_json_parse(defaults,strlen(defaults),PROFILE_MAX,&out,e) &&
         normalize(out,raw,e) && vr_json_write(out,response,&n,e);

@@ -502,6 +502,9 @@ static void *queue_job_run(void *argument) {
                 job->status=job->write?
                     vr_subtitle_auto_profile_write(job->database,job->request,job->length,&job->response,&job->detail,&error):
                     (vr_subtitle_auto_profile_read(job->database,&job->response,&error)?200:500);
+                /* Original AppError::Database masks GET read/decode
+                 * failures as generic500, not a queue admission failure. */
+                if(!job->write&&job->status==500)job->detail="internal server error";
                 if(job->detail){snprintf(job->owned_detail,sizeof(job->owned_detail),"%s",job->detail);job->detail=job->owned_detail;}
             } else if (job->translate_settings) {
                 job->status=job->write?
