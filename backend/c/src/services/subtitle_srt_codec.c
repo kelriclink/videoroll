@@ -1,4 +1,5 @@
 #include "videoroll/subtitle_srt_codec.h"
+#include "videoroll/crypto.h"
 #include "yyjson.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -19,7 +20,7 @@ typedef struct {char *s;size_t n,cap;} buffer;
 typedef struct {uint64_t start,end;span text,secondary;} cue;
 
 static int fail(vr_error *e,int status,const char *detail){
-    vr_error_set(e,status==400?VR_ERROR_INVALID_ARGUMENT:status==503?VR_ERROR_UNAVAILABLE:VR_ERROR_INTERNAL,"%s",detail);
+    vr_error_set(e,status==400?VR_ERROR_INVALID_ARGUMENT:status==409?VR_ERROR_CONFLICT:status==503?VR_ERROR_UNAVAILABLE:VR_ERROR_INTERNAL,"%s",detail);
     return status;
 }
 static span string(yyjson_val *v){return yyjson_is_str(v)?(span){yyjson_get_str(v),yyjson_get_len(v)}:(span){NULL,0U};}
@@ -205,15 +206,28 @@ static int format_stamp(char *dest,size_t n,uint64_t ms){
     uint64_t sec=ms/1000U;
     return snprintf(dest,n,"%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64 ",%03" PRIu64,sec/3600U,(sec/60U)%60U,sec%60U,ms%1000U);
 }
-static int write_codec(yyjson_val *rows,yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *error){
-    if(!yyjson_is_arr(rows))return fail(error,503,"synthetic typed cue array outside qualified bounds");
+static int write_codec(yyjson_val *rows,bool primary_only,yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *error){
+    if(!yyjson_is_arr(rows))return primary_only?fail(error,409,"YouDub requires the canonical translated subtitle timeline"):
+        fail(error,503,"synthetic typed cue array outside qualified bounds");
     size_t n=yyjson_arr_size(rows);
-    if(n>WRITE_MAX_CUES)return fail(error,400,"too many subtitle cues");
+    if(primary_only&&!n)return fail(error,409,"translated subtitle timeline is empty");
+    if(n>WRITE_MAX_CUES)return primary_only?fail(error,503,"synthetic canonical timeline outside qualified cue bounds"):
+        fail(error,400,"too many subtitle cues");
     cue *cues=calloc(n?n:1U,sizeof(*cues));buffer out={0};int status=503;
     if(!cues)return fail(error,500,"unable to allocate typed SRT cues");
     yyjson_val *row;size_t i,size;
     yyjson_arr_foreach(rows,i,size,row){
-        if(!typed_cue(row,&cues[i])){status=fail(error,503,"synthetic typed cue outside qualified bounds");goto done;}
+        /* The canonical adapter accepts typed object cues. Serde can also
+         * deserialize sequence-shaped structs; hold that unqualified shape. */
+        if(primary_only&&yyjson_is_arr(row)){status=fail(error,503,"synthetic canonical sequence cue outside qualified shape");goto done;}
+        if(!typed_cue(row,&cues[i])){
+            status=primary_only?fail(error,409,"YouDub requires the canonical translated subtitle timeline"):
+                fail(error,503,"synthetic typed cue outside qualified bounds");
+            goto done;
+        }
+        /* Validate optional secondary text's type before dropping its value,
+         * exactly as the original typed translated_tts_srt adapter does. */
+        if(primary_only)cues[i].secondary=(span){NULL,0U};
     }
     /* Exact writer validation occurs on all raw primary text before any
      * output; no order/overlap or secondary length validation here. */
@@ -262,7 +276,28 @@ int vr_subtitle_srt_codec(const char *raw,size_t length,char **response,vr_error
         span data=string(last(root,"text"));
         if(!data.s){status=fail(error,503,"synthetic SRT text required");goto done;}
         status=parse_codec(data,out,&body,error);
-    }else if(eq(op,"write"))status=write_codec(last(root,"cues"),out,&body,error);
+    }else if(eq(op,"write"))status=write_codec(last(root,"cues"),false,out,&body,error);
+    else if(eq(op,"tts_snapshot")){
+        /* Synthetic canonical marker text only. Never access real snapshot
+         * files, media, pins, assets, model or dubbing runtime. */
+        yyjson_mut_val *srt=NULL;
+        status=write_codec(last(last(root,"snapshot"),"translated"),true,out,&srt,error);
+        if(status!=200)goto done;
+        const char *text=yyjson_mut_get_str(srt);size_t n=yyjson_mut_get_len(srt);
+        unsigned char digest[32];char hex[65];
+        static const char digits[]="0123456789abcdef";
+        if(!text||!vr_crypto_sha256((const unsigned char*)text,n,digest)){
+            status=fail(error,500,"unable to hash synthetic canonical marker");goto done;
+        }
+        for(size_t i=0U;i<32U;++i){
+            hex[2U*i]=digits[digest[i]>>4U];hex[2U*i+1U]=digits[digest[i]&15U];
+        }
+        hex[64]='\0';
+        body=yyjson_mut_obj(out);
+        if(!body||!yyjson_mut_obj_add_val(out,body,"srt",srt)||!yyjson_mut_obj_add_strcpy(out,body,"sha256",hex)){
+            status=fail(error,500,"unable to allocate synthetic canonical marker projection");goto done;
+        }
+    }
     else status=fail(error,503,"synthetic SRT operation outside qualified bounds");
     if(status!=200)goto done;
     yyjson_mut_doc_set_root(out,body);size_t bytes=0U;

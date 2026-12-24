@@ -673,7 +673,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         # Dormant canonical SRT codec, synthetic text only.
         add_library(vr_subtitle_srt_codec STATIC EXCLUDE_FROM_ALL src/services/subtitle_srt_codec.c)
         target_include_directories(vr_subtitle_srt_codec PUBLIC include)
-        target_link_libraries(vr_subtitle_srt_codec PUBLIC vr_yyjson vr_app PkgConfig::ICU_UC)
+        target_link_libraries(vr_subtitle_srt_codec PUBLIC vr_yyjson vr_app vr_crypto PkgConfig::ICU_UC)
         target_compile_options(vr_subtitle_srt_codec PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         add_executable(vr_subtitle_srt_codec_fixture EXCLUDE_FROM_ALL tests/subtitle_srt_codec_fixture.c)
         target_link_libraries(vr_subtitle_srt_codec_fixture PRIVATE vr_subtitle_srt_codec)
