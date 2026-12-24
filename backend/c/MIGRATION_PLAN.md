@@ -878,3 +878,65 @@ Rust 的 `native-inference` crate 也在仓库内，当前使用 OpenVINO/ONNX R
 ## 下一步
 
 下一项可以补齐下载失败/不确定结果恢复与 C-owned enqueue execution boundary，再逐项完成下载 API 对 Rust 的请求、状态码、响应 DTO 和数据库副作用差分。每项仍需按既定要求完整阅读 Rust 调用链后再迁移和验证，route audit 计数不能替代行为差分验收。
+
+### Dormant Whisper ZIP extraction fixture (route remains not_started)
+
+Original `rust/src/subtitle_model_upload_v1.rs::upload` checks typed query
+name and write gate, first multipart file/ZIP suffix, root/destination,
+streams up to 20GiB to exclusive temporary file, flush/sync then invokes
+`subtitle_model_zip_v1::{member_path,extract}` in a blocking task. The
+extractor uses zip crate 2.4.2, first validates all 100k entries and summed
+40GiB declared size, rejects traversal/NUL/symlink, then CRC-checked
+extracts in archive order to a fresh staging directory with per-file
+sync and actual-total cap; existing name refuses, stage cleanup on failure,
+rename then `subtitle_models_v1::dir_bytes` receipt. Duplicate regular
+normalized paths are written in order; final size is logical output, not
+sum of overwritten data.
+
+Optional `VR_WITH_WHISPER_ZIP_FIXTURE_TEST` links official libzip and
+zlib **only** to a noninstallable fixture target, not to production.
+The isolated candidate uses matching Debian libzip-dev 1.11.3-2 extracted
+locally from package SHA256
+7c56c8e81aa92e4acecbbb6c885f858f594080375cd74fac436098d95670d6c9
+verified against apt metadata; runtime libzip5 was already installed.
+No system package installation or upgrade. Configure with explicit
+VR_WHISPER_ZIP_INCLUDE_DIR/VR_WHISPER_ZIP_LIBRARY if dev package not
+installed, otherwise standard CMake discovery. Official C API documentation:
+https://libzip.org/documentation/zip_source_buffer/ and
+https://libzip.org/documentation/zip_get_name/ . On v1.11.3 upstream
+`lib/zip_io_util.c::_zip_read_data` replaces filename NUL with spaces;
+C fixture therefore holds whitespace and non-ASCII names, both accepted
+by some Rust inputs. The C-string API is not proof of original raw
+name length (notably Unicode extra field handling), no production
+general ZIP parser claimed. Strict archive consistency checks may hold
+raw duplicate members, while normalized duplicate safe regular files
+overwrite only inside the created stage. No actual model path or API.
+
+Test-only fixed input.zip and extracted names in caller private 0700
+marked root FD, archive regular single-link file (read-only/no-follow)
+snapshotted <=8MiB, 1024 entries / 32MiB extracted / <=32 path components
+and 1024 bytes, no encrypted/special files. libzip validates/stat metadata
+first, then read decompressed chunks with independent zlib CRC and exact
+length/actual total, no symlinks or untrusted output paths. Fixed exclusive
+stage, all descendants opened relative to held FDs, regular single-link
+overwrite only within own stage, per-file fsync, exact stage inode check,
+no-replace renameat2 (no unsafe fallback); failure cleanup only the
+owned stage; unexpected type/ownership or OS failures conservatively
+report I/O instead of deleting unknown file. Existing destination or
+stage is never deleted. Fixture root excludes concurrent same-UID
+foreign modification; no hard client I/O deadline or parser-internal
+memory allocation guarantee. Cancellation checked between steps, no
+after-commit undo. Full original production caps/compression/name
+encoding, raw archive metadata proof, 20GiB streaming multipart,
+query/name/error/auth routing, real cleanup/worker lifecycle and runtime
+review remain pending. No route/registry promotion.
+
+Dedicated differential fixture compiles actual original Rust extraction
+and dir_bytes with original zip/uuid rlibs; uses inert text synthetic
+archives only. Tests pair stored/deflated/local ZIP64/central ZIP64,
+normalized slash/backslash/duplicate, empty and raw duplicate,
+unsafe/absolute/double/dot/traversal, symlink, embedded NUL, CRC failure,
+existing destination, cleanup and conservative whitespace/Unicode holds.
+Additional private-only entry/wire/expanded caps, cancellation, marker
+and existing-stage guards. No live models, database, transport, service
+or outside archive files.

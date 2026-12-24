@@ -13,6 +13,7 @@ if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug"
 endif()
 option(VR_WITH_EGRESS_FETCH_CONTRACT_TEST "Build offline noninstallable egress fetch contract test" OFF)
 option(VR_WITH_REALTIME_CONTRACT_TEST "Build offline noninstallable realtime protocol contract test" OFF)
+option(VR_WITH_WHISPER_ZIP_FIXTURE_TEST "Build private synthetic-only Whisper ZIP extraction test" OFF)
 
 include(cmake/Dependencies.cmake)
 
@@ -515,6 +516,17 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_download_progress_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
+endif()
+
+# Dormant optional fixture target; no production linkage or install.
+if(VR_WITH_WHISPER_ZIP_FIXTURE_TEST)
+    find_path(VR_WHISPER_ZIP_INCLUDE_DIR NAMES zip.h REQUIRED)
+    find_library(VR_WHISPER_ZIP_LIBRARY NAMES zip REQUIRED)
+    find_package(ZLIB REQUIRED)
+    add_executable(vr_whisper_zip_fixture_test tests/whisper_zip_fixture.c src/services/whisper_zip_fixture.c)
+    target_include_directories(vr_whisper_zip_fixture_test PRIVATE include ${VR_WHISPER_ZIP_INCLUDE_DIR})
+    target_link_libraries(vr_whisper_zip_fixture_test PRIVATE ${VR_WHISPER_ZIP_LIBRARY} ZLIB::ZLIB)
+    target_compile_options(vr_whisper_zip_fixture_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
 endif()
 
 add_executable(videoroll-c src/main.c)
