@@ -33,15 +33,24 @@ static bool exec(vr_db_transaction *tx,const char *sql,vr_error *e){vr_db_result
 static bool col(vr_db_result *r,size_t row,size_t colnum,const char *s){
     size_t n=0;const char *v=vr_db_result_value(r,row,colnum,&n);return v&&n==strlen(s)&&!memcmp(v,s,n);}
 static bool fields(yyjson_val *root,yyjson_val *out[FIELDS]){
-    if(!yyjson_is_obj(root))return false;
     size_t i,max;yyjson_val *k,*v;
-    yyjson_obj_foreach(root,i,max,k,v){
-        bool found=false;
-        for(size_t j=0;j<FIELDS;j++)if(yyjson_equals_str(k,names[j])){
-            if(out[j])return false;
-            out[j]=v;found=true;break;}
-        if(!found)return false;
-    }
+    if(yyjson_is_obj(root)){
+        yyjson_obj_foreach(root,i,max,k,v){
+            bool found=false;
+            for(size_t j=0;j<FIELDS;j++)if(yyjson_equals_str(k,names[j])){
+                if(out[j])return false;
+                out[j]=v;found=true;break;}
+            if(!found)return false;
+        }
+    }else if(yyjson_is_arr(root)){
+        /* Serde derive requires the first eight positional entries
+         * (even Options); the five trailing serde(default) fields may
+         * be omitted. Extra entries are syntax errors after validation. */
+        size_t n=yyjson_arr_size(root);
+        if(n<METAS)return false;
+        if(n>FIELDS)n=FIELDS;
+        for(size_t j=0;j<n;j++)out[j]=yyjson_arr_get(root,j);
+    }else return false;
     const field strings[]={ACCOUNT,VIDEO,COVER,MODE},maps[]={ACCOUNTS,METAS,OPTIONS};
     for(size_t j=0;j<sizeof(strings)/sizeof(strings[0]);j++)if(present(out[strings[j]])&&!yyjson_is_str(out[strings[j]]))return false;
     if(present(out[PARTS])&&!yyjson_is_arr(out[PARTS]))return false;
@@ -189,9 +198,19 @@ static int mixed_replay(vr_db_transaction *tx,const char *task,const char *fp,co
     int status=500;size_t n=0,ok=0,published=0,bytes=0;char batch[37];target targets[TARGET_LIMIT]={0};
     if(!q(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",1,&task,&r,e)||!vr_db_result_rows(r))goto done;
     vr_db_result_free(r);r=NULL;
-    if(!q(tx,"SELECT id::text,CASE WHEN jsonb_typeof(request_json->'fingerprint')='string' AND octet_length(request_json->>'fingerprint')=64 THEN request_json->>'fingerprint' END,CASE WHEN octet_length(expected_targets::text)<=65536 THEN expected_targets::text END FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1' LIMIT 2 FOR UPDATE",1,&task,&r,e))goto done;
+    /* Rust decodes the full request_json Value before testing fingerprint.
+     * Keep opaque request data in PostgreSQL; only project validity and
+     * the bounded fingerprint. Near-f64 and size holds are conservative. */
+    if(!q(tx,"SELECT id::text,CASE WHEN jsonb_typeof(request_json->'fingerprint')='string' AND octet_length(request_json->>'fingerprint')=64 THEN request_json->>'fingerprint' END,CASE WHEN octet_length(expected_targets::text)<=65536 THEN expected_targets::text END,"
+        " CASE WHEN octet_length(request_json::text)>2097152 THEN 'bounded'"
+        " WHEN jsonb_path_exists(request_json,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+        " OR jsonb_path_exists(request_json,'strict $.** ? (@.type() == \"number\" && (@ >= 2e308 || @ <= -2e308))') THEN 'invalid'"
+        " WHEN jsonb_path_exists(request_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'bounded'"
+        " ELSE 'ok' END FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1' LIMIT 2 FOR UPDATE",1,&task,&r,e))goto done;
     if(!vr_db_result_rows(r)){status=fail(e,501,"new mixed publication admission is not migrated");goto done;}
     if(vr_db_result_rows(r)!=1){status=fail(e,409,"conflict: mixed batch receipt identity mismatch");goto done;}
+    if(col(r,0,3,"invalid"))goto done;
+    if(!col(r,0,3,"ok")){status=fail(e,501,"mixed receipt request exceeds safe decode proof");goto done;}
     if(!col(r,0,1,fp)){status=fail(e,409,"conflict: mixed batch request differs from durable admission; reconcile before changing targets");goto done;}
     const char *id=vr_db_result_value(r,0,0,&bytes),*s=NULL;
     if(!id||bytes!=36)goto done;
@@ -239,6 +258,8 @@ int vr_publish_all_guard(vr_db_pool *db,const vr_config *cfg,const char *task,co
         *plain=true;status=fail(e,400,"Failed to parse the request body as JSON");goto done;}
     if(!fields(yyjson_doc_get_root(input),v)){
         *plain=true;status=fail(e,422,"Failed to deserialize the JSON body into the target type");goto done;}
+    if(yyjson_is_arr(yyjson_doc_get_root(input))&&yyjson_arr_size(yyjson_doc_get_root(input))>FIELDS){
+        *plain=true;status=fail(e,400,"Failed to parse the request body as JSON");goto done;}
     if(cancel&&atomic_load(cancel))goto done;
     if(!vr_db_transaction_begin(db,&tx,e)||!exec(tx,"SET LOCAL statement_timeout='5000ms'",e)||
        !q(tx,"SELECT id FROM tasks t WHERE id=$1::uuid AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",1,&task,&r,e))goto done;
