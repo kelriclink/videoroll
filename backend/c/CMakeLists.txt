@@ -342,6 +342,14 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_desktop_grants_transaction_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Debug-only explicit target; validation of fixture HTTP headers only.
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        # Dormant synthetic response classification/description proposal only.
+        add_library(vr_bili_receipt_core STATIC EXCLUDE_FROM_ALL src/services/bili_receipt_core.c)
+        target_include_directories(vr_bili_receipt_core PUBLIC include)
+        target_link_libraries(vr_bili_receipt_core PUBLIC vr_json vr_yyjson PkgConfig::ICU_UC)
+        target_compile_options(vr_bili_receipt_core PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        add_executable(vr_bili_receipt_fixture EXCLUDE_FROM_ALL tests/bili_receipt_fixture.c)
+        target_link_libraries(vr_bili_receipt_fixture PRIVATE vr_bili_receipt_core)
+        target_compile_options(vr_bili_receipt_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant synthetic P2 edit body only, no live account/media/transport.
         add_library(vr_bili_p2_edit_core STATIC EXCLUDE_FROM_ALL src/services/bili_p2_edit_core.c)
         target_include_directories(vr_bili_p2_edit_core PUBLIC include)
