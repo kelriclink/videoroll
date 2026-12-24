@@ -1003,3 +1003,69 @@ or outside archive files.
   by this scoped existing-raw runner. Subtitle Worker remains partial.
   No deployment, production routing, automatic invocation, raw ingress change,
   or full-route certification is claimed.
+
+### B65: synthetic subtitle startup log creation and publication parent settlement
+
+- Subtitle startup compared original Rust `media/asr.rs::start_original_subtitle_job`
+  and `atomic_write`: exact header for an absent owned log, separate
+  lease-fenced file commit and mirror INSERT, with Task→Workflow→Job lock
+  order and clock checks. C uses no-follow/no-replace pinned file creation,
+  a separate synthetic fixture marker and private PG identity validation;
+  retains installed header on attempted commit uncertainty rather than
+  deleting a potentially committed file. Actual Rust BEFORE INSERT startup
+  prefix and mirror are compared (later historical finish log is outside
+  this scope). No append, mutable asset registration, worker settlement,
+  production caller or route. Candidate 3192a85b5f630d30a092edf5012d62f26fbf699f;
+  target build `wc_job_4ujGvnmir5WhK6l-` terminal 0 and actual isolated
+  `wc_job_gYN8FEnXeKEuWPby` terminal 0. Ownership collisions, stale/expired
+  lease and lock wait, mirror INSERT/deferred COMMIT rollback retaining
+  header, inode replacement, marker and namespace boundaries and replay
+  refusal verified; see NATIVE_SUBTITLE_LEASE.md for detailed evidence.
+- Publication: original `bilibili_batch_reconcile_v1.rs::settle_auto_parent`
+  runs after batch reconciliation inside caller transaction. Dedicated
+  test-only C helper matches exact flow/task/generation and publish stage/job
+  ticket, active/no-parent/malformed and state/replay precedence, successful
+  receipt updates and failed/partial-failed unknown state, fixed error and
+  workflow/job event. Seven relevant synthetic table projections and forced
+  event failure rollback, replay and concurrent duplicate settle compared.
+  C target is EXCLUDE_FROM_ALL; Rust reference is a single ignored cfg(test)
+  invocation of the actual private function. No live admission/aggregate,
+  publication, external account/model/network, outbox dispatch or production
+  callsite. Candidate 03287dea32114be31b1a1343edef412783a4c7c8 independently
+  reviewed: C build `wc_job_ZwWduBycUxrG2jJQ` terminal 0, actual Rust library
+  test build `wc_job_KJGbEG3hH8YIl90w` terminal 0 (offline release -j1,
+  private data disk; original production reference binary unchanged), actual
+  `wc_job_8JRgAwrT3uVKG7eQ` terminal 0, 88 exact and one concurrent pair.
+- Merged exact reviewed patches f0c666e9 and 4616dff7 onto 127166119, source
+  `4616dff72e3f8b486d70e6bc074f9fc8298f0727`; nine final blobs verified.
+  Default C build succeeded in `wc_job_GlSLD3dACI2P-TK0`; overall job exit 2
+  because the subsequent explicit fixture target name was incorrect. Verified
+  actual target `vr_publish_parent_settle_fixture` in CMake and corrected
+  invocation only (no source change). `wc_job_BU5DWLkWBbh6sf9T` terminal 0:
+  specific fixture build, download progress unit, 217-route audit, Python
+  syntax and SHA checks. Merged runtime C SHA256 unchanged from B64:
+  `f2825f0178bb40f1b0b4ab84013f708204f889aadef07de53e789f7ec2a5cc98`;
+  subtitle test driver `057d70ee29afd8057a4556f2dbcbc21aab6372f63816981334fdaf36001b5428`;
+  publication test driver `4122fa1e3f36c0771e65d64c8825b0b653375f887fa2d977019b6bc19fdc580f`.
+  Original subtitle reference Rust SHA256
+  `9a1e6b1b4d35d5d0f35c94174af7edcf3ba76d4108bbfcf89aea953a73e4a38d`;
+  actual posting Rust test SHA256
+  `60ed4f0fe95e6ddca36b6fdf1a40476c81ae6091bded885e60fe33a940fda81a` reused
+  after exact merged Rust tree `e4adf3e718b744b4824e2b50258a62d8796fc1c0`
+  was independently verified identical to built candidate (sole Rust change
+  cfg(test) reference). Merged sequential actual regressions:
+  `wc_job_PWZNnGxvd2Pj7GQg` subtitle terminal 0;
+  `wc_job_L-HBFPASWT8jkaTQ` posting terminal 0, 88 exact +1 concurrent.
+  Both private owned fixtures cleaned, Unix socket trace/namespace and
+  binary/source posthash checks passed. No production change claimed.
+- Fresh manual-enqueued downloads remain held: generic lease checks do not
+  recheck scoped manual flags/source URL/raw absence/legacy operation at all
+  actual child/metadata/probe/cover boundaries; a final DB fence cannot undo
+  external transfer. Fresh cover commit ownership also requires explicit
+  lifecycle repair before manual terminal branch. Do not enable new live
+  command or copy the transfer into a misleading test fixture. Next scoped
+  prerequisite is a reviewed persistent scope guard across actual worker seams.
+- Inventory remains 153 implemented, 43 partial, 21 not started,
+  0/217 contract_verified. These scoped synthetic transaction and startup
+  tests do not establish complete Worker parity, actual platform publication,
+  new-source download execution or production rollout.
