@@ -2341,7 +2341,7 @@
       "handler": "test_embedding",
       "operation_id": null,
       "response_model": "EmbeddingTestResponse",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },

@@ -150,6 +150,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_intel_hardware.c
         src/services/subtitle_queue.c
         src/services/subtitle_embedding_runtime.c
+        src/services/subtitle_embedding_test.c
         src/services/subtitle_embedding_vector.c
         src/services/subtitle_embedding_literal.c
         src/services/subtitle_embedding_models.c
