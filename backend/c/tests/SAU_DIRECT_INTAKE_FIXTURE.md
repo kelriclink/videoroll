@@ -10,7 +10,9 @@ mixed admission fixture are distinct; neither owns this standalone intake.
 
 This is **not an installed executable or HTTP handler**. C driver accepts only
 a fixed Xiaohongshu synthetic empty-secret account, fixed metadata, fixed
-task-derived storage video key, no cover, no batch, native dispatch only. The
+task-derived storage video key, no cover, native dispatch only. Optional explicit
+batch accepts just the fixed single canonical target list (and rejects one
+known other-target list); arbitrary target shapes return 501 before writes. The
 original Axum example mounts only the real account router with fixed synthetic
 HMAC and native publish enabled, no checker, login, browser, worker or process
 startup. Both require owner-only private fixture root, exact dummy Unix PG
@@ -35,7 +37,23 @@ started/unknown/published no re-dispatch, non-Rust owner/unlicensed/canceled/
 missing video refusal exact status/body with unchanged DB. Assert original
 7-day inbox reference deadline before normalization. Baseline original-only
 also verifies successful published receipt copying to a new batch without
-outbox. C does not yet cover batch ownership/copy/rebind, arbitrary typed
-payload, credential/auth HTTP, multi-platform, legacy outbox/recovery,
-concurrent requests or failure/rollback fault injection; runtime remains
-unchanged and route coverage not advanced.
+outbox. Additional explicit batch Rust/C oracle: same original source/protocol and
+fixture guards. Batch is locked after task and before account; exact target
+identity admitted; same-batch receipt priority wins over a newer other-batch
+receipt; submitted/published copies preserve history without dispatch;
+unbound unknown or submitting rows rebind and only never-started/unleased
+submitting repairs dispatch. Mixed rebinding and new mixed admission,
+unresolved other batch, unrelated fixed target and another-task batch are
+exact no-write refusals. Malformed targets remain fixture-held 501 (no claim
+of Rust exact error parity for these). Full normalized rows compared across
+new, copy, submitted, rebind, repair and priority; only synthetic IDs and
+wall-clock timestamps normalized, with original inbox deadline asserted.
+Six simultaneous mixed Rust/C requests (three each) for both no-batch and
+explicit batch converge to one exact receipt/job/outbox/inbox, with original
+task status distinction. Injected immediate outbox failure and deferred
+inbox commit failure both return 500 in both engines and leave exact
+pre-request DB rows unchanged. Successful full suite exit0.
+
+Arbitrary typed payload, credential/auth HTTP, multi-platform, broader
+expected-target validation and legacy collision/recovery remain outside
+qualification; runtime remains unchanged and route coverage not advanced.

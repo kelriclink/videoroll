@@ -79,11 +79,11 @@ def trace(path,root,binary):
     conns=[l for l in lines if "connect(" in l]
     assert conns and all(("AF_UNIX" in l and f'sun_path="{root}/pg/.s.PGSQL.5432"' in l) or ("AF_UNIX" in l and 'sun_path="/var/run/nscd/socket"' in l and "= -1 ENOENT" in l) for l in conns),conns
 
-def driver(root,db,marker,t):
+def driver(root,db,marker,t,b=None):
     env={"PATH":os.environ["PATH"],"VR_SAU_INTAKE_FIXTURE_ROOT":str(root),
          "VR_SAU_INTAKE_FIXTURE_DATABASE_URL":db,"VR_SAU_INTAKE_FIXTURE_MARKER":marker}
-    path=root/"driver.trace"
-    p=subprocess.run(["strace","-f","-qq","-s","256","-e","trace=execve,execveat,connect","-o",str(path),str(DRIVER),t],env=env,capture_output=True,text=True,check=True)
+    path=root/("driver-"+uuid4().hex+".trace")
+    p=subprocess.run(["strace","-f","-qq","-s","256","-e","trace=execve,execveat,connect","-o",str(path),str(DRIVER),t]+([b] if b else []),env=env,capture_output=True,text=True,check=True)
     trace(path,root,DRIVER);v=json.loads(p.stdout);
     if v["status"]==500:print(p.stderr,flush=True)
     return v["status"],v["body"]
@@ -92,7 +92,10 @@ def normalize(s,t):
     for op in s["ops"]:
         assert datetime.fromisoformat(op["bili_sync_reference_deadline"])-datetime.fromisoformat(op["created_at"])==timedelta(days=7)
     ids={t:"TASK"}
-    for table in ("jobs","events","ops","assets"):
+    # Canonicalize by chronological creation order, not random UUID lexical order.
+    s=dict(s)
+    for table in ("batches","jobs","events","ops","assets"):
+        s[table]=sorted(s[table],key=lambda r:(r["created_at"],r["id"]))
         for i,row in enumerate(s[table]):ids[row["id"]]=table+str(i)
     def walk(v):
         if isinstance(v,str):
@@ -144,6 +147,57 @@ def main():
                     rr=request(port,rt);cr=driver(root,db,marker,ct)
                     assert rr==cr and state(ct)==before,(opts,rr,cr)
                 print("PASS fixed native direct no-batch Rust/C new admission, replay, repair, never requeue started/unknown/published, four refusal cases; full normalized DB rows")
+                # Fixed explicit batch cases, same source semantics and complete normalized rows.
+                def seeded(case):
+                    t=task();b=batch(t,correct=(case!="wrong"))
+                    if case=="copy":prior(t,batch(t),"published",True)
+                    if case=="submitted":prior(t,batch(t),"submitted",True)
+                    if case=="unbound":prior(t,status="unknown")
+                    if case=="repair":prior(t)
+                    if case=="unresolved":prior(t,batch(t),"unknown")
+                    if case=="mixed":
+                        prior(t,batch(t,mixed=True),"published",True)
+                    if case=="mixed-new":batch(t,mixed=True)
+                    if case=="exact":
+                        prior(t,b,"published",True);prior(t,batch(t),"unknown")
+                    if case=="foreign":b=batch(task())
+                    return t,b
+                for case in ("new","copy","submitted","unbound","repair","unresolved","mixed","mixed-new","exact","wrong","foreign"):
+                    rt,rb=seeded(case);ct,cb=seeded(case);before=state(ct)
+                    rr=request(port,rt,rb);cr=driver(root,db,marker,ct,cb)
+                    if case in ("unresolved","mixed","mixed-new","wrong","foreign"):
+                        assert rr==cr and rr[0]>=400 and state(ct)==before,(case,rr,cr)
+                    else:
+                        assert rr[0]==cr[0]==200 and request(port,ct,cb)==cr,(case,rr,cr)
+                        assert normalize(state(rt),rt)==normalize(state(ct),ct),(case,normalize(state(rt),rt),normalize(state(ct),ct))
+                        snap=state(ct);assert driver(root,db,marker,ct,cb)==cr and state(ct)==snap,case
+                # Unsupported arbitrary target shape is held by fixture before writes.
+                ct=task();cb=batch(ct)
+                f.sql(f"UPDATE publish_batches SET expected_targets='[]' WHERE id='{cb}'")
+                before=state(ct);assert driver(root,db,marker,ct,cb)[0]==501 and state(ct)==before
+                # Six concurrent cross-language intake callers, both batch and no batch.
+                for explicit in (False,True):
+                    ct=task();cb=batch(ct) if explicit else None
+                    with ThreadPoolExecutor(max_workers=6) as ex:
+                        fs=[ex.submit(request,port,ct,cb) if k%2 else ex.submit(driver,root,db,marker,ct,cb) for k in range(6)]
+                        replies=[x.result() for x in fs]
+                    assert all(x==replies[0] and x[0]==200 for x in replies),replies
+                    snap=state(ct);assert len(snap["jobs"])==len(snap["ops"])==len(snap["events"])==1
+                    assert snap["task"]["status"]==("rendered" if explicit else "publishing")
+                # Transaction failures: outbox statement + deferred inbox constraint rollback.
+                f.sql("CREATE FUNCTION fixture_direct_fail() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'fixture rollback'; END;$$")
+                for table,deferred in (("outbox_events",False),("operation_inbox",True)):
+                    timing="CONSTRAINT TRIGGER fixture_direct_fail AFTER INSERT" if deferred else "TRIGGER fixture_direct_fail BEFORE INSERT"
+                    clause=" DEFERRABLE INITIALLY DEFERRED" if deferred else ""
+                    f.sql(f"CREATE {timing} ON {table}{clause} FOR EACH ROW EXECUTE FUNCTION fixture_direct_fail()")
+                    try:
+                        for engine in ("rust","c"):
+                            t=task();b=batch(t);snap=state(t)
+                            out=request(port,t,b) if engine=="rust" else driver(root,db,marker,t,b)
+                            assert out==(500,{"detail":"internal server error"}) and state(t)==snap,(table,engine,out)
+                    finally:f.sql(f"DROP TRIGGER fixture_direct_fail ON {table}")
+                f.sql("DROP FUNCTION fixture_direct_fail()")
+                print("PASS fixed direct explicit batch admit/copy/submitted/rebind/repair/exact priority + mixed/unresolved/wrong/foreign held, six cross-language concurrent no-batch/batch, immediate/deferred rollback",flush=True)
             print("PASS original no-worker native direct intake lifecycle baseline",flush=True)
         finally:
             if rust:stop(rust);trace(rust[3],root,RUST)

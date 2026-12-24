@@ -1,4 +1,4 @@
-/* Test-only fixed no-batch native SAU admission; never run a publisher. */
+/* Test-only fixed native SAU admission; never run a publisher. */
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/db.h"
 #include "videoroll/crypto.h"
@@ -34,6 +34,8 @@ static bool pred(vr_db_transaction *tx,const char *sql,int n,const char *const p
 }
 
 #define A "11111111-1111-4111-8111-000000000073"
+#define EXPECTED "[{\"platform\":\"xiaohongshu\",\"account_id\":\"" A "\",\"key\":\"xiaohongshu:" A "\"}]"
+#define OTHER "[{\"platform\":\"douyin\",\"account_id\":\"" A "\"}]"
 #define NAME "fixture-direct-xhs"
 #define META "{\"title\":\"Fixed fixture direct SAU\",\"desc\":\"Fixture description\",\"tags\":[\"fixture\"]}"
 static bool receipt(vr_db_transaction *tx,const char *job,char **body,vr_error *e){
@@ -62,8 +64,8 @@ static unsigned enqueue(vr_db_transaction *tx,const char *job,vr_error *e,const 
     status=200;
 done: free(actual);vr_db_result_free(r);return status;
 }
-static void run(vr_db_pool *db,const char *task){
-    char video[128],job[37],*body=NULL;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+static void run(vr_db_pool *db,const char *task,const char *batch){
+    char video[128],job[37],result_job[37],*body=NULL;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
     vr_error e;vr_error_clear(&e);bool found=false,published=false,repair=false;
     unsigned status=500;const char *detail="internal server error";
     snprintf(video,sizeof(video),"v2/render/%s/fixture.mp4",task);
@@ -74,6 +76,16 @@ static void run(vr_db_pool *db,const char *task){
     if(!col(r,1,"rust")||col(r,2,"unknown")){status=409;detail="conflict: native SAU publication requires a Rust-owned licensed task";goto done;}
     published=col(r,0,"published");bool canceled=col(r,0,"canceled");
     vr_db_result_free(r);r=NULL;
+    /* Exact synthetic canonical list or a fixed known other-target list.
+     * All broader expected_targets validation remains outside this fixture. */
+    if(batch){
+        const char *bp[]={batch,task,EXPECTED,OTHER};
+        if(!query(tx,"SELECT expected_targets=$3::jsonb,expected_targets=$4::jsonb FROM publish_batches WHERE id=$1::uuid AND task_id=$2::uuid FOR UPDATE",4,bp,&r,&e))goto done;
+        if(!vr_db_result_rows(r)){status=400;detail="invalid input: publish batch does not belong to this task";goto done;}
+        if(!col(r,0,"t")){if(col(r,1,"t")){status=400;detail="invalid input: publish target is not part of this batch";}
+            else{status=501;detail="fixed synthetic batch targets required";}goto done;}
+        vr_db_result_free(r);r=NULL;
+    }
     const char *ap[]={A};
     if(!query(tx,"SELECT platform::text,is_active,check_state,name,secrets_encrypted='' FROM accounts WHERE id=$1::uuid FOR UPDATE",1,ap,&r,&e))goto done;
     if(!vr_db_result_rows(r)||!col(r,0,"xiaohongshu")||!col(r,1,"t")){status=400;detail="invalid input: active account for platform not found";goto done;}
@@ -82,10 +94,25 @@ static void run(vr_db_pool *db,const char *task){
     vr_db_result_free(r);r=NULL;
     if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE runtime_engine='rust-sau-login' AND status IN('pending','processing') AND request_json->>'platform'='xiaohongshu' AND request_json->>'account_name'='" NAME "')",0,NULL,&found,&e))goto done;
     if(found){status=409;detail="conflict: account is busy; wait for browser login";goto done;}
-    const char *prior[]={task,A};
-    if(!query(tx,"SELECT id::text,(state::text='submitting' AND started_at IS NULL AND lease_until IS NULL) FROM publish_jobs WHERE task_id=$1::uuid AND platform::text='xiaohongshu' AND account_id=$2::uuid AND state::text IN('submitting','submitted','unknown','published') ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",2,prior,&r,&e))goto done;
+    const char *prior[]={task,A,batch};
+    if(!query(tx,"SELECT id::text,(state::text='submitting' AND started_at IS NULL AND lease_until IS NULL),batch_id::text,state::text FROM publish_jobs WHERE task_id=$1::uuid AND platform::text='xiaohongshu' AND account_id=$2::uuid AND state::text IN('submitting','submitted','unknown','published') ORDER BY CASE WHEN $3::uuid IS NULL OR batch_id IS NOT DISTINCT FROM $3::uuid THEN 0 ELSE 1 END,created_at DESC,id DESC LIMIT 1 FOR UPDATE",3,prior,&r,&e))goto done;
     if(vr_db_result_rows(r)){
-        size_t n=0;const char *s=vr_db_result_value(r,0,0,&n);if(!s||n!=36)goto done;memcpy(job,s,36);job[36]=0;repair=col(r,1,"t");vr_db_result_free(r);r=NULL;
+        size_t n=0;const char *s=vr_db_result_value(r,0,0,&n);if(!s||n!=36)goto done;memcpy(job,s,36);job[36]=0;memcpy(result_job,job,sizeof job);repair=col(r,1,"t");
+        size_t bn=0;bool same=batch&&col(r,2,batch),unbound=vr_db_result_value(r,0,2,&bn)==NULL;
+        bool copyable=col(r,3,"submitted")||col(r,3,"published");
+        vr_db_result_free(r);r=NULL;
+        if(batch&&!same){
+            if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1')",1,p,&found,&e))goto done;
+            if(found){status=409;detail="conflict: mixed publication receipt cannot be rebound";goto done;}
+            if(copyable){
+                if(!uuid4(result_job))goto done;
+                const char *cp[]={result_job,batch,job};
+                if(!command(tx,"INSERT INTO publish_jobs(id,task_id,batch_id,platform,account_id,bili_account_id,cover_key,meta_json,state,external_id,external_url,bvid,aid,response_json,started_at,finished_at) SELECT $1::uuid,task_id,$2::uuid,platform,account_id,bili_account_id,cover_key,meta_json || jsonb_build_object('reused_from_job_id',id::text),state,external_id,external_url,bvid,aid,response_json,started_at,finished_at FROM publish_jobs WHERE id=$3::uuid",3,cp,true,&e))goto done;
+            }else if(unbound){
+                const char *bp[]={job,batch};
+                if(!command(tx,"UPDATE publish_jobs SET batch_id=$2::uuid,updated_at=now() WHERE id=$1::uuid",2,bp,true,&e))goto done;
+            }else{status=409;detail="conflict: prior batch has unresolved submission; reconcile before publishing";goto done;}
+        }
         if(repair){status=enqueue(tx,job,&e,&detail);if(status!=200)goto done;status=500;}
     }else{
         vr_db_result_free(r);r=NULL;
@@ -96,12 +123,13 @@ static void run(vr_db_pool *db,const char *task){
         if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND storage_key=$2 AND kind::text IN('video_raw','video_final','video_dubbed'))",2,vp,&found,&e))goto done;
         if(!found){status=400;detail="invalid input: video asset does not belong to task";goto done;}
         if(!uuid4(job))goto done;
-        const char *pj[]={job,task,A,video,META};
-        if(!command(tx,"INSERT INTO publish_jobs(id,task_id,platform,account_id,meta_json,state) SELECT $1::uuid,$2::uuid,platform,id,jsonb_build_object('platform','xiaohongshu','account_id',id,'account_name','" NAME "','video',jsonb_build_object('type','storage','key',$4::text),'cover',NULL,'meta',$5::jsonb,'platform_options','{}'::jsonb),'submitting' FROM accounts WHERE id=$3::uuid",5,pj,true,&e))goto done;
+        memcpy(result_job,job,sizeof job);
+        const char *pj[]={job,task,A,video,META,batch};
+        if(!command(tx,"INSERT INTO publish_jobs(id,task_id,batch_id,platform,account_id,meta_json,state) SELECT $1::uuid,$2::uuid,$6::uuid,platform,id,jsonb_build_object('platform','xiaohongshu','account_id',id,'account_name','" NAME "','video',jsonb_build_object('type','storage','key',$4::text),'cover',NULL,'meta',$5::jsonb,'platform_options','{}'::jsonb),'submitting' FROM accounts WHERE id=$3::uuid",6,pj,true,&e))goto done;
         status=enqueue(tx,job,&e,&detail);if(status!=200)goto done;status=500;
-        if(!published&&!command(tx,"UPDATE tasks SET status='publishing',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid",1,p,true,&e))goto done;
+        if(!batch&&!published&&!command(tx,"UPDATE tasks SET status='publishing',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid",1,p,true,&e))goto done;
     }
-    if(!receipt(tx,job,&body,&e))goto done;
+    if(!receipt(tx,result_job,&body,&e))goto done;
     if(!vr_db_transaction_commit(tx,&e)){tx=NULL;goto done;}tx=NULL;status=200;
 done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
     if(status==500)fprintf(stderr,"fixture SQL failure: %.200s\n",e.message);
@@ -158,7 +186,7 @@ static bool private_net(void){
 int main(int argc,char **argv){
     const char *url=getenv("VR_SAU_INTAKE_FIXTURE_DATABASE_URL"),*root=getenv("VR_SAU_INTAKE_FIXTURE_ROOT"),*marker=getenv("VR_SAU_INTAKE_FIXTURE_MARKER");
     struct stat st;vr_db_pool *db=NULL;vr_db_result *r=NULL;vr_error err;unsigned char id[16];
-    if(argc!=2||strlen(argv[1])!=36U||!vr_agent_uuid_parse(argv[1],36U,id)||!fixture_root(root)||
+    if((argc!=2&&argc!=3)||(argc==3&&(strlen(argv[2])!=36U||!vr_agent_uuid_parse(argv[2],36U,id)))||strlen(argv[1])!=36U||!vr_agent_uuid_parse(argv[1],36U,id)||!fixture_root(root)||
        lstat(root,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&077U)||
        !marker||strlen(marker)!=32||!hex32(marker)||!exact_fixture_url(url,root)||!clean_pg_env()||!private_net()||!private_socket(root)||
        !vr_db_pool_open(url,2,3,&db,&err))return 2;
@@ -166,5 +194,5 @@ int main(int argc,char **argv){
     bool guard=vr_db_query_params(db,"SELECT 1 FROM sau_direct_intake_fixture_marker WHERE marker=$1",1,p,&r,&err)&&vr_db_result_rows(r)==1;
     vr_db_result_free(r);
     if(!guard){vr_db_pool_close(db);return 2;}
-    run(db,argv[1]);vr_db_pool_close(db);return 0;
+    run(db,argv[1],argc==3?argv[2]:NULL);vr_db_pool_close(db);return 0;
 }
