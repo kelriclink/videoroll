@@ -370,6 +370,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_subtitle_embedding_text_fixture PRIVATE vr_services vr_crypto)
     target_compile_options(vr_subtitle_embedding_text_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Synthetic knowledge-create vector bind tuple only, no SQL/model.
+    add_executable(vr_knowledge_write_row_driver EXCLUDE_FROM_ALL
+        tests/knowledge_write_row_driver.c src/services/knowledge_write_row_fixture.c
+        src/services/rag_original_hit_fixture.c)
+    target_include_directories(vr_knowledge_write_row_driver PRIVATE include)
+    target_link_libraries(vr_knowledge_write_row_driver PRIVATE vr_yyjson PkgConfig::ICU_UC m)
+    target_compile_options(vr_knowledge_write_row_driver PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     add_executable(vr_knowledge_vector_bind_test EXCLUDE_FROM_ALL
         tests/knowledge_vector_bind.c src/services/knowledge_vector_bind.c src/services/subtitle_embedding_text.c)
     target_link_libraries(vr_knowledge_vector_bind_test PRIVATE vr_services vr_crypto)
