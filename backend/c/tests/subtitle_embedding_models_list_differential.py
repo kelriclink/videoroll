@@ -77,6 +77,24 @@ def main():
                 a=compare(body,exact=False)
                 assert a[0] in (400,422),(body,a)
                 print("PASS typed/syntax rejection",body,a[0],flush=True)
+            # Typed IgnoredAny accepts out-of-range numbers in fields
+            # that are not model_dir; this does not change selected paths.
+            for body in (b'{"unknown":1e1000}',
+                         b'{"unknown":{"a":[-1e1000,1e-99999]},"model_dir":null}',
+                         b'{"model_dir\\u0000":1e1000,"model_dir":null}',
+                         b'{"deep":' + b'['*200 + b'1e1000' + b']'*200 + b'}'):
+                assert compare(body,200)==compare(b"{}",200)
+            for body,status in ((b'{"model_dir":1e1000}',400),
+                                (b'{"model_dir":1,"unknown":1e1000}',422),
+                                (b'{"model_dir":null,"unknown":1e1000,"model_dir":null}',422),
+                                (b'{"unknown":1e+}',400)):
+                compare(body,status,exact=False)
+            # Known literal errors preserve original serde/Axum line/column.
+            for body,status in ((b"",400),(b" \n  ",400),(b"null",422),(b"\n true",422),
+                                (b"false",422),(b"[]",422),(b"[null,null]",400),
+                                (b'[ "x\\\"y",\n null]',400)):
+                compare(body,status,exact=True)
+            print("PASS typed ignored raw numbers and eight exact literal errors",flush=True)
             for mime in ("application/json; charset=utf-8","application/problem+json","APPLICATION/JSON"):
                 compare(b"{}",200,mime)
             for mime in ("text/plain","application/json;broken","",None):

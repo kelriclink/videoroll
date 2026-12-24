@@ -10,6 +10,11 @@ int vr_subtitle_embedding_root_select(const char *configured,size_t configured_l
 /* GET read-only server-configured root; no mkdir or delete. */
 int vr_subtitle_embedding_models_read(vr_db_pool *db,pthread_mutex_t *config_lane,
                                        const atomic_bool *cancelled,char **response,vr_error *error);
+/* Pure typed ModelDirRequest parser; status 200 returns owned optional
+ * string + original length, failures return owned plain error if available. */
+int vr_subtitle_embedding_dir_request(const char *body,size_t length,
+                                      char **supplied,size_t *supplied_len,
+                                      char **response);
 /* POST accepts an authenticated user-supplied root like original
  * ModelDirRequest. Input length-aware; no filesystem mutation/load. */
 int vr_subtitle_embedding_models_list(vr_db_pool *db,pthread_mutex_t *config_lane,

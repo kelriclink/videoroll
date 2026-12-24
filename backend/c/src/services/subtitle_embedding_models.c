@@ -3,6 +3,8 @@
 #include "videoroll/subtitle_translate_settings.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
+#include "yyjson.h"
+#include <stdio.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -275,38 +277,145 @@ int vr_subtitle_embedding_models_read(vr_db_pool *db,pthread_mutex_t *config_lan
                                        const atomic_bool *cancelled,char **response,vr_error *e) {
     return embedding_inventory(db,config_lane,NULL,0U,cancelled,response,e);
 }
+/* Axum Json<ModelDirRequest> uses typed serde deserialization, not
+ * serde_json::Value. Unknown fields are IgnoredAny, including otherwise
+ * unrepresentable finite/exponent number literals. Preserve grammar with
+ * yyjson's raw-number flag, but do not interpret ignored numeric contents.
+ * The existing body cap and filesystem/config/authorization lanes remain. */
+static bool json_space(char c){return c==' '||c=='\t'||c=='\r'||c=='\n';}
+static char *typed_location_error(const char *prefix,const char *detail,
+                                  const char *body,size_t offset){
+    size_t line=1U,column=0U;
+    for(size_t i=0;i<offset;++i){
+        if(body[i]=='\n'){++line;column=0U;}else ++column;
+    }
+    char text[256];
+    int n=snprintf(text,sizeof(text),"%s: %s at line %zu column %zu",
+                   prefix,detail,line,column);
+    return n>=0&&(size_t)n<sizeof(text)?strdup(text):NULL;
+}
+static char *literal_root_error(const char *body,size_t length){
+    const char *prefix="Failed to deserialize the JSON body into the target type";
+    size_t first=0,last=length;
+    while(first<last&&json_space(body[first]))++first;
+    while(last>first&&json_space(body[last-1U]))--last;
+    size_t n=last-first;
+    const char *detail=NULL;
+    if(n==4U&&!memcmp(body+first,"null",4U))
+        detail="invalid type: null, expected struct ModelDirRequest";
+    else if(n==4U&&!memcmp(body+first,"true",4U))
+        detail="invalid type: boolean `true`, expected struct ModelDirRequest";
+    else if(n==5U&&!memcmp(body+first,"false",5U))
+        detail="invalid type: boolean `false`, expected struct ModelDirRequest";
+    else if(n>=2U&&body[first]=='['&&body[last-1U]==']'){
+        size_t pos=first+1U;
+        while(pos<last-1U&&json_space(body[pos]))++pos;
+        if(pos==last-1U)detail="invalid length 0, expected struct ModelDirRequest with 1 element";
+    }
+    return detail?typed_location_error(prefix,detail,body,last):NULL;
+}
+/* Pure parser, returns owned optional model_dir (including embedded NUL
+ * bytes) and plain error text. Only a qualified valid body reaches storage. */
+int vr_subtitle_embedding_dir_request(const char *body,size_t length,
+                                      char **supplied,size_t *supplied_len,
+                                      char **response){
+    if(!supplied||!supplied_len||!response)return 500;
+    *supplied=NULL;*supplied_len=0U;*response=NULL;
+    if(!body&&length==0U)body="";
+    if(!body||length>2U*1024U*1024U){
+        *response=strdup("Failed to parse the request body as JSON");
+        return *response?400:500;
+    }
+    size_t first=0U;
+    while(first<length&&json_space(body[first]))++first;
+    if(first==length){
+        *response=typed_location_error("Failed to parse the request body as JSON",
+            "EOF while parsing a value",body,length);
+        return *response?400:500;
+    }
+    yyjson_doc *doc=yyjson_read(body,length,0U);
+    bool raw=false;
+    if(!doc){
+        /* Only use raw-number fallback to admit a fully valid typed shape
+         * where skipped values may contain numbers outside the f64 range.
+         * Check a recognized numeric value's range separately below;
+         * never let an overflow in model_dir become a valid string. */
+        doc=yyjson_read(body,length,YYJSON_READ_NUMBER_AS_RAW);
+        raw=true;
+    }
+    if(!doc){
+        *response=strdup("Failed to parse the request body as JSON");
+        return *response?400:500;
+    }
+    yyjson_val *root=yyjson_doc_get_root(doc),*field=NULL;
+    bool valid=false,extra=false;
+    if(yyjson_is_obj(root)){
+        valid=true;
+        size_t i,n;yyjson_val *key,*value;
+        yyjson_obj_foreach(root,i,n,key,value){
+            if(yyjson_get_len(key)!=9U||memcmp(yyjson_get_str(key),"model_dir",9U))continue;
+            if(field){valid=false;break;}
+            field=value;
+        }
+    }else if(yyjson_is_arr(root)&&yyjson_arr_size(root)>=1U){
+        field=yyjson_arr_get_first(root);valid=true;extra=yyjson_arr_size(root)>1U;
+    }
+    if(valid&&field&&!yyjson_is_null(field)&&!yyjson_is_str(field))valid=false;
+    int status;
+    if(valid&&extra){
+        /* ModelDirRequest's sequence visitor accepts one field, then
+         * serde_json::Deserializer::end_seq consumes comma and points at
+         * the first extra element. A valid yyjson sequence proves syntax. */
+        size_t pos=first+1U;
+        while(pos<length&&json_space(body[pos]))++pos;
+        if(pos<length&&body[pos]=='"'){
+            ++pos;
+            while(pos<length){
+                char c=body[pos++];
+                if(c=='\\'&&pos<length){++pos;continue;}
+                if(c=='"')break;
+            }
+        }else if(pos<=length&&length-pos>=4U)pos+=4U; /* null */
+        while(pos<length&&json_space(body[pos]))++pos;
+        if(pos<length&&body[pos]==',')++pos;
+        while(pos<length&&json_space(body[pos]))++pos;
+        *response=typed_location_error("Failed to parse the request body as JSON",
+            "trailing characters",body,pos<length?pos+1U:pos);
+        status=*response?400:500;
+    }else if(valid){
+        status=200;
+        if(field&&yyjson_is_str(field)){
+            *supplied_len=yyjson_get_len(field);
+            *supplied=malloc(*supplied_len+1U);
+            if(!*supplied)status=500;
+            else {memcpy(*supplied,yyjson_get_str(field),*supplied_len);(*supplied)[*supplied_len]=0;}
+        }
+    }else if(raw&&(yyjson_is_raw(root)||yyjson_is_raw(field))){
+        /* Only a recognized numeric value is subject to serde's f64
+         * overflow check. A separate small DOM parse distinguishes it
+         * from an ordinary integer beside an ignored large number. */
+        yyjson_val *number=yyjson_is_raw(root)?root:field;
+        yyjson_doc *typed_number=yyjson_read(yyjson_get_raw(number),yyjson_get_len(number),0U);
+        *response=strdup(typed_number?"Failed to deserialize the JSON body into the target type"
+            :"Failed to parse the request body as JSON");
+        status=*response?(typed_number?422:400):500;
+        yyjson_doc_free(typed_number);
+    }else{
+        *response=literal_root_error(body,length);
+        if(!*response)*response=strdup("Failed to deserialize the JSON body into the target type");
+        status=*response?422:500;
+    }
+    yyjson_doc_free(doc);return status;
+}
 int vr_subtitle_embedding_models_list(vr_db_pool *db,pthread_mutex_t *config_lane,
                                        const char *body,size_t length,const atomic_bool *cancelled,
                                        char **response,vr_error *e) {
     *response=NULL;
     if(cancelled&&atomic_load(cancelled))return 503;
-    vr_json_document *doc=NULL;
-    if(!body||!vr_json_parse(body,length,2U*1024U*1024U,&doc,e)){
-        *response=strdup("Failed to parse the request body as JSON");
-        return *response?400:500;
-    }
-    vr_json_value root=vr_json_root_value(doc),field=NULL;
-    bool valid=false,extra=false;
-    if(vr_json_value_is_object(doc,root)&&vr_json_object_key_count(doc,"model_dir")<=1U){
-        field=vr_json_object_get_value(doc,root,"model_dir");valid=true;
-    }else if(vr_json_value_is_array(doc,root)&&vr_json_value_size(doc,root)>=1U){
-        field=vr_json_array_get_value(doc,root,0U);valid=true;extra=vr_json_value_size(doc,root)>1U;
-    }
-    const char *supplied=NULL;size_t supplied_len=0;
-    if(valid&&field&&!vr_json_value_is_null(doc,field)&&
-       !vr_json_value_is_string(doc,field,&supplied,&supplied_len))valid=false;
-    int status;
-    if(valid&&extra){
-        /* Serde tuple deserializes the first field then rejects a trailing
-         * sequence element as bad JSON, not a data type error. */
-        *response=strdup("Failed to parse the request body as JSON: trailing characters");
-        status=*response?400:500;
-    }else if(valid)status=embedding_inventory(db,config_lane,supplied,supplied_len,cancelled,response,e);
-    else{
-        *response=strdup("Failed to deserialize the JSON body into the target type");
-        status=*response?422:500;
-    }
-    vr_json_document_free(doc);return status;
+    char *supplied=NULL;size_t supplied_len=0U;
+    int status=vr_subtitle_embedding_dir_request(body,length,&supplied,&supplied_len,response);
+    if(status==200)status=embedding_inventory(db,config_lane,supplied,supplied_len,cancelled,response,e);
+    free(supplied);return status;
 }
 int vr_subtitle_whisper_models_read(const atomic_bool *cancelled,char **response,vr_error *e) {
     const char *root=getenv("SUBTITLE_WHISPER_MODEL_DIR");
