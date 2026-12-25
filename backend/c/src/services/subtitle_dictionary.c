@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_dictionary.h"
 #include "videoroll/subtitle_knowledge_term.h"
+#include "videoroll/subtitle_knowledge_execution.h"
 #include "videoroll/agent_verification.h"
 #include "yyjson.h"
 #include <math.h>
@@ -470,11 +471,12 @@ static char *promote_sources_json(const char *name,const char *slug,const char *
     }
     yyjson_mut_doc_free(doc);return result;
 }
-/* Entry/source and the settings row are already SHARE-locked in this
- * transaction. No-vector write exactly preserves existing embeddings. */
-static int promote_no_key_write(vr_db_transaction *tx,const char *entry_id,const char *status_input,size_t status_length,
+/* Shared source projection: caller holds entry/source SHARE locks.
+ * Owned dynamic fields and borrowed fixed literals; never calls a model. */
+static int promote_project(vr_db_transaction *tx,const char *entry_id,const char *status_input,size_t status_length,
                          double confidence,const char *rag_domain,const atomic_bool *cancelled,int64_t deadline,
-                         char item[37],vr_error *error){
+                         vr_knowledge_term_row *out,vr_error *error){
+    memset(out,0,sizeof(*out));
     vr_db_result *r=NULL;
     char *term=NULL,*norm=NULL,*target=NULL,*domain=NULL,*description=NULL,*aliases=NULL,*sources=NULL,*status=NULL,*translation=NULL;
     int code=500;
@@ -513,14 +515,54 @@ static int promote_no_key_write(vr_db_transaction *tx,const char *entry_id,const
     if(!end||*end||!isfinite(quality))quality=0.;
     double final=fmin(1.,fmax(0.,fmax(quality,confidence)));
     vr_db_result_free(r);r=NULL;
-    const vr_knowledge_term_row row={.kind="term",.term=term,.normalized=norm,.translation=translation,
+    *out=(vr_knowledge_term_row){.kind="term",.term=term,.normalized=norm,.translation=translation,
         .target_lang=target,.domain=domain,.aliases_json=aliases,.title="",.content="",.description=description,
         .sources_json=sources,.status=status,.created_by="dictionary_import",.confidence=final};
-    code=vr_knowledge_term_write_no_vector(tx,&row,VR_KNOWLEDGE_TERM_DICTIONARY_DEDUPE,cancelled,deadline,item,error);
+    term=norm=target=domain=description=aliases=sources=status=translation=NULL;code=200;
 done:
     vr_db_result_free(r);free(term);free(norm);free(target);free(domain);free(description);free(aliases);free(sources);free(status);free(translation);
     return code;
 }
+/* Fixed literals are borrowed; release only the common projected fields. */
+static void promote_project_clear(vr_knowledge_term_row *row){
+    free(row->term);free(row->normalized);free(row->translation);free(row->target_lang);
+    free(row->domain);free(row->aliases_json);free(row->description);free(row->sources_json);free(row->status);
+    memset(row,0,sizeof(*row));
+}
+static int promote_no_key_write(vr_db_transaction *tx,const char *entry_id,const char *status_input,size_t status_length,
+                         double confidence,const char *rag_domain,const atomic_bool *cancelled,int64_t deadline,
+                         char item[37],vr_error *error){
+    vr_knowledge_term_row row={0};
+    int code=promote_project(tx,entry_id,status_input,status_length,confidence,rag_domain,cancelled,deadline,&row,error);
+    if(code==200)code=vr_knowledge_term_write_no_vector(tx,&row,VR_KNOWLEDGE_TERM_DICTIONARY_DEDUPE,cancelled,deadline,item,error);
+    promote_project_clear(&row);return code;
+}
+static int promote_decode(vr_json_document *doc,char id[37],const char **status_input,
+                          size_t *status_length,double *confidence){
+    *status_input="approved";*status_length=8U;*confidence=.85;
+    vr_json_value root=vr_json_root_value(doc),uuid=NULL,st=NULL,conf=NULL;bool trailing=false;
+    if(vr_json_root_is_object(doc)){
+        static const char *const keys[]={"entry_id","status","confidence"};
+        for(size_t i=0;i<3;++i)if(vr_json_object_key_count(doc,keys[i])>1)return 422;
+        uuid=vr_json_object_get_value(doc,root,"entry_id");
+        st=vr_json_object_get_value(doc,root,"status");conf=vr_json_object_get_value(doc,root,"confidence");
+    }else if(vr_json_value_is_array(doc,root)){
+        size_t n=vr_json_value_size(doc,root);if(!n)return 422;
+        trailing=n>3;uuid=vr_json_array_get_value(doc,root,0);
+        if(n>1)st=vr_json_array_get_value(doc,root,1);
+        if(n>2)conf=vr_json_array_get_value(doc,root,2);
+    }else return 422;
+    if(!promote_uuid(doc,uuid,id))return 422;
+    if(st&&!vr_json_value_is_string(doc,st,status_input,status_length))return 422;
+    if(conf&&!vr_json_value_number(doc,conf,confidence))return 422;
+    return trailing?400:200;
+}
+static const char promote_entry_sql[]=
+"SELECT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.translations)='array'"
+       " THEN e.translations ELSE '[]'::jsonb END) AS x(v) WHERE jsonb_typeof(v)='string' AND"
+       " btrim(v#>>'{}'," PROMOTE_SPACE_SQL ")<>''),COALESCE(" PROMOTE_JSON_SAFE("e.translations") " AND "
+       PROMOTE_JSON_SAFE("e.aliases") " AND " PROMOTE_JSON_SAFE("e.tags") " AND " PROMOTE_JSON_SAFE("e.examples") " AND " PROMOTE_JSON_SAFE("e.metadata") ",false)"
+       " FROM translation_dictionary_entries e JOIN translation_dictionary_sources s ON s.id=e.source_id WHERE e.id=$1::uuid FOR SHARE OF e,s";
 int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,
                      const char *raw,size_t raw_length,char **response,vr_error *error){
     *response=NULL;vr_error_clear(error);
@@ -534,25 +576,9 @@ int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const a
     if(!vr_json_parse(raw,raw_length,2U*1024U*1024U,&doc,error)){
         status=400;payload="{\"detail\":\"invalid JSON request\"}";goto done;
     }
-    vr_json_value root=vr_json_root_value(doc),uuid=NULL,st=NULL,conf=NULL;bool trailing=false;
-    if(vr_json_root_is_object(doc)){
-        static const char *const keys[]={"entry_id","status","confidence"};
-        for(size_t i=0;i<3;++i)if(vr_json_object_key_count(doc,keys[i])>1)goto invalid;
-        uuid=vr_json_object_get_value(doc,root,"entry_id");
-        st=vr_json_object_get_value(doc,root,"status");conf=vr_json_object_get_value(doc,root,"confidence");
-    }else if(vr_json_value_is_array(doc,root)){
-        /* Serde derived structs also accept a positional JSON sequence. */
-        size_t n=vr_json_value_size(doc,root);
-        if(!n)goto invalid;
-        trailing=n>3;
-        uuid=vr_json_array_get_value(doc,root,0);
-        if(n>1)st=vr_json_array_get_value(doc,root,1);
-        if(n>2)conf=vr_json_array_get_value(doc,root,2);
-    }else goto invalid;
-    if(!promote_uuid(doc,uuid,id))goto invalid;
-    if(st&&!vr_json_value_is_string(doc,st,&status_input,&status_length))goto invalid;
-    if(conf&&!vr_json_value_number(doc,conf,&confidence))goto invalid;
-    if(trailing){status=400;payload="{\"detail\":\"invalid JSON request\"}";goto done;}
+    int decoded=promote_decode(doc,id,&status_input,&status_length,&confidence);
+    if(decoded==422)goto invalid;
+    if(decoded==400){status=400;payload="{\"detail\":\"invalid JSON request\"}";goto done;}
     const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
     if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){
         status=409;payload="{\"detail\":\"conflict: V1 dictionary writes disabled\"}";goto done;
@@ -577,11 +603,7 @@ int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const a
     /* Match original ENTRY_SELECT join and first nonblank actual JSON string:
      * disabled entry/source is still eligible; do not rely on translation_text. */
     if(!vr_db_transaction_query(tx,
-       "SELECT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.translations)='array'"
-       " THEN e.translations ELSE '[]'::jsonb END) AS x(v) WHERE jsonb_typeof(v)='string' AND"
-       " btrim(v#>>'{}'," PROMOTE_SPACE_SQL ")<>''),COALESCE(" PROMOTE_JSON_SAFE("e.translations") " AND "
-       PROMOTE_JSON_SAFE("e.aliases") " AND " PROMOTE_JSON_SAFE("e.tags") " AND " PROMOTE_JSON_SAFE("e.examples") " AND " PROMOTE_JSON_SAFE("e.metadata") ",false)"
-       " FROM translation_dictionary_entries e JOIN translation_dictionary_sources s ON s.id=e.source_id WHERE e.id=$1::uuid FOR SHARE OF e,s",
+       promote_entry_sql,
        1,(const char *const[]){id},&result,error))goto done;
     if(promote_cancelled(cancelled))goto interrupted;
     if(vr_db_result_rows(result)==0){
@@ -626,6 +648,104 @@ done:
     vr_json_document_free(doc);free(rag_domain);free(success);
     if(!*response)*response=strdup(payload);
     return *response?status:500;
+}
+
+
+/* Source-only full provider path, independent of existing no-key HTTP
+ * handler. No repository target defines this additional numeric gate.
+ * Trusted owning worker must independently qualify auth/raw ingress/MIME
+ * and bounded env-key source; never take an authority flag from a request. */
+int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_length,
+    const char *configured_env_key,const atomic_bool *cancelled,int64_t deadline,
+    char **response,vr_error *error){
+    if(!response)return 500;
+    *response=NULL;vr_error_clear(error);
+#if !defined(VR_WITH_UNQUALIFIED_DICTIONARY_PROMOTION) || VR_WITH_UNQUALIFIED_DICTIONARY_PROMOTION != 1 || \
+    !defined(VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES) || VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES != 1 || \
+    !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
+    (void)db;(void)raw;(void)raw_length;(void)configured_env_key;(void)cancelled;(void)deadline;
+    *response=strdup("{\"detail\":\"dictionary promotion embedding and persistence are not qualified\"}");
+    return *response?501:500;
+#else
+    vr_json_document *doc=NULL;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    vr_knowledge_term_row row={0};char *domain=NULL;char id[37],item[37]={0};double confidence=.85;
+    const char *status_input="approved";size_t status_length=8U;
+    int status=500;const char *payload="{\"detail\":\"internal server error\"}";
+    if(!vr_knowledge_term_active(cancelled,deadline))goto interrupted;
+    if(!vr_json_parse(raw,raw_length,2U*1024U*1024U,&doc,error)){
+        status=400;payload="{\"detail\":\"invalid JSON request\"}";goto done;
+    }
+    status=promote_decode(doc,id,&status_input,&status_length,&confidence);
+    if(status!=200){payload=status==422?"{\"detail\":\"invalid dictionary promotion body\"}":"{\"detail\":\"invalid JSON request\"}";goto done;}
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){status=409;payload="{\"detail\":\"conflict: V1 dictionary writes disabled\"}";goto done;}
+    if(!isfinite(confidence)||confidence<0.||confidence>1.){
+        status=400;payload="{\"detail\":\"invalid input: confidence must be between 0 and 1\"}";goto done;
+    }
+    status=500;
+    if(!vr_db_transaction_begin(db,&tx,error)||
+       !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&r,error))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!vr_db_transaction_query(tx,promote_entry_sql,1,(const char *const[]){id},&r,error))goto done;
+    if(vr_db_result_rows(r)==0){status=404;payload="{\"detail\":\"resource not found: dictionary entry not found\"}";goto done;}
+    const char *eligible=vr_db_result_value(r,0,0,NULL),*safe=vr_db_result_value(r,0,1,NULL);
+    if(!eligible||!safe)goto done;
+    if(strcmp(safe,"t")){status=503;payload="{\"detail\":\"dictionary promotion source data exceeds bounds\"}";goto done;}
+    bool translated=!strcmp(eligible,"t");if(!translated&&strcmp(eligible,"f"))goto done;
+    vr_db_result_free(r);r=NULL;
+    /* Original Entry eagerly decodes both Chrono fields before semantic
+     * translation decision. Qualify only conventional finite AD range. */
+    if(!vr_db_transaction_query(tx,
+      "SELECT COALESCE(isfinite(created_at) AND isfinite(updated_at) AND "
+      "created_at>=TIMESTAMPTZ '0001-01-01T00:00:00Z' AND created_at<TIMESTAMPTZ '10000-01-01T00:00:00Z' AND "
+      "updated_at>=TIMESTAMPTZ '0001-01-01T00:00:00Z' AND updated_at<TIMESTAMPTZ '10000-01-01T00:00:00Z',false) "
+      "FROM translation_dictionary_entries WHERE id=$1::uuid",1,(const char *const[]){id},&r,error))goto done;
+    const char *dates=vr_db_result_value(r,0,0,NULL);
+    if(!dates||strcmp(dates,"t"))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!translated){status=400;payload="{\"detail\":\"invalid input: dictionary entry has no translation\"}";goto done;}
+    if(!vr_knowledge_term_active(cancelled,deadline))goto interrupted;
+    /* view(raw).rag_domain.as_str().unwrap_or("").trim(): read only that
+     * nonsecret field after proving whole bounded Value, including absent
+     * config default. B96 reloads the embedding settings independently. */
+    static const char cfg[]=
+      "WITH raw AS MATERIALIZED (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.translate'),'null'::jsonb) AS v)"
+      "SELECT CASE WHEN " PROMOTE_JSON_SAFE("v") " THEN CASE WHEN jsonb_typeof(v->'rag_domain')='string' "
+      "AND octet_length(v->>'rag_domain')<=1048576 THEN v->>'rag_domain' "
+      "WHEN jsonb_typeof(v->'rag_domain')='string' THEN NULL ELSE '' END END FROM raw";
+    if(!vr_db_transaction_query(tx,cfg,0,NULL,&r,error)||vr_db_result_rows(r)!=1)goto done;
+    const char *d=vr_db_result_value(r,0,0,NULL);
+    if(!d){status=501;payload="{\"detail\":\"dictionary promotion settings exceed qualified bounds\"}";goto done;}
+    domain=promote_trim_text(d);if(!domain)goto done;
+    vr_db_result_free(r);r=NULL;
+    status=promote_project(tx,id,status_input,status_length,confidence,domain,cancelled,deadline,&row,error);
+    if(status!=200){if(status==503)goto interrupted;goto done;}
+    /* Original Entry/settings snapshot is retained in owned row. Release
+     * PostgreSQL SHARE/read locks before embedding or the persistence
+     * transaction. Never call B96 while holding the active no-key lane. */
+    vr_db_transaction_rollback(tx);tx=NULL;
+    if(!vr_knowledge_term_active(cancelled,deadline))goto interrupted;
+    status=vr_knowledge_dictionary_execute_row(db,&row,configured_env_key,cancelled,deadline,item,error);
+    if(status==200){
+        unsigned char identity[16];
+        if(item[36]!=0||strlen(item)!=36U||!vr_agent_uuid_parse(item,36U,identity)){status=500;goto done;}
+        char receipt[80];int n=snprintf(receipt,sizeof(receipt),"{\"knowledge_item_id\":\"%s\"}",item);
+        if(n<0||(size_t)n>=sizeof(receipt)){status=500;goto done;}
+        *response=strdup(receipt);if(!*response)status=500;
+    }else if(status==503)goto interrupted;
+    else if(status==409)payload="{\"detail\":\"conflict: V1 dictionary writes disabled\"}";
+    else if(status==501)payload="{\"detail\":\"dictionary promotion embedding and persistence are not qualified\"}";
+    else if(status==502)payload="{\"detail\":\"upstream temporarily unavailable\"}";
+    else if(status==400)payload="{\"detail\":\"invalid input: dictionary promotion embedding configuration invalid\"}";
+    goto done;
+interrupted:
+    status=503;payload="{\"detail\":\"dictionary promotion validation interrupted or busy\"}";
+done:
+    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
+    vr_json_document_free(doc);free(domain);promote_project_clear(&row);
+    if(!*response)*response=strdup(payload);
+    return *response?status:500;
+#endif
 }
 
 int vr_dictionary_lookup(vr_db_pool *db,const char *raw,size_t raw_length,

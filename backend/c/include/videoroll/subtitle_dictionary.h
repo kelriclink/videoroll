@@ -22,4 +22,9 @@ int vr_dictionary_lookup(vr_db_pool *db,const char *raw,size_t raw_length,
  * no raw secret/URL projection, model or network. */
 int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,
                       const char *raw,size_t raw_length,char **response,vr_error *error);
+/* Dormant B117 full row projection → B96 worker execution. Hard default-off
+ * before parser/settings/DB; caller must qualify raw/auth/MIME/env snapshot. */
+int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_length,
+    const char *configured_env_key,const atomic_bool *cancelled,int64_t deadline,
+    char **response,vr_error *error);
 #endif
