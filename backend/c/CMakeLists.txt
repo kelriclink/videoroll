@@ -118,6 +118,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/publish_platforms.c
         src/services/bilibili_settings.c
         src/services/bilibili_auth.c
+        src/services/bilibili_account_control.c
         src/services/bilibili_job.c
         src/services/bilibili_read.c
         src/services/bilibili_discovery.c
