@@ -350,6 +350,147 @@ done:
     return okay;
 }
 
+/* Standalone config receives serde_json::Value (last decoded key wins)
+ * and then deserializes the entire PublishAllRequest before validation.
+ * The other request modes retain their existing parser. */
+static bool publish_string_shape(const vr_json_document *doc,vr_json_value v) {
+    const char *text;size_t len;
+    return vr_json_value_is_string(doc,v,&text,&len);
+}
+static bool standalone_publish_payload(const vr_json_document *doc,vr_json_value payload,
+                                       char **serialized,vr_error *error) {
+    enum {ACCOUNT,PLATFORMS,ACCOUNTS,VIDEO,PARTS,COVER,MODE,META,METAS,OPTIONS,SKIP,FORCE,FRESH,FIELDS};
+    static const char *const names[FIELDS]={"account_id","platforms","account_ids","video_key","video_parts",
+        "cover_key","typeid_mode","meta","platform_meta","platform_options","skip_review","force_retry","fresh_batch"};
+    vr_json_value vals[FIELDS]={0};
+    static const size_t strings[]={ACCOUNT,VIDEO,COVER,MODE},maps[]={ACCOUNTS,METAS,OPTIONS};
+    const char *platforms[4]={0};
+    size_t n;
+    const char *typed_error="invalid after_render PublishAllRequest";
+    *serialized=NULL;
+    if(!vr_json_value_is_object(doc,payload))return invalid(error,typed_error);
+    for(size_t i=0;i<vr_json_value_size(doc,payload);++i){
+        const char *k;size_t len;vr_json_value v;
+        if(!vr_json_object_entry_at(doc,payload,i,&k,&len,&v))return false;
+        size_t j=0;
+        for(;j<FIELDS;++j)if(platform_is(k,len,names[j]))break;
+        if(j==FIELDS||vals[j])return invalid(error,typed_error);
+        vals[j]=v;
+    }
+    for(size_t j=0;j<COUNT(strings);++j){
+        vr_json_value v=vals[strings[j]];
+        if(v&&!vr_json_value_is_null(doc,v)&&!publish_string_shape(doc,v))
+            return invalid(error,typed_error);
+    }
+    for(size_t j=0;j<COUNT(maps);++j){
+        vr_json_value v=vals[maps[j]];
+        if(v&&!vr_json_value_is_object(doc,v))return invalid(error,typed_error);
+    }
+    if(vals[PARTS]&&!vr_json_value_is_null(doc,vals[PARTS])&&!vr_json_value_is_array(doc,vals[PARTS]))
+        return invalid(error,typed_error);
+    if(vals[PLATFORMS]&&!vr_json_value_is_null(doc,vals[PLATFORMS])){
+        if(!vr_json_value_is_array(doc,vals[PLATFORMS]))return invalid(error,typed_error);
+        for(size_t i=0;i<vr_json_value_size(doc,vals[PLATFORMS]);++i)
+            if(!publish_string_shape(doc,vr_json_array_get_value(doc,vals[PLATFORMS],i)))
+                return invalid(error,typed_error);
+    }
+    for(size_t i=0;vals[ACCOUNTS]&&i<vr_json_value_size(doc,vals[ACCOUNTS]);++i){
+        const char *k;size_t len;vr_json_value v;
+        if(!vr_json_object_entry_at(doc,vals[ACCOUNTS],i,&k,&len,&v)||
+           !publish_string_shape(doc,v))return invalid(error,typed_error);
+    }
+    bool bypass=false;
+    for(size_t j=SKIP;j<=FRESH;++j){
+        bool flag=false;
+        if(vals[j]&&!vr_json_value_is_bool(doc,vals[j],&flag))return invalid(error,typed_error);
+        bypass|=flag;
+    }
+    if(!vals[PLATFORMS]||vr_json_value_is_null(doc,vals[PLATFORMS]))
+        return invalid(error,"explicit after_render platforms required");
+    n=vr_json_value_size(doc,vals[PLATFORMS]);
+    if(!n||n>4U||bypass||(vals[PARTS]&&vr_json_value_is_array(doc,vals[PARTS])&&vr_json_value_size(doc,vals[PARTS])))
+        return invalid(error,"after_render requires explicit targets without bypass, forced retry, fresh batch or preselected P2");
+    for(size_t i=0;i<n;++i){
+        const char *p=string(doc,vr_json_array_get_value(doc,vals[PLATFORMS],i));
+        if(!p||(strcmp(p,"bilibili")&&strcmp(p,"douyin")&&strcmp(p,"xiaohongshu")&&strcmp(p,"kuaishou")))
+            return invalid(error,"unsupported SAU publish platform");
+        for(size_t j=0;j<i;++j)if(!strcmp(p,platforms[j]))
+            return invalid(error,"duplicate after_render platform");
+        platforms[i]=p;
+        vr_json_value account=vals[ACCOUNTS]?vr_json_object_get_value(doc,vals[ACCOUNTS],p):NULL;
+        if(!account)account=vals[ACCOUNT];
+        if(account&&!vr_json_value_is_null(doc,account)){
+            const char *text;size_t len;char normalized[37];
+            if(!vr_json_value_is_string(doc,account,&text,&len)||!vr_subtitle_uuid(text,len,normalized))
+                return invalid(error,"invalid after_render account UUID");
+        }else if(strcmp(p,"bilibili"))return invalid(error,"explicit SAU account required for after_render");
+        vr_json_value meta=vals[METAS]?vr_json_object_get_value(doc,vals[METAS],p):NULL;
+        if(!meta&&vals[META]&&!vr_json_value_is_null(doc,vals[META]))meta=vals[META];
+        if(meta){
+            if(!strcmp(p,"bilibili")){
+                char *raw=NULL,*normalized=NULL;size_t length=0;
+                bool ok=vr_json_value_write(doc,meta,2U*1024U*1024U,&raw,&length,error)&&
+                    vr_publish_meta_normalize_json(raw,length,&normalized,error);
+                free(raw);free(normalized);if(!ok)return false;
+            }else if(!validate_sau_meta(doc,meta,p,error))return false;
+        }else if(strcmp(p,"bilibili"))return invalid(error,"explicit SAU metadata required for after_render");
+    }
+    for(size_t j=0;j<COUNT(maps);++j){
+        vr_json_value map=vals[maps[j]];
+        for(size_t i=0;map&&i<vr_json_value_size(doc,map);++i){
+            const char *key;size_t len;vr_json_value v;
+            if(!vr_json_object_entry_at(doc,map,i,&key,&len,&v)||!requested_platform(key,len,platforms,n))
+                return invalid(error,"after_render settings for unrequested platform");
+        }
+    }
+    if(vals[MODE]&&!vr_json_value_is_null(doc,vals[MODE])){
+        const char *mode=string(doc,vals[MODE]);
+        if(!requested_platform("bilibili",8U,platforms,n))return invalid(error,"typeid_mode requires Bilibili");
+        if(!mode||(strcmp(mode,"meta")&&strcmp(mode,"bilibili_predict")&&strcmp(mode,"ai_summary")))
+            return invalid(error,"unsupported after_render typeid_mode");
+    }
+    for(size_t i=0;vals[OPTIONS]&&i<vr_json_value_size(doc,vals[OPTIONS]);++i){
+        const char *key;size_t len;vr_json_value v;
+        char *raw=NULL;size_t length=0;
+        if(!vr_json_object_entry_at(doc,vals[OPTIONS],i,&key,&len,&v))return false;
+        bool ok=vr_json_value_is_object(doc,v)&&vr_json_value_write(doc,v,16384U,&raw,&length,error);
+        free(raw);if(!ok)return invalid(error,"invalid after_render platform options");
+    }
+    const size_t keys[]={VIDEO,COVER};
+    for(size_t j=0;j<COUNT(keys);++j)if(vals[keys[j]]&&!vr_json_value_is_null(doc,vals[keys[j]])){
+        const char *key;size_t len;
+        if(!vr_json_value_is_string(doc,vals[keys[j]],&key,&len))return invalid(error,typed_error);
+        if(!len)vals[keys[j]]=NULL;
+        else if(!vr_storage_key_valid(key,len))return invalid(error,"invalid storage key");
+    }
+    /* Rust validates nested metadata copies, not their stored Value. Only
+     * video_parts and empty optional storage keys are rewritten. */
+    vals[PARTS]=NULL;
+    vr_json_document *out=NULL,*empty=NULL;char *raw=NULL;size_t length=0;bool ok=false;
+    if(!vr_json_parse("{}",2U,2U,&out,error)||!vr_json_parse("{}",2U,2U,&empty,error))goto done;
+    for(size_t j=0;j<FIELDS;++j){
+        if(vals[j]){
+            if(!vr_json_object_copy_value_last(out,names[j],doc,vals[j],error))goto done;
+        }else if(j==ACCOUNTS||j==METAS||j==OPTIONS){
+            if(!vr_json_object_copy_value(out,names[j],empty,vr_json_root_value(empty),error))goto done;
+        }else if(j>=SKIP){
+            if(!vr_json_object_set_bool(out,names[j],false,error))goto done;
+        }else if(!vr_json_object_set_null(out,names[j],error))goto done;
+    }
+    /* The setters above make out mutable. vr_json_write supports that
+     * document; the canonical immutable-only writer does not. SQL binds
+     * this bounded string as JSONB, so object ordering is immaterial. */
+    if(!vr_json_write(out,&raw,&length,error))goto done;
+    if(!raw||!length||length>2U*1024U*1024U){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"after_render payload encode failed");
+        goto done;
+    }
+    *serialized=raw;raw=NULL;ok=true;
+done:
+    free(raw);vr_json_document_free(empty);vr_json_document_free(out);
+    return ok;
+}
+
 static bool validate_after_render_publish(const vr_json_document *doc,
                                           vr_json_value payload,
                                           char **serialized, vr_error *error) {
@@ -591,7 +732,7 @@ static bool parse_options(const vr_json_document *doc, vr_json_value input,
     return true;
 }
 
-static bool parse_policy(vr_subtitle_request *request, vr_json_value root, vr_error *error) {
+static bool parse_policy(vr_subtitle_request *request,vr_json_value root,bool standalone,vr_error *error) {
     static const char *const artifacts_fields[] = {"source_segments_key", "final_subtitle_segments_key"};
     static const char *const selective_fields[] = {"indices", "base_translated_segments_key", "translation_context_key"};
     static const char *const after_fields[] = {"publish", "publish_payload", "payload", "runtime_profile"};
@@ -606,6 +747,9 @@ static bool parse_policy(vr_subtitle_request *request, vr_json_value root, vr_er
 
     vr_json_value selective = optional(doc, root, "selective_retranslate");
     if (selective != NULL) {
+        if(standalone&&vr_json_value_is_object(doc,selective)&&vr_json_value_size(doc,selective)!=0U&&
+           request->explicit_profile&&request->automatic)
+            return invalid(error,"native selective retranslation freezes the prior source configuration; runtime_profile=true is not supported");
         if (!keys_allowed(doc, selective, selective_fields, COUNT(selective_fields),
                           "selective_retranslate", error)) return false;
         request->selective = vr_json_value_size(doc, selective) != 0U;
@@ -619,8 +763,10 @@ static bool parse_policy(vr_subtitle_request *request, vr_json_value root, vr_er
         vr_json_value base = optional(doc, selective, "base_translated_segments_key");
         if (base != NULL) {
             request->base_segments_key = string(doc, base);
-            if (request->base_segments_key == NULL)
-                return invalid(error, "base snapshot key must be string");
+            if (request->base_segments_key == NULL) {
+                if(!standalone)return invalid(error,"base snapshot key must be string");
+                request->standalone_invalid_base=true;
+            }
         }
         vr_json_value context = optional(doc, selective, "translation_context_key");
         const char *context_key = string(doc, context);
@@ -677,14 +823,13 @@ static bool parse_policy(vr_subtitle_request *request, vr_json_value root, vr_er
     if (request->after_render && !request->explicit_publish && !use_profile)
         return invalid(error, "after_render publish requires explicit payload or runtime_profile=true");
     if (request->explicit_publish &&
-        !validate_after_render_publish(doc, payload,
-                                       &request->after_render_publish_json, error))
+        !(standalone ? standalone_publish_payload(doc,payload,&request->after_render_publish_json,error)
+                     : validate_after_render_publish(doc,payload,&request->after_render_publish_json,error)))
         return false;
     return true;
 }
 
-bool vr_subtitle_read_request(const char *body, size_t length,
-                              vr_subtitle_request *request, vr_error *error) {
+static bool read_request(const char *body,size_t length,vr_subtitle_request *request,bool standalone,vr_error *error) {
     static const char *const fields[] = {"task_id", "runtime_profile", "resume", "prefer_youtube_subtitles",
         "youtube_subtitle_mode", "input", "asr", "translate", "output", "artifacts",
         "selective_retranslate", "output_prefix", "after_render"};
@@ -725,7 +870,7 @@ bool vr_subtitle_read_request(const char *body, size_t length,
     if (!keys_allowed(doc, root, fields, COUNT(fields), "subtitle job", error)) return false;
     if (!vr_json_object_string(doc, "task_id", &value, &n) ||
         !vr_subtitle_uuid(value, n, request->task_id)) return invalid(error, "task_id must be UUID");
-    if (!parse_policy(request, root, error)) return false;
+    if (!parse_policy(request,root,standalone,error)) return false;
     vr_json_value prefix = vr_json_object_get_value(doc, root, "output_prefix");
     if (prefix != NULL) {
         char expected[43];
@@ -837,6 +982,13 @@ done:
     vr_json_document_free(subtitle);
     vr_json_document_free(render);
     return okay;
+}
+
+bool vr_subtitle_read_request(const char *body,size_t length,vr_subtitle_request *request,vr_error *error) {
+    return read_request(body,length,request,false,error);
+}
+bool vr_subtitle_read_standalone_request(const char *body,size_t length,vr_subtitle_request *request,vr_error *error) {
+    return read_request(body,length,request,true,error);
 }
 
 void vr_subtitle_request_free(vr_subtitle_request *request) {

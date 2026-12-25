@@ -1,6 +1,7 @@
 #include "videoroll/subtitle_jobs.h"
 
 #include "subtitle_request.h"
+#include "subtitle_standalone_admission.h"
 #include "videoroll/storage.h"
 #include "videoroll/dubbing_status.h"
 #include "videoroll/task_publish_reconcile.h"
@@ -773,19 +774,20 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     char raw_sha[65];
     int code = 500;
     *response = NULL;
-    if (!vr_subtitle_read_request(body, length, &request, error)) goto done;
+    if (action_mode==0 ? !vr_subtitle_read_standalone_request(body,length,&request,error) :
+        !vr_subtitle_read_request(body,length,&request,error)) goto done;
     const char *const task[] = {request.task_id};
     if (!vr_db_transaction_begin(database, &tx, error) ||
-        !vr_db_transaction_query(tx, action_mode==1?retranslate_task_sql:task_sql, 1, task, &row, error)) goto done;
+        !vr_db_transaction_query(tx, (action_mode==0||action_mode==1)?retranslate_task_sql:task_sql, 1, task, &row, error)) goto done;
     if (vr_db_result_rows(row) != 1U) {
         vr_error_set(error, VR_ERROR_NOT_FOUND, action_mode == 2
                      ? "V2-owned task not found" : "V2 task not found");
         goto done;
     }
-    if (action_mode==1) {
+    if (action_mode==0||action_mode==1) {
         const char *time_guard=vr_db_result_value(row,0U,3U,NULL);
         if (!time_guard || strcmp(time_guard,"ok")) {
-            vr_error_set(error,VR_ERROR_INTERNAL,"retranslation task timestamps cannot decode as Chrono UTC");goto done;
+            vr_error_set(error,VR_ERROR_INTERNAL,action_mode==1?"retranslation task timestamps cannot decode as Chrono UTC":"subtitle task timestamps cannot decode as Chrono UTC");goto done;
         }
     }
     const char *status = vr_db_result_value(row, 0U, 0U, NULL);
@@ -843,6 +845,9 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     }
     if (request.selective &&
         !selective_indices_are_integers(request.document, request.selective_indices, error)) goto done;
+    if(action_mode==0&&request.standalone_invalid_base) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"base snapshot key must be string");goto done;
+    }
     if (request.selective &&
         !vr_subtitle_retranslate_prepare(tx, root, &request, &selective_overrides, error)) goto done;
     if (request.explicit_publish) {
@@ -941,7 +946,8 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     }
     if (action_mode != 2 && !check_subtitle_overrides_limit(overrides, error)) goto done;
     const char *parameters[] = {request.task_id, overrides};
-    if (!vr_db_transaction_query(tx, latest_sql, 2, parameters, &row, error)) goto done;
+    if (action_mode==0 ? !vr_standalone_latest(tx, request.task_id, overrides, &row, error) :
+        !vr_db_transaction_query(tx, latest_sql, 2, parameters, &row, error)) goto done;
     bool existing = false;
     if (vr_db_result_rows(row) == 1U) {
         const char *state = vr_db_result_value(row, 0U, 1U, NULL);
@@ -951,7 +957,11 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
             goto done;
         }
         if (strcmp(state, "running") == 0 && stage != NULL && strcmp(stage, "subtitle") == 0) {
-            if (strcmp(vr_db_result_value(row, 0U, 3U, NULL), "t") != 0) {
+            bool settings_match=false;
+            if (action_mode==0) {
+                if(!vr_standalone_prior(row,true,&settings_match,error))goto done;
+            } else settings_match=strcmp(vr_db_result_value(row,0U,3U,NULL),"t")==0;
+            if (!settings_match) {
                 vr_error_set(error, VR_ERROR_CONFLICT,
                              "same stage already running with different settings; cannot mutate an active generation");
                 goto done;
@@ -962,11 +972,11 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
             vr_error_set(error, VR_ERROR_CONFLICT,
                          "another workflow is active or paused; stop or resume it before restarting");
             goto done;
-        }
+        } else if (action_mode==0&&!vr_standalone_prior(row,false,NULL,error))goto done;
     }
     vr_db_result_free(row);
     row = NULL;
-    if (existing && action_mode != 1 && action_mode != 2) {
+    if (existing && action_mode != 0 && action_mode != 1 && action_mode != 2) {
         if (!vr_db_transaction_query(tx, existing_job_sql, 2,
                 (const char *const[]){flow_id, action_mode == 2 ? "2" :
                                       action_mode == 3 ? "3" : "0"}, &row, error)) goto done;
@@ -992,12 +1002,27 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
             vr_db_result_free(row);
             row = NULL;
         }
-        if (!vr_db_transaction_query(tx, insert_sql, 4,
+        if(action_mode==0) {
+            if(!vr_standalone_insert(tx,request.task_id,overrides,request.selective,&row,error))goto done;
+        } else if (!vr_db_transaction_query(tx, insert_sql, 4,
                 (const char *const[]){request.task_id, overrides,
                                       request.selective ? "1" : action_mode == 2 ? "2" :
                                       action_mode == 3 ? "3" : "0",
                                       (action_mode == 1 || action_mode == 2) ? "true" : "false"},
                 &row, error)) goto done;
+    }
+    if(action_mode==0) {
+        /* The standalone scheduler returns a durable workflow only after
+         * commit; its separate WorkflowInfo and job lookup are authoritative. */
+        if(!existing) {
+            const char *id=vr_db_result_value(row,0U,0U,NULL);
+            if(!id||strlen(id)!=36U){vr_error_set(error,VR_ERROR_INTERNAL,"standalone workflow result unavailable");goto done;}
+            memcpy(flow_id,id,sizeof(flow_id));
+        }
+        vr_db_result_free(row);row=NULL;
+        bool committed=vr_db_transaction_commit(tx,error);tx=NULL;
+        if(committed)code=vr_standalone_receipt(database,flow_id,request.selective,response,error);
+        goto done;
     }
     if (action_mode == 1 || action_mode == 2) {
         /* Rust restart_at commits before reading the latest subtitle receipt.
@@ -1072,8 +1097,10 @@ done:
 
 int vr_subtitle_job_create(vr_db_pool *database, const char *root, const char *body,
                            size_t length, char **response, vr_error *error) {
-    return subtitle_job_create(database, root, body, length, 0, NULL, NULL,
-                               response, error);
+    char *normalized=NULL;size_t n=0U;*response=NULL;
+    if(!vr_standalone_normalize(body,length,&normalized,&n,error))return error_status(error);
+    int status=subtitle_job_create(database,root,normalized,n,0,NULL,NULL,response,error);
+    free(normalized);return status;
 }
 
 int vr_subtitle_retranslate_action(vr_db_pool *database, const char *root,

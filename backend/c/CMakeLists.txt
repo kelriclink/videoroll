@@ -151,6 +151,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/task_youtube_download.c
         src/services/task_asset_delete.c
         src/services/subtitle_jobs.c
+        src/services/subtitle_standalone_admission.c
         src/services/subtitle_dictionary.c
         src/services/dictionary_import_core.c
         src/services/subtitle_knowledge.c

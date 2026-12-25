@@ -23,12 +23,15 @@ typedef struct {
     bool after_render;
     bool explicit_publish;
     bool selective;
+    bool standalone_invalid_base;
 } vr_subtitle_request;
 
 bool vr_subtitle_uuid(const char *input, size_t length, char output[37]);
 bool vr_subtitle_nonblank(const char *text, size_t length);
 bool vr_subtitle_read_request(const char *body, size_t length,
                               vr_subtitle_request *request, vr_error *error);
+bool vr_subtitle_read_standalone_request(const char *body,size_t length,
+                              vr_subtitle_request *request,vr_error *error);
 void vr_subtitle_request_free(vr_subtitle_request *request);
 
 bool vr_subtitle_resume_prepare(vr_db_transaction *tx, const char *root,

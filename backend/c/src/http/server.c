@@ -3688,6 +3688,10 @@ static int render_management_handler(struct lws *wsi, vr_http_session *session,
 
 static int subtitle_job_handler(struct lws *wsi, vr_http_session *session,
                                 const vr_http_context *context, const char *path) {
+    if(!strcmp(session->method,"POST")&&!worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,
+            "Expected request with `Content-Type: application/json`",
+            "text/plain; charset=utf-8",NULL,NULL);
     char *response = NULL;
     vr_error error;
     vr_error_clear(&error);
