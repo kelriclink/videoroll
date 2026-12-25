@@ -21,8 +21,12 @@ static void hold(vr_bili_browser_result *out){
 #include "videoroll/bilibili_direct_prepare.h"
 #include "videoroll/bilibili_job.h"
 #if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1
+#if defined(VR_WITH_BILI_BROWSER_QUALIFIED_METADATA) && VR_WITH_BILI_BROWSER_QUALIFIED_METADATA == 1
 #include "videoroll/bilibili_read.h"
+#endif
+#if defined(VR_WITH_BILI_BROWSER_QUALIFIED_DISCOVERY) && VR_WITH_BILI_BROWSER_QUALIFIED_DISCOVERY == 1
 #include "videoroll/bilibili_discovery.h"
+#endif
 #endif
 #if defined(VR_WITH_BILI_BROWSER_DIRECT_ADMISSION) && VR_WITH_BILI_BROWSER_DIRECT_ADMISSION == 1
 #include "videoroll/bilibili_direct_enqueue.h"
@@ -54,6 +58,14 @@ struct vr_bili_browser_request {
     gate_span body;
     const atomic_bool *cancel,*stopping;
     int64_t deadline_ms;
+#if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1 && defined(VR_WITH_BILI_BROWSER_QUALIFIED_METADATA) && VR_WITH_BILI_BROWSER_QUALIFIED_METADATA == 1
+    /* Independent default-account owner scope, no constructor or pointer mint. */
+    const vr_bili_metadata_authority *metadata_authority;
+#endif
+#if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1 && defined(VR_WITH_BILI_BROWSER_QUALIFIED_DISCOVERY) && VR_WITH_BILI_BROWSER_QUALIFIED_DISCOVERY == 1
+    /* Independent public-only work ownership, no credential authority. */
+    const vr_bili_discovery_authority *discovery_authority;
+#endif
 #if defined(VR_WITH_BILI_BROWSER_DIRECT_ADMISSION) && VR_WITH_BILI_BROWSER_DIRECT_ADMISSION == 1 && defined(VR_WITH_BILI_BROWSER_DIRECT_TRUSTED_REVIEW) && VR_WITH_BILI_BROWSER_DIRECT_TRUSTED_REVIEW == 1
     /* Future qualified owned constructor must attach the independent
      * B163 unminted work authority; never derived from browser headers,
@@ -267,18 +279,9 @@ static unsigned recommend_preflight(const char *body,size_t n){
 done:
     vr_json_document_free(doc);return status;
 }
-#if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1
-/* This flag protects only dormant bridge discovery calls. Future actual
- * activation must also prove the existing discovery worker cannot run
- * concurrently (its cache is process-owned). */
-static atomic_flag discovery_busy=ATOMIC_FLAG_INIT;
-static bool no_test_origins(void){
-    return !getenv("VIDEOROLL_V2_ALLOW_TEST_BILIBILI_LOOPBACK")&&
-           !getenv("VIDEOROLL_V2_TEST_BILIBILI_BASE")&&
-           !getenv("VIDEOROLL_V2_ALLOW_TEST_BILI_DISCOVERY_LOOPBACK")&&
-           !getenv("VIDEOROLL_V2_TEST_BILI_DISCOVERY_BASE");
-}
-#endif
+/* No legacy external bridge fallback. Qualified metadata and discovery
+ * own distinct authority and transport/cache scope; ordinary server paths
+ * remain separate and unqualified. */
 #if defined(VR_WITH_BILI_BROWSER_RECOMMEND) && VR_WITH_BILI_BROWSER_RECOMMEND == 1
 /* Admission floor only, not an aggregate deadline guarantee. The future
  * owned worker must enforce this monotonic deadline through cancel and
@@ -490,17 +493,19 @@ void vr_bili_browser_dispatch(vr_db_pool *db,const vr_config *config,
 #else
         case RECOMMEND_TYPE:return;
 #endif
-#if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1
+#if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1 && defined(VR_WITH_BILI_BROWSER_QUALIFIED_METADATA) && VR_WITH_BILI_BROWSER_QUALIFIED_METADATA == 1
         case READ_TYPES:case READ_ME:
-            if(!no_test_origins())return;
-            status=vr_bilibili_metadata_read(db,op->operation==READ_TYPES,request->cancel,
-                request->stopping,request->deadline_ms,&answer,&error);break;
-        case READ_DISCOVERY:
-            if(!no_test_origins()||atomic_flag_test_and_set(&discovery_busy))return;
-            status=(int)vr_bilibili_discovery(db,refresh,request->cancel,&answer);
-            atomic_flag_clear(&discovery_busy);break;
+            status=vr_bilibili_metadata_read_qualified(db,op->operation==READ_TYPES,request->metadata_authority,
+                request->cancel,request->stopping,request->deadline_ms,&answer,&error);break;
 #else
-        case READ_TYPES:case READ_ME:case READ_DISCOVERY:(void)refresh;return;
+        case READ_TYPES:case READ_ME:return;
+#endif
+#if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1 && defined(VR_WITH_BILI_BROWSER_QUALIFIED_DISCOVERY) && VR_WITH_BILI_BROWSER_QUALIFIED_DISCOVERY == 1
+        case READ_DISCOVERY:
+            status=(int)vr_bilibili_discovery_qualified(db,refresh,request->discovery_authority,
+                request->cancel,request->stopping,request->deadline_ms,&answer);break;
+#else
+        case READ_DISCOVERY:(void)refresh;return;
 #endif
 #if defined(VR_WITH_BILI_BROWSER_DIRECT_ADMISSION) && VR_WITH_BILI_BROWSER_DIRECT_ADMISSION == 1
         case DIRECT_PUBLISH:
