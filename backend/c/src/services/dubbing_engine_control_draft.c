@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "videoroll/dubbing_engine_control_draft.h"
+#include "videoroll/dubbing_settings_control_draft.h"
+#include "videoroll/crypto.h"
+#include <strings.h>
 #include "videoroll/dubbing_status.h"
 #include "videoroll/json.h"
 #include <errno.h>
@@ -482,35 +485,115 @@ static unsigned yd_busy(vr_db_pool *db,bool transition,const atomic_bool *cancel
     return !ok?500U:(python||rust?409U:200U);
 }
 typedef enum {YD_UNWRITTEN,YD_PERSISTED,YD_COMMIT_UNCERTAIN} yd_persist;
-static yd_persist yd_write(int dir,const yd_control *old,bool enabled,bool resident){
-    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);if(!doc)return YD_UNWRITTEN;
-    yyjson_val *original=yyjson_doc_get_root(old->value);
-    yyjson_mut_val *root=yyjson_is_obj(original)?yyjson_val_mut_copy(doc,original):yyjson_mut_obj(doc);
+/* Private retained one-use settings attempt; never serialized in response.
+ * Legacy writer gets no attempt and keeps its exact behavior. Future
+ * process-crash recovery still needs durable owner receipt qualification. */
+typedef struct {
+    char temp_name[64];dev_t temp_dev;ino_t temp_ino;
+    bool temp_planned,temp_create_attempted,temp_created,temp_identity_known,write_complete,file_sync_confirmed;
+    bool temp_close_attempted,temp_close_uncertain,rename_attempted,rename_confirmed,dir_sync_confirmed,commit_confirmed;
+    bool readback_pin_opened,readback_fd_opened,readback_close_uncertain,verified;
+    bool producer_enter_attempted,producer_entered,producer_leave_attempted,producer_release_uncertain,lock_close_uncertain,runtime_close_uncertain;
+    bool cancel_after_commit,status_attempted,status_failed;
+} yd_settings_attempt;
+/* Qualified settings writer reuses original native atomic persistence.
+ * The legacy toggle path passes NULL runtime and retains its prior
+ * behavior. New private caller proves its runtime/control lock and
+ * retains any uncertain temporary pathname instead of unlinking it. */
+static bool yd_persist_scope(int dir,const char *runtime,int lock,const atomic_bool *cancel){
+    return !runtime||(!cancelled(cancel)&&same_runtime(runtime,dir)&&yd_named_lock(dir,lock,YD_LOCK));
+}
+static bool yd_verified_control_bytes(int dir,const struct stat *expected,const char *raw,size_t n,const atomic_bool *cancel,yd_settings_attempt *attempt){
+    int pin=openat(dir,YD_CONTROL,O_PATH|O_NOFOLLOW|O_CLOEXEC),fd=-1;struct stat a,b;bool ok=false;
+    if(pin<0)return false;
+    attempt->readback_pin_opened=true;
+    if(fstat(pin,&a)||!secure_meta(&a,false)||!yd_same_stamp(&a,expected)||a.st_nlink!=1||a.st_size!=(off_t)(n+1U))goto done;
+    char path[64];(void)snprintf(path,sizeof(path),"/proc/self/fd/%d",pin);
+    fd=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+    if(fd<0)goto done;attempt->readback_fd_opened=true;
+    if(fstat(fd,&b)||!yd_same_stamp(&a,&b))goto done;
+    char bytes[4096];size_t at=0;
+    while(at<n+1U&&!cancelled(cancel)){
+        size_t max=n+1U-at;if(max>sizeof(bytes))max=sizeof(bytes);
+        ssize_t got=read(fd,bytes,max);if(got<0&&errno==EINTR)continue;if(got<=0)goto done;
+        size_t count=(size_t)got,plain=at<n?n-at:0;if(plain>count)plain=count;
+        if((plain&&memcmp(bytes,raw+at,plain))||(count>plain&&(count-plain!=1U||bytes[plain]!='\n')))goto done;
+        at+=count;
+    }
+    if(at!=n+1U||cancelled(cancel))goto done;
+    char extra;ssize_t k;do{k=read(fd,&extra,1U);}while(k<0&&errno==EINTR&&!cancelled(cancel));
+    if(k==0&&!cancelled(cancel)&&!fstat(fd,&b)&&yd_same_stamp(&a,&b)&&
+       !fstatat(dir,YD_CONTROL,&b,AT_SYMLINK_NOFOLLOW)&&yd_same_stamp(&a,&b))ok=true;
+done:
+    if(fd>=0&&close(fd)!=0){attempt->readback_close_uncertain=true;ok=false;}
+    if(close(pin)!=0){attempt->readback_close_uncertain=true;ok=false;}return ok;
+}
+static yd_persist yd_persist_doc(int dir,const yd_control *old,yyjson_mut_doc *doc,
+    const char *runtime,int lock,const atomic_bool *cancel,yd_settings_attempt *attempt){
     char *raw=NULL;size_t n=0;yd_persist result=YD_UNWRITTEN;
-    if(!root||!yyjson_mut_obj_put(root,yyjson_mut_str(doc,"enabled"),yyjson_mut_bool(doc,enabled))||
-       !yyjson_mut_obj_put(root,yyjson_mut_str(doc,"resident"),yyjson_mut_bool(doc,resident)))goto done;
-    yyjson_mut_doc_set_root(doc,root);raw=yyjson_mut_write(doc,0,&n);
+    if((runtime&&!attempt)||(!runtime&&attempt)||!yd_persist_scope(dir,runtime,lock,cancel))goto done;
+    raw=yyjson_mut_write(doc,0,&n);
     if(!raw||!n||n>YD_CONTROL_CAP-1U||!yd_control_same(dir,old))goto done;
     unsigned char random[16];char name[64];static const char hex[]="0123456789abcdef";
     if(!random_bytes(random,sizeof(random)))goto done;
     memcpy(name,".control-",9U);
     for(size_t i=0;i<16U;++i){name[9U+i*2U]=hex[random[i]>>4];name[10U+i*2U]=hex[random[i]&15U];}
     name[41]=0;
+    if(runtime&&!yd_persist_scope(dir,runtime,lock,cancel))goto done;
+    if(attempt){
+        memcpy(attempt->temp_name,name,42U);attempt->temp_planned=true;
+        attempt->temp_create_attempted=true;
+        result=YD_COMMIT_UNCERTAIN; /* after pathname creation attempt, retain exact named evidence even on unknown */
+    }
     int fd=openat(dir,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(fd<0)goto done;
-    struct stat own,now;bool identified=fstat(fd,&own)==0&&secure_meta(&own,false)&&own.st_nlink==1,ok=identified;
+    if(attempt)attempt->temp_created=true;
+    struct stat own,now;bool known=fstat(fd,&own)==0;
+    if(attempt&&known){attempt->temp_identity_known=true;attempt->temp_dev=own.st_dev;attempt->temp_ino=own.st_ino;}
+    bool identified=known&&secure_meta(&own,false)&&own.st_nlink==1,ok=identified;
     size_t off=0;
-    while(ok&&off<n+1U){const char *src=off<n?raw+off:"\n";size_t remain=off<n?n-off:1U;ssize_t k=write(fd,src,remain);if(k<0&&errno==EINTR)continue;if(k<=0)ok=false;else off+=(size_t)k;}
+    while(ok&&off<n+1U&&(!runtime||!cancelled(cancel))){const char *src=off<n?raw+off:"\n";size_t remain=off<n?n-off:1U;ssize_t k=write(fd,src,remain);if(k<0&&errno==EINTR)continue;if(k<=0)ok=false;else off+=(size_t)k;}
+    if(runtime&&off!=n+1U)ok=false;
+    if(attempt&&ok)attempt->write_complete=true;
     if(ok)ok=fsync(fd)==0;
-    if(close(fd)!=0)ok=false;
+    if(attempt&&ok)attempt->file_sync_confirmed=true;
+    struct stat written={0};
+    if(runtime&&ok)ok=fstat(fd,&written)==0&&secure_meta(&written,false)&&written.st_nlink==1&&
+        written.st_dev==own.st_dev&&written.st_ino==own.st_ino&&written.st_size==(off_t)(n+1U);
+    if(attempt)attempt->temp_close_attempted=true;
+    if(close(fd)!=0){if(attempt)attempt->temp_close_uncertain=true;ok=false;}
     bool named=identified&&fstatat(dir,name,&now,AT_SYMLINK_NOFOLLOW)==0&&now.st_dev==own.st_dev&&now.st_ino==own.st_ino;
-    if(ok&&named&&yd_control_same(dir,old)){
+    if(ok&&named&&(!runtime||yd_same_stamp(&now,&written))&&yd_control_same(dir,old)&&yd_persist_scope(dir,runtime,lock,cancel)){
         result=YD_COMMIT_UNCERTAIN;
-        if(renameat(dir,name,dir,YD_CONTROL)==0&&fsync(dir)==0)result=YD_PERSISTED;
+        if(attempt)attempt->rename_attempted=true;
+        if(renameat(dir,name,dir,YD_CONTROL)==0){
+            if(attempt)attempt->rename_confirmed=true;
+            if(fsync(dir)==0){
+                if(attempt){attempt->dir_sync_confirmed=true;attempt->commit_confirmed=true;}
+                if(!runtime||(fstatat(dir,YD_CONTROL,&now,AT_SYMLINK_NOFOLLOW)==0&&secure_meta(&now,false)&&
+                   now.st_nlink==1&&now.st_dev==written.st_dev&&now.st_ino==written.st_ino&&now.st_size==written.st_size&&
+                   now.st_mtim.tv_sec==written.st_mtim.tv_sec&&now.st_mtim.tv_nsec==written.st_mtim.tv_nsec&&
+                   yd_verified_control_bytes(dir,&now,raw,n,cancel,attempt)&&
+                   yd_persist_scope(dir,runtime,lock,cancel))){
+                    result=YD_PERSISTED;if(attempt)attempt->verified=true;
+                }
+            }
+        }
         goto done; /* Retain uncertainty after any rename attempt. */
     }
-    if(named&&fstatat(dir,name,&now,AT_SYMLINK_NOFOLLOW)==0&&now.st_dev==own.st_dev&&now.st_ino==own.st_ino)(void)unlinkat(dir,name,0);
+    if(!runtime&&named&&fstatat(dir,name,&now,AT_SYMLINK_NOFOLLOW)==0&&now.st_dev==own.st_dev&&now.st_ino==own.st_ino)(void)unlinkat(dir,name,0);
 done:
-    free(raw);yyjson_mut_doc_free(doc);return result;
+    free(raw);return result;
+}
+static yd_persist yd_write(int dir,const yd_control *old,bool enabled,bool resident){
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);if(!doc)return YD_UNWRITTEN;
+    yyjson_val *original=yyjson_doc_get_root(old->value);
+    yyjson_mut_val *root=yyjson_is_obj(original)?yyjson_val_mut_copy(doc,original):yyjson_mut_obj(doc);
+    yd_persist result=YD_UNWRITTEN;
+    if(root&&yyjson_mut_obj_put(root,yyjson_mut_str(doc,"enabled"),yyjson_mut_bool(doc,enabled))&&
+       yyjson_mut_obj_put(root,yyjson_mut_str(doc,"resident"),yyjson_mut_bool(doc,resident))){
+        yyjson_mut_doc_set_root(doc,root);result=yd_persist_doc(dir,old,doc,NULL,-1,NULL,NULL);
+    }
+    yyjson_mut_doc_free(doc);return result;
 }
 #if defined(VR_WITH_YD_RESIDENT_OBSERVE_SOURCE) && VR_WITH_YD_RESIDENT_OBSERVE_SOURCE == 1
 #include "dubbing_resident_observe.inc"
@@ -616,6 +699,7 @@ done:
     return status==200U?vr_dubbing_status(config,db,false,cancel,body):reply(body,status,detail);
 }
 
+#include "dubbing_settings_control.inc"
 static bool engine_control_authority(void){return false;}
 
 unsigned int vr_dubbing_engine_control_draft(const vr_config *config,vr_db_pool *db,
