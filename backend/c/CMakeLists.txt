@@ -886,6 +886,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_executable(vr_v2_workflow_read_fixture EXCLUDE_FROM_ALL tests/v2_workflow_read_fixture.c)
         target_link_libraries(vr_v2_workflow_read_fixture PRIVATE vr_v2_workflow_read)
         target_compile_options(vr_v2_workflow_read_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        # Dormant V2 telemetry composition, no active HTTP/installation.
+        add_library(vr_v2_telemetry_draft STATIC EXCLUDE_FROM_ALL src/services/v2_telemetry_draft.c)
+        target_link_libraries(vr_v2_telemetry_draft PRIVATE vr_db vr_app vr_yyjson vr_v2_workflow_read vr_v2_workflow_jobs_read vr_workflow_event_read)
+        target_compile_options(vr_v2_telemetry_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # ASR successful response normalization only; no transport/audio.
         add_library(vr_subtitle_asr_success STATIC EXCLUDE_FROM_ALL src/services/subtitle_asr_success.c)
         target_include_directories(vr_subtitle_asr_success PUBLIC include)
