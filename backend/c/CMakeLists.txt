@@ -1387,6 +1387,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     )
     target_compile_definitions(videoroll-c PRIVATE VR_HAVE_BACKEND_LIBRARIES)
     target_link_libraries(videoroll-c PRIVATE vr_http)
+    # Dormant Cleanup stage source, not part of normal service or installation.
+    add_library(vr_cleanup_stage_draft STATIC EXCLUDE_FROM_ALL src/services/cleanup_stage.c)
+    target_link_libraries(vr_cleanup_stage_draft PUBLIC vr_services)
+    target_compile_options(vr_cleanup_stage_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Same HTTP/auth/DB dispatch, private fixture providers replace only the
     # live runtime object at link time. Not built or installed by default.
     add_executable(vr_system_resource_http_fixture EXCLUDE_FROM_ALL src/main.c src/services/system_resource_runtime.c)
