@@ -194,6 +194,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_knowledge_rebuild_preflight.c
         src/services/subtitle_intel_hardware.c
         src/services/local_inference_devices.c
+        src/services/local_asr_plan.c
+        src/services/local_asr_controller.c
         src/services/subtitle_queue.c
         src/services/subtitle_embedding_runtime.c
         src/services/subtitle_embedding_test.c
