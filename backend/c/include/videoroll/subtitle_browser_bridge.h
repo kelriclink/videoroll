@@ -24,6 +24,15 @@ void vr_subtitle_browser_dispatch(vr_db_pool *,const vr_config *,
  * are private evidence; never retry after either on transport failure. */
 void vr_subtitle_browser_knowledge_dispatch(vr_db_pool *,const vr_config *,
     vr_subtitle_browser_request *,vr_subtitle_browser_result *);
+/* Separate native scheduler pause worker, no constructor or active route.
+ * Empty result required; mutation_attempted/commit_confirmed/uncertainty
+ * are private evidence, retain owner and never replay after uncertainty. */
+typedef struct {
+    vr_subtitle_browser_result reply;
+    bool mutation_attempted,commit_confirmed,ownership_uncertain;
+} vr_subtitle_browser_queue_pause_result;
+void vr_subtitle_browser_queue_pause_dispatch(vr_db_pool *,const vr_config *,
+    vr_subtitle_browser_request *,vr_subtitle_browser_queue_pause_result *);
 /* Existing-root model inventory, separate private owner and no route
  * registration. Retained read/lock uncertainty is never a success. */
 void vr_subtitle_browser_inventory_dispatch(vr_db_pool *,const vr_config *,

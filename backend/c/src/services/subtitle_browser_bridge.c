@@ -42,6 +42,10 @@ static void held(vr_subtitle_browser_result *r){
 #include <pthread.h>
 #include <stdatomic.h>
 #include <strings.h>
+#if defined(VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE) && VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE == 1
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
 #include "videoroll/dictionary_import_core.h"
 #endif
@@ -69,6 +73,23 @@ typedef struct {const char *bytes;size_t length;} span;
  * client bool/header can substitute normalized LWS URI. Request consumed
  * once, owned by worker; cancel/stopping/lane outlive all worker effects. */
 static unsigned char authority;
+#if defined(VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE) && VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE == 1
+static unsigned char queue_pause_marker;
+typedef struct {
+    const unsigned char *marker;
+    const vr_subtitle_browser_request *request;
+    vr_db_pool *database;
+    const vr_config *config;
+    pid_t pid;pthread_t thread;
+    dev_t mnt_dev,net_dev;
+    ino_t mnt_ino,net_ino;
+    char system_id[32],db_marker[128];
+    atomic_bool consumed;
+    bool private_db,private_namespaces,sole_client,tainted;
+} queue_pause_owner;
+/* No issuer, registration or setter. Future owner alone can bind proof. */
+static queue_pause_owner *pause_registered=NULL;
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
 static unsigned char dictionary_authority,dictionary_parser_authority,dictionary_event_authority;
 #endif
@@ -95,6 +116,9 @@ struct vr_subtitle_browser_request {
     const vr_config *config;
     vr_db_pool *database;
     atomic_bool consumed;
+#if defined(VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE) && VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE == 1
+    queue_pause_owner *queue_pause_effect_owner;
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
     const unsigned char *dictionary_marker,*dictionary_parser_marker;
     const vr_dictionary_import_owner *dictionary_owner;
@@ -727,6 +751,204 @@ void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
     finish(out,status,plain,payload);
     out->retained_model=retained_model;out->retained_kind=retained_kind;
     out->model_ownership_uncertain=ownership_uncertain;out->model_effect_confirmed=effect_confirmed;
+#endif
+}
+
+
+/* B204: native-only scheduler pause admission, separate from queue settings
+ * and generic browser dispatch. No active route or authority issuer. */
+static bool queue_pause_authority_available(void){return false;}
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE) && VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE == 1
+static int pause_payload(span body,bool *paused){
+    yyjson_doc *doc=yyjson_read(body.bytes?body.bytes:"",body.length,0);
+    if(!doc)return 400;
+    yyjson_val *root=yyjson_doc_get_root(doc),*value=NULL;
+    if(yyjson_is_obj(root)&&yyjson_obj_size(root)==1U){
+        yyjson_obj_iter it=yyjson_obj_iter_with(root);
+        yyjson_val *key=yyjson_obj_iter_next(&it);
+        if(key&&yyjson_get_len(key)==6U&&!memcmp(yyjson_get_str(key),"paused",6U))
+            value=yyjson_obj_iter_get_val(key);
+    }else if(yyjson_is_arr(root)&&yyjson_arr_size(root)==1U){
+        /* serde's derived single-field struct also accepts positional input. */
+        value=yyjson_arr_get_first(root);
+    }
+    bool valid=yyjson_is_bool(value);
+    if(valid)*paused=yyjson_get_bool(value);
+    yyjson_doc_free(doc);
+    return valid?200:422;
+}
+static bool pause_cell(vr_db_result *r,size_t col,const char *s){
+    size_t n=0;const char *v=vr_db_result_value(r,0,col,&n);
+    return v&&n==strlen(s)&&!memcmp(v,s,n);
+}
+static bool pause_row_shape(vr_db_result *r,size_t cols,size_t rows){
+    return r&&vr_db_result_type(r)==VR_DB_RESULT_ROWS&&
+        vr_db_result_columns(r)==cols&&vr_db_result_rows(r)==rows;
+}
+static bool pause_owner_current(const queue_pause_owner *owner,vr_db_pool *db,const vr_config *cfg,
+    const vr_subtitle_browser_request *request){
+    struct stat m,n;
+    return owner&&owner==pause_registered&&owner->marker==&queue_pause_marker&&!owner->tainted&&
+        request&&request->queue_pause_effect_owner==owner&&owner->request==request&&
+        db&&cfg&&owner->database==db&&owner->config==cfg&&request->database==db&&request->config==cfg&&
+        owner->pid==getpid()&&pthread_equal(owner->thread,pthread_self())&&
+        owner->private_db&&owner->private_namespaces&&owner->sole_client&&
+        owner->system_id[0]&&memchr(owner->system_id,0,sizeof(owner->system_id))&&
+        owner->db_marker[0]&&memchr(owner->db_marker,0,sizeof(owner->db_marker))&&
+        !stat("/proc/self/ns/mnt",&m)&&!stat("/proc/self/ns/net",&n)&&
+        m.st_dev==owner->mnt_dev&&m.st_ino==owner->mnt_ino&&
+        n.st_dev==owner->net_dev&&n.st_ino==owner->net_ino;
+}
+static bool pause_identity(vr_db_transaction *tx,const queue_pause_owner *owner,vr_error *e){
+    const char *const bind[]={owner->system_id,owner->db_marker};
+    vr_db_result *r=NULL;
+    bool ok=vr_db_transaction_query(tx,
+        "SELECT (current_database()='postgres' AND current_user='postgres' AND inet_server_addr() IS NULL"
+        " AND (SELECT system_identifier::text FROM pg_control_system())=$1"
+        " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b204.synthetic.queue_pause' AND value_json=to_jsonb($2::text))"
+        " AND NOT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datid=(SELECT oid FROM pg_database WHERE datname=current_database())"
+        " AND backend_type='client backend' AND pid<>pg_backend_pid()))::text",2,bind,&r,e)&&
+        pause_row_shape(r,1U,1U)&&pause_cell(r,0,"true");
+    vr_db_result_free(r);return ok;
+}
+static bool pause_begin(vr_db_pool *db,const queue_pause_owner *owner,vr_db_transaction **tx,vr_error *e){
+    vr_db_result *r=NULL;
+    bool ok=vr_db_transaction_begin(db,tx,e)&&
+        vr_db_transaction_query(*tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&r,e);
+    vr_db_result_free(r);
+    return ok&&pause_identity(*tx,owner,e);
+}
+static bool pause_preauth(queue_pause_owner *owner,vr_db_pool *db,const vr_config *cfg,
+    const vr_subtitle_browser_request *request){
+    if(!pause_owner_current(owner,db,cfg,request)||stopped(request))return false;
+    bool unused=false;
+    if(!atomic_compare_exchange_strong(&owner->consumed,&unused,true))return false;
+    vr_db_transaction *tx=NULL;vr_error e={0};
+    if(!pause_begin(db,owner,&tx,&e)||!pause_owner_current(owner,db,cfg,request)||stopped(request)){
+        if(tx)vr_db_transaction_rollback(tx);return false;
+    }
+    bool committed=vr_db_transaction_commit(tx,&e);
+    if(!committed){owner->tainted=true;return false;}
+    return pause_owner_current(owner,db,cfg,request)&&!stopped(request);
+}
+static bool pause_readback(queue_pause_owner *owner,vr_db_pool *db,const vr_config *cfg,
+    const vr_subtitle_browser_request *request,bool *paused,vr_error *e){
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false,value=false;
+    if(!pause_owner_current(owner,db,cfg,request)||stopped(request))return false;
+    if(!pause_begin(db,owner,&tx,e)||!pause_owner_current(owner,db,cfg,request)||stopped(request))goto done;
+    if(!vr_db_transaction_query(tx,
+        "SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings"
+        " WHERE key='workflow.global_pause'),false)::text",0,NULL,&r,e)||!pause_row_shape(r,1U,1U))goto done;
+    value=pause_cell(r,0,"true");
+    if(!value&&!pause_cell(r,0,"false"))goto done;
+    if(!pause_owner_current(owner,db,cfg,request)||!pause_identity(tx,owner,e)||stopped(request))goto done;
+    ok=vr_db_transaction_commit(tx,e);tx=NULL;
+    if(!ok){owner->tainted=true;goto done;}
+    ok=pause_owner_current(owner,db,cfg,request)&&!stopped(request);
+    if(ok)*paused=value;
+done:
+    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
+}
+static int pause_transaction(vr_db_pool *db,const vr_config *cfg,const vr_subtitle_browser_request *request,
+    queue_pause_owner *owner,bool paused,vr_subtitle_browser_queue_pause_result *out){
+    vr_db_transaction *tx=NULL;vr_db_result *prior=NULL,*r=NULL;
+    vr_error e={0};int status=500;
+    unsigned long affected=0;bool same=false;
+    const char *value=paused?"true":"false";
+    const char *const bind[]={value};
+    if(stopped(request)||!pause_owner_current(owner,db,cfg,request))return 503;
+    /* Bounded lock contention is a conservative hold. A transport failure
+     * is not proof of cancellation; the caller must retain the owner. */
+    if(!pause_begin(db,owner,&tx,&e))goto done;
+    if(!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",0,NULL,&r,&e)||
+       !pause_row_shape(r,1U,1U))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!vr_db_transaction_query(tx,
+        "SELECT version::text, (value_json=jsonb_build_object('paused',$1::boolean))::text, updated_at::text"
+        " FROM app_settings WHERE key='workflow.global_pause' FOR UPDATE",1,bind,&prior,&e)||
+        !prior||vr_db_result_type(prior)!=VR_DB_RESULT_ROWS||vr_db_result_columns(prior)!=3U||vr_db_result_rows(prior)>1U)goto done;
+    bool existed=vr_db_result_rows(prior)==1U;
+    if(existed){
+        if(vr_db_result_is_null(prior,0,0)||vr_db_result_is_null(prior,0,1)||
+           vr_db_result_is_null(prior,0,2))goto done;
+        same=pause_cell(prior,1U,"true");
+        if(!same&&!pause_cell(prior,1U,"false"))goto done;
+    }
+    if(stopped(request)||!pause_owner_current(owner,db,cfg,request)||
+       !pause_identity(tx,owner,&e)){status=503;goto done;}
+    out->mutation_attempted=true;
+    /* Exact original scheduler upsert. Replacing the JSON object resets
+     * automatic samples. Equal JSON is a true no-op: no version/time bump. */
+    if(!vr_db_transaction_query(tx,
+        "INSERT INTO app_settings(key,value_json,version) VALUES('workflow.global_pause',jsonb_build_object('paused',$1::boolean),1)"
+        " ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=app_settings.version+1,updated_at=now()"
+        " WHERE app_settings.value_json IS DISTINCT FROM EXCLUDED.value_json",1,bind,&r,&e)||
+        !vr_db_result_affected_rows(r,&affected)||affected!=(same?0UL:1UL))goto done;
+    vr_db_result_free(r);r=NULL;
+    const char *const proof[]={value,existed?vr_db_result_value(prior,0,0,NULL):NULL,
+        same?"true":"false",existed?vr_db_result_value(prior,0,2,NULL):NULL};
+    if(!vr_db_transaction_query(tx,
+        "SELECT (value_json=jsonb_build_object('paused',$1::boolean)"
+        " AND version=CASE WHEN $2::integer IS NULL THEN 1 WHEN $3::boolean THEN $2::integer ELSE $2::integer+1 END"
+        " AND CASE WHEN $3::boolean THEN updated_at=$4::timestamptz ELSE updated_at=now() END)::text"
+        " FROM app_settings WHERE key='workflow.global_pause' FOR UPDATE",4,proof,&r,&e)||
+        !pause_row_shape(r,1U,1U)||!pause_cell(r,0,"true"))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(stopped(request)||!pause_owner_current(owner,db,cfg,request)||
+       !pause_identity(tx,owner,&e)){status=503;goto done;}
+    bool committed=vr_db_transaction_commit(tx,&e);tx=NULL;
+    if(!committed){out->ownership_uncertain=true;owner->tainted=true;goto done;}
+    out->commit_confirmed=true;
+    /* Match Rust's separate post-COMMIT scheduler read. A later state is
+     * authoritative, not the request. A stopped/stale owner never delivers
+     * success; commit evidence survives cancellation/read failure. */
+    bool observed=false;
+    if(!pause_readback(owner,db,cfg,request,&observed,&e)){
+        status=503;owner->tainted=true;goto done;
+    }
+    literal(&out->reply,200U,"application/json",observed?"{\"paused\":true}":"{\"paused\":false}");
+    status=200;
+done:
+    vr_db_result_free(prior);vr_db_result_free(r);
+    if(tx){
+        vr_db_transaction_rollback(tx);
+        /* Existing rollback interface is void: after any attempted write
+         * the receipt is unresolved, even if an error was definite. */
+        if(out->mutation_attempted){out->ownership_uncertain=true;owner->tainted=true;}
+    }
+    return out->ownership_uncertain?501:status;
+}
+#endif
+void vr_subtitle_browser_queue_pause_dispatch(vr_db_pool *db,const vr_config *config,
+    vr_subtitle_browser_request *request,vr_subtitle_browser_queue_pause_result *out){
+    if(!out||!fresh(&out->reply)||out->reply.content_type||out->reply.allow||out->reply.retained_kind||
+       out->mutation_attempted||out->commit_confirmed||out->ownership_uncertain)return;
+    held(&out->reply);
+    if(!queue_pause_authority_available())return; /* before inputs/auth/DB even if manually compiled */
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE) && VR_WITH_SUBTITLE_BROWSER_QUEUE_PAUSE == 1
+    if(!request||!secondary(WRITE))return;
+    queue_pause_owner *owner=request->queue_pause_effect_owner;
+    if(!pause_preauth(owner,db,config,request)||!authorize_request(db,config,request,&out->reply)||
+       !pause_owner_current(owner,db,config,request)||stopped(request))return;
+    const vr_subtitle_gateway_proof proof={.trusted_complete_raw_target=true,.browser_authenticated=true};
+    vr_subtitle_gateway_plan plan=vr_subtitle_gateway_classify(&proof,request->method.bytes,
+        request->method.length,request->raw_target.bytes,request->raw_target.length);
+    static const route op={"queue_pause_put","PUT","/api/v1/subtitle/task_queue/pause","","",
+        VR_SUBTITLE_PARAM_NONE,QUEUE_PUT,BODY|WRITE,NO_LANE};
+    if(plan.decision!=VR_SUBTITLE_GATEWAY_HANDLER_PLAN||!plan.handler||strcmp(plan.handler,op.handler)||
+       plan.query_present||!literal_route(request,&plan,&op))return;
+    if(stopped(request)){rejected(&out->reply,503,false);return;}
+    if(!json_media(request->content_type)){rejected(&out->reply,415,true);return;}
+    if(request->body.length>BODY_MAX){rejected(&out->reply,413,true);return;}
+    if(request->body.length&&!request->body.bytes)return;
+    bool paused=false;int status=pause_payload(request->body,&paused);
+    if(status!=200){rejected(&out->reply,status,true);return;}
+    status=pause_transaction(db,config,request,owner,paused,out);
+    if(status!=200)rejected(&out->reply,status,false);
+#else
+    (void)db;(void)config;(void)request;
 #endif
 }
 
