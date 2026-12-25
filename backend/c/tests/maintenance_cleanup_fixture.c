@@ -30,21 +30,15 @@ static void pure(void){
     yyjson_doc_free(doc);free(receipt);
 }
 static void owned_fs(void){
-    /* Explicit isolated fixture only. The generated root is deliberately
-     * retained for ownership verification by a future reviewed wrapper. */
+    /* The old bare generated-root path cannot mint operator authority.
+     * No actual directory/file creation, stage, restore or finalize in
+     * this smoke. Full effect fixture needs separate reviewed supervisor. */
     vr_error e={0};vr_cleanup_fixture_fs *fs=NULL;const char *root=NULL;
-    assert(vr_cleanup_fixture_fs_create(&fs,&root,&e));printf("owned synthetic fixture root=%s\n",root);fflush(stdout);
-    const char *parent="raw/00000000-0000-0000-0000-000000000001";
-    const char *key="raw/00000000-0000-0000-0000-000000000001/synthetic";
-    assert(vr_storage_create_directories(root,parent,0700U,&e));
-    assert(vr_storage_write_atomic(root,key,"synthetic",9U,&e));
-    vr_cleanup_fixture_stage *s=NULL;
-    assert(vr_cleanup_fixture_stage_key(fs,key,NULL,&s,&e));
-    assert(vr_cleanup_fixture_restore(&s,&e)&&!s);
-    assert(vr_cleanup_fixture_stage_key(fs,key,NULL,&s,&e));
-    uint64_t bytes=0;
-    assert(vr_cleanup_fixture_finalize(&s,&bytes,&e)&&!s);
-    vr_cleanup_fixture_fs_close(&fs);
+    assert(!vr_cleanup_fixture_fs_create(&fs,&root,&e)&&!fs&&!root);
+    assert(!vr_cleanup_fixture_fs_bind_draft(NULL,NULL,VR_CLEANUP_SCOPE_TERMINAL,&fs,&root,&e)&&!fs&&!root);
+    vr_cleanup_fixture_stage *stage=NULL;assert(!vr_cleanup_fixture_stage_key(NULL,"render/example",NULL,&stage,&e)&&!stage);
+    uint64_t bytes=0;assert(!vr_cleanup_fixture_finalize(&stage,&bytes,&e)&&!bytes);
+    assert(vr_cleanup_fixture_fs_close_checked_draft(&fs,&e)&&!fs);
 }
 int main(int argc,char **argv){
     if(argc==1){pure();return 0;}

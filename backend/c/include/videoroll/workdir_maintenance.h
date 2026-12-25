@@ -19,6 +19,12 @@ bool vr_workdir_candidate_begin(vr_db_pool *database,vr_workdir_cleanup_lease *l
 bool vr_workdir_candidate_recheck(vr_db_pool *database, vr_workdir_cleanup_lease *lease,
                                   const vr_workdir_candidate *candidate,
                                   const atomic_bool *cancelled, vr_error *error);
+/* Same-transaction read-only reclassification and descriptor fingerprint
+ * under an exact still-live cleanup lease; no separate pool renewal.
+ * Caller owns full producer fence; does not authorize removal itself. */
+struct vr_cleanup_fixture_fs;
+bool vr_workdir_candidate_recheck_tx_draft(vr_db_pool *,struct vr_cleanup_fixture_fs *,vr_db_transaction *,vr_workdir_cleanup_lease *,
+    const vr_workdir_candidate *,const atomic_bool *,vr_error *);
 void vr_workdir_candidate_free(vr_workdir_candidate *candidate);
 /* Dormant dry run only. Original before/after read report DTOs retain
  * zero deletion fields. Counts represent proofs, never deletion permission.

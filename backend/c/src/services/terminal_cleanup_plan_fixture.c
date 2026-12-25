@@ -263,7 +263,7 @@ static bool fixture_marker(vr_db_transaction *tx,const char *marker,vr_error *e)
 }
 bool vr_cleanup_fixture_db_marker(vr_db_pool *db,vr_cleanup_fixture_fs *fs,vr_error *e){
     const char *marker=vr_cleanup_fixture_fs_marker(fs);vr_db_transaction *tx=NULL;
-    bool ok=marker&&begin(db,&tx,true,e)&&fixture_marker(tx,marker,e);
+    bool ok=marker&&vr_cleanup_fixture_scope_db_verify_draft(fs,db,e)&&begin(db,&tx,true,e)&&vr_cleanup_fixture_db_identity_tx_draft(fs,db,tx,e)&&fixture_marker(tx,marker,e);
     if(tx)vr_db_transaction_rollback(tx);return ok;
 }
 #define TERMINAL_LOCK "orchestrator.storage_resource_cleanup"
@@ -278,8 +278,8 @@ static bool lease_check(vr_db_transaction *tx,const char *owner,vr_error *e) {
 }
 bool vr_cleanup_fixture_terminal_acquire(vr_db_pool *db,vr_cleanup_fixture_fs *fs,char owner[96],vr_error *e){
     const char *marker=vr_cleanup_fixture_fs_marker(fs);vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
-    owner[0]=0;unsigned char random[16];char hex[33];static const char digits[]="0123456789abcdef";
-    if(!marker||!vr_crypto_random_bytes(random,sizeof(random))||!begin(db,&tx,false,e)||!fixture_marker(tx,marker,e))goto done;
+    if(!owner||owner[0])return fail(e,"cleanup lease owner output must be empty");bool commit_attempted=false;unsigned char random[16];char hex[33];static const char digits[]="0123456789abcdef";
+    if(!marker||!vr_cleanup_fixture_scope_verify_draft(fs,db,VR_CLEANUP_SCOPE_TERMINAL,e)||!vr_crypto_random_bytes(random,sizeof(random))||!begin(db,&tx,false,e)||!vr_cleanup_fixture_db_identity_tx_draft(fs,db,tx,e)||!fixture_marker(tx,marker,e))goto done;
     for(size_t i=0;i<sizeof(random);++i){hex[i*2]=digits[random[i]>>4U];hex[i*2+1]=digits[random[i]&15U];}hex[32]=0;
     (void)snprintf(owner,96,"c-fixture:%ld:%s",(long)getpid(),hex);
     if(!command(tx,"INSERT INTO app_settings(key,value_json) VALUES('" TERMINAL_LOCK "','{}'::jsonb) ON CONFLICT(key) DO NOTHING",e)||
@@ -296,17 +296,21 @@ bool vr_cleanup_fixture_terminal_acquire(vr_db_pool *db,vr_cleanup_fixture_fs *f
       " WHERE key='" TERMINAL_LOCK "'",1,p,&r,e))goto done;
     unsigned long changed=0;
     if(!vr_db_result_affected_rows(r,&changed)||changed!=1U||!lease_check(tx,owner,e))goto done;
-    ok=vr_db_transaction_commit(tx,e);tx=NULL;
+    commit_attempted=true;ok=vr_db_transaction_commit(tx,e);tx=NULL;
+    if(ok&&!vr_cleanup_fixture_scope_note_lease_draft(fs,owner,e))ok=false;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
-    if(!ok)owner[0]=0;return ok;
+    if(!ok){if(commit_attempted)vr_cleanup_fixture_scope_hold_lease_draft(fs,owner);else owner[0]=0;}return ok;
 }
 bool vr_cleanup_fixture_terminal_release(vr_db_pool *db,vr_cleanup_fixture_fs *fs,const char *owner,vr_error *e){
     const char *marker=vr_cleanup_fixture_fs_marker(fs);vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
-    if(!marker||!owner||strncmp(owner,"c-fixture:",10U)||!begin(db,&tx,false,e)||!fixture_marker(tx,marker,e))goto done;
+    if(!marker||!owner||strncmp(owner,"c-fixture:",10U)||!vr_cleanup_fixture_scope_verify_draft(fs,db,VR_CLEANUP_SCOPE_TERMINAL,e)||!vr_cleanup_fixture_scope_note_lease_draft(fs,owner,e)||!begin(db,&tx,false,e)||!vr_cleanup_fixture_db_identity_tx_draft(fs,db,tx,e)||!fixture_marker(tx,marker,e))goto done;
     if(!query(tx,"UPDATE app_settings SET value_json=value_json-'lock_owner'-'lock_until',updated_at=now()"
        " WHERE key='" TERMINAL_LOCK "' AND value_json->>'lock_owner'=$1",1,&owner,&r,e))goto done;
+    unsigned long changed=0;if(!vr_db_result_affected_rows(r,&changed)||changed!=1U)goto done;
     ok=vr_db_transaction_commit(tx,e);tx=NULL;
+    if(ok)ok=vr_cleanup_fixture_scope_release_confirmed_draft(fs,owner,e);
+    if(!ok)vr_cleanup_fixture_scope_hold_lease_draft(fs,owner);
 done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
 static bool affected(vr_db_transaction *tx,const char *sql,int n,const char *const p[],size_t *count,vr_error *e){
@@ -318,7 +322,7 @@ static bool affected(vr_db_transaction *tx,const char *sql,int n,const char *con
  * The staged quarantine path is NOT an original pending key. */
 bool vr_cleanup_fixture_pending(vr_db_transaction *tx,vr_cleanup_fixture_fs *fs,const char *owner,const char *task,const char *key,vr_error *e){
     bool known=false;
-    if(!tx||!owner||strncmp(owner,"c-fixture:",10U)||!canonical_task(task)||
+    if(!tx||!vr_cleanup_fixture_fence_owned_draft(fs,tx,e)||!owner||strncmp(owner,"c-fixture:",10U)||!canonical_task(task)||
        !fixture_marker(tx,vr_cleanup_fixture_fs_marker(fs),e)||!lease_check(tx,owner,e)||
        !key||strlen(key)>1024U||!resource_key(key,task,&known)||!known||!strncmp(key,"v2/",3U))return false;
     unsigned char bytes[1036],hash[32];char name[88];size_t n=strlen(key);
@@ -333,12 +337,16 @@ bool vr_cleanup_fixture_pending(vr_db_transaction *tx,vr_cleanup_fixture_fs *fs,
 }
 bool vr_cleanup_fixture_execute_task(vr_db_pool *db,vr_cleanup_fixture_fs *fs,const char *owner,const char *task,
     const atomic_bool *cancel,vr_cleanup_fixture_receipt *out,vr_error *e){
-    if(!out)return false;memset(out,0,sizeof(*out));
+    if(!out||out->committed||out->commit_uncertain||out->rollback_incomplete||out->finalize_incomplete||
+       out->matched_assets||out->matched_subtitles||out->deleted_assets||out->deleted_subtitles||out->deleted_objects||
+       out->native_objects||out->retained||out->deleted_bytes)return fail(e,"cleanup receipt output must be empty");
     const char *marker=vr_cleanup_fixture_fs_marker(fs);vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
     vr_cleanup_task_plan plan={0};char *orphans[VR_CLEANUP_KEYS]={0};size_t orphan_count=0;
     vr_cleanup_fixture_stage *stages[VR_CLEANUP_KEYS]={0};size_t staged=0;bool ok=false;
-    if(!marker||!owner||strncmp(owner,"c-fixture:",10U)||!canonical_task(task)||!begin(db,&tx,false,e)||
-       !fixture_marker(tx,marker,e)||!lease_check(tx,owner,e))goto done;
+    if(!marker||!owner||strncmp(owner,"c-fixture:",10U)||!canonical_task(task)||
+       !vr_cleanup_fixture_scope_verify_draft(fs,db,VR_CLEANUP_SCOPE_TERMINAL,e)||!begin(db,&tx,false,e)||
+       !vr_cleanup_fixture_producer_fence_draft(db,fs,tx,VR_CLEANUP_SCOPE_TERMINAL,cancel,e)||
+       !fixture_marker(tx,marker,e)||!lease_check(tx,owner,e)||!vr_cleanup_fixture_fence_lease_draft(fs,tx,owner,e))goto done;
     if(!vr_cleanup_fixture_fs_orphans(fs,task,cancel,orphans,&orphan_count,e)||
        !plan_locked(tx,task,(const char *const*)orphans,orphan_count,cancel,&plan,e))goto done;
     if(!plan.parent_selected||!plan.parent_terminal||plan.parent_busy||!plan.reference_fence_observed){ok=true;goto done;}
@@ -372,12 +380,15 @@ bool vr_cleanup_fixture_execute_task(vr_db_pool *db,vr_cleanup_fixture_fs *fs,co
         }
         out->deleted_assets+=assets;out->deleted_subtitles+=subs;
     }
+    if(!vr_cleanup_fixture_scope_verify_draft(fs,db,VR_CLEANUP_SCOPE_TERMINAL,e))goto done;
     if(!staged){ok=true;goto done;}
-    if(!lease_check(tx,owner,e)||!fixture_marker(tx,marker,e)||(cancel&&atomic_load(cancel)))goto done;
+    if(!lease_check(tx,owner,e)||!vr_cleanup_fixture_fence_lease_draft(fs,tx,owner,e)||!fixture_marker(tx,marker,e)||!vr_cleanup_fixture_db_identity_tx_draft(fs,db,tx,e)||
+       (cancel&&atomic_load(cancel))||!vr_cleanup_fixture_fence_commit_begin_draft(fs,tx,e))goto done;
     /* Commit API cannot distinguish failed/unknown delivery. Never restore
      * or finalize after an uncertain commit; preserve quarantine evidence. */
     out->committed=vr_db_transaction_commit(tx,e);tx=NULL;
-    if(!out->committed){out->commit_uncertain=true;goto done;}
+    bool observed=vr_cleanup_fixture_fence_commit_end_draft(fs,out->committed,e);
+    if(!out->committed||!observed){out->commit_uncertain=!out->committed;out->finalize_incomplete=out->committed;vr_cleanup_fixture_scope_hold_lease_draft(fs,owner);goto done;}
     for(size_t i=0;i<staged;++i){
         uint64_t bytes=0;
         if(vr_cleanup_fixture_finalize(&stages[i],&bytes,e)){
@@ -388,8 +399,12 @@ bool vr_cleanup_fixture_execute_task(vr_db_pool *db,vr_cleanup_fixture_fs *fs,co
     ok=!out->finalize_incomplete;
 done:
     vr_db_result_free(r);
-    if(tx){vr_db_transaction_rollback(tx);
+    if(tx){
+        /* Restore in reverse while the original transaction/fence is
+         * still owned; stopped supervisor keeps root exclusive even if
+         * a failed SQL statement already released a DB lock. */
         for(size_t i=staged;i>0;--i)if(stages[i-1]&&!vr_cleanup_fixture_restore(&stages[i-1],e)){out->rollback_incomplete=true;ok=false;}
+        vr_cleanup_fixture_fence_rollback_draft(fs,tx);vr_db_transaction_rollback(tx);
     }
     for(size_t i=0;i<staged;++i)vr_cleanup_fixture_stage_hold(&stages[i]);
     for(size_t i=0;i<orphan_count;++i)free(orphans[i]);vr_cleanup_fixture_task_clear(&plan);

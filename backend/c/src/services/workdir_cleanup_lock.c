@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "videoroll/workdir_cleanup_lock.h"
+#include "videoroll/maintenance_cleanup_fixture.h"
 #include "videoroll/crypto.h"
 #include <time.h>
 #include <errno.h>
@@ -125,7 +126,7 @@ static bool tx_setup(vr_db_pool *db,vr_db_transaction **tx,vr_db_result **r,vr_e
     return vr_db_transaction_begin(db,tx,e)&&query(*tx,
         "SELECT set_config('lock_timeout','250ms',true),set_config('statement_timeout','1s',true)",0,NULL,r,e);
 }
-int vr_workdir_cleanup_acquire(vr_db_pool *db,vr_workdir_cleanup_lease *lease,const char **detail,vr_error *e){
+static int acquire_core(vr_db_pool *db,vr_workdir_cleanup_lease *lease,const char **detail,bool *uncertain,vr_error *e){
     *detail="internal server error";
     if(!lease){fail(e,VR_ERROR_INVALID_ARGUMENT,"missing workdir lease");return 500;}
     memset(lease,0,sizeof(*lease));
@@ -147,11 +148,26 @@ int vr_workdir_cleanup_acquire(vr_db_pool *db,vr_workdir_cleanup_lease *lease,co
     if(!stored||n!=strlen(lease->owner)||memcmp(stored,lease->owner,n)){fail(e,VR_ERROR_INTERNAL,"workdir lease was not stored");goto done;}
     vr_db_result_free(r);r=NULL;
     bool committed=vr_db_transaction_commit(tx,e);tx=NULL;
-    if(committed){lease->held=true;code=200;*detail=NULL;}
+    if(committed){lease->held=true;code=200;*detail=NULL;}else if(uncertain)*uncertain=true;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
-    if(code!=200)memset(lease,0,sizeof(*lease));
+    if(code!=200&&!(uncertain&&*uncertain))memset(lease,0,sizeof(*lease));
     return code;
+}
+int vr_workdir_cleanup_acquire(vr_db_pool *db,vr_workdir_cleanup_lease *lease,const char **detail,vr_error *e){
+    return acquire_core(db,lease,detail,NULL,e);
+}
+int vr_workdir_cleanup_acquire_owned_draft(vr_db_pool *db,vr_cleanup_fixture_fs *fs,vr_workdir_cleanup_lease *lease,const char **detail,bool *uncertain,vr_error *e){
+    if(!lease||lease->owner[0]||lease->held||!detail||!uncertain||*uncertain)return 409;
+#if !defined(VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR) || VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR != 1
+    fail(e,VR_ERROR_CONFLICT,"workdir cleanup owner not qualified");return 409;
+#else
+    if(!vr_cleanup_fixture_scope_verify_draft(fs,db,VR_CLEANUP_SCOPE_WORKDIR,e)||!vr_cleanup_fixture_db_marker(db,fs,e))return 409;
+    int code=acquire_core(db,lease,detail,uncertain,e);
+    if(code==200&&!vr_cleanup_fixture_scope_note_lease_draft(fs,lease->owner,e)){*uncertain=true;code=500;}
+    if(*uncertain)vr_cleanup_fixture_scope_hold_lease_draft(fs,lease->owner);
+    return code;
+#endif
 }
 bool vr_workdir_cleanup_renew(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *e){
     if(!lease)return fail(e,VR_ERROR_CONFLICT,"workdir cleanup lease lost");
@@ -175,14 +191,31 @@ bool vr_workdir_cleanup_renew(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_
     vr_db_result_free(r);r=NULL;ok=vr_db_transaction_commit(tx,e);tx=NULL;lease->held=ok;
 done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
-bool vr_workdir_cleanup_release(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *e){
+static bool release_core(vr_db_pool *db,vr_workdir_cleanup_lease *lease,bool exact,vr_error *e){
     if(!lease)return true;
     lease->held=false;
     if(!lease->owner[0])return true;
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
     if(!tx_setup(db,&tx,&r,e)||!query(tx,"UPDATE app_settings SET value_json=value_json-'lock_owner'-'lock_until',updated_at=now() WHERE key=$1 AND value_json->>'lock_owner'=$2",
        2,(const char *const[]){lock_key,lease->owner},&r,e))goto done;
+    if(exact){unsigned long changed=0;if(!vr_db_result_affected_rows(r,&changed)||changed!=1U)goto done;}
     vr_db_result_free(r);r=NULL;ok=vr_db_transaction_commit(tx,e);tx=NULL;
     if(ok)memset(lease,0,sizeof(*lease));
 done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
+}
+
+bool vr_workdir_cleanup_release(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *e){return release_core(db,lease,false,e);}
+bool vr_workdir_cleanup_release_owned_draft(vr_db_pool *db,vr_cleanup_fixture_fs *fs,vr_workdir_cleanup_lease *lease,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR) || VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR != 1
+    return fail(e,VR_ERROR_CONFLICT,"workdir cleanup owner not qualified");
+#else
+    if(!lease||!lease->owner[0]||!memchr(lease->owner,0,sizeof(lease->owner))||
+       !vr_cleanup_fixture_scope_verify_draft(fs,db,VR_CLEANUP_SCOPE_WORKDIR,e)||
+       !vr_cleanup_fixture_scope_note_lease_draft(fs,lease->owner,e)||!vr_cleanup_fixture_db_marker(db,fs,e))return false;
+    char owner[96];memcpy(owner,lease->owner,sizeof(owner));
+    bool ok=release_core(db,lease,true,e);
+    if(ok)ok=vr_cleanup_fixture_scope_release_confirmed_draft(fs,owner,e);
+    if(!ok)vr_cleanup_fixture_scope_hold_lease_draft(fs,owner);
+    return ok;
+#endif
 }

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "videoroll/workdir_maintenance.h"
 #include "videoroll/json.h"
+#include "videoroll/maintenance_cleanup_fixture.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -631,6 +632,43 @@ bool vr_workdir_candidate_recheck(vr_db_pool *database,vr_workdir_cleanup_lease 
     return candidate_verify(database,lease,c,cancelled,NULL,error);
 }
 
+bool vr_workdir_candidate_recheck_tx_draft(vr_db_pool *db,vr_cleanup_fixture_fs *fs,vr_db_transaction *tx,vr_workdir_cleanup_lease *lease,
+    const vr_workdir_candidate *c,const atomic_bool *cancelled,vr_error *error){
+#if !defined(VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR) || VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR != 1
+    vr_error_set(error,VR_ERROR_CONFLICT,"workdir locked candidate not qualified");return false;
+#else
+    scan_result scan={0};vr_db_result *result=NULL;vr_json_document *doc=NULL;
+    uint64_t size=0;struct timespec latest={0},now={0};unsigned char digest[32];char grace[32];bool okay=false,reclaimable=false;
+    if(!tx||!lease||!lease->held||!c||!memchr(lease->owner,0,sizeof(lease->owner))||
+       strcmp(lease->owner,c->lease_owner)||
+       !vr_cleanup_fixture_workdir_candidate_root_draft(fs,db,tx,c->root,c->root_fd,error)||
+       !vr_cleanup_fixture_fence_lease_draft(fs,tx,lease->owner,error)||!begin_candidate_scan(&scan,cancelled))goto done;
+    const char *owner=lease->owner;
+    if(!vr_db_transaction_query(tx,"SELECT value_json->>'lock_until' FROM app_settings WHERE key='orchestrator.workdir_maintenance'"
+       " AND value_json->>'lock_owner'=$1 FOR UPDATE",1,&owner,&result,error)||vr_db_result_rows(result)!=1||clock_gettime(CLOCK_REALTIME,&now))goto done;
+    size_t until_len=0;const char *until=vr_db_result_value(result,0,0,&until_len);
+    if(!until||!vr_workdir_cleanup_lock_active(until,until_len,(int64_t)now.tv_sec,(uint32_t)now.tv_nsec))goto done;
+    vr_db_result_free(result);result=NULL;
+    if(!candidate_scan(c,&scan,&size,&latest,digest)||size!=c->size||!same_time(latest,c->latest)||memcmp(digest,c->digest,32U)||
+       !append(&scan,"[",1U)||!record(&scan,c->kind,c->owner,size,latest)||!append(&scan,"]",1U))goto done;
+    snprintf(grace,sizeof(grace),"%lld",grace_seconds());const char *params[]={c->root,scan.json,grace};
+    if(!scan_active(&scan)||!vr_db_transaction_query(tx,classify_sql,3,params,&result,error)||
+       vr_db_result_rows(result)!=1||vr_db_result_is_null(result,0,0))goto done;
+    const char *response=vr_db_result_value(result,0,0,NULL);
+    if(!response||!vr_json_parse(response,strlen(response),16384U,&doc,error))goto done;
+    vr_json_value entries=vr_json_object_get_value(doc,vr_json_root_value(doc),"entries");
+    if(!vr_json_value_is_array(doc,entries)||vr_json_value_size(doc,entries)!=1U)goto done;
+    vr_json_value entry=vr_json_array_get_value(doc,entries,0U),flag=vr_json_object_get_value(doc,entry,"reclaimable");
+    if(!vr_json_value_is_bool(doc,flag,&reclaimable)||!reclaimable)goto done;
+    vr_db_result_free(result);result=NULL;
+    if(!candidate_scan(c,&scan,&size,&latest,digest)||size!=c->size||!same_time(latest,c->latest)||memcmp(digest,c->digest,32U)||
+       !scan_active(&scan)||!candidate_named(c))goto done;
+    okay=true;
+done:vr_json_document_free(doc);vr_db_result_free(result);free(scan.json);
+    if(!okay&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_CONFLICT,"workdir locked candidate changed or lease lost; retained");
+    return okay;
+#endif
+}
 #define WORKDIR_DRY_CAP 50U
 #define WORKDIR_DRY_SECONDS 60
 
