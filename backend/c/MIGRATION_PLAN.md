@@ -1069,3 +1069,52 @@ or outside archive files.
   0/217 contract_verified. These scoped synthetic transaction and startup
   tests do not establish complete Worker parity, actual platform publication,
   new-source download execution or production rollout.
+
+### B66a: owned subtitle log continuation and existing-raw manual scope guards
+
+- Subtitle candidate `5741de1da9789e6c30de26604ddfe901721046a0` (stable patch
+  `3570b1a235b6ef76664ecc989b1a34d9b35c38e2`) extends the B65 test-only
+  owned header/mirror continuation against original Rust `media/asr.rs`:
+  pinned append identity, exact bounded log line, lease/marker/asset fences,
+  mutable log ledger registration with NULL hash/size/duration and no registry.
+  It never adopts arbitrary existing files or truncates a possibly committed
+  append, and has no worker settlement or production callsite. Actual
+  `wc_job_gCMcjAp-TDMyzAN9` and B65 regression/storage unit
+  `wc_job_CiIYKWC_OIJ0WFyj` terminal 0. The earlier lost job is not counted.
+- Download candidate `65f89bac3034750f4ff1a4e2e2900839242b49a5` (stable patch
+  `4085c5c77f3f262f2561231bdbf969ff37a8156a`) narrows only the existing-raw
+  manual-enqueued C runner: periodic exact owned scope proof across local
+  probe verification, with fail-closed drift and bounded DB statements/locks
+  (not a hard socket deadline). Original legacy callers are unchanged; this
+  is conservative C guard behavior, not general Rust mid-probe parity or new
+  transfer support. Actual `wc_job_2prTEqXNngARcnAR`: seven drift cases, child
+  reaped/no success or transfer, terminal 0; `wc_job_TBpheEdlXa1iDAJ6` B64
+  regression terminal 0: four Rust/C pairs, eleven conservative holds,
+  initial pause/resume, proof drift and lease exclusion/reclaim. The old
+  42-case baseline was not rerun after its exact binary was lost on restart.
+- Merged source `a8480500292aac927746b98654f224830951f8af` incorporates
+  both exact approved stable patches, all ten nonshared blobs verified.
+  Offline default Debug and explicit test targets compiled in
+  `wc_job_L5G1LL5upe6jB8EB`, route audit and progress unit passed; the overall
+  job ended 1 because the storage unit was invoked without its required root
+  argument. Corrected invocation in a new owned disposable directory passed
+  without rebuilding or changing source, with exact hash and AST/source
+  fences. Merged Rust reference SHA256
+  `9a1e6b1b4d35d5d0f35c94174af7edcf3ba76d4108bbfcf89aea953a73e4a38d`;
+  C runtime `3326eeb2581c11aa6d4417c815df360780abba71f3323ae56674ebc89e4ba014`;
+  subtitle driver `9a069ff402a7a00c8431288c445348e198df1ef69c07673ed63832b590188337`;
+  storage unit `660a55c9cebf01cb77743ac5d0a822c25d26b24a4979f393b68e57bc67d1e3a8`;
+  progress unit `d52b6f6c420d5f13ee0f5af7c8a9e51c81b9f98562134de1e1499a24cb898f05`.
+  Merged actual subtitle plus B65 startup `wc_job_J2Oecd3R3tQeNkWE` and
+  merged download guard plus B64 `wc_job_6CMaB11J73XHtZ2N` terminal 0.
+  Independent isolated private Unix PG tests, source/hash checks and owned
+  cleanup confirmed. No production routing, new live worker path or deployment.
+- Publication batch reconcile candidate remains held outside this merge:
+  both reference and C builds succeeded, but the first expected success
+  pair returned DB_ERROR (`wc_job_ZMJ5wwVhNFpz_S09`, terminal 1). The fixture
+  did not label the engine; the diagnostic rerun `wc_job_wqw5GIpqRM8SCL6H`
+  (terminal 1) indicates a C-side failure but does not establish its cause.
+  No publication parity claim, no speculative implementation change.
+- Inventory remains 153 implemented, 43 partial, 21 not started and
+  0/217 contract_verified. Scoped test evidence does not promote full-route
+  or full Worker certification. Fresh transfers and ingress blockers remain.
