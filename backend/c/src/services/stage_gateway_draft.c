@@ -47,9 +47,10 @@ static void wipe(void *p,size_t n){volatile unsigned char *s=p;while(n--)*s++=0;
 void vr_gateway_receipt_clear(vr_gateway_receipt *r){
     if(!r)return;
     if(r->private_response){wipe(r->private_response,r->response_length);free(r->private_response);}
+    if(r->private_request){wipe(r->private_request,r->request_length);free(r->private_request);}
     memset(r,0,sizeof(*r));
 }
-static bool empty(const vr_gateway_receipt *r){return r&&!r->attempted&&r->state==VR_GATEWAY_HELD&&!r->http_status&&!r->private_response&&!r->response_length;}
+static bool empty(const vr_gateway_receipt *r){return r&&!r->attempted&&r->state==VR_GATEWAY_HELD&&!r->http_status&&!r->private_response&&!r->response_length&&!r->private_request&&!r->request_length;}
 static bool changed(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_error *e){
     vr_db_result *r=NULL;unsigned long affected=0;bool ok=vr_db_transaction_query(tx,sql,n,p,&r,e)&&vr_db_result_affected_rows(r,&affected)&&affected==1;
     vr_db_result_free(r);return ok;
@@ -320,6 +321,245 @@ static bool await_ticket(transport *t,const char *ticket,vr_gateway_receipt *r,v
 done:
     if(tx)vr_db_transaction_rollback(tx);return ok;
 }
+/* B202 only the ordinary nonparallel Subtitle/Dubbing settlement. Rust
+ * dynamic parallel, post-publication, render handoff and Publish owner paths
+ * must never be silently converted to the ordinary next stage. */
+static const char simple_policy[]=
+    "WITH selected AS (SELECT w.configuration c,COALESCE((SELECT value_json FROM app_settings"
+    " WHERE key='subtitle.auto_profile'),'{}'::jsonb) profile FROM vr2_workflows w WHERE w.id=$1::uuid),"
+    " opts AS MATERIALIZED (SELECT c,profile,COALESCE(c->'auto_publish_platforms',profile->'auto_publish_platforms','[]'::jsonb) platforms,"
+    " COALESCE(CASE WHEN jsonb_typeof(c->'auto_publish')='boolean' THEN (c->>'auto_publish')::boolean END,"
+    " CASE WHEN jsonb_typeof(profile->'auto_publish')='boolean' THEN (profile->>'auto_publish')::boolean END,true) AS enabled,"
+    " COALESCE(CASE WHEN jsonb_typeof(c#>'{dubbing,enabled}')='boolean' THEN (c#>>'{dubbing,enabled}')::boolean END,"
+    " CASE WHEN jsonb_typeof(c->'auto_dub_p2')='boolean' THEN (c->>'auto_dub_p2')::boolean END,"
+    " profile->'auto_dub_p2'='true'::jsonb,false) AS dub_enabled FROM selected)"
+    " SELECT EXISTS(SELECT 1 FROM opts WHERE jsonb_typeof(c)='object'"
+    " AND NOT COALESCE(c->'parallel_echo'='true'::jsonb,false) AND NOT COALESCE(c->'parallel_youdub'='true'::jsonb,false)"
+    " AND NOT(c ?| ARRAY['after_render_publish','bilibili_direct_v1','auto_publish_dubbing_job_id','post_publish_p2','source_recovery',"
+    " 'selective_retranslate','subtitle_resume_plan'])"
+    " AND NOT COALESCE(c->'manual_download_only'='true'::jsonb,false)"
+    " AND ($2::text='dubbing' OR CASE WHEN jsonb_typeof(platforms)='array' THEN"
+    " jsonb_array_length(platforms)<=4 AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(platforms) v"
+    " WHERE v NOT IN ('\"bilibili\"'::jsonb,'\"douyin\"'::jsonb,'\"xiaohongshu\"'::jsonb,'\"kuaishou\"'::jsonb))"
+    " AND NOT (dub_enabled AND (NOT enabled OR jsonb_array_length(platforms)=0 OR"
+    " NOT EXISTS(SELECT 1 FROM jsonb_array_elements(platforms) v WHERE v<>'\"bilibili\"'::jsonb))) ELSE false END))";
+
+typedef enum {SETTLE_HELD,SETTLE_COMMITTED,SETTLE_REPLAY,SETTLE_UNKNOWN} settle_state;
+static bool changed_count(vr_db_transaction *tx,const char *sql,int n,const char *const p[],unsigned long *count,vr_error *e){
+    vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,n,p,&r,e)&&vr_db_result_affected_rows(r,count);
+    vr_db_result_free(r);return ok;
+}
+/* Use exact owned response/result frame; normalize only serde Value nested
+ * last-wins, not wrapper duplicate recognized fields. A wrapper avoids
+ * coercing scalar/array/null result into an object. */
+static bool result_wrapper(vr_json_document *d,bool callback,vr_gateway_state state,char **json,size_t *length,vr_error *e){
+    vr_json_document *out=NULL;bool ok=false;vr_json_value root=vr_json_root_value(d);
+    if(!json||*json||!length||!vr_json_parse("{}",2,2,&out,e))goto done;
+    vr_json_value result=vr_json_object_get_value(d,root,"result");
+    if(!callback&&state==VR_GATEWAY_SKIPPED_HELD){
+        const char *reason="skipped by configuration";size_t n=strlen(reason);
+        vr_json_value detail=vr_json_object_get_value(d,root,"detail");
+        if(detail&&!vr_json_value_is_null(d,detail)&&!vr_json_value_is_string(d,detail,&reason,&n))goto done;
+        /* Immediate skip result is an object. Wrap it after construction. */
+        vr_json_document *skip=NULL;
+        if(!vr_json_parse("{}",2,2,&skip,e))goto done;
+        ok=vr_json_object_set_string(skip,"skipped",reason,n,e)&&
+           vr_json_object_copy_value_last(out,"result",skip,vr_json_root_value(skip),e);
+        vr_json_document_free(skip);if(!ok)goto done;
+    }else if(!callback&&(!result||vr_json_value_is_null(d,result))){
+        vr_json_document *empty_result=NULL;
+        if(!vr_json_parse("{}",2,2,&empty_result,e))goto done;
+        ok=vr_json_object_copy_value_last(out,"result",empty_result,vr_json_root_value(empty_result),e);
+        vr_json_document_free(empty_result);if(!ok)goto done;
+    }else if(!result||!vr_json_object_copy_value_last(out,"result",d,result,e))goto done;
+    ok=vr_json_write(out,json,length,e)&&*length<=BODY_CAP;
+done:
+    vr_json_document_free(out);
+    if(!ok&&json&&*json){wipe(*json,*length);free(*json);*json=NULL;*length=0;}
+    return ok;
+}
+static settle_state settle_simple(vr_db_pool *db,const vr_gateway_item *i,const char *request,const char *ticket,
+    const char *result,const atomic_bool *cancelled,vr_error *e){
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;settle_state state=SETTLE_HELD;
+    char *compat_expected=NULL,*old_ticket=NULL,*old_dto=NULL;size_t compat_len=0,ticket_len=0,dto_len=0;
+    bool mutation_attempted=false,compat_present=false;
+    if(!db||!valid_item(i)||i->stage==VR_GATEWAY_PUBLISH||!result||((request==NULL)==(ticket==NULL))||!alive(cancelled))return state;
+    const char *stage=stage_name(i->stage),*next=i->stage==VR_GATEWAY_SUBTITLE?"render":"publish";
+    char gen[16];const char *p[7];params(i,gen,p);p[6]=request;
+    if(!begin(db,&tx,e)||!lock(tx,"SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE",i->task,e)||
+       !lock(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid FOR UPDATE",i->workflow,e)||
+       !lock(tx,"SELECT id FROM vr2_jobs WHERE id=$1::uuid FOR UPDATE",i->job,e))goto done;
+    if(ticket){
+        /* Rust identical succeeded replay precedes parent running/canceled check. */
+        if(!vr_db_transaction_query(tx,
+            "SELECT j.state,j.external_ticket=$6::text,COALESCE(j.result=($7::jsonb->'result'),false)"
+            " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id WHERE j.id=$3::uuid"
+            " AND j.task_id=$1::uuid AND j.workflow_id=$2::uuid AND w.task_id=j.task_id AND j.stage=$4 AND j.generation=$5::int",
+            7,(const char *const[]){i->task,i->workflow,i->job,stage,gen,ticket,result},&r,e)||!shape(r,1,3))goto done;
+        const char *prior=vr_db_result_value(r,0,0,NULL),*matched=vr_db_result_value(r,0,1,NULL),*equal=vr_db_result_value(r,0,2,NULL);
+        if(!prior||!matched||strcmp(matched,"t")||!equal)goto done;
+        if(!strcmp(prior,"succeeded")){if(!strcmp(equal,"t"))state=SETTLE_REPLAY;goto done;}
+        if(strcmp(prior,"awaiting"))goto done;
+        vr_db_result_free(r);r=NULL;
+        if(!query_true(tx,"SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
+            " WHERE j.id=$3::uuid AND j.task_id=$1::uuid AND j.workflow_id=$2::uuid AND j.stage=$4"
+            " AND j.generation=$5::int AND j.external_ticket=$6 AND j.state='awaiting' AND j.lease_token IS NULL AND j.lease_until IS NULL"
+            " AND w.task_id=t.id AND w.generation=j.generation AND w.state='running' AND w.current_stage=j.stage"
+            " AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status"
+            " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation))",
+            6,(const char *const[]){i->task,i->workflow,i->job,stage,gen,ticket},e))goto done;
+    }else if(!query_true(tx,"SELECT EXISTS(SELECT 1" ITEM_FROM ITEM_WHERE
+        " AND w.current_stage=j.stage AND " ITEM_DTO "=$7::jsonb)",7,p,e))goto done;
+    /* Bind final ticket even for immediate completion of a historical
+     * running row. The transition does not write external_ticket. */
+    if(!vr_db_transaction_query(tx,"SELECT j.external_ticket,(" ITEM_DTO ")::text" ITEM_FROM
+        " WHERE j.id=$1::uuid",1,(const char *const[]){i->job},&r,e)||!shape(r,1,2))goto done;
+    const char *dto=vr_db_result_value(r,0,1,&dto_len);
+    if(!dto||!dto_len||dto_len>BODY_CAP||memchr(dto,0,dto_len))goto done;
+    old_dto=malloc(dto_len+1);if(!old_dto)goto done;
+    memcpy(old_dto,dto,dto_len);old_dto[dto_len]=0;
+    const char *previous_ticket=vr_db_result_value(r,0,0,&ticket_len);
+    if(previous_ticket){
+        if(ticket_len>1024||memchr(previous_ticket,0,ticket_len))goto done;
+        old_ticket=malloc(ticket_len+1);if(!old_ticket)goto done;
+        memcpy(old_ticket,previous_ticket,ticket_len);old_ticket[ticket_len]=0;
+    }
+    vr_db_result_free(r);r=NULL;
+    /* Dynamic first Subtitle parallel creation is deliberately held when
+     * original policy would enable it. Existing parallel/postpub config and
+     * Index-Echo are also held, not silently rendered/published. */
+    const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+    if((backend&&!strcmp(backend,"index-echo"))||
+       !query_true(tx,simple_policy,2,(const char *const[]){i->workflow,stage},e))goto done;
+    if(i->stage==VR_GATEWAY_DUBBING&&!query_true(tx,
+        "SELECT NOT EXISTS(SELECT 1 FROM render_executions WHERE job_id=$1::uuid AND runtime_engine='rust-v2' AND mode='dub_burn_in')"
+        " AND NOT COALESCE(($2::jsonb->'result'->'mode')='\"dub_burn_in\"'::jsonb,false)",
+        2,(const char *const[]){i->job,result},e))goto done;
+    if(i->stage==VR_GATEWAY_SUBTITLE){
+        /* Rust compat update is optional if no matching job+operation key;
+         * if present, prove physical row and exact poststate. */
+        if(!vr_db_transaction_query(tx,"SELECT jsonb_set(s.request_json,'{artifacts}',COALESCE(s.request_json->'artifacts','{}'::jsonb)"
+            " || CASE WHEN $2::jsonb->'result'->'no_speech'='true'::jsonb THEN '{\"no_speech_detected\":true}'::jsonb ELSE '{}'::jsonb END)::text"
+            " FROM subtitle_jobs s JOIN vr2_jobs j ON j.id=s.id WHERE j.id=$1::uuid AND s.operation_key=j.operation_key FOR UPDATE OF s",
+            2,(const char *const[]){i->job,result},&r,e)||vr_db_result_type(r)!=VR_DB_RESULT_ROWS||
+            vr_db_result_columns(r)!=1||vr_db_result_rows(r)>1)goto done;
+        size_t expected=vr_db_result_rows(r);compat_present=expected!=0;
+        if(expected){
+            const char *projected=vr_db_result_value(r,0,0,&compat_len);
+            if(!projected||!compat_len||compat_len>BODY_CAP||memchr(projected,0,compat_len))goto done;
+            compat_expected=malloc(compat_len+1);if(!compat_expected)goto done;
+            memcpy(compat_expected,projected,compat_len);compat_expected[compat_len]=0;
+        }
+        vr_db_result_free(r);r=NULL;unsigned long count=0;
+        if(!alive(cancelled))goto done;
+        mutation_attempted=true;
+        if(!changed_count(tx,"UPDATE subtitle_jobs s SET status='succeeded',progress=100,error_message=NULL,"
+            " request_json=jsonb_set(s.request_json,'{artifacts}',COALESCE(s.request_json->'artifacts','{}'::jsonb)"
+            " || CASE WHEN $2::jsonb->'result'->'no_speech'='true'::jsonb THEN '{\"no_speech_detected\":true}'::jsonb ELSE '{}'::jsonb END),"
+            " lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now()"
+            " FROM vr2_jobs j WHERE s.id=j.id AND j.id=$1::uuid AND s.operation_key=j.operation_key",
+            2,(const char *const[]){i->job,result},&count,e)||count!=expected)goto done;
+        if(expected&&!query_true(tx,"SELECT EXISTS(SELECT 1 FROM subtitle_jobs s JOIN vr2_jobs j ON j.id=s.id"
+            " WHERE j.id=$1::uuid AND s.operation_key=j.operation_key AND s.status::text='succeeded'"
+            " AND s.progress=100 AND s.error_message IS NULL AND s.lease_owner IS NULL AND s.lease_until IS NULL AND s.heartbeat_at IS NULL"
+            " AND s.request_json=$3::jsonb"
+            " AND (NOT COALESCE($2::jsonb->'result'->'no_speech'='true'::jsonb,false)"
+            " OR s.request_json->'artifacts'->'no_speech_detected'='true'::jsonb))",
+            3,(const char *const[]){i->job,result,compat_expected},e))goto done;
+    }
+    if(!alive(cancelled))goto done;
+    mutation_attempted=true;
+    if(!changed(tx,
+        "UPDATE vr2_jobs SET state='succeeded',result=$2::jsonb->'result',last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()"
+        " WHERE id=$1::uuid AND (($3::text IS NOT NULL AND state='awaiting' AND external_ticket=$3 AND lease_token IS NULL AND lease_until IS NULL)"
+        " OR ($3::text IS NULL AND state='running' AND lease_token=$4::uuid AND lease_until>clock_timestamp()))",
+        4,(const char *const[]){i->job,result,ticket,i->lease},e)||
+       !changed(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),workflow_id,id,'job.succeeded',jsonb_build_object('stage',stage,'result',result) FROM vr2_jobs WHERE id=$1::uuid",
+        1,(const char *const[]){i->job},e))goto done;
+    unsigned long inserted=0;const char *attempts=i->stage==VR_GATEWAY_SUBTITLE?"5":"1";
+    if(!changed_count(tx,"INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+        " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,$3,$4::int,'vr2:'||$1::text||':'||$3||':'||$4::text,'{}'::jsonb,$5::int,'rust-v2')"
+        " ON CONFLICT(operation_key) DO NOTHING",5,(const char *const[]){i->workflow,i->task,next,gen,attempts},&inserted,e)||inserted>1||
+       !query_true(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE workflow_id=$1::uuid AND task_id=$2::uuid"
+        " AND stage=$3 AND generation=$4::int AND operation_key='vr2:'||$1::text||':'||$3||':'||$4::text"
+        " AND runtime_engine='rust-v2' AND status='pending' AND request_json='{}'::jsonb AND max_attempts=$5::int"
+        " AND attempt_count=0 AND lease_token IS NULL AND lease_until IS NULL AND lease_owner IS NULL AND result_json IS NULL AND external_ticket IS NULL)",
+        5,(const char *const[]){i->workflow,i->task,next,gen,attempts},e)||
+       !changed(tx,"UPDATE vr2_workflows SET current_stage=$2,updated_at=now() WHERE id=$1::uuid AND state='running'",
+        2,(const char *const[]){i->workflow,next},e))goto done;
+    if(!alive(cancelled)||!query_true(tx,
+        "SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
+        " WHERE j.id=$1::uuid AND w.id=$2::uuid AND t.id=$3::uuid AND w.task_id=t.id AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status"
+        " AND j.generation=$4::int AND w.generation=j.generation AND j.stage=$5 AND w.state='running' AND w.current_stage=$6"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)"
+        " AND j.state='succeeded' AND j.result=($7::jsonb->'result') AND j.last_error IS NULL AND j.finished_at IS NOT NULL"
+        " AND j.lease_token IS NULL AND j.lease_until IS NULL AND j.external_ticket IS NOT DISTINCT FROM $8::text"
+        " AND " ITEM_DTO "=$10::jsonb"
+        " AND EXISTS(SELECT 1 FROM workflow_events e WHERE e.workflow_id=w.id AND e.job_id=j.id AND e.kind='job.succeeded'"
+        " AND e.details=jsonb_build_object('stage',j.stage,'result',j.result))"
+        " AND EXISTS(SELECT 1 FROM operation_inbox next WHERE next.workflow_id=w.id AND next.task_id=t.id AND next.stage=$6"
+        " AND next.generation=w.generation AND next.runtime_engine='rust-v2' AND next.status='pending' AND next.operation_key='vr2:'||w.id::text||':'||$6||':'||w.generation::text"
+        " AND next.request_json='{}'::jsonb AND next.max_attempts=$9::int AND next.attempt_count=0 AND next.lease_token IS NULL AND next.lease_until IS NULL AND next.lease_owner IS NULL AND next.result_json IS NULL AND next.external_ticket IS NULL"
+        " AND next.last_error IS NULL AND next.started_at IS NULL AND next.finished_at IS NULL AND next.heartbeat_at IS NULL))",
+        10,(const char *const[]){i->job,i->workflow,i->task,gen,stage,next,result,old_ticket,attempts,old_dto},e))goto done;
+    /* Recheck the exact optional compat row after every remaining mutation.
+     * A trigger or noncompliant writer creating/removing/changing it is held
+     * as uncertain settlement, not a known rollback. */
+    if(i->stage==VR_GATEWAY_SUBTITLE&&!query_true(tx,
+        "SELECT CASE WHEN $3::boolean THEN EXISTS(SELECT 1 FROM subtitle_jobs s JOIN vr2_jobs j ON j.id=s.id"
+        " WHERE j.id=$1::uuid AND s.operation_key=j.operation_key AND s.status::text='succeeded' AND s.progress=100"
+        " AND s.error_message IS NULL AND s.lease_owner IS NULL AND s.lease_until IS NULL AND s.heartbeat_at IS NULL"
+        " AND s.request_json=$2::jsonb) ELSE NOT EXISTS(SELECT 1 FROM subtitle_jobs s JOIN vr2_jobs j ON j.id=s.id"
+        " WHERE j.id=$1::uuid AND s.operation_key=j.operation_key) END",
+        3,(const char *const[]){i->job,compat_expected,compat_present?"true":"false"},e))goto done;
+    state=vr_db_transaction_commit(tx,e)?SETTLE_COMMITTED:SETTLE_UNKNOWN;tx=NULL;
+done:
+    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
+    /* Rollback has no receipt; after any mutation was attempted, even an
+     * affected-row failure does not prove a known no-effect outcome. */
+    if(state==SETTLE_HELD&&mutation_attempted)state=SETTLE_UNKNOWN;
+    if(compat_expected){wipe(compat_expected,compat_len);free(compat_expected);}
+    if(old_ticket){wipe(old_ticket,ticket_len);free(old_ticket);}
+    if(old_dto){wipe(old_dto,dto_len);free(old_dto);}
+    return state;
+}
+struct vr_gateway_callback_owner {
+    vr_db_pool *db;
+    vr_gateway_item exact;
+    const char *ticket,*frame;
+    size_t frame_length;
+    atomic_bool consumed;
+};
+/* Separate from outbound gateway owner, raw authenticated callback still
+ * has no mint or route. Never treat a public receipt or caller frame as one. */
+static bool callback_authority(const vr_gateway_callback_owner *owner){(void)owner;return false;}
+bool vr_gateway_callback_run(vr_gateway_callback_owner *o,vr_db_pool *db,const atomic_bool *cancelled,
+    vr_gateway_callback_result *out,vr_error *e){
+    if(!callback_authority(o)){vr_error_set(e,VR_ERROR_UNAVAILABLE,"native callback owner not qualified");return false;}
+    if(!o||!db||db!=o->db||!valid_item(&o->exact)||o->exact.stage==VR_GATEWAY_PUBLISH||!out||
+       *out!=VR_GATEWAY_CALLBACK_HELD||!e||!alive(cancelled)||!o->ticket||!o->frame||!o->frame_length||
+       o->frame_length>BODY_CAP){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid callback owner");return false;}
+    bool unused=false;if(!atomic_compare_exchange_strong(&o->consumed,&unused,true))return false;
+    size_t ticket_len=strlen(o->ticket),n=0,result_len=0;const char *ticket=NULL;
+    vr_json_document *d=NULL;char *result=NULL;bool ok=false;
+    if(!ticket_len||ticket_len>1024||!strncmp(o->ticket,"native-batch:",13)||!depth_ok(o->frame,o->frame_length)||
+       !vr_json_parse(o->frame,o->frame_length,BODY_CAP,&d,e)||!vr_json_root_is_object(d)||
+       vr_json_object_key_count(d,"ticket")!=1||vr_json_object_key_count(d,"result")!=1||
+       !vr_json_object_string(d,"ticket",&ticket,&n)||n!=ticket_len||memcmp(ticket,o->ticket,n)||
+       !result_wrapper(d,true,VR_GATEWAY_COMPLETED_HELD,&result,&result_len,e))goto done;
+    switch(settle_simple(db,&o->exact,NULL,o->ticket,result,cancelled,e)){
+        case SETTLE_COMMITTED:*out=VR_GATEWAY_CALLBACK_COMMITTED;ok=true;break;
+        case SETTLE_REPLAY:*out=VR_GATEWAY_CALLBACK_REPLAY;ok=true;break;
+        case SETTLE_UNKNOWN:*out=VR_GATEWAY_CALLBACK_SETTLEMENT_UNKNOWN;break;
+        default:break;
+    }
+done:
+    if(result){wipe(result,result_len);free(result);}vr_json_document_free(d);
+    if(!ok&&e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_CONFLICT,"gateway callback settlement held");
+    return ok;
+}
+
 bool vr_gateway_stage_run(vr_stage_gateway_owner *o,vr_db_pool *db,const vr_gateway_item *i,const atomic_bool *cancelled,
     vr_gateway_receipt *r,vr_error *e){
     if(!authority(o)){vr_error_set(e,VR_ERROR_UNAVAILABLE,"native stage gateway owner not qualified");return false;}
@@ -341,7 +581,21 @@ bool vr_gateway_stage_run(vr_stage_gateway_owner *o,vr_db_pool *db,const vr_gate
     if(!parse_response(&t,r->http_status,&state,ticket,e))goto done;
     if(!alive(cancelled))goto done;
     if(state==VR_GATEWAY_AWAITING)ok=await_ticket(&t,ticket,r,e);
-    else if(renew(&t,e)){r->state=state;ok=true;}
+    else if(renew(&t,e)){
+        r->state=state;
+        if(i->stage==VR_GATEWAY_PUBLISH){ok=true;goto done;}
+        vr_json_document *d=NULL;char *result=NULL;size_t result_len=0;
+        if(vr_json_parse(t.body,t.used,BODY_CAP,&d,e)&&result_wrapper(d,false,state,&result,&result_len,e)){
+            settle_state settled=settle_simple(db,i,request,NULL,result,cancelled,e);
+            if(settled==SETTLE_COMMITTED){r->state=VR_GATEWAY_SETTLED;ok=true;}
+            else if(settled==SETTLE_UNKNOWN){
+                r->state=VR_GATEWAY_SETTLEMENT_UNKNOWN;
+                r->private_request=request;r->request_length=length;request=NULL;
+            }
+            /* Keep original held response on unsupported branch or rollback. */
+        }
+        if(result){wipe(result,result_len);free(result);}vr_json_document_free(d);
+    }
 done:
     if(body){wipe(body,BODY_CAP+1);free(body);}
     if(request){wipe(request,length);free(request);}
