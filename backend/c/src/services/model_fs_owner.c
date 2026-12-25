@@ -173,6 +173,8 @@ vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *p,const cha
     *out=o;
     return owner_check(o,false)?VR_MODEL_FS_OK:unknown(o);
 }
+vr_model_fs_result vr_model_fs_verify(vr_model_fs_owner *o){return pre(o,false);}
+void vr_model_fs_retain_uncertain(vr_model_fs_owner *o){if(o){o->poisoned=true;o->cancel=NULL;}}
 vr_model_fs_result vr_model_fs_probe(vr_model_fs_owner *o,bool *prior){
     if(prior)*prior=false;
     vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
@@ -414,6 +416,8 @@ vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *p,const cha
     (void)p;(void)name;(void)owner;(void)deadline;(void)cancel;(void)o;return VR_MODEL_FS_HELD;
 }
 #define STUB1(n) vr_model_fs_result n(vr_model_fs_owner *o){(void)o;return VR_MODEL_FS_HELD;}
+void vr_model_fs_retain_uncertain(vr_model_fs_owner *o){(void)o;}
+STUB1(vr_model_fs_verify)
 STUB1(vr_model_fs_stage)
 STUB1(vr_model_fs_sync_close)
 STUB1(vr_model_fs_backup)

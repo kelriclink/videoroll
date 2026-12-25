@@ -2,11 +2,15 @@
 #include "videoroll/model_snapshot_staging.h"
 #include <stdlib.h>
 #include <string.h>
+/* No private registered exclusive operator authority exists in this
+ * source draft. Public booleans/callbacks cannot authorize actual work. */
+static bool staging_authority(void){return false;}
 #if defined(VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING) && VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING == 1
 #include "videoroll/embedding_manifest_fixture.h" /* B109 explicit dependency */
 #include <time.h>
 #define BUF_CAP (1024U*1024U)
 #define MANIFEST_CAP (2U*1024U*1024U)
+#define SNAPSHOT_CAP UINT64_C(549755813888)
 static int64_t monotonic_ms(void){
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;
     return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
@@ -49,8 +53,9 @@ static bool done(vr_snapshot_op value,bool *uncertain){
 bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *plan,
     bool owner,bool writer_lock,const vr_snapshot_staging_ops *ops,int64_t deadline,
     const atomic_bool *cancel,vr_snapshot_staging_result *r){
-    if(!r)return false;
+    if(!r||r->retained_tx||r->ownership_uncertain)return false;
     *r=(vr_snapshot_staging_result){.status=503,.detail="snapshot staging not qualified"};
+    if(!staging_authority())return false;
 #if !defined(VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING) || VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING != 1
     (void)plan;(void)owner;(void)writer_lock;(void)ops;(void)deadline;(void)cancel;return false;
 #else
@@ -68,7 +73,7 @@ bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *plan,
     void *ctx=ops->context,*tx=NULL;
     bool uncertain=false,prior=false,stage=false,backup=false,blob=false,file=false;
     char *raw=NULL,*url=NULL,*ledger=NULL;size_t len=0;
-    unsigned char *buf=NULL;uint64_t total=0,size=0;
+    unsigned char *buf=NULL;uint64_t total=0,size=0,streamed=0;
     vr_embedding_manifest_plan *manifest=NULL;
     const char *err=NULL;
     vr_snapshot_op ret=ops->lock(ctx,plan,deadline,cancel,&tx);
@@ -97,7 +102,7 @@ bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *plan,
         if(err){manifest_error(r,err);goto finish;}
         if(!vr_whisper_snapshot_blob_url(plan,entry.path,entry.path_len,&url))goto finish;
         if(!active(deadline,cancel))goto finish;
-        if(!done(ops->blob_open(ctx,tx,url,deadline,cancel),&uncertain)){
+        if(!done(ops->blob_open(ctx,tx,url,entry.path,entry.path_len,SNAPSHOT_CAP-streamed,deadline,cancel),&uncertain)){
             error(r,502,"upstream temporarily unavailable");goto finish;
         }
         blob=true;free(url);url=NULL;
@@ -118,12 +123,14 @@ bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *plan,
                 uncertain=true;goto finish;
             }
             if(eof)break;
+            if((uint64_t)n>SNAPSHOT_CAP-streamed){error(r,413,"model snapshot exceeds 512 GiB");goto finish;}
             err=vr_embedding_manifest_chunk(manifest,entry.index,(uint64_t)n);
             if(err){manifest_error(r,err);goto finish;}
             if(!active(deadline,cancel))goto finish;
             if(!done(ops->file_write(ctx,tx,buf,n),&uncertain)){
                 error(r,500,"stage file write unconfirmed");goto finish;
             }
+            streamed+=(uint64_t)n;
         }
         if(!active(deadline,cancel))goto finish;
         if(!done(ops->file_sync_close(ctx,tx),&uncertain)){
@@ -139,6 +146,7 @@ bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *plan,
     }
     err=vr_embedding_manifest_take(manifest,&total,&ledger);
     if(err){manifest_error(r,err);goto finish;}
+    if(total!=streamed){error(r,500,"snapshot stream ledger mismatch");goto finish;}
     if(!active(deadline,cancel))goto finish;
     /* For a prior destination, first own a backup token. If promotion
      * provably did not move stage then restore exactly that old token. */

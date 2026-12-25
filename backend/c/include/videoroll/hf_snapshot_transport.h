@@ -35,4 +35,6 @@ bool vr_hf_blob_open(const struct vr_whisper_snapshot_plan *,const char *member,
     uint64_t byte_budget,int64_t deadline_ms,const atomic_bool *,vr_hf_blob_stream **,vr_error *);
 bool vr_hf_blob_read(vr_hf_blob_stream *,unsigned char *,size_t capacity,size_t *n,bool *eof,vr_error *);
 bool vr_hf_blob_close(vr_hf_blob_stream **,vr_error *);
+/* No network/cleanup: detach borrowed cancellation and poison retained stream. */
+void vr_hf_blob_retain_uncertain(vr_hf_blob_stream *);
 #endif

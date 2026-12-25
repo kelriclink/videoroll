@@ -24,7 +24,10 @@ typedef struct {
      * redirects unless separately qualified, no caller-selected endpoint. */
     vr_snapshot_op (*manifest)(void *,void *,const char *url,int64_t,const atomic_bool *,char **raw,size_t *len);
     vr_snapshot_op (*stage)(void *,void *);
-    vr_snapshot_op (*blob_open)(void *,void *,const char *url,int64_t,const atomic_bool *);
+    /* URI and exact member are generated from same immutable plan.
+     * remaining is aggregate snapshot budget before this file. */
+    vr_snapshot_op (*blob_open)(void *,void *,const char *url,const char *member,size_t member_len,
+                                uint64_t remaining,int64_t,const atomic_bool *);
     vr_snapshot_op (*file_create)(void *,void *,const char *path,size_t len);
     /* DONE = positive data length within cap OR zero length with eof.
      * NO_EFFECT/UNCERTAIN never authorizes any returned bytes. */
@@ -56,7 +59,9 @@ typedef struct {
     void *retained_tx; /* returned to exclusive operator; no blind retry */
 } vr_snapshot_staging_result;
 /* Both trusted booleans are independent bootstrap prerequisites. This
- * concrete ordering controller remains compile-disabled by default. */
+ * concrete ordering controller remains compile-disabled by default and
+ * private authority absent. Caller zero-initializes result; never reuse
+ * a retained/uncertain result, even when retained_tx is NULL. */
 bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *,
     bool operator_qualified,bool shared_writer_lock_qualified,
     const vr_snapshot_staging_ops *,int64_t monotonic_deadline_ms,const atomic_bool *,

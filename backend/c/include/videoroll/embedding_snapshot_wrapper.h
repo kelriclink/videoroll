@@ -20,7 +20,8 @@ typedef struct {
     char *response;
 } vr_embedding_snapshot_result;
 /* Two experiment macros absent by default. No registered route.
- * response allocation/serialization failure after promotion does not
+ * Caller zero-initializes result and never reuses retained/uncertain
+ * or response-owning result. Response allocation/serialization failure after promotion does not
  * undo installed model. Caller retains unknown tx/poison and owns response. */
 bool vr_embedding_snapshot_execute(const char *,size_t,bool authenticated,bool canonical_raw,
     bool owner_qualified,bool writer_lock_qualified,

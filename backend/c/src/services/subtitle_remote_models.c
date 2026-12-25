@@ -1133,3 +1133,13 @@ bool vr_hf_blob_close(vr_hf_blob_stream **owned,vr_error *e){
 #endif
     vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF stream ownership cleanup unconfirmed");return false;
 }
+
+void vr_hf_blob_retain_uncertain(vr_hf_blob_stream *s){
+#if defined(VR_WITH_UNQUALIFIED_HF_STREAM) && VR_WITH_UNQUALIFIED_HF_STREAM == 1 && \
+    defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+    if(s){s->poisoned=true;s->cancel=NULL;}
+#else
+    (void)s;
+#endif
+}

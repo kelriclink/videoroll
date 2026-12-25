@@ -24,6 +24,10 @@ typedef struct {
  * if verification uncertain after acquisition; never create lock/root. */
 vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *,const char *model_name,
     bool operator_qualified,int64_t deadline_ms,const atomic_bool *,vr_model_fs_owner **);
+/* Non-mutating repeated exact owner/lock identity proof. */
+vr_model_fs_result vr_model_fs_verify(vr_model_fs_owner *);
+/* No syscall: detach borrowed cancellation and poison retained owner. */
+void vr_model_fs_retain_uncertain(vr_model_fs_owner *);
 vr_model_fs_result vr_model_fs_probe(vr_model_fs_owner *,bool *prior_exists);
 vr_model_fs_result vr_model_fs_stage(vr_model_fs_owner *);
 vr_model_fs_result vr_model_fs_directory(vr_model_fs_owner *,const char *path,size_t len);
