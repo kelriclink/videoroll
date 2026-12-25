@@ -265,6 +265,44 @@ vr_model_fs_result vr_model_fs_spool_remove(vr_model_fs_owner *o){
        !close_once(&o->spool_read)||!close_once(&o->spool_write))return unknown(o);
     o->spool_leaf[0]=0;o->spool_sealed=false;o->spool_bytes=0;return VR_MODEL_FS_OK;
 }
+vr_model_fs_result vr_model_fs_root_dup(vr_model_fs_owner *o,int *out){
+    if(!out||*out!=-1)return VR_MODEL_FS_HELD;
+    vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
+    int fd=guarded(o->parent,o->root_leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0);
+    if(fd<0)return VR_MODEL_FS_NO_EFFECT;
+    *out=fd;
+    return named(o->parent,o->root_leaf,fd,&o->root_st,o->mount)&&owner_check(o,false)?VR_MODEL_FS_OK:unknown(o);
+}
+vr_model_fs_result vr_model_fs_verify_root_fd(vr_model_fs_owner *o,int fd){
+    vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
+    int flags=fcntl(fd,F_GETFL);
+    return flags>=0&&!(flags&O_PATH)&&(flags&O_ACCMODE)==O_RDONLY&&
+        named(o->parent,o->root_leaf,fd,&o->root_st,o->mount)?VR_MODEL_FS_OK:unknown(o);
+}
+vr_model_fs_result vr_model_fs_root_path_matches(vr_model_fs_owner *o,const char *path,bool cleanup){
+    vr_model_fs_result g=pre(o,cleanup);if(g!=VR_MODEL_FS_OK)return g;
+    if(!path||path[0]!='/'||!path[1])return VR_MODEL_FS_HELD;
+    size_t n=strnlen(path,4097U);if(n>4096U||path[n-1U]=='/')return VR_MODEL_FS_HELD;
+    char rel[4097];memcpy(rel,path+1,n);size_t at=0; /* includes terminal NUL */
+    for(size_t i=0;i<n;++i){
+        if(rel[i]&&rel[i]!='/')continue;
+        char save=rel[i];rel[i]=0;
+        bool ok=leaf(rel+at,255U)&&(!save?!strcmp(rel+at,o->root_leaf):true);
+        rel[i]=save;if(!ok)return VR_MODEL_FS_HELD;at=i+1U;
+    }
+#ifdef SYS_openat2
+    int slash=open("/",O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(slash<0)return unknown(o);
+    struct open_how h={.flags=O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,
+        .resolve=RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS};
+    int fd=(int)syscall(SYS_openat2,slash,rel,&h,sizeof(h));bool slash_ok=close(slash)==0;
+    if(fd<0)return unknown(o);
+    struct stat st;bool ok=slash_ok&&!fstat(fd,&st)&&identity(&st,&o->root_st)&&mount_id(fd,o->mount);
+    if(close(fd))ok=false;
+    return ok&&owner_check(o,cleanup)?VR_MODEL_FS_OK:unknown(o);
+#else
+    return VR_MODEL_FS_HELD;
+#endif
+}
 vr_model_fs_result vr_model_fs_probe(vr_model_fs_owner *o,bool *prior){
     if(prior)*prior=false;
     vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
@@ -515,6 +553,9 @@ vr_model_fs_result vr_model_fs_spool_seal(vr_model_fs_owner *o,uint64_t n){(void
 vr_model_fs_result vr_model_fs_spool_info_get(vr_model_fs_owner *o,vr_model_fs_spool_info *p){(void)o;if(p)*p=(vr_model_fs_spool_info){.fd=-1};return VR_MODEL_FS_HELD;}
 bool vr_model_fs_spool_verify(vr_model_fs_owner *o,int fd){(void)o;(void)fd;return false;}
 vr_model_fs_result vr_model_fs_destination_probe(vr_model_fs_owner *o,bool *p){(void)o;if(p)*p=false;return VR_MODEL_FS_HELD;}
+vr_model_fs_result vr_model_fs_root_dup(vr_model_fs_owner *o,int *fd){(void)o;(void)fd;return VR_MODEL_FS_HELD;}
+vr_model_fs_result vr_model_fs_verify_root_fd(vr_model_fs_owner *o,int fd){(void)o;(void)fd;return VR_MODEL_FS_HELD;}
+vr_model_fs_result vr_model_fs_root_path_matches(vr_model_fs_owner *o,const char *p,bool c){(void)o;(void)p;(void)c;return VR_MODEL_FS_HELD;}
 STUB1(vr_model_fs_stage)
 STUB1(vr_model_fs_sync_close)
 STUB1(vr_model_fs_backup)

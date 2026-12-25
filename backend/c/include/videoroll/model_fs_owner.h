@@ -41,6 +41,10 @@ vr_model_fs_result vr_model_fs_spool_info_get(vr_model_fs_owner *,vr_model_fs_sp
 bool vr_model_fs_spool_verify(vr_model_fs_owner *,int readonly_fd);
 vr_model_fs_result vr_model_fs_spool_remove(vr_model_fs_owner *);
 vr_model_fs_result vr_model_fs_destination_probe(vr_model_fs_owner *,bool *exists);
+/* Shared verified read-only root evidence; caller retains duplicate on uncertainty. */
+vr_model_fs_result vr_model_fs_root_dup(vr_model_fs_owner *,int *owned_readable_root);
+vr_model_fs_result vr_model_fs_verify_root_fd(vr_model_fs_owner *,int readable_root);
+vr_model_fs_result vr_model_fs_root_path_matches(vr_model_fs_owner *,const char *approved_root,bool cleanup);
 vr_model_fs_result vr_model_fs_probe(vr_model_fs_owner *,bool *prior_exists);
 vr_model_fs_result vr_model_fs_stage(vr_model_fs_owner *);
 vr_model_fs_result vr_model_fs_directory(vr_model_fs_owner *,const char *path,size_t len);

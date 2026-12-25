@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "videoroll/subtitle_model_delete_draft.h"
 #include "videoroll/management.h"
+#include "videoroll/subtitle_embedding_models.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,30 +19,25 @@
 #include <time.h>
 #include <unistd.h>
 
-/* No active model/producers exclusion exists in the original Rust handler.
- * A new independently qualified owner must serialize config changes,
- * local inference, worker/model users, upload/download and both deletion
- * paths across Rust/C/Python and retain an exclusive root/candidate proof.
- * No process, caller-supplied root, environment or DB access here. */
-typedef enum {MD_ROOT_OK,MD_ROOT_MISSING,MD_ROOT_BUSY,MD_ROOT_IO,MD_ROOT_HELD} md_root_result;
-typedef struct md_owner md_owner;
-typedef struct {
-    /* Success supplies owned readable O_DIRECTORY FD (fsync-capable),
-     * not O_PATH. Missing requires independently pinned parent/absence. */
-    md_root_result (*enter)(bool embedding,const char qualified_name[65],
-        const atomic_bool *cancel,int *root_fd,md_owner **owner);
-    bool (*still_owned)(md_owner *,int root_fd);
-    /* Must release only the exact acquired exclusive fence and preserve
-     * quarantine evidence when requested. Never remove a model or root. */
-    void (*leave)(md_owner *,bool retain_evidence);
-} md_operator;
+/* No private registered owner exists; all public execution entries
+ * hard false before inputs/env/FD/FS, even if macros defined. */
 static bool delete_authority(void){return false;}
-static const md_operator *qualified_owner(void){return NULL;}
+#define HOLD "{ \"detail\":\"model deletion execution is not qualified\" }"
+#if defined(VR_WITH_UNQUALIFIED_MODEL_DELETE_OPERATOR) && VR_WITH_UNQUALIFIED_MODEL_DELETE_OPERATOR == 1 && \
+    defined(VR_WITH_UNQUALIFIED_MODEL_FS_OWNER) && VR_WITH_UNQUALIFIED_MODEL_FS_OWNER == 1
+struct vr_model_delete_retained {
+    vr_model_fs_owner *owner;
+    int root,fd,q;
+    char *approved_root;
+    char selected[65],qname[48];
+    struct stat original,q_st;
+    unsigned char before[32],after[32];
+    bool moved,removing,q_created;
+};
 #define WALK_MAX 100000U
 #define DEPTH_MAX 32U
 #define PATH_MAX_BYTES 4096U
 #define WALK_MS 30000LL
-#define HOLD "{ \"detail\":\"model deletion execution is not qualified\" }"
 static bool canceled(const atomic_bool *c){return c&&atomic_load(c);}
 static int64_t now_ms(void){
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return -1;
@@ -96,12 +92,12 @@ static bool named_identity(int parent,const char *leaf,int fd,const struct stat 
     if(check>=0)close(check);return ok;
 }
 typedef struct {
-    const md_operator *op;md_owner *owner;int root;
+    vr_model_fs_owner *owner;int root;
     const atomic_bool *cancel;int64_t deadline;size_t entries,queued;
     EVP_MD_CTX *hash;
 } walk;
 static bool alive(const walk *w){
-    int64_t n=now_ms();return n>=0&&n<w->deadline&&!canceled(w->cancel)&&w->op->still_owned(w->owner,w->root);
+    int64_t n=now_ms();return n>=0&&n<w->deadline&&!canceled(w->cancel)&&vr_model_fs_verify_root_fd(w->owner,w->root)==VR_MODEL_FS_OK;
 }
 static int cmp(const void *a,const void *b){return strcmp(*(char *const*)a,*(char *const*)b);}
 static void names_free(char **names,size_t n){for(size_t i=0;i<n;++i)free(names[i]);free(names);}
@@ -189,85 +185,146 @@ static int no_replace(int from,const char *name,int to,const char *dest){
     (void)from;(void)name;(void)to;(void)dest;errno=ENOSYS;return -1;
 #endif
 }
-unsigned int vr_subtitle_model_delete_draft(bool embedding,bool authenticated,
-    bool canonical_raw_target,bool writes_enabled,const char *name,size_t length,
-    const atomic_bool *cancel,const char **response){
-    if(!response)return 500U;*response=HOLD;
+static bool close_once(int *fd){
+    if(*fd<0)return true;int n=*fd;*fd=-1;return close(n)==0;
+}
+static bool sync_dir(int parent,const char *leaf,int pinned,const struct stat *st){
+    int fd=guarded(parent,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)return false;
+    bool ok=named_identity(parent,leaf,pinned,st)&&named_identity(parent,leaf,fd,st)&&fsync(fd)==0;
+    if(close(fd))ok=false;return ok;
+}
+static bool root_text(const vr_model_delete_proof *proof,bool embedding){
+    if(!proof||!proof->operator_qualified||!proof->config_generation_qualified||
+       !proof->root.exclusive_all_writers_and_active_model_users||!proof->approved_root||proof->approved_root[0]!='/'||
+       strnlen(proof->approved_root,4097U)>4096U||!proof->root.root_leaf)return false;
+    const char *expected=getenv("SUBTITLE_WHISPER_MODEL_DIR");char *selected=NULL;
+    if(embedding){
+        if(proof->effective_embedding_root_len>8192U||
+           (!proof->effective_embedding_root&&proof->effective_embedding_root_len))return false;
+        if(vr_subtitle_embedding_root_select(proof->effective_embedding_root,proof->effective_embedding_root_len,
+            NULL,0,&selected)!=200||!selected){free(selected);return false;}
+        expected=selected;
+    }else if(!expected)expected="/models/whisper";
+    bool ok=!strcmp(proof->approved_root,expected);
+    free(selected);return ok;
+}
+static bool path_ok(vr_model_delete_retained *t,bool cleanup){
+    return vr_model_fs_root_path_matches(t->owner,t->approved_root,cleanup)==VR_MODEL_FS_OK;
+}
+static bool release_known(vr_model_delete_retained *t){
+    if(!t->owner||!path_ok(t,true))return false;
+    if(!close_once(&t->fd)||!close_once(&t->q)||!close_once(&t->root))return false;
+    return vr_model_fs_release(&t->owner)==VR_MODEL_FS_OK;
+}
+unsigned int vr_subtitle_model_delete_owned(bool embedding,bool authenticated,bool canonical_raw_target,
+    bool writes_enabled,const char *name,size_t length,const vr_model_delete_proof *proof,
+    int64_t deadline,const atomic_bool *cancel,vr_model_delete_retained **retained,const char **response){
+    if(!response||!retained)return 500U;
+    if(*retained)return 409U; /* do not overwrite exact retained evidence */
+    *response=HOLD;
     if(!delete_authority())return 501U;
-    const md_operator *op=qualified_owner();
-    if(!op||!op->enter||!op->still_owned||!op->leave)return 501U;
     if(!authenticated){*response="{\"detail\":\"Unauthorized\"}";return 401U;}
     if(!canonical_raw_target){*response="{\"detail\":\"Not Found\"}";return 404U;}
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    bool enabled=writes_enabled&&gate&&(!strcmp(gate,"true")||!strcmp(gate,"1"));
     const char *disabled=embedding?"{\"detail\":\"conflict: V1 embedding model deletion disabled\"}":"{\"detail\":\"conflict: V1 model deletion disabled\"}";
-    if(embedding&&!writes_enabled){*response=disabled;return 409U;}
+    if(embedding&&!enabled){*response=disabled;return 409U;}
     char selected[65];
     if(!name_valid(name,length,selected)){
         *response=embedding?"{\"detail\":\"invalid input: invalid model name (allowed: [A-Za-z0-9._-], max 64 chars)\"}":"{\"detail\":\"invalid input: invalid model name\"}";return 400U;
     }
-    if(!writes_enabled){*response=disabled;return 409U;}
+    if(!enabled){*response=disabled;return 409U;}
     if(canceled(cancel))return 503U;
-    int root=-1,fd=-1,q=-1;md_owner *owner=NULL;bool retain=false,moved=false,removing=false,q_created=false;
-    struct stat root_st,original,q_st;char qname[48];unsigned status=501U;unsigned char before[32],after[32];
-    md_root_result entered=op->enter(embedding,selected,cancel,&root,&owner);
-    if(entered!=MD_ROOT_OK){
-        /* Root absence is only an affirmative embedding receipt from a
-         * qualified exact owner, not an uncertain path/access error. */
-        if(entered==MD_ROOT_MISSING&&owner&&root<0&&embedding&&op->still_owned(owner,root)&&!canceled(cancel)){*response="{\"deleted\":true}";status=200U;}
-        else if(entered==MD_ROOT_MISSING||entered==MD_ROOT_IO){*response="{\"detail\":\"internal server error\"}";status=500U;}
-        else if(entered==MD_ROOT_BUSY){*response="{\"detail\":\"conflict: model is in use or ownership is busy\"}";status=409U;}
-        retain=entered==MD_ROOT_HELD||(!owner&&root>=0);goto done;
+    if(!root_text(proof,embedding))return 501U;
+    int64_t now=now_ms();if(now<0||now>=deadline)return 503U;
+    vr_model_delete_retained *t=calloc(1,sizeof(*t));if(!t)return 500U;
+    t->root=t->fd=t->q=-1;memcpy(t->selected,selected,strlen(selected)+1U);
+    t->approved_root=strdup(proof->approved_root);if(!t->approved_root){free(t);return 500U;}
+    bool retain=false,restore_allowed=false;
+    unsigned status=501U;
+    vr_model_fs_result entered=vr_model_fs_acquire(&proof->root,selected,true,deadline,cancel,&t->owner);
+    if(entered!=VR_MODEL_FS_OK||!t->owner){
+        if(entered==VR_MODEL_FS_BUSY){*response="{\"detail\":\"conflict: model is in use or ownership is busy\"}";status=409U;}
+        retain=t->owner!=NULL||entered==VR_MODEL_FS_UNCERTAIN||entered==VR_MODEL_FS_OK;
+        goto done;
     }
-    if(root<0||!owner||!op->still_owned(owner,root)||fstat(root,&root_st)!=0||!S_ISDIR(root_st.st_mode)||!owner_type(&root_st))goto done;
-    int64_t now=now_ms();if(now<0)goto done;
-    walk w={.op=op,.owner=owner,.root=root,.cancel=cancel,.deadline=now+WALK_MS};
+    if(!path_ok(t,false)||vr_model_fs_root_dup(t->owner,&t->root)!=VR_MODEL_FS_OK){retain=true;goto done;}
+    now=now_ms();if(now<0){retain=true;goto done;}
+    walk w={.owner=t->owner,.root=t->root,.cancel=cancel,.deadline=now+WALK_MS};
+    if(deadline<w.deadline)w.deadline=deadline;
     struct stat named;
-    if(fstatat(root,selected,&named,AT_SYMLINK_NOFOLLOW)!=0){
+    if(fstatat(t->root,selected,&named,AT_SYMLINK_NOFOLLOW)!=0){
         if(errno==ENOENT&&alive(&w)){
             *response=embedding?"{\"deleted\":true}":"{\"detail\":\"resource not found: model not found\"}";status=embedding?200U:404U;
-        }else{*response="{\"detail\":\"internal server error\"}";status=500U;}
+        }else{*response="{\"detail\":\"internal server error\"}";status=500U;retain=!alive(&w);}
         goto done;
     }
     if(!S_ISDIR(named.st_mode)){
         *response=embedding?"{\"detail\":\"invalid input: embedding model must be a real directory\"}":"{\"detail\":\"invalid input: model must be a real directory\"}";status=400U;goto done;
     }
-    fd=open_child(root,selected,&original);
-    if(fd<0||!stamp(&original,&named,false)||!digest(&w,fd,&original,before)||!alive(&w)||
-       !named_identity(root,selected,fd,&original))goto done;
-    if(!random_name(qname)||mkdirat(root,qname,0700)!=0)goto done;q_created=true;retain=true;
-    q=open_child(root,qname,&q_st);
-    if(q<0||!S_ISDIR(q_st.st_mode)||q_st.st_uid!=geteuid()||(q_st.st_mode&0777U)!=0700U||
-       !alive(&w)||!named_identity(root,qname,q,&q_st)||!named_identity(root,selected,fd,&original))goto done;
-    if(no_replace(root,selected,q,"model")!=0)goto done; /* uncertain rename retained */
-    moved=true;
+    t->fd=open_child(t->root,selected,&t->original);
+    if(t->fd<0||!stamp(&t->original,&named,false)||!digest(&w,t->fd,&t->original,t->before)||!alive(&w)||
+       !named_identity(t->root,selected,t->fd,&t->original)||!path_ok(t,false)){retain=true;goto done;}
+    if(!random_name(t->qname))goto done;
+    if(mkdirat(t->root,t->qname,0700)!=0){retain=errno!=EEXIST;goto done;}
+    t->q_created=true;retain=true;
+    t->q=open_child(t->root,t->qname,&t->q_st);
+    if(t->q<0||!S_ISDIR(t->q_st.st_mode)||t->q_st.st_uid!=geteuid()||(t->q_st.st_mode&0777U)!=0700U||
+       !alive(&w)||!named_identity(t->root,t->qname,t->q,&t->q_st)||!named_identity(t->root,selected,t->fd,&t->original))goto done;
+    if(no_replace(t->root,selected,t->q,"model")!=0)goto done; /* uncertain rename, retain */
+    t->moved=true;
+    if(!named_identity(t->q,"model",t->fd,&t->original)||!sync_dir(t->root,t->qname,t->q,&t->q_st)||fsync(t->root))goto done;
+    restore_allowed=true;
     struct stat staged;
-    if(!named_identity(q,"model",fd,&original)||fstat(fd,&staged)!=0||!stamp(&staged,&original,true)||
-       !digest(&w,fd,&staged,after)||memcmp(before,after,32U))goto done;
-    if(!alive(&w)){
-        /* Only before first removal; if cancellation/owner loss makes
-         * identity uncertain, do not restore. A later exact recovery may. */
-        goto done;
-    }
-    w.entries=0;w.queued=0;removing=true;
-    if(!erase(&w,q,"model",fd,&staged,0U,0U))goto done;
-    if(!alive(&w)||!named_identity(root,qname,q,&q_st)||unlinkat(root,qname,AT_REMOVEDIR)!=0||fsync(root)!=0)goto done;
-    retain=false;q_created=false;moved=false;status=200U;*response="{\"deleted\":true}";
+    if(fstat(t->fd,&staged)!=0||!stamp(&staged,&t->original,true)||
+       !digest(&w,t->fd,&staged,t->after)||memcmp(t->before,t->after,32U))goto done;
+    if(!alive(&w)||!path_ok(t,false))goto done;
+    w.entries=0;w.queued=0;t->removing=true;restore_allowed=false;
+    if(!erase(&w,t->q,"model",t->fd,&staged,0U,0U))goto done;
+    if(!alive(&w)||!named_identity(t->root,t->qname,t->q,&t->q_st)||
+       !sync_dir(t->root,t->qname,t->q,&t->q_st)||unlinkat(t->root,t->qname,AT_REMOVEDIR)!=0)goto done;
+    t->q_created=false;t->moved=false;
+    if(fsync(t->root)||!path_ok(t,false))goto done;
+    retain=false;status=200U;*response="{\"deleted\":true}";
 done:
-    /* Before first removal, best-effort no-replace restore only if full
-     * identity/fingerprint and exclusive owner still hold. Never restore
-     * after destructive progress or replace a newly created destination. */
-    if(moved&&!removing&&q>=0&&fd>=0&&owner&&op->still_owned(owner,root)&&!canceled(cancel)){
-        struct stat staged;int64_t t=now_ms();
-        walk verify={.op=op,.owner=owner,.root=root,.cancel=cancel,.deadline=t>=0?t+WALK_MS:0};
-        if(t>=0&&named_identity(root,qname,q,&q_st)&&named_identity(q,"model",fd,&original)&&
-           fstat(fd,&staged)==0&&stamp(&staged,&original,true)&&digest(&verify,fd,&staged,after)&&
-           !memcmp(before,after,32U)&&no_replace(q,"model",root,selected)==0&&
-           named_identity(root,selected,fd,&original)&&named_identity(root,qname,q,&q_st)&&
-           unlinkat(root,qname,AT_REMOVEDIR)==0&&fsync(root)==0){retain=false;q_created=false;moved=false;}
+    /* Only confirmed rename+durability, no destructive progress, same
+     * full fingerprint/root/owner and no-replace exact restore allowed. */
+    if(restore_allowed&&t->moved&&!t->removing&&t->q>=0&&t->fd>=0&&t->owner&&
+       vr_model_fs_verify_root_fd(t->owner,t->root)==VR_MODEL_FS_OK&&path_ok(t,false)&&!canceled(cancel)){
+        struct stat check;int64_t n=now_ms();
+        walk verify={.owner=t->owner,.root=t->root,.cancel=cancel,.deadline=n>=0?n+WALK_MS:0};
+        if(deadline<verify.deadline)verify.deadline=deadline;
+        if(n>=0&&named_identity(t->root,t->qname,t->q,&t->q_st)&&named_identity(t->q,"model",t->fd,&t->original)&&
+           fstat(t->fd,&check)==0&&stamp(&check,&t->original,true)&&digest(&verify,t->fd,&check,t->after)&&
+           !memcmp(t->before,t->after,32U)&&no_replace(t->q,"model",t->root,selected)==0){
+            t->moved=false;
+            if(named_identity(t->root,selected,t->fd,&t->original)&&named_identity(t->root,t->qname,t->q,&t->q_st)&&
+               sync_dir(t->root,t->qname,t->q,&t->q_st)&&unlinkat(t->root,t->qname,AT_REMOVEDIR)==0){
+                t->q_created=false;if(!fsync(t->root)&&path_ok(t,true))retain=false;
+            }
+        }
     }
-    /* Even an empty stage is left on uncertain creation or rename. */
-    retain=retain||q_created||moved;
-    if(fd>=0)close(fd);if(q>=0)close(q);
-    if(owner)op->leave(owner,retain);
-    if(root>=0)close(root);
-    return status;
+    retain=retain||t->q_created||t->moved;
+    if(!retain&&t->owner&&!release_known(t))retain=true;
+    if(retain){vr_model_fs_retain_uncertain(t->owner);*retained=t;*response=HOLD;return 501U;}
+    free(t->approved_root);free(t);return status;
+}
+#else
+unsigned int vr_subtitle_model_delete_owned(bool embedding,bool authenticated,bool canonical_raw,
+    bool writes_enabled,const char *name,size_t length,const vr_model_delete_proof *proof,
+    int64_t deadline,const atomic_bool *cancel,vr_model_delete_retained **retained,const char **response){
+    (void)embedding;(void)authenticated;(void)canonical_raw;(void)writes_enabled;
+    (void)name;(void)length;(void)proof;(void)deadline;(void)cancel;
+    if(!response||!retained)return 500U;
+    if(*retained)return 409U;
+    *response=HOLD;(void)delete_authority();return 501U;
+}
+#endif
+unsigned int vr_subtitle_model_delete_draft(bool embedding,bool authenticated,
+    bool canonical_raw_target,bool writes_enabled,const char *name,size_t length,
+    const atomic_bool *cancel,const char **response){
+    (void)embedding;(void)authenticated;(void)canonical_raw_target;(void)writes_enabled;
+    (void)name;(void)length;(void)cancel;
+    if(!response)return 500U;*response=HOLD;return 501U;
 }
