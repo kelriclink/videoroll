@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/local_embedding_execution.h"
+#include "videoroll/local_native_binding.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "videoroll/crypto.h"
@@ -17,7 +18,7 @@
 #define PATH_CAP 4096U
 typedef enum {OV_CPU,OV_GPU,OV_GPU0,OV_GPU1} ov_device;
 typedef enum {OV_OBSERVED,OV_UNAVAILABLE,OV_INVALID,OV_HELD} ov_result;
-typedef struct ov_owner ov_owner;
+typedef vr_native_embedding_owner ov_owner;
 typedef struct {
     char trusted_root[PATH_CAP+1U],requested_dir[PATH_CAP+1U],model_path[PATH_CAP+1U];
     ov_owner *owner;
@@ -47,8 +48,29 @@ typedef struct {
      * independently fenced retained session. Uncertainty remains held. */
     bool (*release)(ov_model *,bool retain_uncertain);
 } ov_operator;
-static bool local_authority(void){return false;}
-static const ov_operator *qualified_operator(void){return NULL;}
+/* B161 connects actual B151 child transport; no private authority exists.
+ * Preserve B121's independent default-off and complete typed validation. */
+static bool local_authority(void){return vr_local_native_binding_ready();}
+static ov_result bound_pin(const char *dir,bool use_default,const char name[97],ov_device device,
+    int64_t deadline,const atomic_bool *cancel,ov_model *out){
+    vr_native_embedding_pin pin={0};
+    vr_native_binding_outcome s=vr_local_native_embedding_pin(dir,use_default,name,(vr_native_binding_device)device,deadline,cancel,&pin);
+    memcpy(out->trusted_root,pin.trusted_root,sizeof(out->trusted_root));
+    memcpy(out->requested_dir,pin.requested_dir,sizeof(out->requested_dir));
+    memcpy(out->model_path,pin.model_path,sizeof(out->model_path));out->owner=pin.owner;
+    return s==VR_NATIVE_BINDING_DONE?OV_OBSERVED:s==VR_NATIVE_BINDING_NO_EFFECT?OV_UNAVAILABLE:OV_HELD;
+}
+static bool bound_owned(const ov_model *m){return m&&vr_local_native_embedding_owned(m->owner);}
+static ov_result bound_exchange(const ov_model *m,const unsigned char *frame,size_t bytes,size_t cap,
+    int64_t deadline,const atomic_bool *cancel,unsigned char **reply,size_t *reply_bytes){
+    vr_native_binding_outcome r=vr_local_native_embedding_exchange(m->owner,frame,bytes,cap,deadline,cancel,reply,reply_bytes);
+    return r==VR_NATIVE_BINDING_DONE?OV_OBSERVED:r==VR_NATIVE_BINDING_NO_EFFECT?OV_UNAVAILABLE:OV_HELD;
+}
+static bool bound_release(ov_model *m,bool retain){return vr_local_native_embedding_release(&m->owner,retain);}
+static const ov_operator *qualified_operator(void){
+    static const ov_operator ops={bound_pin,bound_owned,bound_exchange,bound_release};
+    return vr_local_native_binding_ready()?&ops:NULL;
+}
 static vr_embed_exec_outcome fail(vr_error *e,vr_error_code code,const char *detail,vr_embed_exec_outcome result){
     vr_error_set(e,code,"%s",detail);return result;
 }

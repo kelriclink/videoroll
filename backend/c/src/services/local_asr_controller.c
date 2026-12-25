@@ -193,8 +193,8 @@ static bool output(vr_local_asr_engine engine,yyjson_doc *envelope,uint64_t wait
 struct vr_local_asr_controller {unsigned unused;};
 #endif
 bool vr_local_asr_controller_create(bool qualified,bool exclusive,const vr_local_asr_owned_ops *ops,vr_local_asr_controller **out,vr_error *e){
-    if(!out||!e)return false;
-    *out=NULL;vr_error_clear(e);
+    if(!out||*out||!e)return false;
+    vr_error_clear(e);
 #if !defined(VR_WITH_UNQUALIFIED_LOCAL_ASR) || VR_WITH_UNQUALIFIED_LOCAL_ASR != 1
     (void)qualified;(void)exclusive;(void)ops;return fail(e,VR_ERROR_UNAVAILABLE,"local ASR controller not qualified");
 #else

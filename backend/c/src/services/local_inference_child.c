@@ -249,6 +249,11 @@ unknown:
     if(data){vr_crypto_clear(data,(size_t)length+4U);free(data);}
     h->poisoned=true;close_once(&h->channel);return VR_LOCAL_CHILD_UNCERTAIN;
 }
+bool vr_local_child_alive(vr_local_inference_child *h){
+    if(!h||h->poisoned||!h->released_gate||h->pidfd<0||h->channel<0||!sole_disposition())return false;
+    struct pollfd p={h->pidfd,POLLIN,0};
+    return poll(&p,1,0)==0&&channel_clean(h->channel);
+}
 vr_local_child_outcome vr_local_child_close(vr_local_inference_child **owned){
     if(!owned||!*owned)return VR_LOCAL_CHILD_HELD;
     vr_local_inference_child *h=*owned;if(h->close_attempted)return VR_LOCAL_CHILD_UNCERTAIN;
@@ -282,4 +287,5 @@ vr_local_child_outcome vr_local_child_exchange(vr_local_inference_child *h,const
     (void)h;(void)p;(void)f;(void)n;(void)cap;(void)d;(void)c;(void)r;(void)b;return VR_LOCAL_CHILD_HELD;
 }
 vr_local_child_outcome vr_local_child_close(vr_local_inference_child **o){(void)o;return VR_LOCAL_CHILD_HELD;}
+bool vr_local_child_alive(vr_local_inference_child *h){(void)h;return false;}
 #endif

@@ -40,4 +40,6 @@ vr_local_child_outcome vr_local_child_exchange(vr_local_inference_child *,
 /* Close transport, kill via exact pidfd if still live, bounded sole wait/reap.
  * One attempt; failure retains opaque ownership and permits; never stale numeric signal. */
 vr_local_child_outcome vr_local_child_close(vr_local_inference_child **);
+/* Nonconsuming exact pidfd/channel observation for B125 resident checkout. */
+bool vr_local_child_alive(vr_local_inference_child *);
 #endif
