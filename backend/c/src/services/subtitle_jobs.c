@@ -689,17 +689,23 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
         " COALESCE(($2::jsonb)->'render','{}'::jsonb))"
         " ELSE '{}'::jsonb END)"
         " ELSE $2::jsonb END) FROM base RETURNING id,generation),"
-        " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
+        " ordinary_job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
         " request_json,max_attempts,runtime_engine) SELECT gen_random_uuid(),id,$1::uuid,'subtitle',"
         " generation,'vr2:'||id::text||':subtitle:'||generation::text,'{}'::jsonb,5,'rust-v2'"
-        " FROM workflow RETURNING id),"
+        " FROM workflow WHERE NOT $4::boolean RETURNING id),"
+        " selective_job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
+        " request_json,max_attempts,runtime_engine) SELECT gen_random_uuid(),id,$1::uuid,'subtitle',"
+        " generation,'vr2:'||id::text||':subtitle:'||generation::text,'{}'::jsonb,5,'rust-v2'"
+        " FROM workflow WHERE $4::boolean ON CONFLICT(operation_key) DO NOTHING RETURNING id),"
+        " job AS (SELECT id FROM ordinary_job UNION ALL SELECT id FROM selective_job),"
         " task AS (UPDATE tasks SET status='downloaded',error_code=NULL,error_message=NULL,updated_at=now()"
         " WHERE id=$1::uuid),"
         " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',"
         " jsonb_build_object('generation',generation,'stage','subtitle') FROM workflow)"
-        " SELECT jsonb_build_object('job_id',id,'status',CASE WHEN $3::integer IN (2,3)"
-        " THEN 'pending' ELSE 'queued' END)::text FROM job";
+        " SELECT jsonb_build_object('job_id',job.id,'status',CASE WHEN $3::integer IN (2,3)"
+        " THEN 'pending' ELSE 'queued' END)::text,workflow.id::text"
+        " FROM workflow LEFT JOIN job ON true WHERE $4::boolean OR job.id IS NOT NULL";
 
     vr_subtitle_request request = {0};
     vr_db_transaction *tx = NULL;
@@ -905,7 +911,7 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
     }
     vr_db_result_free(row);
     row = NULL;
-    if (existing) {
+    if (existing && action_mode != 1) {
         if (!vr_db_transaction_query(tx, existing_job_sql, 2,
                 (const char *const[]){flow_id, action_mode == 2 ? "2" :
                                       action_mode == 3 ? "3" : "0"}, &row, error)) goto done;
@@ -920,7 +926,7 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
                          "subtitle result is uncertain; do not reschedule" : "native subtitle stage is not schedulable");
             goto done;
         }
-    } else {
+    } else if (!existing) {
         if (action_mode != 0) {
             if (!vr_db_transaction_query(tx, has_raw_sql, 1, task, &row, error)) goto done;
             if (strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") != 0) {
@@ -931,11 +937,42 @@ static int subtitle_job_create(vr_db_pool *database, const char *root, const cha
             vr_db_result_free(row);
             row = NULL;
         }
-        if (!vr_db_transaction_query(tx, insert_sql, 3,
+        if (!vr_db_transaction_query(tx, insert_sql, 4,
                 (const char *const[]){request.task_id, overrides,
                                       request.selective ? "1" : action_mode == 2 ? "2" :
-                                      action_mode == 3 ? "3" : "0"},
+                                      action_mode == 3 ? "3" : "0",
+                                      action_mode == 1 ? "true" : "false"},
                 &row, error)) goto done;
+    }
+    if (action_mode == 1) {
+        /* Rust restart_at commits before reading the latest subtitle receipt.
+         * Preserve the exact accepted workflow even if a stage changes state. */
+        if (!existing) {
+            const char *id = vr_db_result_value(row, 0U, 1U, NULL);
+            if (id == NULL || strlen(id) != 36U) {
+                vr_error_set(error, VR_ERROR_INTERNAL, "selective workflow result unavailable");
+                goto done;
+            }
+            memcpy(flow_id, id, sizeof(flow_id));
+        }
+        vr_db_result_free(row);
+        row = NULL;
+        bool committed = vr_db_transaction_commit(tx, error);
+        tx = NULL;
+        if (!committed || !vr_db_query_params(database, existing_job_sql, 2,
+                (const char *const[]){flow_id, "0"}, &row, error)) goto done;
+        const char *state = vr_db_result_value(row, 0U, 0U, NULL);
+        if (state == NULL) {
+            vr_error_set(error, VR_ERROR_UNAVAILABLE, "selective subtitle stage not queued");
+            goto done;
+        }
+        if (strcmp(state, "pending") != 0 && strcmp(state, "awaiting") != 0 &&
+            strcmp(state, "running") != 0 && strcmp(state, "succeeded") != 0) {
+            vr_error_set(error, VR_ERROR_CONFLICT, "subtitle stage state %s not ready", state);
+            goto done;
+        }
+        if (reply(row, 1U, response, error)) code = 200;
+        goto done;
     }
     if (!reply(row, existing ? 1U : 0U, response, error)) goto done;
     bool committed = vr_db_transaction_commit(tx, error);

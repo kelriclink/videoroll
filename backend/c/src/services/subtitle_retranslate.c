@@ -3,6 +3,7 @@
 #include "subtitle_request.h"
 
 #include "videoroll/crypto.h"
+#include "videoroll/management.h"
 #include "videoroll/secret_compat.h"
 #include "videoroll/storage.h"
 
@@ -336,14 +337,12 @@ done:
 }
 
 static char *trimmed_copy(const char *value) {
-    const unsigned char *start = (const unsigned char *)(value == NULL ? "" : value);
-    const unsigned char *end = start + strlen((const char *)start);
-    while (start < end && isspace(*start)) ++start;
-    while (end > start && isspace(end[-1])) --end;
-    size_t length = (size_t)(end - start);
+    const char *text = value == NULL ? "" : value;
+    size_t start, length;
+    if (!vr_management_trim_unicode_space(text, strlen(text), &start, &length)) return NULL;
     char *copy = malloc(length + 1U);
     if (copy == NULL) return NULL;
-    memcpy(copy, start, length);
+    memcpy(copy, text + start, length);
     copy[length] = '\0';
     return copy;
 }
@@ -403,15 +402,6 @@ static bool validate_openai_provider(vr_db_transaction *tx,
     char *plain_secret = NULL;
     size_t secret_length = 0U;
     bool okay = false;
-    if (!vr_db_transaction_query(tx, catalog_sql, 0, NULL, &catalog_row, error)) goto done;
-    const char *catalog_json = vr_db_result_rows(catalog_row) == 1U
-        ? vr_db_result_value(catalog_row, 0U, 0U, NULL) : NULL;
-    if (catalog_json == NULL ||
-        !vr_json_parse(catalog_json, strlen(catalog_json),
-                       8U * 1024U * 1024U, &catalog_doc, error)) {
-        if (error->code == VR_ERROR_NONE) invalid(error, "invalid translation provider catalog");
-        goto done;
-    }
     provider_input = trimmed_copy(saved_provider);
     model_input = trimmed_copy(saved_model);
     global_provider = trimmed_copy(profile_provider);
@@ -434,6 +424,15 @@ static bool validate_openai_provider(vr_db_transaction *tx,
     }
     if (strcmp(provider_id, "index_translate") == 0) {
         invalid(error, "Index-Translate must use its own API adapter, not an OpenAI provider");
+        goto done;
+    }
+    if (!vr_db_transaction_query(tx, catalog_sql, 0, NULL, &catalog_row, error)) goto done;
+    const char *catalog_json = vr_db_result_rows(catalog_row) == 1U
+        ? vr_db_result_value(catalog_row, 0U, 0U, NULL) : NULL;
+    if (catalog_json == NULL ||
+        !vr_json_parse(catalog_json, strlen(catalog_json),
+                       8U * 1024U * 1024U, &catalog_doc, error)) {
+        if (error->code == VR_ERROR_NONE) invalid(error, "invalid translation provider catalog");
         goto done;
     }
     vr_json_value catalog_root = vr_json_root_value(catalog_doc);
@@ -472,6 +471,11 @@ static bool validate_openai_provider(vr_db_transaction *tx,
         vr_error_set(error, VR_ERROR_NOT_FOUND, "selected translation model was removed");
         goto done;
     }
+    const char *base = selection_string(catalog_doc, entry, "base_url");
+    if (base == NULL) {
+        invalid(error, "translation provider base_url absent");
+        goto done;
+    }
     const char *api_type = selection_string(catalog_doc, entry, "api_type");
     if (api_type == NULL) api_type = "openai";
     if (strcmp(api_type, "openai") != 0 && strcmp(api_type, "cerebras") != 0) {
@@ -485,12 +489,6 @@ static bool validate_openai_provider(vr_db_transaction *tx,
         invalid(error, "model maximum output must fit into context");
         goto done;
     }
-    const char *base = selection_string(catalog_doc, entry, "base_url");
-    if (base == NULL) {
-        invalid(error, "translation provider base_url absent");
-        goto done;
-    }
-    if (!validate_endpoint(base, false, error)) goto done;
     size_t encoded_length = 0U;
     const char *encoded = json_string(catalog_doc,
         object_value(catalog_doc, entry, "api_key_enc"), &encoded_length);
@@ -506,6 +504,7 @@ static bool validate_openai_provider(vr_db_transaction *tx,
         invalid(error, "invalid stored translation token");
         goto done;
     }
+    if (!validate_endpoint(base, false, error)) goto done;
     okay = true;
 done:
     if (catalog_row != NULL) vr_db_result_free(catalog_row);
