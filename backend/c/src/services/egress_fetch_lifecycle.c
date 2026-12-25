@@ -1,7 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/egress_fetch_lifecycle.h"
 #include <curl/curl.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
+#include <stdio.h>
+#include <sys/socket.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,10 +71,8 @@ static bool alive(vr_egress_lifecycle *s,vr_egress_fetch_error *e){
     if(e)*e=(vr_egress_fetch_error){200U,NULL};
     return true;
 }
-bool vr_egress_lifecycle_begin(const vr_egress_lifecycle_gate *gate,const char *raw,size_t len,
-    vr_egress_lifecycle **out,vr_egress_fetch_error *e){
+static bool begin_core(const char *raw,size_t len,vr_egress_lifecycle **out,vr_egress_fetch_error *e){
     if(!out||*out)return failed(NULL,e);
-    if(!authorized(gate))return error(e,501U,"C egress fetch is not migrated yet");
     /* Existing typed body parser enforces 32 KiB before any target operation,
      * original request defaults/limits/header typing. No DNS in this stage. */
     vr_egress_lifecycle *s=calloc(1,sizeof(*s));
@@ -100,6 +101,12 @@ bool vr_egress_lifecycle_begin(const vr_egress_lifecycle_gate *gate,const char *
     s->phase=VR_EGRESS_LIFE_NEEDS_ANSWERS;
     if(!alive(s,e)){vr_egress_lifecycle_free(s);return false;}
     *out=s;return true;
+}
+bool vr_egress_lifecycle_begin(const vr_egress_lifecycle_gate *gate,const char *raw,size_t len,
+    vr_egress_lifecycle **out,vr_egress_fetch_error *e){
+    if(!out||*out)return failed(NULL,e);
+    if(!authorized(gate))return error(e,501U,"C egress fetch is not migrated yet");
+    return begin_core(raw,len,out,e);
 }
 vr_egress_life_state vr_egress_lifecycle_state(const vr_egress_lifecycle *s){return s?s->phase:VR_EGRESS_LIFE_FAILED;}
 bool vr_egress_lifecycle_hop(vr_egress_lifecycle *s,vr_egress_hop_view *view,vr_egress_fetch_error *e){
@@ -244,4 +251,291 @@ void vr_egress_lifecycle_free(vr_egress_lifecycle *s){
     if(!s)return;
     clear_headers(&s->headers);vr_egress_response_body_clear(&s->body);
     vr_egress_fetch_clear(&s->payload);free(s->answer);free(s);
+}
+
+/* B126: owning transport draft. Never use the synthetic B105 gate as
+ * real authority. The missing operator must hold authenticated raw ingress,
+ * standalone process/permit and resolver-job ownership until release. */
+typedef struct egress_transport_lease egress_transport_lease;
+typedef struct {
+    vr_egress_target target;
+    unsigned hop;
+    size_t count;
+    struct sockaddr_storage addresses[VR_EGRESS_ADDRESS_LIMIT];
+} egress_owned_answers;
+typedef struct {
+    egress_transport_lease *(*acquire)(const atomic_bool *);
+    bool (*resolve)(egress_transport_lease *,const vr_egress_target *,unsigned,
+                    int64_t,const atomic_bool *,egress_owned_answers *);
+    /* Must independently attest exact completed/reaped resolver ownership,
+     * input hostname/port and hop, bounded complete frame and no stale job.
+     * Mere matching caller-supplied fields is not an implementation. */
+    bool (*verify_owned)(egress_transport_lease *,const egress_owned_answers *);
+    void (*release)(egress_transport_lease *);
+} egress_transport_operator;
+static bool transport_authority(void){return false;}
+static const egress_transport_operator *transport_operator(void){return NULL;}
+#define TRANSPORT_HEADER_MAX (128U*1024U)
+typedef struct {
+    vr_egress_lifecycle *life;
+    vr_egress_target target;
+    struct sockaddr_storage pin;
+    unsigned hop,status;
+    CURL *curl;
+    const atomic_bool *cancel;
+    vr_egress_fetch_error *error;
+    owned_headers headers;
+    size_t header_bytes;
+    unsigned interim, sockets;
+    curl_socket_t fd; /* owned and closed exclusively by curl */
+    bool have_status,final,header_stop,limit_stop,bad;
+} egress_connection;
+static bool connection_alive(egress_connection *c){
+    if(c->bad)return false;
+    if((c->cancel&&atomic_load(c->cancel))||!alive(c->life,c->error)){
+        c->bad=true;return false;
+    }
+    return true;
+}
+static size_t connection_bad(egress_connection *c){
+    c->bad=true;
+    (void)failed(c->life,c->error);
+    return 0;
+}
+static curl_socket_t connection_socket(void *opaque,curlsocktype purpose,struct curl_sockaddr *a){
+    egress_connection *c=opaque;
+    if(!connection_alive(c)||purpose!=CURLSOCKTYPE_IPCXN||!a||
+       a->socktype!=SOCK_STREAM||(a->protocol!=0&&a->protocol!=IPPROTO_TCP))
+        return CURL_SOCKET_BAD;
+    struct sockaddr_storage addr={0};
+    size_t expect=a->family==AF_INET?sizeof(struct sockaddr_in):
+        a->family==AF_INET6?sizeof(struct sockaddr_in6):0U;
+    if(!expect||(size_t)a->addrlen!=expect)return CURL_SOCKET_BAD;
+    memcpy(&addr,&a->addr,expect);
+    if(!vr_egress_public_address(&addr)||!same_peer(&c->pin,&addr))return CURL_SOCKET_BAD;
+    if(c->sockets!=0U)return CURL_SOCKET_BAD; /* no replacement connection */
+    int fd=socket(a->family,SOCK_STREAM|SOCK_CLOEXEC,IPPROTO_TCP);
+    if(fd<0)return CURL_SOCKET_BAD;
+    ++c->sockets;c->fd=(curl_socket_t)fd;
+    return c->fd;
+}
+static bool actual_peer(egress_connection *c,struct sockaddr_storage *peer){
+    char *ip=NULL,*effective=NULL;
+    long port=0,verify=-1,status=0;
+    if(c->sockets!=1U||
+       curl_easy_getinfo(c->curl,CURLINFO_PRIMARY_IP,&ip)!=CURLE_OK||!ip||
+       curl_easy_getinfo(c->curl,CURLINFO_PRIMARY_PORT,&port)!=CURLE_OK||port!=c->target.port||
+       curl_easy_getinfo(c->curl,CURLINFO_EFFECTIVE_URL,&effective)!=CURLE_OK||!effective||
+       strcmp(effective,c->target.canonical_url)||
+       curl_easy_getinfo(c->curl,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK||status!=(long)c->status)
+        return false;
+    if(c->target.https&&
+       (curl_easy_getinfo(c->curl,CURLINFO_SSL_VERIFYRESULT,&verify)!=CURLE_OK||verify!=0))
+        return false;
+    memset(peer,0,sizeof(*peer));
+    struct sockaddr_in v4={.sin_family=AF_INET,.sin_port=htons(c->target.port)};
+    struct sockaddr_in6 v6={.sin6_family=AF_INET6,.sin6_port=htons(c->target.port)};
+    if(inet_pton(AF_INET,ip,&v4.sin_addr)==1)memcpy(peer,&v4,sizeof(v4));
+    else if(inet_pton(AF_INET6,ip,&v6.sin6_addr)==1)memcpy(peer,&v6,sizeof(v6));
+    else return false;
+    struct sockaddr_storage kernel={0};socklen_t n=sizeof(kernel);
+    if(c->fd==CURL_SOCKET_BAD||getpeername(c->fd,(struct sockaddr *)&kernel,&n)!=0||
+       n!=(socklen_t)(kernel.ss_family==AF_INET?sizeof(struct sockaddr_in):
+                      kernel.ss_family==AF_INET6?sizeof(struct sockaddr_in6):0U))return false;
+    return vr_egress_public_address(peer)&&same_peer(&c->pin,peer)&&same_peer(peer,&kernel);
+}
+static bool header_name_byte(unsigned char ch){
+    return (ch>='0'&&ch<='9')||(ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||
+      (ch&&strchr("!#$%&'*+-.^_`|~",(int)ch)!=NULL);
+}
+static size_t connection_header(char *p,size_t size,size_t nmemb,void *opaque){
+    egress_connection *c=opaque;
+    if(!connection_alive(c)||(size&&nmemb>SIZE_MAX/size))return connection_bad(c);
+    size_t n=size*nmemb;
+    if(c->final||n<2U||n>TRANSPORT_HEADER_MAX-c->header_bytes||
+       p[n-2U]!='\r'||p[n-1U]!='\n'||memchr(p,0,n))return connection_bad(c);
+    c->header_bytes+=n;n-=2U;
+    if(n>=5U&&!memcmp(p,"HTTP/",5U)){
+        if(c->have_status||n<12U||(memcmp(p,"HTTP/1.1 ",9U)&&memcmp(p,"HTTP/1.0 ",9U))||
+           p[9]<'1'||p[9]>'5'||p[10]<'0'||p[10]>'9'||p[11]<'0'||p[11]>'9'||
+           (n>12U&&p[12]!=' '))return connection_bad(c);
+        c->status=(unsigned)(p[9]-'0')*100U+(unsigned)(p[10]-'0')*10U+(unsigned)(p[11]-'0');
+        c->have_status=true;return size*nmemb;
+    }
+    if(!c->have_status)return connection_bad(c);
+    if(!n){
+        if(c->status<200U){
+            if(c->status==101U||++c->interim>8U)return connection_bad(c);
+            clear_headers(&c->headers);c->have_status=false;return size*nmemb;
+        }
+        struct sockaddr_storage peer;
+        if(!actual_peer(c,&peer))return connection_bad(c);
+        c->final=true;
+        /* No body bytes reach B105 without actual fixed peer + TLS verification. */
+        if(!vr_egress_lifecycle_headers(c->life,c->hop,&peer,true,c->status,
+                c->headers.fields,c->headers.used,c->error)){
+            c->bad=true;return 0;
+        }
+        vr_egress_life_state state=vr_egress_lifecycle_state(c->life);
+        if(state==VR_EGRESS_LIFE_NEEDS_ANSWERS||state==VR_EGRESS_LIFE_COMPLETE){
+            c->header_stop=true;return 0; /* deliberate abort before redirect/empty body */
+        }
+        return state==VR_EGRESS_LIFE_BODY?size*nmemb:connection_bad(c);
+    }
+    if(c->headers.used>=FIELD_MAX)return connection_bad(c);
+    size_t colon=0;
+    while(colon<n&&p[colon]!=':'){
+        if(!header_name_byte((unsigned char)p[colon]))return connection_bad(c);
+        ++colon;
+    }
+    if(!colon||colon==n)return connection_bad(c);
+    size_t lo=colon+1U,hi=n;
+    while(lo<hi&&(p[lo]==' '||p[lo]=='\t'))++lo;
+    while(hi>lo&&(p[hi-1U]==' '||p[hi-1U]=='\t'))--hi;
+    for(size_t i=lo;i<hi;i++){
+        unsigned char ch=(unsigned char)p[i];
+        if((ch<32U&&ch!=9U)||ch==127U)return connection_bad(c);
+    }
+    char *name=malloc(colon+1U);
+    unsigned char *value=malloc(hi-lo+1U);
+    if(!name||!value){free(name);free(value);return connection_bad(c);}
+    memcpy(name,p,colon);name[colon]=0;memcpy(value,p+lo,hi-lo);value[hi-lo]=0;
+    c->headers.fields[c->headers.used++]=(vr_egress_response_field){name,colon,value,hi-lo};
+    return size*nmemb;
+}
+static size_t connection_body(char *p,size_t size,size_t nmemb,void *opaque){
+    egress_connection *c=opaque;
+    if(!connection_alive(c)||(size&&nmemb>SIZE_MAX/size)||!c->final||c->header_stop||c->limit_stop)
+        return connection_bad(c);
+    size_t n=size*nmemb;
+    if(!vr_egress_lifecycle_chunk(c->life,c->hop,(const unsigned char *)p,n,c->error)){
+        c->bad=true;return 0;
+    }
+    if(vr_egress_lifecycle_state(c->life)==VR_EGRESS_LIFE_LIMIT_STOP){c->limit_stop=true;return 0;}
+    return n;
+}
+static int connection_progress(void *opaque,curl_off_t a,curl_off_t b,curl_off_t d,curl_off_t f){
+    (void)a;(void)b;(void)d;(void)f;return connection_alive(opaque)?0:1;
+}
+static bool add_request_headers(const vr_egress_hop_view *view,struct curl_slist **out){
+    static const char *const allowed[]={"accept","user-agent","accept-language"};
+    bool has_accept=false;
+    for(size_t i=0;i<view->field_count;i++){
+        const char *name=view->fields[i].name,*value=view->fields[i].value;
+        bool match=false;
+        if(!name||!value)return false;
+        for(size_t j=0;j<sizeof(allowed)/sizeof(*allowed);j++)
+            if(!strcmp(name,allowed[j]))match=true;
+        size_t nl=strlen(name),vl=strlen(value);
+        if(!match||!vl||nl>63U||vl>1024U||strpbrk(value,"\r\n"))return false;
+        if(!strcmp(name,"accept"))has_accept=true;
+        char line[4164U];
+        int n=snprintf(line,sizeof(line),"%s: %s",name,value);
+        if(n<0||(size_t)n>=sizeof(line))return false;
+        struct curl_slist *next=curl_slist_append(*out,line);
+        if(!next)return false;*out=next;
+    }
+    /* Curl otherwise invents the default Accept wildcard when caller nominated and B105
+     * removed Accept. Empty directive suppresses that automatic header. */
+    if(!has_accept){struct curl_slist *next=curl_slist_append(*out,"Accept:");
+        if(!next)return false;*out=next;}
+    return true;
+}
+static bool exchange(vr_egress_lifecycle *life,const vr_egress_hop_view *view,
+    const atomic_bool *cancel,vr_egress_fetch_error *e){
+    if(!view||!view->target||!view->pin||view->remaining_ms<=0||view->remaining_ms>60000||
+       view->field_count>18U)return failed(life,e);
+    egress_connection c={.life=life,.target=*view->target,.pin=*view->pin,.hop=view->hop,
+        .cancel=cancel,.error=e,.fd=CURL_SOCKET_BAD};
+    struct curl_slist *resolved=NULL,*headers=NULL;
+    bool ok=false;
+    if(!vr_egress_public_address(&c.pin)||!connection_alive(&c))return failed(life,e);
+    c.curl=curl_easy_init();if(!c.curl)goto done;
+    if(!c.target.literal){
+        char ip[INET6_ADDRSTRLEN],entry[384];
+        const void *addr=NULL;
+        if(c.pin.ss_family==AF_INET)addr=&((struct sockaddr_in *)&c.pin)->sin_addr;
+        else if(c.pin.ss_family==AF_INET6)addr=&((struct sockaddr_in6 *)&c.pin)->sin6_addr;
+        if(!addr||!inet_ntop(c.pin.ss_family,addr,ip,sizeof(ip)))goto done;
+        int n=snprintf(entry,sizeof(entry),"%s:%u:%s%s%s",c.target.host,(unsigned)c.target.port,
+            c.pin.ss_family==AF_INET6?"[":"",ip,c.pin.ss_family==AF_INET6?"]":"");
+        if(n<0||(size_t)n>=sizeof(entry)||!(resolved=curl_slist_append(NULL,entry)))goto done;
+    }
+    if(!add_request_headers(view,&headers))goto done;
+#define EGRESS_OPT(k,v) do{if(curl_easy_setopt(c.curl,k,v)!=CURLE_OK)goto done;}while(0)
+    EGRESS_OPT(CURLOPT_URL,c.target.canonical_url);EGRESS_OPT(CURLOPT_HTTPGET,1L);
+    EGRESS_OPT(CURLOPT_PROTOCOLS_STR,c.target.https?"https":"http");
+    EGRESS_OPT(CURLOPT_REDIR_PROTOCOLS_STR,c.target.https?"https":"http");EGRESS_OPT(CURLOPT_FOLLOWLOCATION,0L);
+    EGRESS_OPT(CURLOPT_PROXY,"");EGRESS_OPT(CURLOPT_NOPROXY,"*");
+    EGRESS_OPT(CURLOPT_NETRC,CURL_NETRC_IGNORED);EGRESS_OPT(CURLOPT_UNRESTRICTED_AUTH,0L);
+    EGRESS_OPT(CURLOPT_SSL_VERIFYPEER,1L);EGRESS_OPT(CURLOPT_SSL_VERIFYHOST,2L);
+    EGRESS_OPT(CURLOPT_FRESH_CONNECT,1L);EGRESS_OPT(CURLOPT_FORBID_REUSE,1L);
+    EGRESS_OPT(CURLOPT_RESOLVE,resolved);
+    EGRESS_OPT(CURLOPT_OPENSOCKETFUNCTION,connection_socket);EGRESS_OPT(CURLOPT_OPENSOCKETDATA,&c);
+    EGRESS_OPT(CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);
+    EGRESS_OPT(CURLOPT_PATH_AS_IS,1L);
+    EGRESS_OPT(CURLOPT_HTTP_CONTENT_DECODING,0L);EGRESS_OPT(CURLOPT_HTTPHEADER,headers);
+    EGRESS_OPT(CURLOPT_NOSIGNAL,1L);EGRESS_OPT(CURLOPT_CONNECTTIMEOUT_MS,(long)view->remaining_ms);
+    EGRESS_OPT(CURLOPT_TIMEOUT_MS,(long)view->remaining_ms);
+    EGRESS_OPT(CURLOPT_HEADERFUNCTION,connection_header);EGRESS_OPT(CURLOPT_HEADERDATA,&c);
+    EGRESS_OPT(CURLOPT_WRITEFUNCTION,connection_body);EGRESS_OPT(CURLOPT_WRITEDATA,&c);
+    EGRESS_OPT(CURLOPT_NOPROGRESS,0L);EGRESS_OPT(CURLOPT_XFERINFOFUNCTION,connection_progress);
+    EGRESS_OPT(CURLOPT_XFERINFODATA,&c);
+#undef EGRESS_OPT
+    if(!connection_alive(&c))goto done;
+    CURLcode rc=curl_easy_perform(c.curl);
+    if(!connection_alive(&c)||!c.final)goto done;
+    if(c.header_stop&&rc==CURLE_WRITE_ERROR&&!c.limit_stop){
+        vr_egress_life_state state=vr_egress_lifecycle_state(life);
+        ok=state==VR_EGRESS_LIFE_NEEDS_ANSWERS||state==VR_EGRESS_LIFE_COMPLETE;
+    }else if(c.limit_stop&&rc==CURLE_WRITE_ERROR&&!c.header_stop){
+        ok=vr_egress_lifecycle_finish(life,c.hop,VR_EGRESS_END_LIMIT_ABORT,e);
+    }else if(rc==CURLE_OK&&!c.header_stop&&!c.limit_stop){
+        ok=vr_egress_lifecycle_finish(life,c.hop,VR_EGRESS_END_EOF,e);
+    }
+done:
+    if(c.curl)curl_easy_cleanup(c.curl);
+    curl_slist_free_all(resolved);curl_slist_free_all(headers);clear_headers(&c.headers);
+    if(!ok)return failed(life,e);return true;
+}
+bool vr_egress_fetch_execute_draft(const char *raw,size_t n,const atomic_bool *cancel,
+                                  char **out,vr_egress_fetch_error *e){
+    if(!out||*out)return failed(NULL,e);
+    if(!transport_authority())return error(e,501U,"C egress fetch transport is not qualified");
+    const egress_transport_operator *op=transport_operator();
+    if(!op||!op->acquire||!op->resolve||!op->verify_owned||!op->release)
+        return error(e,501U,"C egress transport owner is not qualified");
+    /* Future private owner must itself prove authorized raw/auth ingress,
+     * standalone fetch/DNS semaphore residence and initialized curl runtime.
+     * No callback or gate supplied by an HTTP request. */
+    egress_transport_lease *lease=op->acquire(cancel);
+    if(!lease)return failed(NULL,e);
+    vr_egress_lifecycle *life=NULL;bool ok=false;
+    if(!begin_core(raw,n,&life,e))goto done;
+    while(vr_egress_lifecycle_state(life)==VR_EGRESS_LIFE_NEEDS_ANSWERS){
+        if(cancel&&atomic_load(cancel))goto done;
+        vr_egress_hop_view view;
+        if(!vr_egress_lifecycle_hop(life,&view,e))goto done;
+        unsigned hop=view.hop;
+        if(view.target->literal){
+            if(!vr_egress_lifecycle_answers(life,hop,NULL,0,e))goto done;
+        }else{
+            egress_owned_answers answers={0};
+            vr_egress_target exact=*view.target;
+            if(!op->resolve(lease,&exact,hop,life->deadline,cancel,&answers)||
+               !op->verify_owned(lease,&answers)||answers.hop!=hop||
+               memcmp(answers.target.host,exact.host,sizeof(exact.host))||answers.target.port!=exact.port||
+               memcmp(answers.target.canonical_url,exact.canonical_url,sizeof(exact.canonical_url))||
+               answers.target.https!=exact.https||answers.target.literal!=exact.literal||
+               answers.count>VR_EGRESS_ADDRESS_LIMIT||!answers.count||
+               (cancel&&atomic_load(cancel)))goto done;
+            if(!vr_egress_lifecycle_answers(life,hop,answers.addresses,answers.count,e))goto done;
+        }
+        if(!vr_egress_lifecycle_hop(life,&view,e)||!exchange(life,&view,cancel,e))goto done;
+    }
+    if(cancel&&atomic_load(cancel))goto done;
+    ok=vr_egress_lifecycle_take(life,out,e);
+done:
+    if(!ok&&life)(void)failed(life,e);
+    vr_egress_lifecycle_free(life);op->release(lease);return ok;
 }

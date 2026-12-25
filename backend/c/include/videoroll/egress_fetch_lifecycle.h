@@ -2,6 +2,7 @@
 #define VIDEOROLL_EGRESS_FETCH_LIFECYCLE_H
 #include "videoroll/egress_policy.h"
 #include "videoroll/egress_fetch_response.h"
+#include <stdatomic.h>
 
 /* Dormant synthetic transport lifecycle. No actual resolver, HTTP client,
  * socket, authentication token or listener in this API. Never treat its
@@ -44,4 +45,6 @@ bool vr_egress_lifecycle_finish(vr_egress_lifecycle *,unsigned hop,vr_egress_end
 bool vr_egress_lifecycle_take(vr_egress_lifecycle *,char **,vr_egress_fetch_error *);
 void vr_egress_lifecycle_cancel(vr_egress_lifecycle *);
 void vr_egress_lifecycle_free(vr_egress_lifecycle *);
+/* Dormant real transport source; hard false, absent private owner, no route. */
+bool vr_egress_fetch_execute_draft(const char *,size_t,const atomic_bool *,char **,vr_egress_fetch_error *);
 #endif
