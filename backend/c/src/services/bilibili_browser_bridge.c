@@ -54,6 +54,12 @@ struct vr_bili_browser_request {
     gate_span body;
     const atomic_bool *cancel,*stopping;
     int64_t deadline_ms;
+#if defined(VR_WITH_BILI_BROWSER_DIRECT_ADMISSION) && VR_WITH_BILI_BROWSER_DIRECT_ADMISSION == 1 && defined(VR_WITH_BILI_BROWSER_DIRECT_TRUSTED_REVIEW) && VR_WITH_BILI_BROWSER_DIRECT_TRUSTED_REVIEW == 1
+    /* Future qualified owned constructor must attach the independent
+     * B163 unminted work authority; never derived from browser headers,
+     * JSON, cookies or ingress-marker identity. No constructor exists. */
+    const vr_review_trusted_authority *review_authority;
+#endif
 };
 
 static void literal(vr_bili_browser_result *out,unsigned status,const char *type,const char *body){
@@ -498,10 +504,17 @@ void vr_bili_browser_dispatch(vr_db_pool *db,const vr_config *config,
 #endif
 #if defined(VR_WITH_BILI_BROWSER_DIRECT_ADMISSION) && VR_WITH_BILI_BROWSER_DIRECT_ADMISSION == 1
         case DIRECT_PUBLISH:
-            /* No arbitrary review/model callback or fixture origin. Actual
-             * force=false cached review only, B114/B108/B89 gates unchanged.
-             * No Worker is dispatched here. */
-            status=vr_bili_direct_enqueue(db,config,body,n,request->cancel,NULL,NULL,&answer,&plain,&error);break;
+            /* No arbitrary review callback or fixture. Trusted mode is
+             * separate from the existing cached/blocked/disabled path;
+             * if configured but authority is not qualified, never fallback. */
+#if defined(VR_WITH_BILI_BROWSER_DIRECT_TRUSTED_REVIEW) && VR_WITH_BILI_BROWSER_DIRECT_TRUSTED_REVIEW == 1
+            if(!vr_review_trusted_binding_allowed(request->review_authority))return;
+            status=vr_bili_direct_enqueue_trusted(db,config,body,n,request->review_authority,request->cancel,
+                &answer,&plain,&error);
+#else
+            status=vr_bili_direct_enqueue(db,config,body,n,request->cancel,NULL,NULL,&answer,&plain,&error);
+#endif
+            break;
 #else
         case DIRECT_PUBLISH:return;
 #endif

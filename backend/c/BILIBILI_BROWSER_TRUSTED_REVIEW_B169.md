@@ -1,0 +1,7 @@
+# B169 dormant browser-direct trusted publication review binding
+
+Parent B157 immutable 18f5a5e24ffc5dd9acc42d8f467bbf693d1f5b7f. Explicit separate dependency B169 core immutable aab5b3adf9824d31da159adef7020c6c8b34bf6d (parent B163 a30be78d88bda401d201c72547ff33143f7fc536); B165 locked media/commit union required before any actual direct activation. Original B139/B127/B120 opaque raw literal browser route/auth, trusted direct POST /api/v1/bilibili/publish typed JSON, B114/B108/B89 exact force=false workflow. No new route, authority producer, constructor, alias or HTTP registration.
+
+When existing direct admission gate is qualified, a separate absent-by-default numeric VR_WITH_BILI_BROWSER_DIRECT_TRUSTED_REVIEW=1 selects the explicit B169 core trusted function only. Requires independent B163 unminted review work authority stored in opaque request by a future independently reviewed constructor; never derived from browser ingress marker, header, Cookie, raw client body or bool. If configured but missing/invalid authority, hold, no fallback. Without the new gate, existing NULL callback review path preserved as before. Original raw/auth/MIME/body/cancellation checks and receipt/error handling unchanged, no fixture callback, no Worker dispatch.
+
+Actual owner/one-use/task/raw ingress, aggregate provider deadline/cancellation/cleanup and privacy/operation proof remain held; no live DB/account/provider/credentials/media, tests/build/PG, status/push or activation.
