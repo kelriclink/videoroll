@@ -316,3 +316,56 @@ int vr_local_render_policy(const char *raw,size_t length,char **response,vr_erro
 done:
     yyjson_mut_doc_free(out);yyjson_doc_free(input);return status;
 }
+
+/* Direct serde typed raw map differs from stored last-wins Value. */
+static bool unique_fields(yyjson_val *v){
+    if(!yyjson_is_obj(v)||yyjson_obj_size(v)>16U)return false;
+    yyjson_val *key,*item;size_t i,n;
+    yyjson_obj_foreach(v,i,n,key,item){
+        (void)item;span k=string(key);yyjson_val *other,*ignored;size_t j,m;
+        yyjson_obj_foreach(v,j,m,other,ignored){
+            (void)ignored;if(j>=i)break;span o=string(other);
+            if(k.n==o.n&&!memcmp(k.s,o.s,k.n))return false;
+        }
+    }return true;
+}
+static bool policy_sequence(yyjson_val *v){
+    return yyjson_is_arr(v)||yyjson_is_arr(last(v,"intel"))||yyjson_is_arr(last(v,"nvidia"));
+}
+int vr_local_render_update_decode_draft(const char *raw,size_t n,int32_t *version,char **profile,const char **semantic,vr_error *e){
+    if(!version||!profile||*profile||!semantic||*semantic||!raw||n>INPUT_MAX)return fail(e,503,"render policy request outside qualified bounds");
+    yyjson_doc *d=yyjson_read(raw,n,YYJSON_READ_NUMBER_AS_RAW);yyjson_mut_doc *out=NULL;
+    if(!d)return fail(e,400,"render device policy JSON invalid");
+    yyjson_val *v=yyjson_doc_get_root(d),*p=last(v,"profiles");size_t count=0;int64_t expected=0;
+    static const char *const keys[]={"expected_version","profiles"};policy_value data;int code=422;
+    if(!qualify(v,0,&count)||yyjson_is_arr(v)||policy_sequence(p)){code=fail(e,503,"render policy request outside qualified typed bounds");goto done;}
+    if(!all_keys(v,keys,2U)||!unique_fields(v)||!unique_fields(p)||!unique_fields(last(p,"intel"))||
+       !unique_fields(last(p,"nvidia"))||!int_value(last(v,"expected_version"),&expected)||expected<INT32_MIN||expected>INT32_MAX||
+       !parse_policy(p,&data)){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"render device policy data invalid");goto done;}
+    out=yyjson_mut_doc_new(NULL);yyjson_mut_val *encoded=out?encode_policy(out,data):NULL;
+    if(!encoded){code=fail(e,500,"render policy encoding failed");goto done;}
+    yyjson_mut_doc_set_root(out,encoded);size_t written=0;char *text=yyjson_mut_write(out,0U,&written);
+    if(!text||written>INPUT_MAX){free(text);code=fail(e,500,"render policy encoding failed");goto done;}
+    *profile=text;*version=(int32_t)expected;*semantic=validation_error(data);code=200;
+done:yyjson_mut_doc_free(out);yyjson_doc_free(d);return code;
+}
+int vr_local_render_policy_view_draft(const char *raw,size_t n,bool configured,int32_t version,const char *capacity_text,char **response,vr_error *e){
+    if(!response||*response||(!configured&&(raw||n||version))||(configured&&(!raw||n>INPUT_MAX)))return fail(e,503,"render device policy view outside qualified bounds");
+    yyjson_doc *d=NULL;yyjson_mut_doc *out=NULL;policy_value p=default_policy();int64_t capacity=1,value;int code=500;
+    if(capacity_text&&int_text(lit(capacity_text),&value))capacity=value<1?1:value>6?6:value;
+    if(configured){
+        d=yyjson_read(raw,n,YYJSON_READ_NUMBER_AS_RAW);size_t count=0;yyjson_val *root=d?yyjson_doc_get_root(d):NULL;
+        if(!root){code=fail(e,400,"stored render device policy is invalid");goto done;}
+        if(!qualify(root,0,&count)||policy_sequence(root)){code=fail(e,503,"stored render device policy outside qualified bounds");goto done;}
+        if(!parse_policy(root,&p)){code=fail(e,400,"stored render device policy is invalid");goto done;}
+        const char *reason=validation_error(p);if(reason){code=fail(e,400,reason);goto done;}
+    }
+    out=yyjson_mut_doc_new(NULL);yyjson_mut_val *body=out?yyjson_mut_obj(out):NULL,*profiles=out?encode_policy(out,p):NULL;
+    if(!body||!profiles||!yyjson_mut_obj_add_int(out,body,"version",version)||!yyjson_mut_obj_add_bool(out,body,"configured",configured)||
+       !yyjson_mut_obj_add_val(out,body,"profiles",profiles)||!yyjson_mut_obj_add_int(out,body,"node_capacity",capacity))goto done;
+    yyjson_mut_doc_set_root(out,body);size_t written=0;char *text=yyjson_mut_write(out,0U,&written);
+    if(!text||written>INPUT_MAX){free(text);goto done;}
+    *response=text;code=200;
+done:if(code==500)vr_error_set(e,VR_ERROR_INTERNAL,"render policy view encoding failed");
+    yyjson_mut_doc_free(out);yyjson_doc_free(d);return code;
+}
