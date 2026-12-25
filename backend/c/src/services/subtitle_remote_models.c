@@ -755,3 +755,381 @@ bool vr_hf_manifest_get(const char *url,const char *token,size_t token_n,const a
     (void)url;(void)token;(void)token_n;(void)cancel;if(out)memset(out,0,sizeof(*out));vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF transport not qualified");return false;
 #endif
 }
+
+/* B147 actual multi-handle pull stream. Same public-address DNS and socket
+ * pinning primitives as B85/B92/B112 above. No normal target enables it. */
+#if defined(VR_WITH_UNQUALIFIED_HF_STREAM) && VR_WITH_UNQUALIFIED_HF_STREAM == 1 && \
+    defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+#include "videoroll/whisper_snapshot_control.h"
+#define HF_STREAM_URL_MAX 16384U
+#define HF_STREAM_BUF (64U*1024U)
+#define HF_STREAM_HEADER_MAX (128U*1024U)
+#define HF_STREAM_BYTES_MAX UINT64_C(549755813888)
+#define HF_STREAM_REDIRECT_MAX 10U
+struct vr_hf_blob_stream {
+    catalog_target target;
+    CURL *easy;CURLM *multi;
+    struct curl_slist *resolved,*headers;
+    bool added,poisoned,paused,finished,bad,body_seen,header_final,location_seen,
+        length_seen,transfer_seen,encoding_seen;
+    CURLcode outcome;
+    long status;
+    uint64_t limit,received,length;
+    int64_t deadline;
+    const atomic_bool *cancel;
+    size_t header_bytes,head,tail;
+    char location[HF_STREAM_URL_MAX+1U];
+    unsigned char buffer[HF_STREAM_BUF];
+};
+static bool hf_stream_live(int64_t deadline,const atomic_bool *cancel){
+    int64_t now=catalog_now_ms();return now>=0&&now<deadline&&catalog_alive(cancel);
+}
+static bool hf_stream_gate(const vr_whisper_snapshot_plan *plan,bool owner,bool bound,const char *token,size_t token_n){
+    const char *v=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    if(!plan||!owner||!v||(strcmp(v,"true")&&strcmp(v,"1"))||token_n>8192U||
+       (token_n&&(!token||!bound)))return false;
+    if(vr_snapshot_plan_is_embedding(plan)){
+#if !defined(VR_WITH_UNQUALIFIED_EMBEDDING_SNAPSHOT) || VR_WITH_UNQUALIFIED_EMBEDDING_SNAPSHOT != 1
+        return false;
+#endif
+    }
+    for(size_t i=0;i<token_n;++i){
+        unsigned char c=(unsigned char)token[i];
+        if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||
+            c=='-'||c=='_'||c=='.'||c=='~'||c=='+'||c=='/'||c=='='))return false;
+    }
+    return true;
+}
+static bool hf_digit_hex(unsigned char c,unsigned *n){
+    if(c>='0'&&c<='9')*n=(unsigned)(c-'0');
+    else if(c>='A'&&c<='F')*n=(unsigned)(c-'A'+10);
+    else if(c>='a'&&c<='f')*n=(unsigned)(c-'a'+10);
+    else return false;
+    return true;
+}
+static bool hf_url_bytes(const char *p,size_t n){
+    if(!p||!n||n>HF_STREAM_URL_MAX||!raw_clean(p,n)||memchr(p,'#',n))return false;
+    for(size_t i=0;i<n;++i){
+        if(p[i]!='%')continue;
+        unsigned a,b;
+        if(i+2U>=n||!hf_digit_hex((unsigned char)p[i+1U],&a)||!hf_digit_hex((unsigned char)p[i+2U],&b))return false;
+        unsigned ch=(a<<4U)|b;
+        if(ch<=31U||ch==127U||ch=='\\')return false;
+        i+=2U;
+    }
+    return true;
+}
+static bool hf_exact_host(const char *host,size_t n,const char *name){return strlen(name)==n&&!memcmp(host,name,n);}
+static bool hf_cdn(const char *h,size_t n){
+    static const char *const allowed[]={"cdn-lfs.huggingface.co","cdn-lfs.hf.co",
+        "cdn-lfs-us-1.hf.co","cdn-lfs-eu-1.hf.co","cas-bridge.xethub.hf.co"};
+    for(size_t i=0;i<sizeof(allowed)/sizeof(*allowed);++i)if(hf_exact_host(h,n,allowed[i]))return true;
+    return false;
+}
+/* Only canonical literal https:// host authority with default port.
+ * CDN signed query permitted only after redirect from verified hop.
+ * Same-origin redirect only exact cache prefix, no query/fragment.
+ * Reject absolute-path dot segments rather than letting URL parser
+ * normalize an aliased destination, including encoded dot components. */
+static bool hf_path_sane(const char *p){
+    size_t n=strcspn(p,"?");if(!n||p[0]!='/')return false;
+    size_t at=1U;
+    for(size_t i=1U;i<=n;++i){
+        if(i<n&&p[i]!='/')continue;
+        size_t len=i-at;if(!len)return false;
+        unsigned dots=0;bool only=true;
+        for(size_t j=at;j<i;){
+            if(p[j]=='.'){++dots;++j;continue;}
+            if(p[j]=='%'&&j+2U<i&&p[j+1U]=='2'&&(p[j+2U]=='e'||p[j+2U]=='E')){++dots;j+=3U;continue;}
+            only=false;break;
+        }
+        if(only&&(dots==1U||dots==2U))return false;
+        at=i+1U;
+    }
+    return true;
+}
+static bool hf_stream_target(const char *url,bool initial,bool left_origin,catalog_target *t,bool *official){
+    memset(t,0,sizeof(*t));*official=false;
+    static const char scheme[]="https://",cache[]="/api/resolve-cache/models/";
+    size_t n=strnlen(url,HF_STREAM_URL_MAX+1U);
+    if(!hf_url_bytes(url,n)||strncmp(url,scheme,sizeof(scheme)-1U))return false;
+    const char *host=url+sizeof(scheme)-1U,*p=strchr(host,'/');
+    if(!p||!hf_path_sane(p))return false;
+    size_t h=(size_t)(p-host);
+    *official=hf_exact_host(host,h,"huggingface.co");
+    if(*official){
+        if(left_origin||strchr(p,'?'))return false;
+        if(!initial&&strncmp(p,cache,sizeof(cache)-1U))return false;
+    }else if(initial||!hf_cdn(host,h))return false;
+    if(!h||h>=sizeof(t->host))return false;
+    memcpy(t->host,host,h);t->host[h]=0;t->port=443U;
+    t->url=strdup(url);return t->url!=NULL;
+}
+static bool hf_redirect_status(long s){return s==301L||s==302L||s==303L||s==307L||s==308L;}
+static bool hf_header_key(const char *p,size_t n,const char *s){return strlen(s)==n&&!strncasecmp(p,s,n);}
+static bool hf_decimal(const char *p,size_t n,uint64_t *out){
+    if(!n||n>20U)return false;
+    uint64_t x=0;
+    for(size_t i=0;i<n;++i){if(p[i]<'0'||p[i]>'9')return false;
+        unsigned d=(unsigned)(p[i]-'0');if(x>(UINT64_MAX-d)/10U)return false;x=x*10U+d;}
+    *out=x;return true;
+}
+static size_t hf_stream_header(char *p,size_t size,size_t count,void *arg){
+    vr_hf_blob_stream *s=arg;
+    if(size&&count>SIZE_MAX/size){s->bad=true;return 0;}
+    size_t n=size*count;
+    if(!hf_stream_live(s->deadline,s->cancel)||s->header_final||
+       n>HF_STREAM_HEADER_MAX-s->header_bytes||n<2U||p[n-2U]!='\r'||p[n-1U]!='\n'){
+        s->bad=true;return 0;
+    }
+    s->header_bytes+=n;
+    if(!s->status){
+        if(n<14U||(memcmp(p,"HTTP/1.1 ",9U)&&memcmp(p,"HTTP/1.0 ",9U))||
+           p[9]<'2'||p[9]>'5'||p[10]<'0'||p[10]>'9'||p[11]<'0'||p[11]>'9'||
+           (p[12]!=' '&&p[12]!='\r')){s->bad=true;return 0;}
+        for(size_t i=12U;i<n-2U;++i)if((unsigned char)p[i]<32U||(unsigned char)p[i]==127U){s->bad=true;return 0;}
+        s->status=100L*(p[9]-'0')+10L*(p[10]-'0')+(p[11]-'0');return n;
+    }
+    if(n==2U){
+        if((s->length_seen&&s->transfer_seen)||
+           (s->status==200L&&(!s->length_seen&&!s->transfer_seen))||
+           (s->status==200L&&(s->location_seen||(s->length_seen&&s->length>s->limit)))||
+           (hf_redirect_status(s->status)&&!s->location_seen)){
+            s->bad=true;return 0;
+        }
+        s->header_final=true;
+        /* Abort before consuming redirect/error body; expected WRITE_ERROR
+         * checked against exact completed response code, no body seen. */
+        return s->status==200L?n:0U;
+    }
+    const char *colon=memchr(p,':',n-2U);
+    if(!colon||colon==p){s->bad=true;return 0;}
+    size_t key=(size_t)(colon-p);
+    for(size_t i=0;i<key;++i){
+        unsigned char c=(unsigned char)p[i];
+        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_')){s->bad=true;return 0;}
+    }
+    const char *v=colon+1,*end=p+n-2U;
+    while(v<end&&(*v==' '||*v=='\t'))++v;
+    while(end>v&&(end[-1]==' '||end[-1]=='\t'))--end;
+    size_t len=(size_t)(end-v);
+    for(size_t i=0;i<len;++i)if((unsigned char)v[i]<32U&&(v[i]!='\t')){s->bad=true;return 0;}
+    if(hf_header_key(p,key,"Location")){
+        if(s->location_seen||!hf_url_bytes(v,len)){s->bad=true;return 0;}
+        memcpy(s->location,v,len);s->location[len]=0;s->location_seen=true;
+    }else if(hf_header_key(p,key,"Content-Length")){
+        if(s->length_seen||!hf_decimal(v,len,&s->length)){s->bad=true;return 0;}
+        s->length_seen=true;
+    }else if(hf_header_key(p,key,"Transfer-Encoding")){
+        if(s->transfer_seen||len!=7U||strncasecmp(v,"chunked",7U)){s->bad=true;return 0;}
+        s->transfer_seen=true;
+    }else if(hf_header_key(p,key,"Content-Encoding")){
+        if(s->encoding_seen||len!=8U||strncasecmp(v,"identity",8U)){s->bad=true;return 0;}
+        s->encoding_seen=true;
+    }else if(hf_header_key(p,key,"Content-Range")){s->bad=true;return 0;}
+    return n;
+}
+static size_t hf_stream_body(char *p,size_t size,size_t count,void *arg){
+    vr_hf_blob_stream *s=arg;
+    if(size&&count>SIZE_MAX/size){s->bad=true;return 0;}
+    size_t n=size*count;s->body_seen=true;
+    if(s->bad||!s->header_final||s->status!=200L||!hf_stream_live(s->deadline,s->cancel)||
+       n>HF_STREAM_BUF||(uint64_t)n>s->limit-s->received||
+       (s->length_seen&&(uint64_t)n>s->length-s->received)){s->bad=true;return 0;}
+    if(n>HF_STREAM_BUF-s->tail){s->paused=true;return CURL_WRITEFUNC_PAUSE;}
+    memcpy(s->buffer+s->tail,p,n);s->tail+=n;s->received+=(uint64_t)n;return n;
+}
+static int hf_stream_progress(void *arg,curl_off_t a,curl_off_t b,curl_off_t c,curl_off_t d){
+    (void)a;(void)b;(void)c;(void)d;vr_hf_blob_stream *s=arg;
+    return !hf_stream_live(s->deadline,s->cancel);
+}
+static void hf_wipe_free(char **s){if(*s){vr_crypto_clear(*s,strlen(*s));free(*s);*s=NULL;}}
+static bool hf_stop_hop(vr_hf_blob_stream *s){
+    if(s->poisoned)return false;
+    if(s->added&&curl_multi_remove_handle(s->multi,s->easy)!=CURLM_OK){s->poisoned=true;return false;}
+    s->added=false;
+    if(s->easy){curl_easy_cleanup(s->easy);s->easy=NULL;}
+    if(s->multi){
+        if(curl_multi_cleanup(s->multi)!=CURLM_OK){s->poisoned=true;return false;}
+        s->multi=NULL;
+    }
+    curl_slist_free_all(s->resolved);s->resolved=NULL;
+    if(s->headers){
+        for(struct curl_slist *h=s->headers;h;h=h->next)vr_crypto_clear(h->data,strlen(h->data));
+        curl_slist_free_all(s->headers);s->headers=NULL;
+    }
+    hf_wipe_free(&s->target.url);vr_crypto_clear(s->location,sizeof(s->location));
+    vr_crypto_clear(s->buffer,sizeof(s->buffer));return true;
+}
+static bool hf_start_hop(vr_hf_blob_stream *s,const char *url,bool initial,bool left,
+    const char *token,size_t token_n,bool *official,vr_error *e){
+    if(!hf_stream_target(url,initial,left,&s->target,official)||!hf_stream_live(s->deadline,s->cancel))return false;
+    int64_t now=catalog_now_ms();
+    if(now<0||s->deadline-now<5000||!vr_catalog_dns_resolve(s->target.host,443U,s->cancel,&s->target.addresses)||
+       s->target.addresses.result!=VR_CATALOG_DNS_OK||!s->target.addresses.count||
+       s->target.addresses.count>VR_CATALOG_DNS_MAX||!hf_stream_live(s->deadline,s->cancel))return false;
+    for(uint32_t i=0;i<s->target.addresses.count;++i)
+        if(!vr_catalog_public(&s->target.addresses.addresses[i]))return false;
+    if(!vr_curl_runtime_init(e))return false;
+    s->resolved=resolve_list(&s->target);s->easy=curl_easy_init();s->multi=curl_multi_init();
+    if(!s->resolved||!s->easy||!s->multi)return false;
+    if(*official&&!left&&token_n){
+        char *auth=malloc(token_n+23U);if(!auth)return false;
+        memcpy(auth,"Authorization: Bearer ",22U);memcpy(auth+22U,token,token_n);auth[token_n+22U]=0;
+        s->headers=curl_slist_append(NULL,auth);vr_crypto_clear(auth,token_n+23U);free(auth);
+        if(!s->headers)return false;
+    }
+    now=catalog_now_ms();if(now<0||now>=s->deadline)return false;
+    long remaining=(long)(s->deadline-now);
+#define STREAM_OPT(k,v) do {if(curl_easy_setopt(s->easy,k,v)!=CURLE_OK)return false;}while(0)
+    STREAM_OPT(CURLOPT_URL,s->target.url);STREAM_OPT(CURLOPT_HTTPGET,1L);
+    STREAM_OPT(CURLOPT_PROTOCOLS_STR,"https");STREAM_OPT(CURLOPT_REDIR_PROTOCOLS_STR,"https");
+    STREAM_OPT(CURLOPT_FOLLOWLOCATION,0L);STREAM_OPT(CURLOPT_PROXY,"");STREAM_OPT(CURLOPT_NOPROXY,"*");
+    STREAM_OPT(CURLOPT_SSL_VERIFYPEER,1L);STREAM_OPT(CURLOPT_SSL_VERIFYHOST,2L);
+    STREAM_OPT(CURLOPT_UNRESTRICTED_AUTH,0L);STREAM_OPT(CURLOPT_NETRC,CURL_NETRC_IGNORED);
+    STREAM_OPT(CURLOPT_FRESH_CONNECT,1L);STREAM_OPT(CURLOPT_FORBID_REUSE,1L);
+    STREAM_OPT(CURLOPT_PATH_AS_IS,1L);STREAM_OPT(CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);
+    STREAM_OPT(CURLOPT_HTTP_CONTENT_DECODING,0L);STREAM_OPT(CURLOPT_BUFFERSIZE,16384L);
+    STREAM_OPT(CURLOPT_RESOLVE,s->resolved);STREAM_OPT(CURLOPT_OPENSOCKETFUNCTION,opensocket);
+    STREAM_OPT(CURLOPT_OPENSOCKETDATA,&s->target);
+    STREAM_OPT(CURLOPT_NOSIGNAL,1L);STREAM_OPT(CURLOPT_CONNECTTIMEOUT_MS,remaining>10000L?10000L:remaining);
+    STREAM_OPT(CURLOPT_TIMEOUT_MS,remaining);STREAM_OPT(CURLOPT_HTTPHEADER,s->headers);
+    STREAM_OPT(CURLOPT_HEADERFUNCTION,hf_stream_header);STREAM_OPT(CURLOPT_HEADERDATA,s);
+    STREAM_OPT(CURLOPT_WRITEFUNCTION,hf_stream_body);STREAM_OPT(CURLOPT_WRITEDATA,s);
+    STREAM_OPT(CURLOPT_NOPROGRESS,0L);STREAM_OPT(CURLOPT_XFERINFOFUNCTION,hf_stream_progress);
+    STREAM_OPT(CURLOPT_XFERINFODATA,s);STREAM_OPT(CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)s->limit);
+#undef STREAM_OPT
+    if(curl_multi_add_handle(s->multi,s->easy)!=CURLM_OK){s->poisoned=true;return false;}
+    s->added=true;return true;
+}
+static bool hf_pump(vr_hf_blob_stream *s,bool headers){
+    while(hf_stream_live(s->deadline,s->cancel)&&!s->bad&&!s->poisoned){
+        int running=0;
+        if(curl_multi_perform(s->multi,&running)!=CURLM_OK){s->bad=true;return false;}
+        int pending=0;CURLMsg *msg;
+        while((msg=curl_multi_info_read(s->multi,&pending))!=NULL){
+            if(msg->msg!=CURLMSG_DONE||msg->easy_handle!=s->easy||s->finished){s->bad=true;return false;}
+            s->finished=true;s->outcome=msg->data.result;
+        }
+        if(s->bad)return false;
+        if(s->finished||s->tail>s->head||(headers&&s->header_final))return true;
+        if(!running||s->paused){s->bad=true;return false;}
+        int fds=0;if(curl_multi_poll(s->multi,NULL,0,50,&fds)!=CURLM_OK){s->bad=true;return false;}
+    }
+    return false;
+}
+static bool hf_status_exact(vr_hf_blob_stream *s){
+    long code=0;return s->header_final&&!s->bad&&curl_easy_getinfo(s->easy,CURLINFO_RESPONSE_CODE,&code)==CURLE_OK&&code==s->status;
+}
+static char *hf_next_url(vr_hf_blob_stream *s,bool official){
+    static const char origin[]="https://huggingface.co",prefix[]="/api/resolve-cache/models/";
+    if(s->location[0]=='/'){
+        if(!official||strncmp(s->location,prefix,sizeof(prefix)-1U))return NULL;
+        size_t n=strlen(s->location);
+        if(n>HF_STREAM_URL_MAX-(sizeof(origin)-1U))return NULL;
+        char *url=malloc(sizeof(origin)+n);if(!url)return NULL;
+        memcpy(url,origin,sizeof(origin)-1U);memcpy(url+sizeof(origin)-1U,s->location,n+1U);return url;
+    }
+    return strdup(s->location);
+}
+static void hf_reset_hop(vr_hf_blob_stream *s){
+    s->paused=s->finished=s->bad=s->body_seen=s->header_final=s->location_seen=false;
+    s->length_seen=s->transfer_seen=s->encoding_seen=false;
+    s->status=0;s->received=s->length=0;s->header_bytes=s->head=s->tail=0;
+}
+#endif
+bool vr_hf_manifest_get_plan(const struct vr_whisper_snapshot_plan *plan,bool owner,bool bound,
+    const char *token,size_t n,int64_t deadline,const atomic_bool *cancel,vr_hf_result *out,vr_error *e){
+#if defined(VR_WITH_UNQUALIFIED_HF_STREAM) && VR_WITH_UNQUALIFIED_HF_STREAM == 1 && \
+    defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+    int64_t now=catalog_now_ms();
+    /* Existing manifest helper has a 600s fixed bound including DNS.
+     * Do not enter if the caller's remaining deadline is shorter. */
+    if(out&&e&&now>=0&&deadline>now&&deadline-now>=600000&&hf_stream_gate(plan,owner,bound,token,n)&&
+       hf_stream_live(deadline,cancel)){
+        bool ok=vr_hf_manifest_get(vr_whisper_snapshot_manifest_url(plan),token,n,cancel,out,e);
+        if(hf_stream_live(deadline,cancel))return ok;
+        vr_hf_result_clear(out);
+    }
+#else
+    (void)plan;(void)owner;(void)bound;(void)token;(void)n;(void)deadline;(void)cancel;
+#endif
+    if(out)memset(out,0,sizeof(*out));vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF manifest owner not qualified");return false;
+}
+bool vr_hf_blob_open(const struct vr_whisper_snapshot_plan *plan,const char *member,size_t member_n,
+    bool owner,bool bound,const char *token,size_t token_n,uint64_t limit,int64_t deadline,
+    const atomic_bool *cancel,vr_hf_blob_stream **out,vr_error *e){
+#if defined(VR_WITH_UNQUALIFIED_HF_STREAM) && VR_WITH_UNQUALIFIED_HF_STREAM == 1 && \
+    defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+    if(!out||*out||!e||limit>HF_STREAM_BYTES_MAX||!hf_stream_gate(plan,owner,bound,token,token_n)||
+       !hf_stream_live(deadline,cancel))goto hold;
+    int64_t now=catalog_now_ms();if(now<0)goto hold;
+    if(deadline>now+600000)deadline=now+600000;
+    char *url=NULL;if(!vr_whisper_snapshot_blob_url(plan,member,member_n,&url))goto hold;
+    vr_hf_blob_stream *s=calloc(1,sizeof(*s));if(!s){hf_wipe_free(&url);goto hold;}
+    s->deadline=deadline;s->cancel=cancel;s->limit=limit;
+    bool left=false;
+    for(unsigned hop=0;hop<=HF_STREAM_REDIRECT_MAX;++hop){
+        bool official=false;
+        if(!hf_start_hop(s,url,hop==0U,left,token,token_n,&official,e))break;
+        if(!official)left=true; /* irreversible bearer strip */
+        hf_wipe_free(&url);
+        if(!hf_pump(s,true)||!hf_status_exact(s))break;
+        if(s->status==200L){
+            if(s->finished&&s->outcome!=CURLE_OK)break;
+            *out=s;return true;
+        }
+        if(!hf_redirect_status(s->status)||!s->finished||s->outcome!=CURLE_WRITE_ERROR||
+           s->body_seen||hop==HF_STREAM_REDIRECT_MAX)break;
+        url=hf_next_url(s,official);if(!url)break;
+        if(!hf_stop_hop(s))break;
+        hf_reset_hop(s);
+    }
+    hf_wipe_free(&url);
+    if(hf_stop_hop(s))free(s);else *out=s;
+hold:
+#else
+    (void)plan;(void)member;(void)member_n;(void)owner;(void)bound;(void)token;(void)token_n;
+    (void)limit;(void)deadline;(void)cancel;(void)out;
+#endif
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF blob stream destination, response or ownership held");return false;
+}
+bool vr_hf_blob_read(vr_hf_blob_stream *s,unsigned char *buffer,size_t capacity,size_t *n,bool *eof,vr_error *e){
+    if(n)*n=0;if(eof)*eof=false;
+#if defined(VR_WITH_UNQUALIFIED_HF_STREAM) && VR_WITH_UNQUALIFIED_HF_STREAM == 1 && \
+    defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+    if(!s||!buffer||!capacity||!n||!eof||s->poisoned||s->bad||!hf_stream_live(s->deadline,s->cancel))goto held;
+    if(s->head==s->tail){
+        s->head=s->tail=0;
+        if(s->paused&&!s->finished){
+            s->paused=false;
+            if(curl_easy_pause(s->easy,CURLPAUSE_CONT)!=CURLE_OK){s->bad=true;goto held;}
+        }
+        if(!s->finished&&s->head==s->tail&&!hf_pump(s,false))goto held;
+    }
+    if(s->bad||!hf_status_exact(s)||(s->finished&&s->outcome!=CURLE_OK))goto held;
+    if(s->tail>s->head){
+        size_t count=s->tail-s->head;if(count>capacity)count=capacity;
+        memcpy(buffer,s->buffer+s->head,count);s->head+=count;*n=count;return true;
+    }
+    if(s->finished&&(!s->length_seen||s->received==s->length)){*eof=true;return true;}
+held:
+#else
+    (void)s;(void)buffer;(void)capacity;
+#endif
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF blob stream interrupted or incomplete");return false;
+}
+bool vr_hf_blob_close(vr_hf_blob_stream **owned,vr_error *e){
+#if defined(VR_WITH_UNQUALIFIED_HF_STREAM) && VR_WITH_UNQUALIFIED_HF_STREAM == 1 && \
+    defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+    if(owned&&*owned&&hf_stop_hop(*owned)){free(*owned);*owned=NULL;return true;}
+#else
+    (void)owned;
+#endif
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF stream ownership cleanup unconfirmed");return false;
+}
