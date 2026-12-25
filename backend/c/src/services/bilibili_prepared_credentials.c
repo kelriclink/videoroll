@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/bilibili_direct_prepare.h"
+#include "bili_worker_credential_sink.h"
 #include "videoroll/bilibili_prepared_meta.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/crypto.h"
@@ -12,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
 #include <yyjson.h>
@@ -117,7 +119,30 @@ static bool copy(secret *out,span v){
     out->s=malloc(v.n+1U);if(!out->s)return false;
     memcpy(out->s,v.s,v.n);out->s[v.n]=0;out->n=v.n;return true;
 }
-static int default_credential(vr_db_pool *db,const vr_config *cfg,vr_error *e){
+typedef struct {const char *expected_fingerprint,*expected_binding;vr_bili_worker_credential_consumer use;void *context;} sink;
+/* No trusted Worker registry authority has been minted. Independent
+ * fail-closed even when the development macro is explicitly enabled. */
+static bool qualified_wire_registry_authority(void){return false;}
+static bool use_credential(const sink *target,span cookie,span csrf,const char *fingerprint,vr_error *e){
+    if(!target)return true;
+#if defined(VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE == 1
+    if(!qualified_wire_registry_authority()||!target->use||!cookie.n||!csrf.n||
+       ((fingerprint||target->expected_fingerprint)&&(!fingerprint||!target->expected_fingerprint||strcmp(fingerprint,target->expected_fingerprint))))return false;
+    size_t length=8U+cookie.n+csrf.n;if(length>2U*LIMIT+8U)return false;
+    unsigned char *bytes=malloc(length);if(!bytes)return false;
+    uint64_t n=cookie.n;for(unsigned i=0;i<8U;i++)bytes[7U-i]=(unsigned char)(n>>(8U*i));
+    memcpy(bytes+8,cookie.s,cookie.n);memcpy(bytes+8+cookie.n,csrf.s,csrf.n);
+    unsigned char d[32];bool ok=vr_crypto_sha256(bytes,length,d);vr_crypto_clear(bytes,length);free(bytes);
+    char binding[65]={0};if(ok)for(size_t i=0;i<32U;i++)(void)snprintf(binding+i*2U,3,"%02x",d[i]);
+    vr_crypto_clear(d,sizeof(d));
+    ok=ok&&(!target->expected_binding||!strcmp(target->expected_binding,binding))&&
+       target->use(target->context,cookie.s,cookie.n,csrf.s,csrf.n,binding,e);
+    vr_crypto_clear(binding,sizeof(binding));return ok;
+#else
+    (void)cookie;(void)csrf;(void)fingerprint;(void)e;return false;
+#endif
+}
+static int default_credential(vr_db_pool *db,const vr_config *cfg,const sink *target,vr_error *e){
     /* Qualify entire stored Value before projecting only three credential
      * fields. Existing stored origin and startup fallback precedence match. */
     static const char sql[]="WITH raw AS (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='bilibili.auth'),'{}'::jsonb) AS value)"
@@ -159,6 +184,7 @@ static int default_credential(vr_db_pool *db,const vr_config *cfg,vr_error *e){
         token=csrf.n?view(csrf):(span){cfg->native_bilibili_csrf?cfg->native_bilibili_csrf:"",cfg->native_bilibili_csrf?strlen(cfg->native_bilibili_csrf):0};
     }
     status=csrf_valid(token)?200:fail(e,400,"Bilibili CSRF token invalid");
+    if(status==200&&!use_credential(target,canonical,token,NULL,e))status=fail(e,409,"Bilibili worker credential binding changed");
 done:
     clear(&cookie);clear(&sess);clear(&jct);clear(&csrf);
     yyjson_doc_free(doc);clear(&jsonbuf);vr_db_result_free(row);return status;
@@ -175,14 +201,17 @@ static bool col(vr_db_result *r,size_t i,const char *expected){
     return s&&n==strlen(expected)&&!memcmp(s,expected,n);
 }
 /* Private selected-account resolver. Public direct preparation still requests
- * fingerprint only; only the dormant fixed member-check caller may request
- * the normalized Cookie, which never leaves this translation unit. */
+ * fingerprint only. The dormant named-check may request a local Cookie
+ * copy, and the separately hard-off Worker may consume it synchronously.
+ * These paths are mutually exclusive; no raw credential is returned. */
 static int selected_credential(vr_db_pool *db,vr_db_transaction *tx,bool lock_row,const char *account,
-    char digest[65],secret *transport_cookie,char row_token[16],vr_error *e){
+    char digest[65],secret *transport_cookie,char row_token[16],const sink *target,vr_error *e){
 #if !defined(VR_WITH_BILI_NAMED_CHECK) || VR_WITH_BILI_NAMED_CHECK != 1 || !defined(VR_WITH_BILI_NAMED_CONTROL) || VR_WITH_BILI_NAMED_CONTROL != 1
     if(tx||lock_row||transport_cookie||row_token)return fail(e,501,"named Bilibili account check is not qualified");
 #endif
     if(lock_row&&!tx)return fail(e,501,"selected account row lock is not qualified");
+    if(target&&(tx||lock_row||transport_cookie||row_token||!qualified_wire_registry_authority()))
+        return fail(e,501,"selected account worker credential consumer not qualified");
     if(!canonical_account(account))return fail(e,501,"selected account identity is not qualified");
     vr_db_result *row=NULL;yyjson_doc *doc=NULL;
     secret outer={0},cookie={0},explicit_csrf={0},final_cookie={0},final_csrf={0},jsonbuf={0};int status=500;
@@ -258,6 +287,7 @@ static int selected_credential(vr_db_pool *db,vr_db_transaction *tx,bool lock_ro
     }
     if(status==200&&transport_cookie&&!copy(transport_cookie,canonical))
         status=fail(e,500,"allocation failed");
+    if(status==200&&!use_credential(target,canonical,token,digest,e))status=fail(e,409,"Bilibili worker credential binding changed");
 done:
     if(status!=200){
         vr_crypto_clear(digest,65U);
@@ -275,7 +305,7 @@ int vr_bili_prepared_credential_fingerprint(vr_db_pool *db,const vr_config *cfg,
     return fail(e,501,"Bilibili direct preparation is not enabled");
 #endif
     if(!db||!cfg)return fail(e,500,"internal server error");
-    int status=account?selected_credential(db,NULL,false,account,output,NULL,NULL,e):default_credential(db,cfg,e);
+    int status=account?selected_credential(db,NULL,false,account,output,NULL,NULL,NULL,e):default_credential(db,cfg,NULL,e);
     if(status==200&&account)*has=true;
     if(status!=200)output[0]=0;
     return status;
@@ -444,7 +474,7 @@ int vr_bilibili_named_account_check(vr_db_pool *db,const char *account_id,
     vr_db_result_free(row);row=NULL;
     if(!vr_db_transaction_query(tx,"SET LOCAL log_parameter_max_length_on_error=0",0,NULL,&row,e))goto done;
     vr_db_result_free(row);row=NULL;
-    status=selected_credential(db,tx,false,account_id,before_hex,&cookie,before_row,e);
+    status=selected_credential(db,tx,false,account_id,before_hex,&cookie,before_row,NULL,e);
     if(status!=200)goto done;
     status=500;
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}tx=NULL;
@@ -467,7 +497,7 @@ int vr_bilibili_named_account_check(vr_db_pool *db,const char *account_id,
     /* Hold exact selected row lock across second resolution and write. The
      * row token adds conservative stale-state rejection to original digest
      * comparison, including a concurrent replacement with identical Cookie. */
-    status=selected_credential(db,tx,true,account_id,after_hex,NULL,after_row,e);
+    status=selected_credential(db,tx,true,account_id,after_hex,NULL,after_row,NULL,e);
     if(status!=200)goto done;
     if(!digest_bytes(before_hex,before)||!digest_bytes(after_hex,after)){status=fail(e,500,"credential fingerprint failed");goto done;}
     if(strcmp(before_row,after_row)||!vr_crypto_constant_time_equal(before,after,32U)){
@@ -502,5 +532,26 @@ done:
     if(status!=200){free(*response);*response=NULL;}
     if(status==500&&e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_INTERNAL,"Bilibili account check failed");
     return status;
+#endif
+}
+
+int vr_bili_worker_consume_credential(vr_db_pool *db,const vr_config *cfg,const char *marker,const char *account,
+    const char *fingerprint,const char *binding,vr_bili_worker_credential_consumer consumer,void *ctx,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE) || VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE != 1
+    (void)db;(void)cfg;(void)marker;(void)account;(void)fingerprint;(void)binding;(void)consumer;(void)ctx;
+    return fail(e,501,"Bilibili Worker credential consumer not qualified");
+#else
+    if(!qualified_wire_registry_authority())return fail(e,501,"Bilibili Worker credential registry authority unavailable");
+    if(!db||!cfg||!consumer||!canonical_account(marker)||(account&&!fingerprint)||(!account&&fingerprint))return fail(e,409,"Bilibili Worker credential identity missing");
+    static const char *paths[][2]={{"/proc/self/ns/net","/proc/1/ns/net"},{"/proc/self/ns/mnt","/proc/1/ns/mnt"}};
+    for(size_t i=0;i<2;i++){char a[128],b[128];ssize_t n=readlink(paths[i][0],a,sizeof(a)),m=readlink(paths[i][1],b,sizeof(b));
+        if(n<=0||m<=0||n>=(ssize_t)sizeof(a)||m>=(ssize_t)sizeof(b)||(n==m&&!memcmp(a,b,(size_t)n)))return fail(e,409,"Bilibili Worker private namespace required");}
+    vr_db_result *r=NULL;bool qualified=vr_db_query_params(db,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL"
+        " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($1::text))",1,&marker,&r,e)&&
+        vr_db_result_rows(r)==1U&&col(r,0,"t");vr_db_result_free(r);
+    if(!qualified)return fail(e,409,"Bilibili Worker private credential marker missing");
+    sink target={fingerprint,binding,consumer,ctx};char digest[65]={0};
+    int status=account?selected_credential(db,NULL,false,account,digest,NULL,NULL,&target,e):default_credential(db,cfg,&target,e);
+    vr_crypto_clear(digest,sizeof(digest));return status;
 #endif
 }
