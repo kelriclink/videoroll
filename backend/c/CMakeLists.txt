@@ -6,6 +6,7 @@ set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+option(VR_WITH_SAU_LOGIN_DRAFT "Build noninstallable synthetic SAU login source draft" OFF)
 option(VR_WITH_SAU_ACCOUNT_WRITE_DRAFT "Build noninstallable synthetic SAU account source draft" OFF)
 option(VR_WITH_MAINTENANCE_CLEANUP_FIXTURE_TEST "Build noninstallable generated-root maintenance cleanup draft" OFF)
 option(VR_WITH_SAU_PUBLISH_LIFECYCLE_DRAFT "Build noninstallable synthetic standalone SAU publication draft" OFF)
@@ -891,6 +892,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_sau_config_policy_test PRIVATE PkgConfig::ICU_UC m)
     target_compile_options(vr_sau_config_policy_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     # Import shape test has no account storage or live HTTP integration.
+    if(VR_WITH_SAU_LOGIN_DRAFT)
+        add_executable(vr_sau_login_draft EXCLUDE_FROM_ALL tests/sau_login_draft.c
+            src/services/social_accounts.c src/services/sau_login_draft.c)
+        target_compile_definitions(vr_sau_login_draft PRIVATE VR_SAU_LOGIN_DRAFT=1 VR_SAU_ACCOUNT_WRITE_DRAFT=1)
+        target_link_libraries(vr_sau_login_draft PRIVATE vr_services vr_yyjson vr_external_deps)
+        target_compile_options(vr_sau_login_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    endif()
     if(VR_WITH_SAU_ACCOUNT_WRITE_DRAFT)
         add_executable(vr_sau_account_write_draft EXCLUDE_FROM_ALL
             tests/sau_account_write_draft.c
