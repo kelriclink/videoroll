@@ -1,4 +1,5 @@
 #include "videoroll/publish_review_model_runtime.h"
+#include "videoroll/publish_review_social_draft.h"
 #include "videoroll/model_usage.h"
 #include "videoroll/crypto.h"
 #include <stdio.h>
@@ -19,7 +20,9 @@ static int fail(vr_error *e,int status,const char *s){
 static yyjson_doc *profile(vr_db_pool *db,vr_error *e){
     vr_db_result *r=NULL;yyjson_doc *d=NULL;
     if(vr_db_query_params(db,"WITH v AS (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile'),'{}'::jsonb) AS value)"
-      " SELECT CASE WHEN " QUALIFIED_JSON("value") " THEN value::text END FROM v",0,NULL,&r,e)){
+      " SELECT CASE WHEN " QUALIFIED_JSON("value") " THEN jsonb_build_object('translate_model_provider_id',"
+      " CASE WHEN jsonb_typeof(value->'translate_model_provider_id')='string' THEN value->'translate_model_provider_id' ELSE 'null'::jsonb END,"
+      " 'translate_model_id',CASE WHEN jsonb_typeof(value->'translate_model_id')='string' THEN value->'translate_model_id' ELSE 'null'::jsonb END)::text END FROM v",0,NULL,&r,e)){
         size_t n=0;const char *raw=vr_db_result_value(r,0,0,&n);
         if(raw&&n<=REVIEW_SETTINGS_MAX)d=yyjson_read(raw,n,0);
     }
@@ -31,7 +34,7 @@ static const char *field(yyjson_val *o,const char *key,bool *valid){
     if(!s||n>4096U||memchr(s,0,n)){*valid=false;return "";}
     return s;
 }
-static int resolve(vr_db_pool *db,vr_model_provider *provider,vr_error *e){
+static int resolve(vr_db_pool *db,const vr_review_fixture_context *fixture,vr_model_provider *provider,vr_error *e){
     int status=501;yyjson_doc *p=profile(db,e),*global=NULL,*catalog=NULL;
     vr_db_result *r=NULL;char *pid=NULL,*mid=NULL;
     if(!p)goto done;
@@ -49,16 +52,40 @@ static int resolve(vr_db_pool *db,vr_model_provider *provider,vr_error *e){
         status=e&&e->code==VR_ERROR_OUT_OF_MEMORY?500:502;goto done;
     }
     if(!strcmp(pid,"index_translate")){status=502;goto done;}
-    /* Read only selected first provider; all catalogue size/depth checks
-     * occur before data leaves PostgreSQL. No unrelated credentials. */
+    /* Full Value source bounds stay inside DB. Only the first selected
+     * provider/model and fields needed by review resolution leave SQL;
+     * unrelated catalog/model/unknown credential-bearing keys never do.
+     * Private review mode additionally vets destination and dummy token
+     * BEFORE selected api_key_enc is released or decoded. */
     static const char sql[]=
       "WITH raw AS MATERIALIZED (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.model_providers'),'{}'::jsonb) AS value),"
       " q AS MATERIALIZED (SELECT value,(" QUALIFIED_JSON("value") ") AS ok FROM raw),"
-      " rows AS MATERIALIZED (SELECT ok,CASE WHEN ok AND jsonb_typeof(value->'providers')='array' THEN value->'providers' ELSE '[]'::jsonb END AS items FROM q)"
-      " SELECT CASE WHEN NOT ok THEN 'held' WHEN jsonb_array_length(items)>200 THEN 'invalid' ELSE 'ok' END,"
-      " CASE WHEN ok AND jsonb_array_length(items)<=200 THEN jsonb_build_object('providers',COALESCE((SELECT jsonb_build_array(x.value) FROM jsonb_array_elements(items) WITH ORDINALITY AS x(value,ord)"
-      " WHERE jsonb_typeof(x.value->'id')='string' AND x.value->>'id'=$1::text ORDER BY x.ord LIMIT 1),'[]'::jsonb))::text END FROM rows";
-    if(!vr_db_query_params(db,sql,1,(const char*[]){pid},&r,e))goto done;
+      " rows AS MATERIALIZED (SELECT ok,CASE WHEN ok AND jsonb_typeof(value->'providers')='array' THEN value->'providers' ELSE '[]'::jsonb END AS items FROM q),"
+      " selected AS (SELECT x.value j FROM rows CROSS JOIN LATERAL jsonb_array_elements(items) WITH ORDINALITY x(value,ord)"
+      " WHERE jsonb_typeof(x.value->'id')='string' AND x.value->>'id'=$1::text ORDER BY x.ord LIMIT 1),"
+      " model AS (SELECT x.value j FROM selected CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(selected.j->'models')='array' THEN selected.j->'models' ELSE '[]'::jsonb END)"
+      " WITH ORDINALITY x(value,ord) WHERE jsonb_typeof(x.value->'id')='string' AND x.value->>'id'=$2::text ORDER BY x.ord LIMIT 1),"
+      " proof AS (SELECT NOT EXISTS(SELECT 1 FROM selected WHERE $3::text IS NOT NULL AND ("
+      " COALESCE(CASE WHEN jsonb_typeof(j->'api_key_enc')='string' THEN j->>'api_key_enc' END,'') NOT IN ('',$5::text)"
+      " OR (jsonb_typeof(j->'base_url')='string' AND j->>'base_url' NOT IN ($3::text,$4::text)))) AS ok)"
+      " SELECT CASE WHEN NOT rows.ok OR NOT proof.ok THEN 'held' WHEN jsonb_array_length(items)>200 THEN 'invalid' ELSE 'ok' END,"
+      " CASE WHEN rows.ok AND proof.ok AND jsonb_array_length(items)<=200 THEN jsonb_build_object('providers',COALESCE((SELECT jsonb_build_array("
+      " jsonb_build_object('id',selected.j->'id','base_url',CASE WHEN jsonb_typeof(selected.j->'base_url')='string' THEN selected.j->'base_url' END,"
+      " 'api_type',CASE WHEN jsonb_typeof(selected.j->'api_type')='string' THEN selected.j->'api_type' END,"
+      " 'api_key_enc',CASE WHEN jsonb_typeof(selected.j->'api_key_enc')='string' THEN selected.j->'api_key_enc' END,"
+      " 'timeout_seconds',CASE WHEN jsonb_typeof(selected.j->'timeout_seconds')='number' THEN selected.j->'timeout_seconds' END,"
+      " 'models',COALESCE((SELECT jsonb_build_array(jsonb_build_object('id',model.j->'id',"
+      " 'context_window',CASE WHEN jsonb_typeof(model.j->'context_window') IN ('number','string') THEN model.j->'context_window' END,"
+      " 'max_output_tokens',CASE WHEN jsonb_typeof(model.j->'max_output_tokens') IN ('number','string') THEN model.j->'max_output_tokens' END,"
+      " 'fast_mode',CASE WHEN jsonb_typeof(model.j->'fast_mode')='boolean' THEN model.j->'fast_mode' END,"
+      " 'openai_reasoning_effort',CASE WHEN jsonb_typeof(model.j->'openai_reasoning_effort')='string' THEN model.j->'openai_reasoning_effort' END)) FROM model),'[]'::jsonb))) FROM selected),'[]'::jsonb))::text END FROM rows CROSS JOIN proof";
+    char base[96],endpoint[128];const char *base_proof=NULL,*endpoint_proof=NULL,*token_proof=NULL;
+    if(fixture){
+        (void)snprintf(base,sizeof(base),"http://127.0.0.1:%u/v1",fixture->model_port);
+        (void)snprintf(endpoint,sizeof(endpoint),"http://127.0.0.1:%u/v1/chat/completions",fixture->model_port);
+        base_proof=base;endpoint_proof=endpoint;token_proof="dbplain:v1:" VR_REVIEW_FIXTURE_TOKEN;
+    }
+    if(!vr_db_query_params(db,sql,5,(const char*[]){pid,mid,base_proof,endpoint_proof,token_proof},&r,e))goto done;
     const char *state=vr_db_result_value(r,0,0,NULL);
     if(!state||!strcmp(state,"held"))goto done;
     if(strcmp(state,"ok")){status=502;goto done;}
@@ -125,9 +152,9 @@ static char *prompt(const vr_model_provider *p,vr_review_text title,vr_review_te
 done:
     free(t);free(s);free(r);free(rule);free(user);yyjson_mut_doc_free(ud);yyjson_mut_doc_free(d);return body;
 }
-int vr_review_model_run(vr_db_pool *db,const char *task,
+static int review_model_run(vr_db_pool *db,const char *task,
     vr_review_text title,vr_review_text summary,vr_review_text subtitle,vr_review_text rules,
-    vr_review_transport transport,void *context,const atomic_bool *cancel,char **report,vr_error *e){
+    vr_review_transport transport,void *context,const vr_review_fixture_context *fixture,const atomic_bool *cancel,char **report,vr_error *e){
     if(!report)return fail(e,500,"internal server error");
     *report=NULL;
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT) || VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT != 1
@@ -136,7 +163,7 @@ int vr_review_model_run(vr_db_pool *db,const char *task,
     if(!transport)return fail(e,501,"AI publication review transport is not migrated");
     if(!active(cancel))return fail(e,503,"review canceled");
     vr_model_provider provider={0};vr_review_model_plan plan={0};vr_review_model_accumulator *acc=NULL;
-    int status=resolve(db,&provider,e);const char *detail=NULL;
+    int status=resolve(db,fixture,&provider,e);const char *detail=NULL;
     if(status!=200)goto done;
     status=vr_review_model_plan_make(title,summary,subtitle,rules,provider.context_window!=0,provider.context_window,&plan,&detail);
     if(status!=200){fail(e,status,detail?detail:"AI review plan failed");goto done;}
@@ -151,6 +178,9 @@ int vr_review_model_run(vr_db_pool *db,const char *task,
         vr_model_result result={0};
         bool observed=transport(context,&provider,body,bytes,REVIEW_RESPONSE_MAX,timeout*1000U,cancel,&result,e);
         vr_crypto_clear(body,bytes);free(body);
+        if(fixture&&!observed&&!active(cancel)){
+            yyjson_doc_free(result.envelope);status=fail(e,503,"review canceled");goto done;
+        }
         if(!observed||result.outcome<VR_MODEL_SUCCESS||result.outcome>VR_MODEL_CANCELED||
            result.status<0||result.status>599||
            (result.outcome==VR_MODEL_SUCCESS&&(result.status<200||result.status>=300||!result.envelope))||
@@ -181,4 +211,19 @@ int vr_review_model_run(vr_db_pool *db,const char *task,
     if(status!=200)fail(e,status,detail?detail:"AI review aggregate failed");
 done:
     vr_review_model_accumulator_free(acc);vr_review_model_plan_clear(&plan);vr_model_provider_clear(&provider);return status;
+}
+
+int vr_review_model_run(vr_db_pool *db,const char *task,
+    vr_review_text title,vr_review_text summary,vr_review_text subtitle,vr_review_text rules,
+    vr_review_transport transport,void *context,const atomic_bool *cancel,char **report,vr_error *e){
+    return review_model_run(db,task,title,summary,subtitle,rules,transport,context,NULL,cancel,report,e);
+}
+int vr_review_model_run_fixture(vr_db_pool *db,const char *task,
+    vr_review_text title,vr_review_text summary,vr_review_text subtitle,vr_review_text rules,
+    const vr_review_fixture_context *fixture,const atomic_bool *cancel,char **report,vr_error *e){
+    if(!report)return fail(e,500,"internal server error");*report=NULL;
+    if(!fixture||db!=fixture->database||!vr_review_fixture_validate(fixture,cancel,e))
+        return fail(e,501,"social review model fixture not qualified");
+    return review_model_run(db,task,title,summary,subtitle,rules,vr_review_fixture_transport,
+        (void*)fixture,fixture,cancel,report,e);
 }

@@ -13,6 +13,7 @@ option(VR_WITH_SAU_PUBLISH_LIFECYCLE_DRAFT "Build noninstallable synthetic stand
 option(VR_WITH_BILI_TYPE_RECOMMEND_DRAFT "Build noninstallable synthetic Bili type recommendation draft" OFF)
 option(VR_WITH_PUBLISH_ALL_PREPARATION_DRAFT "Build noninstallable publish_all preparation source draft" OFF)
 option(VR_WITH_SAU_OBSERVED_WORKER_DRAFT "Build noninstallable observed SAU Worker source draft" OFF)
+option(VR_WITH_SOCIAL_REVIEW_DRAFT "Build noninstallable social publication review source smoke" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -159,6 +160,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/publish_review.c
         src/services/publish_review_model_core.c
         src/services/publish_review_model_runtime.c
+        src/services/publish_review_social_draft.c
         src/services/task_publish_reconcile.c
         src/services/task_read.c
         src/services/task_playout.c
@@ -287,6 +289,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_include_directories(vr_sau_observed_worker_draft PUBLIC include)
         target_link_libraries(vr_sau_observed_worker_draft PRIVATE vr_services)
         target_compile_options(vr_sau_observed_worker_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+    endif()
+    if(VR_WITH_SOCIAL_REVIEW_DRAFT)
+        add_executable(vr_social_review_draft EXCLUDE_FROM_ALL tests/publish_review_social_draft.c)
+        target_link_libraries(vr_social_review_draft PRIVATE vr_services)
+        target_compile_options(vr_social_review_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
     add_executable(vr_terminal_native_core_test tests/terminal_native_core.c)
     target_link_libraries(vr_terminal_native_core_test PRIVATE vr_services)
