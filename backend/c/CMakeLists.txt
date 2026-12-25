@@ -198,6 +198,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_embedding_literal.c
         src/services/subtitle_embedding_models.c
         src/services/subtitle_agent_skills.c
+        src/services/subtitle_browser_gateway.c
         src/services/subtitle_agents.c
         src/services/subtitle_reports.c
         src/services/subtitle_context_memory.c
