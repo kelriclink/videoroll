@@ -1358,6 +1358,12 @@ done:
 #undef DUE_TIMESTAMP
 #undef DUE_NUMBER
 
+bool vr_youtube_home_due_view(const vr_youtube_home_due *d,vr_youtube_home_due_options *out){
+    if(!out)return false;
+    *out=(vr_youtube_home_due_options){0};
+    if(!due_runtime_enabled()||!d||d->consumed)return false;
+    *out=d->options;return true;
+}
 bool vr_youtube_home_due_renew(vr_youtube_home_due *d,const atomic_bool *cancel,vr_error *e){
     if(!due_runtime_enabled()||!d||d->consumed||!e||!due_active(cancel))return false;
     vr_error_clear(e);

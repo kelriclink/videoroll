@@ -1,6 +1,10 @@
 #define _GNU_SOURCE
 
 #include "videoroll/youtube_home_feed.h"
+#include "videoroll/youtube_home_browse.h"
+#include "yyjson.h"
+#include <unicode/utypes.h>
+#include <unicode/utf8.h>
 
 #include "videoroll/curl_runtime.h"
 #include "videoroll/json.h"
@@ -1631,4 +1635,396 @@ void vr_youtube_home_feed_clear(vr_youtube_home_feed *feed) {
         free(feed->stats.log_lines[index]);
     free(feed->stats.log_lines);
     memset(feed, 0, sizeof(*feed));
+}
+
+/* B158: complete, synthetic authenticated-Home browse page result adapter.
+ * The live legacy fetch functions above remain unchanged. Rust uses
+ * youtubei/v1/browse (not yt-dlp); this owns only the page/body state. */
+#define HOME_BROWSE_BODY_MAX 12000000U
+#define HOME_BROWSE_NODE_MAX 200000U
+#define HOME_BROWSE_OBJECT_MAX 1024U
+#define HOME_BROWSE_TEXT_MAX 8192U
+/* Rust checks 50 on recursion entry, then can add 3 at one object.
+ * Therefore maximum per page is 52, four pages at most 208. */
+#define HOME_BROWSE_PAGE_TOKENS 52U
+#define HOME_BROWSE_TOTAL_TOKENS (4U*HOME_BROWSE_PAGE_TOKENS)
+typedef enum {HB_OK=0,HB_HELD,HB_INTERNAL} hb_result;
+struct vr_youtube_home_browse {
+    vr_youtube_home_due *claim;
+    vr_youtube_home_due_options options;
+    vr_youtube_home_browse_state state;
+    unsigned page;
+    size_t candidates,all_count,all_capacity;
+    vr_youtube_home_video *all;
+    char *tokens[HOME_BROWSE_TOTAL_TOKENS];
+    size_t token_count,next_token;
+};
+static bool hb_enabled(void){
+#if defined(VR_YOUTUBE_HOME_BROWSE_REVIEWED_FIXTURE_ONLY) && VR_YOUTUBE_HOME_BROWSE_REVIEWED_FIXTURE_ONLY == 1 && defined(VR_YOUTUBE_HOME_DUE_REVIEWED_FIXTURE_ONLY) && VR_YOUTUBE_HOME_DUE_REVIEWED_FIXTURE_ONLY == 1
+    return true;
+#else
+    return false;
+#endif
+}
+static bool hb_active(const atomic_bool *cancel){return !cancel||!atomic_load(cancel);}
+static void hb_video_clear(vr_youtube_home_video *v){free(v->title);free(v->renderer);memset(v,0,sizeof(*v));}
+void vr_youtube_home_browse_free(vr_youtube_home_browse *p){
+    if(!p)return;
+    for(size_t i=0;i<p->all_count;i++)hb_video_clear(&p->all[i]);
+    free(p->all);
+    for(size_t i=0;i<p->token_count;i++)free(p->tokens[i]);
+    free(p);
+}
+/* serde Value maps have last duplicate key and sorted UTF-8 key ordering.
+ * Check complete raw tree first (even discarded duplicate values), hold
+ * outside bounded parser complexity; no recursion beyond 127 levels. */
+static bool hb_tree(yyjson_val *v,unsigned depth,size_t *nodes,const atomic_bool *cancel){
+    if(!v||depth>127U||*nodes>=HOME_BROWSE_NODE_MAX||!hb_active(cancel))return false;
+    if(depth>=127U&&(yyjson_is_obj(v)||yyjson_is_arr(v)))return false; /* serde container recursion edge held */
+    ++*nodes;
+    if(yyjson_is_obj(v)){
+        if(yyjson_obj_size(v)>HOME_BROWSE_OBJECT_MAX)return false;
+        yyjson_obj_iter iter=yyjson_obj_iter_with(v);yyjson_val *key;
+        while((key=yyjson_obj_iter_next(&iter))!=NULL)
+            if(!hb_tree(yyjson_obj_iter_get_val(key),depth+1U,nodes,cancel))return false;
+    }else if(yyjson_is_arr(v)){
+        yyjson_arr_iter iter=yyjson_arr_iter_with(v);yyjson_val *child;
+        while((child=yyjson_arr_iter_next(&iter))!=NULL)
+            if(!hb_tree(child,depth+1U,nodes,cancel))return false;
+    }
+    return true;
+}
+typedef struct {const char *key;size_t length,ordinal;yyjson_val *value;} hb_entry;
+static int hb_cmp(const void *a,const void *b){
+    const hb_entry *x=a,*y=b;size_t n=x->length<y->length?x->length:y->length;
+    int c=memcmp(x->key,y->key,n);if(c)return c;
+    if(x->length!=y->length)return x->length<y->length?-1:1;
+    return (x->ordinal>y->ordinal)-(x->ordinal<y->ordinal);
+}
+static bool hb_same_key(const hb_entry *x,const hb_entry *y){
+    return x->length==y->length&&!memcmp(x->key,y->key,x->length);
+}
+static hb_result hb_sorted(yyjson_val *obj,hb_entry **out,size_t *count){
+    *out=NULL;*count=0;
+    size_t n=yyjson_obj_size(obj);if(!n)return HB_OK;
+    if(n>HOME_BROWSE_OBJECT_MAX)return HB_HELD;
+    hb_entry *e=calloc(n,sizeof(*e));if(!e)return HB_INTERNAL;
+    yyjson_obj_iter iter=yyjson_obj_iter_with(obj);yyjson_val *key;size_t i=0;
+    while((key=yyjson_obj_iter_next(&iter))!=NULL){
+        if(i>=n){free(e);return HB_HELD;}
+        e[i]=(hb_entry){yyjson_get_str(key),yyjson_get_len(key),i,yyjson_obj_iter_get_val(key)};++i;
+    }
+    if(i!=n){free(e);return HB_HELD;}
+    qsort(e,n,sizeof(*e),hb_cmp);
+    size_t used=0;
+    for(i=0;i<n;i++){
+        if(i+1U<n&&hb_same_key(&e[i],&e[i+1U]))continue;
+        e[used++]=e[i];
+    }
+    *out=e;*count=used;return HB_OK;
+}
+static yyjson_val *hb_getn(yyjson_val *v,const char *wanted,size_t n){
+    if(!yyjson_is_obj(v))return NULL;
+    yyjson_val *last=NULL,*key;yyjson_obj_iter iter=yyjson_obj_iter_with(v);
+    while((key=yyjson_obj_iter_next(&iter))!=NULL)
+        if(yyjson_get_len(key)==n&&!memcmp(yyjson_get_str(key),wanted,n))last=yyjson_obj_iter_get_val(key);
+    return last;
+}
+static yyjson_val *hb_get(yyjson_val *v,const char *key){return hb_getn(v,key,strlen(key));}
+static yyjson_val *hb_path(yyjson_val *v,const char *p){
+    while(*p=='/'){
+        const char *start=++p;while(*p&&*p!='/')++p;
+        v=hb_getn(v,start,(size_t)(p-start));if(!v)return NULL;
+    }
+    return v;
+}
+static bool hb_string_eq(yyjson_val *v,const char *s){
+    return yyjson_is_str(v)&&yyjson_get_len(v)==strlen(s)&&!memcmp(yyjson_get_str(v),s,strlen(s));
+}
+static bool hb_ws(UChar32 c){
+    return (c>=9&&c<=13)||c==32||c==0x85||c==0xa0||c==0x1680||
+           (c>=0x2000&&c<=0x200a)||c==0x2028||c==0x2029||c==0x202f||c==0x205f||c==0x3000;
+}
+typedef struct {char data[HOME_BROWSE_TEXT_MAX+1U];size_t len;} hb_text;
+static bool hb_append(hb_text *out,yyjson_val *v){
+    if(!yyjson_is_str(v))return true;
+    size_t n=yyjson_get_len(v);if(n>HOME_BROWSE_TEXT_MAX-out->len)return false;
+    memcpy(out->data+out->len,yyjson_get_str(v),n);out->len+=n;out->data[out->len]=0;return true;
+}
+static bool hb_text_value(yyjson_val *v,hb_text *out){
+    out->len=0;out->data[0]=0;
+    if(yyjson_is_str(v)){
+        if(!hb_append(out,v))return false;
+    }else{
+        yyjson_val *s=hb_get(v,"simpleText");
+        if(!yyjson_is_str(s))s=hb_get(v,"content");
+        if(yyjson_is_str(s)){if(!hb_append(out,s))return false;}
+        else{
+            yyjson_val *runs=hb_get(v,"runs");
+            if(yyjson_is_arr(runs)){
+                yyjson_arr_iter iter=yyjson_arr_iter_with(runs);yyjson_val *r;
+                while((r=yyjson_arr_iter_next(&iter))!=NULL)if(!hb_append(out,hb_get(r,"text")))return false;
+            }
+        }
+    }
+    int32_t i=0,n=(int32_t)out->len;size_t lo=out->len,hi=0;
+    while(i<n){
+        int32_t old=i;UChar32 cp;
+        U8_NEXT((const uint8_t*)out->data,i,n,cp);if(cp<0)return false;
+        if(!hb_ws(cp)){if(lo==out->len)lo=(size_t)old;hi=(size_t)i;}
+    }
+    out->len=hi>lo?hi-lo:0;if(out->len)memmove(out->data,out->data+lo,out->len);
+    out->data[out->len]=0;return true;
+}
+static bool hb_marker(const char *p,size_t n,const char *prefix,size_t maximum,bool title){
+    size_t pre=strlen(prefix);if(n<pre||n>maximum||memcmp(p,prefix,pre))return false;
+    for(size_t i=pre;i<n;i++){
+        unsigned char c=(unsigned char)p[i];
+        if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='-'||
+             (title&&(c==' '||c=='\n'))))return false;
+    }
+    return true;
+}
+static hb_result hb_duration(yyjson_val *v,bool *have,uint64_t *seconds){
+    static const char *const fields[]={"lengthText","thumbnailText","durationText"};
+    static const char *const paths[]={"/thumbnailOverlays","/contentImage/thumbnailViewModel/overlays",
+        "/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/overlays"};
+    hb_text text;*have=false;
+    for(size_t i=0;i<3U;i++){
+        if(!hb_text_value(hb_get(v,fields[i]),&text))return HB_HELD;
+        if(text.len&&text.data[text.len-1U]!=':'&&parse_colon_duration(text.data,text.len,seconds)){*have=true;return HB_OK;}
+    }
+    for(size_t i=0;i<3U;i++){
+        yyjson_val *rows=hb_path(v,paths[i]);if(!yyjson_is_arr(rows))continue;
+        yyjson_arr_iter iter=yyjson_arr_iter_with(rows);yyjson_val *r;
+        while((r=yyjson_arr_iter_next(&iter))!=NULL){
+            if(!hb_text_value(hb_path(r,"/thumbnailOverlayTimeStatusRenderer/text"),&text))return HB_HELD;
+            if(text.len&&text.data[text.len-1U]!=':'&&parse_colon_duration(text.data,text.len,seconds)){*have=true;return HB_OK;}
+        }
+    }
+    return HB_OK;
+}
+static bool hb_short(yyjson_val *v,const char *renderer){
+    if(!strcmp(renderer,"shortsLockupViewModel")||!strcmp(renderer,"reelItemRenderer")||
+       hb_path(v,"/navigationEndpoint/reelWatchEndpoint/videoId")||
+       hb_path(v,"/onTap/innertubeCommand/reelWatchEndpoint/videoId")||
+       hb_path(v,"/rendererContext/commandContext/onTap/innertubeCommand/reelWatchEndpoint/videoId"))return true;
+    yyjson_val *url=hb_path(v,"/navigationEndpoint/commandMetadata/webCommandMetadata/url");
+    if(yyjson_is_str(url)&&memmem(yyjson_get_str(url),yyjson_get_len(url),"/shorts/",8U))return true;
+    yyjson_val *rows=hb_get(v,"thumbnailOverlays");if(!yyjson_is_arr(rows))return false;
+    yyjson_arr_iter iter=yyjson_arr_iter_with(rows);yyjson_val *r;
+    while((r=yyjson_arr_iter_next(&iter))!=NULL)
+        if(hb_string_eq(hb_path(r,"/thumbnailOverlayTimeStatusRenderer/style"),"SHORTS"))return true;
+    return false;
+}
+static hb_result hb_video(yyjson_val *v,const char *renderer,size_t renderer_len,vr_youtube_home_video *out,bool *present){
+    *present=false;memset(out,0,sizeof(*out));
+    if(memchr(renderer,0,renderer_len)||!renderer_is_video(renderer)||hb_get(v,"playlistId"))return HB_OK;
+    yyjson_val *id=NULL;
+    if(!strcmp(renderer,"lockupViewModel")){
+        yyjson_val *type=hb_get(v,"contentType");
+        if(yyjson_is_str(type)&&!hb_string_eq(type,"LOCKUP_CONTENT_TYPE_VIDEO"))return HB_OK;
+        id=hb_get(v,"contentId");if(!id)id=hb_path(v,"/rendererContext/commandContext/onTap/innertubeCommand/watchEndpoint/videoId");
+    }else if(!strcmp(renderer,"shortsLockupViewModel")){
+        id=hb_path(v,"/onTap/innertubeCommand/reelWatchEndpoint/videoId");if(!id)id=hb_path(v,"/navigationEndpoint/reelWatchEndpoint/videoId");
+    }else{
+        id=hb_get(v,"videoId");if(!id)id=hb_path(v,"/navigationEndpoint/watchEndpoint/videoId");
+        if(!id)id=hb_path(v,"/onTap/innertubeCommand/watchEndpoint/videoId");
+    }
+    if(!yyjson_is_str(id)||!valid_video_id(yyjson_get_str(id),yyjson_get_len(id)))return HB_OK;
+    static const char *const paths[]={"/title","/metadata/lockupMetadataViewModel/title","/overlayMetadata/primaryText","/headline"};
+    hb_text title;
+    for(size_t i=0;i<4U;i++){
+        if(!hb_text_value(hb_path(v,paths[i]),&title))return HB_HELD;
+        if(title.len)break;
+    }
+    if(!title.len&&!hb_get(v,"thumbnail")&&!hb_get(v,"contentImage"))return HB_OK;
+    /* Synthetic identities/titles only. Hold a real-looking row rather
+     * than retaining arbitrary provider strings in B123 history/logs. */
+    if(memcmp(yyjson_get_str(id),"fixture",7U)||(title.len&&!hb_marker(title.data,title.len,"fixture-title-",256U,true)))return HB_HELD;
+    memcpy(out->id,yyjson_get_str(id),11U);out->id[11]=0;
+    out->is_short=hb_short(v,renderer);
+    hb_result r=hb_duration(v,&out->has_duration,&out->duration_seconds);if(r!=HB_OK)return r;
+    out->title=strdup(title.data);out->renderer=strdup(renderer);
+    if(!out->title||!out->renderer){hb_video_clear(out);return HB_INTERNAL;}
+    *present=true;return HB_OK;
+}
+static hb_result hb_collect(yyjson_val *v,const char *renderer,size_t renderer_len,
+    vr_youtube_home_video *page,size_t *count,size_t cap,unsigned depth,const atomic_bool *cancel){
+    if(depth>75U||*count>=cap)return HB_OK;
+    if(!hb_active(cancel))return HB_HELD;
+    vr_youtube_home_video video;bool present;
+    hb_result r=hb_video(v,renderer,renderer_len,&video,&present);if(r!=HB_OK)return r;
+    if(present){
+        bool duplicate=false;for(size_t i=0;i<*count;i++)if(!strcmp(page[i].id,video.id))duplicate=true;
+        if(duplicate)hb_video_clear(&video);else page[(*count)++]=video;
+    }
+    if(*count>=cap)return HB_OK;
+    if(yyjson_is_obj(v)){
+        hb_entry *e;size_t n;r=hb_sorted(v,&e,&n);if(r!=HB_OK)return r;
+        for(size_t i=0;i<n&&*count<cap;i++){
+            r=hb_collect(e[i].value,e[i].key,e[i].length,page,count,cap,depth+1U,cancel);
+            if(r!=HB_OK)break;
+        }
+        free(e);return r;
+    }
+    if(yyjson_is_arr(v)){
+        yyjson_arr_iter iter=yyjson_arr_iter_with(v);yyjson_val *child;
+        while(*count<cap&&(child=yyjson_arr_iter_next(&iter))!=NULL){
+            r=hb_collect(child,renderer,renderer_len,page,count,cap,depth+1U,cancel);
+            if(r!=HB_OK)return r;
+        }
+    }
+    return HB_OK;
+}
+static hb_result hb_tokens(yyjson_val *v,char **tokens,size_t *count,unsigned depth,const atomic_bool *cancel){
+    if(depth>75U||*count>=50U)return HB_OK;
+    if(!hb_active(cancel))return HB_HELD;
+    hb_result r=HB_OK;
+    if(yyjson_is_obj(v)){
+        static const char *const direct[]={"continuationCommand","nextContinuationData","reloadContinuationData"};
+        for(size_t i=0;i<3U;i++){
+            yyjson_val *x=hb_get(v,direct[i]),*t=hb_get(x,"token");if(!t)t=hb_get(x,"continuation");
+            if(!yyjson_is_str(t))continue;
+            size_t n=yyjson_get_len(t);const char *str=yyjson_get_str(t);
+            if(!n||n>4096U)continue;
+            if(!hb_marker(str,n,"fixture-cont-",96U,false))return HB_HELD;
+            bool duplicate=false;for(size_t j=0;j<*count;j++)if(strlen(tokens[j])==n&&!memcmp(tokens[j],str,n))duplicate=true;
+            if(!duplicate){
+                if(*count>=HOME_BROWSE_PAGE_TOKENS)return HB_HELD;
+                tokens[*count]=strndup(str,n);if(!tokens[*count])return HB_INTERNAL;++*count;
+            }
+        }
+        hb_entry *e;size_t n;r=hb_sorted(v,&e,&n);if(r!=HB_OK)return r;
+        for(size_t i=0;i<n;i++){
+            r=hb_tokens(e[i].value,tokens,count,depth+1U,cancel);if(r!=HB_OK)break;
+        }
+        free(e);return r;
+    }
+    if(yyjson_is_arr(v)){
+        yyjson_arr_iter iter=yyjson_arr_iter_with(v);yyjson_val *child;
+        while((child=yyjson_arr_iter_next(&iter))!=NULL){r=hb_tokens(child,tokens,count,depth+1U,cancel);if(r!=HB_OK)return r;}
+    }
+    return HB_OK;
+}
+bool vr_youtube_home_browse_begin(vr_youtube_home_due *claim,const vr_youtube_home_browse_gate *gate,
+    vr_youtube_home_browse **out,vr_error *e){
+    vr_youtube_home_due_options options;
+    if(!hb_enabled()||!gate||!gate->independently_reviewed_synthetic_pages||!out||*out||!e||
+       !vr_youtube_home_due_view(claim,&options)||options.limit<1U||options.limit>100U||options.min_duration_seconds>86400U){
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"synthetic Home browse gate or claim held");return false;
+    }
+    vr_youtube_home_browse *p=calloc(1,sizeof(*p));if(!p){vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"synthetic Home browse owner allocation failed");return false;}
+    p->claim=claim;p->options=options;p->state=VR_HOME_BROWSE_NEEDS_PAGE;p->candidates=options.long_only?options.limit*8U:options.limit;
+    if(options.long_only){if(p->candidates<80U)p->candidates=80U;if(p->candidates>400U)p->candidates=400U;}
+    p->all_capacity=options.long_only?4U*p->candidates:options.limit;
+    p->all=calloc(p->all_capacity,sizeof(*p->all));
+    if(!p->all){vr_youtube_home_browse_free(p);vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"synthetic Home candidate allocation failed");return false;}
+    *out=p;vr_error_clear(e);return true;
+}
+vr_youtube_home_browse_state vr_youtube_home_browse_get_state(const vr_youtube_home_browse *p){
+    return hb_enabled()&&p?p->state:VR_HOME_BROWSE_HELD;
+}
+bool vr_youtube_home_browse_next(const vr_youtube_home_browse *p,vr_youtube_home_browse_intent *out){
+    if(!hb_enabled()||!p||!out||p->state!=VR_HOME_BROWSE_NEEDS_PAGE||p->page>=4U)return false;
+    *out=(vr_youtube_home_browse_intent){.page=p->page};
+    if(p->page){
+        if(p->next_token>=p->token_count)return false;
+        out->synthetic_continuation=p->tokens[p->next_token];out->continuation_length=strlen(out->synthetic_continuation);
+    }
+    return true;
+}
+static vr_youtube_home_browse_state hb_stop(vr_youtube_home_browse *p,vr_youtube_home_browse_state state,vr_error *e,const char *detail){
+    if(p&&p->state==VR_HOME_BROWSE_NEEDS_PAGE)p->state=state;
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"%s",detail);return state;
+}
+vr_youtube_home_browse_state vr_youtube_home_browse_accept(vr_youtube_home_browse *p,
+    const vr_youtube_home_browse_page *input,const atomic_bool *cancel,vr_error *e){
+    if(!hb_enabled()||!p||p->state!=VR_HOME_BROWSE_NEEDS_PAGE)return VR_HOME_BROWSE_HELD;
+    vr_youtube_home_browse_intent expected;
+    if(!input||!e||!hb_active(cancel)||!vr_youtube_home_browse_next(p,&expected)||
+       input->page!=expected.page||input->continuation_length!=expected.continuation_length||
+       (input->continuation_length&&(!input->synthetic_continuation||memcmp(input->synthetic_continuation,expected.synthetic_continuation,input->continuation_length)))||
+       (!input->continuation_length&&input->synthetic_continuation)||
+       (!input->body&&input->body_length))
+        return hb_stop(p,VR_HOME_BROWSE_HELD,e,"synthetic Home browse page identity held");
+    if(!input->complete_delivery){
+        if(input->http_status||input->body||input->body_length||input->content_length_known||input->content_length)
+            return hb_stop(p,VR_HOME_BROWSE_HELD,e,"synthetic Home browse incomplete event held");
+        return hb_stop(p,VR_HOME_BROWSE_FAILED,e,"synthetic Home browse delivery failed");
+    }
+    if(input->http_status<200U||input->http_status>599U||(!input->content_length_known&&input->content_length))
+        return hb_stop(p,VR_HOME_BROWSE_HELD,e,"synthetic Home browse status/framing held");
+    if(input->http_status>=300U||(input->content_length_known&&input->content_length>HOME_BROWSE_BODY_MAX)||
+       input->body_length>HOME_BROWSE_BODY_MAX)
+        return hb_stop(p,VR_HOME_BROWSE_FAILED,e,"synthetic Home browse delivery failed");
+    if(input->content_length_known&&input->content_length!=(uint64_t)input->body_length)
+        return hb_stop(p,VR_HOME_BROWSE_HELD,e,"synthetic Home browse framing held");
+    if(!input->body_length)return hb_stop(p,VR_HOME_BROWSE_FAILED,e,"invalid synthetic Home browse JSON");
+    yyjson_read_err read_error={0};
+    yyjson_doc *doc=yyjson_read_opts((char*)(void*)input->body,input->body_length,0,NULL,&read_error);
+    if(!doc){
+        if(read_error.code==YYJSON_READ_ERROR_MEMORY_ALLOCATION||read_error.code==YYJSON_READ_ERROR_INVALID_NUMBER||read_error.code==YYJSON_READ_ERROR_DEPTH)
+            return hb_stop(p,VR_HOME_BROWSE_HELD,e,"synthetic Home browse parser envelope held");
+        return hb_stop(p,VR_HOME_BROWSE_FAILED,e,"invalid synthetic Home browse JSON");
+    }
+    size_t nodes=0,page_count=0,token_count=0;
+    char *tokens[HOME_BROWSE_PAGE_TOKENS]={0};
+    vr_youtube_home_video *page=calloc(p->candidates,sizeof(*page));
+    hb_result r=page?HB_OK:HB_INTERNAL;
+    yyjson_val *root=yyjson_doc_get_root(doc);
+    if(r==HB_OK&&!hb_tree(root,0,&nodes,cancel))r=HB_HELD;
+    if(r==HB_OK)r=hb_collect(root,"",0,page,&page_count,p->candidates,0,cancel);
+    if(r==HB_OK)r=hb_tokens(root,tokens,&token_count,0,cancel);
+    yyjson_doc_free(doc);
+    if(r==HB_OK&&!hb_active(cancel))r=HB_HELD;
+    if(r==HB_OK){
+        if(p->page)++p->next_token;
+        for(size_t i=0;i<page_count;i++){
+            bool duplicate=false;for(size_t j=0;j<p->all_count;j++)if(!strcmp(p->all[j].id,page[i].id))duplicate=true;
+            if(!duplicate){
+                if(p->all_count>=p->all_capacity){r=HB_HELD;break;}
+                p->all[p->all_count++]=page[i];memset(&page[i],0,sizeof(page[i]));
+            }
+            if(!p->options.long_only&&p->all_count>=p->candidates)break;
+        }
+        for(size_t i=0;r==HB_OK&&i<token_count;i++){
+            bool duplicate=false;for(size_t j=0;j<p->token_count;j++)if(!strcmp(tokens[i],p->tokens[j]))duplicate=true;
+            if(!duplicate){
+                if(p->token_count>=HOME_BROWSE_TOTAL_TOKENS){r=HB_HELD;break;}
+                p->tokens[p->token_count++]=tokens[i];tokens[i]=NULL;
+            }
+        }
+    }
+    for(size_t i=0;i<page_count;i++)hb_video_clear(&page[i]);
+    free(page);for(size_t i=0;i<token_count;i++)free(tokens[i]);
+    if(r!=HB_OK)return hb_stop(p,VR_HOME_BROWSE_HELD,e,"synthetic Home browse parser/marker/budget held");
+    ++p->page;
+    if(p->page>=4U||p->next_token>=p->token_count||
+       (!p->options.long_only&&p->all_count>=p->options.limit)||
+       (p->options.long_only&&p->all_count>=p->candidates&&eligible_count(p->all,p->all_count,true,p->options.min_duration_seconds)>=p->options.limit))
+        p->state=VR_HOME_BROWSE_READY;
+    vr_error_clear(e);return p->state;
+}
+bool vr_youtube_home_browse_apply(vr_youtube_home_browse **owner,vr_youtube_home_due *claim,
+    const atomic_bool *cancel,vr_youtube_home_browse_state *outcome,char **json,size_t *len,vr_error *e){
+    if(outcome)*outcome=VR_HOME_BROWSE_HELD;
+    if(!hb_enabled()||!owner||!*owner||!claim||!outcome||!json||*json||!len||!e||!hb_active(cancel))return false;
+    vr_youtube_home_browse *p=*owner;vr_youtube_home_due_options options;
+    if(p->claim!=claim||!vr_youtube_home_due_view(claim,&options)||
+       options.limit!=p->options.limit||options.long_only!=p->options.long_only||options.min_duration_seconds!=p->options.min_duration_seconds||
+       (p->state!=VR_HOME_BROWSE_READY&&p->state!=VR_HOME_BROWSE_FAILED))return false;
+    *owner=NULL;*outcome=p->state;*len=0;
+    bool ok=false;
+    if(p->state==VR_HOME_BROWSE_FAILED)ok=vr_youtube_home_due_fail(claim,VR_HOME_DUE_EXECUTION_ERROR,e);
+    else{
+        vr_youtube_home_feed feed={0};
+        if(filter_videos(p->all,p->all_count,options.limit,options.long_only,options.min_duration_seconds,&feed)){
+            p->all=NULL;p->all_count=0;
+            if(hb_active(cancel))ok=vr_youtube_home_due_consume(claim,&feed,cancel,json,len,e);
+            else *outcome=VR_HOME_BROWSE_HELD;
+        }else{*outcome=VR_HOME_BROWSE_HELD;vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"synthetic Home selection allocation failed");}
+        vr_youtube_home_feed_clear(&feed);
+    }
+    vr_youtube_home_browse_free(p);return ok;
 }

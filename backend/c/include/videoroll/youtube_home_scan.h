@@ -23,6 +23,8 @@ typedef enum {VR_HOME_DUE_HELD=0,VR_HOME_DUE_SKIPPED,VR_HOME_DUE_CLAIMED,VR_HOME
  * 30..3600; this adapter does not read ambient environment. */
 vr_youtube_home_due_result vr_youtube_home_due_claim(vr_db_pool *,const vr_youtube_home_due_gate *,
     int64_t configured_ttl,const atomic_bool *,vr_youtube_home_due **,vr_youtube_home_due_options *,vr_error *);
+/* Owned typed options only; no settings/credential or mutation. */
+bool vr_youtube_home_due_view(const vr_youtube_home_due *,vr_youtube_home_due_options *);
 /* Renewal only on exact active owner; no expired lease revival. */
 bool vr_youtube_home_due_renew(vr_youtube_home_due *,const atomic_bool *,vr_error *);
 /* Consume a qualified synthetic selected feed once. Each item is durable
