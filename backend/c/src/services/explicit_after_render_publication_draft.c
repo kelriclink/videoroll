@@ -126,7 +126,7 @@ static int original_input(vr_db_pool *db,const vr_config *cfg,const vr_publish_a
     if(!vr_publish_all_task_key_draft(p->task_id,out->raw))
         return fail(e,409,"conflict: explicit after_render original video changed");
     if(!strncmp(out->raw,"v2/",3U)){
-        if(!query(db,"SELECT EXISTS(SELECT 1 FROM storage_objects WHERE storage_key=$1 AND state='live' AND sha256=$2 AND size_bytes=$3::bigint)",3,
+        if(!query(db,"SELECT EXISTS(SELECT 1 FROM storage_objects WHERE storage_key=$1 AND state='live' AND checksum_sha256=$2 AND size_bytes=$3::bigint)",3,
            (const char *const[]){out->raw,out->raw_sha,bytes},r,e))return 500;
         if(flag(*r,0)!=1)return fail(e,409,"conflict: explicit after_render original video changed");
     }
