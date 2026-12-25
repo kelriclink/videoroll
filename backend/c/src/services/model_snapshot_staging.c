@@ -53,7 +53,7 @@ static bool done(vr_snapshot_op value,bool *uncertain){
 bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *plan,
     bool owner,bool writer_lock,const vr_snapshot_staging_ops *ops,int64_t deadline,
     const atomic_bool *cancel,vr_snapshot_staging_result *r){
-    if(!r||r->retained_tx||r->ownership_uncertain)return false;
+    if(!r||r->retained_tx||r->ownership_uncertain||r->promoted)return false;
     *r=(vr_snapshot_staging_result){.status=503,.detail="snapshot staging not qualified"};
     if(!staging_authority())return false;
 #if !defined(VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING) || VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING != 1

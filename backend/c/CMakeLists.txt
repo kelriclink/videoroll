@@ -1068,7 +1068,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/model_snapshot_staging.c
         src/services/embedding_snapshot_wrapper.c
         src/services/model_fs_owner.c
-        src/services/model_snapshot_operator.c)
+        src/services/model_snapshot_operator.c
+        src/services/model_download_route.c)
     target_include_directories(vr_whisper_snapshot_draft PRIVATE include)
     target_link_libraries(vr_whisper_snapshot_draft PRIVATE vr_services vr_yyjson PkgConfig::ICU_UC)
     target_compile_options(vr_whisper_snapshot_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)

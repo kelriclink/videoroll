@@ -10,6 +10,7 @@ static bool snapshot_operator_authority(void){return false;}
     defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
     defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
 #include "videoroll/hf_snapshot_transport.h"
+#include "model_download_settings_private.h"
 #include "videoroll/crypto.h"
 #include <fcntl.h>
 #include <linux/openat2.h>
@@ -22,13 +23,14 @@ static bool snapshot_operator_authority(void){return false;}
 typedef struct {
     const vr_whisper_snapshot_plan *plan;
     const vr_snapshot_operator_input *input;
+    unsigned runtime_status;const char *runtime_detail;bool runtime_uncertain;
 } op_context;
 typedef struct {
     vr_model_fs_owner *fs;
     vr_hf_blob_stream *blob;
     const vr_whisper_snapshot_plan *plan; /* borrowed only during execute */
     char *token;size_t token_len;
-    bool credential_bound;
+    bool credential_bound,runtime_loaded;
 } op_tx;
 static bool active(int64_t deadline,const atomic_bool *cancel){
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return false;
@@ -79,7 +81,7 @@ static bool gate(const vr_whisper_snapshot_plan *plan,const vr_snapshot_operator
     if(!plan||!i||!i->authenticated||!i->canonical_raw||!i->operator_qualified||
        !i->config_generation_qualified||!i->direct_transport_qualified||
        !i->root.exclusive_all_writers_and_active_model_users||!v||(strcmp(v,"1")&&strcmp(v,"true"))||
-       i->token_len>8192U||(i->token_len&&(!i->token||!i->credential_bound))||
+       !i->credential_bound||!i->settings_db||!i->settings_lane||
        !approved_path(i->approved_root,i->root.root_leaf)||
        i->embedding_root!=vr_snapshot_plan_is_embedding(plan))return false;
     if(i->embedding_root){
@@ -92,11 +94,6 @@ static bool gate(const vr_whisper_snapshot_plan *plan,const vr_snapshot_operator
     }else{
         const char *root=getenv("SUBTITLE_WHISPER_MODEL_DIR");if(!root)root="/models/whisper";
         if(strcmp(root,i->approved_root))return false;
-    }
-    for(size_t j=0;j<i->token_len;++j){
-        unsigned char c=(unsigned char)i->token[j];
-        if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||
-            c=='-'||c=='_'||c=='.'||c=='~'||c=='+'||c=='/'||c=='='))return false;
     }
     return true;
 }
@@ -118,14 +115,10 @@ static vr_snapshot_op own_lock(void *opaque,const vr_whisper_snapshot_plan *plan
     const vr_snapshot_request_result *tuple=vr_whisper_snapshot_tuple(plan);
     if(!tuple||!tuple->ready)return VR_SNAPSHOT_OP_NO_EFFECT;
     op_tx *t=calloc(1,sizeof(*t));if(!t)return VR_SNAPSHOT_OP_NO_EFFECT;
-    t->plan=plan;t->credential_bound=c->input->credential_bound;t->token_len=c->input->token_len;
-    if(t->token_len){
-        t->token=malloc(t->token_len);if(!t->token){free(t);return VR_SNAPSHOT_OP_NO_EFFECT;}
-        memcpy(t->token,c->input->token,t->token_len);
-    }
+    t->plan=plan;t->credential_bound=c->input->credential_bound;
     vr_model_fs_result acquired=vr_model_fs_acquire(&c->input->root,tuple->name,true,deadline,cancel,&t->fs);
     if(acquired!=VR_MODEL_FS_OK||!t->fs){
-        if(t->fs||acquired==VR_MODEL_FS_UNCERTAIN){*out=t;return VR_SNAPSHOT_OP_UNCERTAIN;}
+        if(t->fs||acquired==VR_MODEL_FS_UNCERTAIN||acquired==VR_MODEL_FS_OK){*out=t;return VR_SNAPSHOT_OP_UNCERTAIN;}
         wipe_token(t);free(t);return VR_SNAPSHOT_OP_NO_EFFECT;
     }
     *out=t;
@@ -133,12 +126,56 @@ static vr_snapshot_op own_lock(void *opaque,const vr_whisper_snapshot_plan *plan
     return VR_SNAPSHOT_OP_DONE;
 }
 static vr_snapshot_op probe(void *c,void *tx,bool *prior){(void)c;op_tx *t=tx;return mapped(vr_model_fs_probe(t->fs,prior));}
+/* Rust reads subtitle.asr proxy after root/probe/force. Only direct
+ * public HF is qualified. Do not obtain raw proxy credential or token
+ * until the owner, config generation and direct path are proven. */
+static bool runtime_settings(op_context *c,op_tx *t,int64_t deadline,const atomic_bool *cancel){
+    if(t->runtime_loaded){c->runtime_uncertain=true;c->runtime_detail="model settings lifecycle uncertain";c->runtime_status=503;return false;}
+    t->runtime_loaded=true;
+    char *direct=NULL;
+    md_cfg_result cfg=md_cfg_project(c->input->settings_db,c->input->settings_lane,false,deadline,cancel,&direct);
+    if(cfg!=MD_CFG_OK){
+        c->runtime_status=cfg==MD_CFG_IO?500U:503U;c->runtime_detail="model download settings unavailable";
+        c->runtime_uncertain=cfg==MD_CFG_UNCERTAIN;
+        return false;
+    }
+    bool blank=!strcmp(direct,"1");free(direct);
+    if(!blank){c->runtime_status=503U;c->runtime_detail="configured model proxy not qualified";return false;}
+    if(getenv("VIDEOROLL_V2_TEST_HF_BASE")){
+        c->runtime_status=503U;c->runtime_detail="model registry override not qualified";return false;
+    }
+    if(!t->credential_bound||!active(deadline,cancel)||check(t)!=VR_SNAPSHOT_OP_DONE||
+       !root_path_matches(c->input)){
+        c->runtime_status=503U;c->runtime_detail="model download credential owner not qualified";return false;
+    }
+    /* Actual Rust precedence: HF_TOKEN first when set, then fallback.
+     * Empty/invalid/non-ASCII/oversized value held rather than silently
+     * reinterpreting as another account or dropping authorization. */
+    const char *token=getenv("HF_TOKEN");if(!token)token=getenv("HUGGING_FACE_HUB_TOKEN");
+    if(!token)return true;
+    size_t n=strnlen(token,8193U);
+    if(!n||n>8192U){c->runtime_status=503U;c->runtime_detail="model credential not qualified";return false;}
+    for(size_t j=0;j<n;++j){
+        unsigned char ch=(unsigned char)token[j];
+        if(!((ch>='A'&&ch<='Z')||(ch>='a'&&ch<='z')||(ch>='0'&&ch<='9')||
+            ch=='-'||ch=='_'||ch=='.'||ch=='~'||ch=='+'||ch=='/'||ch=='=')){
+            c->runtime_status=503U;c->runtime_detail="model credential not qualified";return false;
+        }
+    }
+    t->token=malloc(n);if(!t->token){c->runtime_status=500U;c->runtime_detail="internal server error";return false;}
+    memcpy(t->token,token,n);t->token_len=n;return true;
+}
 static vr_snapshot_op manifest(void *ctx,void *tx,const char *url,int64_t deadline,const atomic_bool *cancel,char **raw,size_t *n){
     op_context *c=ctx;op_tx *t=tx;*raw=NULL;*n=0;
     vr_snapshot_op proof=check(t);if(proof!=VR_SNAPSHOT_OP_DONE)return proof;
     if(!root_path_matches(c->input))return VR_SNAPSHOT_OP_UNCERTAIN;
     const char *bound=vr_whisper_snapshot_manifest_url(t->plan);
     if(!bound||!url||strcmp(bound,url)||!active(deadline,cancel))return VR_SNAPSHOT_OP_NO_EFFECT;
+    if(!runtime_settings(c,t,deadline,cancel)){
+        vr_snapshot_op proof_after=check(t);
+        if(c->runtime_uncertain||proof_after==VR_SNAPSHOT_OP_UNCERTAIN||!root_path_matches(c->input))return VR_SNAPSHOT_OP_UNCERTAIN;
+        return VR_SNAPSHOT_OP_NO_EFFECT;
+    }
     vr_hf_result res={0};vr_error e={0};
     bool got=vr_hf_manifest_get_plan(t->plan,true,t->credential_bound,t->token,t->token_len,deadline,cancel,&res,&e);
     proof=check(t);
@@ -211,7 +248,7 @@ static bool unlock(void *ctx,void *tx){
 #endif
 bool vr_snapshot_operator_execute(const vr_whisper_snapshot_plan *plan,const vr_snapshot_operator_input *i,
     int64_t deadline,const atomic_bool *cancel,vr_snapshot_staging_result *r){
-    if(!r||r->retained_tx||r->ownership_uncertain)return false;
+    if(!r||r->retained_tx||r->ownership_uncertain||r->promoted)return false;
     *r=(vr_snapshot_staging_result){.status=503,.detail="snapshot operator not qualified"};
     if(!snapshot_operator_authority())return false;
 #if defined(VR_WITH_UNQUALIFIED_SNAPSHOT_OPERATOR) && VR_WITH_UNQUALIFIED_SNAPSHOT_OPERATOR == 1 && \
@@ -221,13 +258,16 @@ bool vr_snapshot_operator_execute(const vr_whisper_snapshot_plan *plan,const vr_
     defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
     defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
     if(!gate(plan,i)||!active(deadline,cancel))return false;
-    op_context context={plan,i};
+    op_context context={.plan=plan,.input=i};
     vr_snapshot_staging_ops ops={.context=&context,.lock=own_lock,.probe=probe,.manifest=manifest,
         .stage=stage,.blob_open=blob_open,.file_create=file_create,.blob_read=blob_read,
         .file_write=file_write,.file_sync_close=file_sync_close,.blob_close=blob_close,
         .backup_move=backup_move,.promote=promote,.restore=restore,.backup_remove=backup_remove,
         .stage_remove=stage_remove,.inspect_promoted=inspect,.abort_handles=abort_handles,.unlock=unlock};
     bool ok=vr_whisper_snapshot_stage_execute(plan,true,true,&ops,deadline,cancel,r);
+    if(!ok&&!r->ownership_uncertain&&context.runtime_status){
+        r->status=context.runtime_status;r->detail=context.runtime_detail;
+    }
     if(r->retained_tx){
         /* Retained owner has no borrowed plan/context or token copy.
          * It contains exact owned FS/stream handles (stream may internally

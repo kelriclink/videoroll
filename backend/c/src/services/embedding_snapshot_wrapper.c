@@ -37,7 +37,7 @@ static bool fail(vr_embedding_snapshot_result *r,unsigned code,const char *s){
 bool vr_embedding_snapshot_execute(const char *body,size_t len,bool authenticated,bool canonical,
     bool owner,bool writer_lock,const vr_embedding_snapshot_config_ops *config,
     const vr_snapshot_staging_ops *ops,int64_t deadline,const atomic_bool *cancel,vr_embedding_snapshot_result *r){
-    if(!r||r->staging.retained_tx||r->staging.ownership_uncertain||r->response)return false;
+    if(!r||r->staging.retained_tx||r->staging.ownership_uncertain||r->staging.promoted||r->response)return false;
     *r=(vr_embedding_snapshot_result){0};
     if(!embedding_snapshot_authority())return fail(r,501U,"embedding snapshot not qualified");
 #if !defined(VR_WITH_UNQUALIFIED_EMBEDDING_SNAPSHOT) || VR_WITH_UNQUALIFIED_EMBEDDING_SNAPSHOT != 1 || !defined(VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING) || VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING != 1

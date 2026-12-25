@@ -70,13 +70,13 @@ static char *url(const vr_snapshot_request_result *t,const char *filename,size_t
 static vr_snapshot_text span(yyjson_val *v){
     return yyjson_is_str(v)?(vr_snapshot_text){yyjson_get_str(v),yyjson_get_len(v)}:(vr_snapshot_text){0};
 }
-bool vr_whisper_snapshot_begin(const char *body,size_t length,const atomic_bool *cancel,
-    vr_whisper_snapshot_plan **out,unsigned *status,char **detail){
-    if(!out||!status||!detail)return false;
-    *out=NULL;*detail=NULL;*status=501;
-    bool plain=false,qualified=false;char *preflight=NULL;
-    int rc=vr_subtitle_model_download_qualify(body,length,cancel,&preflight,&plain,&qualified);
-    if(rc!=501||!qualified){*status=(unsigned)rc;*detail=preflight;return false;}
+bool vr_whisper_snapshot_begin_typed(const char *body,size_t length,const atomic_bool *cancel,
+    vr_whisper_snapshot_plan **out,unsigned *status,char **detail,bool *plain){
+    if(!out||*out||!status||!detail||*detail||!plain)return false;
+    *status=501;*plain=false;
+    bool preflight_plain=false,qualified=false;char *preflight=NULL;
+    int rc=vr_subtitle_model_download_qualify(body,length,cancel,&preflight,&preflight_plain,&qualified);
+    if(rc!=501||!qualified){*status=(unsigned)rc;*detail=preflight;*plain=preflight_plain;return false;}
     free(preflight);
     /* Pure typed extraction only: this separate draft target has no live
      * transport or file activation. Future caller must own raw/auth gate. */
@@ -108,6 +108,10 @@ done:vr_whisper_snapshot_free(p);yyjson_doc_free(d);
     vr_crypto_clear(copy,length+YYJSON_PADDING_SIZE);free(copy);
     if(!ok&&!*detail)*detail=strdup("{\"detail\":\"Whisper snapshot control held\"}");
     return ok;
+}
+bool vr_whisper_snapshot_begin(const char *body,size_t length,const atomic_bool *cancel,
+    vr_whisper_snapshot_plan **out,unsigned *status,char **detail){
+    bool plain=false;return vr_whisper_snapshot_begin_typed(body,length,cancel,out,status,detail,&plain);
 }
 static bool ordinary_root(const char *p){
     if(!p||p[0]!='/'||!p[1])return false;

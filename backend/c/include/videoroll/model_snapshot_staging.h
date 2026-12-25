@@ -61,7 +61,7 @@ typedef struct {
 /* Both trusted booleans are independent bootstrap prerequisites. This
  * concrete ordering controller remains compile-disabled by default and
  * private authority absent. Caller zero-initializes result; never reuse
- * a retained/uncertain result, even when retained_tx is NULL. */
+ * a retained/uncertain/promoted result, even when retained_tx is NULL. */
 bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *,
     bool operator_qualified,bool shared_writer_lock_qualified,
     const vr_snapshot_staging_ops *,int64_t monotonic_deadline_ms,const atomic_bool *,
