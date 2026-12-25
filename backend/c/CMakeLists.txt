@@ -163,6 +163,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_knowledge_import_validate.c
         src/services/subtitle_knowledge_import_rows.c
         src/services/subtitle_knowledge_term.c
+        src/services/subtitle_knowledge_execution.c
         src/services/subtitle_providers.c
         src/services/subtitle_remote_models.c
         src/services/catalog_dns.c

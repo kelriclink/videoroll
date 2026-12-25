@@ -3,6 +3,7 @@
  * subtitle_dictionary_v1::promote, with intentionally distinct dedupe policy. */
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_knowledge_term.h"
+#include "videoroll/subtitle_embedding_text.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "yyjson.h"
@@ -120,7 +121,7 @@ void vr_knowledge_term_row_clear(vr_knowledge_term_row *row){
     if(!row)return;
     free(row->kind);free(row->term);free(row->normalized);free(row->translation);free(row->target_lang);
     free(row->domain);free(row->aliases_json);free(row->title);free(row->content);free(row->description);
-    free(row->sources_json);free(row->status);free(row->created_by);memset(row,0,sizeof(*row));
+    free(row->sources_json);free(row->status);free(row->created_by);free(row->embedding_text);memset(row,0,sizeof(*row));
 }
 typedef struct {const char *s;size_t n;} field_text;
 static bool typed_alias(const vr_json_document *doc,vr_json_value v,size_t i,void *ctx){
@@ -191,8 +192,14 @@ static bool source_exact(yyjson_val *v){
     }
     return true;
 }
-int vr_knowledge_term_prepare(const char *raw,size_t length,vr_knowledge_term_row *row,
-                              const char **detail,vr_error *error){
+typedef struct {vr_embedding_text_span *spans;size_t count;} raw_aliases;
+static bool raw_alias_visit(const vr_json_document *doc,vr_json_value v,size_t i,void *ctx){
+    raw_aliases *a=ctx;const char *s;size_t n;
+    if(i>=a->count||!vr_json_value_is_string(doc,v,&s,&n))return false;
+    a->spans[i]=(vr_embedding_text_span){s,n};return true;
+}
+static int prepare(const char *raw,size_t length,vr_knowledge_term_row *row,bool embed,
+                   const char **detail,vr_error *error){
     if(!row||!detail)return 500;
     memset(row,0,sizeof(*row));*detail="internal server error";vr_error_clear(error);
     vr_json_document *doc=NULL;yyjson_doc *lexical=NULL;yyjson_val *raw_sources=NULL;int status=500;
@@ -264,12 +271,37 @@ int vr_knowledge_term_prepare(const char *raw,size_t length,vr_knowledge_term_ro
     row->normalized=row->term?vr_knowledge_term_normalize(row->term):NULL;
     if(!row->kind||!row->target_lang||!row->term||!row->translation||!row->domain||!row->aliases_json||
        !row->title||!row->content||!row->description||!row->sources_json||!row->status||!row->created_by||!row->normalized)goto done;
+    if(embed){
+        vr_embedding_text_fields fields={
+            .kind={text[0].s,text[0].n},.term={text[2].s,text[2].n},
+            .translation={text[3].s,text[3].n},.domain={text[4].s,text[4].n},
+            .title={text[6].s,text[6].n},.content={text[7].s,text[7].n},
+            .description={text[8].s,text[8].n}};
+        raw_aliases aliases={.count=values[5]?vr_json_value_size(doc,values[5]):0U};
+        if(aliases.count>VR_EMBEDDING_TEXT_MAX_ALIASES){
+            status=501;*detail="knowledge embedding aliases exceed qualified bound";goto done;}
+        aliases.spans=aliases.count?calloc(aliases.count,sizeof(*aliases.spans)):NULL;
+        if(aliases.count&&!aliases.spans)goto done;
+        bool ok=(!aliases.count||vr_json_array_visit(doc,values[5],raw_alias_visit,&aliases))&&
+            vr_subtitle_embedding_text(&fields,aliases.spans,aliases.count,VR_EMBEDDING_ALIASES_CREATE,
+              &row->embedding_text,&row->embedding_text_length,row->embedding_text_hash);
+        free(aliases.spans);
+        if(!ok){status=501;*detail="knowledge embedding text exceeds qualified bound";goto done;}
+    }
     status=200;*detail=NULL;goto done;
 invalid:
     status=422;*detail="invalid knowledge upsert body";
 done:
     if(status!=200)vr_knowledge_term_row_clear(row);
     yyjson_doc_free(lexical);vr_json_document_free(doc);return status;
+}
+int vr_knowledge_term_prepare(const char *raw,size_t length,vr_knowledge_term_row *row,
+                              const char **detail,vr_error *error){
+    return prepare(raw,length,row,false,detail,error);
+}
+int vr_knowledge_item_prepare_embedding(const char *raw,size_t length,vr_knowledge_term_row *row,
+                              const char **detail,vr_error *error){
+    return prepare(raw,length,row,true,detail,error);
 }
 int64_t vr_knowledge_term_now_ms(void){
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;
@@ -279,18 +311,20 @@ bool vr_knowledge_term_active(const atomic_bool *cancelled,int64_t deadline){
     int64_t now=vr_knowledge_term_now_ms();
     return !(cancelled&&atomic_load(cancelled))&&now>=0&&now<deadline;
 }
-int vr_knowledge_term_write_no_vector(vr_db_transaction *tx,const vr_knowledge_term_row *row,
-                        vr_knowledge_term_policy policy,const atomic_bool *cancelled,int64_t deadline,
+static int write_row(vr_db_transaction *tx,const vr_knowledge_term_row *row,
+                        vr_knowledge_term_policy policy,bool extended,const char *literal,
+                        const char *model,const char *hash,const atomic_bool *cancelled,int64_t deadline,
                         char id[37],vr_error *error){
     vr_db_result *r=NULL;char *key=NULL;int code=500;char conf[64];
-    if(!tx||!row||!id||!row->kind||strcmp(row->kind,"term")||
+    if(!tx||!row||!id||!row->kind||
+       (strcmp(row->kind,"term")&&(!extended||strcmp(row->kind,"document")||policy!=VR_KNOWLEDGE_TERM_ADVISORY_DEDUPE))||
        (policy!=VR_KNOWLEDGE_TERM_DICTIONARY_DEDUPE&&policy!=VR_KNOWLEDGE_TERM_ADVISORY_DEDUPE)||
        !row->term||!row->normalized||!row->translation||!row->target_lang||!row->domain||!row->aliases_json||
        !row->title||!row->content||!row->description||!row->sources_json||!row->status||!row->created_by||
        !isfinite(row->confidence)||row->confidence<0.||row->confidence>1.)return 500;
     id[0]=0;
     if(!vr_knowledge_term_active(cancelled,deadline)){code=503;goto done;}
-    bool dedupe=policy==VR_KNOWLEDGE_TERM_DICTIONARY_DEDUPE||row->normalized[0];
+    bool dedupe=!strcmp(row->kind,"term")&&(policy==VR_KNOWLEDGE_TERM_DICTIONARY_DEDUPE||row->normalized[0]);
     if(policy==VR_KNOWLEDGE_TERM_ADVISORY_DEDUPE&&dedupe){
         size_t l=strlen(row->target_lang),d=strlen(row->domain),n=strlen(row->normalized);
         if(l>KNOWLEDGE_TEXT_MAX||d>KNOWLEDGE_TEXT_MAX||n>3U*KNOWLEDGE_TEXT_MAX){code=503;goto done;}
@@ -318,12 +352,17 @@ int vr_knowledge_term_write_no_vector(vr_db_transaction *tx,const vr_knowledge_t
           "description=$7,sources=$8::jsonb,confidence=$9,status=$10,created_by=$11,"
           "embedding=COALESCE($12::vector,embedding),embedding_model=CASE WHEN $13::text<>'' THEN $13 ELSE embedding_model END,"
           "embedding_text_hash=CASE WHEN $14::text<>'' THEN $14 ELSE embedding_text_hash END,last_verified_at=now(),updated_at=now() WHERE id=$1::uuid RETURNING id::text",
-          14,(const char *const[]){id,row->term,row->translation,row->aliases_json,row->title,row->content,row->description,row->sources_json,conf,row->status,row->created_by,NULL,"",""},&r,error))goto done;
+          14,(const char *const[]){id,row->term,row->translation,row->aliases_json,row->title,row->content,row->description,row->sources_json,conf,row->status,row->created_by,literal,model,hash},&r,error))goto done;
+    }else if(!strcmp(row->kind,"document")){
+        if(!vr_db_transaction_query(tx,
+          "INSERT INTO translation_knowledge_items(id,item_type,term,normalized_term,translation,target_lang,domain,aliases,title,content,description,sources,confidence,status,created_by,embedding,embedding_model,embedding_text_hash,last_verified_at)"
+          " VALUES(gen_random_uuid(),'document',$1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10::jsonb,$11,$12,$13,$14::vector,$15,$16,now()) RETURNING id::text",
+          16,(const char *const[]){row->term,row->normalized,row->translation,row->target_lang,row->domain,row->aliases_json,row->title,row->content,row->description,row->sources_json,conf,row->status,row->created_by,literal,model,hash},&r,error))goto done;
     }else{
         if(!vr_db_transaction_query(tx,
           "INSERT INTO translation_knowledge_items(id,item_type,term,normalized_term,translation,target_lang,domain,aliases,title,content,description,sources,confidence,status,created_by,embedding,embedding_model,embedding_text_hash,last_verified_at)"
           " VALUES(gen_random_uuid(),'term',$1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10::jsonb,$11,$12,$13,$14::vector,$15,$16,now()) RETURNING id::text",
-          16,(const char *const[]){row->term,row->normalized,row->translation,row->target_lang,row->domain,row->aliases_json,row->title,row->content,row->description,row->sources_json,conf,row->status,row->created_by,NULL,"",""},&r,error))goto done;
+          16,(const char *const[]){row->term,row->normalized,row->translation,row->target_lang,row->domain,row->aliases_json,row->title,row->content,row->description,row->sources_json,conf,row->status,row->created_by,literal,model,hash},&r,error))goto done;
     }
     const char *out=vr_db_result_rows(r)==1?vr_db_result_value(r,0,0,NULL):NULL;
     if(!out||strlen(out)!=36)goto done;
@@ -332,4 +371,30 @@ done:
     vr_db_result_free(r);free(key);
     if(code!=200)id[0]=0;
     return code;
+}
+
+int vr_knowledge_term_write_no_vector(vr_db_transaction *tx,const vr_knowledge_term_row *row,
+                        vr_knowledge_term_policy policy,const atomic_bool *cancelled,int64_t deadline,
+                        char id[37],vr_error *error){
+    return write_row(tx,row,policy,false,NULL,"","",cancelled,deadline,id,error);
+}
+int vr_knowledge_item_write_embedding(vr_db_transaction *tx,const vr_knowledge_term_row *row,
+    vr_knowledge_term_policy policy,const vr_embedding_vector *vector,const char *model_key,
+    const char *hash,const atomic_bool *cancelled,int64_t deadline,char id[37],vr_error *error){
+    if(id)id[0]=0;
+#if !defined(VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES) || VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES != 1 || \
+    !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
+    (void)tx;(void)row;(void)policy;(void)vector;(void)model_key;(void)hash;(void)cancelled;(void)deadline;
+    vr_error_set(error,VR_ERROR_UNAVAILABLE,"knowledge vector writes are not qualified");return 501;
+#else
+    if(!row||!row->kind||!model_key||!hash)return 500;
+    if(!vector&&(strcmp(row->kind,"term")||*model_key||*hash))return 501;
+    if(vector){
+        if(!*model_key||strlen(hash)!=64U||strspn(hash,"0123456789abcdef")!=64U)return 500;
+    }
+    char *literal=NULL;
+    if(vector&&!vr_subtitle_embedding_vector_literal(vector,&literal,error))return 501;
+    int status=write_row(tx,row,policy,true,literal,model_key,hash,cancelled,deadline,id,error);
+    free(literal);return status;
+#endif
 }

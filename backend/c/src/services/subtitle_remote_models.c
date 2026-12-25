@@ -459,7 +459,7 @@ bool vr_subtitle_diagnostic_https_post(const char *url,const char *token,size_t 
     vr_subtitle_diagnostic_result *out,vr_error *e) {
     if(!out)return false;
     memset(out,0,sizeof(*out));out->model.outcome=VR_MODEL_LOCAL_ERROR;
-#ifndef VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS
+#if !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
     (void)url;(void)token;(void)token_n;(void)payload;(void)payload_n;(void)user_agent;
     (void)timeout_ms;(void)max_bytes;(void)chat;(void)cancel;
     vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle provider execution is not qualified");
