@@ -70,6 +70,7 @@
 #include "videoroll/remote_auto_youtube.h"
 #include "videoroll/workdir_maintenance.h"
 #include "videoroll/system_resource_runtime.h"
+#include "videoroll/realtime.h"
 #include "videoroll/social_accounts.h"
 #include "videoroll/sau_native_read.h"
 #include "videoroll/dubbing_status.h"
@@ -176,6 +177,7 @@ typedef struct {
     atomic_uint discovery_inflight;
     atomic_uint resource_inflight;
     vr_resource_runtime *resources;
+    vr_realtime *realtime;
 } vr_http_context;
 
 struct vr_http_workdir_job {
@@ -6778,6 +6780,28 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     vr_http_context *context = lws_context_user(lws_get_context(wsi));
 
     switch (reason) {
+    case LWS_CALLBACK_HTTP_CONFIRM_UPGRADE:
+        if(context&&!strcmp(context->service_role,"orchestrator_api"))
+            return vr_realtime_http_confirm(context->realtime,wsi);
+        return 0;
+    case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION: {
+        vr_realtime_session *rt=lws_get_opaque_user_data(wsi);
+        int code=context?vr_realtime_filter(context->realtime,wsi,&rt):-1;
+        if(!code)lws_set_opaque_user_data(wsi,rt);
+        return code;
+    }
+    case LWS_CALLBACK_ESTABLISHED:
+        return vr_realtime_established(wsi,lws_get_opaque_user_data(wsi));
+    case LWS_CALLBACK_RECEIVE:
+        return vr_realtime_receive(wsi,lws_get_opaque_user_data(wsi),input,length);
+    case LWS_CALLBACK_SERVER_WRITEABLE:
+        return vr_realtime_writeable(wsi,lws_get_opaque_user_data(wsi));
+    case LWS_CALLBACK_CLOSED:
+    case LWS_CALLBACK_WSI_DESTROY: {
+        vr_realtime_session *rt=lws_get_opaque_user_data(wsi);
+        if(rt){lws_set_opaque_user_data(wsi,NULL);vr_realtime_close(&rt);}
+        return 0;
+    }
     case LWS_CALLBACK_HTTP: {
         char *uri = NULL;
         int uri_length = 0;
@@ -6896,6 +6920,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         return session == NULL ? -1 : write_response(wsi, session);
     case LWS_CALLBACK_TIMER:
         if (session == NULL) return 0;
+        if(lws_get_opaque_user_data(wsi))return vr_realtime_timer(wsi,lws_get_opaque_user_data(wsi));
         if (session->bili_job != NULL) return poll_bili_job(wsi, session);
         if (session->queue_job != NULL) return poll_queue_job(wsi, session);
         if(session->dictionary_busy_owner)return -1;
@@ -7057,6 +7082,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     http_context.database = database;
     http_context.service_role = service_role;
     http_context.resources = NULL;
+    http_context.realtime = NULL;
     atomic_init(&http_context.workdir_inflight, 0U);
     atomic_init(&http_context.dictionary_import_busy,false);
     atomic_init(&http_context.knowledge_import_busy,false);
@@ -7163,8 +7189,10 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         }
     }
 
-    if(!strcmp(service_role,"orchestrator_api"))
+    if(!strcmp(service_role,"orchestrator_api")){
         http_context.resources=vr_resource_runtime_create(config->storage_root);
+        http_context.realtime=vr_realtime_create(config,database,http_context.resources);
+    }
     while (!vr_stop_requested) {
         service_result = lws_service(context, 250);
         if (service_result < 0) {
@@ -7195,6 +7223,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }
+    vr_realtime_destroy(http_context.realtime);
     vr_resource_runtime_destroy(http_context.resources);
     (void)pthread_mutex_destroy(&queue_state.db_lane);
     vr_bilibili_discovery_cleanup();

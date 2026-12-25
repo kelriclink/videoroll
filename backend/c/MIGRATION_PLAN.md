@@ -1193,3 +1193,41 @@ or outside archive files.
   partial, B68 offline manifest only. Fresh download scope/cover gates and
   full raw-ingress qualification (first ingress before rewrite, distinct
   UDS ACLs, TLS/H2/H3/internal HMAC/worker/upload/WebSocket cases) remain held.
+
+## B77 canonical V1 realtime WebSocket (one legacy inventory completion)
+
+- Exact private base `82b799481a29b350dc1a62fa49c0b1fbe1838c3e`; reviewed runtime/fixture diff SHA256
+  `82c533ef5857464eef0f682cde666d9bcdf5c78cd66967c2ce95e264b8326f4a`.
+  Reused the already qualified realtime protocol, clock, and latest-login
+  projection cores; added actual LWS, cookie-only offloop authentication,
+  dedicated PostgreSQL commit listener and per-topic snapshot workers.
+- Offline Debug -j1 build `wc_job_zWgP8opMfO3sCHew` terminal 0:
+  normal C SHA256 `0ec4baa93a91049fb7cbc7ec75286791b11f9718148c59f50fecfbd161a5748e`,
+  separate B72 synthetic resource fixture `d0d606228952d1fdcff5f67f6e96f5c873bd4dd81dbc3907153623f03cfeba1e`;
+  genuine Rust reference `9a1e6b1b4d35d5d0f35c94174af7edcf3ba76d4108bbfcf89aea953a73e4a38d`,
+  relevant Rust/Cargo/migration closure unchanged. The prior two fixture
+  attempts exposed real PG socket-owner and bare-route assumptions; exact
+  private cleanup verified and failed evidence roots retained.
+- Final actual private `wc_job_7bXcvRPFDkgugHA0` terminal 0: canonical
+  `/api/v1/ws/events` in actual Rust/C, bare path 404; cookie/origin and
+  Unicode-blank credential/noncanonical MAC denials; fragmented subscribe,
+  invalid/oversized text, ping, heartbeat; real PG transactional invalidation
+  and rollback, filter, delete event, malformed NOTIFY and reconnect gap;
+  actual queue/latest login normalized payload equality, dedupe, auth
+  lock timeout/abandon, bounded slow-client and subsequent health/upgrade.
+  C resource event was actual WS using B72's fixed synthetic provider:
+  no real GPU/host telemetry or genuine Rust resource wire equality claimed.
+  All exact source/artifact fences passed; private B77 PG label absent,
+  current owned fixture root and API process groups absent, prior two
+  evidence roots unchanged. No live deployment or model/provider access.
+- Promote exactly one legacy inventory row: orchestrator_api WEBSOCKET
+  relative `/ws/events`, not_started→implemented, contract remains
+  inventory_only. Against this B77 base only: 156 implemented, 42 partial,
+  19 not started; contract_verified remains 0/217. The actual bare
+  `/ws/events` is not a second API. Native V2 `/api/v2/ws/events`
+  has a separate Rust outer pre-upgrade authorization layer; C deliberately
+  rejects it before upgrade until offloop pre-upgrade authorization is
+  qualified. No raw URI normalization parity, H2/H3/first-hop/direct
+  ingress qualification, live resource equality, exact unsupported-route
+  response body, or beyond-bound behavior certification. See
+  `tests/REALTIME_WIRE_DRAFT.md` for explicit limits.

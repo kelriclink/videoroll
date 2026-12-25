@@ -1098,7 +1098,8 @@ add_executable(videoroll-c src/main.c)
 target_link_libraries(videoroll-c PRIVATE vr_contracts vr_app vr_json vr_external_deps)
 target_compile_definitions(videoroll-c PRIVATE VR_VERSION="${PROJECT_VERSION}")
 if(VR_WITH_BACKEND_LIBRARIES)
-    add_library(vr_http STATIC src/http/server.c)
+    add_library(vr_http STATIC src/http/server.c src/http/realtime.c
+        src/services/realtime_contract.c src/services/realtime_clock_contract.c src/services/realtime_login_read.c)
     target_include_directories(vr_http PUBLIC include)
     target_link_libraries(vr_http PUBLIC vr_contracts vr_app vr_auth vr_db vr_json vr_services vr_external_deps)
     target_compile_options(vr_http PRIVATE
