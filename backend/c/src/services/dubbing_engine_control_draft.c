@@ -363,7 +363,7 @@ typedef struct {
      * Uncertain launch is retained, never a fabricated successful receipt. */
     bool (*launch)(int dir,const yd_paths *,yd_provider,yd_resident *,const atomic_bool *);
 } yd_operator;
-static const yd_operator *qualified_youdub_operator(void){return NULL;}
+static const yd_operator *qualified_youdub_operator(void);
 static bool yd_identity(const yd_resident *r){
     return r->pid>=2&&r->start_ticks>0U&&r->pidfd>=0;
 }
@@ -511,6 +511,17 @@ static yd_persist yd_write(int dir,const yd_control *old,bool enabled,bool resid
     if(named&&fstatat(dir,name,&now,AT_SYMLINK_NOFOLLOW)==0&&now.st_dev==own.st_dev&&now.st_ino==own.st_ino)(void)unlinkat(dir,name,0);
 done:
     free(raw);yyjson_mut_doc_free(doc);return result;
+}
+#if defined(VR_WITH_YD_RESIDENT_OBSERVE_SOURCE) && VR_WITH_YD_RESIDENT_OBSERVE_SOURCE == 1
+#include "dubbing_resident_observe.inc"
+#endif
+static const yd_operator *qualified_youdub_operator(void){
+#if defined(VR_WITH_YD_RESIDENT_OBSERVE_SOURCE) && VR_WITH_YD_RESIDENT_OBSERVE_SOURCE == 1
+    /* Concrete observe source exists, but no producer authority, complete
+     * operator or callback binding exists. Never install a partial operator. */
+    (void)yd_observe_owned;
+#endif
+    return NULL;
 }
 static unsigned int yd_control_run(const vr_config *config,vr_db_pool *db,
         const engine_request *req,const atomic_bool *cancel,char **body){
