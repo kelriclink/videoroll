@@ -62,10 +62,50 @@ def group_absent(group):
             if st is not None and (st[1]==group or st[2]==group):return False
     return True
 
+# A stable leader can briefly expose a partial cmdline during startup.
+# Pending means retry only; it is never sufficient for HTTP or signaling.
+def exact_argv(raw,expected):
+    return raw==expected
+
+def await_exact_identity(probe,tries,pause):
+    assert tries>0
+    for i in range(tries):
+        state=probe()
+        assert state is True or state is False or state is None
+        if state is not False:return state
+        if i+1<tries:pause()
+    return False
+
+def identity_vectors():
+    expected=bytes((0,)).join((b"/synthetic/strace",b"-ff",b"/synthetic/api"))+bytes((0,))
+    assert exact_argv(expected,expected)
+    for other in (b"",expected[:-1],expected+bytes((0,)),expected.replace(b"-ff",b"-f")):
+        assert not exact_argv(other,expected)
+    seen=[];values=iter((b"",expected[:-1],expected))
+    def probe():
+        raw=next(values);seen.append(1);return exact_argv(raw,expected)
+    pauses=[]
+    assert await_exact_identity(probe,3,lambda:pauses.append(1)) is True
+    assert len(seen)==3 and len(pauses)==2
+    seen.clear();pauses.clear()
+    def pending():seen.append(1);return False
+    assert await_exact_identity(pending,2,lambda:pauses.append(1)) is False
+    assert len(seen)==2 and len(pauses)==1
+    assert await_exact_identity(lambda:None,3,lambda:None) is None
+    def changed():raise RuntimeError("synthetic identity changed")
+    try:await_exact_identity(changed,3,lambda:None)
+    except RuntimeError:pass
+    else:raise AssertionError("changed identity must not be retried")
+    print("PASS owned identity exact-byte and bounded pending/exhaustion vectors (synthetic, not kernel timing proof)",flush=True)
+
 class OwnedApi:
     def __init__(self,binary,root,db,token,env):
         self.root=root;self.root_id=identity(root);self.attempted=False;self.absent=False
-        self.netns=os.readlink("/proc/self/ns/net")
+        self.netns=os.readlink("/proc/self/ns/net");self.mntns=os.readlink("/proc/self/ns/mnt")
+        strace=shutil.which("strace",path=PATH)
+        assert strace is not None
+        self.strace_exe=str(Path(strace).resolve(strict=True))
+        self.argv_mismatches=0;self.last_argv_observation=(0,0,0,False)
         with socket.socket() as s:s.bind(("127.0.0.1",0));port=s.getsockname()[1]
         argv=[str(binary),"api"];trace=root/"trace"
         api_env=dict(env,HOME=str(root),DATABASE_URL=db,VIDEOROLL_V2_STORAGE_ROOT=str(root),
@@ -74,48 +114,92 @@ class OwnedApi:
             VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI="false",VIDEOROLL_V2_ENABLE_LEGACY_PUBLISH="false",
             VIDEOROLL_V2_ENABLE_SAU_PUBLISH="false",VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP="false")
         log=(root/"api.log").open("wb")
-        self.cmd=["strace","-ff","-qq","-s","4096","-e","trace=execve,execveat,connect",
+        self.cmd=[self.strace_exe,"-ff","-qq","-s","4096","-e","trace=execve,execveat,connect",
                    "-o",str(trace),*argv]
+        self.expected_argv=bytes((0,)).join(os.fsencode(x) for x in self.cmd)+bytes((0,))
         try:p=subprocess.Popen(self.cmd,env=api_env,stdout=log,stderr=log,start_new_session=True)
         except BaseException:log.close();raise
         self.instance=(p,log,port,trace,argv)
         try:self.leader=proc_stat(p.pid)
         except (OSError,ValueError,IndexError):self.leader=None
 
-    def live_identity(self):
+    def identity_probe(self):
+        # None=gone/zombie (reap only), False=stable but pending exact argv,
+        # True=exact entire owned leader. A changed identity raises immediately.
         p,_,_,_,_=self.instance
         st=proc_stat(p.pid)
-        if st is None or st[0]=="Z":return False
+        if st is None or st[0]=="Z":return None
         assert self.leader is not None and st[1:]==self.leader[1:] and st[1:3]==(p.pid,p.pid) and p.returncode is None
-        assert os.readlink(f"/proc/{p.pid}/ns/net")==self.netns
-        with open(f"/proc/{p.pid}/cmdline","rb") as f:raw=f.read()
-        assert raw.split(bytes((0,)))[:-1]==[os.fsencode(x) for x in self.cmd],"owned strace argv changed"
-        return True
+        try:
+            assert os.readlink(f"/proc/{p.pid}/exe")==self.strace_exe,"owned strace executable changed"
+            assert os.readlink(f"/proc/{p.pid}/ns/net")==self.netns and os.readlink(f"/proc/{p.pid}/ns/mnt")==self.mntns
+            # Capped read: one byte beyond expected length is enough to reject
+            # an overlong cmdline; a partial read is also never authorized.
+            with open(f"/proc/{p.pid}/cmdline","rb") as f:raw=f.read(len(self.expected_argv)+1)
+        except (FileNotFoundError,ProcessLookupError):
+            after=proc_stat(p.pid)
+            if after is None or after[0]=="Z":return None
+            raise
+        after=proc_stat(p.pid)
+        if after is None or after[0]=="Z":return None
+        assert after[1:]==st[1:] and p.returncode is None,"owned leader identity changed during observation"
+        if exact_argv(raw,self.expected_argv):return True
+        self.argv_mismatches+=1
+        prefix=0
+        for a,b in zip(raw,self.expected_argv):
+            if a!=b:break
+            prefix+=1
+        self.last_argv_observation=(len(raw),len(self.expected_argv),prefix,raw.endswith(bytes((0,))))
+        return False
+
+    def report_argv_pending(self):
+        if self.argv_mismatches:
+            print("B81 owned argv pending observations",self.argv_mismatches,
+                  "last capped-length/expected-length/prefix/final-NUL",self.last_argv_observation,flush=True)
 
     def wait_ready(self):
         p,_,port,*_=self.instance
         assert self.leader is not None and self.leader[1:3]==(p.pid,p.pid)
         for _ in range(150):
-            assert self.live_identity(),"owned API exited"
-            try:
-                if health(port,"/health")[0]==200:return
-            except (OSError,http.client.HTTPException):pass
+            observed=self.identity_probe()
+            assert observed is not None,"owned API exited"
+            if observed is True:
+                try:
+                    if health(port,"/health")[0]==200:
+                        after=self.identity_probe()
+                        assert after is not None,"owned API exited after health"
+                        if after is True:
+                            self.report_argv_pending()
+                            return
+                except (OSError,http.client.HTTPException):pass
             time.sleep(.1)
-        raise AssertionError("owned API unavailable")
+        self.report_argv_pending()
+        raise AssertionError("owned API unavailable or exact argv never observed")
+
+    def signal_if_exact(self,sig):
+        state=await_exact_identity(self.identity_probe,10,lambda:time.sleep(.1))
+        if state is False:
+            self.report_argv_pending()
+            raise AssertionError("owned strace argv still pending; no signal")
+        if state is True:
+            # Final independent exact recheck directly before the signal.
+            state=self.identity_probe()
+            if state is False:
+                self.report_argv_pending()
+                raise AssertionError("owned strace argv pending at signal; no signal")
+            if state is True:
+                try:os.killpg(self.instance[0].pid,sig)
+                except ProcessLookupError:pass
 
     def stop(self):
         assert not self.attempted;self.attempted=True
         p,log,*_=self.instance
         try:
             assert identity(self.root)==self.root_id
-            if self.live_identity():
-                try:os.killpg(p.pid,signal.SIGTERM)
-                except ProcessLookupError:pass
+            self.signal_if_exact(signal.SIGTERM)
             try:p.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                if self.live_identity():
-                    try:os.killpg(p.pid,signal.SIGKILL)
-                    except ProcessLookupError:pass
+                self.signal_if_exact(signal.SIGKILL)
                 p.wait(timeout=5)
             self.absent=group_absent(p.pid)
             assert self.absent,"owned process group absence unproved; no repeated signal"
@@ -312,6 +396,7 @@ def main():
     for lang in ("rust","c"):
         p.add_argument("--"+lang,type=Path,required=True);p.add_argument("--"+lang+"-sha256",required=True)
     args=p.parse_args();assert __debug__
+    identity_vectors()
     bins=[args.rust.resolve(),args.c.resolve()]
     def hashes():
         for binary,digest in zip(bins,(args.rust_sha256,args.c_sha256)):
