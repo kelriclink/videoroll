@@ -595,6 +595,7 @@ typedef struct {
     vr_db_pool *database;
     const vr_download_job_lease *lease;
     const char *url,*asset_id,*key,*sha,*size;
+    bool transfer;
 } manual_reuse_scope;
 
 static bool manual_reuse_scope_check(void *context,vr_error *error) {
@@ -617,7 +618,7 @@ static bool manual_reuse_scope_check(void *context,vr_error *error) {
     vr_db_result_free(row);row=NULL;
     if (!vr_db_transaction_query(tx,
         "SELECT EXISTS(SELECT 1 FROM tasks t JOIN vr2_workflows w ON w.task_id=t.id"
-        " JOIN vr2_jobs j ON j.workflow_id=w.id JOIN assets a ON a.task_id=t.id"
+        " JOIN vr2_jobs j ON j.workflow_id=w.id"
         " WHERE t.id=$1::uuid AND w.id=$2::uuid AND j.id=$3::uuid AND j.lease_token=$4::uuid"
         " AND j.state='running' AND j.lease_until>clock_timestamp() AND w.generation=j.generation"
         " AND j.task_id=t.id AND j.generation=$10::int"
@@ -625,13 +626,19 @@ static bool manual_reuse_scope_check(void *context,vr_error *error) {
         " AND w.state='running' AND w.current_stage='download' AND j.stage='download'"
         " AND w.configuration->'manual_download_only'='true'::jsonb"
         " AND w.configuration->'manual_download_enqueued'='true'::jsonb AND NOT (w.configuration ? 'source_recovery')"
-        " AND a.id=$6::uuid AND a.kind='video_raw'::asset_kind AND a.storage_key=$7 AND a.sha256=$8 AND a.size_bytes=$9::bigint"
+        " AND (NOT $11::boolean OR NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation))"
+        " AND (($11::boolean AND $6::uuid IS NULL AND NOT EXISTS(SELECT 1 FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind))"
+        " OR EXISTS(SELECT 1 FROM assets a WHERE a.task_id=t.id"
+        " AND a.id=$6::uuid AND a.kind='video_raw'::asset_kind AND a.storage_key=$7"
+        " AND (($11::boolean AND a.sha256 IS NOT DISTINCT FROM $8::text AND a.size_bytes IS NOT DISTINCT FROM $9::bigint)"
+        " OR (NOT $11::boolean AND a.sha256=$8 AND a.size_bytes=$9::bigint))"
         " AND a.id=(SELECT id FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1)"
-        " AND (SELECT count(*) FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind AND storage_key=$7)=1"
+        " AND (SELECT count(*) FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind AND storage_key=$7)=1))"
         " AND NOT EXISTS(SELECT 1 FROM operation_inbox op WHERE op.operation_key='youtube-download:'||t.id::text"
         " AND op.status IN ('pending','queued','processing','unknown')))",
-        10,(const char *const[]){lease->task_id,lease->workflow_id,lease->job_id,lease->lease_token,
-                                scope->url,scope->asset_id,scope->key,scope->sha,scope->size,generation},&row,error)) goto done;
+        11,(const char *const[]){lease->task_id,lease->workflow_id,lease->job_id,lease->lease_token,
+                                scope->url,scope->asset_id,scope->key,scope->sha,scope->size,generation,
+                                scope->transfer?"true":"false"},&row,error)) goto done;
     const char *eligible=vr_db_result_value(row,0,0,NULL);
     if (vr_db_result_type(row)!=VR_DB_RESULT_ROWS || vr_db_result_rows(row)!=1U ||
         vr_db_result_columns(row)!=1U || !eligible ||
@@ -652,7 +659,10 @@ done:
  * historical checksum/path proof; Index-Echo is deliberately not claimed. */
 static bool ordinary_download(vr_db_pool *database, const vr_config *config,
                               const char *task_id, const char *workflow_id, bool acquire,
-                              const vr_download_job_lease *selected, bool manual_enqueued, bool *settled, vr_error *error) {
+                              const vr_download_job_lease *selected, bool manual_enqueued, bool manual_transfer, bool *settled, vr_error *error) {
+    if (manual_transfer && (!manual_enqueued || !acquire || selected || !vr_download_manual_transfer_authorized())) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"manual enqueued transfer authority not qualified");return false;
+    }
     *settled = false;
     const char *backend = getenv("VIDEOROLL_V2_DUBBING_BACKEND");
     if (backend && strcmp(backend,"index-echo")==0) return selected ?
@@ -670,7 +680,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     bool claimed=selected!=NULL, suspended=false, okay=false, fresh=false, historical=false;
     if (selected) lease=*selected;
     const char *outside_scope=NULL;
-    bool mapped_failure=false, invalid_dispatch=false;
+    bool mapped_failure=false, invalid_dispatch=false, commit_uncertain=false;
     vr_error dispatch_error={0};
     char *candidate_key=NULL;
     vr_youtube_downloaded_info *info=NULL;
@@ -771,7 +781,11 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
             }
         }
     }
-    if (manual_enqueued) {
+    if (manual_transfer) {
+        const char *proof[]={fields[ID],fields[KEY],fields[SHA],fields[SIZE],fields[URL]};
+        if (!fields[URL] || !vr_download_claim_manual_enqueued_transfer(database,task_id,workflow_id,
+            config->job_lease_seconds,proof,&lease,&claimed,error)) goto done;
+    } else if (manual_enqueued) {
         /* Only verified, present, task-owned raw reuse. The earlier lookup is
          * not authority: claim checks the same latest asset proof atomically. */
         uint64_t verified_size=0;
@@ -790,7 +804,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     if (!claimed) {okay=true;goto done;}
     if (manual_enqueued) {
         manual_scope=(manual_reuse_scope){.database=database,.lease=&lease,.url=fields[URL],
-            .asset_id=fields[ID],.key=fields[KEY],.sha=fields[SHA],.size=fields[SIZE]};
+            .asset_id=fields[ID],.key=fields[KEY],.sha=fields[SHA],.size=fields[SIZE],.transfer=manual_transfer};
         guard.scope_check=manual_reuse_scope_check;
         guard.scope_context=&manual_scope;
         if (!verification_scope_boundary(&guard,error)) goto done;
@@ -816,15 +830,20 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
             " AND t.status<>'canceled'::task_status AND w.state='running' AND w.current_stage='download'"
             " AND j.id=$4::uuid AND j.state='running' AND j.lease_token=$5::uuid"
             " AND j.lease_until>clock_timestamp() AND w.generation=j.generation"
-            " AND NOT COALESCE(w.configuration->'manual_download_only'='true'::jsonb,false)"
+            " AND ((NOT $10::boolean AND NOT COALESCE(w.configuration->'manual_download_only'='true'::jsonb,false))"
+            " OR ($10::boolean AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)"
+            " AND w.configuration->'manual_download_only'='true'::jsonb"
+            " AND w.configuration->'manual_download_enqueued'='true'::jsonb"
+            " AND NOT EXISTS(SELECT 1 FROM operation_inbox op WHERE op.operation_key='youtube-download:'||t.id::text"
+            " AND op.status IN ('pending','queued','processing','unknown'))))"
             " AND NOT (w.configuration ? 'source_recovery'))"
             " AND (($6::uuid IS NULL AND NOT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='video_raw'::asset_kind))"
             " OR EXISTS(SELECT 1 FROM assets a WHERE a.id=$6::uuid AND a.task_id=$1::uuid"
             " AND a.kind='video_raw'::asset_kind AND a.storage_key=$7::text"
             " AND a.sha256 IS NOT DISTINCT FROM $8::text AND a.size_bytes IS NOT DISTINCT FROM $9::bigint"
             " AND a.id=(SELECT id FROM assets WHERE task_id=$1::uuid AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1)))",
-            9,(const char *const[]){task_id,workflow_id,fields[URL],lease.job_id,lease.lease_token,
-                                   fields[ID],fields[KEY],fields[SHA],fields[SIZE]},&row,error)) goto done;
+            10,(const char *const[]){task_id,workflow_id,fields[URL],lease.job_id,lease.lease_token,
+                                   fields[ID],fields[KEY],fields[SHA],fields[SIZE],manual_transfer?"true":"false"},&row,error)) goto done;
         const char *eligible=vr_db_result_value(row,0,0,NULL);
         bool absent=eligible && strcmp(eligible,"t")==0;
         vr_db_result_free(row);row=NULL;
@@ -949,6 +968,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         " AND t.source_url IS NOT DISTINCT FROM $6::text AND w.task_id=t.id"
         " AND w.state='running' AND w.current_stage=j.stage AND w.generation=j.generation"
         " AND j.generation=$7::int"
+        " AND (NOT $9::boolean OR NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation))"
         " AND (($8::boolean AND t.source_type='youtube' AND w.configuration->'manual_download_only'='true'::jsonb"
         " AND w.configuration->'manual_download_enqueued'='true'::jsonb"
         " AND NOT EXISTS(SELECT 1 FROM operation_inbox op WHERE op.operation_key='youtube-download:'||t.id::text"
@@ -956,8 +976,9 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         " OR (NOT $8::boolean AND NOT COALESCE(w.configuration->'manual_download_only'='true'::jsonb,false)))"
         " AND NOT (w.configuration ? 'source_recovery')"
         " AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='workflow.global_pause' AND value_json->'paused'='true'::jsonb)",
-        8,(const char *const[]){task_id,workflow_id,lease.job_id,lease.lease_token,
-                               fields[TYPE],fields[URL],generation,manual_enqueued?"true":"false"},error)) goto done;
+        9,(const char *const[]){task_id,workflow_id,lease.job_id,lease.lease_token,
+                               fields[TYPE],fields[URL],generation,manual_enqueued?"true":"false",
+                               manual_transfer?"true":"false"},error)) goto done;
     int current=vr_storage_open_file(config->storage_root,media_key,&opened_size,error);
     if (current<0) goto done;
     bool unchanged=fstat(current,&after)==0 && opened_size==size &&
@@ -974,7 +995,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         " AND size_bytes IS NOT DISTINCT FROM $6::bigint AND id=(SELECT id FROM assets WHERE task_id=$3::uuid"
         " AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1)",
         6,(const char *const[]){fields[ID],fields[KEY],task_id,duration,fields[SHA],fields[SIZE]},error)) goto done;
-    if (manual_enqueued && !lock_row(tx,
+    if (manual_enqueued && !fresh && !lock_row(tx,
         "SELECT 1 WHERE (SELECT count(*) FROM assets WHERE task_id=$1::uuid AND kind='video_raw'::asset_kind AND storage_key=$2)=1",
         2,(const char *const[]){task_id,fields[KEY]},error)) goto done;
     if (transferred || strncmp(fields[KEY],"v2/",3)==0) {
@@ -1041,7 +1062,45 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
             !changed_one(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
                          " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'workflow.succeeded','{}'::jsonb)",
                          2,(const char *const[]){workflow_id,lease.job_id},error)) goto done;
+        if (manual_transfer && !lock_row(tx,
+            "SELECT 1 FROM tasks t JOIN vr2_workflows w ON w.task_id=t.id"
+            " JOIN vr2_jobs j ON j.workflow_id=w.id WHERE t.id=$1::uuid AND w.id=$2::uuid"
+            " AND t.runtime_owner='rust' AND t.source_type='youtube' AND t.source_url=$3"
+            " AND t.status NOT IN ('created','ingested','canceled')"
+            " AND w.state='succeeded' AND w.current_stage='download' AND w.generation=$4::int"
+            " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)"
+            " AND NOT EXISTS(SELECT 1 FROM vr2_jobs next WHERE next.workflow_id=w.id AND next.generation=w.generation AND next.stage='subtitle')"
+            " AND w.configuration->'manual_download_only'='true'::jsonb"
+            " AND w.configuration->'manual_download_enqueued'='true'::jsonb"
+            " AND NOT (w.configuration ? 'source_recovery')"
+            " AND j.id=$5::uuid AND j.task_id=t.id AND j.generation=w.generation"
+            " AND j.stage='download' AND j.state='succeeded' AND j.lease_token IS NULL AND j.lease_until IS NULL"
+            " AND j.finished_at IS NOT NULL AND j.last_error IS NULL"
+            " AND j.result=(jsonb_build_object('storage_key',$6::text,'sha256',$7::text,'size_bytes',$8::bigint)"
+            " || CASE WHEN $9::boolean THEN '{}'::jsonb ELSE '{\"source\":\"existing_asset\"}'::jsonb END)"
+            " AND EXISTS(SELECT 1 FROM assets a WHERE a.task_id=t.id AND a.kind='video_raw'::asset_kind"
+            " AND a.storage_key=$6 AND a.duration_ms=$10::bigint"
+            " AND ($11::uuid IS NULL OR a.id=$11::uuid)"
+            " AND (a.sha256 IS NULL OR lower(a.sha256)=lower($7)) AND (a.size_bytes IS NULL OR a.size_bytes=$8::bigint)"
+            " AND (NOT $12::boolean OR (a.sha256=$7 AND a.size_bytes=$8::bigint))"
+            " AND a.id=(SELECT id FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1))"
+            " AND (SELECT count(*) FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind AND storage_key=$6)=1"
+            " AND (NOT ($9::boolean OR left($6,3)='v2/') OR EXISTS(SELECT 1 FROM storage_objects o"
+            " JOIN storage_object_refs r ON r.storage_key=o.storage_key WHERE o.storage_key=$6 AND o.state='live'"
+            " AND o.checksum_sha256=$7 AND o.size_bytes=$8::bigint AND r.owner_id=w.id AND r.owner_type='workflow' AND r.role='video_raw'))"
+            " AND EXISTS(SELECT 1 FROM workflow_events e WHERE e.workflow_id=w.id AND e.job_id=j.id"
+            " AND e.kind='job.succeeded' AND e.details=jsonb_build_object('stage',j.stage,'result',j.result))"
+            " AND EXISTS(SELECT 1 FROM workflow_events e WHERE e.workflow_id=w.id AND e.job_id=j.id"
+            " AND e.kind='workflow.succeeded' AND e.details='{}'::jsonb)",
+            12,(const char *const[]){task_id,workflow_id,fields[URL],generation,lease.job_id,fields[KEY],sha,bytes,
+                                     transferred?"true":"false",duration,fields[ID],fresh?"true":"false"},error)) goto done;
         okay=vr_db_transaction_commit(tx,error);tx=NULL;*settled=okay;
+        if (manual_transfer) {
+            commit_uncertain=!okay;
+            /* The linked cover may already be durable after a lost COMMIT
+             * response. Retain it for reconciliation; never delete on unknown. */
+            vr_youtube_downloaded_cover_committed(cover);
+        }
         goto done;
     }
     /* Non-Echo ordinary Download always advances to Subtitle. Preserve the original
@@ -1066,6 +1125,7 @@ done:
     vr_youtube_downloaded_info_free(info);
     vr_youtube_downloaded_cover_free(cover);
     for (size_t i=0;i<N;++i) free(fields[i]);
+    if (manual_transfer && commit_uncertain) return false;
     if (claimed && !okay) {
         vr_error original=*error;
         if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
@@ -1100,19 +1160,35 @@ bool vr_download_manual_enqueued_reuse(vr_db_pool *database, const vr_config *co
     }
     *settled=false;
     if (config->remote_renderer_enabled || config->worker_gateway) return true;
-    return ordinary_download(database,config,task_id,workflow_id,false,NULL,true,settled,error);
+    return ordinary_download(database,config,task_id,workflow_id,false,NULL,true,false,settled,error);
+}
+
+/* Source-only native manual dispatch: a separate constant-false gate precedes
+ * DB, filesystem, configuration and execution. No CLI/HTTP/Worker caller. */
+bool vr_download_manual_enqueued_transfer_run(vr_db_pool *database,const vr_config *config,
+    const char *task_id,const char *workflow_id,bool *settled,vr_error *error) {
+    if (!vr_download_manual_transfer_authorized()) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"manual enqueued transfer authority not qualified");return false;
+    }
+    if (!database || !config || !settled || *settled || !error || !task_id || !workflow_id ||
+        !uuid_text(task_id) || !uuid_text(workflow_id) ||
+        strpbrk(task_id,"ABCDEF") || strpbrk(workflow_id,"ABCDEF") ||
+        config->remote_renderer_enabled || config->worker_gateway) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid manual enqueued transfer owner");return false;
+    }
+    return ordinary_download(database,config,task_id,workflow_id,true,NULL,true,true,settled,error);
 }
 
 bool vr_download_ordinary_reuse(vr_db_pool *database, const vr_config *config,
                                 const char *task_id, const char *workflow_id,
                                 bool *settled, vr_error *error) {
-    return ordinary_download(database,config,task_id,workflow_id,false,NULL,false,settled,error);
+    return ordinary_download(database,config,task_id,workflow_id,false,NULL,false,false,settled,error);
 }
 
 bool vr_download_ordinary_run(vr_db_pool *database, const vr_config *config,
                                const char *task_id, const char *workflow_id,
                                bool *settled, vr_error *error) {
-    return ordinary_download(database,config,task_id,workflow_id,true,NULL,false,settled,error);
+    return ordinary_download(database,config,task_id,workflow_id,true,NULL,false,false,settled,error);
 }
 
 bool vr_download_ordinary_tick(vr_db_pool *database, const vr_config *config,
@@ -1128,7 +1204,7 @@ bool vr_download_ordinary_tick(vr_db_pool *database, const vr_config *config,
     if (config->remote_renderer_enabled || config->worker_gateway) return true;
     if (!vr_download_claim_ordinary_next(database,config->job_lease_seconds,&lease,processed,error)) return false;
     if (!*processed) return true;
-    return ordinary_download(database,config,lease.task_id,lease.workflow_id,true,&lease,false,settled,error);
+    return ordinary_download(database,config,lease.task_id,lease.workflow_id,true,&lease,false,false,settled,error);
 }
 
 /* A bounded recovery-worker checkpoint: use an already completed source only.

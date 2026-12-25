@@ -66,6 +66,13 @@ bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
 bool vr_download_claim_manual_enqueued(vr_db_pool *database, const char *task_id,
     const char *workflow_id, unsigned int lease_seconds, const char *const raw_proof[5],
     vr_download_job_lease *lease, bool *claimed, vr_error *error);
+/* Dormant native owner gate. False until independently qualified. New claim
+ * preserves caller outputs on the hard hold; raw_proof represents exact latest
+ * ID/key/nullable SHA/nullable size/URL, or four NULLs and URL for absence. */
+bool vr_download_manual_transfer_authorized(void);
+bool vr_download_claim_manual_enqueued_transfer(vr_db_pool *database,const char *task_id,
+    const char *workflow_id,unsigned int lease_seconds,const char *const raw_proof[5],
+    vr_download_job_lease *lease,bool *claimed,vr_error *error);
 /* Same scheduler admission fence, only for an explicit source-recovery generation. */
 bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
                                 const char *workflow_id, unsigned int lease_seconds,

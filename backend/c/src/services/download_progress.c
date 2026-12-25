@@ -717,6 +717,19 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         " AND (SELECT count(*) FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind AND storage_key=$8)=1"
         " AND NOT EXISTS(SELECT 1 FROM operation_inbox op WHERE op.operation_key='youtube-download:'||t.id::text"
         " AND op.status IN ('pending','queued','processing','unknown')))"
+        " OR ($6::text='manual-enqueued-transfer' AND t.source_type::text='youtube'"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)"
+        " AND t.source_url=$11::text AND w.configuration->'manual_download_only'='true'::jsonb"
+        " AND w.configuration->'manual_download_enqueued'='true'::jsonb"
+        " AND NOT (w.configuration ? 'source_recovery')"
+        " AND (($7::uuid IS NULL AND NOT EXISTS(SELECT 1 FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind))"
+        " OR EXISTS(SELECT 1 FROM assets a WHERE a.id=$7::uuid AND a.task_id=t.id"
+        " AND a.kind='video_raw'::asset_kind AND a.storage_key=$8 AND a.sha256 IS NOT DISTINCT FROM $9::text"
+        " AND a.size_bytes IS NOT DISTINCT FROM $10::bigint AND a.id=(SELECT id FROM assets WHERE task_id=t.id"
+        " AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1)"
+        " AND (SELECT count(*) FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind AND storage_key=$8)=1))"
+        " AND NOT EXISTS(SELECT 1 FROM operation_inbox op WHERE op.operation_key='youtube-download:'||t.id::text"
+        " AND op.status IN ('pending','queued','processing','unknown')))"
         " OR ($6::text='ordinary' AND NOT COALESCE(w.configuration->'manual_download_only'='true'::jsonb,false)"
         " AND NOT (w.configuration ? 'source_recovery')))"
         " AND ((j.state='pending' AND j.available_at<=now()) OR"
@@ -741,7 +754,9 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         " 'previous_state',c.prior_state,'previous_lease_until',c.prior_lease_until,"
         " 'lease_token',c.lease_token,'boot_id',$4::text,'host',$5::text)"
         " FROM claimed c RETURNING job_id)"
-        " SELECT id::text,workflow_id::text,task_id::text,lease_token::text,"
+        " SELECT CASE WHEN $6::text='manual-enqueued-transfer' AND"
+        " (SELECT count(*) FROM event WHERE job_id=claimed.id)<>1 THEN NULL ELSE id::text END,"
+        " workflow_id::text,task_id::text,lease_token::text,"
         " attempts::text,max_attempts::text,generation::text FROM claimed";
     vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
@@ -913,6 +928,26 @@ bool vr_download_claim_manual_enqueued(vr_db_pool *database, const char *task_id
     }
     return download_claim_scoped(database,task_id,workflow_id,lease_seconds,
                                  "manual-enqueued",false,raw_proof,lease,claimed,error);
+}
+
+/* No independent native transfer owner/ingress qualification exists.  This
+ * is intentionally hard false even if a future compile flag is supplied. */
+bool vr_download_manual_transfer_authorized(void) { return false; }
+
+bool vr_download_claim_manual_enqueued_transfer(vr_db_pool *database, const char *task_id,
+    const char *workflow_id, unsigned int lease_seconds, const char *const raw_proof[5],
+    vr_download_job_lease *lease, bool *claimed, vr_error *error) {
+    if (!vr_download_manual_transfer_authorized()) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"manual enqueued transfer authority not qualified");
+        return false;
+    }
+    if (!raw_proof || !raw_proof[4] || !*raw_proof[4] ||
+        (raw_proof[0] ? !raw_proof[1] : (raw_proof[1]||raw_proof[2]||raw_proof[3]))) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"manual enqueued transfer requires exact raw presence proof");
+        return false;
+    }
+    return download_claim_scoped(database,task_id,workflow_id,lease_seconds,
+                                 "manual-enqueued-transfer",false,raw_proof,lease,claimed,error);
 }
 
 bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
