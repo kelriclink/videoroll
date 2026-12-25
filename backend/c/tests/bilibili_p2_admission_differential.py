@@ -211,4 +211,4 @@ def main():
             if c:f.stop(c)
             if rust:stop_trace(rust);assert_trace(rust[3])
             if f.created:subprocess.run(["docker","rm","-f","-v",f.CONTAINER],stdout=subprocess.DEVNULL,check=True)
-if __name__=="__main__":main()
+if __name__=="__main__":raise SystemExit("Retired unsafe legacy fixture; use bilibili_historical_p2_admission_differential.py with the reviewed private isolation wrapper.")

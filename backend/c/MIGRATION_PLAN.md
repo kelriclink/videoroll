@@ -1231,3 +1231,104 @@ or outside archive files.
   ingress qualification, live resource equality, exact unsupported-route
   response body, or beyond-bound behavior certification. See
   `tests/REALTIME_WIRE_DRAFT.md` for explicit limits.
+
+## B84 Bilibili P2 durable admission (one legacy inventory completion)
+
+- Exact private base `4bb2eededfe9952d4b04c0182153b8d293d46349`, original
+  Rust `rust/src/bili_p2.rs`, `historical_p2_append.rs` and
+  `storage.rs::verify_original_read/task_asset_key`; full evidence, lock,
+  error, request, receipt, retry and transaction comparison. Final reviewed
+  runtime/header blobs `197ec398c9c046dd6d08c8fd0b0889f5a8d14a91` and
+  `06d68c44a770bc4863f3474e14332faeb60a5b8b`. Historical intake retains
+  the existing native-only triple gate, exact default-account one-part web
+  P1 proof, settled legacy delivery, typed historical recovery/asset/object
+  and request/title identity, archive lock and original public dubbing UUID.
+  Native intake retains exact current source/SRT/asset/registry ownership and
+  conservative recheck, accepts original-layout output only after pinned
+  no-follow file proof, and acquires task retention/reference in the same
+  transaction; active replay rolls back provisional pin writes, new/failed
+  retry commits. No historical file reads, live posting, upload/edit,
+  credential/provider access, media execution or Worker/dispatcher actions.
+- Offline Debug -j1 build `wc_job_YXocSNfj71Tzr0T8` terminal 0,
+  C SHA256 `6a6d4dce678f6fd22dc22b06bcc4db3874e908af7f0caff7810fab71696e0743`;
+  original Rust SHA256
+  `9a1e6b1b4d35d5d0f35c94174af7edcf3ba76d4108bbfcf89aea953a73e4a38d`,
+  Rust tree `e73ace4992c718b3844975a2d06328bfaec904ca`. Actual
+  fixture diff SHA256 before registry/docs
+  `a9336a82bdda91597af57e6fcf8d587781a932d8702e4f11dbd1b44ed464f453`;
+  fixture blob `aec913f113b2ea569508fca9df77feee3d24cac7`. Earlier
+  fixture attempts were terminal 1 (typed generated AID/CID normalization
+  and cleanup module shadow; deleting-object seed violated live-reference
+  trigger; mixed six-way transport capacity; duplicate fixed native key).
+  Corrected only fixture data/normalization/safety/capacity assertions, with
+  unchanged C runtime and Rust artifacts. The first failed fixture root was
+  retained unchanged with exact trace PIDs absent and private PG absent;
+  later fixtures cleaned independently.
+- Actual private `wc_job_e-dcRlP8iTA9de6r` terminal 0, empty stderr (before the expanded native legacy-regression closure):
+  **53 historical exact HTTP/full-ledger pairs** (including two injected
+  rollback cases), seven active/settled replay states and four typed
+  proof/title collision mutations; 3 Rust + 3 C mixed requests produced
+  five exact successes and one exact C-only shared-capacity 503, later
+  retried with unchanged ledger; independent 4 Rust + 2 C all six exact.
+  Deterministic 3-C overload proved two blocked requests via the exact
+  archive-key/task-lock chain, third exact 503/no-write, then both
+  successful with one durable intent/ref and an idempotent retry. Two
+  per-engine archive advisory tests, two native cross-runtime admission/
+  replay cases, **13 exact native key/original-layout proof pairs**, active
+  replay pin rollback, failed retry commit, late ref rollback, and disabled
+  historical native-only gate refusal/unchanged ledger all passed. Source,
+  binaries and eight borrowed helper hashes checked before/after. Private
+  loopback-only API, recursive-private mount namespace, Unix-socket PG,
+  exact API exec/connect traces, PG/container/process/current-root absence
+  and retained failed-root identity verified. No real media or external
+  operation; native storage proof used tiny owned synthetic markers only.
+- The old native-only `tests/bilibili_p2_admission_differential.py` direct
+  runner is explicitly retired (nonzero redirect), with its historical main
+  body retained and borrowed seed/helper function source unchanged. Its old
+  C-only original-layout 501 assertion is superseded; the modern owned
+  fixture now includes the remaining native active/settled/title states,
+  request extraction/status/MIME, native business guards, parallel no-SRT,
+  distinct-output failed retry/reset, six-way capacity and same-AID race,
+  immediate/deferred rollback and successful retry. Generic typed error text
+  remains a body-detail hold and optional 16-way stress is not qualified.
+- Expanded final actual private `wc_job_wibpm-sBgFq7V8X8` terminal 0,
+  empty stderr, exact combined source/fixture/docs dirty SHA256
+  `4de4fe7a362a18b8e8a73d8fd23175dce5a8bef77827015d0aef98b6f6627e65`,
+  modern fixture blob `9cddd70dbee11cb2db9e3106ce3117ebb4e2d62a`,
+  retired helper SHA256
+  `91e061f0243e6fb2782540693521dfa7c98bc6c0ffbf2f836f4f7688af49a597`.
+  Same C and genuine Rust artifacts, unchanged runtime/header. Repeated
+  all 53 historical/13 native proof pairs, seven historical replay states,
+  four proof mutations, archive advisory, pin replay/failed retry/rollback
+  and native-only gate, with the prior historical six-way groups and
+  deterministic overload exactly revalidated. Added native positive/full
+  ledger, distinct-title rejection, four active and three terminal replay
+  states at attempt 32; six typed HTTP status/MIME comparisons with
+  explicit generic C versus detailed Rust body hold, canonical invalid
+  path/MIME/auth exact refusals; ten native business guard pairs, two title
+  errors, disabled publication setting unchanged, parallel no-SRT pair,
+  different-source active conflict and failed retry replacement with exact
+  reference and all upload/evidence/clock resets. Native 3 Rust + 3 C
+  returned five exact successes and one C-only exact busy 503, retried
+  idempotently; native 4 Rust + 2 C returned all six exact successes.
+  The same-AID distinct-task race had exactly one 200 durable winner and
+  one 409 unchanged loser, both stable on replay; immediate and deferred
+  commit-time ref fault returned 500 with unchanged full ledger, followed
+  by successful exact retry. Optional 16-way legacy stress not repeated.
+  Both API roles were traced, all current private PG/container/process/root
+  cleanup and source/hash fences passed; independent read-only check
+  confirmed prior failed evidence root identity unchanged and no current
+  PG/root. No Worker, platform or media execution. Independent reviewer
+  accepted sole inventory promotion, not raw/full-contract qualification.
+- Promote exactly one legacy inventory row: orchestrator_api POST
+  relative `/tasks/{task_id}/publish_jobs/{publish_job_id}/append_p2`,
+  partial→implemented, contract remains inventory_only. On this private
+  B84 base only: 165 implemented, 33 partial, 19 not started; 0/217
+  contract_verified. Actual canonical path uses /api/v1. Shared C deferred
+  capacity two is an explicit conservative overload hold, not full Rust
+  response/concurrency equivalence; oversized/corrupt stored JSON and
+  malformed typed timestamps remain bounded safety holds, not claimed
+  parity. No raw ingress (alias/first hop/TLS/H2/H3/direct bypass) or full
+  route contract qualification. Downstream native/historical P2 execution,
+  platform traffic, actual uploads/edits, real media and deployment remain
+  outside this admission result.

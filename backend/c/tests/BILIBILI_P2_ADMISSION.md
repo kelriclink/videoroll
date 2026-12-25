@@ -1,4 +1,47 @@
-# Native Bilibili P2 admission (partial)
+# Bilibili P2 durable admission: modern fixture and historical record
+
+## Modern fixture (B84)
+
+The old direct runner `bilibili_p2_admission_differential.py` is retired:
+executing it exits nonzero with an explicit pointer to
+`bilibili_historical_p2_admission_differential.py`. Its helper functions and
+historical main are retained as source; the modern fixture borrows pinned
+seed helpers only, never the old main.
+
+Use the modern fixture only through the reviewed isolation supervisor:
+matching C and genuine Rust API binaries with independently verified
+SHA256, exact source/eight borrowed helper fences, disposable cached
+pg18 on a unique owned Unix-socket bind and Docker network none, and a
+distinct loopback-only/no-route network namespace plus recursively private
+mount namespace. The supervisor supplies `--fixture-netns`,
+`--parent-netns`, `--rust`, `--rust-sha256`, `--c`, and
+`--c-sha256` to the fixture, checks resource floors, exact owned process
+identity/trace and cleanup, and retains any uncertain evidence root.
+Do not invoke the old runner, use a production database, or start a Worker.
+No live platform upload/edit, real media decode, model, account or
+provider execution is part of this test.
+
+B84 adds historical admission under the existing native-only triple gate,
+ambiguous native namespace proof and original-layout no-follow hash/pin
+admission, with explicit shared C capacity-two overload 503/retry hold.
+The modern fixture also contains the earlier native-specific guards,
+retry replacement and immediate/deferred rollback regressions; generic
+typed error body details and the optional legacy 16-way stress are not
+qualified as exact parity. See `../MIGRATION_PLAN.md`, B84, for the
+exact completed test evidence and the boundary of the admission-only
+inventory status. Final expanded private actual
+`wc_job_wibpm-sBgFq7V8X8` exited 0 with empty stderr: 53 historical
+HTTP/full-ledger pairs, 13 native proof pairs and the remaining native
+legacy-regression groups, including same-AID one-winner race and
+immediate/deferred rollback followed by retry. Historical and native
+3-Rust/3-C each had five exact successes plus one C-only busy 503 and
+idempotent retry; both 4-Rust/2-C groups had all six exact. Deterministic
+capacity overload and archive-lock checks passed, private trace/cleanup
+and exact source/artifact/helper fences verified. The typed-body detail
+hold and untested optional 16-way stress remain as above; no Worker or
+external operation was qualified.
+
+## Historical pre-B84 result (partial at the time)
 
 Source comparison before implementation: Rust `bili_p2.rs` AppendRequest,
 trim_title, receipt_aid, verify_dubbing, enqueue, get, process/resolve;
@@ -28,13 +71,9 @@ and owner-side verification. The raw encoded slash/dot ingress hazard and
 general HTTP framing gaps still block production cutover. No change to
 production or worker. Do not infer contract_verified from this result.
 
-Run the actual paired private synthetic PG18 fixture:
-```sh
-unshare -n -- sh -c 'ip link set lo up; VIDEOROLL_RUST_TEST_BINARY=/path/to/rust-videoroll-v2 python3 backend/c/tests/bilibili_p2_admission_differential.py --fixture-netns'
-```
-
-PG is on a bind-mounted private Unix socket with Docker --network none.
-Actual Rust API is straced to assert one executable and no external connect.
+The historical runner used a bind-mounted private Unix socket with Docker
+network none and straced its Rust API. Its direct invocation is deliberately
+removed here; follow the modern supervisor and fixture above.
 Synthetic v2 storage records require no media file for this native branch;
 no worker is run. A pre-edit 31-case baseline collected actual Rust responses.
 Observed initial 16-way stress (2 C, 14 Rust): 14 total success, 2 Rust
@@ -43,7 +82,7 @@ uses another pool connection during a locked transaction; pool starvation
 is a hypothesis, not a proven cause. Six-way exact and optional larger
 stress qualify separately; do not intentionally reproduce a Rust 500.
 
-Final actual paired qualification (exit 0): C-first and Rust replay,
+Historical actual paired qualification (exit 0, before B84): C-first and Rust replay,
 parallel_echo without SRT, distinct failed retry reference replacement,
 six mixed identical responses, cross-task same-AID 200/409 race,
 immediate and deferred ref-trigger rollback (500, entire fixture unchanged)

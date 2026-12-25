@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <errno.h>
 
@@ -78,24 +80,24 @@ static bool request_fields(yyjson_val *root,char dub[37],yyjson_val **title){
 static bool env_mode(const char *key,bool one){
     const char *v=getenv(key);return v&&(!strcmp(v,"true")||(one&&!strcmp(v,"1")));
 }
-typedef enum{KEY_INVALID,KEY_NATIVE,KEY_HELD} key_scope;
+typedef enum{KEY_INVALID,KEY_NATIVE,KEY_ORIGINAL} key_scope;
 static key_scope scope(const char *key,size_t n,const char *task){
     static const char *const native_dirs[]={"raw","sub","render","dubbing","artifacts","youtube-meta","subtitles"};
     static const char *const legacy_dirs[]={"raw","final","sub","work","log","meta","dub"};
     if(!vr_storage_key_valid(key,n))return KEY_INVALID;
     const bool native=n>=3U&&!memcmp(key,"v2/",3U);
     const char *prefix=native?key+3:key,*slash=strchr(prefix,'/');
-    if(!slash)return native?KEY_HELD:KEY_INVALID;
+    if(!slash)return native?KEY_NATIVE:KEY_INVALID;
     const char *const *dirs=native?native_dirs:legacy_dirs;
     const size_t count=native?sizeof(native_dirs)/sizeof(native_dirs[0]):sizeof(legacy_dirs)/sizeof(legacy_dirs[0]);
     bool known=false;
     for(size_t i=0;i<count;i++)if(strlen(dirs[i])==(size_t)(slash-prefix)&&!memcmp(prefix,dirs[i],(size_t)(slash-prefix))){known=true;break;}
-    if(!known)return native?KEY_HELD:KEY_INVALID;
+    if(!known)return native?KEY_NATIVE:KEY_INVALID;
     const char *owner=slash+1,*tail=strchr(owner,'/');char id[37];
-    if(!uuid(owner,tail?(size_t)(tail-owner):strlen(owner),id))return native?KEY_HELD:KEY_INVALID;
+    if(!uuid(owner,tail?(size_t)(tail-owner):strlen(owner),id))return native?KEY_NATIVE:KEY_INVALID;
     if(strcmp(id,task))return KEY_INVALID;
-    if(!tail)return native?KEY_HELD:KEY_INVALID;
-    return native?KEY_NATIVE:KEY_HELD;
+    if(!tail)return native?KEY_NATIVE:KEY_INVALID;
+    return native?KEY_NATIVE:KEY_ORIGINAL;
 }
 static int dubbing_key(vr_db_transaction *tx,const char *task,const char *dub,bool lock,char out[1025],vr_error *err){
     static const char select[]=
@@ -116,8 +118,65 @@ static int dubbing_key(vr_db_transaction *tx,const char *task,const char *dub,bo
     int status;
     if(!key)status=fail(err,409,"conflict: P2 requires verified same-task YouDub, current original video and current SRT");
     else if(n>1024U||scope(key,n,task)==KEY_INVALID)status=fail(err,409,"conflict: P2 asset does not belong to task");
-    else if(scope(key,n,task)==KEY_HELD)status=fail(err,501,"P2 original-layout or ambiguous native asset proof is not migrated");
     else{memcpy(out,key,n);out[n]=0;status=200;}
+    vr_db_result_free(r);return status;
+}
+/* The legacy original-layout branch is the original verify_original_read
+ * with pin=true. Native keys never read bytes here; their exact DB ownership
+ * and current input/receipt proof was already established by dubbing_key. */
+static bool p2_hash_active(void *opaque,vr_error *error){
+    const atomic_bool *cancel=opaque;
+    if(cancel&&atomic_load(cancel)){vr_error_set(error,VR_ERROR_UNAVAILABLE,"P2 admission interrupted");return false;}
+    return true;
+}
+static int pin_original_video(vr_db_transaction *tx,const vr_config *cfg,const char *task,const char *key,
+                              const atomic_bool *cancel,vr_error *err){
+    if(!strncmp(key,"v2/",3U))return 200;
+    vr_db_result *r=NULL;int fd=-1,status=500;uint64_t initial_size=0,size=0;
+    char sha[65],bytes[32];
+    if(!query(tx,"SELECT a.sha256,a.size_bytes::text FROM assets a JOIN tasks t ON t.id=a.task_id"
+       " WHERE a.task_id=$1::uuid AND a.kind::text='video_dubbed' AND a.storage_key=$2::text"
+       " AND t.runtime_owner='rust' ORDER BY a.created_at DESC,a.id DESC LIMIT 1 FOR UPDATE OF a",
+       2,(const char *const[]){task,key},&r,err))goto done;
+    if(!vr_db_result_rows(r)){status=fail(err,409,"conflict: original asset does not belong to Rust task");goto done;}
+    if(!p2_hash_active((void *)cancel,err)){status=503;goto done;}
+    fd=vr_storage_open_file(cfg->storage_root,key,&initial_size,err);
+    if(fd<0){
+        if(err->code==VR_ERROR_INVALID_ARGUMENT&&!strcmp(err->message,"symbolic link in storage path"))
+            status=fail(err,400,"invalid input: symbolic link in storage path");
+        else if(err->code==VR_ERROR_INTERNAL&&!err->system_errno&&!strcmp(err->message,"storage file is unavailable"))
+            status=fail(err,409,"conflict: original asset is not a regular file");
+        goto done;
+    }
+    if(!vr_storage_fd_sha256_controlled(fd,sha,&size,p2_hash_active,(void *)cancel,err)){
+        if(cancel&&atomic_load(cancel))status=503;
+        goto done;
+    }
+    snprintf(bytes,sizeof(bytes),"%llu",(unsigned long long)size);
+    const char *expected=vr_db_result_value(r,0,0,NULL),*expected_size=vr_db_result_value(r,0,1,NULL);
+    if(!size||size!=initial_size||(expected&&*expected&&strcasecmp(expected,sha))||
+       (expected_size&&strcmp(expected_size,bytes))){
+        status=fail(err,409,"conflict: original asset checksum or size mismatch");goto done;
+    }
+    vr_db_result_free(r);r=NULL;
+    const char *obj[]={key,sha,bytes};
+    if(!query(tx,"SELECT state='live' AND checksum_sha256=$2::text AND size_bytes=$3::bigint"
+       " FROM storage_objects WHERE storage_key=$1::text FOR UPDATE",3,obj,&r,err))goto done;
+    if(vr_db_result_rows(r)&&!col(r,0,"t")){status=fail(err,409,"conflict: original asset registry identity mismatch");goto done;}
+    vr_db_result_free(r);r=NULL;
+    if(!p2_hash_active((void *)cancel,err)){status=503;goto done;}
+    if(!query(tx,"INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
+       " VALUES($1::text,$2::text,$3::bigint,'live',now()+interval '2 days')"
+       " ON CONFLICT(storage_key) DO UPDATE SET retain_until=GREATEST(storage_objects.retain_until,EXCLUDED.retain_until)"
+       " WHERE storage_objects.state='live' AND storage_objects.checksum_sha256=EXCLUDED.checksum_sha256 AND storage_objects.size_bytes=EXCLUDED.size_bytes",
+       3,obj,&r,err))goto done;
+    unsigned long changed=0;if(!vr_db_result_affected_rows(r,&changed))goto done;
+    if(changed!=1){status=fail(err,409,"conflict: original asset registry identity mismatch");goto done;}
+    if(!command(tx,"INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role)"
+       " VALUES($1::text,'task',$2::uuid,'video_dubbed') ON CONFLICT DO NOTHING",2,(const char *const[]){key,task},false,err))goto done;
+    status=200;
+done:
+    if(fd>=0)(void)close(fd);
     vr_db_result_free(r);return status;
 }
 static int saved_title(vr_db_transaction *tx,const vr_config *cfg,const char *task,yyjson_doc **doc,vr_error *err){
@@ -149,7 +208,7 @@ static yyjson_val *object_last(yyjson_val *obj,const char *field){
     yyjson_obj_foreach(obj,i,max,k,v){if(yyjson_equals_str(k,field))last=v;}
     return last;
 }
-static bool p2_title(yyjson_val *title,yyjson_doc *meta,char out[321]){
+static bool p2_title_text(yyjson_val *title,const char *fallback,size_t fallback_length,char out[321]){
     const char *text=NULL;size_t n=0,start=0,trimmed=0;
     if(title){text=yyjson_get_str(title);n=yyjson_get_len(title);
         if(!vr_management_trim_unicode_space(text,n,&start,&trimmed))return false;}
@@ -157,9 +216,7 @@ static bool p2_title(yyjson_val *title,yyjson_doc *meta,char out[321]){
     if(trimmed){text+=start;n=trimmed;}
     else{
         static const char old[]="【熟肉】";static const char dubbing[]="【中配】";
-        yyjson_val *v=meta?object_last(yyjson_doc_get_root(meta),"title"):NULL;
-        if(yyjson_is_str(v)){text=yyjson_get_str(v);n=yyjson_get_len(v);}
-        else{text="已发布视频";n=strlen(text);}
+        text=fallback;n=fallback_length;
         if(!vr_management_trim_unicode_space(text,n,&start,&trimmed))return false;
         text+=start;n=trimmed;
         if(n>=sizeof(old)-1U&&!memcmp(text,old,sizeof(old)-1U)){text+=sizeof(old)-1U;n-=sizeof(old)-1U;}
@@ -171,6 +228,12 @@ static bool p2_title(yyjson_val *title,yyjson_doc *meta,char out[321]){
     while(i<total){UChar32 cp;U8_NEXT((const uint8_t*)out,i,total,cp);
         if(cp<0||u_charType(cp)==U_CONTROL_CHAR||++count>80U)return false;}
     return true;
+}
+static bool p2_title(yyjson_val *title,yyjson_doc *meta,char out[321]){
+    yyjson_val *v=meta?object_last(yyjson_doc_get_root(meta),"title"):NULL;
+    const char *fallback=yyjson_is_str(v)?yyjson_get_str(v):"已发布视频";
+    size_t n=yyjson_is_str(v)?yyjson_get_len(v):strlen(fallback);
+    return p2_title_text(title,fallback,n,out);
 }
 static bool json_i64(yyjson_val *v,int64_t *out){
     if(yyjson_is_uint(v)){uint64_t x=yyjson_get_uint(v);if(x>INT64_MAX)return false;*out=(int64_t)x;return true;}
@@ -192,6 +255,187 @@ static bool reply(char **out,const char *pub,const char *dub,int64_t aid,const c
         pub,(long long)aid,dub,state,(long long)attempt);
     if(n<=0||(size_t)n>=sizeof(buf))return false;
     *out=strdup(buf);return *out!=NULL;
+}
+/* Historical P1 -> P2 admission is database evidence only. It never opens
+ * media or executes the future append operation. Caller owns one transaction. */
+static yyjson_doc *historical_doc(vr_db_result *r,size_t field,bool optional){
+    size_t n=0;const char *s=vr_db_result_value(r,0,field,&n);
+    if(!s)return optional?yyjson_read("null",4,0):NULL;
+    if(n>BODY_LIMIT||!depth_ok(s,n))return NULL;
+    return yyjson_read(s,n,0);
+}
+static const char *historical_identity(yyjson_val *v){
+    return yyjson_is_str(v)&&yyjson_get_len(v)?yyjson_get_str(v):NULL;
+}
+static bool positive_text(const char *s,int64_t *out){
+    if(!s||!*s)return false;
+    if(*s=='+')s++;
+    if(!*s)return false;
+    int64_t v=0;
+    for(;*s;s++){
+        if(*s<'0'||*s>'9')return false;
+        int digit=*s-'0';if(v>(INT64_MAX-digit)/10)return false;
+        v=v*10+digit;
+    }
+    if(v<=0)return false;
+    *out=v;return true;
+}
+static bool historical_positive(yyjson_val *v,int64_t *out){
+    return (json_i64(v,out)&&*out>0)||(yyjson_is_str(v)&&positive_text(yyjson_get_str(v),out));
+}
+static bool same_string(yyjson_val *v,const char *s){
+    return s&&yyjson_is_str(v)&&yyjson_get_len(v)==strlen(s)&&!memcmp(yyjson_get_str(v),s,strlen(s));
+}
+static bool present_value(yyjson_val *v,const char *key){
+    yyjson_val *p=yyjson_obj_get(v,key);return p&&!yyjson_is_null(p);
+}
+static bool historical_uuid(yyjson_val *v,char out[37]){
+    return yyjson_is_str(v)&&uuid(yyjson_get_str(v),yyjson_get_len(v),out);
+}
+static bool historical_hash(const char *s){
+    if(!s||strlen(s)!=64)return false;
+    for(size_t i=0;i<64;i++)if(!strchr("0123456789abcdefABCDEF",s[i]))return false;
+    return true;
+}
+static bool historical_proof(yyjson_val *v,const char *pub,const char *dub,const char *recovery,
+                            int64_t aid,int64_t cid,const char *bvid,const char *key,const char *sha,int64_t size){
+    int64_t n=0;
+    return yyjson_is_obj(v)&&yyjson_obj_size(v)==9U&&
+        same_string(yyjson_obj_get(v,"publish_job_id"),pub)&&same_string(yyjson_obj_get(v,"historical_dubbing_id"),dub)&&
+        same_string(yyjson_obj_get(v,"recovery_id"),recovery)&&json_i64(yyjson_obj_get(v,"aid"),&n)&&n==aid&&
+        json_i64(yyjson_obj_get(v,"p1_cid"),&n)&&n==cid&&same_string(yyjson_obj_get(v,"bvid"),bvid)&&
+        same_string(yyjson_obj_get(v,"video_key"),key)&&same_string(yyjson_obj_get(v,"sha256"),sha)&&
+        json_i64(yyjson_obj_get(v,"size_bytes"),&n)&&n==size;
+}
+static bool historical_reply(char **out,const char *pub,const char *dub,int64_t aid,const char *state,const char *attempt){
+    char buf[256];int n=snprintf(buf,sizeof(buf),
+      "{\"publish_job_id\":\"%s\",\"aid\":%lld,\"dubbing_job_id\":\"%s\",\"state\":\"%s\",\"attempt\":%s}",
+      pub,(long long)aid,dub,state,attempt?attempt:"null");
+    if(n<=0||(size_t)n>=sizeof(buf))return false;
+    *out=strdup(buf);return *out!=NULL;
+}
+static int historical_admit(vr_db_transaction *tx,const char *task,const char *pub,const char *dub,
+                            yyjson_val *request_title,const atomic_bool *cancel,char **response,
+                            bool *commit,vr_error *err){
+    vr_db_result *r=NULL;yyjson_doc *p_response=NULL,*p_meta=NULL,*d_output=NULL,*r_result=NULL,*prior=NULL;
+    char bvid[33],aid_text[32],cid_text[32],size_text[32],render[37],recovery[37],asset[37],op[80],title[321],pref[128];
+    const char *key=NULL,*sha=NULL;char *meta_copy=NULL;int64_t aid=0,cid=0,size=0,found_aid=0;bool yes=false;
+    int status=500;*commit=false;
+    const char *t[]={task},*p[]={pub,task},*d[]={dub,task};
+    if(!query(tx,"SELECT runtime_owner='rust' AND status::text='published' FROM tasks WHERE id=$1::uuid FOR UPDATE",1,t,&r,err))goto done;
+    if(vr_db_result_rows(r)!=1||!col(r,0,"t")){status=fail(err,409,"conflict: historical append requires Rust-owned published task");goto done;}
+    vr_db_result_free(r);r=NULL;
+    if(!query(tx,"SELECT platform::text,state::text,aid::text,bvid,CASE WHEN octet_length(response_json::text)<=2097152 THEN response_json::text WHEN response_json IS NULL THEN NULL ELSE '' END,CASE WHEN octet_length(meta_json::text)<=2097152 THEN meta_json::text ELSE '' END,account_id,bili_account_id,lease_owner,lease_until,"
+        " CASE WHEN lease_until IS NULL THEN true WHEN NOT isfinite(lease_until) THEN false WHEN extract(year FROM lease_until AT TIME ZONE 'UTC')>262142 THEN false ELSE true END"
+        " FROM publish_jobs WHERE id=$1::uuid AND task_id=$2::uuid FOR UPDATE",2,p,&r,err))goto done;
+    if(!vr_db_result_rows(r)){status=fail(err,409,"conflict: historical P1 missing");goto done;}
+    if(!col(r,0,"bilibili")||!col(r,1,"published")||!vr_db_result_is_null(r,0,6)||
+       !vr_db_result_is_null(r,0,7)||!vr_db_result_is_null(r,0,8)){
+        status=fail(err,409,"conflict: historical P1 requires confirmed default-account Bilibili archive without lease");goto done;
+    }
+    /* Invalid SQLx Chrono timestamps are conservatively refused before writes. */
+    if(!col(r,10,"t"))goto done;
+    if(!vr_db_result_is_null(r,0,9)){
+        status=fail(err,409,"conflict: historical P1 requires confirmed default-account Bilibili archive without lease");goto done;
+    }
+    if(!positive_text(vr_db_result_value(r,0,2,NULL),&aid)){status=fail(err,409,"conflict: historical P1 aid missing");goto done;}
+    size_t bn=0;const char *bv=vr_db_result_value(r,0,3,&bn);
+    if(!bv||bn<2||bn>32||memcmp(bv,"BV",2)){status=fail(err,409,"conflict: historical P1 bvid missing");goto done;}
+    memcpy(bvid,bv,bn);bvid[bn]=0;snprintf(aid_text,sizeof(aid_text),"%lld",(long long)aid);
+    p_response=historical_doc(r,4,true);if(!p_response)goto done;
+    /* Rust decodes meta_json only after all recovery proof checks; retain
+     * its original bytes without decoding until that point. */
+    size_t meta_length=0;const char *meta_raw=vr_db_result_value(r,0,5,&meta_length);
+    meta_copy=meta_raw?strndup(meta_raw,meta_length):NULL;
+    if(!meta_copy)goto done;
+    yyjson_val *res=yyjson_doc_get_root(p_response),*result=yyjson_obj_get(res,"result");
+    if(!same_string(yyjson_obj_get(res,"mode"),"web")||yyjson_obj_get(res,"reused_from_job_id")||
+       !historical_positive(yyjson_obj_get(result,"aid"),&found_aid)||found_aid!=aid||
+       !same_string(yyjson_obj_get(result,"bvid"),bvid)){
+        status=fail(err,409,"conflict: historical P1 receipt identity mismatch");goto done;
+    }
+    yyjson_val *parts=yyjson_obj_get(res,"video_parts");
+    if(!yyjson_is_arr(parts)||yyjson_arr_size(parts)!=1){status=fail(err,409,"conflict: historical P1 must have exactly one recorded part");goto done;}
+    if(!historical_positive(yyjson_obj_get(yyjson_obj_get(yyjson_arr_get(parts,0),"upload"),"biz_id"),&cid)){
+        status=fail(err,409,"conflict: historical P1 CID missing");goto done;
+    }
+    yyjson_val *old=yyjson_obj_get(res,"auto_dub_p2");
+    if(old&&(!same_string(yyjson_obj_get(old,"state"),"failed")||present_value(old,"upload")||
+       present_value(old,"cid")||present_value(old,"upload_debug")||yyjson_is_true(yyjson_obj_get(old,"recovered")))){
+        status=fail(err,409,"conflict: legacy P2 outcome requires manual reconciliation");goto done;
+    }
+    vr_db_result_free(r);r=NULL;
+    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE task_id=$1::uuid AND state NOT IN ('succeeded','failed','canceled','completed','launch_failed'))"
+      " OR EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid AND (state::text IN ('draft','submitted','submitting','unknown') OR lease_owner IS NOT NULL OR lease_until IS NOT NULL))"
+      " OR EXISTS(SELECT 1 FROM publish_jobs WHERE id<>$2::uuid AND platform::text='bilibili' AND aid::text=$3::text)"
+      " OR EXISTS(SELECT 1 FROM outbox_events e WHERE e.aggregate_id=$2::uuid::text AND e.task_name='bilibili_publisher.auto_dub_p2' AND NOT(e.status IN ('dispatched','native_completed') AND EXISTS(SELECT 1 FROM operation_inbox i WHERE i.operation_key=e.operation_key AND i.status='completed')))",
+       3,(const char *const[]){task,pub,aid_text},&yes,err)){goto done;}
+    if(yes){status=fail(err,409,"conflict: historical archive has unsettled delivery or duplicate identity");goto done;}
+    if(!query(tx,"SELECT CASE WHEN octet_length(output_json::text)<=2097152 THEN output_json::text ELSE '' END FROM dubbing_jobs WHERE id=$1::uuid AND task_id=$2::uuid AND status='succeeded' AND lease_owner IS NULL AND lease_until IS NULL FOR UPDATE",2,d,&r,err)){goto done;}
+    if(!vr_db_result_rows(r)){status=fail(err,409,"conflict: historical dubbing not succeeded");goto done;}
+    d_output=historical_doc(r,0,false);if(!d_output){goto done;}
+    yyjson_val *out=yyjson_doc_get_root(d_output);
+    if(!historical_uuid(yyjson_obj_get(out,"render_job_id"),render)){status=fail(err,409,"conflict: historical render identity missing");goto done;}
+    snprintf(pref,sizeof(pref),"v2/dubbing/%s/historical-%s-",task,render);
+    key=historical_identity(yyjson_obj_get(out,"video_key"));
+    if(!key||strncmp(key,pref,strlen(pref))){status=fail(err,409,"conflict: historical recovered P2 key missing");goto done;}
+    if(!same_string(yyjson_obj_get(yyjson_obj_get(out,"youdub"),"stage"),"done")){status=fail(err,409,"conflict: historical dubbing stage incomplete");goto done;}
+    vr_db_result_free(r);r=NULL;snprintf(op,sizeof(op),"rust-historical-p2-render:%s",render);
+    if(!query(tx,"SELECT i.id::text,CASE WHEN octet_length(i.result_json::text)<=2097152 THEN i.result_json::text ELSE '' END FROM operation_inbox i JOIN render_jobs r ON r.id=$1::uuid AND r.task_id=$2::uuid AND r.status::text='succeeded' AND r.lease_owner IS NULL AND r.lease_until IS NULL"
+       " WHERE i.operation_key=$3::text AND i.runtime_engine='rust-historical-p2-render' AND i.task_id=$2::uuid AND i.status='completed'"
+       " AND i.request_json->>'dubbing_id'=$4::text AND i.request_json->>'render_id'=$1::uuid::text AND i.result_json->>'historical_dubbing_id'=$4::text AND i.result_json->>'video_key'=$5::text FOR UPDATE OF i,r",
+       5,(const char *const[]){render,task,op,dub,key},&r,err)){goto done;}
+    if(!vr_db_result_rows(r)){status=fail(err,409,"conflict: exact historical recovery proof missing");goto done;}
+    const char *rid=vr_db_result_value(r,0,0,NULL);if(!rid||strlen(rid)!=36){goto done;}memcpy(recovery,rid,37);
+    r_result=historical_doc(r,1,false);if(!r_result){goto done;}
+    yyjson_val *proof=yyjson_doc_get_root(r_result);
+    if(!historical_uuid(yyjson_obj_get(proof,"asset_id"),asset)){status=fail(err,409,"conflict: recovery asset missing");goto done;}
+    sha=historical_identity(yyjson_obj_get(proof,"sha256"));
+    if(!historical_hash(sha)){status=fail(err,409,"conflict: recovery checksum missing");goto done;}
+    if(!historical_positive(yyjson_obj_get(proof,"size_bytes"),&size)){status=fail(err,409,"conflict: recovery size missing");goto done;}
+    snprintf(size_text,sizeof(size_text),"%lld",(long long)size);
+    vr_db_result_free(r);r=NULL;
+    if(!query(tx,"SELECT o.storage_key FROM storage_objects o JOIN assets a ON a.storage_key=o.storage_key WHERE a.id=$1::uuid AND a.task_id=$2::uuid AND a.kind::text='video_dubbed' AND o.storage_key=$3::text AND a.sha256=$4::text AND a.size_bytes=$5::bigint AND o.checksum_sha256=$4::text AND o.size_bytes=$5::bigint AND o.state='live' AND EXISTS(SELECT 1 FROM storage_object_refs ref WHERE ref.storage_key=o.storage_key AND ref.owner_type='task' AND ref.owner_id=$2::uuid AND ref.role='video_dubbed') FOR UPDATE OF o",
+       5,(const char *const[]){asset,task,key,sha,size_text},&r,err)){goto done;}
+    if(!vr_db_result_rows(r)){status=fail(err,409,"conflict: historical P2 asset ledger mismatch");goto done;}
+    vr_db_result_free(r);r=NULL;
+    if(depth_ok(meta_copy,meta_length))p_meta=yyjson_read(meta_copy,meta_length,0);
+    if(!p_meta)goto done;
+    if(!command(tx,"SELECT pg_advisory_xact_lock($1::bigint)",1,(const char *const[]){aid_text},false,err))goto done;
+    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE aid=$1::bigint AND publish_job_id<>$2::uuid)",2,(const char *const[]){aid_text,pub},&yes,err))goto done;
+    if(yes){status=fail(err,409,"conflict: another P2 intent owns the archive");goto done;}
+    yyjson_val *m=yyjson_doc_get_root(p_meta);
+    const char *p1=historical_identity(yyjson_obj_get(yyjson_obj_get(m,"meta"),"title"));
+    if(!p1)p1=historical_identity(yyjson_obj_get(m,"title"));
+    if(!p1)p1="已发布视频";
+    if(!p2_title_text(request_title,p1,strlen(p1),title)){status=fail(err,400,"invalid input: P2 title must contain 1–80 printable characters");goto done;}
+    if(!query(tx,"SELECT runtime_engine,task_id::text,CASE WHEN octet_length(request_json::text)<=2097152 THEN request_json::text ELSE '' END,p2_state,p2_title,p2_attempt::text FROM operation_inbox WHERE id=$1::uuid FOR UPDATE",1,(const char *const[]){pub},&r,err))goto done;
+    if(vr_db_result_rows(r)){
+        if(!col(r,0,"rust-historical-p2-append")||!col(r,1,task)){
+            status=fail(err,409,"conflict: historical P2 intent identity collision");goto done;
+        }
+        prior=historical_doc(r,2,false);if(!prior)goto done;
+        if(!historical_proof(yyjson_doc_get_root(prior),pub,dub,recovery,aid,cid,bvid,key,sha,size)||!col(r,4,title)){
+            status=fail(err,409,"conflict: historical P2 intent identity collision");goto done;
+        }
+        const char *state=col(r,3,"queued")?"queued":col(r,3,"uploading")?"uploading":col(r,3,"uploaded")?"uploaded":col(r,3,"submitting")?"submitting":NULL;
+        if(state){status=historical_reply(response,pub,dub,aid,state,vr_db_result_value(r,0,5,NULL))?200:500;goto done;}
+        status=fail(err,409,"conflict: historical P2 intent already settled; explicit reconciliation required");goto done;
+    }
+    vr_db_result_free(r);r=NULL;
+    if(cancel&&atomic_load(cancel)){status=fail(err,503,"P2 admission interrupted");goto done;}
+    snprintf(cid_text,sizeof(cid_text),"%lld",(long long)cid);
+    if(!command(tx,"INSERT INTO operation_inbox(id,operation_key,runtime_engine,task_id,status,request_json,completed_at,p2_dubbing_job_id,p2_aid,p2_output_video_key,p2_title,p2_state,p2_attempt,p2_created_at)"
+       " VALUES($1::uuid,'rust-historical-p2-append:'||$1::uuid::text,'rust-historical-p2-append',$2::uuid,'completed',"
+       " jsonb_build_object('publish_job_id',$1::uuid,'historical_dubbing_id',$3::uuid,'recovery_id',$4::uuid,'aid',$5::bigint,'p1_cid',$6::bigint,'bvid',$7::text,'video_key',$8::text,'sha256',$9::text,'size_bytes',$10::bigint),"
+       " now(),$4::uuid,$5::bigint,$8::text,$11::text,'queued',1,now())",
+       11,(const char *const[]){pub,task,dub,recovery,aid_text,cid_text,bvid,key,sha,size_text,title},true,err))goto done;
+    if(!command(tx,"INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role) VALUES($1::text,'native_bilibili_p2',$2::uuid,'p2_video') ON CONFLICT DO NOTHING",2,(const char *const[]){key,pub},false,err))goto done;
+    if(cancel&&atomic_load(cancel)){status=fail(err,503,"P2 admission interrupted");goto done;}
+    if(!reply(response,pub,dub,aid,"queued",1))goto done;
+    *commit=true;status=200;
+done:
+    free(meta_copy);vr_db_result_free(r);yyjson_doc_free(p_response);yyjson_doc_free(p_meta);yyjson_doc_free(d_output);yyjson_doc_free(r_result);yyjson_doc_free(prior);return status;
 }
 int vr_bili_p2_admit(vr_db_pool *db,const vr_config *cfg,const char *task,const char *pub,
     const char *raw,size_t length,const atomic_bool *cancel,char **response,bool *plain_error,vr_error *err){
@@ -217,8 +461,14 @@ int vr_bili_p2_admit(vr_db_pool *db,const vr_config *cfg,const char *task,const 
     if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE id=$1::uuid AND task_id=$2::uuid) AND NOT EXISTS(SELECT 1 FROM vr2_jobs WHERE id=$1::uuid AND task_id=$2::uuid AND stage='publish')",2,p,&found,err))goto done;
     if(found){
         bool enabled=env_mode("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY",false)&&env_mode("VIDEOROLL_V2_RENDER_MANAGEMENT_NATIVE",true)&&!env_mode("VIDEOROLL_V2_ALLOW_V1_RENDER_CONTROL",true);
-        status=enabled?fail(err,501,"historical P2 append admission is not migrated"):
-            fail(err,409,"conflict: historical append requires native-only mode after legacy drain");goto done;
+        if(!enabled){status=fail(err,409,"conflict: historical append requires native-only mode after legacy drain");goto done;}
+        bool commit=false;
+        status=historical_admit(tx,task,pub,dub,title_value,cancel,response,&commit,err);
+        if(status==200&&commit){
+            if(!vr_db_transaction_commit(tx,err)){tx=NULL;status=500;goto done;}
+            tx=NULL;
+        }
+        goto done;
     }
     status=dubbing_key(tx,task,dub,false,key,err);if(status!=200)goto done;status=500;
     if(!query(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",1,t,&r,err))goto done;
@@ -228,6 +478,7 @@ int vr_bili_p2_admit(vr_db_pool *db,const vr_config *cfg,const char *task,const 
      * until ref insert/commit; stale or deleting media cannot be admitted. */
     status=dubbing_key(tx,task,dub,true,checked,err);if(status!=200)goto done;status=500;
     if(strcmp(key,checked)){status=fail(err,409,"conflict: P2 requires verified same-task YouDub, current original video and current SRT");goto done;}
+    status=pin_original_video(tx,cfg,task,key,cancel,err);if(status!=200)goto done;status=500;
     if(!query(tx,"SELECT CASE WHEN octet_length(j.result::text)<=2097152 THEN j.result::text ELSE NULL END,j.state,"
         "COALESCE(octet_length(j.result::text)>2097152,false) FROM vr2_jobs j JOIN tasks m ON m.id=j.task_id AND m.runtime_owner='rust'"
         " WHERE j.id=$1::uuid AND j.task_id=$2::uuid AND j.stage='publish' FOR UPDATE OF j",2,p,&r,err))goto done;
