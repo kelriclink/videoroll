@@ -78,13 +78,22 @@ static int reap_group(pid_t child){
 static bool set_pipe_nonblocking(int fd){
     int flags=fcntl(fd,F_GETFL);return flags>=0&&fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0;
 }
-static vr_resource_probe_result probe_run(const char *dir,const char *ns,
+/* Fixed trusted executable directory for the actual read-only host adapter.
+ * The unprivileged service cannot alter any component; no PATH search or
+ * caller-selected executable. Root package changes are outside this trust boundary. */
+static bool trusted_bin(void){
+    const char *names[]={"/","/usr","/usr/bin"};
+    for(size_t i=0;i<3U;++i){struct stat st;if(lstat(names[i],&st)||!S_ISDIR(st.st_mode)||st.st_uid!=0||(st.st_mode&0022U))return false;}
+    return true;
+}
+static vr_resource_probe_result probe_run(bool live,const char *dir,const char *ns,
     vr_resource_probe_kind kind,const char *path,const atomic_bool *cancelled,char **output,size_t *length,
     vr_resource_probe_stream_consumer consume,void *consumer_arg){
     if(!output||!length)return VR_PROBE_UNAVAILABLE;
     *output=NULL;*length=0;
     if(stopped(cancelled))return VR_PROBE_CANCELLED;
-    if(!test_fixture(dir,ns))return VR_PROBE_UNAVAILABLE;
+    if(live){if(!trusted_bin())return VR_PROBE_UNAVAILABLE;dir="/usr/bin";}
+    else if(!test_fixture(dir,ns))return VR_PROBE_UNAVAILABLE;
     struct sigaction current;
     if(sigaction(SIGCHLD,NULL,&current)||current.sa_handler!=SIG_DFL||
        (current.sa_flags&SA_NOCLDWAIT))return VR_PROBE_UNAVAILABLE;
@@ -113,7 +122,8 @@ static vr_resource_probe_result probe_run(const char *dir,const char *ns,
     char *program=NULL;
     if(asprintf(&program,"%s/%s",dir,name)<0)return VR_PROBE_UNAVAILABLE;
     struct stat st;
-    if(lstat(program,&st)||!S_ISREG(st.st_mode)||(st.st_mode&0111)==0){free(program);return VR_PROBE_UNAVAILABLE;}
+    if(lstat(program,&st)||!S_ISREG(st.st_mode)||(st.st_mode&0111)==0||
+       (live&&(st.st_uid!=0||(st.st_mode&06022U)))){free(program);return VR_PROBE_UNAVAILABLE;}
     int pipefd[2];
     if(pipe2(pipefd,O_CLOEXEC)){free(program);return VR_PROBE_UNAVAILABLE;}
     /* dup actions assume standard descriptors exist; prevent collision. */
@@ -196,12 +206,21 @@ done:
 
 vr_resource_probe_result vr_resource_probe_test_run(const char *dir,const char *ns,
     vr_resource_probe_kind kind,const char *path,const atomic_bool *cancelled,char **output,size_t *length){
-    return probe_run(dir,ns,kind,path,cancelled,output,length,NULL,NULL);
+    return probe_run(false,dir,ns,kind,path,cancelled,output,length,NULL,NULL);
 }
 vr_resource_probe_result vr_resource_probe_test_pmu_stream(const char *dir,const char *ns,
     const char *device,const atomic_bool *cancelled,vr_resource_probe_stream_consumer consume,void *arg){
     char *raw=NULL;size_t length=0;
-    return probe_run(dir,ns,VR_PROBE_INTEL_PMU,device,cancelled,&raw,&length,consume,arg);
+    return probe_run(false,dir,ns,VR_PROBE_INTEL_PMU,device,cancelled,&raw,&length,consume,arg);
+}
+vr_resource_probe_result vr_resource_probe_live_run(vr_resource_probe_kind kind,const char *path,
+    const atomic_bool *cancelled,char **output,size_t *length){
+    return probe_run(true,NULL,NULL,kind,path,cancelled,output,length,NULL,NULL);
+}
+vr_resource_probe_result vr_resource_probe_live_pmu_stream(const char *device,const atomic_bool *cancelled,
+    vr_resource_probe_stream_consumer consume,void *arg){
+    char *raw=NULL;size_t length=0;
+    return probe_run(true,NULL,NULL,VR_PROBE_INTEL_PMU,device,cancelled,&raw,&length,consume,arg);
 }
 
 

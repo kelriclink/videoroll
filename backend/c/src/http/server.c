@@ -69,6 +69,7 @@
 #include "videoroll/youtube_sources.h"
 #include "videoroll/remote_auto_youtube.h"
 #include "videoroll/workdir_maintenance.h"
+#include "videoroll/system_resource_runtime.h"
 #include "videoroll/social_accounts.h"
 #include "videoroll/sau_native_read.h"
 #include "videoroll/dubbing_status.h"
@@ -111,7 +112,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_RESOURCES} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -173,6 +174,8 @@ typedef struct {
     vr_http_queue_state *queue_state;
     atomic_uint dubbing_status_inflight;
     atomic_uint discovery_inflight;
+    atomic_uint resource_inflight;
+    vr_resource_runtime *resources;
 } vr_http_context;
 
 struct vr_http_workdir_job {
@@ -228,7 +231,7 @@ static void *workdir_job_run(void *argument) {
     vr_http_context *context = job->context;
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
         : job->dubbing_status ? &context->dubbing_status_inflight
-        : job->discovery ? &context->discovery_inflight : &context->workdir_inflight;
+        : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight : &context->workdir_inflight;
     if(job->kind==VR_FS_MODEL_DOWNLOAD_TEST){
         job->status=(unsigned int)vr_subtitle_model_download_preflight(job->request_body,job->request_length,
             &job->cancelled,&job->body,&job->plain_error);
@@ -306,6 +309,9 @@ static void *workdir_job_run(void *argument) {
                 vr_json_document_free(doc);
             }
         }
+    } else if (job->kind == VR_FS_SYSTEM_RESOURCES) {
+        job->status=(unsigned int)vr_resource_runtime_read(context->resources,context->database,&job->cancelled,&job->body);
+        if(!job->body)job->body=strdup(job->status==503U?"{\"detail\":\"resource sampling unavailable\"}":"{\"detail\":\"internal server error\"}");
     } else if (job->kind == VR_FS_BILI_JOB_READ) {
         job->status=vr_bilibili_job_read(context->database,job->job_id,&job->cancelled,&job->body);
     } else if (job->kind == VR_FS_BILI_ACCOUNTS_READ) {
@@ -4840,14 +4846,15 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           const char *task_id,const char *job_id) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
-        : discovery ? &context->discovery_inflight : &context->workdir_inflight;
+        : discovery ? &context->discovery_inflight : kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight : &context->workdir_inflight;
     const unsigned int limit = social_accounts ? VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT
-        : dubbing_status ? 2U : discovery ? 1U : VR_WORKDIR_INFLIGHT_LIMIT;
+        : dubbing_status ? 2U : discovery ? 1U : kind==VR_FS_SYSTEM_RESOURCES ? 4U : VR_WORKDIR_INFLIGHT_LIMIT;
     if (atomic_fetch_add(counter, 1U) >= limit) {
         atomic_fetch_sub(counter, 1U);
         const char *body=social_accounts ? "{\"detail\":\"social account service busy\"}"
             : dubbing_status ? "{\"detail\":\"dubbing status service busy\"}"
             : discovery ? "{\"detail\":\"bilibili discovery busy\"}"
+            : kind==VR_FS_SYSTEM_RESOURCES ? "{\"detail\":\"resource sampling busy\"}"
                         : "{\"detail\":\"workdir scanner busy\"}";
         return native_sau_list?sau_native_reply(wsi,session,503U,body,"application/json"):
             queue_response(wsi,session,503U,body);
@@ -4933,7 +4940,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
-    lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, discovery ? 70 : 40);
+    lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, discovery ? 70 : kind==VR_FS_SYSTEM_RESOURCES ? 12 : 40);
     lws_set_timer_usecs(wsi, VR_WORKDIR_POLL_USECS);
     return 0;
 }
@@ -6000,6 +6007,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if(!strcmp(route->service,"orchestrator_api")&&!strcmp(route->handler,"system_resources")&&!strcmp(session->method,"GET"))
+        return start_workdir_job(wsi,session,context,VR_FS_SYSTEM_RESOURCES);
     /* Original browser gateway accepts only enumerated GET paths. This
      * wildcard is not a proxy; only dispatch its concrete read extension
      * here, leaving the remaining concrete routes alone.
@@ -7049,6 +7058,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     http_context.config = config;
     http_context.database = database;
     http_context.service_role = service_role;
+    http_context.resources = NULL;
     atomic_init(&http_context.workdir_inflight, 0U);
     atomic_init(&http_context.dictionary_import_busy,false);
     atomic_init(&http_context.knowledge_import_busy,false);
@@ -7059,6 +7069,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     http_context.queue_state=&queue_state;
     atomic_init(&http_context.dubbing_status_inflight, 0U);
     atomic_init(&http_context.discovery_inflight, 0U);
+    atomic_init(&http_context.resource_inflight, 0U);
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -7154,6 +7165,8 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         }
     }
 
+    if(!strcmp(service_role,"orchestrator_api"))
+        http_context.resources=vr_resource_runtime_create(config->storage_root);
     while (!vr_stop_requested) {
         service_result = lws_service(context, 250);
         if (service_result < 0) {
@@ -7179,10 +7192,12 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
            atomic_load(&http_context.social_accounts_inflight) != 0U ||
            atomic_load(&queue_state.inflight) != 0U ||
            atomic_load(&http_context.dubbing_status_inflight) != 0U ||
-           atomic_load(&http_context.discovery_inflight) != 0U) {
+           atomic_load(&http_context.discovery_inflight) != 0U ||
+           atomic_load(&http_context.resource_inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }
+    vr_resource_runtime_destroy(http_context.resources);
     (void)pthread_mutex_destroy(&queue_state.db_lane);
     vr_bilibili_discovery_cleanup();
     return service_result < 0 ? -1 : 0;

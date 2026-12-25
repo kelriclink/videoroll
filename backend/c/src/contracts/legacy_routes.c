@@ -94,7 +94,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "GET", "/subtitle/{service_path:path}", "proxy_subtitle_browser_operation", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "POST", "/subtitle/{service_path:path}", "proxy_subtitle_browser_operation", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "PUT", "/subtitle/{service_path:path}", "proxy_subtitle_browser_operation", NULL, "partial", "inventory_only", false},
-    {"orchestrator_api", "GET", "/system/resources", "system_resources", "SystemResourcesRead", "not_started", "inventory_only", false},
+    {"orchestrator_api", "GET", "/system/resources", "system_resources", "SystemResourcesRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks", "list_tasks", "list[TaskRead]", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks", "create_task", "TaskRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/actions/resume_failed_recent", "resume_recent_failed_tasks", "RecentFailedResumeResponse", "implemented", "inventory_only", false},

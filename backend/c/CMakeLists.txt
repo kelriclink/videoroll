@@ -85,6 +85,19 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/ai_usage.c
         src/services/management.c
         src/services/workdir_maintenance.c
+        src/services/system_resource_runtime.c
+        src/services/system_resource_cache.c
+        src/services/system_resource_envelope.c
+        src/services/system_resource_gpu_projection.c
+        src/services/system_resource_probe.c
+        src/services/system_resource_kernel_fd.c
+        src/services/system_resource_local.c
+        src/services/system_resource_local_collect.c
+        src/services/system_resource_local_collect_kernel.c
+        src/services/system_resource_local_sampler.c
+        src/services/system_resource_parallelism.c
+        src/services/system_resource_readiness.c
+        src/services/system_resource_settings.c
         src/services/workdir_cleanup_lock.c
         src/services/terminal_pending.c
         src/services/terminal_native.c
@@ -1092,6 +1105,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     )
     target_compile_definitions(videoroll-c PRIVATE VR_HAVE_BACKEND_LIBRARIES)
     target_link_libraries(videoroll-c PRIVATE vr_http)
+    # Same HTTP/auth/DB dispatch, private fixture providers replace only the
+    # live runtime object at link time. Not built or installed by default.
+    add_executable(vr_system_resource_http_fixture EXCLUDE_FROM_ALL src/main.c src/services/system_resource_runtime.c)
+    target_compile_definitions(vr_system_resource_http_fixture PRIVATE VR_HAVE_BACKEND_LIBRARIES VR_RESOURCE_RUNTIME_FIXTURE VR_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(vr_system_resource_http_fixture PRIVATE vr_http vr_contracts vr_app vr_json vr_external_deps)
 endif()
 target_compile_options(videoroll-c PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>

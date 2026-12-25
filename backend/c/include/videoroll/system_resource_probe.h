@@ -23,6 +23,12 @@ typedef vr_resource_probe_stream_step (*vr_resource_probe_stream_consumer)(void 
 vr_resource_probe_result vr_resource_probe_test_pmu_stream(const char *fixture_bin,
     const char *mount_namespace,const char *device,const atomic_bool *cancelled,
     vr_resource_probe_stream_consumer consume,void *arg);
+/* Fixed /usr/bin read-only live adapters. Off-loop only; no caller-selected
+ * program, shell, PATH search, or credential environment. */
+vr_resource_probe_result vr_resource_probe_live_run(vr_resource_probe_kind,const char *path,
+    const atomic_bool *cancelled,char **output,size_t *length);
+vr_resource_probe_result vr_resource_probe_live_pmu_stream(const char *device,const atomic_bool *cancelled,
+    vr_resource_probe_stream_consumer consume,void *arg);
 /* Synthetic-only role projection: no cmdline read/log/return, >64KiB
  * falls back to generic rather than guessing from an incomplete sample. */
 const char *vr_resource_probe_role(const unsigned char *bytes,size_t length);

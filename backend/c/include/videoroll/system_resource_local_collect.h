@@ -36,5 +36,9 @@ vr_resource_local_collect_result vr_resource_local_collect(int proc_fd,int cgrou
 vr_resource_local_collect_result vr_resource_local_collect_kernel(const vr_resource_kernel_fd *proc,
     const vr_resource_kernel_fd *cgroup2,uint64_t available_parallelism,int64_t deadline_ms,
     const atomic_bool *cancelled,vr_resource_local_snapshot *out);
+/* Qualified fixed v1 fallback controllers, identical original v2 precedence. */
+vr_resource_local_collect_result vr_resource_local_collect_kernel_v1(const vr_resource_kernel_fd *proc,
+    const vr_resource_kernel_fd *cgroup2,const vr_resource_kernel_fd *cpu,const vr_resource_kernel_fd *memory,
+    uint64_t available_parallelism,int64_t deadline_ms,const atomic_bool *cancelled,vr_resource_local_snapshot *out);
 void vr_resource_local_snapshot_clear(vr_resource_local_snapshot *);
 #endif

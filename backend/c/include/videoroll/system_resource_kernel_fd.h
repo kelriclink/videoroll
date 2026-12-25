@@ -26,6 +26,9 @@ vr_resource_kernel_fd *vr_resource_kernel_root_open(vr_resource_kernel_root);
  * controller mapping is qualified. */
 bool vr_resource_kernel_is_proc_root(const vr_resource_kernel_fd *);
 bool vr_resource_kernel_is_cgroup2_root(const vr_resource_kernel_fd *);
+/* Verify the pinned v1 mount's exact ID, fixed mount path and controller
+ * superoption from this process's trusted proc mountinfo. */
+bool vr_resource_kernel_is_cgroup1_root(const vr_resource_kernel_fd *,const vr_resource_kernel_fd *,vr_resource_kernel_root);
 /* Numeric current process directory on the verified proc root mount.
  * /proc/self is readlink-checked only, never followed to acquire a FD.
  */

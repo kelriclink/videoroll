@@ -24,4 +24,5 @@ vr_resource_pmu_result vr_resource_pmu_feed(vr_resource_pmu_prefix *state,
 /* Fixture-only actual bounded process/stream adapter. No host GPU command. */
 vr_resource_probe_result vr_resource_pmu_test_sample(const char *fixture_bin,
     const char *mount_namespace,const char *device,const atomic_bool *cancelled,char **body);
+vr_resource_probe_result vr_resource_pmu_live_sample(const char *device,const atomic_bool *cancelled,char **body);
 #endif

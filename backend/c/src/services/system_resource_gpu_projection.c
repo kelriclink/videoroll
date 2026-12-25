@@ -255,3 +255,10 @@ vr_resource_probe_result vr_resource_pmu_test_sample(const char *bin,const char 
     if(result==VR_PROBE_OK)*body=ctx.body;else free(ctx.body);
     return result;
 }
+vr_resource_probe_result vr_resource_pmu_live_sample(const char *device,const atomic_bool *cancelled,char **body){
+    if(!body)return VR_PROBE_UNAVAILABLE;
+    *body=NULL;pmu_context ctx={0};
+    vr_resource_probe_result result=vr_resource_probe_live_pmu_stream(device,cancelled,consume_pmu,&ctx);
+    if(result==VR_PROBE_OK)*body=ctx.body;else free(ctx.body);
+    return result;
+}

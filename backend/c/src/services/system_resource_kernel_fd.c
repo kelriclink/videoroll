@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "videoroll/system_resource_kernel_fd.h"
 #include <fcntl.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <linux/magic.h>
 #include <linux/openat2.h>
 #include <stdint.h>
@@ -134,6 +136,35 @@ bool vr_resource_kernel_is_proc_root(const vr_resource_kernel_fd *proc){
 bool vr_resource_kernel_is_cgroup2_root(const vr_resource_kernel_fd *cg){
     return cg&&cg->root_handle&&cg->origin==VR_RESOURCE_CGROUP_ROOT&&
         still_pinned(cg,VR_RESOURCE_KERNEL_DIRECTORY)&&cg->magic==(long)CGROUP2_SUPER_MAGIC;
+}
+static bool controller(const char *options,const char *name){
+    size_t n=strlen(name);
+    while(options&&*options){const char *end=strchr(options,',');size_t len=end?(size_t)(end-options):strlen(options);
+        if(len==n&&!memcmp(options,name,n))return true;if(!end)break;options=end+1;}
+    return false;
+}
+bool vr_resource_kernel_is_cgroup1_root(const vr_resource_kernel_fd *cg,const vr_resource_kernel_fd *proc,vr_resource_kernel_root which){
+    const char *path=NULL,*name=NULL;
+    switch(which){case VR_RESOURCE_CGROUP_V1_CPU:path="/sys/fs/cgroup/cpu";name="cpu";break;
+    case VR_RESOURCE_CGROUP_V1_CPUACCT:path="/sys/fs/cgroup/cpu,cpuacct";name="cpu";break;
+    case VR_RESOURCE_CGROUP_V1_MEMORY:path="/sys/fs/cgroup/memory";name="memory";break;default:return false;}
+    if(!cg||!cg->root_handle||cg->origin!=which||!still_pinned(cg,VR_RESOURCE_KERNEL_DIRECTORY)||cg->magic!=(long)CGROUP_SUPER_MAGIC)return false;
+    vr_resource_kernel_fd *self=vr_resource_kernel_proc_process(proc);
+    vr_resource_kernel_fd *file=vr_resource_kernel_child(self,"mountinfo",VR_RESOURCE_KERNEL_REGULAR);
+    vr_resource_kernel_close(self);if(!file)return false;
+    char *bytes=malloc(1048577U);size_t used=0;bool ok=false;
+    if(bytes){while(used<=1048576U){ssize_t n=read(file->fd,bytes+used,1048577U-used);
+        if(n<0&&errno==EINTR)continue;if(n<0)break;if(!n){ok=true;break;}used+=(size_t)n;}}
+    vr_resource_kernel_close(file);
+    if(!ok||used>1048576U||memchr(bytes,0,used)){free(bytes);return false;}
+    bytes[used]=0;char *save_line=NULL,*line=strtok_r(bytes,"\n",&save_line);ok=false;
+    char id[32];snprintf(id,sizeof(id),"%" PRIu64,cg->mount);
+    while(line){char *sep=strstr(line," - ");if(sep){*sep=0;char *tail=sep+3,*s=NULL,*mntid=strtok_r(line," ",&s),*mountpath=NULL;
+        for(unsigned i=0;i<4U;++i)mountpath=strtok_r(NULL," ",&s);
+        char *fs=strtok_r(tail," ",&s);(void)strtok_r(NULL," ",&s);char *opts=strtok_r(NULL," ",&s);
+        if(mntid&&mountpath&&fs&&opts&&!strcmp(mntid,id)&&!strcmp(mountpath,path)&&!strcmp(fs,"cgroup")&&controller(opts,name)){ok=true;break;}}
+        line=strtok_r(NULL,"\n",&save_line);}
+    free(bytes);return ok;
 }
 vr_resource_kernel_fd *vr_resource_kernel_proc_process(const vr_resource_kernel_fd *proc){
     char pid[32];
