@@ -468,6 +468,13 @@ static bool cover_host(const char *url){
 /* Independent registry authority absent; enabling a test macro and
  * supplying callbacks must not grant actual cover side effects. */
 static bool qualified_cover_registry_authority(void){return false;}
+bool vr_bili_wire_cover_ready_draft(void){
+#if defined(VR_ENABLE_QUALIFIED_BILI_COVER_WIRE) && VR_ENABLE_QUALIFIED_BILI_COVER_WIRE == 1
+    return enabled()&&qualified_cover_registry_authority();
+#else
+    return false;
+#endif
+}
 vr_bili_wire_outcome vr_bili_wire_cover_draft(const vr_bili_wire_operator *op,int fd,const struct stat *expected,
     const atomic_bool *cancel,char **cover_url,vr_error *e){
 #if !defined(VR_ENABLE_QUALIFIED_BILI_COVER_WIRE) || VR_ENABLE_QUALIFIED_BILI_COVER_WIRE != 1

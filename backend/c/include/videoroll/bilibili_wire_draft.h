@@ -31,6 +31,9 @@ vr_bili_wire_outcome vr_bili_wire_upload_draft(const vr_bili_wire_operator *,int
     const char *basename,unsigned requested_workers,const atomic_bool *,vr_bili_wire_upload *,vr_error *);
 /* Exact qualified owned cover FD, no pathname. After attempted POST all
  * non-success is uncertain; URL is an actual typed returned cover only. */
+/* Exact independent cover controller readiness, not merely a flag or
+ * supplied wire callback. No network or credential read. */
+bool vr_bili_wire_cover_ready_draft(void);
 vr_bili_wire_outcome vr_bili_wire_cover_draft(const vr_bili_wire_operator *,int fd,const struct stat *expected,
     const atomic_bool *,char **cover_url,vr_error *);
 /* Caller supplies ONLY typed, canonical prepared payload from exact

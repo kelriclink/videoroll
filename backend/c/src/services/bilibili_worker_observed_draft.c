@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/bilibili_worker_observed_draft.h"
+#include "videoroll/bili_subtitle_continuation_draft.h"
 #include "videoroll/bilibili_prepared_meta.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/json.h"
@@ -17,8 +18,8 @@
 struct vr_bili_worker_proof {
     char marker[37],task[37],workflow[37],job[37],lease[37],generation[16];
     char original[37],account[37],cookie_fp[65],binding_hash[65],flow_hash[65],meta_hash[65],started_at[96];
-    unsigned parts,attempts;
-    bool prepared,marked,marker_attempted,observer_attempted;
+    unsigned parts,attempts;int32_t generation_number;
+    bool prepared,marked,marker_attempted,observer_attempted,optional_subtitle_admitted;
 };
 static bool enabled(void){
 #if defined(VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER == 1
@@ -73,7 +74,7 @@ static bool begin(vr_db_pool *db,const char *m,const atomic_bool *c,vr_db_transa
 static bool commit(vr_db_transaction **tx,vr_error *e){bool ok=vr_db_transaction_commit(*tx,e);*tx=NULL;return ok;}
 static vr_bili_worker_view view(const vr_bili_worker_proof *p){
     return(vr_bili_worker_view){p->task,p->workflow,p->job,p->original,*p->account?p->account:NULL,*p->cookie_fp?p->cookie_fp:NULL,
-        p->flow_hash,p->meta_hash,p->parts};
+        p->flow_hash,p->meta_hash,p->parts,p->optional_subtitle_admitted};
 }
 void vr_bili_worker_proof_free(vr_bili_worker_proof *p){if(p){vr_crypto_clear(p,sizeof(*p));free(p);}}
 static bool subtitle_disabled(vr_db_transaction *tx,const char *job,vr_db_result **r,vr_error *e){
@@ -83,6 +84,21 @@ static bool subtitle_disabled(vr_db_transaction *tx,const char *job,vr_db_result
      * savepoint/pin/enqueue continuation is qualified. No false skip. */
     return q(tx,"SELECT COALESCE((SELECT value_json->'subtitle_sync_enabled'='false'::jsonb FROM app_settings WHERE key='bilibili.publish'),false)"
         " OR COALESCE((SELECT value_json->'enabled'='false'::jsonb FROM app_settings WHERE key='bilibili.subtitle_sync.'||$1::text),false)",1,&job,r,e)&&col(*r,0,"t");
+}
+static bool subtitle_registry_ready(const char *marker){
+#if defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1
+    return vr_bili_subtitle_enqueue_ready_draft(marker);
+#else
+    (void)marker;return false;
+#endif
+}
+static bool subtitle_admission(vr_db_transaction *tx,vr_bili_worker_proof *p,bool capture,bool started,vr_db_result **r,vr_error *e){
+    if(capture)p->optional_subtitle_admitted=subtitle_registry_ready(p->marker);
+    /* Once the independent optional operator was admitted and marker is
+     * durable, do not strand a confirmed archive because optional state
+     * or authority changed. Settlement contains its own savepoint. */
+    if(p->optional_subtitle_admitted&&(started||subtitle_registry_ready(p->marker)))return true;
+    return subtitle_disabled(tx,p->job,r,e);
 }
 /* Lock Task -> workflow -> stage job -> original publish job -> Python
  * operation inbox. At capture derive identities and digests only from
@@ -128,16 +144,17 @@ static bool owned(vr_db_transaction *tx,vr_bili_worker_proof *p,bool capture,boo
     if(!q(tx,"SELECT id FROM operation_inbox WHERE operation_key='publish-job:'||$1::uuid::text AND runtime_engine='python'"
        " AND status='processing' AND lease_owner='rust-v2' AND lease_token IS NULL AND completed_at IS NULL"
        " AND isfinite(lease_until) AND lease_until>clock_timestamp() FOR UPDATE",1,(const char *const[]){p->original},r,e)||!row(*r))return false;
-    return subtitle_disabled(tx,p->job,r,e);
+    return subtitle_admission(tx,p,capture,started,r,e);
 }
 bool vr_bili_worker_capture_draft(vr_db_pool *db,const char *m,const vr_bili_worker_item *item,
     const atomic_bool *cancel,vr_bili_worker_proof **out,vr_error *e){
-    if(!out)return false;*out=NULL;
+    if(!out||*out)return hold(e,"Bilibili Worker proof output must be empty");
     if(!enabled()||!isolated(m)||!item||!uuid(item->task)||!uuid(item->workflow)||!uuid(item->job)||!uuid(item->lease_token))
         return hold(e,"Bilibili observed Worker proof not qualified");
     vr_bili_worker_proof *p=calloc(1,sizeof(*p));vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
     if(!p)goto done;
     memcpy(p->marker,m,37);memcpy(p->task,item->task,37);memcpy(p->workflow,item->workflow,37);memcpy(p->job,item->job,37);memcpy(p->lease,item->lease_token,37);
+    p->generation_number=item->generation;
     if(snprintf(p->generation,sizeof(p->generation),"%" PRId32,item->generation)<1)goto done;
     if(!begin(db,m,cancel,&tx,&r,e)||!owned(tx,p,true,false,&r,e)||!active(cancel))goto done;
     p->prepared=true;*out=p;p=NULL;ok=true;
@@ -285,7 +302,7 @@ done:
     yyjson_mut_doc_free(out);yyjson_doc_free(d);vr_json_document_free(m);free(rawmeta);free(canonical);
     if(!ok)confirmed_clear(c);return ok;
 }
-static bool settle_confirmed(vr_db_transaction *tx,const vr_bili_worker_proof *p,const confirmed *c,vr_db_result **r,vr_error *e){
+static bool settle_confirmed(vr_db_transaction *tx,const vr_bili_worker_proof *p,const confirmed *c,const atomic_bool *cancel,vr_db_result **r,vr_error *e){
     char url[96];int n=snprintf(url,sizeof(url),"https://www.bilibili.com/video/%s",c->bvid);
     if(n<1||(size_t)n>=sizeof(url))return false;
     const char *a[]={p->original,p->task,c->has_aid?c->aid:NULL,c->bvid,url,c->receipt,c->meta,p->started_at};
@@ -296,9 +313,31 @@ static bool settle_confirmed(vr_db_transaction *tx,const vr_bili_worker_proof *p
        !changed(tx,"UPDATE operation_inbox SET status='completed',result_json=$2::jsonb,completed_at=now(),lease_owner=NULL,lease_until=NULL,updated_at=now()"
        " WHERE operation_key='publish-job:'||$1::uuid::text AND runtime_engine='python' AND status='processing' AND lease_owner='rust-v2'",
        2,(const char *const[]){p->original,c->receipt},r,e))return false;
-    /* Direct nonbatch, subtitle sync explicitly disabled, no parallel P2.
-     * Same original Scheduler::settle_success and normal Publish->Cleanup.
-     * No actual cleanup/dispatch, only durable next operation. */
+    /* Original scheduler: after mark_confirmed and before task/stage
+     * success/cleanup, optional subtitle enqueue with isolated savepoint.
+     * Keep the outer savepoint to recover B162 HELD as optional failure
+     * (including lost operator authority or inner savepoint error).
+     * If even outer rollback/release fails, do not claim commit. */
+#if defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1
+    if(p->optional_subtitle_admitted){
+        vr_bili_subtitle_enqueue_item item={p->task,p->workflow,p->job,p->lease,p->original,p->generation_number};
+        if(!command(tx,"SAVEPOINT bili_subtitle_bridge_optional",0,NULL,r,e))return false;
+        vr_bili_subtitle_enqueue_result result=vr_bili_subtitle_enqueue_optional_draft(tx,p->marker,&item,cancel,e);
+        if(result==VR_BILI_SUBTITLE_HELD){
+            if(!command(tx,"ROLLBACK TO SAVEPOINT bili_subtitle_bridge_optional",0,NULL,r,e))return false;
+        }else if(result!=VR_BILI_SUBTITLE_SKIPPED&&result!=VR_BILI_SUBTITLE_ENQUEUED&&result!=VR_BILI_SUBTITLE_DEFERRED){
+            return false;
+        }
+        if(!command(tx,"RELEASE SAVEPOINT bili_subtitle_bridge_optional",0,NULL,r,e))return false;
+        /* Optional failure never rolls back the confirmed archive. No
+         * invented subtitle state or cleanup failure. */
+        vr_error_clear(e);
+    }
+#else
+    (void)cancel;
+#endif
+    /* Direct nonbatch, no parallel P2. Same original Scheduler::settle_success
+     * and normal Publish->Cleanup. Durable next operation only. */
     if(!changed(tx,"UPDATE tasks SET status='published'::task_status,error_code=NULL,error_message=NULL,updated_at=now()"
        " WHERE id=$1::uuid AND status<>'canceled'::task_status",1,(const char *const[]){p->task},r,e)||
        !changed(tx,"UPDATE vr2_jobs SET state='succeeded',result=$1::jsonb,last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()"
@@ -369,7 +408,7 @@ bool vr_bili_worker_finish_draft(vr_db_pool *db,const char *m,vr_bili_worker_pro
         if(obs.receipt_json||obs.receipt_length||!bounded_error(obs.safe_error))goto done;
     }else goto done;
     if(!begin(db,m,cancel,&tx,&r,e)||!owned(tx,p,false,true,&r,e)||!active(cancel))goto done;
-    bool settled=obs.outcome==VR_BILI_OBS_CONFIRMED?settle_confirmed(tx,p,&c,&r,e):settle_uncertain(tx,p,obs.safe_error,m,&r,e);
+    bool settled=obs.outcome==VR_BILI_OBS_CONFIRMED?settle_confirmed(tx,p,&c,cancel,&r,e):settle_uncertain(tx,p,obs.safe_error,m,&r,e);
     if(!settled||!active(cancel)||!marker(tx,m,&r,e)||!commit(&tx,e))goto done;
     ok=true;
 done:

@@ -13,7 +13,7 @@ typedef struct vr_bili_worker_proof vr_bili_worker_proof;
 typedef struct {
     const char *task,*workflow,*stage_job,*original_publish_job,*account,*selected_cookie_fingerprint;
     const char *configuration_sha256,*original_metadata_sha256;
-    unsigned parts;
+    unsigned parts;bool optional_subtitle_admitted;
 } vr_bili_worker_view;
 bool vr_bili_worker_capture_draft(vr_db_pool *,const char *marker,const vr_bili_worker_item *,
     const atomic_bool *,vr_bili_worker_proof **,vr_error *);

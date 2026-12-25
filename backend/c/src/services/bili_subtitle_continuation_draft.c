@@ -34,6 +34,7 @@ static bool private_scope(const char *marker){
        if(n<=0||m<=0||n>=(ssize_t)sizeof(x)||m>=(ssize_t)sizeof(y)||(n==m&&!memcmp(x,y,(size_t)n)))return false;}
     return true;
 }
+bool vr_bili_subtitle_enqueue_ready_draft(const char *marker){return private_scope(marker);}
 static bool q(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_db_result **r,vr_error *e){
     vr_db_result_free(*r);*r=NULL;return vr_db_transaction_query(tx,sql,n,p,r,e);
 }

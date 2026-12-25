@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "videoroll/bilibili_worker_wire_bridge.h"
 #include "videoroll/bilibili_wire_draft.h"
+#include "videoroll/bili_subtitle_continuation_draft.h"
 #include "videoroll/bilibili_prepared_meta.h"
 #include "videoroll/publish_review.h"
 #include "videoroll/storage.h"
@@ -30,8 +31,9 @@ typedef struct {
     vr_bili_worker_proof *proof;
     char original[37],account[37],fingerprint[65],configuration[65],metadata[65],binding[65],started[96],generation[16];
     char *meta,*payload,*receipt;size_t receipt_length;
-    media parts[2];unsigned count,worker_count,index;uint64_t before,total;
-    bool upload_gate,submit_gate,marker_confirmed,terminal,confirmed,observer_used;
+    media parts[2],cover;unsigned count,worker_count,index;uint64_t before,total;
+    bool upload_gate,submit_gate,marker_confirmed,terminal,confirmed,observer_used,optional_subtitle_admitted;
+    bool cover_attempted,cover_wire_active,cover_done;
     const char *safe_error;
     int64_t deadline;
 } bridge;
@@ -78,6 +80,12 @@ static bool same_file(media *m){
        a.st_mtim.tv_sec==m->st.st_mtim.tv_sec&&a.st_mtim.tv_nsec==m->st.st_mtim.tv_nsec&&
        a.st_ctim.tv_sec==m->st.st_ctim.tv_sec&&a.st_ctim.tv_nsec==m->st.st_ctim.tv_nsec;
 }
+static bool cover_named_current(bridge *b,vr_error *e){
+    if(!b->cover.key||!task_key(b->item->task,b->cover.key)||!same_file(&b->cover))return false;
+    uint64_t bytes=0;int fd=vr_storage_open_file(b->cfg->storage_root,b->cover.key,&bytes,e);
+    if(fd<0)return false;media name=b->cover;name.fd=fd;
+    bool same=bytes==(uint64_t)b->cover.st.st_size&&same_file(&name);close(fd);return same;
+}
 static bool q(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_db_result **r,vr_error *e){
     vr_db_result_free(*r);*r=NULL;return vr_db_transaction_query(tx,sql,n,p,r,e);
 }
@@ -90,6 +98,20 @@ static bool marker(bridge *b,vr_db_transaction *tx,vr_db_result **r,vr_error *e)
 static bool begin(bridge *b,vr_db_transaction **tx,vr_db_result **r,vr_error *e){
     return alive(b)&&vr_db_transaction_begin(b->db,tx,e)&&q(*tx,"SET LOCAL statement_timeout='3s'",0,NULL,r,e)&&
        q(*tx,"SET LOCAL lock_timeout='2s'",0,NULL,r,e)&&marker(b,*tx,r,e);
+}
+static bool cover_ready(void){
+#if defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1
+    return vr_bili_wire_cover_ready_draft();
+#else
+    return false;
+#endif
+}
+static bool optional_ready(bridge *b){
+#if defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1
+    return b->optional_subtitle_admitted&&(b->marker_confirmed||vr_bili_subtitle_enqueue_ready_draft(b->marker));
+#else
+    (void)b;return false;
+#endif
 }
 static bool current_tx(bridge *b,vr_db_transaction *tx,vr_db_result **r,vr_error *e){
     const char *p[]={b->item->task,b->item->workflow,b->item->job,b->item->lease_token,b->generation,b->original,
@@ -120,7 +142,7 @@ static bool current_tx(bridge *b,vr_db_transaction *tx,vr_db_result **r,vr_error
       " AND NOT COALESCE((SELECT value_json->'bilibili'='false'::jsonb FROM app_settings WHERE key='publish.platforms'),false)"
       " AND NOT COALESCE((SELECT value_json->'ai_activity_enabled'='true'::jsonb FROM app_settings WHERE key='bilibili.publish'),false)",
       10,p,r,e)&&col(*r,0,"t");
-    return ok&&(subtitle_off||(q(tx,"SELECT COALESCE((SELECT value_json->'subtitle_sync_enabled'='false'::jsonb FROM app_settings WHERE key='bilibili.publish'),false)"
+    return ok&&(subtitle_off||optional_ready(b)||(q(tx,"SELECT COALESCE((SELECT value_json->'subtitle_sync_enabled'='false'::jsonb FROM app_settings WHERE key='bilibili.publish'),false)"
       " OR COALESCE((SELECT value_json->'enabled'='false'::jsonb FROM app_settings WHERE key='bilibili.subtitle_sync.'||$1::text),false)",1,&b->item->job,r,e)&&col(*r,0,"t")));
 }
 static bool current(bridge *b,vr_error *e){
@@ -129,6 +151,7 @@ static bool current(bridge *b,vr_error *e){
 }
 static bool guard_hash(void *context,vr_error *e){return alive(context)?true:hold(e,"Bilibili descriptor digest interrupted");}
 static bool asset(bridge *b,media *m,const char *kind,vr_error *e){
+    bool is_cover=!strcmp(kind,"cover_image");
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
     const char *p[]={b->item->task,kind,m->key};
     if(!task_key(b->item->task,m->key)||!begin(b,&tx,&r,e)||!current_tx(b,tx,&r,e)||!q(tx,"SELECT o.checksum_sha256,o.size_bytes::text FROM assets a"
@@ -140,14 +163,14 @@ static bool asset(bridge *b,media *m,const char *kind,vr_error *e){
        " ORDER BY a.created_at DESC,a.id DESC LIMIT 1 FOR UPDATE OF a,o",3,p,&r,e)||!one(r))goto done;
     const char *sha=vr_db_result_value(r,0,0,NULL),*raw=vr_db_result_value(r,0,1,NULL);char *end=NULL;errno=0;
     if(!digest(sha)||!raw||!*raw)goto done;
-    uintmax_t n=strtoumax(raw,&end,10);if(errno||!end||*end||!n||n>MAX_FILE)goto done;
+    uintmax_t n=strtoumax(raw,&end,10);if(errno||!end||*end||!n||n>(is_cover?UINT64_C(8)*1024U*1024U:MAX_FILE))goto done;
     uint64_t opened=0,actual=0;char computed[65];m->fd=vr_storage_open_file(b->cfg->storage_root,m->key,&opened,e);
     if(m->fd<0||opened!=(uint64_t)n||fstat(m->fd,&m->st)!=0||!S_ISREG(m->st.st_mode)||m->st.st_size<=0||
        !vr_storage_fd_sha256_controlled(m->fd,computed,&actual,guard_hash,b,e)||actual!=opened||strcmp(sha,computed)||!same_file(m))goto done;
     memcpy(m->checksum,computed,65);ok=true;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
-    return ok&&b->ops->video_probe(b->ops->context,m->fd,&m->st,b->cancel,e)&&same_file(m)&&alive(b);
+    return ok&&(is_cover||b->ops->video_probe(b->ops->context,m->fd,&m->st,b->cancel,e))&&same_file(m)&&alive(b);
 }
 static bool dual_source(bridge *b,vr_error *e){
     if(b->count==1U)return true;
@@ -165,16 +188,21 @@ static bool snapshot(bridge *b,const vr_bili_worker_view *v,vr_error *e){
        !copy(b->fingerprint,sizeof(b->fingerprint),v->selected_cookie_fingerprint?v->selected_cookie_fingerprint:"")||
        !copy(b->configuration,sizeof(b->configuration),v->configuration_sha256)||!copy(b->metadata,sizeof(b->metadata),v->original_metadata_sha256)||
        !digest(b->configuration)||!digest(b->metadata)||(v->parts!=1U&&v->parts!=2U))return false;
+    b->optional_subtitle_admitted=v->optional_subtitle_admitted;
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;yyjson_doc *d=NULL;char *rawmeta=NULL;bool ok=false;
     if(!begin(b,&tx,&r,e)||!current_tx(b,tx,&r,e)||
        !q(tx,"SELECT configuration->'bilibili_direct_v1' FROM vr2_workflows WHERE id=$1::uuid AND octet_length(configuration::text)<=2097152"
        " AND configuration->'auto_publish_platforms'=jsonb_build_array('bilibili'::text)",1,&b->item->workflow,&r,e)||!one(r))goto done;
     size_t n=0;const char *raw=vr_db_result_value(r,0,0,&n);if(!raw||n>MAX_JSON||!(d=yyjson_read(raw,n,0)))goto done;
     yyjson_val *o=yyjson_doc_get_root(d),*parts=yyjson_obj_get(o,"parts"),*meta=yyjson_obj_get(o,"meta"),*cover=yyjson_obj_get(o,"cover_key");
-    /* Deliberately hold cover upload, AI/predict/activity and Youtube
-     * collection continuations rather than fabricating empty receipts. */
-    if(!eq(yyjson_obj_get(o,"typeid_mode"),"meta")||(cover&&!yyjson_is_null(cover))||
+    /* Optional explicit cover is now a separate qualified wire stage.
+     * AI/predict/activity and Youtube collection remain held. */
+    if(!eq(yyjson_obj_get(o,"typeid_mode"),"meta")||
        !yyjson_is_arr(parts)||yyjson_arr_size(parts)!=v->parts||!yyjson_is_obj(meta))goto done;
+    if(cover&&!yyjson_is_null(cover)){
+        const char *key=str(cover);
+        if(!cover_ready()||!task_key(b->item->task,key)||!(b->cover.key=strdup(key)))goto done;
+    }
     size_t m=0;rawmeta=yyjson_val_write(meta,0,&m);if(!rawmeta||vr_bili_prepared_meta(rawmeta,m,&b->meta,e)!=200)goto done;
     const char *fallback=str(yyjson_obj_get(meta,"title"));if(!fallback)goto done;
     b->count=v->parts;
@@ -256,24 +284,27 @@ static bool credential(bridge *b,bool establish,char *cookie,size_t cn,char *csr
         establish?NULL:b->binding,credential_sink,&x,e)==200;
 }
 static bool same_snapshot(bridge *b,const vr_bili_worker_view *v){
-    return v&&v->parts==b->count&&!strcmp(v->task,b->item->task)&&!strcmp(v->workflow,b->item->workflow)&&
+    return v&&v->parts==b->count&&v->optional_subtitle_admitted==b->optional_subtitle_admitted&&!strcmp(v->task,b->item->task)&&!strcmp(v->workflow,b->item->workflow)&&
        !strcmp(v->stage_job,b->item->job)&&!strcmp(v->original_publish_job,b->original)&&
        !strcmp(v->account?v->account:"",b->account)&&!strcmp(v->selected_cookie_fingerprint?v->selected_cookie_fingerprint:"",b->fingerprint)&&
        !strcmp(v->configuration_sha256,b->configuration)&&!strcmp(v->original_metadata_sha256,b->metadata);
 }
+static bool active_asset_tx(bridge *b,vr_db_transaction *tx,vr_db_result **r,media *m,const char *kind,vr_error *e){
+    char size[32];(void)snprintf(size,sizeof(size),"%" PRIu64,(uint64_t)m->st.st_size);
+    const char *p[]={b->item->task,m->key,kind,m->checksum,size};
+    return task_key(b->item->task,m->key)&&same_file(m)&&q(tx,"SELECT EXISTS(SELECT 1 FROM assets a JOIN storage_objects o ON o.storage_key=a.storage_key"
+       " WHERE a.task_id=$1::uuid AND a.storage_key=$2::text AND a.kind::text=$3::text AND o.state='live'"
+       " AND o.checksum_sha256=$4::text AND o.size_bytes=$5::bigint"
+       " AND (a.sha256 IS NULL OR a.sha256='' OR lower(a.sha256)=o.checksum_sha256)"
+       " AND (a.size_bytes IS NULL OR a.size_bytes=o.size_bytes) AND EXISTS(SELECT 1 FROM storage_object_refs r"
+       " WHERE r.storage_key=o.storage_key AND r.owner_type='task' AND r.owner_id=a.task_id AND r.role=$3::text))",5,p,r,e)&&col(*r,0,"t");
+}
 static bool active_assets(bridge *b,vr_error *e){
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
     if(!begin(b,&tx,&r,e)||!current_tx(b,tx,&r,e))goto done;
-    for(unsigned i=0;i<b->count;i++){
-        media *m=&b->parts[i];char size[32];(void)snprintf(size,sizeof(size),"%" PRIu64,(uint64_t)m->st.st_size);
-        const char *p[]={b->item->task,m->key,i?"video_dubbed":"video_final",m->checksum,size};
-        if(!task_key(b->item->task,m->key)||!same_file(m)||!q(tx,"SELECT EXISTS(SELECT 1 FROM assets a JOIN storage_objects o ON o.storage_key=a.storage_key"
-           " WHERE a.task_id=$1::uuid AND a.storage_key=$2::text AND a.kind::text=$3::text AND o.state='live'"
-           " AND o.checksum_sha256=$4::text AND o.size_bytes=$5::bigint"
-           " AND (a.sha256 IS NULL OR a.sha256='' OR lower(a.sha256)=o.checksum_sha256)"
-           " AND (a.size_bytes IS NULL OR a.size_bytes=o.size_bytes) AND EXISTS(SELECT 1 FROM storage_object_refs r"
-           " WHERE r.storage_key=o.storage_key AND r.owner_type='task' AND r.owner_id=a.task_id AND r.role=$3::text))",5,p,&r,e)||!col(r,0,"t"))goto done;
-    }ok=true;
+    for(unsigned i=0;i<b->count;i++)if(!active_asset_tx(b,tx,&r,&b->parts[i],i?"video_dubbed":"video_final",e))goto done;
+    if(b->cover.key&&(!active_asset_tx(b,tx,&r,&b->cover,"cover_image",e)||!cover_named_current(b,e)))goto done;
+    ok=true;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok&&dual_source(b,e);
 }
@@ -322,6 +353,7 @@ static bool preflight(void *context,const vr_bili_worker_view *v,char binding[65
         if(!asset(b,&b->parts[i],i?"video_dubbed":"video_final",e))return false;
         uint64_t n=(uint64_t)b->parts[i].st.st_size;if(b->total>UINT64_MAX-n)return false;b->total+=n;
     }
+    if(b->cover.key&&(!cover_ready()||!asset(b,&b->cover,"cover_image",e)||!cover_named_current(b,e)))return false;
     /* Existing exact force=false review, no fake provider result. NULL
      * adapter permits only independently qualified disabled/cached approval. */
     if(vr_publish_review_ensure_approved(b->db,b->cfg->storage_root,b->item->task,b->meta,b->cancel,NULL,NULL,e)!=200||
@@ -342,8 +374,15 @@ static bool authorize_wire(void *context,vr_bili_wire_stage stage,const struct s
     const atomic_bool *cancel,vr_error *e){
     bridge *b=context;(void)cancel;
     if(!b->marker_confirmed||!alive(b)||!active_assets(b,e)||!credential(b,false,NULL,0,NULL,0,e))return false;
-    if(stage==VR_BILI_WIRE_CREATE)return b->submit_gate&&b->payload&&doc&&strlen(b->payload)==n&&!memcmp(doc,b->payload,n);
-    if(stage==VR_BILI_WIRE_OWNER||stage==VR_BILI_WIRE_EDIT||!b->upload_gate||b->index>=b->count||!file)return false;
+    if(stage==VR_BILI_WIRE_CREATE)return b->submit_gate&&(!b->cover.key||b->cover_done)&&b->payload&&doc&&strlen(b->payload)==n&&!memcmp(doc,b->payload,n);
+    if(stage==VR_BILI_WIRE_COVER){
+        const struct stat *st=&b->cover.st;
+        return cover_ready()&&b->cover.key&&b->cover_attempted&&b->cover_wire_active&&!b->cover_done&&b->upload_gate&&
+           !b->submit_gate&&b->index==0&&file&&!doc&&!n&&file->st_dev==st->st_dev&&file->st_ino==st->st_ino&&
+           file->st_size==st->st_size&&file->st_mtim.tv_sec==st->st_mtim.tv_sec&&file->st_mtim.tv_nsec==st->st_mtim.tv_nsec&&
+           file->st_ctim.tv_sec==st->st_ctim.tv_sec&&file->st_ctim.tv_nsec==st->st_ctim.tv_nsec&&same_file(&b->cover);
+    }
+    if(stage==VR_BILI_WIRE_OWNER||stage==VR_BILI_WIRE_EDIT||!b->upload_gate||(b->cover.key&&!b->cover_done)||b->index>=b->count||!file)return false;
     const struct stat *st=&b->parts[b->index].st;
     return file->st_dev==st->st_dev&&file->st_ino==st->st_ino&&file->st_size==st->st_size;
 }
@@ -360,7 +399,35 @@ static bool put(yyjson_mut_doc *d,yyjson_mut_val *o,const char *key,yyjson_val *
     yyjson_mut_val *k=yyjson_mut_strcpy(d,key),*v=yyjson_val_mut_copy(d,value);
     return k&&v&&yyjson_mut_obj_put(o,k,v);
 }
+static bool apply_cover(bridge *b,const char *url,vr_error *e){
+    if(!b->cover.key||!b->cover_attempted||b->cover_done||!url||strncmp(url,"https://",8)||strlen(url)>2048U||
+       !same_file(&b->cover)||!active_assets(b,e)||!credential(b,false,NULL,0,NULL,0,e))return false;
+    yyjson_doc *original=yyjson_read(b->meta,strlen(b->meta),0);
+    yyjson_mut_doc *out=yyjson_mut_doc_new(NULL);char *raw=NULL,*next=NULL;bool ok=false;
+    yyjson_mut_val *root=original&&out?yyjson_val_mut_copy(out,yyjson_doc_get_root(original)):NULL;
+    yyjson_mut_val *key=out?yyjson_mut_strcpy(out,"cover"):NULL,*value=out?yyjson_mut_strcpy(out,url):NULL;
+    if(!root||!key||!value||!yyjson_mut_obj_put(root,key,value))goto done;
+    yyjson_mut_doc_set_root(out,root);size_t length=0;raw=yyjson_mut_write(out,0,&length);
+    if(!raw||length>MAX_JSON||vr_bili_prepared_meta(raw,length,&next,e)!=200||!next)goto done;
+    yyjson_doc *validated=yyjson_read(next,strlen(next),0);
+    yyjson_val *before=yyjson_doc_get_root(original),*after=validated?yyjson_doc_get_root(validated):NULL;
+    bool matching=yyjson_is_obj(before)&&yyjson_is_obj(after)&&eq(yyjson_obj_get(after,"cover"),url);
+    size_t i,n;yyjson_val *field,*v;
+    if(matching)yyjson_obj_foreach(before,i,n,field,v){
+        const char *name=str(field);if(!name|| (strcmp(name,"cover")&&!yyjson_equals(v,yyjson_obj_get(after,name)))){matching=false;break;}
+    }
+    if(matching)yyjson_obj_foreach(after,i,n,field,v){
+        const char *name=str(field);if(!name||(strcmp(name,"cover")&&!yyjson_equals(v,yyjson_obj_get(before,name)))){matching=false;break;}
+    }
+    yyjson_doc_free(validated);if(!matching)goto done;
+    free(b->meta);b->meta=next;next=NULL;
+    /* Actual returned verified URL only; later payload+receipt are built
+     * from this final typed metadata, not the pre-upload draft. */
+    b->cover_done=credential(b,false,NULL,0,NULL,0,e);ok=b->cover_done;
+done:free(raw);free(next);yyjson_mut_doc_free(out);yyjson_doc_free(original);return ok;
+}
 static bool payload(bridge *b,vr_error *e){
+    if(b->cover.key&&!b->cover_done)return false;
     yyjson_doc *d=yyjson_read(b->meta,strlen(b->meta),0);yyjson_mut_doc *out=yyjson_mut_doc_new(NULL);bool ok=false;
     if(!d||!out)goto done;
     yyjson_val *m=yyjson_doc_get_root(d),*tags=yyjson_obj_get(m,"tags"),*cover=yyjson_obj_get(m,"cover"),*copyright=yyjson_obj_get(m,"copyright");
@@ -448,15 +515,23 @@ vr_bili_worker_bridge_result vr_bili_worker_wire_bridge_draft(vr_db_pool *db,con
     if(!enabled()||!db||!cfg||!cfg->native_bilibili_allowed||!cfg->storage_root||!*cfg->storage_root||!marker_id||!item||
        !ops||!ops->creator_verify||!ops->video_probe||(cfg->native_bilibili_api_base&&strcmp(cfg->native_bilibili_api_base,"https://member.bilibili.com")&&
        strcmp(cfg->native_bilibili_api_base,"https://member.bilibili.com/"))){hold(e,"Bilibili direct Worker wire bridge not qualified");return VR_BILI_BRIDGE_HELD;}
-    bridge b={.db=db,.cfg=cfg,.marker=marker_id,.item=item,.ops=ops,.cancel=cancel,.parts={{.fd=-1},{.fd=-1}}};
+    bridge b={.db=db,.cfg=cfg,.marker=marker_id,.item=item,.ops=ops,.cancel=cancel,.parts={{.fd=-1},{.fd=-1}},.cover={.fd=-1}};
     int64_t now=milliseconds();if(now<0||now>INT64_MAX-14400000)return VR_BILI_BRIDGE_HELD;b.deadline=now+14400000;
     (void)snprintf(b.generation,sizeof(b.generation),"%" PRId32,item->generation);
-    bool ok=false,marker_attempted=false;char *wire=NULL;
+    bool ok=false,marker_attempted=false;char *wire=NULL,*cover_url=NULL;
     if(!vr_bili_worker_capture_draft(db,marker_id,item,cancel,&b.proof,e))goto done;
     marker_attempted=true;
     if(!vr_bili_worker_mark_started_draft(db,marker_id,b.proof,preflight,&b,cancel,e)||!started(&b,e))goto done;
     vr_bili_wire_operator wire_op={authorize_wire,credential_wire,progress_wire,&b};
     b.safe_error="Bilibili upload or submission outcome uncertain; verify platform before retry";
+    if(b.cover.key){
+        if(!cover_ready()||b.cover_attempted)goto settle;
+        b.cover_attempted=true;b.cover_wire_active=true;
+        vr_bili_wire_outcome result=vr_bili_wire_cover_draft(&wire_op,b.cover.fd,&b.cover.st,cancel,&cover_url,e);
+        b.cover_wire_active=false;
+        if(result!=VR_BILI_WIRE_OK||!cover_url||!apply_cover(&b,cover_url,e))goto settle;
+        free(cover_url);cover_url=NULL;
+    }
     for(b.index=0;b.index<b.count;b.index++){
         media *m=&b.parts[b.index];const char *leaf=strrchr(m->key,'/');
         if(!leaf||!leaf[1]||vr_bili_wire_upload_draft(&wire_op,m->fd,&m->st,leaf+1,b.worker_count,cancel,&m->uploaded,e)!=VR_BILI_WIRE_OK)goto settle;
@@ -470,7 +545,8 @@ settle:
     b.terminal=true;
     ok=vr_bili_worker_finish_draft(db,marker_id,b.proof,observe,&b,cancel,e);
 done:
-    free(wire);free(b.meta);free(b.payload);free(b.receipt);
+    free(cover_url);free(wire);free(b.meta);free(b.payload);free(b.receipt);
+    if(b.cover.fd>=0)close(b.cover.fd);free(b.cover.key);free(b.cover.title);
     for(unsigned i=0;i<2;i++){if(b.parts[i].fd>=0)close(b.parts[i].fd);free(b.parts[i].key);free(b.parts[i].title);}
     bool confirmed=b.confirmed;
     vr_bili_worker_proof_free(b.proof);vr_crypto_clear(&b,sizeof(b));

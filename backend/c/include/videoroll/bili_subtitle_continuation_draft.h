@@ -9,6 +9,9 @@
  * Independent private gate; no current caller. */
 typedef struct {const char *task,*workflow,*stage_job,*lease_token,*original_publish_job;int32_t generation;} vr_bili_subtitle_enqueue_item;
 typedef enum {VR_BILI_SUBTITLE_HELD,VR_BILI_SUBTITLE_SKIPPED,VR_BILI_SUBTITLE_ENQUEUED,VR_BILI_SUBTITLE_DEFERRED} vr_bili_subtitle_enqueue_result;
+/* Readiness only, no DB or side effects; exact independent private
+ * authority, never infer from marker or operation state. */
+bool vr_bili_subtitle_enqueue_ready_draft(const char *marker);
 vr_bili_subtitle_enqueue_result vr_bili_subtitle_enqueue_optional_draft(vr_db_transaction *,const char *marker,
     const vr_bili_subtitle_enqueue_item *,const atomic_bool *,vr_error *);
 /* Exact already claimed native sync row, verified publication/asset and
