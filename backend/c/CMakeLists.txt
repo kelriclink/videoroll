@@ -1407,7 +1407,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_definitions(videoroll-c PRIVATE VR_HAVE_BACKEND_LIBRARIES)
     target_link_libraries(videoroll-c PRIVATE vr_http)
     # Dormant Cleanup stage source, not part of normal service or installation.
-    add_library(vr_cleanup_stage_draft STATIC EXCLUDE_FROM_ALL src/services/cleanup_stage.c)
+    add_library(vr_cleanup_stage_draft STATIC EXCLUDE_FROM_ALL src/services/cleanup_stage.c src/services/gc_receipt_retire_draft.c)
     target_link_libraries(vr_cleanup_stage_draft PUBLIC vr_services)
     target_compile_options(vr_cleanup_stage_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Dormant generic executor gateway source, never linked into normal app.
