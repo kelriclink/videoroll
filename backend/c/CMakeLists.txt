@@ -7,6 +7,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 option(VR_WITH_SAU_ACCOUNT_WRITE_DRAFT "Build noninstallable synthetic SAU account source draft" OFF)
+option(VR_WITH_MAINTENANCE_CLEANUP_FIXTURE_TEST "Build noninstallable generated-root maintenance cleanup draft" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -234,6 +235,15 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_translation_prompt_core_test PRIVATE vr_services)
     add_executable(vr_translate_test_core_test tests/translate_test_core.c)
     target_link_libraries(vr_translate_test_core_test PRIVATE vr_services)
+    if(VR_WITH_MAINTENANCE_CLEANUP_FIXTURE_TEST)
+        add_executable(vr_maintenance_cleanup_fixture EXCLUDE_FROM_ALL
+            tests/maintenance_cleanup_fixture.c
+            src/services/terminal_cleanup_plan_fixture.c
+            src/services/maintenance_cleanup_fs_fixture.c
+            src/services/workdir_cleanup_receipt_fixture.c)
+        target_link_libraries(vr_maintenance_cleanup_fixture PRIVATE vr_services vr_yyjson)
+        target_compile_options(vr_maintenance_cleanup_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-UNDEBUG>)
+    endif()
     add_executable(vr_terminal_native_core_test tests/terminal_native_core.c)
     target_link_libraries(vr_terminal_native_core_test PRIVATE vr_services)
     target_compile_options(vr_terminal_native_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
