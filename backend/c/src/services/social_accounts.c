@@ -25,12 +25,12 @@ typedef struct {
 
 typedef enum {
     SAU_ACCOUNTS_GET, SAU_HEALTH_GET, SAU_SESSION_GET,
-    SAU_SESSION_DELETE, SAU_ACCOUNT_DELETE
+    SAU_SESSION_DELETE, SAU_ACCOUNT_DELETE, SAU_ACCOUNT_IMPORT, SAU_ACCOUNT_CHECK
 } sau_resource;
 
 /* Fixed method/resource pairs only. No caller-supplied URL path or verb. */
 static bool sau_uuid_resource(sau_resource resource) {
-    return resource==SAU_SESSION_GET || resource==SAU_SESSION_DELETE || resource==SAU_ACCOUNT_DELETE;
+    return resource==SAU_SESSION_GET || resource==SAU_SESSION_DELETE || resource==SAU_ACCOUNT_DELETE || resource==SAU_ACCOUNT_CHECK;
 }
 
 static bool response_json(const char *prefix, const char *detail, size_t length,
@@ -106,13 +106,15 @@ static unsigned int sau_url(const char *base, const char *platform,
             }
         }
         (void)snprintf(resource, sizeof(resource), "%s/%s",
-                       kind==SAU_ACCOUNT_DELETE?"/accounts":"/login-sessions", resource_id);
+                       (kind==SAU_ACCOUNT_DELETE||kind==SAU_ACCOUNT_CHECK)?"/accounts":"/login-sessions", resource_id);
+        if(kind==SAU_ACCOUNT_CHECK)strcat(resource,"/check");
     }
+    if(kind==SAU_ACCOUNT_IMPORT)(void)snprintf(resource,sizeof(resource),"/accounts/%s",platform);
     if (curl_url_set(url, CURLUPART_PATH, resource, 0U) != CURLUE_OK) {
         status = 500U;
         goto done;
     }
-    if (platform != NULL) {
+    if (platform != NULL && kind==SAU_ACCOUNTS_GET) {
         char param[40];
         (void)snprintf(param, sizeof(param), "platform=%s", platform);
         if (curl_url_set(url, CURLUPART_QUERY, param, 0U) != CURLUE_OK) {
@@ -250,11 +252,20 @@ static curl_socket_t account_loopback_socket(void *opaque,curlsocktype purpose,
     return socket(address->family,address->socktype|SOCK_CLOEXEC,address->protocol);
 }
 
+typedef struct {const char *name;const unsigned char *state;size_t length,offset;} import_payload;
+static size_t import_read(char *data,size_t size,size_t count,void *opaque){
+    import_payload *p=opaque;
+    if(size&&count>SIZE_MAX/size)return CURL_READFUNC_ABORT;
+    size_t n=size*count;
+    if(n>p->length-p->offset)n=p->length-p->offset;
+    memcpy(data,p->state+p->offset,n);p->offset+=n;return n;
+}
 static unsigned int social_request(const vr_config *config, const char *platform,
-                                   const char *resource_id, sau_resource kind,
+                                   const char *resource_id, sau_resource kind,import_payload *upload,
                                    const atomic_bool *cancelled, char **body) {
     CURLU *url = NULL;
     CURL *client = NULL;
+    curl_mime *mime=NULL;
     struct curl_slist *headers = NULL, *resolved = NULL;
     uint16_t local_port=0U;
     vr_json_document *doc = NULL;
@@ -262,8 +273,13 @@ static unsigned int social_request(const vr_config *config, const char *platform
     reply_buffer reply = {.cancelled = cancelled};
     vr_error error;
     *body = NULL;
-    if ((platform && kind!=SAU_ACCOUNTS_GET) || (resource_id && !sau_uuid_resource(kind)) ||
-        (sau_uuid_resource(kind) && !resource_id))
+#ifndef VR_SAU_ACCOUNT_WRITE_DRAFT
+    if(kind==SAU_ACCOUNT_IMPORT||kind==SAU_ACCOUNT_CHECK)
+        return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
+#endif
+    if ((platform && kind!=SAU_ACCOUNTS_GET && kind!=SAU_ACCOUNT_IMPORT) || (resource_id && !sau_uuid_resource(kind)) ||
+        (sau_uuid_resource(kind) && !resource_id) ||
+        (kind==SAU_ACCOUNT_IMPORT && (!platform||!upload)) || (kind!=SAU_ACCOUNT_IMPORT && upload))
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
     if (platform != NULL && strcmp(platform, "douyin") && strcmp(platform, "xiaohongshu") &&
         strcmp(platform, "kuaishou"))
@@ -293,9 +309,9 @@ static unsigned int social_request(const vr_config *config, const char *platform
         curl_easy_setopt(client, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK ||
         /* Service origin directly, never send the HMAC to a proxy. */
         curl_easy_setopt(client, CURLOPT_PROXY, "") != CURLE_OK) goto done;
-    /* For the new account-write resource only, pin localhost to loopback
+    /* For the account-write resources only, pin localhost to loopback
      * and verify the actual dial address/port before creating a socket. */
-    if (kind==SAU_ACCOUNT_DELETE) {
+    if (kind==SAU_ACCOUNT_DELETE||kind==SAU_ACCOUNT_IMPORT||kind==SAU_ACCOUNT_CHECK) {
         char *scheme=NULL,*host=NULL,*port=NULL;
         bool safe=curl_url_get(url,CURLUPART_SCHEME,&scheme,0U)==CURLUE_OK;
         if(safe && !strcasecmp(scheme,"http")) {
@@ -320,10 +336,27 @@ static unsigned int social_request(const vr_config *config, const char *platform
         curl_free(scheme);curl_free(host);curl_free(port);
         if(!safe)goto done;
     }
-    /* Only dedicated DELETE resource wrappers select this fixed method.
-     * No upload body, query, redirect, fallback or application-level retry. */
+    /* Only dedicated DELETE resource wrappers select DELETE.
+     * No query, redirect, fallback or application-level retry for writes. */
     if ((kind==SAU_SESSION_DELETE || kind==SAU_ACCOUNT_DELETE) &&
         curl_easy_setopt(client,CURLOPT_CUSTOMREQUEST,"DELETE")!=CURLE_OK)goto done;
+    if(kind==SAU_ACCOUNT_CHECK&&
+       (curl_easy_setopt(client,CURLOPT_POST,1L)!=CURLE_OK||
+        curl_easy_setopt(client,CURLOPT_POSTFIELDS,"")!=CURLE_OK||
+        curl_easy_setopt(client,CURLOPT_POSTFIELDSIZE,0L)!=CURLE_OK))goto done;
+    if(kind==SAU_ACCOUNT_IMPORT){
+        /* Borrow the bounded storage_state bytes for this single transfer;
+         * no filesystem materialization, no retry or rewind callback. */
+        mime=curl_mime_init(client);curl_mimepart *name=mime?curl_mime_addpart(mime):NULL;
+        curl_mimepart *file=name?curl_mime_addpart(mime):NULL;
+        if(!file||curl_mime_name(name,"account_name")!=CURLE_OK||
+           curl_mime_data(name,upload->name,CURL_ZERO_TERMINATED)!=CURLE_OK||
+           curl_mime_name(file,"file")!=CURLE_OK||
+           curl_mime_filename(file,"storage_state.json")!=CURLE_OK||
+           curl_mime_type(file,"application/json")!=CURLE_OK||
+           curl_mime_data_cb(file,(curl_off_t)upload->length,import_read,NULL,NULL,upload)!=CURLE_OK||
+           curl_easy_setopt(client,CURLOPT_MIMEPOST,mime)!=CURLE_OK)goto done;
+    }
     if (cancelled != NULL && atomic_load(cancelled)) goto done;
     long status = 0;
     if (curl_easy_perform(client) != CURLE_OK ||
@@ -335,6 +368,7 @@ done:
     if (reply.bytes) vr_crypto_clear(reply.bytes, reply.length);
     free(reply.bytes);
     if (client) curl_easy_cleanup(client);
+    curl_mime_free(mime);
     if (headers && headers->data) vr_crypto_clear(headers->data, strlen(headers->data));
     curl_slist_free_all(headers);
     curl_slist_free_all(resolved);
@@ -347,29 +381,90 @@ done:
 
 unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
                                     const atomic_bool *cancelled, char **body) {
-    return social_request(config, platform, NULL, SAU_ACCOUNTS_GET, cancelled, body);
+    return social_request(config, platform, NULL, SAU_ACCOUNTS_GET, NULL,cancelled, body);
 }
 
 unsigned int vr_social_login_session_get(const vr_config *config, const char *session_id,
                                          const atomic_bool *cancelled, char **body) {
     if (session_id == NULL)
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
-    return social_request(config, NULL, session_id, SAU_SESSION_GET, cancelled, body);
+    return social_request(config, NULL, session_id, SAU_SESSION_GET, NULL,cancelled, body);
 }
 
 unsigned int vr_social_login_session_cancel(const vr_config *config, const char *session_id,
                                             const atomic_bool *cancelled, char **body) {
     if (session_id == NULL)
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
-    return social_request(config, NULL, session_id, SAU_SESSION_DELETE, cancelled, body);
+    return social_request(config, NULL, session_id, SAU_SESSION_DELETE, NULL,cancelled, body);
 }
 
 unsigned int vr_social_account_delete(const vr_config *config,const char *account_id,
                                       const atomic_bool *cancelled,char **body) {
     if(!account_id)return error_response(400U,"invalid input: ","invalid SAU resource path",body);
-    return social_request(config,NULL,account_id,SAU_ACCOUNT_DELETE,cancelled,body);
+    return social_request(config,NULL,account_id,SAU_ACCOUNT_DELETE,NULL,cancelled,body);
 }
 
 unsigned int vr_social_health_get(const vr_config *config,const atomic_bool *cancelled,char **body) {
-    return social_request(config,NULL,NULL,SAU_HEALTH_GET,cancelled,body);
+    return social_request(config,NULL,NULL,SAU_HEALTH_GET,NULL,cancelled,body);
 }
+
+#ifdef VR_SAU_ACCOUNT_WRITE_DRAFT
+#include "videoroll/sau_account_write_draft.h"
+#include <yyjson.h>
+#include <unicode/uchar.h>
+#include <unistd.h>
+/* Source-only guard: exactly owned test service profile. Real configured
+ * sidecar credentials never become reachable through the draft. */
+static bool draft_namespace(const char *self,const char *init){
+    char a[128],b[128];ssize_t an=readlink(self,a,sizeof(a)),bn=readlink(init,b,sizeof(b));
+    return an>0&&bn>0&&an<(ssize_t)sizeof(a)&&bn<(ssize_t)sizeof(b)&&(an!=bn||memcmp(a,b,(size_t)an));
+}
+static bool draft_transport(const vr_config *c,bool owned){
+    if(!owned||!c||!c->social_publisher_url||!c->legacy_internal_secret||
+       strcmp(c->legacy_internal_secret,"b99-fixture-secret-never-production"))return false;
+    const char *p=c->social_publisher_url;
+    return !strncmp(p,"http://127.0.0.1:",17U)&&
+        draft_namespace("/proc/self/ns/net","/proc/1/ns/net")&&draft_namespace("/proc/self/ns/mnt","/proc/1/ns/mnt");
+}
+unsigned int vr_sau_proxy_check_draft(const vr_config *c,bool owned,const char *id,
+    const atomic_bool *cancel,char **body){
+    if(!draft_transport(c,owned))return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
+    return social_request(c,NULL,id,SAU_ACCOUNT_CHECK,NULL,cancel,body);
+}
+static bool proxy_name(const char *raw,size_t n,char out[401]){
+    if(!raw||!n||n>4096U||memchr(raw,0,n))return false;
+    int32_t i=0,left=-1,right=0;size_t count=0,trim_count=0;
+    while(i<(int32_t)n){
+        int32_t begin=i;UChar32 cp;U8_NEXT((const uint8_t*)raw,i,(int32_t)n,cp);
+        if(cp<0)return false;
+        if(!u_isUWhiteSpace(cp)){
+            if(left<0)left=begin;
+            right=i;trim_count=count+1U;
+        }
+        if(left>=0){++count;if(u_charType(cp)==U_CONTROL_CHAR&&!u_isUWhiteSpace(cp))return false;}
+    }
+    if(left<0||right<=left||trim_count>100U||(size_t)(right-left)>400U)return false;
+    /* Only interior controls matter after Rust trim. */
+    for(i=left;i<right;){UChar32 cp;U8_NEXT((const uint8_t*)raw,i,right,cp);if(u_charType(cp)==U_CONTROL_CHAR)return false;}
+    memcpy(out,raw+left,(size_t)(right-left));out[right-left]=0;return true;
+}
+unsigned int vr_sau_proxy_import_draft(const vr_config *c,bool owned,const char *platform,
+    const char *name,size_t name_len,const unsigned char *raw,size_t length,const atomic_bool *cancel,char **body){
+    char trimmed[401];
+    if(!draft_transport(c,owned))return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
+    if(!platform||(strcmp(platform,"douyin")&&strcmp(platform,"xiaohongshu")&&strcmp(platform,"kuaishou")))
+        return error_response(400U,"invalid input: ","unsupported SAU platform",body);
+    if(!proxy_name(name,name_len,trimmed))return error_response(400U,"invalid input: ","invalid SAU account name",body);
+    if(length>1024U*1024U)return error_response(400U,"invalid input: ","SAU storage_state exceeds 1 MiB",body);
+    if(!raw||!length)return error_response(400U,"invalid input: ","SAU storage_state is not JSON",body);
+    size_t memory=yyjson_read_max_memory_usage(length,0);void *arena=memory&&memory<=16U*1024U*1024U?malloc(memory):NULL;
+    yyjson_alc alloc;yyjson_doc *doc=NULL;
+    if(arena&&yyjson_alc_pool_init(&alloc,arena,memory))doc=yyjson_read_opts((char*)(void*)raw,length,0,&alloc,NULL);
+    bool parsed=doc!=NULL,object=parsed&&yyjson_is_obj(yyjson_doc_get_root(doc));
+    yyjson_doc_free(doc);if(arena){vr_crypto_clear(arena,memory);free(arena);}
+    if(!parsed||!object)return error_response(400U,"invalid input: ",parsed?"SAU storage_state must be JSON object":"SAU storage_state is not JSON",body);
+    import_payload payload={trimmed,raw,length,0};
+    unsigned int result=social_request(c,platform,NULL,SAU_ACCOUNT_IMPORT,&payload,cancel,body);
+    vr_crypto_clear(trimmed,sizeof(trimmed));return result;
+}
+#endif

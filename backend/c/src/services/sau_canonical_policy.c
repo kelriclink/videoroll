@@ -201,3 +201,19 @@ vr_sau_canonical_result vr_sau_canonical_test_digest(const unsigned char *raw,si
     }
     clear_output(&out);return result;
 }
+
+#ifdef VR_SAU_ACCOUNT_WRITE_DRAFT
+/* Caller must clear full buffer including prefix and NUL. No canonical
+ * bytes leave this fixture-only admission API except as DB text bind. */
+vr_sau_canonical_result vr_sau_account_write_secret(const unsigned char *raw,size_t n,char **secret,size_t *length){
+    if(!secret||!length)return VR_SAU_CANONICAL_REJECTED;
+    *secret=NULL;*length=0;output out={0};
+    vr_sau_canonical_result r=canonical(raw,n,&out);
+    if(r==VR_SAU_CANONICAL_OK){
+        *secret=malloc(out.size+12U);
+        if(!*secret)r=VR_SAU_CANONICAL_RESOURCE_LIMIT;
+        else{memcpy(*secret,"dbplain:v1:",11U);memcpy(*secret+11U,out.data,out.size);(*secret)[out.size+11U]=0;*length=out.size+11U;}
+    }
+    clear_output(&out);return r;
+}
+#endif

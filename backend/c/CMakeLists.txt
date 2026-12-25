@@ -6,6 +6,7 @@ set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+option(VR_WITH_SAU_ACCOUNT_WRITE_DRAFT "Build noninstallable synthetic SAU account source draft" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -851,6 +852,17 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_sau_config_policy_test PRIVATE PkgConfig::ICU_UC m)
     target_compile_options(vr_sau_config_policy_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     # Import shape test has no account storage or live HTTP integration.
+    if(VR_WITH_SAU_ACCOUNT_WRITE_DRAFT)
+        add_executable(vr_sau_account_write_draft EXCLUDE_FROM_ALL
+            tests/sau_account_write_draft.c
+            src/services/social_accounts.c
+            src/services/sau_account_write_draft.c
+            src/services/sau_config_policy.c
+            src/services/sau_canonical_policy.c)
+        target_compile_definitions(vr_sau_account_write_draft PRIVATE VR_SAU_ACCOUNT_WRITE_DRAFT=1)
+        target_link_libraries(vr_sau_account_write_draft PRIVATE vr_services vr_yyjson vr_external_deps)
+        target_compile_options(vr_sau_account_write_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    endif()
     add_executable(vr_sau_import_policy_test tests/sau_import_policy.c src/services/sau_import_policy.c)
     target_include_directories(vr_sau_import_policy_test PRIVATE include)
     target_link_libraries(vr_sau_import_policy_test PRIVATE vr_yyjson)
