@@ -59,8 +59,43 @@ static int type_of(size_t which,yyjson_val *v){
     return yyjson_is_str(v)?0:422;
 }
 
-int vr_subtitle_embedding_test_preflight(const char *body,size_t length,
-                                        const atomic_bool *cancelled,char **response,bool *plain){
+void vr_embedding_test_input_clear(vr_embedding_test_input *in){
+    if(!in)return;
+    free(in->text);free(in->provider);free(in->model);free(in->base_url);free(in->model_dir);free(in->device);
+    if(in->api_key){vr_crypto_clear(in->api_key,in->api_key_length+1U);free(in->api_key);}
+    memset(in,0,sizeof(*in));
+}
+static char *copy_bytes(const char *s,size_t n){
+    char *p=malloc(n+1U);if(p){memcpy(p,s,n);p[n]=0;}return p;
+}
+static int collect(vr_embedding_test_input *in,yyjson_val **values,const char *text,size_t text_len){
+    in->text=copy_bytes(text,text_len);in->text_length=text_len;
+    if(!in->text)return 500;
+    char **dest[FIELD_COUNT]={NULL,&in->provider,&in->model,&in->api_key,&in->base_url,
+        NULL,&in->model_dir,NULL,&in->device};
+    for(size_t k=PROVIDER;k<FIELD_COUNT;k++){
+        yyjson_val *v=values[k];
+        if(!v||yyjson_is_null(v))continue;
+        if(k==DIMENSIONS){
+            const char *raw=yyjson_get_raw(v);size_t n=yyjson_get_len(v),x=0;
+            for(size_t j=0;j<n;j++)x=x*10U+(size_t)(raw[j]-'0');
+            in->dimensions=x;in->has_dimensions=true;
+        }else if(k==TIMEOUT){
+            yyjson_doc *number=yyjson_read(yyjson_get_raw(v),yyjson_get_len(v),0);
+            if(!number)return 500;
+            in->timeout_seconds=yyjson_get_num(yyjson_doc_get_root(number));in->has_timeout=true;
+            yyjson_doc_free(number);
+        }else {
+            const char *str=yyjson_get_str(v);size_t n=yyjson_get_len(v);
+            if(!str||memchr(str,0,n))return 501; /* explicit conservative C-string hold */
+            *dest[k]=copy_bytes(str,n);if(!*dest[k])return 500;
+            if(k==API_KEY)in->api_key_length=n;
+        }
+    }
+    return 200;
+}
+static int parse(const char *body,size_t length,const atomic_bool *cancelled,
+                 vr_embedding_test_input *input,char **response,bool *plain){
     if(!response||!plain)return 500;
     *response=NULL;*plain=false;
     if(!alive(cancelled))return reply(503,"{\"detail\":\"embedding test interrupted\"}",response);
@@ -78,6 +113,7 @@ int vr_subtitle_embedding_test_preflight(const char *body,size_t length,
     if(!doc)goto done;
     if(yyjson_doc_get_val_count(doc)>EMBEDDING_SHAPE_MAX){status=501;goto done;}
     yyjson_val *root=yyjson_doc_get_root(doc),*key,*v;
+    yyjson_val *values[FIELD_COUNT]={0};
     size_t i,n;
     if(yyjson_is_obj(root)){
         bool seen[FIELD_COUNT]={0};
@@ -88,6 +124,7 @@ int vr_subtitle_embedding_test_preflight(const char *body,size_t length,
             if(seen[which]){status=422;goto done;}
             seen[which]=true;
             if((status=type_of(which,v)))goto done;
+            if(input)values[which]=v;
             if(which==TEXT){text=yyjson_get_str(v);text_len=yyjson_get_len(v);}
         }
     }else if(yyjson_is_arr(root)){
@@ -97,6 +134,7 @@ int vr_subtitle_embedding_test_preflight(const char *body,size_t length,
             if(!alive(cancelled)){status=503;goto done;}
             if(i>=FIELD_COUNT){status=400;goto done;}
             if((status=type_of(i,v)))goto done;
+            if(input)values[i]=v;
             if(i==TEXT){text=yyjson_get_str(v);text_len=yyjson_get_len(v);}
         }
         if(yyjson_arr_size(root)<FIELD_COUNT){status=422;goto done;}
@@ -112,15 +150,27 @@ int vr_subtitle_embedding_test_preflight(const char *body,size_t length,
     }
     /* Rust loads settings (including credential/endpoint) BEFORE all
      * further semantic overrides. Do not fake these later diagnostics. */
-    status=501;
+    status=input?collect(input,values,text+start,ntrim):501;
 done:
     yyjson_doc_free(doc);
     if(copy)vr_crypto_clear(copy,length+YYJSON_PADDING_SIZE);
     free(copy);
     if(!alive(cancelled)){free(*response);*response=NULL;status=503;}
-    if(*response)return status;
+    if(status!=200&&input)vr_embedding_test_input_clear(input);
+    if(status==200||*response)return status;
     if(status==400||status==422){*plain=true;return reply(status,status==400?EMBEDDING_SYNTAX:EMBEDDING_TYPED,response);}
     if(status==503)return reply(503,"{\"detail\":\"embedding test interrupted\"}",response);
     if(status==501)return reply(501,EMBEDDING_HOLD,response);
     return 500;
+}
+
+int vr_subtitle_embedding_test_preflight(const char *body,size_t length,
+                                        const atomic_bool *cancelled,char **response,bool *plain){
+    return parse(body,length,cancelled,NULL,response,plain);
+}
+int vr_embedding_test_parse(const char *body,size_t length,const atomic_bool *cancelled,
+                            vr_embedding_test_input *input,char **response,bool *plain){
+    if(!input)return 500;
+    memset(input,0,sizeof(*input));
+    return parse(body,length,cancelled,input,response,plain);
 }

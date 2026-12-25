@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_remote_models.h"
+#include "videoroll/subtitle_diagnostic_transport.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "videoroll/catalog_dns.h"
@@ -51,14 +52,10 @@ typedef struct {
     bool mock,literal;
     vr_catalog_addresses addresses;
 } catalog_target;
-static int endpoint(const char *base,size_t n,catalog_target *target,const char **detail) {
+/* Same parser and address policy as the original GET catalog. The caller
+ * chooses whether the existing catalog-only test mock may be admitted. */
+static int endpoint_raw(const char *raw,bool allow_catalog_mock,catalog_target *target,const char **detail) {
     memset(target,0,sizeof(*target));
-    if(n>BASE_MAX || !present(base,n)){*detail="invalid input: remote provider URL invalid";return 400;}
-    if(!raw_clean(base,n)){*detail="invalid input: remote model URL invalid";return 400;}
-    while(n && base[n-1]=='/')--n;
-    bool v1=n>=3U && !memcmp(base+n-3U,"/v1",3U);
-    char raw[BASE_MAX+16U];
-    (void)snprintf(raw,sizeof(raw),"%.*s%s",(int)n,base,v1?"/models":"/v1/models");
     CURLU *u=curl_url();
     char *scheme=NULL,*host=NULL,*part=NULL,*normalized=NULL;
     int status=400;
@@ -100,7 +97,7 @@ static int endpoint(const char *base,size_t n,catalog_target *target,const char 
     bool exact_mock=!strcmp(host,"127.0.0.1")&&alen>=9U&&
         !memcmp(authority,"127.0.0.1",9U)&&(alen==9U||authority[9]==':');
     if(!strcmp(scheme,"http")) {
-        if(!test_enabled()||!target->literal||!exact_mock){
+        if(!allow_catalog_mock||!test_enabled()||!target->literal||!exact_mock){
             *detail="invalid input: remote model catalog requires HTTPS public origin";goto done;
         }
         target->mock=true;
@@ -116,14 +113,25 @@ done:
     if(u)curl_url_cleanup(u);
     return status;
 }
+static int endpoint(const char *base,size_t n,catalog_target *target,const char **detail) {
+    memset(target,0,sizeof(*target));
+    if(n>BASE_MAX || !present(base,n)){*detail="invalid input: remote provider URL invalid";return 400;}
+    if(!raw_clean(base,n)){*detail="invalid input: remote model URL invalid";return 400;}
+    while(n && base[n-1]=='/')--n;
+    bool v1=n>=3U && !memcmp(base+n-3U,"/v1",3U);
+    char raw[BASE_MAX+16U];
+    (void)snprintf(raw,sizeof(raw),"%.*s%s",(int)n,base,v1?"/models":"/v1/models");
+    return endpoint_raw(raw,true,target,detail);
+}
 /* The same bounded response/parser/credential path serves normal HTTPS
  * and explicitly compiled literal loopback fixtures. */
-typedef struct {char *data;size_t n;bool overflow;const atomic_bool *cancel;} body;
+typedef struct {char *data;size_t n,limit;bool overflow;const atomic_bool *cancel;} body;
 static size_t receive(char *p,size_t size,size_t nmemb,void *opaque) {
     body *b=opaque;
     if(size && nmemb>SIZE_MAX/size)return 0;
     size_t n=size*nmemb;
-    if(n>CATALOG_FRAME_MAX-b->n){b->overflow=true;return 0;}
+    size_t limit=b->limit?b->limit:CATALOG_FRAME_MAX;
+    if(b->n>limit||n>limit-b->n){b->overflow=true;return 0;}
     if(b->cancel && atomic_load(b->cancel))return 0;
     memcpy(b->data+b->n,p,n);b->n+=n;return n;
 }
@@ -436,4 +444,129 @@ done:
     if(encoded){vr_crypto_clear(encoded,encoded_n);free(encoded);}
     free(target.url);
     return detail?reply(response,code,detail):code;
+}
+
+/* Dormant diagnostics: share B85's exact destination parser, all-address
+ * resolver, opensocket pinning and curl callbacks; GET code above retains
+ * its existing URL suffix, token decode and response semantics. */
+void vr_subtitle_diagnostic_result_clear(vr_subtitle_diagnostic_result *out) {
+    if(!out)return;
+    yyjson_doc_free(out->model.envelope);memset(out,0,sizeof(*out));
+}
+bool vr_subtitle_diagnostic_https_post(const char *url,const char *token,size_t token_n,
+    const char *payload,size_t payload_n,const char *user_agent,uint64_t timeout_ms,
+    size_t max_bytes,bool chat,const atomic_bool *cancel,
+    vr_subtitle_diagnostic_result *out,vr_error *e) {
+    if(!out)return false;
+    memset(out,0,sizeof(*out));out->model.outcome=VR_MODEL_LOCAL_ERROR;
+#ifndef VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS
+    (void)url;(void)token;(void)token_n;(void)payload;(void)payload_n;(void)user_agent;
+    (void)timeout_ms;(void)max_bytes;(void)chat;(void)cancel;
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle provider execution is not qualified");
+    return false;
+#else
+    /* This macro is intentionally not enabled by any repository target.
+     * No arbitrary caller-selected agent/header, proxies, redirects or test
+     * loopback reuse. Request-derived URLs must undergo admission separately. */
+    if(!url||strlen(url)>BASE_MAX||!raw_clean(url,strlen(url))||
+       !payload||!payload_n||payload_n>256U*1024U||!max_bytes||max_bytes>CATALOG_FRAME_MAX||
+       timeout_ms<1000U||timeout_ms>600000U||(token_n&&!token)||token_n>8192U||
+       (user_agent&&strcmp(user_agent,"Index-Translate-Client/1.0"))) {
+        vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid subtitle diagnostic transport arguments");return false;
+    }
+    if(!catalog_alive(cancel)){out->model.outcome=VR_MODEL_CANCELED;return false;}
+    for(size_t i=0;i<token_n;++i){
+        unsigned char ch=(unsigned char)token[i];
+        if(ch<0x20U||ch>=0x7fU){
+            vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid diagnostic authorization token");return false;
+        }
+    }
+    catalog_target target={0};const char *detail=NULL;
+    int64_t started=catalog_now_ms();
+    if(started<0)return false;
+    if(endpoint_raw(url,false,&target,&detail)!=200||target.mock){
+        free(target.url);vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle diagnostic destination held");return false;
+    }
+    bool finished=false;char *header=NULL;
+    CURL *curl=NULL;struct curl_slist *headers=NULL,*resolved=NULL,*next=NULL;
+    body b={.limit=max_bytes,.cancel=cancel};
+    if(!target.literal){
+        if(!vr_catalog_dns_resolve(target.host,target.port,cancel,&target.addresses)||
+           target.addresses.result!=VR_CATALOG_DNS_OK)goto done;
+    }
+    if(!target.addresses.count||target.addresses.count>VR_CATALOG_DNS_MAX)goto done;
+    for(uint32_t i=0;i<target.addresses.count;++i)
+        if(!vr_catalog_public(&target.addresses.addresses[i]))goto done;
+    if(!catalog_alive(cancel)){out->model.outcome=VR_MODEL_CANCELED;goto done;}
+    int64_t now=catalog_now_ms();
+    if(now<started||(uint64_t)(now-started)>=timeout_ms){out->timeout=true;goto done;}
+    long remaining=(long)(timeout_ms-(uint64_t)(now-started));
+    if(!vr_curl_runtime_init(e))goto done;
+    b.data=malloc(max_bytes);curl=curl_easy_init();
+    if(!b.data||!curl)goto done;
+    headers=curl_slist_append(NULL,"Content-Type: application/json");
+    if(!headers)goto done;
+    if(token_n){
+        header=malloc(token_n+23U);if(!header)goto done;
+        memcpy(header,"Authorization: Bearer ",22U);
+        memcpy(header+22U,token,token_n);header[22U+token_n]=0;
+        next=curl_slist_append(headers,header);if(!next)goto done;headers=next;
+    }
+#define DIAG_OPT(k,v) do { if(curl_easy_setopt(curl,k,v)!=CURLE_OK)goto done; } while(0)
+    if(!target.literal){resolved=resolve_list(&target);if(!resolved)goto done;}
+    DIAG_OPT(CURLOPT_URL,target.url);
+    DIAG_OPT(CURLOPT_PROTOCOLS_STR,"https");DIAG_OPT(CURLOPT_REDIR_PROTOCOLS_STR,"https");
+    DIAG_OPT(CURLOPT_FOLLOWLOCATION,0L);DIAG_OPT(CURLOPT_PROXY,"");DIAG_OPT(CURLOPT_NOPROXY,"*");
+    DIAG_OPT(CURLOPT_SSL_VERIFYPEER,1L);DIAG_OPT(CURLOPT_SSL_VERIFYHOST,2L);
+    DIAG_OPT(CURLOPT_UNRESTRICTED_AUTH,0L);DIAG_OPT(CURLOPT_FRESH_CONNECT,1L);
+    DIAG_OPT(CURLOPT_RESOLVE,resolved);DIAG_OPT(CURLOPT_OPENSOCKETFUNCTION,opensocket);
+    DIAG_OPT(CURLOPT_OPENSOCKETDATA,&target);
+    DIAG_OPT(CURLOPT_NOSIGNAL,1L);DIAG_OPT(CURLOPT_POST,1L);
+    DIAG_OPT(CURLOPT_POSTFIELDS,payload);DIAG_OPT(CURLOPT_POSTFIELDSIZE_LARGE,(curl_off_t)payload_n);
+    DIAG_OPT(CURLOPT_CONNECTTIMEOUT_MS,remaining);DIAG_OPT(CURLOPT_TIMEOUT_MS,remaining);
+    DIAG_OPT(CURLOPT_HTTPHEADER,headers);
+    if(user_agent)DIAG_OPT(CURLOPT_USERAGENT,user_agent);
+    DIAG_OPT(CURLOPT_WRITEFUNCTION,receive);DIAG_OPT(CURLOPT_WRITEDATA,&b);
+    DIAG_OPT(CURLOPT_NOPROGRESS,0L);DIAG_OPT(CURLOPT_XFERINFOFUNCTION,progress);DIAG_OPT(CURLOPT_XFERINFODATA,&b);
+    DIAG_OPT(CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)max_bytes);
+#undef DIAG_OPT
+    if(!catalog_alive(cancel)){out->model.outcome=VR_MODEL_CANCELED;goto done;}
+    out->attempted=true;
+    CURLcode rc=curl_easy_perform(curl);
+    long status=0;curl_off_t declared=-1;
+    (void)curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
+    (void)curl_easy_getinfo(curl,CURLINFO_CONTENT_LENGTH_DOWNLOAD_T,&declared);
+    out->model.status=status;out->timeout=rc==CURLE_OPERATION_TIMEDOUT;
+    if(!catalog_alive(cancel))out->model.outcome=VR_MODEL_CANCELED;
+    else if(status&&(status<200||status>=300)){
+        out->model.outcome=VR_MODEL_HTTP_ERROR;
+        if(chat&&status==400&&rc==CURLE_OK&&!b.overflow&&b.n<=16384U)
+            out->model.rejection=vr_model_rejected_field(b.data,b.n);
+    }else if(b.overflow||rc==CURLE_FILESIZE_EXCEEDED||(declared>=0&&(uint64_t)declared>max_bytes)){
+        out->model.outcome=VR_MODEL_OVERSIZED;
+        out->model.oversized_declared=rc==CURLE_FILESIZE_EXCEEDED||(declared>=0&&(uint64_t)declared>max_bytes);
+    }else if(rc!=CURLE_OK||!status)out->model.outcome=status?VR_MODEL_READ_ERROR:VR_MODEL_TRANSPORT_ERROR;
+    else {
+        char *ct=NULL;bool sse=false;
+        (void)curl_easy_getinfo(curl,CURLINFO_CONTENT_TYPE,&ct);
+        if(chat&&ct)for(const char *p=ct;*p;++p)
+            if(!strncasecmp(p,"text/event-stream",17U)){sse=true;break;}
+        if(vr_model_decode_chat(b.data,b.n,sse,max_bytes,&out->model.envelope,e))
+            out->model.outcome=VR_MODEL_SUCCESS;
+        else out->model.outcome=e&&e->code==VR_ERROR_OUT_OF_MEMORY?VR_MODEL_LOCAL_ERROR:VR_MODEL_INVALID_JSON;
+    }
+    finished=true;
+done:
+    now=catalog_now_ms();
+    if(now>=started)out->model.elapsed_ms=(uint64_t)(now-started);
+    if(curl)curl_easy_cleanup(curl);
+    curl_slist_free_all(resolved);
+    if(headers){for(struct curl_slist *h=headers;h;h=h->next)vr_crypto_clear(h->data,strlen(h->data));curl_slist_free_all(headers);}
+    if(header){vr_crypto_clear(header,token_n+23U);free(header);}
+    if(b.data){vr_crypto_clear(b.data,max_bytes);free(b.data);}
+    free(target.url);
+    if(!finished&&out->model.outcome!=VR_MODEL_CANCELED)
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle diagnostic destination or setup held");
+    return finished;
+#endif
 }

@@ -141,6 +141,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/translation_memory.c
         src/services/translation_prompt.c
         src/services/translate_test.c
+        src/services/subtitle_diagnostic_execution.c
         src/services/translation_fit.c
         src/services/publish_review.c
         src/services/task_publish_reconcile.c
