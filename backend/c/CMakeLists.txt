@@ -985,7 +985,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
     # Synthetic snapshot request materialization before any filesystem/URL.
     # Source-only Whisper snapshot tuple/URL control, no default linkage or install.
     add_library(vr_whisper_snapshot_draft STATIC EXCLUDE_FROM_ALL
-        src/services/whisper_snapshot_control.c src/services/snapshot_request_tuple.c)
+        src/services/whisper_snapshot_control.c src/services/snapshot_request_tuple.c
+        src/services/model_snapshot_staging.c)
     target_include_directories(vr_whisper_snapshot_draft PRIVATE include)
     target_link_libraries(vr_whisper_snapshot_draft PRIVATE vr_services vr_yyjson PkgConfig::ICU_UC)
     target_compile_options(vr_whisper_snapshot_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
