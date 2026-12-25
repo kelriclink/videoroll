@@ -3,6 +3,7 @@
 #include "videoroll/youtube_sources.h"
 
 #include "videoroll/crypto.h"
+#include "videoroll/agent_verification.h"
 #include "videoroll/curl_runtime.h"
 #include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
@@ -3982,6 +3983,20 @@ static bool scan_epoch_text(int64_t epoch, uint32_t nanoseconds, char output[32]
     return written > 0 && (size_t)written < 32U - length;
 }
 
+static bool subscription_timeout(vr_db_transaction *tx,vr_error *error){
+    vr_db_result *r=NULL;
+    bool ok=source_tx_query(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,&r,error);
+    vr_db_result_free(r);return ok;
+}
+static bool subscription_required_row(bool strict,vr_db_result *r,vr_error *error){
+    if(!strict)return true;
+    unsigned long affected=0;
+    if(!vr_db_result_affected_rows(r,&affected)||affected!=1UL){
+        vr_error_set(error,VR_ERROR_INTERNAL,"YouTube subscription intake required row not persisted");
+        return false;
+    }
+    return true;
+}
 static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
                              const char *lease_token, const char *video_id,
                              const char *license, const char *proof_url,
@@ -3990,12 +4005,16 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
                              bool *duplicate,
                              char task_uuid[37], char workflow_uuid[37],
                              bool *workflow_started, char **start_error,
-                             vr_error *error) {
+                             bool strict_due,vr_error *error) {
     static const char advisory_sql[] =
         "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
     static const char lease_sql[] =
         "SELECT id FROM youtube_sources WHERE id=$1::uuid AND scan_lock_owner=$2 "
         "AND scan_lock_until>clock_timestamp() FOR UPDATE";
+    static const char strict_lease_sql[] =
+        "SELECT id FROM youtube_sources WHERE id=$1::uuid AND scan_lock_owner=$2"
+        " AND isfinite(scan_lock_until) AND scan_lock_until>clock_timestamp() FOR UPDATE";
+    const char *lease_check=strict_due?strict_lease_sql:lease_sql;
     static const char existing_sql[] =
         "SELECT task_id FROM ingested_videos WHERE platform='youtube' AND source_id=$1";
     static const char task_sql[] =
@@ -4029,7 +4048,7 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
     char run_uuid[37];
     char run_compact[33];
     char created_by[96];
-    char source_url[96];
+    char source_url[96],advisory_key[32];
     char operation_key[96];
     char event_json[96];
     char published_text[32];
@@ -4056,13 +4075,17 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
         goto done;
     }
     if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
-    parameters[0] = video_id;
+    if(strict_due&&!subscription_timeout(transaction,error))goto done;
+    /* Original scheduler serializes all YouTube intake on youtube:<id>.
+     * Preserve historical manual branch; strict scheduled path uses exact key. */
+    (void)snprintf(advisory_key,sizeof(advisory_key),"youtube:%s",video_id);
+    parameters[0] = strict_due?advisory_key:video_id;
     if (!source_tx_query(transaction, advisory_sql, 1, parameters, &result, error)) goto done;
     vr_db_result_free(result);
     result = NULL;
     parameters[0] = source_uuid;
     parameters[1] = lease_token;
-    if (!source_tx_query(transaction, lease_sql, 2, parameters, &result, error)) goto done;
+    if (!source_tx_query(transaction, lease_check, 2, parameters, &result, error)) goto done;
     if (vr_db_result_rows(result) == 0U) {
         vr_error_set(error, VR_ERROR_CONFLICT, "YouTube source scan lease lost");
         goto done;
@@ -4092,7 +4115,8 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
     parameters[4] = auto_process ? run_compact : NULL;
     parameters[5] = auto_process ? created_by : NULL;
     parameters[6] = proof_url;
-    if (!source_tx_query(transaction, task_sql, 7, parameters, &result, error)) goto done;
+    if (!source_tx_query(transaction, task_sql, 7, parameters, &result, error)||
+        !subscription_required_row(strict_due,result,error)) goto done;
     vr_db_result_free(result);
     result = NULL;
     parameters[0] = insert_uuid;
@@ -4106,13 +4130,26 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
     if (inserted != 1UL) {
         vr_db_transaction_rollback(transaction);
         transaction = NULL;
+        if(strict_due){
+            /* Losing uniqueness transaction rolled back; confirm actual winner
+             * and still-held owner before reporting duplicate. */
+            if(!vr_db_transaction_begin(database,&transaction,error)||!subscription_timeout(transaction,error)||
+               !source_tx_query(transaction,lease_check,2,(const char *const[]){source_uuid,lease_token},&result,error)||
+               vr_db_result_rows(result)!=1U)goto done;
+            vr_db_result_free(result);result=NULL;
+            if(!source_tx_query(transaction,existing_sql,1,(const char *const[]){video_id},&result,error)||
+               vr_db_result_rows(result)!=1U)goto done;
+            vr_db_result_free(result);result=NULL;
+            vr_db_transaction_rollback(transaction);transaction=NULL;
+        }
         *duplicate = true;
         succeeded = true;
         goto done;
     }
     parameters[0] = task_uuid;
     parameters[1] = auto_process ? "youtube_auto" : "youtube_manual";
-    if (!source_tx_query(transaction, owner_sql, 2, parameters, &result, error)) goto done;
+    if (!source_tx_query(transaction, owner_sql, 2, parameters, &result, error)||
+        !subscription_required_row(strict_due,result,error)) goto done;
     vr_db_result_free(result);
     result = NULL;
     if (auto_process) {
@@ -4123,7 +4160,8 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
         parameters[0] = workflow_uuid;
         parameters[1] = task_uuid;
         parameters[2] = workflow_configuration;
-        if (!source_tx_query(transaction, workflow_sql, 3, parameters, &result, error)) {
+        if (!source_tx_query(transaction, workflow_sql, 3, parameters, &result, error)||
+            !subscription_required_row(strict_due,result,error)) {
             enqueue_failed = true;
         } else {
             vr_db_result_free(result);
@@ -4137,7 +4175,8 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
             parameters[1] = workflow_uuid;
             parameters[2] = task_uuid;
             parameters[3] = operation_key;
-            if (!source_tx_query(transaction, inbox_sql, 4, parameters, &result, error)) {
+            if (!source_tx_query(transaction, inbox_sql, 4, parameters, &result, error)||
+            !subscription_required_row(strict_due,result,error)) {
                 enqueue_failed = true;
             } else {
                 vr_db_result_free(result);
@@ -4151,7 +4190,8 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
             parameters[0] = insert_uuid;
             parameters[1] = workflow_uuid;
             parameters[2] = event_json;
-            if (!source_tx_query(transaction, event_sql, 3, parameters, &result, error)) {
+            if (!source_tx_query(transaction, event_sql, 3, parameters, &result, error)||
+            !subscription_required_row(strict_due,result,error)) {
                 enqueue_failed = true;
             } else {
                 vr_db_result_free(result);
@@ -4159,6 +4199,7 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
             }
         }
         if (enqueue_failed) {
+            if(strict_due){vr_db_result_free(result);result=NULL;}
             char message[sizeof(error->message)];
             (void)snprintf(message, sizeof(message), "%s", error->message);
             if (!source_tx_query(transaction, rollback_sql, 0, NULL, &result, error)) goto done;
@@ -4179,6 +4220,13 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
             result = NULL;
             *workflow_started = true;
         }
+    }
+    if(strict_due){
+        if(!source_tx_query(transaction,lease_check,2,(const char *const[]){source_uuid,lease_token},&result,error))goto done;
+        if(vr_db_result_rows(result)!=1U){
+            vr_error_set(error,VR_ERROR_CONFLICT,"YouTube source scan lease lost");goto done;
+        }
+        vr_db_result_free(result);result=NULL;
     }
     if (!vr_db_transaction_commit(transaction, error)) {
         transaction = NULL;
@@ -4324,7 +4372,7 @@ static bool source_scan_finish(vr_db_pool *database, const char *source_uuid,
                                const char *token, bool feed_completed,
                                size_t discovered, size_t created,
                                size_t duplicates, size_t pipelines,
-                               const char *scan_error, vr_error *error) {
+                               const char *scan_error,bool strict_due,vr_error *error) {
     static const char sql[] =
         "UPDATE youtube_sources SET last_scan_finished_at=now(),"
         "last_scan_discovered_count=CASE WHEN $8::boolean THEN $1::integer ELSE last_scan_discovered_count END,"
@@ -4343,6 +4391,7 @@ static bool source_scan_finish(vr_db_pool *database, const char *source_uuid,
     char discovered_text[32], created_text[32], duplicates_text[32], pipelines_text[32];
     const char *parameters[8];
     vr_db_result *result = NULL;
+    vr_db_transaction *tx=NULL;
     unsigned long rows = 0UL;
     bool succeeded = false;
     (void)snprintf(discovered_text, sizeof(discovered_text), "%zu", discovered);
@@ -4357,24 +4406,29 @@ static bool source_scan_finish(vr_db_pool *database, const char *source_uuid,
     parameters[5] = source_uuid;
     parameters[6] = token;
     parameters[7] = feed_completed ? "true" : "false";
-    if (!query(database, sql, 8, parameters, &result, error) ||
-        !vr_db_result_affected_rows(result, &rows)) goto done;
+    if(strict_due){
+        if(!vr_db_transaction_begin(database,&tx,error)||!subscription_timeout(tx,error)||
+           !source_tx_query(tx,sql,8,parameters,&result,error))goto done;
+    }else if(!query(database,sql,8,parameters,&result,error))goto done;
+    if(!vr_db_result_affected_rows(result,&rows))goto done;
     if (rows != 1UL) {
         vr_error_set(error, VR_ERROR_CONFLICT, "YouTube source scan lease lost before finish");
         goto done;
     }
+    if(tx){if(!vr_db_transaction_commit(tx,error)){tx=NULL;goto done;}tx=NULL;}
     succeeded = true;
 done:
-    vr_db_result_free(result);
+    vr_db_result_free(result);if(tx)vr_db_transaction_rollback(tx);
     return succeeded;
 }
 
 static bool source_scan_mark_existing(vr_db_pool *database, vr_scan_feed *feed,
-                                      vr_error *error) {
+                                      bool strict_due,const atomic_bool *cancel,vr_error *error) {
     static const char sql_prefix[] =
         "SELECT source_id FROM ingested_videos WHERE platform='youtube' AND source_id IN (";
     size_t start;
     for (start = 0U; start < feed->count; start += 500U) {
+        if(cancel&&atomic_load(cancel)){vr_error_set(error,VR_ERROR_UNAVAILABLE,"YouTube subscription scan interrupted");return false;}
         const size_t count = feed->count - start < 500U ? feed->count - start : 500U;
         const size_t sql_capacity = sizeof(sql_prefix) + count * 6U;
         char *sql = malloc(sql_capacity);
@@ -4382,6 +4436,7 @@ static bool source_scan_mark_existing(vr_db_pool *database, vr_scan_feed *feed,
         size_t position;
         size_t index;
         vr_db_result *result = NULL;
+        vr_db_transaction *tx=NULL;
         bool succeeded = false;
         if (sql == NULL || parameters == NULL) {
             free(sql);
@@ -4402,7 +4457,10 @@ static bool source_scan_mark_existing(vr_db_pool *database, vr_scan_feed *feed,
         }
         if (position + 2U >= sql_capacity) goto done;
         memcpy(sql + position, ")", 2U);
-        if (!query(database, sql, (int)count, parameters, &result, error)) goto done;
+        if(strict_due){
+            if(!vr_db_transaction_begin(database,&tx,error)||!subscription_timeout(tx,error)||
+               !source_tx_query(tx,sql,(int)count,parameters,&result,error))goto done;
+        }else if(!query(database,sql,(int)count,parameters,&result,error))goto done;
         for (index = 0U; index < vr_db_result_rows(result); ++index) {
             size_t length = 0U;
             const char *value = vr_db_result_value(result, index, 0U, &length);
@@ -4418,7 +4476,7 @@ static bool source_scan_mark_existing(vr_db_pool *database, vr_scan_feed *feed,
 done:
         if (!succeeded && error != NULL && error->code == VR_ERROR_NONE)
             vr_error_set(error, VR_ERROR_INTERNAL, "unable to build YouTube scan dedupe query");
-        vr_db_result_free(result);
+        vr_db_result_free(result);if(tx)vr_db_transaction_rollback(tx);
         free(sql);
         free(parameters);
         if (!succeeded) return false;
@@ -4694,7 +4752,7 @@ static bool source_scan_execute(vr_db_pool *database, const vr_config *config,
     }
     feed_completed = true;
     discovered = feed.count;
-    if (!source_scan_mark_existing(database, &feed, error)) goto finish;
+    if (!source_scan_mark_existing(database, &feed,false,NULL,error)) goto finish;
     for (feed_index = 0U; feed_index < feed.count; ++feed_index)
         if (feed.items[feed_index].ingested) ++duplicates;
     created = calloc((size_t)limit, sizeof(*created));
@@ -4717,7 +4775,7 @@ static bool source_scan_execute(vr_db_pool *database, const vr_config *config,
                               feed.items[feed_index].published_at,
                               feed.items[feed_index].published_nanoseconds,
                               &duplicate, task_uuid, workflow_uuid,
-                              &workflow_started, &start_error, error)) {
+                              &workflow_started, &start_error, false,error)) {
             free(start_error);
             goto finish;
         }
@@ -4779,7 +4837,7 @@ finish:
         vr_error finish_error;
         if (!source_scan_finish(database, source_uuid, token, feed_completed,
                                 discovered, created_count, duplicates, pipelines,
-                                scan_error[0] == '\0' ? NULL : scan_error,
+                                scan_error[0] == '\0' ? NULL : scan_error,false,
                                 &finish_error)) {
             if (error != NULL) *error = finish_error;
             goto done;
@@ -5640,4 +5698,304 @@ bool vr_youtube_sources_delete_json(vr_db_pool *database, const char *path,
     }
     *json_length = strlen(*json);
     return true;
+}
+
+/* B130 scheduled subscription source continuation. No actual feed retrieval,
+ * downloader command, credential setting, RSS/network, media or worker. */
+struct vr_youtube_subscription_due {
+    vr_db_pool *database;
+    char uuid[37],token[37],type[9],id[129],license[16];
+    char *proof;
+    int64_t ttl;
+    size_t limit,input_count;
+    bool auto_process,any_flat_success,consumed;
+    vr_youtube_subscription_phase phase;
+    vr_scan_feed feed;
+    const char *failure;
+};
+static bool subscription_enabled(void){
+#if defined(VR_YOUTUBE_SUBSCRIPTION_DUE_REVIEWED_FIXTURE_ONLY) && VR_YOUTUBE_SUBSCRIPTION_DUE_REVIEWED_FIXTURE_ONLY == 1
+    return true;
+#else
+    return false;
+#endif
+}
+static bool subscription_gate(const vr_youtube_subscription_gate *g){
+    return subscription_enabled()&&g&&g->owned_database_validated&&g->isolated_synthetic_feed;
+}
+static bool subscription_active(const atomic_bool *c){return !c||!atomic_load(c);}
+static bool subscription_uuid(const char *s){
+    if(!s||strlen(s)!=36U)return false;
+    for(size_t i=0;i<36U;i++){
+        unsigned char c=(unsigned char)s[i];
+        if(i==8U||i==13U||i==18U||i==23U){if(c!='-')return false;}
+        else if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
+    }
+    unsigned char bytes[16];return vr_agent_uuid_parse(s,36U,bytes);
+}
+static bool subscription_error(vr_error *e,vr_error_code code,const char *detail){
+    vr_error_set(e,code,"%s",detail);return false;
+}
+void vr_youtube_subscription_ids_clear(vr_youtube_subscription_ids *ids){
+    if(ids){free(ids->ids);*ids=(vr_youtube_subscription_ids){0};}
+}
+vr_youtube_subscription_result vr_youtube_subscription_due_list(vr_db_pool *db,
+    const vr_youtube_subscription_gate *gate,const atomic_bool *cancel,vr_youtube_subscription_ids *out,vr_error *e){
+    if(!subscription_gate(gate)||!out||out->ids||out->count||!e||!subscription_active(cancel))return VR_SUB_DUE_HELD;
+    vr_error_clear(e);
+    if(!db)return VR_SUB_DUE_ERROR;
+    bool paused=false;if(!vr_download_queue_paused(db,&paused,e))return VR_SUB_DUE_ERROR;
+    if(paused)return VR_SUB_DUE_SKIPPED;
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    vr_youtube_subscription_result status=VR_SUB_DUE_ERROR;
+    char (*ids)[37]=NULL;
+    if(!vr_db_transaction_begin(db,&tx,e)||!subscription_timeout(tx,e)||!source_tx_query(tx,
+        "SELECT id::text FROM youtube_sources WHERE enabled=true"
+        " AND (COALESCE(last_scan_finished_at,last_scan_started_at) IS NULL"
+        " OR COALESCE(last_scan_finished_at,last_scan_started_at)+scan_interval_minutes*interval '1 minute'<=now())"
+        " AND (scan_lock_until IS NULL OR scan_lock_until<now())"
+        " ORDER BY COALESCE(last_scan_finished_at,last_scan_started_at,created_at),id LIMIT 4097",0,NULL,&r,e))goto done;
+    size_t n=vr_db_result_rows(r);
+    if(n>4096U){status=VR_SUB_DUE_HELD;goto done;} /* never silent prefix */
+    if(!n){status=VR_SUB_DUE_SKIPPED;goto done;}
+    ids=calloc(n,sizeof(*ids));if(!ids)goto done;
+    for(size_t i=0;i<n;i++){
+        const char *id=vr_db_result_value(r,i,0U,NULL);
+        if(!subscription_active(cancel)||!subscription_uuid(id)){status=VR_SUB_DUE_HELD;goto done;}
+        memcpy(ids[i],id,37U);
+    }
+    if(!subscription_active(cancel)){status=VR_SUB_DUE_HELD;goto done;}
+    out->ids=ids;out->count=n;ids=NULL;status=VR_SUB_DUE_READY;
+done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);free(ids);
+    if(status==VR_SUB_DUE_HELD)vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube due source list outside qualified bounds");
+    else if(status==VR_SUB_DUE_ERROR&&e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_INTERNAL,"YouTube due source list failed");
+    return status;
+}
+static bool subscription_license(const char *s){
+    return s&&(!strcmp(s,"own")||!strcmp(s,"authorized")||!strcmp(s,"cc")||!strcmp(s,"unknown"));
+}
+static bool subscription_url(const char *s,vr_error *e){
+    if(!s)return true; /* Original canonical URL derived from source identity. */
+    size_t n=strlen(s);if(!n||n>4096U)return false;
+    for(size_t i=0;i<n;i++){
+        unsigned char c=(unsigned char)s[i];if(c<=0x20U||c>=0x7fU||c=='\\')return false;
+    }
+    CURLU *url=NULL;
+    bool ok=source_url_parse(&url,s,true,e)&&url;
+    if(url)curl_url_cleanup(url);
+    return ok; /* URL parser only, never curl_easy or dial */
+}
+vr_youtube_subscription_result vr_youtube_subscription_due_claim(vr_db_pool *db,
+    const vr_youtube_subscription_gate *gate,const char *source_uuid,int64_t configured_ttl,
+    const atomic_bool *cancel,vr_youtube_subscription_due **out,vr_error *e){
+    if(!subscription_gate(gate)||!out||*out||!e||!subscription_active(cancel)||!subscription_uuid(source_uuid))return VR_SUB_DUE_HELD;
+    vr_error_clear(e);if(!db)return VR_SUB_DUE_ERROR;
+    bool paused=false;if(!vr_download_queue_paused(db,&paused,e))return VR_SUB_DUE_ERROR;
+    if(paused)return VR_SUB_DUE_SKIPPED;
+    /* Rust lower-bounds TTL at60 without upper bound. Hold exceptional long
+     * values instead of enabling a long-lived synthetic claim. */
+    int64_t ttl=configured_ttl<60?60:configured_ttl;
+    if(ttl>3600){vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube due scan TTL outside qualified bounds");return VR_SUB_DUE_HELD;}
+    vr_youtube_subscription_due *d=calloc(1,sizeof(*d));if(!d)return VR_SUB_DUE_ERROR;
+    d->database=db;d->ttl=ttl;d->phase=VR_SUB_PRIMARY;memcpy(d->uuid,source_uuid,37U);
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;vr_youtube_subscription_result status=VR_SUB_DUE_ERROR;
+    char ttl_text[16];(void)snprintf(ttl_text,sizeof(ttl_text),"%lld",(long long)ttl);
+    if(!make_uuid(d->token,e)||!vr_db_transaction_begin(db,&tx,e)||!subscription_timeout(tx,e)||
+       !source_tx_query(tx,"UPDATE youtube_sources SET scan_lock_owner=$1,scan_lock_until=now()+($3::bigint*interval '1 second'),"
+        "last_scan_started_at=now(),last_scan_error=NULL,updated_at=now() WHERE id=$2::uuid"
+        " AND (scan_lock_until IS NULL OR scan_lock_until<now()) AND enabled=true"
+        " AND (COALESCE(last_scan_finished_at,last_scan_started_at) IS NULL"
+        " OR COALESCE(last_scan_finished_at,last_scan_started_at)+scan_interval_minutes*interval '1 minute'<=now())"
+        " RETURNING source_type::text,CASE WHEN octet_length(source_id)<=128 THEN source_id END,"
+        "license::text,CASE WHEN octet_length(proof_url)<=2048 THEN proof_url END,scan_limit::text,auto_process,"
+        "CASE WHEN octet_length(source_url)<=4096 THEN source_url END,"
+        "COALESCE(octet_length(proof_url)>2048,false) OR COALESCE(octet_length(source_url)>4096,false)",3,
+        (const char *const[]){d->token,d->uuid,ttl_text},&r,e))goto done;
+    if(!vr_db_result_rows(r)){status=VR_SUB_DUE_SKIPPED;goto done;}
+    if(vr_db_result_rows(r)!=1U)goto done;
+    const char *type=vr_db_result_value(r,0U,0U,NULL),*id=vr_db_result_value(r,0U,1U,NULL),
+        *license=vr_db_result_value(r,0U,2U,NULL),*limit=vr_db_result_value(r,0U,4U,NULL),
+        *automatic=vr_db_result_value(r,0U,5U,NULL),*url=vr_db_result_value(r,0U,6U,NULL),
+        *over=vr_db_result_value(r,0U,7U,NULL);
+    if(!type||!id||!source_scan_id_valid(type,id,strlen(id))||!subscription_license(license)||
+       !limit||!automatic||(strcmp(automatic,"t")&&strcmp(automatic,"f"))||!over||strcmp(over,"f")||
+       !subscription_url(url,e)){status=VR_SUB_DUE_HELD;goto done;}
+    errno=0;char *end=NULL;long parsed=strtol(limit,&end,10);
+    if(errno||!end||*end||end==limit){status=VR_SUB_DUE_HELD;goto done;}
+    if(parsed<1)parsed=1;
+    if(parsed>200)parsed=200;
+    d->limit=(size_t)parsed;d->auto_process=!strcmp(automatic,"t");
+    (void)snprintf(d->type,sizeof(d->type),"%s",type);(void)snprintf(d->id,sizeof(d->id),"%s",id);
+    (void)snprintf(d->license,sizeof(d->license),"%s",license);
+    if(!copy_result_text(r,0U,3U,&d->proof,e))goto done;
+    if(!subscription_active(cancel)){status=VR_SUB_DUE_HELD;goto done;}
+    if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}
+    tx=NULL;*out=d;d=NULL;status=VR_SUB_DUE_READY;
+done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);vr_youtube_subscription_free(d);
+    if(status==VR_SUB_DUE_HELD)vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube due source snapshot outside qualified bounds");
+    else if(status==VR_SUB_DUE_ERROR&&e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_INTERNAL,"YouTube due source claim failed");
+    return status;
+}
+bool vr_youtube_subscription_view(const vr_youtube_subscription_due *d,vr_youtube_subscription_intent *view){
+    if(!view)return false;
+    *view=(vr_youtube_subscription_intent){0};
+    if(!subscription_enabled()||!d||d->consumed)return false;
+    view->phase=d->phase;view->scan_limit=d->limit;view->auto_process=d->auto_process;
+    memcpy(view->canonical_type,d->type,sizeof(d->type));memcpy(view->canonical_id,d->id,sizeof(d->id));
+    if(d->phase==VR_SUB_PRIMARY){
+        (void)snprintf(view->derived_url,sizeof(view->derived_url),!strcmp(d->type,"channel")?
+            "https://www.youtube.com/channel/%s/videos":"https://www.youtube.com/playlist?list=%s",d->id);
+    }else if(d->phase==VR_SUB_SHORTS){
+        (void)snprintf(view->derived_url,sizeof(view->derived_url),"https://www.youtube.com/channel/%s/shorts",d->id);
+    }else if(d->phase==VR_SUB_RSS){
+        (void)snprintf(view->derived_url,sizeof(view->derived_url),"https://www.youtube.com/feeds/videos.xml?%s=%s",
+            !strcmp(d->type,"channel")?"channel_id":"playlist_id",d->id);
+    }
+    return true; /* textual intent only, not actual transport permission */
+}
+static bool subscription_owns(vr_youtube_subscription_due *d,vr_error *e){
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
+    if(vr_db_transaction_begin(d->database,&tx,e)&&subscription_timeout(tx,e)&&source_tx_query(tx,
+        "SELECT id FROM youtube_sources WHERE id=$1::uuid AND scan_lock_owner=$2"
+        " AND isfinite(scan_lock_until) AND scan_lock_until>clock_timestamp()",2,
+        (const char *const[]){d->uuid,d->token},&r,e)){
+        ok=vr_db_result_rows(r)==1U;
+        if(!ok)vr_error_set(e,VR_ERROR_CONFLICT,"YouTube source scan lease lost");
+    }
+    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
+}
+bool vr_youtube_subscription_renew(vr_youtube_subscription_due *d,const atomic_bool *cancel,vr_error *e){
+    if(!subscription_enabled()||!d||d->consumed||!e||!subscription_active(cancel))return false;
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;unsigned long rows=0;
+    char ttl[16];(void)snprintf(ttl,sizeof(ttl),"%lld",(long long)d->ttl);
+    if(!vr_db_transaction_begin(d->database,&tx,e)||!subscription_timeout(tx,e)||
+       !source_tx_query(tx,"UPDATE youtube_sources SET scan_lock_until=clock_timestamp()+($3::bigint*interval '1 second')"
+        " WHERE id=$1::uuid AND scan_lock_owner=$2 AND isfinite(scan_lock_until) AND scan_lock_until>clock_timestamp()",3,
+        (const char *const[]){d->uuid,d->token,ttl},&r,e)||!vr_db_result_affected_rows(r,&rows))goto done;
+    if(rows!=1UL){vr_error_set(e,VR_ERROR_CONFLICT,"YouTube source scan lease lost");goto done;}
+    if(!subscription_active(cancel))goto done;
+    if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}
+    tx=NULL;ok=true;
+done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
+}
+static bool subscription_feed_error(vr_youtube_subscription_due *d,vr_error *e,const char *detail){
+    if(d&&!d->consumed){
+        if(d->phase!=VR_SUB_FEED_FAILED){d->phase=VR_SUB_FEED_FAILED;d->failure=detail;}
+        if(d->failure)detail=d->failure;
+    }
+    return subscription_error(e,VR_ERROR_UNAVAILABLE,detail);
+}
+static bool subscription_item(const vr_youtube_subscription_item *v,bool rss){
+    if(!v||v->id[11]!=0||v->nanoseconds>=1000000000U||(rss&&!v->has_date))return false;
+    for(size_t i=0;i<11U;i++){
+        unsigned char c=(unsigned char)v->id[i];
+        if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='-'))return false;
+    }
+    if(v->has_date){char date[32];if(!scan_epoch_text(v->epoch,v->nanoseconds,date)||date[4]!='-'||
+        (strlen(date)!=20U&&strlen(date)!=30U))return false;}
+    return true;
+}
+bool vr_youtube_subscription_attempt(vr_youtube_subscription_due *d,vr_youtube_subscription_phase phase,
+    bool success,const vr_youtube_subscription_item *items,size_t n,const atomic_bool *cancel,vr_error *e){
+    if(!subscription_enabled()||!d||d->consumed||!e)return false;
+    if(d->phase!=phase||phase>=VR_SUB_FEED_READY||(!success&&n)||(n&&!items)||
+       n>200000U-d->input_count||!subscription_active(cancel))
+        return subscription_feed_error(d,e,"synthetic YouTube feed event outside qualified bounds");
+    if(!subscription_owns(d,e)){d->phase=VR_SUB_FEED_FAILED;d->failure="YouTube source scan lease lost";return false;}
+    d->input_count+=n;
+    if(success){
+        for(size_t i=0;i<n;i++)
+            if(!subscription_active(cancel)||!subscription_item(&items[i],phase==VR_SUB_RSS))
+                return subscription_feed_error(d,e,"synthetic YouTube feed item outside qualified bounds");
+        for(size_t i=0;i<n;i++){
+            if(!subscription_active(cancel)||!scan_feed_add(&d->feed,items[i].id,items[i].has_date,
+                    items[i].epoch,items[i].nanoseconds,e))
+                return subscription_feed_error(d,e,"synthetic YouTube feed assembly failed");
+        }
+        if(phase!=VR_SUB_RSS)d->any_flat_success=true;
+    }
+    if(phase==VR_SUB_PRIMARY&&!strcmp(d->type,"channel"))d->phase=VR_SUB_SHORTS;
+    else if(phase==VR_SUB_RSS){
+        if(!success&&!d->any_flat_success)return subscription_feed_error(d,e,"all YouTube feed fetch attempts failed");
+        d->phase=VR_SUB_FEED_READY; /* preserve RSS order; Rust sorts flat tabs before fallback */
+    }else{
+        if(!strcmp(d->type,"channel")&&d->feed.count>1U){
+            qsort(d->feed.items,d->feed.count,sizeof(*d->feed.items),scan_video_compare);
+            if(!scan_feed_resize(&d->feed,d->feed.slot_count,e))
+                return subscription_feed_error(d,e,"synthetic YouTube feed assembly failed");
+        }
+        d->phase=d->feed.count?VR_SUB_FEED_READY:VR_SUB_RSS;
+    }
+    vr_error_clear(e);return true;
+}
+static bool subscription_report(const vr_youtube_subscription_due *d,size_t discovered,size_t duplicates,
+    const char *const created[],size_t created_count,const char *const started[],size_t started_count,
+    char **json,size_t *length,vr_error *e){
+    vr_json_document *doc=NULL;size_t sizes[200],starts[200];bool ok=false;
+    for(size_t i=0;i<created_count;i++)sizes[i]=strlen(created[i]);
+    for(size_t i=0;i<started_count;i++)starts[i]=strlen(started[i]);
+    if(vr_json_parse("{}",2U,2U,&doc,e)&&vr_json_object_set_string(doc,"source_id",d->uuid,36U,e)&&
+       vr_json_object_set_i64(doc,"discovered",(int64_t)discovered,e)&&
+       vr_json_object_set_i64(doc,"created",(int64_t)created_count,e)&&
+       vr_json_object_set_i64(doc,"duplicated",(int64_t)duplicates,e)&&
+       vr_json_object_set_i64(doc,"pipelines_started",(int64_t)started_count,e)&&
+       vr_json_object_set_string_array(doc,"created_task_ids",created,sizes,created_count,e)&&
+       vr_json_object_set_string_array(doc,"started_pipeline_job_ids",started,starts,started_count,e)&&
+       vr_json_write(doc,json,length,e))ok=true;
+    vr_json_document_free(doc);return ok;
+}
+bool vr_youtube_subscription_finish(vr_youtube_subscription_due *d,const atomic_bool *cancel,
+    char **json,size_t *length,vr_error *e){
+    if(json)*json=NULL;
+    if(length)*length=0;
+    if(!subscription_enabled()||!d||d->consumed||!e||!json||!length)return false;
+    vr_error_clear(e);d->consumed=true;
+    char created_ids[200][37],started_ids[200][37];const char *created[200],*started[200];
+    size_t discovered=0,duplicates=0,created_count=0,started_count=0,selected=0;
+    bool feed_completed=d->phase==VR_SUB_FEED_READY,succeeded=false;
+    char enqueue_error[1001]="";const char *failure=NULL;
+    if(!feed_completed){failure=d->failure?d->failure:"YouTube source scan interrupted";goto settle;}
+    discovered=d->feed.count;
+    if(!subscription_active(cancel)||!subscription_owns(d,e)){failure="YouTube source scan lease lost or interrupted";goto settle;}
+    if(!source_scan_mark_existing(d->database,&d->feed,true,cancel,e)){failure="YouTube source scan dedupe failed";goto settle;}
+    for(size_t i=0;i<d->feed.count;i++)if(d->feed.items[i].ingested)++duplicates;
+    for(size_t i=0;i<d->feed.count&&selected<d->limit;i++){
+        vr_scan_video *entry=&d->feed.items[i];if(entry->ingested)continue;
+        if(!subscription_active(cancel)||!subscription_owns(d,e)){failure="YouTube source scan lease lost or interrupted";goto settle;}
+        ++selected;bool duplicate=false,flow=false;char task[37],workflow[37];char *start_error=NULL;
+        if(!scan_create_task(d->database,d->uuid,d->token,entry->id,d->license,d->proof,d->auto_process,
+            entry->has_published_at,entry->published_at,entry->published_nanoseconds,&duplicate,task,workflow,&flow,&start_error,true,e)){
+            free(start_error);failure=e->code==VR_ERROR_CONFLICT?"YouTube source scan lease lost":"YouTube source intake failed";goto settle;
+        }
+        if(duplicate)++duplicates;
+        else{
+            memcpy(created_ids[created_count],task,37U);created[created_count]=created_ids[created_count];++created_count;
+            if(flow){memcpy(started_ids[started_count],workflow,37U);started[started_count]=started_ids[started_count];++started_count;}
+        }
+        if(start_error){
+            /* Source records last enqueue failure; do not echo backend/SQL
+             * or arbitrary provider text. Exact historical detail held. */
+            (void)snprintf(enqueue_error,sizeof(enqueue_error),"%s: start pipeline failed: database error",entry->id);
+            free(start_error);
+        }
+    }
+    if(!subscription_active(cancel)||!subscription_owns(d,e)){failure="YouTube source scan lease lost or interrupted";goto settle;}
+    if(!subscription_report(d,discovered,duplicates,created,created_count,started,started_count,json,length,e)){
+        failure="YouTube source scan report failed";goto settle;
+    }
+    succeeded=true;
+settle:
+    {
+        vr_error original=*e,finish_error={0};
+        if(!source_scan_finish(d->database,d->uuid,d->token,feed_completed,discovered,created_count,duplicates,started_count,
+           failure?failure:enqueue_error[0]?enqueue_error:NULL,true,&finish_error)){
+            succeeded=false;*e=finish_error;
+        }else if(!succeeded){*e=original;if(e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"%s",failure?failure:"YouTube source scan failed");}
+    }
+    if(!succeeded){free(*json);*json=NULL;*length=0;}else vr_error_clear(e);
+    return succeeded;
+}
+void vr_youtube_subscription_free(vr_youtube_subscription_due *d){
+    if(d){scan_feed_clear(&d->feed);if(d->proof){vr_crypto_clear(d->proof,strlen(d->proof));free(d->proof);}
+        vr_crypto_clear(d,sizeof(*d));free(d);}
 }
