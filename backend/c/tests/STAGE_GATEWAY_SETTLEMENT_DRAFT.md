@@ -10,7 +10,10 @@ remote-render specialized settlement remain independent.
 Only exact simple nonparallel Subtitle/Dubbing. Outbound B196 retains private
 verified wire frame and exact original leased request; immediate completed
 (default result {}, including null) or skipped (reason/default) builds typed
-result wrapper with recursive Value last-wins, then transaction with exact
+result wrapper with recursive Value last-wins. B209: the mutable skipped
+object must be serialized/reparsed before copying its immutable root
+(`vr_json_root_value` returns NULL for mutable documents); preserve exact
+custom/default reason object, never substitute JSON null. Then transaction with exact
 parent/workflow/job lock, immutable original payload/current lease.
 Accepted ticket remains B196 awaiting. Distinct callback owner binds exact
 DB, WorkItem and raw authenticated frame/ticket; owner unminted/hard false,

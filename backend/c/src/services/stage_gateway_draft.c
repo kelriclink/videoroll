@@ -361,11 +361,18 @@ static bool result_wrapper(vr_json_document *d,bool callback,vr_gateway_state st
         vr_json_value detail=vr_json_object_get_value(d,root,"detail");
         if(detail&&!vr_json_value_is_null(d,detail)&&!vr_json_value_is_string(d,detail,&reason,&n))goto done;
         /* Immediate skip result is an object. Wrap it after construction. */
-        vr_json_document *skip=NULL;
+        vr_json_document *skip=NULL,*immutable=NULL;
+        char *encoded=NULL;size_t encoded_len=0;
         if(!vr_json_parse("{}",2,2,&skip,e))goto done;
+        /* vr_json_root_value has no mutable-node handle. Serialize and
+         * parse the actual projected object before copying its root;
+         * a NULL root would otherwise insert JSON null as the result. */
         ok=vr_json_object_set_string(skip,"skipped",reason,n,e)&&
-           vr_json_object_copy_value_last(out,"result",skip,vr_json_root_value(skip),e);
-        vr_json_document_free(skip);if(!ok)goto done;
+           vr_json_write(skip,&encoded,&encoded_len,e)&&encoded_len<=BODY_CAP&&
+           vr_json_parse(encoded,encoded_len,BODY_CAP,&immutable,e)&&vr_json_root_is_object(immutable)&&
+           vr_json_object_copy_value_last(out,"result",immutable,vr_json_root_value(immutable),e);
+        if(encoded){wipe(encoded,encoded_len);free(encoded);}
+        vr_json_document_free(immutable);vr_json_document_free(skip);if(!ok)goto done;
     }else if(!callback&&(!result||vr_json_value_is_null(d,result))){
         vr_json_document *empty_result=NULL;
         if(!vr_json_parse("{}",2,2,&empty_result,e))goto done;
