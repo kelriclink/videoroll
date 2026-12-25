@@ -1118,3 +1118,78 @@ or outside archive files.
 - Inventory remains 153 implemented, 43 partial, 21 not started and
   0/217 contract_verified. Scoped test evidence does not promote full-route
   or full Worker certification. Fresh transfers and ingress blockers remain.
+
+### B66b, B67 and B68: scoped batch reconcile, typed model-directory errors and offline ingress policy
+
+- B66b publication batch reconciliation: original Rust private
+  `bilibili_batch_reconcile_v1.rs::reconcile_native_sau` with native events
+  disabled, synthetic receipt/currentness/lock/state/parent transaction and
+  replay/rollback/concurrency projections. No actual platform submission,
+  receipt acquisition, outbox execution or production handler. Earlier
+  actual differential failures were diagnosed precisely as C UPDATE
+  `publish_batches` SQLSTATE 42P08 (parameter type inference), confirmed by
+  private diagnostic `wc_job_P3flxkCh3CFs0qZu` terminal 1. Fixed both uses
+  of the same parameter with explicit text types, matching Rust SQLx typed
+  binding; removed temporary diagnostic configuration and raw log inspection.
+  Final candidate `632cb6d59a1665308ef21d42245df66374a2dcba`, stable patch
+  `9edf460fb8fc1cc70a335a7b978a01ce729c3892`, independently reviewed.
+  Exact Rust library test build `wc_job_s7gsMwMbOt2KLhYo` terminal 0; corrected
+  C fixture build `wc_job_98VyFEwk9naAF146` terminal 0; actual corrected
+  `wc_job_iINqFnrbj5uydVXF` terminal 0, 44 exact plus 1 concurrent;
+  final diagnostic-free `wc_job_jqDQAZbxloHg9gL2` terminal 0, 44+1;
+  B65 parent regression `wc_job_C0qwcgU5c5kERPhH` terminal 0, 88+1.
+  See NATIVE_BATCH_RECONCILE.md for bounded scope and exact private evidence.
+- B67 `POST /subtitle/embedding/models/list` matches qualified typed request
+  error positions and body details for recognized bool/map/sequence and
+  duplicate field cases. Actual pinned Rust Axum/Serde oracle uses extracted
+  original ModelDirRequest; initial 97/121 exact, 24 duplicate-position
+  mismatches resolved by the bounded whitespace step matching Serde end_map.
+  Existing success/ignored raw numeric behavior, generic unqualified/syntax/
+  numeric errors and all resource bounds remain unchanged. Candidate
+  `8fd688cbaf4059d6d3e19afeb9facbfa89537240`, stable
+  `44d19a0338556f6af8dafe60439e3208ea1c55fb`, independently reviewed.
+  Corrected incremental build `wc_job_mwu2hzyfcy_XQzqb` terminal 0; pure
+  `wc_job__7ptwHSVsQBW5xa_` terminal 0 (121 exact + existing parser unit);
+  actual private `wc_job_-43_QkZ7QYshvs_g` terminal 0 (242 qualified
+  canonical API/HMAC error comparisons, 8 synthetic success pairs, auth
+  refusals, unchanged private PG and owned trace/cleanup). No real model or
+  production filesystem access, full route certification or ingress change.
+- B68 standalone SAU method/path recognition manifest and pure byte-vector
+  test only: 12 reviewed method/auth/disposition rows, public health distinct,
+  canonical platform/UUID, conservative unknown/ambiguous rejection and
+  literal query split. Classification is not authorization or gate runtime.
+  Candidate `f2382103e64b073732b91cacd952bd1c32b4cbb2`, stable
+  `d9756c7cd99afabae52c020c72959f301d6d461e`, independently reviewed.
+  98 offline vectors passed after correcting netns preflight only (initial
+  sysfs view was inherited, Python did not run); independent final-source
+  rerun in actual distinct lo-only/no-route netns passed. See
+  tests/SAU_RAW_POLICY_MANIFEST.md for limitations. No actual network request,
+  write registration, gateway install or composed ingress qualification.
+- Final combined source `e5a118d8266fbe278ca365582b913ef2e63a6490`, all 12
+  reviewed nonshared blobs and three stable patches independently verified;
+  Rust subtree `e73ace4992c718b3844975a2d06328bfaec904ca` exactly matches
+  B66b private test-only source. Intermediate merged C default/fixture build
+  `wc_job_8n5GAxZi-7BYAt1w` terminal 0, route audit, AST and B68 pure98.
+  Final incremental `wc_job_K87b7yFQgm5tasCQ` compiled all default and
+  explicit targets and passed 217-route audit; overall exit 1 due mistaken
+  Python AST filename in wrapper. Corrected invocation only (no source or
+  rebuild), AST, B68 offline98 and source/hash/namespace checks passed.
+  Final combined C runtime SHA256
+  `884e55c49b67c2675d991546bb27e3dca8cd600e5782b4dac7558576fdf071e2`;
+  posting fixture `ff19fb381b4f2a3009f89fce536e41b90b23733a6507f9af03e83b629de3798e`;
+  embedding driver `7d4fad03ac03a7b19029ca1ff33c7f8083d402ee6b915e6a3f32c06d243034ea`;
+  Rust posting test `5cf41e8e119eae3d4ea35d77d484c4f23087504029fdf9832b3ec2bf3bf7956a`;
+  original Rust HTTP reference
+  `9a1e6b1b4d35d5d0f35c94174af7edcf3ba76d4108bbfcf89aea953a73e4a38d`;
+  pinned pure oracle `c244ce6d732fa4591cfb304b16008f4b763ab7a531d6a7785a07ec2246ce3180`.
+  Actual final merged tests all terminal 0: `wc_job_XZHLIoU63g4xhZgZ`
+  posting44+1; `wc_job_eLhZqTPIqj-q8226` B65 parent88+1;
+  `wc_job_Hk62ZOHW51cOsGAG` B67 pure121+parser unit;
+  `wc_job_5eB542V3IbImqlZp` B67 canonical wire242+8 and auth checks.
+  Sequential private Unix PG, exact source/hash fences, trace/owned cleanup
+  confirmed; B67 entire private database unchanged. No production deployment.
+- Inventory remains 153 implemented, 43 partial, 21 not started, 0/217
+  contract_verified. B66b is test-only synthetic transaction, B67 remains
+  partial, B68 offline manifest only. Fresh download scope/cover gates and
+  full raw-ingress qualification (first ingress before rewrite, distinct
+  UDS ACLs, TLS/H2/H3/internal HMAC/worker/upload/WebSocket cases) remain held.
