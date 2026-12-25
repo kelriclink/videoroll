@@ -83,6 +83,23 @@ int vr_dictionary_upload_stream_finish(vr_dictionary_upload_stream **stream,vr_d
 bool vr_dictionary_upload_stream_abort(vr_dictionary_upload_stream **stream,vr_error *error);
 void vr_dictionary_stream_receipt_free(vr_dictionary_stream_receipt *receipt);
 
+/* B194 unminted independent archive/DB worker authority; no constructor.
+ * Known archive is never rolled back on config or transaction failure.
+ * Each operation reports private evidence, not a wire response. Retain
+ * opaque stream for unknown or confirmed archive until owner acknowledges;
+ * release refuses uncertainty. All normal builds remain hard-held. */
+typedef struct vr_dictionary_import_owner vr_dictionary_import_owner;
+typedef struct vr_dictionary_owned_stream vr_dictionary_owned_stream;
+typedef struct {bool archive_confirmed,commit_confirmed,uncertain;} vr_dictionary_owned_evidence;
+int vr_dictionary_owned_begin(const vr_dictionary_import_owner *,vr_db_pool *,pthread_mutex_t *,
+    const char *media,int64_t deadline_ms,const atomic_bool *,const atomic_bool *,
+    vr_dictionary_owned_stream **,vr_error *);
+int vr_dictionary_owned_feed(vr_dictionary_owned_stream *,const void *,size_t,vr_error *);
+int vr_dictionary_owned_finish(vr_dictionary_owned_stream *,char **response,vr_error *);
+bool vr_dictionary_owned_abort(vr_dictionary_owned_stream **,vr_error *);
+vr_dictionary_owned_evidence vr_dictionary_owned_state(const vr_dictionary_owned_stream *);
+bool vr_dictionary_owned_release(vr_dictionary_owned_stream **,vr_error *);
+
 /* Shared read-only canonical multipart field visitor. Existing dictionary
  * importer is unchanged. Callback receives borrowed spans, no file writes.
  * Non-200 callback status is terminal; malformed framing returns 400. */

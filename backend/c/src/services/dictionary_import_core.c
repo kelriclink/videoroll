@@ -17,6 +17,9 @@
 #include <stdio.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <fcntl.h>
+#include <linux/openat2.h>
 #include <unistd.h>
 #include <string.h>
 
@@ -969,7 +972,7 @@ done:
 typedef struct {
     parser p;vr_db_transaction *tx;char source_id[37],batch_id[37];
     size_t parsed,upserted,skipped;int64_t max_entries;
-    double deadline;bool failed;const atomic_bool *cancelled;
+    double deadline;bool failed,strict;const atomic_bool *cancelled,*stopping;
 } persist_state;
 static double monotonic_now(void) {
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return -1.;
@@ -977,7 +980,7 @@ static double monotonic_now(void) {
 }
 static bool persist_time(persist_state *s){
     double now=monotonic_now();
-    if(s->cancelled&&atomic_load(s->cancelled)){
+    if((s->cancelled&&atomic_load(s->cancelled))||(s->stopping&&atomic_load(s->stopping))){
         vr_error_set(s->p.error,VR_ERROR_UNAVAILABLE,"dictionary import cancelled");return false;
     }
     if(now<0.||now>=s->deadline){
@@ -989,6 +992,14 @@ static bool command(vr_db_transaction *tx,const char *sql,int count,const char *
     vr_db_result *result=NULL;
     bool okay=vr_db_transaction_query(tx,sql,count,params,&result,error);
     vr_db_result_free(result);return okay;
+}
+static bool command_owned(persist_state *s,const char *sql,int count,const char *const *params,vr_error *error){
+    if(!s->strict)return command(s->tx,sql,count,params,error);
+    vr_db_result *r=NULL;unsigned long rows=0;
+    bool ok=vr_db_transaction_query(s->tx,sql,count,params,&r,error)&&vr_db_result_affected_rows(r,&rows)&&rows==1UL;
+    vr_db_result_free(r);
+    if(!ok&&error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_CONFLICT,"dictionary required row was not written");
+    return ok;
 }
 static bool returning_id(vr_db_transaction *tx,const char *sql,int count,const char *const *params,char id[37],vr_error *error){
     vr_db_result *result=NULL;bool okay=false;
@@ -1077,7 +1088,7 @@ static bool persist_draft(const vr_json_document *doc,vr_json_value row,size_t i
     if(!vr_json_value_write(doc,field(doc,row,"quality"),64U,&param[13],&length,error))goto done;
     const char *values[16]={s->source_id,s->batch_id};
     for(size_t i=0;i<14;++i){if(!param[i])goto done;values[i+2]=param[i];}
-    okay=command(s->tx,
+    okay=command_owned(s,
         "INSERT INTO translation_dictionary_entries "
         "(id,source_id,batch_id,source_lang,target_lang,term,normalized_term,translations,translation_text,pos,definition,domain,tags,aliases,examples,metadata,quality,enabled,updated_at) "
         "VALUES(gen_random_uuid(),$1::uuid,$2::uuid,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16::double precision,TRUE,now()) "
@@ -1131,10 +1142,100 @@ static bool persist_stream_visit(const char *json,size_t length,void *context,vr
     return okay;
 }
 
+/* B194: independent private root and exact DB identity. The owner type
+ * is opaque; no registration or issuer exists. A numeric flag alone
+ * cannot read a path/DB or allow an archive operation. */
+struct vr_dictionary_import_owner {
+    vr_db_pool *db;pthread_mutex_t *lane;pid_t pid,tid;
+    int root_fd;dev_t root_dev,mnt_dev,net_dev;ino_t root_ino,mnt_ino,net_ino;
+    uint64_t mount;char root[701],system_id[32],marker[65];
+    bool exclusive_root,exclusive_db,private_mount,no_routes,single_mount_tree;
+};
+static bool dictionary_owner_authority(void){return false;}
+static const vr_dictionary_import_owner *dictionary_registered_owner=NULL;
+static bool dictionary_mount(int fd,uint64_t expected){
+    struct statx st={0};
+    return fd>=0&&statx(fd,"",AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW,STATX_MNT_ID,&st)==0&&
+        (st.stx_mask&STATX_MNT_ID)&&st.stx_mnt_id==expected;
+}
+static bool dictionary_ns(const vr_dictionary_import_owner *o){
+    struct stat m,n,pm,pn;
+    return stat("/proc/self/ns/mnt",&m)==0&&stat("/proc/self/ns/net",&n)==0&&
+        stat("/proc/1/ns/mnt",&pm)==0&&stat("/proc/1/ns/net",&pn)==0&&
+        m.st_dev==o->mnt_dev&&m.st_ino==o->mnt_ino&&n.st_dev==o->net_dev&&n.st_ino==o->net_ino&&
+        (m.st_dev!=pm.st_dev||m.st_ino!=pm.st_ino)&&(n.st_dev!=pn.st_dev||n.st_ino!=pn.st_ino);
+}
+static int dictionary_open(int fd,const char *key,uint64_t flags,bool same_mount){
+    struct open_how h={.flags=flags|O_CLOEXEC,.resolve=RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS};
+    if(same_mount)h.resolve|=RESOLVE_NO_XDEV;
+    return (int)syscall(SYS_openat2,fd,key,&h,sizeof(h));
+}
+static bool dictionary_owner_current(const vr_dictionary_import_owner *o,vr_db_pool *db,pthread_mutex_t *lane){
+    if(!dictionary_owner_authority()||!o||o!=dictionary_registered_owner||!db||!lane||
+       o->db!=db||o->lane!=lane||o->root_fd<3||o->pid!=getpid()||o->tid!=(pid_t)syscall(SYS_gettid)||
+       !o->exclusive_root||!o->exclusive_db||!o->private_mount||!o->no_routes||!o->single_mount_tree||
+       !memchr(o->root,0,sizeof(o->root))||o->root[0]!='/'||!vr_storage_key_valid(o->root+1,strlen(o->root+1))||
+       !memchr(o->system_id,0,sizeof(o->system_id))||!o->system_id[0]||
+       !memchr(o->marker,0,sizeof(o->marker))||!o->marker[0]||!dictionary_ns(o))return false;
+    for(const char *p=o->system_id;*p;p++)if(*p<'0'||*p>'9')return false;
+    const char *configured=getenv("SUBTITLE_DICTIONARY_DATA_DIR");
+    if(!configured||strcmp(configured,o->root))return false; /* relative/default path held */
+    struct stat a,b;int slash=open("/",O_PATH|O_DIRECTORY|O_CLOEXEC);
+    if(slash<0)return false;
+    int named=dictionary_open(slash,o->root+1,O_PATH|O_DIRECTORY,false);close(slash);
+    bool ok=named>=0&&fstat(named,&a)==0&&fstat(o->root_fd,&b)==0&&
+        S_ISDIR(a.st_mode)&&S_ISDIR(b.st_mode)&&a.st_uid==geteuid()&&b.st_uid==a.st_uid&&
+        (a.st_mode&0777)==0700&&a.st_mode==b.st_mode&&a.st_dev==o->root_dev&&a.st_ino==o->root_ino&&
+        a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&dictionary_mount(named,o->mount)&&dictionary_mount(o->root_fd,o->mount);
+    if(named>=0)close(named);return ok;
+}
+static bool dictionary_db_identity(const vr_dictionary_import_owner *o,vr_db_transaction *tx,vr_error *e){
+    if(!o||!tx||!dictionary_owner_current(o,o->db,o->lane))return false;
+    vr_db_result *r=NULL;const char *p[]={o->system_id,o->marker};
+    bool ok=vr_db_transaction_query(tx,"SELECT current_database()='postgres' AND current_user='postgres' AND inet_server_addr() IS NULL"
+      " AND (SELECT system_identifier::text FROM pg_control_system())=$1"
+      " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b194.synthetic.dictionary' AND value_json=to_jsonb($2::text))",2,p,&r,e);
+    const char *v=ok&&vr_db_result_rows(r)==1U?vr_db_result_value(r,0,0,NULL):NULL;
+    ok=v&&!strcmp(v,"t");vr_db_result_free(r);return ok;
+}
+/* Preflight the exact generated ancestor chain before the existing
+ * no-replace writer opens anything. Missing suffix is safe only under
+ * independently proved exclusive same-mount owner, never caller path. */
+static bool dictionary_target(const vr_dictionary_import_owner *o,const char *path){
+    if(!o||!path||!dictionary_owner_current(o,o->db,o->lane))return false;
+    size_t n=strlen(o->root);
+    if(strncmp(path,o->root,n)||strncmp(path+n,"/imports/",9U)||!vr_storage_key_valid(path+n+1,strlen(path+n+1)))return false;
+    const char *relative=path+n+1,*slash=relative;
+    while((slash=strchr(slash,'/'))!=NULL){
+        size_t count=(size_t)(slash-relative);char ancestor[1025];
+        if(!count||count>=sizeof(ancestor))return false;
+        memcpy(ancestor,relative,count);ancestor[count]=0;
+        int fd=dictionary_open(o->root_fd,ancestor,O_PATH|O_DIRECTORY,true);
+        if(fd<0)return errno==ENOENT&&dictionary_owner_current(o,o->db,o->lane);
+        bool ok=dictionary_mount(fd,o->mount);close(fd);if(!ok)return false;
+        ++slash;
+    }
+    return dictionary_owner_current(o,o->db,o->lane);
+}
+static bool dictionary_archive_current(const vr_dictionary_import_owner *o,const vr_dictionary_stream_receipt *r){
+    if(!o||!r||r->fd<0||!r->archive_path||!dictionary_owner_current(o,o->db,o->lane))return false;
+    size_t n=strlen(o->root);const char *path=r->archive_path;
+    if(strncmp(path,o->root,n)||strncmp(path+n,"/imports/",9U)||!vr_storage_key_valid(path+n+1,strlen(path+n+1)))return false;
+    int fd=dictionary_open(o->root_fd,path+n+1,O_RDONLY|O_NOFOLLOW|O_NONBLOCK,true);
+    struct stat a,b;
+    bool ok=fd>=0&&fstat(fd,&a)==0&&fstat(r->fd,&b)==0&&S_ISREG(a.st_mode)&&S_ISREG(b.st_mode)&&
+        a.st_nlink==1&&b.st_nlink==1&&a.st_uid==geteuid()&&a.st_uid==b.st_uid&&a.st_gid==b.st_gid&&a.st_mode==b.st_mode&&
+        a.st_size>=0&&(uint64_t)a.st_size==r->size&&stream_identity(&a,&b)&&dictionary_mount(fd,o->mount)&&dictionary_mount(r->fd,o->mount);
+    if(fd>=0)close(fd);return ok;
+}
 static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,const char *fields,size_t fields_length,
                       const char *filename,const char *trusted_archive_path,const unsigned char *bytes,size_t length,
-                      int archive_fd,uint64_t expected_size,const char *expected_sha,char **response,vr_error *error){
+                      int archive_fd,uint64_t expected_size,const char *expected_sha,char **response,vr_error *error,
+                      const vr_dictionary_import_owner *owner,const vr_dictionary_stream_receipt *receipt,
+                      const atomic_bool *stopping,int64_t owner_deadline,vr_dictionary_owned_evidence *effects){
     vr_error_clear(error);
+    if(owner&&(!effects||!receipt||!response||*response||!dictionary_owner_current(owner,db,lane)||
+       !dictionary_archive_current(owner,receipt)))return false;
     bool streaming=archive_fd>=0;
     if(response)*response=NULL;
     if(!db||!response||!trusted_archive_path||!trusted_archive_path[0]||
@@ -1148,7 +1249,7 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
     }
     char *config=NULL,*drafts=NULL,*payload=NULL;vr_json_document *cfg=NULL,*draft_doc=NULL;
     vr_db_result *result=NULL;persist_state s={.p={.error=error}};
-    s.cancelled=cancelled;
+    s.cancelled=cancelled;s.stopping=stopping;s.strict=owner!=NULL;
     bool okay=false,enabled=false,locked=false;int64_t priority=0;char priority_buf[32],size_buf[32],hash[65];
     char parsed[32],upserted[32],skipped[32],max_entries[32];unsigned char digest[32];
     struct stat archive_identity;
@@ -1191,6 +1292,7 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
             vr_error_set(error,VR_ERROR_CONFLICT,"dictionary archive size does not match receipt");goto done;
         }
         double start=monotonic_now();if(start<0.)goto done;s.deadline=start+30.;
+        if(owner&&(double)owner_deadline/1000.<s.deadline)s.deadline=(double)owner_deadline/1000.;
         uint64_t actual=0;
         if(!vr_storage_fd_sha256_controlled(archive_fd,hash,&actual,archive_hash_guard,&guard,error)||
            !archive_hash_guard(&guard,error))goto done;
@@ -1225,7 +1327,8 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
         }
     }
     if(!persist_time(&s)||(streaming&&!archive_unchanged(&guard,error))||!vr_db_transaction_begin(db,&s.tx,error)||
-       !command(s.tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,error)||!persist_time(&s))goto done;
+       !command(s.tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,error)||!persist_time(&s)||
+       (owner&&(!dictionary_db_identity(owner,s.tx,error)||!dictionary_archive_current(owner,receipt))))goto done;
     if(!returning_id(s.tx,
        "INSERT INTO translation_dictionary_sources "
        "(id,name,slug,description,source_lang,target_lang,format,license,license_url,source_url,version,attribution,domain,priority,enabled,metadata,updated_at) "
@@ -1240,8 +1343,17 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
        "(id,source_id,status,filename,archive_path,file_sha256,file_size_bytes,format,import_mode,requested_by,started_at,updated_at) "
        "VALUES(gen_random_uuid(),$1::uuid,'running',$2,$3,$4,$5::bigint,$6,$7,'manual',now(),now()) RETURNING id::text",
        7,(const char*const[]){s.source_id,filename,trusted_archive_path,hash,size_buf,source_params[5],mode},s.batch_id,error))goto done;
-    if(strcmp(mode,"replace")==0&&!command(s.tx,"DELETE FROM translation_dictionary_entries WHERE source_id=$1::uuid",
+    if(strcmp(mode,"replace")==0){
+        if(!command(s.tx,"DELETE FROM translation_dictionary_entries WHERE source_id=$1::uuid",
                                            1,(const char*const[]){s.source_id},error))goto done;
+        if(owner){
+            if(!vr_db_transaction_query(s.tx,"SELECT NOT EXISTS(SELECT 1 FROM translation_dictionary_entries WHERE source_id=$1::uuid)",
+                1,(const char*const[]){s.source_id},&result,error))goto done;
+            const char *v=vr_db_result_rows(result)==1U?vr_db_result_value(result,0,0,NULL):NULL;
+            if(!v||strcmp(v,"t"))goto done;
+            vr_db_result_free(result);result=NULL;
+        }
+    }
     if(streaming){
         uint64_t emitted=0;
         bool received=xml_stream?
@@ -1257,7 +1369,7 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
         }
     }else (void)vr_json_array_visit(draft_doc,vr_json_root_value(draft_doc),persist_draft,&s);
     if(s.failed||!persist_time(&s))goto done;
-    if(!command(s.tx,"UPDATE translation_dictionary_sources SET entry_count=(SELECT LEAST(COUNT(*),2147483647)::integer FROM translation_dictionary_entries WHERE source_id=$1::uuid),updated_at=now() WHERE id=$1::uuid",
+    if(!command_owned(&s,"UPDATE translation_dictionary_sources SET entry_count=(SELECT LEAST(COUNT(*),2147483647)::integer FROM translation_dictionary_entries WHERE source_id=$1::uuid),updated_at=now() WHERE id=$1::uuid",
                 1,(const char*const[]){s.source_id},error))goto done;
     (void)snprintf(parsed,sizeof(parsed),"%zu",s.parsed);(void)snprintf(upserted,sizeof(upserted),"%zu",s.upserted);
     (void)snprintf(skipped,sizeof(skipped),"%zu",s.skipped);(void)snprintf(max_entries,sizeof(max_entries),"%lld",(long long)s.max_entries);
@@ -1269,11 +1381,31 @@ static bool persist_impl(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool 
         5,(const char*const[]){s.batch_id,parsed,upserted,skipped,max_entries},&result,error))goto done;
     size_t n=0;const char *json=vr_db_result_rows(result)==1?vr_db_result_value(result,0,0,&n):NULL;
     if(!json||!(payload=strndup(json,n))||!persist_time(&s)||(streaming&&!archive_unchanged(&guard,error)))goto done;
+    if(owner){
+        vr_db_result_free(result);result=NULL;
+        /* Exact scoped final physical source/batch receipt before commit.
+         * Repeated identical terms can legitimately upsert the same row;
+         * enforce each affected write and final count, not unique=upserts. */
+        if(!vr_db_transaction_query(s.tx,"SELECT (b.stats||jsonb_build_object('source_id',b.source_id,'batch_id',b.id,'status',b.status,'sha256',b.file_sha256))::text"
+           " FROM translation_dictionary_import_batches b JOIN translation_dictionary_sources d ON d.id=b.source_id"
+           " WHERE b.id=$1::uuid AND b.source_id=$2::uuid AND b.status='succeeded'"
+           " AND b.filename=$3 AND b.archive_path=$4 AND b.file_sha256=$5 AND b.file_size_bytes=$6::bigint"
+           " AND b.format=$7 AND b.import_mode=$8 AND b.requested_by='manual' AND b.error='' AND b.finished_at IS NOT NULL"
+           " AND b.stats=jsonb_build_object('parsed',$9::bigint,'upserted',$10::bigint,'skipped',$11::bigint,'max_entries',$12::bigint,'full_import',$12::bigint=0)"
+           " AND d.slug=$13 AND d.metadata=jsonb_build_object('last_import_sha256',$5::text)"
+           " AND d.entry_count=(SELECT LEAST(COUNT(*),2147483647)::integer FROM translation_dictionary_entries WHERE source_id=d.id)",
+           13,(const char*const[]){s.batch_id,s.source_id,filename,trusted_archive_path,hash,size_buf,source_params[5],mode,
+                                 parsed,upserted,skipped,max_entries,source_params[1]},&result,error))goto done;
+        const char *actual=vr_db_result_rows(result)==1U?vr_db_result_value(result,0,0,NULL):NULL;
+        if(!actual||strcmp(actual,payload)||!dictionary_archive_current(owner,receipt)||
+           !dictionary_db_identity(owner,s.tx,error)||!persist_time(&s))goto done;
+    }
     okay=vr_db_transaction_commit(s.tx,error);s.tx=NULL;
+    if(effects){effects->commit_confirmed=okay;if(!okay)effects->uncertain=true;}
     if(okay){*response=payload;payload=NULL;}
 done:
-    if(s.tx)vr_db_transaction_rollback(s.tx);
-    if(locked)(void)pthread_mutex_unlock(lane);
+    if(s.tx){vr_db_transaction_rollback(s.tx);if(effects)effects->uncertain=true;}
+    if(locked){int unlock=pthread_mutex_unlock(lane);if(effects&&unlock!=0){effects->uncertain=true;okay=false;}}
     vr_db_result_free(result);free(config);free(drafts);free(payload);
     vr_json_document_free(cfg);vr_json_document_free(draft_doc);if(s.p.cm)ucasemap_close(s.p.cm);
     if(!okay&&error&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"dictionary import persistence failed");
@@ -1283,13 +1415,13 @@ done:
 bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t fields_length,
                       const char *filename,const char *trusted_archive_path,const unsigned char *bytes,size_t length,
                       char **response,vr_error *error){
-    return persist_impl(db,NULL,NULL,fields,fields_length,filename,trusted_archive_path,bytes,length,-1,0,NULL,response,error);
+    return persist_impl(db,NULL,NULL,fields,fields_length,filename,trusted_archive_path,bytes,length,-1,0,NULL,response,error,NULL,NULL,NULL,0,NULL);
 }
 bool vr_dictionary_import_persist_stream_fd(vr_db_pool *db,pthread_mutex_t *lane,const atomic_bool *cancelled,
                       const char *fields,size_t fields_length,const char *filename,const char *trusted_archive_path,
                       int archive_fd,uint64_t expected_size,const char *expected_sha,char **response,vr_error *error){
     return persist_impl(db,lane,cancelled,fields,fields_length,filename,trusted_archive_path,NULL,0,
-                        archive_fd,expected_size,expected_sha,response,error);
+                        archive_fd,expected_size,expected_sha,response,error,NULL,NULL,NULL,0,NULL);
 }
 
 #define MP_FIELD_MAX 8192U
@@ -1571,7 +1703,8 @@ struct vr_dictionary_upload_stream {
     unsigned char suffix_first;size_t suffix_n,final_n;
     char headers[MP_HEADERS_MAX+4U];size_t headers_n;
     char field_name[MP_FIELD_MAX+1U],field[MP_FIELD_MAX];size_t field_n,field_count;
-    bool file_part,file_seen,file_complete,in_part;
+    bool file_part,file_seen,file_complete,in_part,cleanup_uncertain;
+    const vr_dictionary_import_owner *owned_root;
     char sink[64U*1024U];size_t sink_n;
     uint64_t body_bytes,file_bytes;
     yyjson_mut_doc *fields;yyjson_mut_val *obj;
@@ -1590,7 +1723,7 @@ static int mp_stream_fail(vr_dictionary_upload_stream *s,int status,vr_error *er
     s->phase=MP_STREAM_BAD;s->status=status;
     vr_error cleanup;
     if(!vr_storage_new_stream_abort(&s->writer,&cleanup)){
-        s->failure=cleanup;s->status=500;
+        s->failure=cleanup;s->status=500;s->cleanup_uncertain=true;
     }
     if(error)*error=s->failure;
     return s->status;
@@ -1679,8 +1812,14 @@ static int mp_stream_headers(vr_dictionary_upload_stream *s,vr_error *error){
         s->file_seen=true;s->filename=strdup(has_filename?filename:"dictionary.dat");
         if(!s->filename)return mp_stream_fail(s,500,error,"dictionary multipart stream allocation failed");
         char key[1025];const char *anchor=NULL;
-        if(!archive_key(s->root,s->filename,key,s->archive_path,&anchor,error)||
-           !vr_storage_new_stream_begin(anchor,key,&s->writer,error))return mp_stream_fail(s,500,error,NULL);
+        if(!archive_key(s->root,s->filename,key,s->archive_path,&anchor,error))return mp_stream_fail(s,500,error,NULL);
+        const char *writer_key=key;
+        if(s->owned_root){
+            if(!dictionary_target(s->owned_root,s->archive_path))
+                return mp_stream_fail(s,500,error,"dictionary archive target not qualified");
+            anchor=s->owned_root->root;writer_key=s->archive_path+strlen(anchor)+1U;
+        }
+        if(!vr_storage_new_stream_begin(anchor,writer_key,&s->writer,error))return mp_stream_fail(s,500,error,NULL);
         s->digest=EVP_MD_CTX_new();
         if(!s->digest||EVP_DigestInit_ex(s->digest,EVP_sha256(),NULL)!=1)
             return mp_stream_fail(s,500,error,"dictionary upload hash failed");
@@ -1825,6 +1964,111 @@ done:
     return status;
 }
 
+/* B194: no duplicate multipart decoder or archive writer. The scope
+ * retains the exact generated archive path even when legacy storage
+ * helpers consumed their failure handles; no blind retry/deletion then.
+ * Supervisor issuance, descriptor-only writer and recovery are held. */
+struct vr_dictionary_owned_stream {
+    const vr_dictionary_import_owner *owner;vr_db_pool *db;pthread_mutex_t *lane;
+    vr_dictionary_upload_stream *stream;vr_dictionary_stream_receipt *receipt;
+    const atomic_bool *cancel,*stopping;int64_t deadline;bool terminal;
+    char planned_archive[1026];vr_dictionary_owned_evidence effects;
+};
+static bool dictionary_owned_live(vr_dictionary_owned_stream *s){
+    double now=monotonic_now();
+    return s&&s->cancel&&s->stopping&&!atomic_load(s->cancel)&&!atomic_load(s->stopping)&&
+        now>=0.&&now<(double)s->deadline/1000.;
+}
+static bool dictionary_owned_current(vr_dictionary_owned_stream *s){
+    return s&&dictionary_owner_current(s->owner,s->db,s->lane);
+}
+static void dictionary_plan(vr_dictionary_owned_stream *s){
+    if(s->stream&&s->stream->archive_path[0])memcpy(s->planned_archive,s->stream->archive_path,sizeof(s->planned_archive));
+}
+int vr_dictionary_owned_begin(const vr_dictionary_import_owner *owner,vr_db_pool *db,pthread_mutex_t *lane,
+    const char *media,int64_t deadline,const atomic_bool *cancel,const atomic_bool *stopping,
+    vr_dictionary_owned_stream **out,vr_error *error){
+    if(!out||*out||!dictionary_owner_authority())return 501;
+#if !defined(VR_WITH_QUALIFIED_DICTIONARY_IMPORT) || VR_WITH_QUALIFIED_DICTIONARY_IMPORT != 1
+    (void)owner;(void)db;(void)lane;(void)media;(void)deadline;(void)cancel;(void)stopping;(void)error;return 501;
+#else
+    if(!error||!media||!dictionary_owner_current(owner,db,lane))return 501;
+    vr_dictionary_owned_stream *s=calloc(1,sizeof(*s));if(!s)return 500;
+    s->owner=owner;s->db=db;s->lane=lane;s->cancel=cancel;s->stopping=stopping;s->deadline=deadline;
+    if(!dictionary_owned_live(s)){free(s);return 503;}
+    int status=vr_dictionary_upload_stream_begin(media,owner->root,cancel,&s->stream,error);
+    if(status!=200||!s->stream){if(s->stream){s->effects.uncertain=true;*out=s;return 501;}free(s);return status==200?500:status;}
+    s->stream->owned_root=owner;*out=s;return 100;
+#endif
+}
+int vr_dictionary_owned_feed(vr_dictionary_owned_stream *s,const void *data,size_t n,vr_error *error){
+    if(!dictionary_owner_authority()||!s||s->terminal||s->effects.uncertain||!s->stream||!error)return 501;
+    if(!dictionary_owned_current(s)){s->effects.uncertain=true;return 501;}
+    if(!dictionary_owned_live(s))return 503; /* owner must abort exact scope */
+    if(!data||!n||n>256U*1024U)return 400;
+    int status=vr_dictionary_upload_stream_feed(s->stream,data,n,error);dictionary_plan(s);
+    /* Underlying create/publish error may consume a failed handle.
+     * Any failed receive after a generated path requires reconciliation;
+     * cannot claim that a directory or temp file was removed. */
+    if(status!=200&&(s->planned_archive[0]||s->stream->cleanup_uncertain))s->effects.uncertain=true;
+    if(!dictionary_owned_current(s))s->effects.uncertain=true;
+    return s->effects.uncertain?501:status==200?100:status;
+}
+int vr_dictionary_owned_finish(vr_dictionary_owned_stream *s,char **response,vr_error *error){
+    if(!dictionary_owner_authority()||!s||s->terminal||s->effects.uncertain||!s->stream||
+       !response||*response||!error)return 501;
+    if(!dictionary_owned_current(s)){s->effects.uncertain=true;return 501;}
+    if(!dictionary_owned_live(s))return 503;
+    dictionary_plan(s);s->terminal=true; /* single permitted completion */
+    int status=vr_dictionary_upload_stream_finish(&s->stream,&s->receipt,error);
+    if(status!=200||!s->receipt){
+        s->effects.uncertain=s->planned_archive[0]||s->stream||s->receipt||status==200;
+        return s->effects.uncertain?501:status;
+    }
+    s->effects.archive_confirmed=true; /* durable receive even before config */
+    if(!dictionary_owned_current(s)||!dictionary_archive_current(s->owner,s->receipt)){
+        s->effects.uncertain=true;return 501;
+    }
+    if(!dictionary_owned_live(s))return 503;
+    vr_dictionary_stream_receipt *r=s->receipt;
+    bool ok=persist_impl(s->db,s->lane,s->cancel,r->fields_json,strlen(r->fields_json),r->filename,r->archive_path,
+        NULL,0,r->fd,r->size,r->sha256,response,error,s->owner,r,s->stopping,s->deadline,&s->effects);
+    if(!dictionary_owned_current(s)||!dictionary_archive_current(s->owner,r))s->effects.uncertain=true;
+    if(s->effects.uncertain||!dictionary_owned_live(s)){free(*response);*response=NULL;return s->effects.uncertain?501:503;}
+    if(ok&&s->effects.commit_confirmed&&*response)return 200;
+    free(*response);*response=NULL;
+    return error->code==VR_ERROR_INVALID_ARGUMENT?400:error->code==VR_ERROR_CONFLICT?409:error->code==VR_ERROR_UNAVAILABLE?503:500;
+}
+vr_dictionary_owned_evidence vr_dictionary_owned_state(const vr_dictionary_owned_stream *s){
+    return s?s->effects:(vr_dictionary_owned_evidence){0};
+}
+bool vr_dictionary_owned_abort(vr_dictionary_owned_stream **owned,vr_error *error){
+    if(!dictionary_owner_authority()||!owned||!*owned)return false;
+    vr_dictionary_owned_stream *s=*owned;
+    if(s->terminal||s->effects.uncertain||s->effects.archive_confirmed)return false;
+    if(!dictionary_owned_current(s)){s->effects.uncertain=true;return false;}
+    dictionary_plan(s);
+    if(!vr_dictionary_upload_stream_abort(&s->stream,error)||!dictionary_owned_current(s)){
+        s->effects.uncertain=true;return false;
+    }
+    /* Existing abort proves exact writer cleanup; generated empty parent
+     * directories and helper cleanup residuals are qualification holds. */
+    *owned=NULL;free(s);return true;
+}
+bool vr_dictionary_owned_release(vr_dictionary_owned_stream **owned,vr_error *error){
+    if(!dictionary_owner_authority()||!owned||!*owned)return false;
+    vr_dictionary_owned_stream *s=*owned;
+    if(!s->terminal||s->stream||s->effects.uncertain)return false;
+    if(!dictionary_owned_current(s)||(s->receipt&&!dictionary_archive_current(s->owner,s->receipt))){
+        s->effects.uncertain=true;vr_error_set(error,VR_ERROR_CONFLICT,"dictionary archive owner changed; retained");return false;
+    }
+    if(s->receipt&&s->receipt->fd>=0){
+        int fd=s->receipt->fd;s->receipt->fd=-1; /* never retry an uncertain close */
+        if(close(fd)!=0){s->effects.uncertain=true;vr_error_set(error,VR_ERROR_CONFLICT,"dictionary archive descriptor close uncertain; retained");return false;}
+    }
+    vr_dictionary_stream_receipt_free(s->receipt);*owned=NULL;free(s);return true;
+}
+
 int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const char *boundary,
                                    const char *body,size_t length,const atomic_bool *cancelled,char **response,vr_error *error){
     if(!response)return 500;
@@ -1847,7 +2091,7 @@ int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const ch
      * is the same as reviewed no-replace storage helper. */
     if(!vr_storage_new_file_finish(file,true,error)){status=500;goto done;}
     if(!persist_impl(db,lane,cancelled,upload.fields,strlen(upload.fields),upload.filename,path,
-                     (const unsigned char*)upload.file.s,upload.file.n,-1,0,NULL,response,error)){
+                     (const unsigned char*)upload.file.s,upload.file.n,-1,0,NULL,response,error,NULL,NULL,NULL,0,NULL)){
         status=error&&error->code==VR_ERROR_INVALID_ARGUMENT?400:error&&error->code==VR_ERROR_CONFLICT?409:
                error&&error->code==VR_ERROR_UNAVAILABLE?503:500;goto done;
     }

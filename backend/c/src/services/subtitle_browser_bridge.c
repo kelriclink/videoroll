@@ -42,6 +42,9 @@ static void held(vr_subtitle_browser_result *r){
 #include <pthread.h>
 #include <stdatomic.h>
 #include <strings.h>
+#if defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
+#include "videoroll/dictionary_import_core.h"
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
 #include "videoroll/subtitle_knowledge_execution.h"
 #include "videoroll/subtitle_knowledge_import_validate.h"
@@ -66,6 +69,9 @@ typedef struct {const char *bytes;size_t length;} span;
  * client bool/header can substitute normalized LWS URI. Request consumed
  * once, owned by worker; cancel/stopping/lane outlive all worker effects. */
 static unsigned char authority;
+#if defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
+static unsigned char dictionary_authority,dictionary_parser_authority,dictionary_event_authority;
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
 static unsigned char knowledge_authority,knowledge_parser_authority;
 #endif
@@ -86,6 +92,13 @@ struct vr_subtitle_browser_request {
     const vr_config *config;
     vr_db_pool *database;
     atomic_bool consumed;
+#if defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
+    const unsigned char *dictionary_marker,*dictionary_parser_marker;
+    const vr_dictionary_import_owner *dictionary_owner;
+    int64_t dictionary_deadline;
+    uint64_t dictionary_body_length;
+    bool dictionary_length_known,dictionary_no_body_delivered,dictionary_framing_exact;
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
     const unsigned char *knowledge_marker,*knowledge_parser_marker;
     const vr_diagnostic_route_owner *knowledge_owner;
@@ -975,5 +988,147 @@ bool vr_subtitle_browser_upload_abort(vr_subtitle_browser_upload **owned){
     *owned=NULL;free(s);return true;
 #else
     (void)owned;return false;
+#endif
+}
+
+/* B194 raw streaming dictionary owner. No constructor, no listener
+ * callback, no body parser that could mint the proof. */
+static bool dictionary_browser_authority(void){return false;}
+static bool dictionary_result_fresh(const vr_subtitle_browser_dictionary_result *r){
+    return r&&fresh(&r->reply)&&!r->archive_confirmed&&!r->commit_confirmed&&!r->uncertain;
+}
+void vr_subtitle_browser_dictionary_result_clear(vr_subtitle_browser_dictionary_result *r){
+    if(r&&!r->uncertain&&!r->reply.model_ownership_uncertain&&!r->reply.retained_model){vr_subtitle_browser_result_clear(&r->reply);memset(r,0,sizeof(*r));}
+}
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
+struct vr_subtitle_browser_dictionary_stream {
+    const unsigned char *marker;vr_dictionary_owned_stream *ticket;
+    uint64_t next_sequence,received,expected;bool length_known,terminal,retained;
+};
+struct vr_subtitle_browser_dictionary_event {
+    const unsigned char *marker;vr_subtitle_browser_dictionary_stream *owner;
+    uint64_t sequence,offset;span bytes;
+    bool terminal,framing_complete;atomic_bool consumed;
+};
+static const route dictionary_import_route={"import_dictionary_view","POST","/api/v1/subtitle/dictionaries/import","","",
+    VR_SUBTITLE_PARAM_NONE,DICT_SOURCES,WRITE|IO|DESTRUCTIVE,SELF};
+static void dictionary_result(vr_subtitle_browser_dictionary_stream *s,vr_subtitle_browser_dictionary_result *r){
+    vr_dictionary_owned_evidence e=vr_dictionary_owned_state(s->ticket);
+    s->retained=s->retained||e.uncertain;r->archive_confirmed=e.archive_confirmed;
+    r->commit_confirmed=e.commit_confirmed;r->uncertain=s->retained;
+    if(r->uncertain)held(&r->reply);
+}
+static bool dictionary_event(vr_subtitle_browser_dictionary_stream *s,vr_subtitle_browser_dictionary_event *e,bool terminal){
+    if(!s||s->marker!=&dictionary_authority||s->retained||s->terminal||!s->ticket||
+       !e||e->marker!=&dictionary_event_authority||e->owner!=s||e->terminal!=terminal||
+       e->sequence!=s->next_sequence||s->next_sequence==UINT64_MAX||e->offset!=s->received||
+       (terminal?(e->bytes.length!=0U||!e->framing_complete|| (s->length_known&&s->received!=s->expected)):
+        (!e->bytes.bytes||!e->bytes.length||e->bytes.length>256U*1024U||e->framing_complete)))return false;
+    bool unused=false;if(!atomic_compare_exchange_strong(&e->consumed,&unused,true))return false;
+    ++s->next_sequence;return true;
+}
+#endif
+void vr_subtitle_browser_dictionary_begin(vr_db_pool *db,const vr_config *config,vr_subtitle_browser_request *request,
+    vr_subtitle_browser_dictionary_stream **owned,vr_subtitle_browser_dictionary_result *out){
+    if(!dictionary_result_fresh(out)||!owned||*owned)return;
+    held(&out->reply);if(!dictionary_browser_authority())return;
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
+    if(!request||request->dictionary_marker!=&dictionary_authority||request->dictionary_parser_marker!=&dictionary_parser_authority||
+       !request->dictionary_owner||!request->shared_lane||!request->dictionary_no_body_delivered||
+       !request->dictionary_framing_exact||request->body.length||!secondary(WRITE|IO|DESTRUCTIVE)||
+       !authorize_request(db,config,request,&out->reply))return;
+    const vr_subtitle_gateway_proof proof={.trusted_complete_raw_target=true,.browser_authenticated=true};
+    vr_subtitle_gateway_plan plan=vr_subtitle_gateway_classify(&proof,request->method.bytes,request->method.length,
+        request->raw_target.bytes,request->raw_target.length);
+    if(plan.decision!=VR_SUBTITLE_GATEWAY_HANDLER_PLAN||!plan.handler||strcmp(plan.handler,dictionary_import_route.handler)||
+       plan.query_present||!literal_route(request,&plan,&dictionary_import_route)||!single_header(request->content_type))return;
+    char boundary[71];if(!vr_dictionary_import_boundary(request->content_type.bytes,boundary)){rejected(&out->reply,400,false);return;}
+    if(request->dictionary_length_known&&request->dictionary_body_length>VR_DICTIONARY_STREAM_MULTIPART_MAX){
+        rejected(&out->reply,413,false);return;
+    }
+    vr_subtitle_browser_dictionary_stream *s=calloc(1,sizeof(*s));if(!s){rejected(&out->reply,500,false);return;}
+    s->marker=&dictionary_authority;s->length_known=request->dictionary_length_known;s->expected=request->dictionary_body_length;
+    vr_error error={0};int status=vr_dictionary_owned_begin(request->dictionary_owner,db,request->shared_lane,
+        request->content_type.bytes,request->dictionary_deadline,request->cancel,request->stopping,&s->ticket,&error);
+    if(status==100&&s->ticket){*owned=s;literal(&out->reply,100U,"application/json",NULL);return;}
+    if(s->ticket||status==100){*owned=s;s->retained=true;dictionary_result(s,out);return;}
+    free(s);rejected(&out->reply,status,false);
+#else
+    (void)db;(void)config;(void)request;
+#endif
+}
+void vr_subtitle_browser_dictionary_feed(vr_subtitle_browser_dictionary_stream **owned,
+    vr_subtitle_browser_dictionary_event *event,vr_subtitle_browser_dictionary_result *out){
+    if(!dictionary_result_fresh(out)||!owned||!*owned)return;
+    held(&out->reply);if(!dictionary_browser_authority())return;
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
+    vr_subtitle_browser_dictionary_stream *s=*owned;
+    if(!dictionary_event(s,event,false))return;
+    uint64_t n=(uint64_t)event->bytes.length;
+    int status=413;vr_error error={0};
+    if(s->received<=VR_DICTIONARY_STREAM_MULTIPART_MAX&&n<=VR_DICTIONARY_STREAM_MULTIPART_MAX-s->received&&
+       (!s->length_known||(s->received<=s->expected&&n<=s->expected-s->received))){
+        s->received+=n;status=vr_dictionary_owned_feed(s->ticket,event->bytes.bytes,event->bytes.length,&error);
+    }
+    dictionary_result(s,out);if(s->retained)return;
+    if(status==100){literal(&out->reply,100U,"application/json",NULL);return;}
+    if(!vr_subtitle_browser_dictionary_abort(owned)){s->retained=true;dictionary_result(s,out);return;}
+    rejected(&out->reply,status,false);
+#else
+    (void)event;
+#endif
+}
+void vr_subtitle_browser_dictionary_finish(vr_subtitle_browser_dictionary_stream **owned,
+    vr_subtitle_browser_dictionary_event *event,vr_subtitle_browser_dictionary_result *out){
+    if(!dictionary_result_fresh(out)||!owned||!*owned)return;
+    held(&out->reply);if(!dictionary_browser_authority())return;
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
+    vr_subtitle_browser_dictionary_stream *s=*owned;
+    if(!dictionary_event(s,event,true))return;
+    char *payload=NULL;vr_error error={0};
+    int status=vr_dictionary_owned_finish(s->ticket,&payload,&error);dictionary_result(s,out);
+    if(s->retained){free(payload);return;}
+    /* Terminal event consumed. No second finish, even if response absent.
+     * Explicit owner acknowledge/release only, or exact prearchive abort
+     * if finish was stopped before actual archive attempt. */
+    if(!out->archive_confirmed&&status==503){
+        if(!vr_subtitle_browser_dictionary_abort(owned)){s->retained=true;dictionary_result(s,out);free(payload);return;}
+        free(payload);rejected(&out->reply,status,false);return;
+    }
+    s->terminal=true;
+    if(status==200&&(!out->archive_confirmed||!out->commit_confirmed||!payload)){
+        s->retained=true;dictionary_result(s,out);free(payload);return;
+    }
+    finish(&out->reply,status,false,payload);
+#else
+    (void)event;
+#endif
+}
+bool vr_subtitle_browser_dictionary_abort(vr_subtitle_browser_dictionary_stream **owned){
+    if(!dictionary_browser_authority()||!owned||!*owned)return false;
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
+    vr_subtitle_browser_dictionary_stream *s=*owned;vr_error error={0};
+    if(s->retained||s->terminal||s->marker!=&dictionary_authority)return false;
+    if(!vr_dictionary_owned_abort(&s->ticket,&error)){s->retained=true;return false;}
+    *owned=NULL;free(s);return true;
+#else
+    return false;
+#endif
+}
+bool vr_subtitle_browser_dictionary_release(vr_subtitle_browser_dictionary_stream **owned){
+    if(!dictionary_browser_authority()||!owned||!*owned)return false;
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
+    vr_subtitle_browser_dictionary_stream *s=*owned;vr_error error={0};
+    if(s->retained||!s->terminal||s->marker!=&dictionary_authority)return false;
+    if(!vr_dictionary_owned_release(&s->ticket,&error)){s->retained=true;return false;}
+    *owned=NULL;free(s);return true;
+#else
+    return false;
 #endif
 }

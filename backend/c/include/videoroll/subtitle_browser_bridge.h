@@ -37,4 +37,25 @@ void vr_subtitle_browser_upload_feed(vr_subtitle_browser_upload **,vr_subtitle_b
 void vr_subtitle_browser_upload_finish(vr_subtitle_browser_upload **,vr_subtitle_browser_upload_event *,
     vr_subtitle_browser_result *);
 bool vr_subtitle_browser_upload_abort(vr_subtitle_browser_upload **);
+
+/* B194 separately owned dictionary multipart receive, never model upload
+ * or buffered generic dispatch. Raw listener/parser/worker proof unminted.
+ * Every result starts empty. Archive and DB commit are distinct evidence;
+ * observe before clear/release. Unknown retains exact **stream and root
+ * authority; no retry, abort or release after uncertainty. */
+typedef struct vr_subtitle_browser_dictionary_stream vr_subtitle_browser_dictionary_stream;
+typedef struct vr_subtitle_browser_dictionary_event vr_subtitle_browser_dictionary_event;
+typedef struct {
+    vr_subtitle_browser_result reply;
+    bool archive_confirmed,commit_confirmed,uncertain;
+} vr_subtitle_browser_dictionary_result;
+void vr_subtitle_browser_dictionary_result_clear(vr_subtitle_browser_dictionary_result *);
+void vr_subtitle_browser_dictionary_begin(vr_db_pool *,const vr_config *,
+    vr_subtitle_browser_request *,vr_subtitle_browser_dictionary_stream **,vr_subtitle_browser_dictionary_result *);
+void vr_subtitle_browser_dictionary_feed(vr_subtitle_browser_dictionary_stream **,
+    vr_subtitle_browser_dictionary_event *,vr_subtitle_browser_dictionary_result *);
+void vr_subtitle_browser_dictionary_finish(vr_subtitle_browser_dictionary_stream **,
+    vr_subtitle_browser_dictionary_event *,vr_subtitle_browser_dictionary_result *);
+bool vr_subtitle_browser_dictionary_abort(vr_subtitle_browser_dictionary_stream **);
+bool vr_subtitle_browser_dictionary_release(vr_subtitle_browser_dictionary_stream **);
 #endif
