@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "videoroll/sau_process_draft.h"
+#include "sau_process_bridge_internal.h"
 #include "videoroll/sau_config_policy.h"
 #include "videoroll/crypto.h"
 #include <errno.h>
@@ -30,12 +31,12 @@ struct vr_sau_process_draft{
     vr_sau_process_operator op;
     vr_sau_draft_work work;
     char meta_hash[65],name_hash[65],credential_hash[65],started[96],rotation[96];
-    char account[65],cookie_name[100],cookie_hash[65],video_path[96],cover_path[96];
+    char account[65],cookie_name[100],cookie_hash[65],refresh_hash[65],video_path[96],cover_path[96];
     int executable,cwd,cookies,video,cover,cookie;
     struct stat es,ds,cs,vs,ts,ks;
     char *argv[20];size_t argc;
     unsigned timeout;
-    bool preflight_attempted,prepared,cookie_created,attempted,terminal,observed,cleanup,uncertain;
+    bool preflight_attempted,prepared,cookie_created,attempted,terminal,observed,cleanup,uncertain,refresh_attempted,refresh_written;
     pid_t child;
     void *reaper;
     vr_sau_observed_exit result;
@@ -309,7 +310,13 @@ static bool refreshed(vr_sau_process_draft *p,bool *available){
     size_t n=(size_t)a.st_size;unsigned char *bytes=malloc(n?n:1U);if(!bytes){close(fd);return false;}
     size_t got=0;while(got<n){ssize_t k=read(fd,bytes+got,n-got);if(k<0&&errno==EINTR)continue;if(k<=0)break;got+=(size_t)k;}
     bool stable=got==n&&fd_same(fd,&a,true)&&cookie_identity(p,NULL);
-    if(stable){*available=state_shape(bytes,n,false);if(!*available)stable=false;}
+    if(stable){
+        *available=state_shape(bytes,n,false);
+#if defined(VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE) && VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE == 1
+        if(*available&&!hash(bytes,n,p->refresh_hash))*available=false;
+#endif
+        if(!*available)stable=false;
+    }
     vr_crypto_clear(bytes,n);free(bytes);close(fd);return stable;
 }
 bool vr_sau_process_launch_draft(vr_sau_process_draft *p,const vr_sau_worker_claim_view *view,
@@ -421,4 +428,53 @@ bool vr_sau_process_draft_close(vr_sau_process_draft **ref,vr_error *e){
     for(size_t i=0;i<sizeof(fds)/sizeof(*fds);i++)if(fds[i]>=0)close(fds[i]);
     for(size_t i=0;i<p->argc;i++){vr_crypto_clear(p->argv[i],strlen(p->argv[i]));free(p->argv[i]);}
     vr_crypto_clear(p,sizeof(*p));free(p);*ref=NULL;return true;
+}
+
+static bool process_refresh_authority(void){return false;}
+typedef struct {vr_sau_refresh_consumer use;void *context;} refresh_sink;
+static bool dbplain(void *context,const char *canonical,size_t n,vr_error *e){
+    refresh_sink *s=context;static const char prefix[]="dbplain:v1:";
+    if(!s->use||!canonical||!n||n>2U*STATE_MAX||memchr(canonical,0,n))return false;
+    size_t length=sizeof(prefix)-1U+n;char *out=malloc(length+1U);if(!out)return false;
+    memcpy(out,prefix,sizeof(prefix)-1U);memcpy(out+sizeof(prefix)-1U,canonical,n);out[length]=0;
+    bool ok=s->use(s->context,out,length,e);vr_crypto_clear(out,length+1U);free(out);return ok;
+}
+bool vr_sau_process_consume_refresh_draft(vr_sau_process_draft *p,const vr_sau_worker_claim_view *v,const char *started,
+    vr_sau_refresh_consumer consumer,void *context,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE) || VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE != 1
+    (void)p;(void)v;(void)started;(void)consumer;(void)context;return hold(e,"SAU refreshed registry authority unavailable");
+#else
+    if(!process_refresh_authority()||!enabled()||!p||!v||!current(p,v)||!started||strcmp(started,p->started)||!consumer||
+       !p->attempted||!p->terminal||!p->observed||!p->cleanup||p->uncertain||p->refresh_attempted||
+       p->result.kind!=VR_SAU_OBS_EXIT||p->result.exit_code||!p->result.refreshed_credential_available||!digest(p->refresh_hash))
+        return hold(e,"SAU refreshed credential ownership not qualified");
+    p->refresh_attempted=true;
+    struct stat a,b;if(!cookie_identity(p,&a)||a.st_size<=0||(uint64_t)a.st_size>STATE_MAX)return false;
+    int fd=openat(p->cookies,p->cookie_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(fd<0)return false;
+    bool ok=false;size_t n=(size_t)a.st_size,got=0;unsigned char *bytes=malloc(n);
+    if(!bytes||fstat(fd,&b)!=0||!same(&a,&b,true))goto done;
+    while(got<n){ssize_t k=read(fd,bytes+got,n-got);if(k<0&&errno==EINTR)continue;if(k<=0)goto done;got+=(size_t)k;}
+    if(!fd_same(fd,&a,true)||!cookie_identity(p,NULL)||!equals_hash(bytes,n,p->refresh_hash))goto done;
+    refresh_sink sink={consumer,context};
+    ok=vr_sau_canonical_process_consume_private(bytes,n,dbplain,&sink,e);
+    if(ok)p->refresh_written=true;
+done:
+    if(bytes){vr_crypto_clear(bytes,n);free(bytes);}close(fd);return ok?true:hold(e,"SAU refreshed credential file retained for reconciliation");
+#endif
+}
+bool vr_sau_process_refresh_committed_draft(vr_sau_process_draft *p,const vr_sau_worker_claim_view *v,const char *started,
+    vr_sau_refresh_commit_proof *ticket,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE) || VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE != 1
+    (void)p;(void)v;(void)started;(void)ticket;return hold(e,"SAU refreshed commit authority unavailable");
+#else
+    if(!process_refresh_authority()||!enabled()||!p||!current(p,v)||!started||strcmp(started,p->started)||
+       !p->refresh_attempted||!p->refresh_written||!p->observed||!p->terminal||!p->cleanup||p->uncertain||
+       !p->result.refreshed_credential_available||!ticket||!vr_sau_worker_consume_refresh_commit_draft(ticket,v,started,e))
+        return hold(e,"SAU refreshed committed proof unavailable");
+    char expected[65];bool available=false;memcpy(expected,p->refresh_hash,sizeof(expected));
+    if(!refreshed(p,&available)||!available||strcmp(expected,p->refresh_hash)||!cookie_cleanup(p)){
+        p->uncertain=true;return hold(e,"SAU credential cleanup uncertain after committed receipt");
+    }
+    p->result.refreshed_credential_available=false;return true;
+#endif
 }

@@ -1,4 +1,5 @@
 #include "videoroll/sau_canonical_policy.h"
+#include "sau_process_bridge_internal.h"
 #include "videoroll/crypto.h"
 #include "yyjson.h"
 #include <stdint.h>
@@ -217,3 +218,18 @@ vr_sau_canonical_result vr_sau_account_write_secret(const unsigned char *raw,siz
     clear_output(&out);return r;
 }
 #endif
+/* Keep existing test digest/compare untouched. A separate non-exported
+ * borrowed-byte adapter uses the exact qualified canonical subset only
+ * after independently minted authority (none currently). */
+static bool canonical_registry_authority(void){return false;}
+bool vr_sau_canonical_process_consume_private(const unsigned char *raw,size_t n,vr_sau_refresh_consumer consumer,void *ctx,vr_error *e){
+#if defined(VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE) && VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE == 1
+    if(canonical_registry_authority()&&consumer){
+        output out={0};bool ok=canonical(raw,n,&out)==VR_SAU_CANONICAL_OK&&consumer(ctx,(const char*)out.data,out.size,e);
+        clear_output(&out);return ok;
+    }
+#else
+    (void)raw;(void)n;(void)consumer;(void)ctx;
+#endif
+    (void)e;return false;
+}

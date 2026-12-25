@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_publish_lifecycle_draft.h"
+#include "sau_process_bridge_internal.h"
 #include "videoroll/sau_direct_admission.h"
 #include "videoroll/publish_cancel_reconcile.h"
 #include "videoroll/storage.h"
@@ -98,8 +99,9 @@ static bool lock_ledgers(vr_db_transaction *tx,const vr_sau_draft_work *w,vr_db_
         query(tx,"SELECT id FROM outbox_events WHERE id=$1::uuid FOR UPDATE",1,(const char *const[]){w->event},r,e)&&vr_db_result_rows(*r)==1U&&
         query(tx,"SELECT id FROM operation_inbox WHERE operation_key=$1 FOR UPDATE",1,(const char *const[]){w->key},r,e)&&vr_db_result_rows(*r)==1U;
 }
-bool vr_sau_publish_claim_draft(vr_db_pool *db,bool enabled,const char *m,unsigned timeout,const atomic_bool *cancel,
-    vr_sau_draft_claim_result *result,vr_sau_draft_work *w,vr_error *e){
+static bool claim_registry_authority(void){return false;}
+static bool claim_impl(vr_db_pool *db,bool enabled,const char *m,unsigned timeout,const atomic_bool *cancel,
+    vr_sau_draft_claim_result *result,vr_sau_draft_work *w,vr_sau_claim_capture_hook capture,void *context,vr_error *e){
     if(!result||!w)return false;*result=VR_SAU_DRAFT_HOLD;memset(w,0,sizeof(*w));
     if(!enabled||timeout<1U||timeout>14400U)return hold(e,"SAU native worker not qualified");
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false,yes=false;
@@ -160,11 +162,26 @@ bool vr_sau_publish_claim_draft(vr_db_pool *db,bool enabled,const char *m,unsign
     if(!active(cancel)||!changed(tx,"UPDATE operation_inbox SET status='processing',lease_owner=$2,lease_until=now()+($3::bigint*interval '1 second'),heartbeat_at=now(),attempt_count=attempt_count+1,updated_at=now() WHERE operation_key=$1 AND runtime_engine='" ENGINE "' AND status='pending'",3,i,&r,e)||
        !changed(tx,"UPDATE publish_jobs SET lease_owner=$2,lease_until=now()+($3::bigint*interval '1 second'),heartbeat_at=now(),updated_at=now() WHERE id=$1::uuid",3,j,&r,e)||
        !changed(tx,"UPDATE outbox_events SET status='native_running',lease_owner=$2,lease_until=now()+($3::bigint*interval '1 second'),heartbeat_at=now(),attempt_count=attempt_count+1,updated_at=now() WHERE id=$1::uuid",3,ev,&r,e)||
-       !active(cancel)||!marker_tx(tx,m,&r,e)||!commit(&tx,e))goto done;
+       !active(cancel)||!marker_tx(tx,m,&r,e)||
+       (capture&&w->account_valid&&(!claim_registry_authority()||!capture(context,tx,m,w,e)||!active(cancel)))||
+       !commit(&tx,e))goto done;
     *result=VR_SAU_DRAFT_CLAIMED;ok=true;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
     if(!ok||*result!=VR_SAU_DRAFT_CLAIMED)memset(w,0,sizeof(*w));return ok;
+}
+bool vr_sau_publish_claim_draft(vr_db_pool *db,bool enabled,const char *m,unsigned timeout,const atomic_bool *cancel,
+    vr_sau_draft_claim_result *result,vr_sau_draft_work *w,vr_error *e){
+    return claim_impl(db,enabled,m,timeout,cancel,result,w,NULL,NULL,e);
+}
+bool vr_sau_publish_claim_with_capture_draft(vr_db_pool *db,bool enabled,const char *m,unsigned timeout,const atomic_bool *cancel,
+    vr_sau_draft_claim_result *result,vr_sau_draft_work *w,vr_sau_claim_capture_hook capture,void *context,vr_error *e){
+#if defined(VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE) && VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE == 1
+    if(claim_registry_authority()&&capture)return claim_impl(db,enabled,m,timeout,cancel,result,w,capture,context,e);
+#else
+    (void)db;(void)enabled;(void)m;(void)timeout;(void)cancel;(void)result;(void)w;(void)capture;(void)context;
+#endif
+    return hold(e,"SAU exact process claim registry authority unavailable");
 }
 bool vr_sau_publish_media_snapshot_draft(vr_db_pool *db,const char *m,const vr_sau_draft_work *w,
     const atomic_bool *cancel,bool *owned,vr_error *e){

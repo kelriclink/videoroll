@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_worker_observed_draft.h"
+#include "sau_process_bridge_internal.h"
 #include "videoroll/publish_cancel_reconcile.h"
 #include "videoroll/crypto.h"
 #include "videoroll/agent_verification.h"
@@ -14,6 +15,12 @@ struct vr_sau_worker_claim_proof {
     char marker[37],metadata[65],name[65],credential[65],rotation[96],started_at[96];
     bool has_rotation,marked,attempted,finish_attempted;
 };
+struct vr_sau_refresh_commit_proof{
+    vr_sau_draft_work work;char metadata[65],name[65],old_credential[65],rotation[96],started[96];bool consumed;
+};
+void vr_sau_worker_refresh_commit_free(vr_sau_refresh_commit_proof *p){
+    if(p){vr_crypto_clear(p,sizeof(*p));free(p);}
+}
 static bool enabled(void){
 #if defined(VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER == 1
     return true;
@@ -217,9 +224,9 @@ typedef struct {
     bool timed_out;
     char code_text[16];
 } outcome;
-static bool classify(const vr_sau_observed_exit *v,outcome *out,vr_error *e){
+static bool classify(const vr_sau_observed_exit *v,outcome *out,bool allow_refresh,vr_error *e){
     *out=(outcome){.state="unknown"};
-    if(!v->cleanup_confirmed||v->refreshed_credential_available)
+    if(!v->cleanup_confirmed||(v->refreshed_credential_available&&(!allow_refresh||v->kind!=VR_SAU_OBS_EXIT||v->exit_code!=0)))
         return hold(e,"SAU process ownership/cleanup or refreshed credential outcome not qualified");
     switch(v->kind){
     case VR_SAU_OBS_EXIT:
@@ -274,9 +281,10 @@ static bool observed_visible(vr_db_pool *db,const char *m,const vr_sau_worker_cl
     bool ok=begin(db,m,cancel,&tx,&r,e)&&observed_fence(tx,p,&r,e);
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
-bool vr_sau_worker_finish_observed_draft(vr_db_pool *db,const char *m,
+static bool refresh_registry_authority(void){return false;}
+static bool finish_impl(vr_db_pool *db,const char *m,
     vr_sau_worker_claim_proof *p,vr_sau_worker_observer observer,void *context,
-    const atomic_bool *cancel,vr_error *e){
+    vr_sau_refresh_write_hook refresh,void *refresh_context,vr_sau_refresh_commit_proof **committed,const atomic_bool *cancel,vr_error *e){
     if(!enabled()||!p||!m||strcmp(m,p->marker)||!p->marked||p->finish_attempted||!observer||
        !work_ok(&p->work)||!observed_visible(db,m,p,cancel,e))return hold(e,"SAU observed finalization not qualified");
     /* No arbitrary caller-provided exit status. Observer is a separately
@@ -284,9 +292,16 @@ bool vr_sau_worker_finish_observed_draft(vr_db_pool *db,const char *m,
      * only report a terminal outcome, never execute a browser or retry. */
     vr_sau_worker_claim_view snapshot=view(p);vr_sau_observed_exit observed={0};outcome result={0};
     p->finish_attempted=true;
-    if(!observer(context,&snapshot,p->started_at,&observed,cancel,e)||!active(cancel)||!classify(&observed,&result,e))
+    if(!observer(context,&snapshot,p->started_at,&observed,cancel,e)||!active(cancel)||!classify(&observed,&result,refresh!=NULL,e))
         return hold(e,"SAU observed process result not qualified");
     const vr_sau_draft_work *w=&p->work;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
+    vr_sau_refresh_commit_proof *ticket=NULL;
+    if(observed.refreshed_credential_available){
+        if(!committed||*committed||(ticket=calloc(1,sizeof(*ticket)))==NULL)goto done;
+        ticket->work=*w;memcpy(ticket->metadata,p->metadata,65U);memcpy(ticket->name,p->name,65U);
+        memcpy(ticket->old_credential,p->credential,65U);memcpy(ticket->rotation,p->rotation,sizeof(ticket->rotation));
+        memcpy(ticket->started,p->started_at,sizeof(ticket->started));
+    }
     if(!begin(db,m,cancel,&tx,&r,e))goto done;
     /* Original Task->Account->job->event->inbox order. Parent may now
      * have changed; old receipt still settles, but task update is fenced. */
@@ -307,6 +322,11 @@ bool vr_sau_worker_finish_observed_draft(vr_db_pool *db,const char *m,
        " WHERE id=$1::uuid AND lease_owner=$2::text AND state::text='submitting' AND task_id=$7::uuid"
        " AND account_id IS NOT DISTINCT FROM $8::uuid AND batch_id IS NOT DISTINCT FROM $12::uuid AND operation_key=$9::text AND platform::text=$10::text"
        " AND started_at=$11::timestamptz AND COALESCE(external_id,'')='' AND COALESCE(external_url,'')='' AND COALESCE(bvid,'')='' AND COALESCE(aid,'')=''",12,j,&r,e))goto done;
+    /* Original finalize conditional credential update after publication
+     * receipt and before inbox/outbox/batch, same transaction. Hook
+     * owns process cookie, original credential CAS, no raw DTO. */
+    if(observed.refreshed_credential_available&&(!refresh_registry_authority()||!refresh||
+       !refresh(refresh_context,tx,&snapshot,p->started_at,e)))goto done;
     const char *i[]={w->key,w->owner,result.state,w->job};
     if(!changed(tx,"WITH receipt AS MATERIALIZED (SELECT jsonb_build_object('status',$3::text,'job_id',$4::text) value)"
        " UPDATE operation_inbox SET status='completed',result_json=CASE WHEN result_json IS NULL THEN receipt.value"
@@ -330,8 +350,41 @@ bool vr_sau_worker_finish_observed_draft(vr_db_pool *db,const char *m,
            " WHERE id=$1::uuid AND status::text NOT IN ('published','canceled')",3,task,&r,e))goto done;
     }
     if(!active(cancel)||!marker_tx(tx,m,&r,e)||!commit(&tx,e))goto done;
-    ok=true;
+    if(ticket){*committed=ticket;ticket=NULL;}ok=true;
 done:
+    vr_sau_worker_refresh_commit_free(ticket);
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
     return ok?true:hold(e,"SAU observed receipt transaction could not be confirmed");
+}
+
+bool vr_sau_worker_finish_observed_draft(vr_db_pool *db,const char *m,
+    vr_sau_worker_claim_proof *p,vr_sau_worker_observer observer,void *context,
+    const atomic_bool *cancel,vr_error *e){
+    return finish_impl(db,m,p,observer,context,NULL,NULL,NULL,cancel,e);
+}
+bool vr_sau_worker_started_snapshot_draft(vr_sau_worker_claim_proof *p,vr_sau_worker_claim_view *out,const char **started,vr_error *e){
+    if(!refresh_registry_authority()||!enabled()||!p||!p->marked||!out||!started||!p->started_at[0])
+        return hold(e,"SAU process started snapshot not qualified");
+    *out=view(p);*started=p->started_at;return true;
+}
+bool vr_sau_worker_finish_with_refresh_draft(vr_db_pool *db,const char *m,vr_sau_worker_claim_proof *p,
+    vr_sau_worker_observer observer,void *context,vr_sau_refresh_write_hook refresh,void *refresh_context,
+    vr_sau_refresh_commit_proof **committed,const atomic_bool *cancel,vr_error *e){
+#if defined(VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE) && VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE == 1
+    if(refresh_registry_authority()&&refresh&&committed&&!*committed)return finish_impl(db,m,p,observer,context,refresh,refresh_context,committed,cancel,e);
+#else
+    (void)db;(void)m;(void)p;(void)observer;(void)context;(void)refresh;(void)refresh_context;(void)committed;(void)cancel;
+#endif
+    return hold(e,"SAU process refresh registry authority unavailable");
+}
+
+bool vr_sau_worker_consume_refresh_commit_draft(vr_sau_refresh_commit_proof *t,const vr_sau_worker_claim_view *v,const char *started,vr_error *e){
+    if(!refresh_registry_authority()||!t||!v||!v->work||!started||t->consumed)return hold(e,"SAU refreshed commit proof not qualified");
+    const vr_sau_draft_work *a=&t->work,*b=v->work;
+    if(strcmp(a->task,b->task)||strcmp(a->job,b->job)||strcmp(a->event,b->event)||strcmp(a->account,b->account)||
+       strcmp(a->platform,b->platform)||strcmp(a->batch,b->batch)||strcmp(a->owner,b->owner)||strcmp(a->key,b->key)||
+       strcmp(a->generation,b->generation)||strcmp(t->started,started)||strcmp(t->metadata,v->metadata_sha256)||
+       strcmp(t->name,v->account_name_sha256)||strcmp(t->old_credential,v->stored_credential_sha256)||
+       strcmp(t->rotation,v->rotated_at?v->rotated_at:""))return hold(e,"SAU refreshed commit identity changed");
+    t->consumed=true;return true;
 }
