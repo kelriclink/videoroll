@@ -226,6 +226,12 @@ bool vr_cleanup_fixture_fence_lease_draft(vr_cleanup_fixture_fs *f,vr_db_transac
     strcpy(f->lease_owner,owner);return true;
 }
 void vr_cleanup_fixture_scope_hold_draft(vr_cleanup_fixture_fs *f){if(f)f->tainted=true;}
+bool vr_cleanup_fixture_scope_lease_matches_draft(vr_cleanup_fixture_fs *f,vr_db_pool *db,const char *owner,vr_error *e){
+    if(!vr_cleanup_fixture_scope_verify_draft(f,db,VR_CLEANUP_SCOPE_TERMINAL,e)||
+       !owner||!*owner||!f->lease_owner[0]||strcmp(f->lease_owner,owner)||f->fence_tx||f->commit_pending||f->active_stages)
+        return refused(e,"terminal progress lease not owned");
+    return true;
+}
 bool vr_cleanup_fixture_scope_note_lease_draft(vr_cleanup_fixture_fs *f,const char *owner,vr_error *e){
     if(!f||f->tainted||!root_exact(f)||!owner||!*owner||strlen(owner)>=sizeof(f->lease_owner)||
        (*f->lease_owner&&strcmp(f->lease_owner,owner)))return refused(e,"cleanup scope lease owner not qualified");

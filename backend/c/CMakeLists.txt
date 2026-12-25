@@ -348,7 +348,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
             tests/maintenance_cleanup_fixture.c
             src/services/terminal_cleanup_plan_fixture.c
             src/services/maintenance_cleanup_fs_fixture.c
-            src/services/workdir_cleanup_receipt_fixture.c)
+            src/services/workdir_cleanup_receipt_fixture.c
+            src/services/maintenance_request_draft.c)
         target_link_libraries(vr_maintenance_cleanup_fixture PRIVATE vr_services vr_yyjson)
         target_compile_options(vr_maintenance_cleanup_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-UNDEBUG>)
     endif()

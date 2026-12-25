@@ -52,6 +52,7 @@ bool vr_cleanup_fixture_producer_fence_draft(vr_db_pool *,vr_cleanup_fixture_fs 
 bool vr_cleanup_fixture_fence_lease_draft(vr_cleanup_fixture_fs *,vr_db_transaction *,const char *owner,vr_error *);
 bool vr_cleanup_fixture_fence_owned_draft(vr_cleanup_fixture_fs *,vr_db_transaction *,vr_error *);
 void vr_cleanup_fixture_scope_hold_draft(vr_cleanup_fixture_fs *);
+bool vr_cleanup_fixture_scope_lease_matches_draft(vr_cleanup_fixture_fs *,vr_db_pool *,const char *,vr_error *);
 bool vr_cleanup_fixture_scope_note_lease_draft(vr_cleanup_fixture_fs *,const char *owner,vr_error *);
 bool vr_cleanup_fixture_scope_release_confirmed_draft(vr_cleanup_fixture_fs *,const char *owner,vr_error *);
 void vr_cleanup_fixture_scope_hold_lease_draft(vr_cleanup_fixture_fs *,const char *owner);
