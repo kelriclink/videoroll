@@ -1,4 +1,8 @@
+#if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1
+#define _GNU_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "videoroll/subtitle_remote_models.h"
 #include "videoroll/subtitle_diagnostic_transport.h"
 #include "videoroll/hf_snapshot_transport.h"
@@ -1141,5 +1145,448 @@ void vr_hf_blob_retain_uncertain(vr_hf_blob_stream *s){
     if(s){s->poisoned=true;s->cancel=NULL;}
 #else
     (void)s;
+#endif
+}
+
+/* B198 owned remote-ASR Worker stream. The catalog and diagnostic paths
+ * above are unchanged. Private runtime authority is deliberately absent. */
+#include "remote_asr_wire_private.h"
+static bool asr_stream_authority(void){return false;}
+#if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
+    defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
+#include "videoroll/storage.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+#include <unistd.h>
+#include <openssl/evp.h>
+#include <locale.h>
+#include <math.h>
+#define ASR_WIRE_MAX (12U*1024U*1024U)
+#define ASR_ERROR_MAX 16384U
+struct vr_remote_asr_wire_retained {
+    const vr_remote_asr_wire_owner *owner;
+    vr_remote_asr_admission *admission;
+    const atomic_bool *cancel;
+    vr_remote_asr_attempt permit;
+    int64_t deadline,started;
+    int fd,consumed_media_fd;
+    curl_socket_t socket_fd,consumed_socket_fd;
+    uint64_t socket_cookie;
+    bool socket_seen,socket_uncertain,peer_admitted;
+    uint64_t media_read,declared_length;
+    EVP_MD_CTX *digest;
+    CURL *easy;CURLM *multi;curl_mime *mime;
+    struct curl_slist *headers,*resolved;
+    catalog_target target;
+    char *authorization,*payload,*raw;
+    size_t authorization_n,payload_n,raw_n,header_n;
+    long status;
+    double retry_after;
+    bool added,attempted,poisoned,bad,block,final,has_cl,has_te,has_retry_after,retry_seen,overflow,declared_oversized,deliberate;
+};
+static bool ascii_text(const char *s,size_t cap,bool empty){
+    if(!s)return false;size_t n=strnlen(s,cap+1U);if(n>cap||(!empty&&!n))return false;
+    for(size_t i=0;i<n;++i){unsigned char c=(unsigned char)s[i];if(c<32U||c>=127U)return false;}return true;
+}
+static bool cf_path(const char *account,const char *model){
+    if(!ascii_text(account,128U,false)||!ascii_text(model,256U,false)||strncmp(model,"@cf/",4U))return false;
+    for(const unsigned char *p=(const unsigned char*)account;*p;++p)if(!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||*p=='_'||*p=='-'))return false;
+    for(const unsigned char *p=(const unsigned char*)model;*p;++p)if(!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||*p=='@'||*p=='/'||*p=='_'||*p=='-'||*p=='.'))return false;
+    for(const char *p=model;;){size_t n=strcspn(p,"/");if(!n||(n==1U&&*p=='.')||(n==2U&&!memcmp(p,"..",2U)))return false;
+        p+=n;if(!*p)break;++p;}return true;
+}
+static bool wire_endpoint(const vr_remote_asr_wire_owner *o,catalog_target *target){
+    if(!o||!o->selected_config||!o->credential_scope||!ascii_text(o->endpoint,BASE_MAX,false)||
+       !raw_clean(o->endpoint,strlen(o->endpoint))||strncmp(o->endpoint,"https://",8U)||!ascii_text(o->model,512U,false)||
+       !ascii_text(o->language,64U,true))return false;
+    size_t n=strlen(o->endpoint);static const char suffix[]="/audio/transcriptions";
+    if(o->kind==VR_REMOTE_ASR_EXTERNAL){if(n<sizeof(suffix)-1U||strcmp(o->endpoint+n-(sizeof(suffix)-1U),suffix))return false;}
+    else if(o->kind==VR_REMOTE_ASR_GROQ){
+        if(strcmp(o->endpoint,"https://api.groq.com/openai/v1/audio/transcriptions")||
+           (strcmp(o->model,"whisper-large-v3")&&strcmp(o->model,"whisper-large-v3-turbo")))return false;
+    }else if(o->kind==VR_REMOTE_ASR_CLOUDFLARE){
+        char exact[512];if(!cf_path(o->account,o->model))return false;
+        int m=snprintf(exact,sizeof(exact),"https://api.cloudflare.com/client/v4/accounts/%s/ai/run/%s",o->account,o->model);
+        if(m<0||(size_t)m>=sizeof(exact)||strcmp(exact,o->endpoint))return false;
+    }else return false;
+    const char *detail=NULL;
+    if(endpoint_raw(o->endpoint,false,target,&detail)!=200||target->mock||target->literal||strcmp(target->url,o->endpoint))return false;
+    /* Only after selected owner destination/model/account is proved. */
+    if(o->key_length>8192U||(o->key_length&&!o->selected_key)||
+       (o->kind!=VR_REMOTE_ASR_EXTERNAL&&!o->key_length))return false;
+    for(size_t i=0;i<o->key_length;++i){unsigned char c=(unsigned char)o->selected_key[i];if(c<=32U||c>=127U)return false;}
+    return true;
+}
+static bool wire_alive(vr_remote_asr_wire_retained *s){
+    if(s->poisoned||s->bad||!catalog_alive(s->cancel))return false;
+    int64_t n=catalog_now_ms();if(n<0||n>=s->deadline)return false;
+    vr_error e={0};return vr_remote_asr_attempt_heartbeat(s->admission,s->permit.sequence,s->cancel,&e)==VR_REMOTE_ASR_ATTEMPT;
+}
+static bool wire_seal(vr_remote_asr_wire_retained *s){
+    if(s->owner->seal_kind==1U){
+        int seals=fcntl(s->fd,F_GET_SEALS);
+        int need=F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL;
+        return seals>=0&&(seals&need)==need;
+    }
+    int flags=0;if(ioctl(s->fd,FS_IOC_GETFLAGS,&flags))return false;
+    if(s->owner->seal_kind==2U){
+#ifdef FS_VERITY_FL
+        return ((unsigned)flags&FS_VERITY_FL)!=0U;
+#else
+        return false;
+#endif
+    }
+    return s->owner->seal_kind==3U&&((unsigned)flags&FS_IMMUTABLE_FL)!=0U;
+}
+static bool wire_stamp(vr_remote_asr_wire_retained *s){
+    const vr_remote_asr_wire_owner *o=s->owner;struct stat st;struct statx sx={0};int flags=fcntl(s->fd,F_GETFL);
+    return o->immutable_media_owner&&flags>=0&&!(flags&O_PATH)&&(flags&O_ACCMODE)==O_RDONLY&&!fstat(s->fd,&st)&&
+       S_ISREG(st.st_mode)&&(uint64_t)st.st_nlink==o->nlink&&(uint32_t)st.st_mode==o->mode&&
+       (uint32_t)st.st_uid==o->uid&&(uint32_t)st.st_gid==o->gid&&st.st_size>=0&&(uint64_t)st.st_size==o->size&&
+       (uint64_t)st.st_dev==o->dev&&(uint64_t)st.st_ino==o->ino&&st.st_mtim.tv_sec==o->mtime_sec&&st.st_mtim.tv_nsec==o->mtime_ns&&
+       st.st_ctim.tv_sec==o->ctime_sec&&st.st_ctim.tv_nsec==o->ctime_ns&&
+       !statx(s->fd,"",AT_EMPTY_PATH|AT_STATX_SYNC_AS_STAT,STATX_MNT_ID,&sx)&&(sx.stx_mask&STATX_MNT_ID)&&sx.stx_mnt_id==o->mount&&wire_seal(s);
+}
+static bool wire_digest_guard(void *opaque,vr_error *e){
+    vr_remote_asr_wire_retained *s=opaque;
+    if(wire_alive(s)&&wire_stamp(s))return true;
+    s->bad=true;vr_error_set(e,VR_ERROR_UNAVAILABLE,"remote ASR owned audio interrupted");return false;
+}
+static bool wire_media(vr_remote_asr_wire_retained *s,vr_error *e){
+    const vr_remote_asr_wire_owner *o=s->owner;
+    uint64_t cap=o->kind==VR_REMOTE_ASR_EXTERNAL?UINT64_C(4294967295):o->kind==VR_REMOTE_ASR_GROQ?24U*1024U*1024U:1100000U;
+    if(!o->immutable_media_owner||o->fd<0||!o->size||o->size>cap||strnlen(o->sha256,65U)!=64U)return false;
+    for(size_t i=0;i<64U;++i)if(!((o->sha256[i]>='0'&&o->sha256[i]<='9')||(o->sha256[i]>='a'&&o->sha256[i]<='f')))return false;
+    s->fd=fcntl(o->fd,F_DUPFD_CLOEXEC,0);if(s->fd<0)return false;
+    char digest[65];uint64_t size=0;
+    if(!wire_stamp(s)||!vr_storage_fd_sha256_controlled(s->fd,digest,&size,wire_digest_guard,s,e)||
+       size!=o->size||strcmp(digest,o->sha256)||!wire_stamp(s)){s->bad=true;return false;}
+    s->digest=EVP_MD_CTX_new();return s->digest&&EVP_DigestInit_ex(s->digest,EVP_sha256(),NULL)==1;
+}
+static size_t wire_read(char *buf,size_t size,size_t count,void *opaque){
+    vr_remote_asr_wire_retained *s=opaque;
+    if(!wire_alive(s)||!wire_stamp(s)||!s->digest||(size&&count>SIZE_MAX/size)){s->bad=true;return CURL_READFUNC_ABORT;}
+    if(s->media_read>s->owner->size){s->bad=true;return CURL_READFUNC_ABORT;}
+    uint64_t remaining=s->owner->size-s->media_read;size_t n=size*count;
+    if(n>65536U)n=65536U;if((uint64_t)n>remaining)n=(size_t)remaining;if(!n)return 0;
+    ssize_t got=pread(s->fd,buf,n,(off_t)s->media_read);
+    if(got<=0||!EVP_DigestUpdate(s->digest,buf,(size_t)got)||!wire_stamp(s)){s->bad=true;return CURL_READFUNC_ABORT;}
+    s->media_read+=(uint64_t)got;return (size_t)got;
+}
+static int wire_no_seek(void *opaque,curl_off_t offset,int origin){
+    (void)offset;(void)origin;vr_remote_asr_wire_retained *s=opaque;s->bad=true;return CURL_SEEKFUNC_CANTSEEK;
+}
+static bool wire_complete_media(vr_remote_asr_wire_retained *s){
+    unsigned char digest[32];unsigned n=0;char hex[65];static const char digit[]="0123456789abcdef";
+    bool ok=s->media_read==s->owner->size&&wire_stamp(s)&&s->digest&&EVP_DigestFinal_ex(s->digest,digest,&n)==1&&n==32U;
+    if(ok){for(size_t i=0;i<32U;++i){hex[2U*i]=digit[digest[i]>>4U];hex[2U*i+1U]=digit[digest[i]&15U];}hex[64]=0;ok=!strcmp(hex,s->owner->sha256);}
+    vr_crypto_clear(digest,sizeof(digest));return ok;
+}
+static bool mime_text(curl_mime *mime,const char *name,const char *value){
+    curl_mimepart *p=curl_mime_addpart(mime);return p&&curl_mime_name(p,name)==CURLE_OK&&curl_mime_data(p,value,CURL_ZERO_TERMINATED)==CURLE_OK;
+}
+static bool mime_int(curl_mime *mime,const char *name,int32_t value,int32_t lo,int32_t hi){
+    char buf[32];value=value<lo?lo:value>hi?hi:value;int n=snprintf(buf,sizeof(buf),"%d",value);
+    return n>0&&(size_t)n<sizeof(buf)&&mime_text(mime,name,buf);
+}
+static bool mime_extended(vr_remote_asr_wire_retained *s){
+    const vr_remote_asr_wire_owner *o=s->owner;double t=o->vad_threshold;
+    if(!isfinite(t))return false;t=t<.1?.1:t>.95?.95:t;
+    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);yyjson_mut_val *v=d?yyjson_mut_real(d,t):NULL;
+    if(v)yyjson_mut_doc_set_root(d,v);char *threshold=v?yyjson_mut_write(d,0U,NULL):NULL;yyjson_mut_doc_free(d);
+    bool ok=threshold&&mime_text(s->mime,"temperature","0")&&mime_text(s->mime,"beam_size","5")&&
+        mime_int(s->mime,"batch_size",o->batch_size,1,32)&&mime_text(s->mime,"word_timestamps","true")&&
+        mime_text(s->mime,"vad_filter",o->vad_filter?"true":"false")&&mime_text(s->mime,"vad_threshold",threshold)&&
+        mime_int(s->mime,"min_silence_duration_ms",o->min_silence,50,5000)&&mime_int(s->mime,"speech_pad_ms",o->speech_pad,0,2000)&&
+        mime_text(s->mime,"condition_on_previous_text",o->condition_previous?"true":"false")&&
+        mime_text(s->mime,"no_speech_threshold","0.6")&&mime_text(s->mime,"log_prob_threshold","-1.0")&&
+        mime_text(s->mime,"compression_ratio_threshold","2.4");free(threshold);return ok;
+}
+static bool wire_multipart(vr_remote_asr_wire_retained *s){
+    const vr_remote_asr_wire_owner *o=s->owner;bool flac=o->kind==VR_REMOTE_ASR_GROQ;
+    s->mime=curl_mime_init(s->easy);if(!s->mime)return false;
+    curl_mimepart *p=curl_mime_addpart(s->mime);
+    if(!p||curl_mime_name(p,"file")!=CURLE_OK||curl_mime_filename(p,flac?"audio.flac":"audio.wav")!=CURLE_OK||
+       curl_mime_type(p,flac?"audio/flac":"audio/wav")!=CURLE_OK||
+       curl_mime_data_cb(p,(curl_off_t)o->size,wire_read,wire_no_seek,NULL,s)!=CURLE_OK||
+       !mime_text(s->mime,"model",o->model)||!mime_text(s->mime,"response_format","verbose_json"))return false;
+    if(flac&&!mime_text(s->mime,"temperature","0"))return false;
+    if(*o->language&&strcasecmp(o->language,"auto")&&!mime_text(s->mime,"language",o->language))return false;
+    return flac||!s->permit.extended_external_fields||mime_extended(s);
+}
+static bool wire_cf_json(vr_remote_asr_wire_retained *s){
+    size_t n=(size_t)s->owner->size;if(n<12U||n>1100000U)return false;
+    unsigned char *audio=malloc(n);size_t b64_n=((n+2U)/3U)*4U;unsigned char *encoded=malloc(b64_n+1U);bool ok=false;
+    if(!audio||!encoded)goto done;
+    size_t at=0;while(at<n){size_t got=wire_read((char*)audio+at,1U,n-at,s);if(got==CURL_READFUNC_ABORT||!got||got>n-at)goto done;at+=got;}
+    if(memcmp(audio,"RIFF",4U)||memcmp(audio+8U,"WAVE",4U)||EVP_EncodeBlock(encoded,audio,(int)n)!=(int)b64_n)goto done;
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);yyjson_mut_val *obj=doc?yyjson_mut_obj(doc):NULL;
+    ok=obj&&yyjson_mut_obj_add_val(doc,obj,"audio",yyjson_mut_strncpy(doc,(const char*)encoded,b64_n))&&yyjson_mut_obj_add_strcpy(doc,obj,"task","transcribe");
+    if(ok&&*s->owner->language&&strcasecmp(s->owner->language,"auto"))ok=yyjson_mut_obj_add_strcpy(doc,obj,"language",s->owner->language);
+    if(ok){yyjson_mut_doc_set_root(doc,obj);s->payload=yyjson_mut_write(doc,0U,&s->payload_n);ok=s->payload&&s->payload_n<=2U*1024U*1024U;}
+    yyjson_mut_doc_free(doc);
+done:if(audio){vr_crypto_clear(audio,n);free(audio);}if(encoded){vr_crypto_clear(encoded,b64_n+1U);free(encoded);}return ok;
+}
+static bool wire_peer(vr_remote_asr_wire_retained *s){
+    char *ip=NULL,*url=NULL;long port=0;vr_catalog_address actual;
+    if(curl_easy_getinfo(s->easy,CURLINFO_PRIMARY_IP,&ip)!=CURLE_OK||!ip||!vr_catalog_numeric(ip,&actual)||
+       !vr_catalog_public(&actual)||curl_easy_getinfo(s->easy,CURLINFO_PRIMARY_PORT,&port)!=CURLE_OK||port!=(long)s->target.port||
+       curl_easy_getinfo(s->easy,CURLINFO_EFFECTIVE_URL,&url)!=CURLE_OK||!url||strcmp(url,s->target.url))return false;
+    for(uint32_t i=0;i<s->target.addresses.count;++i)if(vr_catalog_address_equal(&actual,&s->target.addresses.addresses[i]))return true;return false;
+}
+/* One actual connection per attempt. A second candidate/replacement is
+ * deliberately held, never treated as a known connection failure. */
+static bool wire_socket_cookie(vr_remote_asr_wire_retained *s,curl_socket_t fd){
+    uint64_t cookie=0;socklen_t n=sizeof(cookie);
+    return fd!=CURL_SOCKET_BAD&&fd==s->socket_fd&&s->socket_cookie&&
+       !getsockopt(fd,SOL_SOCKET,SO_COOKIE,&cookie,&n)&&n==sizeof(cookie)&&cookie==s->socket_cookie;
+}
+static curl_socket_t wire_open(void *opaque,curlsocktype purpose,struct curl_sockaddr *address){
+    vr_remote_asr_wire_retained *s=opaque;
+    if(s->socket_seen||s->socket_uncertain||!wire_alive(s)||purpose!=CURLSOCKTYPE_IPCXN||
+       !pinned_address(&s->target,address)){s->bad=true;return CURL_SOCKET_BAD;}
+    s->socket_seen=true;
+    curl_socket_t fd=opensocket(&s->target,purpose,address);if(fd==CURL_SOCKET_BAD)return fd;
+    s->socket_fd=fd;
+    socklen_t n=sizeof(s->socket_cookie);
+    if(getsockopt(fd,SOL_SOCKET,SO_COOKIE,&s->socket_cookie,&n)||n!=sizeof(s->socket_cookie)||!s->socket_cookie){
+        /* This callback created fd, before transfer to curl. No close retry. */
+        s->consumed_socket_fd=fd;s->socket_fd=CURL_SOCKET_BAD;
+        if(close(fd))s->socket_uncertain=true;s->bad=true;return CURL_SOCKET_BAD;
+    }
+    return fd;
+}
+static int wire_close_socket(void *opaque,curl_socket_t fd){
+    vr_remote_asr_wire_retained *s=opaque;
+    if(s->socket_uncertain||!wire_socket_cookie(s,fd)){s->socket_uncertain=true;s->bad=true;return 1;}
+    s->consumed_socket_fd=fd;s->socket_fd=CURL_SOCKET_BAD;
+    if(close(fd)){s->socket_uncertain=true;s->bad=true;return 1;}return 0;
+}
+/* libcurl prerequisite runs after connect/TLS and before sending request.
+ * Cross-check the callback, curl info, exact cookie-bound owned kernel
+ * peer and the selected pin. No retry after missing/replaced evidence. */
+static int wire_prereq(void *opaque,char *primary,char *local,int primary_port,int local_port){
+    (void)local;(void)local_port;vr_remote_asr_wire_retained *s=opaque;
+    curl_socket_t active=CURL_SOCKET_BAD;char *ip=NULL;
+    struct sockaddr_storage peer={0};socklen_t n=sizeof(peer);vr_catalog_address reported={0},kernel={0};uint16_t port=0;
+    if(s->peer_admitted||!wire_alive(s)||!wire_peer(s)||!primary||
+       !vr_catalog_numeric(primary,&reported)||primary_port!=(int)s->target.port||
+       curl_easy_getinfo(s->easy,CURLINFO_PRIMARY_IP,&ip)!=CURLE_OK||!ip||strcmp(ip,primary)||
+       curl_easy_getinfo(s->easy,CURLINFO_ACTIVESOCKET,&active)!=CURLE_OK||!wire_socket_cookie(s,active)||
+       getpeername(active,(struct sockaddr*)&peer,&n))goto unknown;
+    if(peer.ss_family==AF_INET&&n==sizeof(struct sockaddr_in)){
+        const struct sockaddr_in *v=(const struct sockaddr_in*)&peer;kernel.family=4U;memcpy(kernel.bytes,&v->sin_addr,4U);port=ntohs(v->sin_port);
+    }else if(peer.ss_family==AF_INET6&&n==sizeof(struct sockaddr_in6)){
+        const struct sockaddr_in6 *v=(const struct sockaddr_in6*)&peer;if(v->sin6_scope_id)goto unknown;
+        kernel.family=6U;memcpy(kernel.bytes,&v->sin6_addr,16U);port=ntohs(v->sin6_port);
+    }else goto unknown;
+    if(port!=s->target.port||!vr_catalog_address_equal(&reported,&kernel)||!wire_socket_cookie(s,active))goto unknown;
+    s->peer_admitted=true;return CURL_PREREQFUNC_OK;
+unknown:
+    s->bad=true;return CURL_PREREQFUNC_ABORT;
+}
+static bool wire_header_name(const char *p,size_t n,const char *name){return n==strlen(name)&&!strncasecmp(p,name,n);}
+static bool wire_u64(const char *p,size_t n,uint64_t *out){
+    if(!n||n>20U)return false;uint64_t v=0;
+    for(size_t i=0;i<n;++i){if(p[i]<'0'||p[i]>'9')return false;unsigned d=(unsigned)(p[i]-'0');if(v>(UINT64_MAX-d)/10U)return false;v=v*10U+d;}
+    *out=v;return true;
+}
+static bool wire_retry_after(const char *p,size_t n,double *out,bool *fault){
+    if(!n)return false;if(n>64U){*fault=true;return false;}char b[65];memcpy(b,p,n);b[n]=0;bool digit=false;
+    for(size_t i=0;i<n;++i){char c=b[i];if(c>='0'&&c<='9')digit=true;else if(c!='+'&&c!='-'&&c!='.'&&c!='e'&&c!='E')return false;}
+    if(!digit)return false;locale_t loc=newlocale(LC_NUMERIC_MASK,"C",(locale_t)0);if(!loc){*fault=true;return false;}
+    char *end=NULL;double v=strtod_l(b,&end,loc);freelocale(loc);
+    if(end!=b+n||!isfinite(v)||v<0)return false;*out=v;return true;
+}
+static size_t wire_header(char *p,size_t size,size_t count,void *opaque){
+    vr_remote_asr_wire_retained *s=opaque;
+    if(!wire_alive(s)||(size&&count>SIZE_MAX/size))goto bad;
+    size_t n=size*count;if(n<2U||n>131072U-s->header_n||p[n-2U]!='\r'||p[n-1U]!='\n'||s->final)goto bad;
+    s->header_n+=n;
+    if(!s->block){
+        if(n<14U||(memcmp(p,"HTTP/1.1 ",9U)&&memcmp(p,"HTTP/1.0 ",9U))||p[9]<'1'||p[9]>'5'||
+           p[10]<'0'||p[10]>'9'||p[11]<'0'||p[11]>'9'||(p[12]!=' '&&p[12]!='\r'))goto bad;
+        for(size_t i=12U;i<n-2U;++i)if((unsigned char)p[i]<32U||(unsigned char)p[i]>=127U)goto bad;
+        s->status=100L*(p[9]-'0')+10L*(p[10]-'0')+(p[11]-'0');s->block=true;
+        s->has_cl=s->has_te=s->retry_seen=s->has_retry_after=false;s->declared_length=0;return n;
+    }
+    if(n==2U){
+        if(s->status<200){if(s->status!=100&&s->status!=103)goto bad;s->block=false;s->status=0;return n;}
+        if((s->has_cl&&s->has_te)||!s->peer_admitted||!wire_peer(s))goto bad;
+        s->final=true;
+        if(s->status>=300&&s->status!=400){s->deliberate=true;return 0;}
+        if(s->status==400&&s->has_cl&&s->declared_length>ASR_ERROR_MAX){s->deliberate=true;return 0;}
+        if(s->status<300&&s->has_cl&&s->declared_length>ASR_WIRE_MAX){s->declared_oversized=true;s->deliberate=true;return 0;}
+        return n;
+    }
+    const char *colon=memchr(p,':',n-2U);if(!colon||colon==p)goto bad;
+    size_t key=(size_t)(colon-p);for(size_t i=0;i<key;++i){unsigned char c=(unsigned char)p[i];if(c<=32U||c>=127U)goto bad;}
+    const char *v=colon+1,*end=p+n-2U;while(v<end&&(*v==' '||*v=='\t'))++v;while(end>v&&(end[-1]==' '||end[-1]=='\t'))--end;
+    size_t len=(size_t)(end-v);for(size_t i=0;i<len;++i){unsigned char c=(unsigned char)v[i];if((c<32U&&c!='\t')||c>=127U)goto bad;}
+    if(wire_header_name(p,key,"Content-Length")){if(s->has_cl||!wire_u64(v,len,&s->declared_length))goto bad;s->has_cl=true;}
+    else if(wire_header_name(p,key,"Transfer-Encoding")){if(s->has_te||len!=7U||strncasecmp(v,"chunked",7U))goto bad;s->has_te=true;}
+    else if(wire_header_name(p,key,"Content-Encoding")){if(len!=8U||strncasecmp(v,"identity",8U))goto bad;}
+    else if(wire_header_name(p,key,"Content-Type")&&len>=17U&&!strncasecmp(v,"text/event-stream",17U))goto bad;
+    else if(wire_header_name(p,key,"Retry-After")){if(s->retry_seen)goto bad;s->retry_seen=true;s->has_retry_after=wire_retry_after(v,len,&s->retry_after,&s->bad);if(s->bad)goto bad;}
+    return n;
+bad:s->bad=true;return 0;
+}
+static size_t wire_receive(char *p,size_t size,size_t count,void *opaque){
+    vr_remote_asr_wire_retained *s=opaque;
+    if(!wire_alive(s)||!s->final||(size&&count>SIZE_MAX/size)){s->bad=true;return 0;}
+    size_t n=size*count,cap=s->status>=300?ASR_ERROR_MAX:ASR_WIRE_MAX;
+    if(s->raw_n>cap||n>cap-s->raw_n){s->overflow=true;return 0;}
+    memcpy(s->raw+s->raw_n,p,n);s->raw_n+=n;return n;
+}
+static int wire_progress(void *opaque,curl_off_t a,curl_off_t b,curl_off_t c,curl_off_t d){
+    (void)a;(void)b;(void)c;(void)d;vr_remote_asr_wire_retained *s=opaque;
+    if(wire_alive(s)&&wire_stamp(s))return 0;s->bad=true;return 1;
+}
+static bool wire_cleanup(vr_remote_asr_wire_retained *s){
+    if(s->added){if(curl_multi_remove_handle(s->multi,s->easy)!=CURLM_OK)return false;s->added=false;}
+    s->poisoned=true; /* prohibit callbacks from touching DB/media during teardown */
+    if(s->easy){curl_easy_cleanup(s->easy);s->easy=NULL;}
+    if(s->mime){curl_mime_free(s->mime);s->mime=NULL;}
+    if(s->multi){if(curl_multi_cleanup(s->multi)!=CURLM_OK)return false;s->multi=NULL;}
+    if(s->socket_uncertain||s->socket_fd!=CURL_SOCKET_BAD)return false;
+    if(s->fd>=0){if(!wire_stamp(s))return false;int fd=s->fd;s->fd=-1;
+        s->consumed_media_fd=fd;if(close(fd))return false;}
+    curl_slist_free_all(s->resolved);s->resolved=NULL;
+    if(s->headers){for(struct curl_slist *h=s->headers;h;h=h->next)vr_crypto_clear(h->data,strlen(h->data));curl_slist_free_all(s->headers);}
+    if(s->authorization){vr_crypto_clear(s->authorization,s->authorization_n);free(s->authorization);}
+    if(s->payload){vr_crypto_clear(s->payload,s->payload_n);free(s->payload);}
+    if(s->raw){vr_crypto_clear(s->raw,ASR_WIRE_MAX+1U);free(s->raw);}
+    EVP_MD_CTX_free(s->digest);free(s->target.url);free(s);return true;
+}
+static bool wire_append_header(vr_remote_asr_wire_retained *s,const char *value){
+    struct curl_slist *next=curl_slist_append(s->headers,value);if(!next)return false;s->headers=next;return true;
+}
+static vr_wire_class wire_json(vr_remote_asr_wire_retained *s,vr_model_result *out,vr_error *e){
+    if(!bounded_depth(s->raw,s->raw_n))return VR_WIRE_UNKNOWN;
+    yyjson_read_err parse_error={0};yyjson_doc *syntax=yyjson_read_opts(s->raw,s->raw_n,0U,NULL,&parse_error);
+    if(!syntax){
+        /* Do not call a parser limitation/allocation/extreme number a
+         * provider-invalid JSON receipt. Only definite syntax failures. */
+        if(parse_error.code==YYJSON_READ_ERROR_EMPTY_CONTENT||parse_error.code==YYJSON_READ_ERROR_UNEXPECTED_END||
+           parse_error.code==YYJSON_READ_ERROR_UNEXPECTED_CHARACTER||parse_error.code==YYJSON_READ_ERROR_JSON_STRUCTURE||
+           parse_error.code==YYJSON_READ_ERROR_LITERAL){out->outcome=VR_MODEL_INVALID_JSON;return VR_WIRE_OTHER;}
+        return VR_WIRE_UNKNOWN;
+    }
+    yyjson_doc_free(syntax);
+    vr_json_document *doc=NULL;char *canonical=NULL;size_t n=0;
+    bool ok=vr_json_parse(s->raw,s->raw_n,ASR_WIRE_MAX,&doc,e)&&vr_json_write_canonical(doc,ASR_WIRE_MAX,&canonical,&n,e);
+    if(ok)out->envelope=yyjson_read(canonical,n,0U);ok=ok&&out->envelope!=NULL;
+    if(canonical){vr_crypto_clear(canonical,n);free(canonical);}vr_json_document_free(doc);
+    if(ok){out->outcome=VR_MODEL_SUCCESS;return VR_WIRE_OK;}return VR_WIRE_UNKNOWN;
+}
+#endif
+void vr_remote_asr_stream_attempt(vr_remote_asr_admission *a,const vr_remote_asr_wire_owner *owner,
+    const vr_remote_asr_attempt *permit,int64_t deadline,const atomic_bool *cancel,vr_remote_asr_stream_result *out,vr_error *e){
+    if(!out||out->retained||out->model.envelope||out->uncertain||out->attempted||out->quiesced)return;
+    *out=(vr_remote_asr_stream_result){.classification=VR_WIRE_UNKNOWN,.model={.outcome=VR_MODEL_LOCAL_ERROR}};
+    if(!asr_stream_authority())return;
+#if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
+    defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
+    if(!vr_remote_asr_wire_claim(a,owner,permit,deadline)||!a||!owner||owner->admission!=a||!permit||!permit->sequence||!e||
+       permit->timeout_ms!=(owner->kind==VR_REMOTE_ASR_EXTERNAL?600000U:180000U))return;
+    vr_remote_asr_wire_retained *s=calloc(1,sizeof(*s));if(!s){out->quiesced=true;return;}
+    s->owner=owner;s->admission=a;s->permit=*permit;s->deadline=deadline;s->cancel=cancel;s->fd=-1;s->consumed_media_fd=-1;s->socket_fd=CURL_SOCKET_BAD;s->consumed_socket_fd=CURL_SOCKET_BAD;
+    if(!wire_endpoint(owner,&s->target)||!wire_media(s,e))goto done;
+    s->started=catalog_now_ms();if(s->started<0||!wire_alive(s))goto done;
+    if(!vr_catalog_dns_resolve(s->target.host,s->target.port,cancel,&s->target.addresses)||
+       s->target.addresses.result!=VR_CATALOG_DNS_OK||!s->target.addresses.count||s->target.addresses.count>VR_CATALOG_DNS_MAX)goto done;
+    for(uint32_t i=0;i<s->target.addresses.count;++i)if(!vr_catalog_public(&s->target.addresses.addresses[i]))goto done;
+    if(!wire_alive(s)||!vr_curl_runtime_init(e))goto done;
+    s->easy=curl_easy_init();s->multi=curl_multi_init();s->raw=malloc(ASR_WIRE_MAX+1U);
+    s->resolved=resolve_list(&s->target);if(!s->easy||!s->multi||!s->raw||!s->resolved)goto done;
+    if(owner->key_length){
+        s->authorization_n=owner->key_length+23U;s->authorization=malloc(s->authorization_n);if(!s->authorization)goto done;
+        memcpy(s->authorization,"Authorization: Bearer ",22U);memcpy(s->authorization+22U,owner->selected_key,owner->key_length);
+        s->authorization[owner->key_length+22U]=0;if(!wire_append_header(s,s->authorization))goto done;
+    }
+    if(!wire_append_header(s,"Expect:")||!wire_append_header(s,"Accept-Encoding: identity"))goto done;
+    if(owner->kind==VR_REMOTE_ASR_CLOUDFLARE){
+        if(!wire_cf_json(s)||!wire_append_header(s,"Content-Type: application/json"))goto done;
+    }else if(!wire_multipart(s))goto done;
+    int64_t now=catalog_now_ms();if(now<0||now>=deadline||!wire_alive(s))goto done;
+    uint64_t remain=(uint64_t)(deadline-now);if(remain>permit->timeout_ms)remain=permit->timeout_ms;
+    long remaining=(long)remain;
+#define ASR_OPT(k,v) do {if(curl_easy_setopt(s->easy,k,v)!=CURLE_OK)goto done;}while(0)
+    ASR_OPT(CURLOPT_URL,s->target.url);ASR_OPT(CURLOPT_POST,1L);
+    ASR_OPT(CURLOPT_PROTOCOLS_STR,"https");ASR_OPT(CURLOPT_REDIR_PROTOCOLS_STR,"https");ASR_OPT(CURLOPT_FOLLOWLOCATION,0L);
+    ASR_OPT(CURLOPT_PROXY,"");ASR_OPT(CURLOPT_NOPROXY,"*");ASR_OPT(CURLOPT_NETRC,(long)CURL_NETRC_IGNORED);
+    ASR_OPT(CURLOPT_SSL_VERIFYPEER,1L);ASR_OPT(CURLOPT_SSL_VERIFYHOST,2L);ASR_OPT(CURLOPT_UNRESTRICTED_AUTH,0L);
+    ASR_OPT(CURLOPT_FRESH_CONNECT,1L);ASR_OPT(CURLOPT_FORBID_REUSE,1L);ASR_OPT(CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);
+    ASR_OPT(CURLOPT_RESOLVE,s->resolved);ASR_OPT(CURLOPT_OPENSOCKETFUNCTION,wire_open);ASR_OPT(CURLOPT_OPENSOCKETDATA,s);
+    ASR_OPT(CURLOPT_CLOSESOCKETFUNCTION,wire_close_socket);ASR_OPT(CURLOPT_CLOSESOCKETDATA,s);
+    ASR_OPT(CURLOPT_PREREQFUNCTION,wire_prereq);ASR_OPT(CURLOPT_PREREQDATA,s);
+    ASR_OPT(CURLOPT_NOSIGNAL,1L);ASR_OPT(CURLOPT_CONNECTTIMEOUT_MS,remaining);ASR_OPT(CURLOPT_TIMEOUT_MS,remaining);
+    ASR_OPT(CURLOPT_HTTPHEADER,s->headers);ASR_OPT(CURLOPT_HTTP_CONTENT_DECODING,0L);
+    ASR_OPT(CURLOPT_HEADERFUNCTION,wire_header);ASR_OPT(CURLOPT_HEADERDATA,s);ASR_OPT(CURLOPT_WRITEFUNCTION,wire_receive);ASR_OPT(CURLOPT_WRITEDATA,s);
+    ASR_OPT(CURLOPT_NOPROGRESS,0L);ASR_OPT(CURLOPT_XFERINFOFUNCTION,wire_progress);ASR_OPT(CURLOPT_XFERINFODATA,s);
+    if(owner->kind==VR_REMOTE_ASR_CLOUDFLARE){ASR_OPT(CURLOPT_POSTFIELDS,s->payload);ASR_OPT(CURLOPT_POSTFIELDSIZE_LARGE,(curl_off_t)s->payload_n);}
+    else{ASR_OPT(CURLOPT_MIMEPOST,s->mime);}
+#undef ASR_OPT
+    if(!wire_alive(s)||!wire_stamp(s))goto done;
+    /* No callback invoked after uncertain removal. Heap owns all callback
+     * state; do not free or retry guessed libcurl ownership. */
+    s->added=true;
+    if(curl_multi_add_handle(s->multi,s->easy)!=CURLM_OK){s->poisoned=true;goto retain;}
+    bool complete=false;CURLcode transfer=CURLE_FAILED_INIT;int running=0;
+    for(;;){
+        if(!wire_alive(s)){s->bad=true;break;}
+        s->attempted=true;
+        if(curl_multi_perform(s->multi,&running)!=CURLM_OK){s->bad=true;break;}
+        int queued=0;CURLMsg *message;
+        while((message=curl_multi_info_read(s->multi,&queued))!=NULL){
+            if(complete||message->easy_handle!=s->easy||message->msg!=CURLMSG_DONE){s->bad=true;break;}
+            complete=true;transfer=message->data.result;
+        }
+        if(s->bad||complete)break;
+        if(!running||curl_multi_poll(s->multi,NULL,0U,100,NULL)!=CURLM_OK){s->bad=true;break;}
+    }
+    if(!complete||s->bad||!wire_stamp(s))goto done;
+    long status=0;curl_off_t uploaded=0;
+    if(curl_easy_getinfo(s->easy,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK||
+       curl_easy_getinfo(s->easy,CURLINFO_SIZE_UPLOAD_T,&uploaded)!=CURLE_OK||uploaded<0)goto done;
+    if(s->final){
+        if(status!=s->status||!wire_peer(s))goto done;
+        out->model.status=status;out->model.has_retry_after=s->has_retry_after;out->model.retry_after=s->retry_after;
+    }else if(status)goto done;
+    if(s->final&&status>=300&&((s->deliberate||s->overflow)?transfer==CURLE_WRITE_ERROR:true)){
+        out->model.outcome=VR_MODEL_HTTP_ERROR;out->classification=VR_WIRE_HTTP;
+        if(status==400&&!s->deliberate&&!s->overflow&&transfer==CURLE_OK){
+            out->model.rejection=vr_model_rejected_field(s->raw,s->raw_n);
+            if(out->model.rejection!=VR_MODEL_REJECT_NONE)out->classification=VR_WIRE_OTHER;
+        }
+    }else if(s->final&&status>=200&&status<300&&(s->overflow||s->declared_oversized)&&transfer==CURLE_WRITE_ERROR){
+        out->model.outcome=VR_MODEL_OVERSIZED;out->model.oversized_declared=s->declared_oversized;out->classification=VR_WIRE_OTHER;
+    }else if(transfer==CURLE_OK&&s->final&&status>=200&&status<300){
+        uint64_t min_upload=owner->kind==VR_REMOTE_ASR_CLOUDFLARE?s->payload_n:owner->size;
+        if((uint64_t)uploaded<min_upload||!wire_complete_media(s)||(s->has_cl&&s->declared_length!=s->raw_n)||
+           (!s->has_cl&&!s->has_te&&status!=204))goto done;
+        out->classification=wire_json(s,&out->model,e);
+    }else if(transfer==CURLE_COULDNT_CONNECT&&!s->peer_admitted&&!s->final&&!uploaded&&!s->socket_uncertain){
+        out->model.outcome=VR_MODEL_TRANSPORT_ERROR;out->classification=VR_WIRE_CONNECT;
+    }else if(s->peer_admitted&&(s->final||wire_peer(s))&&transfer==CURLE_OPERATION_TIMEDOUT){
+        out->model.outcome=s->final?VR_MODEL_READ_ERROR:VR_MODEL_TRANSPORT_ERROR;out->classification=VR_WIRE_TIMEOUT;
+    }else if(s->peer_admitted&&(s->final||wire_peer(s))&&(transfer==CURLE_RECV_ERROR||transfer==CURLE_PARTIAL_FILE||transfer==CURLE_SEND_ERROR)){
+        out->model.outcome=s->final?VR_MODEL_READ_ERROR:VR_MODEL_TRANSPORT_ERROR;
+        out->classification=transfer==CURLE_SEND_ERROR?VR_WIRE_REQUEST:VR_WIRE_BODY;
+    }
+done:
+    out->attempted=s->attempted;now=catalog_now_ms();if(s->started>0&&now>=s->started)out->model.elapsed_ms=(uint64_t)(now-s->started);
+    if(s->bad||(s->attempted&&out->classification==VR_WIRE_UNKNOWN))out->uncertain=true;
+    if(!wire_cleanup(s))goto retain;
+    out->quiesced=true;
+    if(out->uncertain){yyjson_doc_free(out->model.envelope);out->model.envelope=NULL;}
+    return;
+retain:
+    s->poisoned=true;s->cancel=NULL;out->attempted=s->attempted;out->uncertain=true;out->retained=s;out->quiesced=false;
+    yyjson_doc_free(out->model.envelope);out->model.envelope=NULL;
+#else
+    (void)a;(void)owner;(void)permit;(void)deadline;(void)cancel;(void)e;
 #endif
 }

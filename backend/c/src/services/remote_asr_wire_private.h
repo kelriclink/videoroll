@@ -1,0 +1,42 @@
+#ifndef VR_REMOTE_ASR_WIRE_PRIVATE_H
+#define VR_REMOTE_ASR_WIRE_PRIVATE_H
+#include "videoroll/remote_asr_wire.h"
+#include "videoroll/model_client.h"
+#include <pthread.h>
+/* The only future owner must prove original selected immutable config,
+ * credential scope/destination, registered media generation+read-only FD,
+ * exclusive writer domain and usage pool exact identity. No constructor. */
+struct vr_remote_asr_wire_owner {
+    const unsigned char *marker;
+    vr_remote_asr_admission *admission;
+    const vr_remote_asr_owner *lease_owner;
+    vr_remote_asr_kind kind;
+    const char *endpoint,*model,*language,*account;
+    const char *selected_key;size_t key_length;
+    int32_t batch_size,min_silence,speech_pad;
+    double vad_threshold;
+    bool vad_filter,condition_previous;
+    vr_db_pool *usage_pool;pthread_mutex_t *usage_lane;
+    int fd;uint64_t dev,ino,mount,size,nlink;
+    uint32_t mode,uid,gid;
+    unsigned seal_kind; /* 1 sealed memfd, 2 fs-verity, 3 immutable inode */
+    int64_t mtime_sec,mtime_ns,ctime_sec,ctime_ns;
+    char sha256[65];
+    bool selected_config,credential_scope,immutable_media_owner;
+    atomic_bool consumed;
+};
+typedef enum {VR_WIRE_OK,VR_WIRE_HTTP,VR_WIRE_CONNECT,VR_WIRE_TIMEOUT,VR_WIRE_REQUEST,VR_WIRE_BODY,VR_WIRE_OTHER,VR_WIRE_UNKNOWN} vr_wire_class;
+typedef struct {
+    vr_model_result model;
+    vr_wire_class classification;
+    bool attempted,quiesced,uncertain;
+    vr_remote_asr_wire_retained *retained;
+} vr_remote_asr_stream_result;
+/* Single-use permit proof in the admission owner's TU, before transport inputs. */
+bool vr_remote_asr_wire_claim(vr_remote_asr_admission *,const vr_remote_asr_wire_owner *,
+    const vr_remote_asr_attempt *,int64_t deadline);
+/* Internal transport only. Hard false independently before owner input,
+ * URL, FD, media, credentials, DNS, sockets and callback. */
+void vr_remote_asr_stream_attempt(vr_remote_asr_admission *,const vr_remote_asr_wire_owner *,
+    const vr_remote_asr_attempt *,int64_t deadline,const atomic_bool *,vr_remote_asr_stream_result *,vr_error *);
+#endif

@@ -9,6 +9,7 @@ static vr_remote_asr_disposition held(vr_error *e){
 }
 #if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
 #include <libpq-fe.h>
+#include "videoroll/db.h"
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -31,6 +32,7 @@ struct vr_remote_asr_owner {
     uid_t server_uid;gid_t server_gid;pid_t server_pid;
     int32_t cap;unsigned groq_wait_seconds;
     bool immutable_config_epoch,exclusive_direct_session,immutable_process_environment;
+    vr_db_pool *original_usage_pool;pthread_mutex_t *original_usage_lane;pid_t original_worker_pid;
     atomic_bool consumed; /* private registration initializes false once */
 };
 typedef enum {OBS_OK,OBS_HTTP,OBS_CONNECT,OBS_TIMEOUT,OBS_REQUEST,OBS_BODY,OBS_OTHER,OBS_UNKNOWN} observation_kind;
@@ -48,7 +50,7 @@ struct vr_remote_asr_admission {
     char socket_path[sizeof(((struct sockaddr_un*)0)->sun_path)],slot_key[96];
     int backend_pid;
     int64_t deadline,next_heartbeat,attempt_end;
-    uint64_t sequence;
+    uint64_t sequence,wire_claimed_sequence;
     unsigned phase_attempts;
     bool extended,locked,running,terminal,poisoned;
 };
@@ -500,5 +502,124 @@ bool vr_remote_asr_admission_close(vr_remote_asr_admission **owned,vr_error *e){
     close_no_lock(a);free(a);*owned=NULL;return true;
 #else
     (void)owned;return false;
+#endif
+}
+
+/* B198 actual source wire join. Separate unminted chunk owner tied to
+ * this exact admission controller; no endpoint/media/key in public API. */
+#include "remote_asr_wire_private.h"
+#include "videoroll/model_usage.h"
+static bool wire_join_authority(void){return false;}
+void vr_remote_asr_wire_result_clear(vr_remote_asr_wire_result *r){
+    if(!r||r->retained||r->ownership_uncertain)return;
+    yyjson_doc_free(r->provider_value);*r=(vr_remote_asr_wire_result){0};
+}
+#if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
+    defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
+static unsigned char wire_owner_marker;
+static bool exact_usage_owner(vr_remote_asr_admission *a,const vr_remote_asr_wire_owner *o){
+    return thread_owner(a)&&!a->poisoned&&a->owner&&a->owner->marker==&owner_marker&&
+        atomic_load(&a->owner->consumed)&&a->owner->immutable_config_epoch&&a->owner->immutable_process_environment&&
+        a->owner->original_worker_pid==getpid()&&o&&o->marker==&wire_owner_marker&&
+        o->admission==a&&o->lease_owner==a->owner&&o->kind==a->owner->kind&&
+        o->usage_pool&&o->usage_pool==a->owner->original_usage_pool&&
+        o->usage_lane&&o->usage_lane==a->owner->original_usage_lane;
+}
+static bool wire_owner_ok(vr_remote_asr_admission *a,const vr_remote_asr_wire_owner *o){
+    return thread_owner(a)&&!a->poisoned&&!a->terminal&&!a->running&&a->sequence==0&&o&&o->marker==&wire_owner_marker&&
+        o->admission==a&&o->lease_owner==a->owner&&o->kind==a->owner->kind&&o->selected_config&&o->credential_scope&&
+        o->immutable_media_owner&&exact_usage_owner(a,o);
+}
+static const char *wire_operation(vr_remote_asr_kind kind){
+    return kind==VR_REMOTE_ASR_EXTERNAL?"asr_external_whisper":kind==VR_REMOTE_ASR_GROQ?"asr_groq":"asr_cloudflare";
+}
+static bool usage_attempt(vr_remote_asr_admission *a,const vr_remote_asr_wire_owner *o,const vr_model_result *model){
+    /* Wire is already known quiesced. Usage is best-effort even if lease
+     * expired now, but must use the exact registered original DB pool and
+     * task. No fabricated attempted flag if the helper was not invoked. */
+    if(!exact_usage_owner(a,o)||!a->running||!a->locked||a->terminal||a->wire_claimed_sequence!=a->sequence)return false;
+    int64_t now=now_ms();if(now<0)return false;int64_t end=now+5000;
+    while(live(end,NULL)){
+        int rc=pthread_mutex_trylock(o->usage_lane);
+        if(!rc){
+            if(!exact_usage_owner(a,o)||!a->running||!a->locked||a->terminal||a->wire_claimed_sequence!=a->sequence){
+                /* Do not run lease-loop / usage callbacks on unknown ownership.
+                 * Retain acquired lane if the original owner cannot be proved. */
+                return false;
+            }
+            vr_error ignored={0};
+            (void)vr_model_usage_record(a->owner->original_usage_pool,o->endpoint,o->model,wire_operation(o->kind),a->owner->lease.task_id,model,&ignored);
+            return pthread_mutex_unlock(o->usage_lane)==0;
+        }
+        if(rc!=EBUSY)return false;
+        struct timespec delay={.tv_nsec=20000000L};(void)nanosleep(&delay,NULL);
+    }
+    return false;
+}
+static observation_kind observed_kind(vr_wire_class type){
+    switch(type){
+        case VR_WIRE_OK:return OBS_OK;case VR_WIRE_HTTP:return OBS_HTTP;case VR_WIRE_CONNECT:return OBS_CONNECT;
+        case VR_WIRE_TIMEOUT:return OBS_TIMEOUT;case VR_WIRE_REQUEST:return OBS_REQUEST;case VR_WIRE_BODY:return OBS_BODY;
+        case VR_WIRE_OTHER:return OBS_OTHER;default:return OBS_UNKNOWN;
+    }
+}
+#endif
+bool vr_remote_asr_wire_claim(vr_remote_asr_admission *a,const vr_remote_asr_wire_owner *o,
+    const vr_remote_asr_attempt *permit,int64_t deadline){
+    if(!authority()||!wire_join_authority())return false;
+#if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
+    defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
+    if(!thread_owner(a)||a->poisoned||a->terminal||!a->running||!a->locked||!o||o->marker!=&wire_owner_marker||
+       o->admission!=a||o->lease_owner!=a->owner||o->kind!=a->owner->kind||!atomic_load(&o->consumed)||
+       !o->selected_config||!o->credential_scope||!o->immutable_media_owner||!exact_usage_owner(a,o)||
+       !permit||permit->sequence!=a->sequence||!permit->sequence||a->wire_claimed_sequence>=permit->sequence||
+       permit->extended_external_fields!=a->extended||deadline!=a->attempt_end||
+       permit->timeout_ms!=(o->kind==VR_REMOTE_ASR_EXTERNAL?600000U:180000U))return false;
+    /* One actual stream claim per admitted attempt; no remint or replay. */
+    a->wire_claimed_sequence=permit->sequence;return true;
+#else
+    (void)a;(void)o;(void)permit;(void)deadline;return false;
+#endif
+}
+void vr_remote_asr_wire_run(vr_remote_asr_admission *a,vr_remote_asr_wire_owner *o,const atomic_bool *c,
+    vr_remote_asr_wire_result *out,vr_error *e){
+    if(!out||out->retained||out->provider_value||out->ownership_uncertain||out->disposition!=VR_REMOTE_ASR_HELD)return;
+    if(!authority()||!wire_join_authority()||!e){(void)held(e);return;}
+#if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
+    defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
+    if(!wire_owner_ok(a,o)){(void)held(e);return;}
+    bool fresh=false;if(!atomic_compare_exchange_strong(&o->consumed,&fresh,true)){(void)held(e);return;}
+    for(;;){
+        vr_remote_asr_attempt permit={0};vr_remote_asr_disposition admitted=vr_remote_asr_attempt_begin(a,c,&permit,e);
+        if(admitted!=VR_REMOTE_ASR_ATTEMPT){out->disposition=admitted;out->ownership_uncertain=admitted==VR_REMOTE_ASR_UNCERTAIN;return;}
+        vr_remote_asr_stream_result r={0};vr_remote_asr_stream_attempt(a,o,&permit,a->attempt_end,c,&r,e);
+        if(r.uncertain||r.retained||!r.quiesced){
+            yyjson_doc_free(r.model.envelope);out->retained=r.retained;out->ownership_uncertain=true;out->disposition=poison(a,e);return;
+        }
+        if(!r.attempted){
+            /* Internal transport proves no request reached its dispatch.
+             * No fake usage receipt or retry; release only exact slot. */
+            yyjson_doc_free(r.model.envelope);a->running=false;
+            int64_t now=now_ms();if(now<0||!unlock(a,now+5000,NULL)){out->ownership_uncertain=true;out->disposition=poison(a,e);return;}
+            close_no_lock(a);a->terminal=true;out->disposition=VR_REMOTE_ASR_HELD;return;
+        }
+        if(r.classification==VR_WIRE_UNKNOWN||!usage_attempt(a,o,&r.model)){
+            yyjson_doc_free(r.model.envelope);out->ownership_uncertain=true;out->disposition=poison(a,e);return;
+        }
+        vr_remote_asr_observation observed={.marker=&observation_marker,.owner=a,.sequence=permit.sequence,
+            .outcome=observed_kind(r.classification),.quiesced=true,.usage_attempted=true,
+            .has_status=r.model.status>=100&&r.model.status<=599,.status=(unsigned)r.model.status,
+            .has_retry_after=r.model.has_retry_after,.retry_after=r.model.retry_after};
+        vr_remote_asr_disposition disposition=vr_remote_asr_attempt_finish(a,&observed,c,e);
+        if(disposition==VR_REMOTE_ASR_RESPONSE){
+            if(r.model.outcome!=VR_MODEL_SUCCESS||!r.model.envelope){yyjson_doc_free(r.model.envelope);out->ownership_uncertain=true;out->disposition=poison(a,e);return;}
+            out->provider_value=r.model.envelope;out->disposition=disposition;return;
+        }
+        yyjson_doc_free(r.model.envelope);
+        if(disposition==VR_REMOTE_ASR_RETRY)continue;
+        out->disposition=disposition;out->ownership_uncertain=disposition==VR_REMOTE_ASR_UNCERTAIN;return;
+    }
+#else
+    (void)a;(void)o;(void)c;
 #endif
 }
