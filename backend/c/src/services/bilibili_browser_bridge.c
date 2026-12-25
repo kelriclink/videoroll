@@ -1,3 +1,6 @@
+#if defined(VR_WITH_BILI_BROWSER_BRIDGE) && VR_WITH_BILI_BROWSER_BRIDGE == 1 && defined(VR_WITH_BILI_BROWSER_RECOMMEND) && VR_WITH_BILI_BROWSER_RECOMMEND == 1
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "videoroll/bilibili_browser_bridge.h"
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +26,10 @@ static void hold(vr_bili_browser_result *out){
 #endif
 #if defined(VR_WITH_BILI_BROWSER_DIRECT_ADMISSION) && VR_WITH_BILI_BROWSER_DIRECT_ADMISSION == 1
 #include "videoroll/bilibili_direct_enqueue.h"
+#endif
+#if defined(VR_WITH_BILI_BROWSER_RECOMMEND) && VR_WITH_BILI_BROWSER_RECOMMEND == 1
+#include "videoroll/bilibili_recommend_trusted.h"
+#include <time.h>
 #endif
 #include "videoroll/json.h"
 #include "videoroll/subtitle_browser_gateway.h"
@@ -250,7 +257,7 @@ static unsigned recommend_preflight(const char *body,size_t n){
         if(!vr_json_object_string(doc,"text",&text,&len))goto done;
         if(memchr(text,0,len)){status=501U;goto done;}
     }
-    status=501U; /* actual authenticated partition/model resolution not qualified */
+    status=200U; /* qualified literal typed body, not transport authority */
 done:
     vr_json_document_free(doc);return status;
 }
@@ -264,6 +271,35 @@ static bool no_test_origins(void){
            !getenv("VIDEOROLL_V2_TEST_BILIBILI_BASE")&&
            !getenv("VIDEOROLL_V2_ALLOW_TEST_BILI_DISCOVERY_LOOPBACK")&&
            !getenv("VIDEOROLL_V2_TEST_BILI_DISCOVERY_BASE");
+}
+#endif
+#if defined(VR_WITH_BILI_BROWSER_RECOMMEND) && VR_WITH_BILI_BROWSER_RECOMMEND == 1
+/* Admission floor only, not an aggregate deadline guarantee. The future
+ * owned worker must enforce this monotonic deadline through cancel and
+ * own completion/cleanup before releasing the opaque request. */
+static bool recommendation_budget(const vr_bili_browser_request *r,bool admission){
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)!=0||t.tv_sec<0||
+       (uint64_t)t.tv_sec>(uint64_t)(INT64_MAX-999)/1000U||t.tv_nsec<0||t.tv_nsec>=1000000000L)return false;
+    int64_t now=(int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
+    if(r->deadline_ms<=now)return false;
+    return !admission||r->deadline_ms-now>=150000; /* 15s+120s plus DB margin */
+}
+/* Only this operation's stable public AppError messages. No dynamic
+ * provider diagnostics, no expansion of other bridge error allowlists. */
+static bool recommendation_message(const char *message,int status){
+    static const char *const invalid[]={
+        "bilibili cookie is not set","missing text (and no task summary found)",
+        "当前自动处理翻译方式不支持 AI 分区推荐",
+        "Index-Translate must use its own API adapter, not an OpenAI provider",
+        "provider catalog exceeds configured limit","unsupported translation provider API type",
+        "model maximum output must fit into context"
+    };
+    if(status==404)return !strcmp(message,"selected translation provider was removed")||
+        !strcmp(message,"selected translation model was removed");
+    if(status!=400)return false;
+    for(size_t i=0;i<sizeof(invalid)/sizeof(invalid[0]);++i)if(!strcmp(message,invalid[i]))return true;
+    return false;
 }
 #endif
 static bool stopped(const vr_bili_browser_request *r){
@@ -406,8 +442,15 @@ void vr_bili_browser_dispatch(vr_db_pool *db,const vr_config *config,
         if(rejected==400U||rejected==422U)literal(out,rejected,"text/plain; charset=utf-8",
             rejected==400U?"Failed to parse the request body as JSON":"Failed to deserialize the JSON body into the target type");
         else if(rejected==500U)literal(out,500U,"application/json","{\"detail\":\"internal server error\"}");
-        /* B115 fixture transport is never a browser handler. Other inputs held. */
+        if(rejected!=200U)return;
+#if defined(VR_WITH_BILI_BROWSER_RECOMMEND) && VR_WITH_BILI_BROWSER_RECOMMEND == 1
+        /* No fixture transport or callback. The independent B146 fixed
+         * authority/transport gate is still required and no target enables
+         * either gate. Deadline floor is conservative pending worker proof. */
+        if(!recommendation_budget(request,true))return;
+#else
         return;
+#endif
     }
     if(op->operation==READ_DISCOVERY){
         const char *detail=NULL;unsigned rejected=discovery_refresh(request,&plan,&refresh,&detail);
@@ -429,7 +472,18 @@ void vr_bili_browser_dispatch(vr_db_pool *db,const vr_config *config,
         case CHECK_ACCOUNT:status=vr_bilibili_named_account_check(db,plan.parameter,request->cancel,
             request->stopping,request->deadline_ms,&answer,&error);break;
         case READ_JOB:status=(int)vr_bilibili_job_read(db,plan.parameter,request->cancel,&answer);break;
-        case RECOMMEND_TYPE:return; /* handled pure above, no provider */
+#if defined(VR_WITH_BILI_BROWSER_RECOMMEND) && VR_WITH_BILI_BROWSER_RECOMMEND == 1
+        case RECOMMEND_TYPE:
+            status=vr_bili_recommend_trusted(db,body,n,request->cancel,request->stopping,&answer,&plain,&error);
+            /* Do not expose late/cancelled response. This cannot undo a
+             * provider attempt/usage; aggregate worker cancellation is held. */
+            if(stopped(request)||!recommendation_budget(request,false)){
+                free(answer);literal(out,503U,"application/json","{\"detail\":\"service temporarily unavailable\"}");return;
+            }
+            break;
+#else
+        case RECOMMEND_TYPE:return;
+#endif
 #if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1
         case READ_TYPES:case READ_ME:
             if(!no_test_origins())return;
@@ -457,10 +511,17 @@ void vr_bili_browser_dispatch(vr_db_pool *db,const vr_config *config,
         (status==503&&!strcmp(answer,"{\"detail\":\"service unavailable: Bilibili receipt timestamp exceeds qualified bounds\"}")))){
         owned(out,(unsigned)status,answer);return;
     }
-    if(op->operation==DIRECT_PUBLISH&&plain&&(status==400||status==422)){
+    if((op->operation==DIRECT_PUBLISH||op->operation==RECOMMEND_TYPE)&&plain&&(status==400||status==422)){
         free(answer);literal(out,(unsigned)status,"text/plain; charset=utf-8",status==400?
             "Failed to parse the request body as JSON":"Failed to deserialize the JSON body into the target type");return;
     }
+#if defined(VR_WITH_BILI_BROWSER_RECOMMEND) && VR_WITH_BILI_BROWSER_RECOMMEND == 1
+    if(op->operation==RECOMMEND_TYPE&&recommendation_message(error.message,status)){
+        char detail[sizeof(error.message)+32U];
+        (void)snprintf(detail,sizeof(detail),"%s%s",status==400?"invalid input: ":"resource not found: ",error.message);
+        free(answer);json_detail(out,(unsigned)status,detail);return;
+    }
+#endif
     if(op->operation==DIRECT_PUBLISH&&direct_prefixed(error.message,status)){
         free(answer);json_detail(out,(unsigned)status,error.message);return;
     }
