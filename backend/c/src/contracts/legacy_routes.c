@@ -111,7 +111,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/publish_review", "run_task_publish_review", "TaskPublishReviewRead", "partial", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/resume", "resume_stopped_task", "TaskRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/stop", "stop_task", "TaskRead", "implemented", "inventory_only", false},
-    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/subtitle", "enqueue_subtitle_job", "RemoteJobResponse", "partial", "inventory_only", false},
+    {"orchestrator_api", "POST", "/tasks/{task_id}/actions/subtitle", "enqueue_subtitle_job", "RemoteJobResponse", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/subtitle_resume", "resume_subtitle_job", "RemoteJobResponse", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/subtitle_retranslate", "retranslate_subtitle_indices", "RemoteJobResponse", "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/actions/youtube_download", "download_youtube", "YouTubeDownloadActionResponse", "partial", "inventory_only", false},
