@@ -11,50 +11,24 @@
 #define FIELD_MAX 4096U
 #define RECEIPT_PATH_MAX 4096U
 
-/* Fixed operation types only. The operator lives behind a trusted owning
- * worker, never receives arbitrary paths, and does not receive a client
- * file name (it can only reserve a qualified model name in the configured
- * Whisper root). No operator implementation supplied. */
-typedef enum {
-    ZIP_STEP_OK,ZIP_STEP_EXISTS,ZIP_STEP_INVALID,ZIP_STEP_LIMIT,
-    ZIP_STEP_CANCELLED,ZIP_STEP_IO,ZIP_STEP_HELD,ZIP_STEP_COMMIT_UNKNOWN
-} zip_step;
-typedef struct zip_reservation zip_reservation;
-typedef struct {
-    char path[RECEIPT_PATH_MAX+1U];size_t path_len;
-    uint64_t bytes;bool committed;
-} zip_receipt;
-typedef struct {
-    /* Verify pinned root, safe one-component name, no current model leaf,
-     * create_new owned spool + stage, persistent owner identity. Only
-     * return a reservation on success; uncertainty retained by operator. */
-    zip_step (*reserve)(const char name[65],const atomic_bool *,zip_reservation **);
-    /* All-or-error chunk append under same inode, no partial retry, cancel
-     * bounded. On error do not claim accepted bytes. */
-    zip_step (*append)(zip_reservation *,const unsigned char *,size_t,const atomic_bool *);
-    /* Complete exact wire bytes, flush/fsync, pin immutable spool revision.
-     * Reject if descriptor identity/length changed. */
-    zip_step (*seal)(zip_reservation *,uint64_t,const atomic_bool *);
-    /* Two-pass central-directory qualification, ≤100k entries, declared
-     * and actual cumulative non-directory bytes≤40GiB, raw names (NUL,
-     * Unicode/ZIP64 extras), normalized slash/path/dir and symlink guards,
-     * supported codecs + exact decompressed CRC/length. Extract only within
-     * new same-mount private stage; commit by no-replace atomic directory
-     * install, fsync. Return typed receipt only if commit confirmed.
-     * Existing destination is never deleted/replaced. */
-    zip_step (*extract_install)(zip_reservation *,unsigned int,uint64_t,
-        const atomic_bool *,zip_receipt *);
-    /* Consume exact owned spool/stage once; committed/unknown destination
-     * never touched. Unknown commit leaves evidence, no destructive retry. */
-    void (*release)(zip_reservation *,bool retain_evidence);
-} zip_operator;
+/* No private registered operator authority exists; normal and manually
+ * macro-enabled public calls fail before typed inputs or actual FS. */
 static bool upload_authority(void){return false;}
-static const zip_operator *qualified_operator(void){return NULL;}
+typedef vr_upload_op_result zip_step;
+#define ZIP_STEP_OK VR_UPLOAD_OP_OK
+#define ZIP_STEP_EXISTS VR_UPLOAD_OP_EXISTS
+#define ZIP_STEP_INVALID VR_UPLOAD_OP_INVALID
+#define ZIP_STEP_LIMIT VR_UPLOAD_OP_LIMIT
+#define ZIP_STEP_CANCELLED VR_UPLOAD_OP_CANCELLED
+#define ZIP_STEP_IO VR_UPLOAD_OP_IO
+#define ZIP_STEP_HELD VR_UPLOAD_OP_HELD
+#define ZIP_STEP_COMMIT_UNKNOWN VR_UPLOAD_OP_UNCERTAIN
+typedef vr_upload_operator_receipt zip_receipt;
 struct vr_model_upload_draft {
-    const zip_operator *op;zip_reservation *reservation;
+    vr_model_upload_operator *reservation;
     const atomic_bool *cancel;uint64_t received;char name[65];
+    bool retained;
 };
-
 static bool canceled(const atomic_bool *c){return c&&atomic_load(c);}
 static bool ascii_alnum(unsigned char c){
     return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9');
@@ -97,27 +71,31 @@ static unsigned int status(zip_step step,const char **detail){
     default:*detail="internal server error";return 500U;
     }
 }
-static void dispose(vr_model_upload_draft **ticket,bool retain){
-    if(!ticket||!*ticket)return;
-    vr_model_upload_draft *t=*ticket;*ticket=NULL;
-    if(t->reservation){
-        zip_reservation *r=t->reservation;t->reservation=NULL;
-        t->op->release(r,retain);
+static bool dispose(vr_model_upload_draft **ticket,bool retain){
+    if(!ticket||!*ticket)return true;
+    vr_model_upload_draft *t=*ticket;
+    if(retain||t->retained||!vr_upload_operator_dispose(&t->reservation)){
+        t->retained=true;t->cancel=NULL;vr_upload_operator_retain(t->reservation);return false;
     }
-    free(t);
+    *ticket=NULL;free(t);return true;
 }
-void vr_model_upload_draft_abort(vr_model_upload_draft **ticket){dispose(ticket,false);}
+bool vr_model_upload_draft_retained(const vr_model_upload_draft *ticket){return ticket&&ticket->retained;}
+void vr_model_upload_draft_abort(vr_model_upload_draft **ticket){(void)dispose(ticket,false);}
 
 unsigned int vr_model_upload_draft_begin(const vr_model_upload_admission *a,
     const atomic_bool *cancel,vr_model_upload_draft **ticket,const char **detail){
+    (void)a;(void)cancel;
     if(!ticket||!detail)return 500U;
     if(*ticket){*detail="model upload ticket already exists";return 409U;}
-    /* Standalone and browser gateway writes are deliberately disabled at
-     * source boundary, before caller-controlled facts or real operations. */
+    *detail="C model upload is not enabled";return 501U;
+}
+unsigned int vr_model_upload_draft_begin_qualified(const vr_model_upload_admission *a,
+    const vr_upload_operator_input *operator,int64_t deadline,const atomic_bool *cancel,
+    vr_model_upload_draft **ticket,const char **detail){
+    if(!ticket||!detail)return 500U;
+    if(*ticket){*detail="model upload ticket already exists";return 409U;}
     *detail="C model upload is not enabled";
     if(!upload_authority())return 501U;
-    const zip_operator *op=qualified_operator();
-    if(!op||!op->reserve||!op->append||!op->seal||!op->extract_install||!op->release)return 501U;
     if(!a||!a->authenticated){*detail="Unauthorized";return 401U;}
     if(!a->canonical_raw_route){*detail="Not Found";return 404U;}
     /* The original extractors precede the first handler statement. A
@@ -132,15 +110,18 @@ unsigned int vr_model_upload_draft_begin(const vr_model_upload_admission *a,
     if(!zip_name(a->filename)){*detail="invalid input: only .zip is supported";return 400U;}
     if(canceled(cancel))return status(ZIP_STEP_CANCELLED,detail);
     vr_model_upload_draft *t=calloc(1,sizeof(*t));if(!t)return status(ZIP_STEP_IO,detail);
-    t->op=op;t->cancel=cancel;memcpy(t->name,qualified,strlen(qualified)+1U);
-    zip_step step=op->reserve(t->name,cancel,&t->reservation);
-    if(step!=ZIP_STEP_OK||!t->reservation){
-        /* Contract is success-only reservation; anomalous receipt retains. */
-        *ticket=t;dispose(ticket,t->reservation!=NULL||step==ZIP_STEP_COMMIT_UNKNOWN||step==ZIP_STEP_HELD);
-        return status(step==ZIP_STEP_OK?ZIP_STEP_HELD:step,detail);
-    }
+    t->cancel=cancel;memcpy(t->name,qualified,strlen(qualified)+1U);
+    zip_step step=vr_upload_operator_reserve(operator,t->name,deadline,cancel,&t->reservation);
     *ticket=t;
-    if(canceled(cancel)){dispose(ticket,false);return status(ZIP_STEP_CANCELLED,detail);}
+    if(step!=ZIP_STEP_OK||!t->reservation){
+        if(step==ZIP_STEP_OK)step=ZIP_STEP_COMMIT_UNKNOWN;
+        if(!dispose(ticket,step==ZIP_STEP_COMMIT_UNKNOWN))step=ZIP_STEP_COMMIT_UNKNOWN;
+        return status(step,detail);
+    }
+    if(canceled(cancel)){
+        if(!dispose(ticket,false))return status(ZIP_STEP_COMMIT_UNKNOWN,detail);
+        return status(ZIP_STEP_CANCELLED,detail);
+    }
     *detail=NULL;return 100U;
 }
 unsigned int vr_model_upload_draft_feed(vr_model_upload_draft **ticket,
@@ -149,13 +130,15 @@ unsigned int vr_model_upload_draft_feed(vr_model_upload_draft **ticket,
     *detail="model upload ticket unavailable";
     if(!ticket||!*ticket)return 409U;
     vr_model_upload_draft *t=*ticket;
+    if(t->retained)return status(ZIP_STEP_COMMIT_UNKNOWN,detail);
     zip_step step=ZIP_STEP_OK;
     if(canceled(t->cancel))step=ZIP_STEP_CANCELLED;
     else if(n&&(!chunk||n>CHUNK_MAX))step=ZIP_STEP_HELD;
     else if((uint64_t)n>ZIP_WIRE_MAX-t->received){
-        dispose(ticket,false);*detail="model zip too large: max 21474836480 bytes";return 413U;
-    }else if(n)step=t->op->append(t->reservation,chunk,n,t->cancel);
-    if(step!=ZIP_STEP_OK){dispose(ticket,step==ZIP_STEP_HELD||step==ZIP_STEP_COMMIT_UNKNOWN);return status(step,detail);}
+        if(!dispose(ticket,false))return status(ZIP_STEP_COMMIT_UNKNOWN,detail);
+        *detail="model zip too large: max 21474836480 bytes";return 413U;
+    }else if(n)step=vr_upload_operator_append(t->reservation,chunk,n);
+    if(step!=ZIP_STEP_OK){if(!dispose(ticket,step==ZIP_STEP_COMMIT_UNKNOWN))step=ZIP_STEP_COMMIT_UNKNOWN;return status(step,detail);}
     t->received+=(uint64_t)n;*detail=NULL;return 100U;
 }
 static bool receipt_ok(const zip_receipt *r,const char *name){
@@ -169,20 +152,24 @@ static bool receipt_ok(const zip_receipt *r,const char *name){
 unsigned int vr_model_upload_draft_finish(vr_model_upload_draft **ticket,
     bool first_field_complete,char **response,const char **detail){
     if(!response||!detail)return 500U;
-    *response=NULL;*detail="model upload ticket unavailable";
+    if(*response){*detail="model upload response already owned";return 409U;}
+    *detail="model upload ticket unavailable";
     if(!ticket||!*ticket)return 409U;
-    vr_model_upload_draft *t=*ticket;zip_step step=ZIP_STEP_OK;zip_receipt result={0};
+    vr_model_upload_draft *t=*ticket;
+    if(t->retained)return status(ZIP_STEP_COMMIT_UNKNOWN,detail);
+    zip_step step=ZIP_STEP_OK;zip_receipt result={0};
     if(canceled(t->cancel))step=ZIP_STEP_CANCELLED;
     else if(!first_field_complete){
-        dispose(ticket,false);*detail="invalid input: malformed ZIP upload chunk";return 400U;
-    }else step=t->op->seal(t->reservation,t->received,t->cancel);
+        if(!dispose(ticket,false))return status(ZIP_STEP_COMMIT_UNKNOWN,detail);
+        *detail="invalid input: malformed ZIP upload chunk";return 400U;
+    }else step=vr_upload_operator_seal(t->reservation,t->received);
     if(step==ZIP_STEP_OK){
         if(canceled(t->cancel))step=ZIP_STEP_CANCELLED;
-        else step=t->op->extract_install(t->reservation,ZIP_MEMBER_MAX,ZIP_OUTPUT_MAX,t->cancel,&result);
+        else step=vr_upload_operator_extract(t->reservation,&result);
     }
     if(step!=ZIP_STEP_OK||!receipt_ok(&result,t->name)){
         if(step==ZIP_STEP_OK)step=ZIP_STEP_COMMIT_UNKNOWN;
-        dispose(ticket,result.committed||step==ZIP_STEP_COMMIT_UNKNOWN||step==ZIP_STEP_HELD);
+        if(!dispose(ticket,step==ZIP_STEP_COMMIT_UNKNOWN))step=ZIP_STEP_COMMIT_UNKNOWN;
         return status(step,detail);
     }
     /* A confirmed install is not rolled back if allocation/disconnect
@@ -192,6 +179,9 @@ unsigned int vr_model_upload_draft_finish(vr_model_upload_draft **ticket,
         yyjson_mut_obj_add_val(doc,o,"path",yyjson_mut_strncpy(doc,result.path,result.path_len))&&
         yyjson_mut_obj_add_uint(doc,o,"size_bytes",result.bytes);
     if(ok){yyjson_mut_doc_set_root(doc,o);*response=yyjson_mut_write(doc,0,NULL);ok=*response!=NULL;}
-    yyjson_mut_doc_free(doc);dispose(ticket,false);
+    yyjson_mut_doc_free(doc);
+    if(!dispose(ticket,false)){
+        free(*response);*response=NULL;return status(ZIP_STEP_COMMIT_UNKNOWN,detail);
+    }
     *detail=ok?NULL:"internal server error";return ok?200U:500U;
 }

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/model_zip_owned_extract.h"
+static bool zip_extract_authority(void){return false;}
 #include <stdlib.h>
 #include <string.h>
 #if defined(VR_WITH_UNQUALIFIED_ZIP_OWNED_EXTRACT) && VR_WITH_UNQUALIFIED_ZIP_OWNED_EXTRACT == 1
@@ -124,8 +125,9 @@ static bool logical_size(member **sorted,size_t n,uint64_t *size){
 bool vr_zip_owned_extract(bool owner,bool writer_lock,void **owned,uint64_t wire,
     const vr_zip_owned_extract_ops *ops,int64_t deadline,const atomic_bool *cancel,
     vr_zip_owned_extract_result *r){
-    if(!r)return false;
+    if(!r||r->ownership_uncertain||r->installed)return false;
     *r=(vr_zip_owned_extract_result){.status=501,.detail="ZIP owner not qualified"};
+    if(!zip_extract_authority())return false;
 #if !defined(VR_WITH_UNQUALIFIED_ZIP_OWNED_EXTRACT) || VR_WITH_UNQUALIFIED_ZIP_OWNED_EXTRACT != 1
     (void)owner;(void)writer_lock;(void)owned;(void)wire;(void)ops;(void)deadline;(void)cancel;return false;
 #else

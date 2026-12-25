@@ -24,4 +24,6 @@ vr_zip_owned_op vr_zip_decoder_member_close(vr_zip_decoder *);
 /* Known abort permitted, consumes only confirmed success. Never retries
  * zip_fclose after an error (libzip consumes file even on error). */
 bool vr_zip_decoder_close(vr_zip_decoder **);
+/* No syscall/decoder call: poison retained stream and detach cancel. */
+void vr_zip_decoder_retain_uncertain(vr_zip_decoder *);
 #endif

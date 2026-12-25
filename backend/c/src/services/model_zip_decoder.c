@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "videoroll/model_zip_decoder.h"
+static bool zip_decoder_authority(void){return false;}
 #if defined(VR_WITH_UNQUALIFIED_ZIP_DECODER) && VR_WITH_UNQUALIFIED_ZIP_DECODER == 1 && \
     defined(VR_WITH_UNQUALIFIED_ZIP_OWNED_EXTRACT) && VR_WITH_UNQUALIFIED_ZIP_OWNED_EXTRACT == 1
 #include "videoroll/crypto.h"
@@ -266,7 +267,9 @@ static bool release_decoder(vr_zip_decoder *d){
 }
 vr_zip_owned_op vr_zip_decoder_open(const vr_zip_decoder_proof *p,bool owner,bool lock,int64_t deadline,
     const atomic_bool *cancel,vr_zip_decoder **out,size_t *count){
-    if(count)*count=0;
+    if(!out||*out||!count)return VR_ZIP_OWNED_NO_EFFECT;
+    *count=0;
+    if(!zip_decoder_authority())return VR_ZIP_OWNED_NO_EFFECT;
     const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");int64_t now=now_ms();
     if(!out||*out||!count||!p||!owner||!lock||!p->still_owned||!gate||(strcmp(gate,"1")&&strcmp(gate,"true"))||
        now<0||now>=deadline||(cancel&&atomic_load(cancel))||!p->size||p->size>ZIP_WIRE_MAX)return VR_ZIP_OWNED_NO_EFFECT;
@@ -358,6 +361,7 @@ vr_zip_owned_op vr_zip_decoder_member_close(vr_zip_decoder *d){
     if(zip_fclose(f)||!verify(d))return uncertain(d);
     return VR_ZIP_OWNED_DONE;
 }
+void vr_zip_decoder_retain_uncertain(vr_zip_decoder *d){if(d){d->poisoned=true;d->cancel=NULL;}}
 bool vr_zip_decoder_close(vr_zip_decoder **out){
     if(!out||!*out)return false;
     if(!release_decoder(*out))return false;
@@ -366,7 +370,9 @@ bool vr_zip_decoder_close(vr_zip_decoder **out){
 #else
 vr_zip_owned_op vr_zip_decoder_open(const vr_zip_decoder_proof *p,bool owner,bool lock,int64_t deadline,
     const atomic_bool *cancel,vr_zip_decoder **out,size_t *count){
-    (void)p;(void)owner;(void)lock;(void)deadline;(void)cancel;(void)out;if(count)*count=0;return VR_ZIP_OWNED_NO_EFFECT;
+    (void)p;(void)owner;(void)lock;(void)deadline;(void)cancel;
+    if(out&&!*out&&count)*count=0;
+    (void)zip_decoder_authority();return VR_ZIP_OWNED_NO_EFFECT;
 }
 vr_zip_owned_op vr_zip_decoder_metadata(vr_zip_decoder *d,size_t i,vr_zip_owned_metadata *o){
     (void)d;(void)i;(void)o;return VR_ZIP_OWNED_NO_EFFECT;
@@ -377,4 +383,5 @@ vr_zip_owned_op vr_zip_decoder_read(vr_zip_decoder *d,unsigned char *b,size_t ca
 }
 vr_zip_owned_op vr_zip_decoder_member_close(vr_zip_decoder *d){(void)d;return VR_ZIP_OWNED_NO_EFFECT;}
 bool vr_zip_decoder_close(vr_zip_decoder **d){(void)d;return false;}
+void vr_zip_decoder_retain_uncertain(vr_zip_decoder *d){(void)d;}
 #endif

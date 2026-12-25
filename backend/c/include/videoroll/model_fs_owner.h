@@ -24,10 +24,23 @@ typedef struct {
  * if verification uncertain after acquisition; never create lock/root. */
 vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *,const char *model_name,
     bool operator_qualified,int64_t deadline_ms,const atomic_bool *,vr_model_fs_owner **);
-/* Non-mutating repeated exact owner/lock identity proof. */
+/* Nonmutating owner proof and retained poison (B155 common seam). */
 vr_model_fs_result vr_model_fs_verify(vr_model_fs_owner *);
-/* No syscall: detach borrowed cancellation and poison retained owner. */
 void vr_model_fs_retain_uncertain(vr_model_fs_owner *);
+/* B159 upload spool under the exact locked Whisper root; separately
+ * private authority absent. Never creates root or accepts a client path. */
+typedef struct {
+    int fd;
+    uint64_t dev,ino,mount,size;
+    int64_t mtime_sec,mtime_ns,ctime_sec,ctime_ns;
+} vr_model_fs_spool_info;
+vr_model_fs_result vr_model_fs_spool_create(vr_model_fs_owner *);
+vr_model_fs_result vr_model_fs_spool_write(vr_model_fs_owner *,const unsigned char *,size_t);
+vr_model_fs_result vr_model_fs_spool_seal(vr_model_fs_owner *,uint64_t expected);
+vr_model_fs_result vr_model_fs_spool_info_get(vr_model_fs_owner *,vr_model_fs_spool_info *);
+bool vr_model_fs_spool_verify(vr_model_fs_owner *,int readonly_fd);
+vr_model_fs_result vr_model_fs_spool_remove(vr_model_fs_owner *);
+vr_model_fs_result vr_model_fs_destination_probe(vr_model_fs_owner *,bool *exists);
 vr_model_fs_result vr_model_fs_probe(vr_model_fs_owner *,bool *prior_exists);
 vr_model_fs_result vr_model_fs_stage(vr_model_fs_owner *);
 vr_model_fs_result vr_model_fs_directory(vr_model_fs_owner *,const char *path,size_t len);

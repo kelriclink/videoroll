@@ -59,7 +59,8 @@ typedef struct {
 /* Future B107 operator transfers its exact sealed spool transaction; on
  * confirmed release sets *tx=NULL. Unknown effects retain original tx and
  * lock; caller must poison owner domain. All inputs borrowed; tx owns its
- * own evidence copies. No arbitrary path or process invocation. */
+ * own evidence copies. Caller zero-initializes result; retained/installed
+ * evidence never overwritten. No arbitrary path or process invocation. */
 bool vr_zip_owned_extract(bool operator_qualified,bool common_writer_lock,
     void **tx,uint64_t wire_bytes,const vr_zip_owned_extract_ops *,int64_t deadline,
     const atomic_bool *,vr_zip_owned_extract_result *);

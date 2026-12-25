@@ -22,9 +22,10 @@
 #define SIZE_CAP UINT64_C(549755813888)
 typedef struct {int fd;struct stat st;char leaf[256];} token;
 struct vr_model_fs_owner {
-    int parent,root,lock,file_parent,file;
-    struct stat parent_st,root_st,lock_st,file_st;
-    uint64_t mount,written;
+    int parent,root,lock,file_parent,file,spool_write,spool_read;
+    struct stat parent_st,root_st,lock_st,file_st,spool_st;
+    uint64_t mount,written,spool_bytes;
+    char spool_leaf[256];bool spool_sealed;
     char root_leaf[256],name[97],file_leaf[256];
     token prior,stage,backup,installed;
     bool probed,prior_exists,promoted,poisoned;
@@ -141,7 +142,7 @@ vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *p,const cha
        !gate||(strcmp(gate,"1")&&strcmp(gate,"true"))||!model_name(name)||!leaf(p->root_leaf,255U)||
        n<0||n>=deadline||(cancel&&atomic_load(cancel)))return VR_MODEL_FS_HELD;
     vr_model_fs_owner *o=calloc(1,sizeof(*o));if(!o)return VR_MODEL_FS_NO_EFFECT;
-    o->parent=o->root=o->lock=o->file=o->file_parent=-1;
+    o->parent=o->root=o->lock=o->file=o->file_parent=o->spool_write=o->spool_read=-1;
     init_token(&o->prior);init_token(&o->stage);init_token(&o->backup);init_token(&o->installed);
     o->mount=p->root_mount;o->deadline=deadline;o->cancel=cancel;
     memcpy(o->root_leaf,p->root_leaf,strlen(p->root_leaf)+1U);memcpy(o->name,name,strlen(name)+1U);
@@ -175,6 +176,95 @@ vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *p,const cha
 }
 vr_model_fs_result vr_model_fs_verify(vr_model_fs_owner *o){return pre(o,false);}
 void vr_model_fs_retain_uncertain(vr_model_fs_owner *o){if(o){o->poisoned=true;o->cancel=NULL;}}
+vr_model_fs_result vr_model_fs_destination_probe(vr_model_fs_owner *o,bool *exists){
+    if(exists)*exists=false;
+    vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
+    if(!exists||!o->probed)return VR_MODEL_FS_HELD;
+    struct stat st;
+    if(!fstatat(o->root,o->name,&st,AT_SYMLINK_NOFOLLOW)){*exists=true;return VR_MODEL_FS_OK;}
+    return errno==ENOENT?VR_MODEL_FS_OK:unknown(o);
+}
+#define SPOOL_MAX UINT64_C(21474836480)
+static bool upload_spool_authority(void){return false;} /* no private registered owner */
+static bool spool_stamp(const struct stat *a,const struct stat *b){
+    return identity(a,b)&&a->st_nlink==b->st_nlink&&a->st_size==b->st_size&&
+        a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
+        a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+static bool spool_mode(const struct stat *s){return reg_ok(s)&&(s->st_mode&0777U)==0600U;}
+vr_model_fs_result vr_model_fs_spool_create(vr_model_fs_owner *o){
+    if(!upload_spool_authority())return VR_MODEL_FS_HELD;
+    vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
+    if(!o->probed||o->prior_exists||o->stage.fd>=0||o->spool_leaf[0]||o->spool_read>=0||o->spool_write>=0)
+        return VR_MODEL_FS_HELD;
+    char leaf_name[256];if(!random_leaf(".vr-model-upload-",leaf_name))return VR_MODEL_FS_NO_EFFECT;
+    o->spool_write=guarded(o->root,leaf_name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(o->spool_write<0)return errno==EEXIST?VR_MODEL_FS_NO_EFFECT:unknown(o);
+    memcpy(o->spool_leaf,leaf_name,strlen(leaf_name)+1U);
+    if(fstat(o->spool_write,&o->spool_st)||!spool_mode(&o->spool_st)||o->spool_st.st_size||
+       !named(o->root,o->spool_leaf,o->spool_write,&o->spool_st,o->mount)||fsync(o->root))return unknown(o);
+    return VR_MODEL_FS_OK;
+}
+vr_model_fs_result vr_model_fs_spool_write(vr_model_fs_owner *o,const unsigned char *b,size_t n){
+    vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
+    if(!b||!n||n>IO_CAP||o->spool_write<0||o->spool_sealed||(uint64_t)n>SPOOL_MAX-o->spool_bytes)
+        return VR_MODEL_FS_HELD;
+    size_t at=0;
+    while(at<n){
+        if(!owner_check(o,false)||!named(o->root,o->spool_leaf,o->spool_write,&o->spool_st,o->mount))return unknown(o);
+        ssize_t got=write(o->spool_write,b+at,n-at);
+        if(got<0&&errno==EINTR)continue;
+        if(got<=0)return unknown(o);
+        at+=(size_t)got;o->spool_bytes+=(uint64_t)got;
+    }
+    return VR_MODEL_FS_OK;
+}
+vr_model_fs_result vr_model_fs_spool_seal(vr_model_fs_owner *o,uint64_t expected){
+    vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
+    if(o->spool_sealed||o->spool_write<0||o->spool_read>=0||expected!=o->spool_bytes||expected>SPOOL_MAX)
+        return VR_MODEL_FS_HELD;
+    struct stat st;
+    if(!named(o->root,o->spool_leaf,o->spool_write,&o->spool_st,o->mount)||fsync(o->spool_write)||
+       fsync(o->root)||fstat(o->spool_write,&st)||!spool_mode(&st)||st.st_size<0||(uint64_t)st.st_size!=expected)
+        return unknown(o);
+    o->spool_st=st;
+    if(!close_once(&o->spool_write))return unknown(o);
+    /* Open pinned exact spool read-only only after write description closed.
+     * Cooperative owner must exclude all other writers/descriptions. */
+    o->spool_read=guarded(o->root,o->spool_leaf,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0);
+    if(o->spool_read<0||fstat(o->spool_read,&st)||!spool_stamp(&st,&o->spool_st)||
+       !named(o->root,o->spool_leaf,o->spool_read,&o->spool_st,o->mount))return unknown(o);
+    o->spool_sealed=true;return VR_MODEL_FS_OK;
+}
+bool vr_model_fs_spool_verify(vr_model_fs_owner *o,int fd){
+    if(!owner_check(o,true)||!o->spool_sealed||o->spool_read<0||o->spool_write>=0)return false;
+    struct stat s;int f=fcntl(fd,F_GETFL);
+    bool ok=f>=0&&(f&O_ACCMODE)==O_RDONLY&&!(f&O_PATH)&&!fstat(fd,&s)&&spool_stamp(&s,&o->spool_st)&&
+        mount_id(fd,o->mount)&&named(o->root,o->spool_leaf,o->spool_read,&o->spool_st,o->mount);
+    if(!ok)o->poisoned=true;
+    return ok;
+}
+vr_model_fs_result vr_model_fs_spool_info_get(vr_model_fs_owner *o,vr_model_fs_spool_info *out){
+    if(out)*out=(vr_model_fs_spool_info){.fd=-1};
+    vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
+    if(!out||!o->spool_sealed)return VR_MODEL_FS_HELD;
+    if(!vr_model_fs_spool_verify(o,o->spool_read))return unknown(o);
+    *out=(vr_model_fs_spool_info){.fd=o->spool_read,.dev=(uint64_t)o->spool_st.st_dev,
+        .ino=(uint64_t)o->spool_st.st_ino,.mount=o->mount,.size=(uint64_t)o->spool_st.st_size,
+        .mtime_sec=o->spool_st.st_mtim.tv_sec,.mtime_ns=o->spool_st.st_mtim.tv_nsec,
+        .ctime_sec=o->spool_st.st_ctim.tv_sec,.ctime_ns=o->spool_st.st_ctim.tv_nsec};
+    return VR_MODEL_FS_OK;
+}
+vr_model_fs_result vr_model_fs_spool_remove(vr_model_fs_owner *o){
+    vr_model_fs_result g=pre(o,true);if(g!=VR_MODEL_FS_OK)return g;
+    if(!o->spool_leaf[0]&&o->spool_read<0&&o->spool_write<0)return VR_MODEL_FS_OK;
+    int fd=o->spool_sealed?o->spool_read:o->spool_write;
+    if(fd<0||(o->spool_sealed&&!vr_model_fs_spool_verify(o,fd))||
+       !named(o->root,o->spool_leaf,fd,&o->spool_st,o->mount)||
+       unlinkat(o->root,o->spool_leaf,0)||fsync(o->root)||
+       !close_once(&o->spool_read)||!close_once(&o->spool_write))return unknown(o);
+    o->spool_leaf[0]=0;o->spool_sealed=false;o->spool_bytes=0;return VR_MODEL_FS_OK;
+}
 vr_model_fs_result vr_model_fs_probe(vr_model_fs_owner *o,bool *prior){
     if(prior)*prior=false;
     vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
@@ -399,7 +489,7 @@ vr_model_fs_result vr_model_fs_release(vr_model_fs_owner **owned){
     vr_model_fs_owner *o=*owned;
     vr_model_fs_result g=pre(o,true);if(g!=VR_MODEL_FS_OK)return g;
     if(o->file>=0||o->file_parent>=0||o->stage.fd>=0||o->backup.fd>=0||
-       o->stage.leaf[0]||o->backup.leaf[0])return VR_MODEL_FS_HELD;
+       o->stage.leaf[0]||o->backup.leaf[0]||o->spool_leaf[0]||o->spool_read>=0||o->spool_write>=0)return VR_MODEL_FS_HELD;
     if((o->prior.fd>=0&&!token_ok(o,&o->prior))||
        (o->installed.fd>=0&&!token_ok(o,&o->installed)))return unknown(o);
     if(!close_once(&o->prior.fd)||!close_once(&o->installed.fd))return unknown(o);
@@ -418,6 +508,13 @@ vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *p,const cha
 #define STUB1(n) vr_model_fs_result n(vr_model_fs_owner *o){(void)o;return VR_MODEL_FS_HELD;}
 void vr_model_fs_retain_uncertain(vr_model_fs_owner *o){(void)o;}
 STUB1(vr_model_fs_verify)
+STUB1(vr_model_fs_spool_create)
+STUB1(vr_model_fs_spool_remove)
+vr_model_fs_result vr_model_fs_spool_write(vr_model_fs_owner *o,const unsigned char *b,size_t n){(void)o;(void)b;(void)n;return VR_MODEL_FS_HELD;}
+vr_model_fs_result vr_model_fs_spool_seal(vr_model_fs_owner *o,uint64_t n){(void)o;(void)n;return VR_MODEL_FS_HELD;}
+vr_model_fs_result vr_model_fs_spool_info_get(vr_model_fs_owner *o,vr_model_fs_spool_info *p){(void)o;if(p)*p=(vr_model_fs_spool_info){.fd=-1};return VR_MODEL_FS_HELD;}
+bool vr_model_fs_spool_verify(vr_model_fs_owner *o,int fd){(void)o;(void)fd;return false;}
+vr_model_fs_result vr_model_fs_destination_probe(vr_model_fs_owner *o,bool *p){(void)o;if(p)*p=false;return VR_MODEL_FS_HELD;}
 STUB1(vr_model_fs_stage)
 STUB1(vr_model_fs_sync_close)
 STUB1(vr_model_fs_backup)
