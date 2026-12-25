@@ -1423,6 +1423,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_library(vr_stage_gateway_draft STATIC EXCLUDE_FROM_ALL src/services/stage_gateway_draft.c)
     target_link_libraries(vr_stage_gateway_draft PUBLIC vr_services)
     target_compile_options(vr_stage_gateway_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Dormant system overview aggregation; not the live resource sampler.
+    add_library(vr_system_overview_draft STATIC EXCLUDE_FROM_ALL src/services/system_overview_draft.c)
+    target_link_libraries(vr_system_overview_draft PRIVATE vr_services Threads::Threads)
+    target_compile_options(vr_system_overview_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Same HTTP/auth/DB dispatch, private fixture providers replace only the
     # live runtime object at link time. Not built or installed by default.
     add_executable(vr_system_resource_http_fixture EXCLUDE_FROM_ALL src/main.c src/services/system_resource_runtime.c)
