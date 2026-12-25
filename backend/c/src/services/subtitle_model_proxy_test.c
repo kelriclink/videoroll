@@ -66,8 +66,9 @@ static int wrong_type(yyjson_val *value,char **response,bool *plain){
     }
     return reply(response,plain,422,DATA_ERROR);
 }
-int vr_subtitle_model_proxy_test_preflight(const char *body,size_t length,
-    const atomic_bool *cancelled,char **response,bool *plain){
+int vr_subtitle_model_proxy_test_qualify(const char *body,size_t length,
+    const atomic_bool *cancelled,char **response,bool *plain,bool *qualified){
+    if(qualified)*qualified=false;
     if(!response||!plain)return 500;
     *response=NULL;*plain=false;
     if(!active(cancelled))return reply(response,plain,503,CANCELLED);
@@ -108,6 +109,7 @@ int vr_subtitle_model_proxy_test_preflight(const char *body,size_t length,
             *seen=true;
             if(!optional_string(value)){status=wrong_type(value,response,plain);goto done;}
         }
+        if(qualified)*qualified=true;
         status=reply(response,plain,501,HOLD);goto done;
     }
     if(yyjson_is_arr(root)){
@@ -128,6 +130,7 @@ int vr_subtitle_model_proxy_test_preflight(const char *body,size_t length,
             if(p<length&&body[p]==',')p=skip_space(body,length,p+1U);
             status=location(response,plain,400,"trailing characters",body,p<length?p+1U:p);goto done;
         }
+        if(qualified)*qualified=true;
         status=reply(response,plain,501,HOLD);goto done;
     }
     if(yyjson_is_null(root))status=location(response,plain,422,"invalid type: null, expected struct Request",body,last);
@@ -138,7 +141,13 @@ int vr_subtitle_model_proxy_test_preflight(const char *body,size_t length,
 done:
     yyjson_doc_free(doc);vr_crypto_clear(copy,length+YYJSON_PADDING_SIZE);free(copy);
     if(!active(cancelled)){
+        if(qualified)*qualified=false;
         free(*response);*response=NULL;status=reply(response,plain,503,CANCELLED);
     }
     return status;
+}
+
+int vr_subtitle_model_proxy_test_preflight(const char *body,size_t length,
+    const atomic_bool *cancelled,char **response,bool *plain){
+    return vr_subtitle_model_proxy_test_qualify(body,length,cancelled,response,plain,NULL);
 }

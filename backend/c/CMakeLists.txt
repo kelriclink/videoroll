@@ -188,6 +188,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_asr_execution.c
         src/services/asr_diagnostic_media.c
         src/services/subtitle_model_proxy_test.c
+        src/services/subtitle_model_proxy_execution.c
         src/services/subtitle_knowledge_rebuild_preflight.c
         src/services/subtitle_intel_hardware.c
         src/services/local_inference_devices.c
@@ -954,6 +955,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_model_finalize_virtual_test PRIVATE vr_yyjson)
     target_compile_options(vr_model_finalize_virtual_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # Synthetic snapshot request materialization before any filesystem/URL.
+    # Source-only Whisper snapshot tuple/URL control, no default linkage or install.
+    add_library(vr_whisper_snapshot_draft STATIC EXCLUDE_FROM_ALL
+        src/services/whisper_snapshot_control.c src/services/snapshot_request_tuple.c)
+    target_include_directories(vr_whisper_snapshot_draft PRIVATE include)
+    target_link_libraries(vr_whisper_snapshot_draft PRIVATE vr_services vr_yyjson PkgConfig::ICU_UC)
+    target_compile_options(vr_whisper_snapshot_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     add_executable(vr_snapshot_request_tuple_test tests/snapshot_request_tuple.c src/services/snapshot_request_tuple.c)
     target_include_directories(vr_snapshot_request_tuple_test PRIVATE include)
     target_link_libraries(vr_snapshot_request_tuple_test PRIVATE vr_yyjson PkgConfig::ICU_UC)

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_remote_models.h"
 #include "videoroll/subtitle_diagnostic_transport.h"
+#include "videoroll/hf_snapshot_transport.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "videoroll/catalog_dns.h"
@@ -599,5 +600,158 @@ bool vr_subtitle_diagnostic_asr_post(const char *url,const char *token,size_t to
 #else
     return diagnostic_post(url,token,token_n,payload,payload_n,NULL,30000U,2U*1024U*1024U,
         false,true,multipart,cancel,out,e);
+#endif
+}
+
+/* B112 source-only HF probe/manifest GET. Uses B85 validated direct public
+ * address pinning and never sends an arbitrary proxy or follows redirects. */
+void vr_hf_result_clear(vr_hf_result *r){
+    if(!r)return;
+    if(r->body){vr_crypto_clear(r->body,r->body_capacity);free(r->body);}
+    memset(r,0,sizeof(*r));
+}
+#if defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+typedef struct {size_t bytes;long status;bool final,body_seen,bad;const atomic_bool *cancel;} hf_headers;
+static bool hf_host(const char *host,bool manifest){
+    size_t n=strlen(host);while(n&&host[n-1U]=='.')--n;
+    static const char suffix[]="huggingface.co";
+    size_t len=sizeof(suffix)-1U;
+    if(n<len||strncasecmp(host+n-len,suffix,len))return false;
+    if(n==len)return !manifest||!strcmp(host,suffix);
+    return !manifest&&host[n-len-1U]=='.';
+}
+/* Real GET (NOT HEAD / Range). Stop curl in final header callback before
+ * body transfer; deliberate CURLE_WRITE_ERROR is success only with exact
+ * final status proof and no invoked body callback. */
+static size_t hf_probe_header(char *p,size_t size,size_t count,void *arg){
+    hf_headers *h=arg;
+    if(size&&count>SIZE_MAX/size){h->bad=true;return 0;}
+    size_t n=size*count;
+    if(!catalog_alive(h->cancel)||n>131072U-h->bytes){h->bad=true;return 0;}
+    h->bytes+=n;
+    if(n>=5U&&!memcmp(p,"HTTP/",5U)){
+        if(n<13U||(memcmp(p,"HTTP/1.1 ",9U)&&memcmp(p,"HTTP/1.0 ",9U))||
+           p[9]<'1'||p[9]>'5'||p[10]<'0'||p[10]>'9'||p[11]<'0'||p[11]>'9'||
+           (p[12]!=' '&&p[12]!='\r'&&p[12]!='\n')){
+            h->bad=true;return 0;
+        }
+        h->status=(long)(p[9]-'0')*100L+(long)(p[10]-'0')*10L+(long)(p[11]-'0');
+    }else if(n==2U&&p[0]=='\r'&&p[1]=='\n'){
+        if(h->status>=200L){h->final=true;return 0;}
+        if(h->status<100L||h->status==101L){h->bad=true;return 0;}
+        h->status=0;
+    }
+    return n;
+}
+static size_t hf_no_body(char *p,size_t size,size_t count,void *arg){
+    (void)p;(void)size;(void)count;
+    hf_headers *h=arg;h->body_seen=true;return 0;
+}
+static bool hf_get(const char *url,const char *token,size_t token_n,bool manifest,
+    const atomic_bool *cancel,vr_hf_result *out,vr_error *e){
+    if(!out||!e)return false;
+    memset(out,0,sizeof(*out));
+    if(!url||strlen(url)>(manifest?16384U:BASE_MAX)||!raw_clean(url,strlen(url))||
+       (!manifest&&token_n)||token_n>8192U||(token_n&&!token)||!catalog_alive(cancel))
+        goto held_early;
+    for(size_t i=0;i<token_n;++i){unsigned char c=(unsigned char)token[i];if(c<0x20U||c>=0x7fU)goto held_early;}
+    catalog_target target={0};const char *detail=NULL;int64_t start=catalog_now_ms();
+    if(start<0)return false;
+    bool finished=false;CURL *curl=NULL;struct curl_slist *resolved=NULL,*headers=NULL;
+    char *authorization=NULL;body b={.limit=CATALOG_FRAME_MAX,.cancel=cancel};
+    hf_headers hdr={.cancel=cancel};
+    if(endpoint_raw(url,false,&target,&detail)!=200||target.mock||!hf_host(target.host,manifest))goto done;
+    if(manifest){
+        /* Token may only be used for the exact HF API revision manifest
+         * route on canonical official host; no token to subdomains/CDN. */
+        static const char pre[]="https://huggingface.co/api/models/";
+        const char *last=strrchr(url,'/');
+        if(strncmp(url,pre,sizeof(pre)-1U)||strcmp(url,target.url)||!last||!last[1]||
+           last-url<(ptrdiff_t)(sizeof(pre)+9U)||memcmp(last-9U,"/revision",9U))goto done;
+    }
+    if(!target.literal){
+        if(!vr_catalog_dns_resolve(target.host,target.port,cancel,&target.addresses)||
+           target.addresses.result!=VR_CATALOG_DNS_OK)goto done;
+    }
+    if(!target.addresses.count||target.addresses.count>VR_CATALOG_DNS_MAX)goto done;
+    for(uint32_t i=0;i<target.addresses.count;++i)
+        if(!vr_catalog_public(&target.addresses.addresses[i]))goto done;
+    int64_t now=catalog_now_ms();uint64_t timeout=manifest?600000U:20000U;
+    if(now<start||(uint64_t)(now-start)>=timeout||!catalog_alive(cancel))goto done;
+    long remaining=(long)(timeout-(uint64_t)(now-start));
+    if(!vr_curl_runtime_init(e))goto done;
+    curl=curl_easy_init();if(!curl)goto done;
+    if(!target.literal){resolved=resolve_list(&target);if(!resolved)goto done;}
+    if(token_n){
+        authorization=malloc(token_n+23U);if(!authorization)goto done;
+        memcpy(authorization,"Authorization: Bearer ",22U);memcpy(authorization+22U,token,token_n);authorization[token_n+22U]=0;
+        headers=curl_slist_append(NULL,authorization);if(!headers)goto done;
+    }
+#define HF_OPT(k,v) do {if(curl_easy_setopt(curl,k,v)!=CURLE_OK)goto done;}while(0)
+    HF_OPT(CURLOPT_URL,target.url);HF_OPT(CURLOPT_HTTPGET,1L);
+    HF_OPT(CURLOPT_PROTOCOLS_STR,"https");HF_OPT(CURLOPT_REDIR_PROTOCOLS_STR,"https");
+    HF_OPT(CURLOPT_FOLLOWLOCATION,0L);HF_OPT(CURLOPT_PROXY,"");HF_OPT(CURLOPT_NOPROXY,"*");
+    HF_OPT(CURLOPT_SSL_VERIFYPEER,1L);HF_OPT(CURLOPT_SSL_VERIFYHOST,2L);
+    HF_OPT(CURLOPT_UNRESTRICTED_AUTH,0L);HF_OPT(CURLOPT_FRESH_CONNECT,1L);
+    HF_OPT(CURLOPT_RESOLVE,resolved);HF_OPT(CURLOPT_OPENSOCKETFUNCTION,opensocket);HF_OPT(CURLOPT_OPENSOCKETDATA,&target);
+    HF_OPT(CURLOPT_NOSIGNAL,1L);HF_OPT(CURLOPT_CONNECTTIMEOUT_MS,remaining);HF_OPT(CURLOPT_TIMEOUT_MS,remaining);
+    HF_OPT(CURLOPT_HTTPHEADER,headers);
+    HF_OPT(CURLOPT_NOPROGRESS,0L);HF_OPT(CURLOPT_XFERINFOFUNCTION,progress);HF_OPT(CURLOPT_XFERINFODATA,&b);
+    if(manifest){
+        b.data=malloc(CATALOG_FRAME_MAX);if(!b.data)goto done;
+        HF_OPT(CURLOPT_WRITEFUNCTION,receive);HF_OPT(CURLOPT_WRITEDATA,&b);
+        HF_OPT(CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)CATALOG_FRAME_MAX);
+    }else{
+        HF_OPT(CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);
+        HF_OPT(CURLOPT_HEADERFUNCTION,hf_probe_header);HF_OPT(CURLOPT_HEADERDATA,&hdr);
+        HF_OPT(CURLOPT_WRITEFUNCTION,hf_no_body);HF_OPT(CURLOPT_WRITEDATA,&hdr);
+    }
+#undef HF_OPT
+    if(!catalog_alive(cancel))goto done;
+    out->attempted=true;
+    CURLcode rc=curl_easy_perform(curl);long status=0;
+    (void)curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
+    if(!catalog_alive(cancel))goto done;
+    if(manifest){
+        out->has_status=status>=200L&&status<=599L;out->status=out->has_status?status:0;
+        if(rc==CURLE_OK&&out->has_status&&status<300L&&!b.overflow){
+            out->body=b.data;out->body_length=b.n;out->body_capacity=CATALOG_FRAME_MAX;out->body_complete=true;b.data=NULL;
+        }
+        finished=true;
+    }else if(rc==CURLE_WRITE_ERROR&&hdr.final&&!hdr.bad&&!hdr.body_seen&&status==hdr.status){
+        out->has_status=true;out->status=status;out->headers_complete=true;finished=true;
+    }else if(!hdr.bad&&!hdr.body_seen&&!hdr.final&&rc!=CURLE_OK){
+        /* Actual transport failure only; never infer a status from a partial
+         * header or leave a half-complete exchange counted as success. */
+        finished=true;
+    }
+done:
+    now=catalog_now_ms();if(now>=start)out->elapsed_ms=(uint64_t)(now-start);
+    if(curl)curl_easy_cleanup(curl);curl_slist_free_all(resolved);
+    if(headers){for(struct curl_slist *h=headers;h;h=h->next)vr_crypto_clear(h->data,strlen(h->data));curl_slist_free_all(headers);}
+    if(authorization){vr_crypto_clear(authorization,token_n+23U);free(authorization);}
+    if(b.data){vr_crypto_clear(b.data,CATALOG_FRAME_MAX);free(b.data);}
+    free(target.url);
+    if(!finished)vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF destination or transport qualification held");
+    return finished;
+held_early:
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF probe or manifest arguments held");return false;
+}
+#endif
+bool vr_hf_probe_get(const char *url,const atomic_bool *cancel,vr_hf_result *out,vr_error *e){
+#if defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+    return hf_get(url,NULL,0,false,cancel,out,e);
+#else
+    (void)url;(void)cancel;if(out)memset(out,0,sizeof(*out));vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF transport not qualified");return false;
+#endif
+}
+bool vr_hf_manifest_get(const char *url,const char *token,size_t token_n,const atomic_bool *cancel,vr_hf_result *out,vr_error *e){
+#if defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+    return hf_get(url,token,token_n,true,cancel,out,e);
+#else
+    (void)url;(void)token;(void)token_n;(void)cancel;if(out)memset(out,0,sizeof(*out));vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF transport not qualified");return false;
 #endif
 }

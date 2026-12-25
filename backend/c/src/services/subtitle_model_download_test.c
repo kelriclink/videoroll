@@ -95,7 +95,7 @@ static bool path_parts(span s,bool repo,size_t *count){
     }
     return true;
 }
-static int preflight(yyjson_val *values[FIELD_COUNT],char **response){
+static int preflight(yyjson_val *values[FIELD_COUNT],char **response,bool *qualified){
     const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
     if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1")))
         return reply(409,"{\"detail\":\"conflict: V1 model download disabled\"}",response);
@@ -156,10 +156,12 @@ static int preflight(yyjson_val *values[FIELD_COUNT],char **response){
         return invalid("invalid Hugging Face repository or file path",response);
     if(count>2U)return invalid("invalid HF model repository ID",response);
     /* First filesystem create_dir_all would occur here in Rust. Hold. */
+    if(qualified)*qualified=true;
     return 501;
 }
-int vr_subtitle_model_download_preflight(const char *body,size_t length,
-                                        const atomic_bool *cancelled,char **response,bool *plain){
+int vr_subtitle_model_download_qualify(const char *body,size_t length,
+                                        const atomic_bool *cancelled,char **response,bool *plain,bool *qualified){
+    if(qualified)*qualified=false;
     if(!response||!plain)return 500;
     *response=NULL;*plain=false;
     if(!alive(cancelled))return reply(503,"{\"detail\":\"model download interrupted\"}",response);
@@ -198,15 +200,20 @@ int vr_subtitle_model_download_preflight(const char *body,size_t length,
         /* force has explicit default; model/name/revision do not for seq. */
         if(yyjson_arr_size(root)<4U){status=422;goto done;}
     }else{status=yyjson_is_raw(root)?number_error(root):422;goto done;}
-    status=preflight(values,response);
+    status=preflight(values,response,qualified);
 done:
     yyjson_doc_free(doc);
     if(copy)vr_crypto_clear(copy,length+YYJSON_PADDING_SIZE);
     free(copy);
-    if(!alive(cancelled)){free(*response);*response=NULL;status=503;}
+    if(!alive(cancelled)){if(qualified)*qualified=false;free(*response);*response=NULL;status=503;}
     if(*response)return status;
     if(status==400||status==422){*plain=true;return reply(status,status==400?DOWNLOAD_SYNTAX:DOWNLOAD_TYPED,response);}
     if(status==503)return reply(503,"{\"detail\":\"model download interrupted\"}",response);
     if(status==501)return reply(501,DOWNLOAD_HOLD,response);
     return 500;
+}
+
+int vr_subtitle_model_download_preflight(const char *body,size_t length,
+                                        const atomic_bool *cancelled,char **response,bool *plain){
+    return vr_subtitle_model_download_qualify(body,length,cancelled,response,plain,NULL);
 }
