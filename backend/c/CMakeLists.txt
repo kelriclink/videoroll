@@ -134,6 +134,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/bilibili_discovery.c
         src/services/social_accounts.c
         src/services/bilibili_type.c
+        src/services/bilibili_recommend_trusted.c
         src/services/bilibili_direct.c
         src/services/bilibili_prepared_meta.c
         src/services/bilibili_prepared_credentials.c
