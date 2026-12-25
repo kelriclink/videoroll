@@ -214,12 +214,17 @@ static bool draft_uuid(const char *s){
     for(size_t i=0;i<16;i++){if(i==4||i==6||i==8||i==10)canonical[at++]='-';canonical[at++]=hex[b[i]>>4];canonical[at++]=hex[b[i]&15];}
     canonical[at]=0;return !strcmp(s,canonical);
 }
-bool vr_publish_native_sau_batch_reconcile_draft(vr_db_transaction *tx,
+static bool native_sau_batch_reconcile_core(vr_db_transaction *tx,
     const char *task,const char *batch,const char *job,const char *event,
-    const char *generation,const char *marker,vr_error *e){
+    const char *generation,const char *started_at,const char *marker,vr_error *e){
 #if !defined(VR_ENABLE_QUALIFIED_SAU_BATCH_LIFECYCLE) || VR_ENABLE_QUALIFIED_SAU_BATCH_LIFECYCLE != 1
     return conflict(e,"native SAU batch reconciliation is not enabled");
 #endif
+#if !defined(VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER) || VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER != 1
+    if(started_at)return conflict(e,"native SAU observed batch settlement is not enabled");
+#endif
+    if(started_at&&(!*started_at||strlen(started_at)>95U||!generation||!*generation))
+        return conflict(e,"native SAU observed batch proof is not qualified");
     if(!tx||!draft_uuid(task)||!draft_uuid(batch)||!draft_uuid(job)||!draft_uuid(event)||!draft_uuid(marker)||
        !draft_distinct("/proc/self/ns/net","/proc/1/ns/net")||
        !draft_distinct("/proc/self/ns/mnt","/proc/1/ns/mnt"))
@@ -229,11 +234,12 @@ bool vr_publish_native_sau_batch_reconcile_draft(vr_db_transaction *tx,
         " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&marker,&r,e);
     bool owned=ok&&vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);r=NULL;
     if(!owned)return conflict(e,"native SAU batch fixture not qualified");
-    /* Recheck the exact terminal receipt ledgers that B106 just wrote.
-     * No arbitrary batch id, no verified/submitted claim, no stale parent.
+    /* Recheck exact terminal receipt ledgers from this transaction.
+     * No arbitrary batch/verified claim or stale parent. B124 is unchanged;
+     * B128 can supply only its exact stored observed unverified result.
      * The previous lease ownership is proved by the same caller's locked
      * finalization; this is the post-transition durable fence. */
-    const char *proof[]={task,batch,job,event,generation};
+    const char *proof[]={task,batch,job,event,generation,started_at};
     static const char terminal_sql[]=
       "SELECT EXISTS(SELECT 1 FROM publish_jobs j JOIN tasks t ON t.id=j.task_id"
       " JOIN operation_inbox i ON i.operation_key=j.operation_key JOIN outbox_events o ON o.id=$4::uuid AND o.operation_key=j.operation_key"
@@ -244,7 +250,24 @@ bool vr_publish_native_sau_batch_reconcile_draft(vr_db_transaction *tx,
        * not use SAVEPOINT/subtransactions. */
       " AND j.xmin::text=(txid_current()%4294967296)::text AND i.xmin::text=(txid_current()%4294967296)::text"
       " AND o.xmin::text=(txid_current()%4294967296)::text"
-      " AND j.platform::text IN ('douyin','xiaohongshu','kuaishou') AND j.state::text IN ('failed','unknown')"
+      " AND j.platform::text IN ('douyin','xiaohongshu','kuaishou')"
+      /* Existing B124 only permits before-start failed or expired unknown.
+       * B128 observed execution instead requires its durable exact start
+       * timestamp and original typed terminal outcome wrapper. Never infer
+       * submitted from a CLI path or receipt text supplied by caller. */
+      " AND (($6::timestamptz IS NULL AND j.state::text IN ('failed','unknown')) OR"
+      " ($6::timestamptz IS NOT NULL AND j.started_at=$6::timestamptz AND isfinite(j.started_at)"
+      " AND j.response_json->'started'='true'::jsonb AND ("
+      " (j.state::text='submitted' AND jsonb_typeof(j.response_json->'returncode')='number' AND j.response_json->>'returncode'='0' AND j.response_json->'timed_out'='false'::jsonb"
+      " AND j.response_json->>'message'='SAU CLI completed; platform receipt not independently verified')"
+      " OR (j.state::text='unknown' AND ("
+      " (j.response_json->>'message'='SAU browser returned failure after start; verify platform before retry'"
+      " AND j.response_json->'timed_out'='false'::jsonb AND (j.response_json->'returncode'='null'::jsonb"
+      " OR (jsonb_typeof(j.response_json->'returncode')='number' AND j.response_json->>'returncode' ~ '^[1-9][0-9]{0,2}$'"
+      " AND CASE WHEN j.response_json->>'returncode' ~ '^[1-9][0-9]{0,2}$' THEN (j.response_json->>'returncode')::integer BETWEEN 1 AND 255 ELSE false END)))"
+      " OR (j.response_json->>'message'='SAU upload timed out; verify platform before retry' AND j.response_json->'timed_out'='true'::jsonb AND j.response_json->'returncode'='null'::jsonb)"
+      " OR (j.response_json->>'message' IN ('SAU browser could not be started after durable start marker','SAU browser execution interrupted')"
+      " AND j.response_json->'timed_out'='false'::jsonb AND j.response_json->'returncode'='null'::jsonb))))))"
       " AND j.response_json->>'driver'='sau' AND j.response_json->>'runtime'='rust' AND j.response_json->'receipt_verified'='false'::jsonb"
       " AND j.finished_at IS NOT NULL AND j.lease_owner IS NULL AND j.lease_until IS NULL"
       " AND COALESCE(j.external_id,'')='' AND COALESCE(j.external_url,'')='' AND COALESCE(j.bvid,'')='' AND COALESCE(j.aid,'')=''"
@@ -257,7 +280,7 @@ bool vr_publish_native_sau_batch_reconcile_draft(vr_db_transaction *tx,
       " AND NOT EXISTS(SELECT 1 FROM outbox_events dup WHERE dup.operation_key=o.operation_key AND dup.id<>o.id)"
       " AND t.runtime_owner='rust' AND t.stopped_status IS NULL AND t.status::text<>'canceled'"
       " AND ($5::integer IS NULL OR t.restart_generation=$5::integer))";
-    if(!vr_db_transaction_query(tx,terminal_sql,5,proof,&r,e))return false;
+    if(!vr_db_transaction_query(tx,terminal_sql,6,proof,&r,e))return false;
     bool terminal=vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);r=NULL;
     if(!terminal)return conflict(e,"native SAU terminal batch receipt is not qualified");
     /* Original native_events switch: only Rust mixed/auto Bili batches
@@ -286,7 +309,24 @@ bool vr_publish_native_sau_batch_reconcile_draft(vr_db_transaction *tx,
     if(!vr_db_transaction_query(tx,bounded_sql,2,(const char *const[]){task,batch},&r,e))return false;
     bool qualified=vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);
     if(!qualified)return conflict(e,"native SAU batch ledger exceeds fixture qualification");
+    /* The shared original aggregate deliberately demotes Rust submitted
+     * with unverified receipt and no external id/url to unknown. Only
+     * real independent verified receipts elsewhere may count success. */
     return reconcile(tx,task,batch,native_events,e);
+}
+bool vr_publish_native_sau_batch_reconcile_draft(vr_db_transaction *tx,
+    const char *task,const char *batch,const char *job,const char *event,
+    const char *generation,const char *marker,vr_error *e){
+    return native_sau_batch_reconcile_core(tx,task,batch,job,event,generation,NULL,marker,e);
+}
+bool vr_publish_native_sau_observed_batch_reconcile_draft(vr_db_transaction *tx,
+    const char *task,const char *batch,const char *job,const char *event,
+    const char *generation,const char *started_at,const char *marker,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER) || VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER != 1
+    return conflict(e,"native SAU observed batch settlement is not enabled");
+#endif
+    if(!started_at||!generation)return conflict(e,"native SAU observed batch proof is not qualified");
+    return native_sau_batch_reconcile_core(tx,task,batch,job,event,generation,started_at,marker,e);
 }
 bool vr_publish_cancel_mark_uncertain(vr_db_transaction *tx,const char *flow,vr_error *e){
     static const char details[]="{\"recovery\":\"unknown\",\"error\":\"native publisher canceled while external result uncertain\",\"native_bilibili\":true,\"confirmed\":false,\"verify_platform_before_retry\":true}";

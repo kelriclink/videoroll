@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_worker_observed_draft.h"
+#include "videoroll/publish_cancel_reconcile.h"
 #include "videoroll/crypto.h"
 #include "videoroll/agent_verification.h"
 #include <stdio.h>
@@ -15,6 +16,13 @@ struct vr_sau_worker_claim_proof {
 };
 static bool enabled(void){
 #if defined(VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER == 1
+    return true;
+#else
+    return false;
+#endif
+}
+static bool batch_enabled(void){
+#if defined(VR_ENABLE_QUALIFIED_SAU_BATCH_LIFECYCLE) && VR_ENABLE_QUALIFIED_SAU_BATCH_LIFECYCLE == 1
     return true;
 #else
     return false;
@@ -39,7 +47,7 @@ static bool work_ok(const vr_sau_draft_work *w){
     if(!w||!memchr(w->job,0,sizeof(w->job))||!memchr(w->event,0,sizeof(w->event))||
        !memchr(w->task,0,sizeof(w->task))||!memchr(w->account,0,sizeof(w->account))||!memchr(w->batch,0,sizeof(w->batch))||
        !memchr(w->key,0,sizeof(w->key))||!memchr(w->owner,0,sizeof(w->owner))||!memchr(w->platform,0,sizeof(w->platform))||
-       !memchr(w->generation,0,sizeof(w->generation))||!uuid(w->job)||!uuid(w->event)||!uuid(w->task)||!uuid(w->account)||*w->batch||!*w->generation)return false;
+       !memchr(w->generation,0,sizeof(w->generation))||!uuid(w->job)||!uuid(w->event)||!uuid(w->task)||!uuid(w->account)||(*w->batch&&(!batch_enabled()||!uuid(w->batch)))||!*w->generation)return false;
     char key[64];(void)snprintf(key,sizeof(key),"publish-job:%s",w->job);
     return !strcmp(key,w->key)&&!strncmp(w->owner,ENGINE ":",sizeof(ENGINE ":")-1U)&&uuid(w->owner+sizeof(ENGINE ":")-1U)&&
        (!strcmp(w->platform,"douyin")||!strcmp(w->platform,"xiaohongshu")||!strcmp(w->platform,"kuaishou"));
@@ -84,7 +92,7 @@ bool vr_sau_worker_claim_capture_draft(vr_db_transaction *tx,const char *m,const
     if(!enabled()||!tx||!isolated(m)||!work_ok(w))return hold(e,"SAU observed claim proof not qualified");
     vr_db_result *r=NULL;vr_sau_worker_claim_proof *p=NULL;bool ok=false;
     if(!marker_tx(tx,m,&r,e))goto done;
-    const char *a[]={w->task,w->account,w->job,w->event,w->platform,w->key,w->owner,w->generation};
+    const char *a[]={w->task,w->account,w->job,w->event,w->platform,w->key,w->owner,w->generation,*w->batch?w->batch:NULL};
     /* Exact physical writes of the same top-level B106 claim transaction,
      * no SAVEPOINT fixture. Store only canonical JSONB/stored-secret/name
      * SHA256 and finite typed rotation; no raw credential/meta/path leaves PG.
@@ -95,7 +103,8 @@ bool vr_sau_worker_claim_capture_draft(vr_db_transaction *tx,const char *m,const
       " FROM publish_jobs j JOIN tasks t ON t.id=j.task_id JOIN accounts a ON a.id=j.account_id"
       " JOIN operation_inbox i ON i.operation_key=j.operation_key JOIN outbox_events o ON o.operation_key=j.operation_key"
       " WHERE t.id=$1::uuid AND a.id=$2::uuid AND j.id=$3::uuid AND o.id=$4::uuid AND j.platform::text=$5::text"
-      " AND j.operation_key=$6::text AND j.batch_id IS NULL AND j.state::text='submitting' AND j.lease_owner=$7::text"
+      " AND j.operation_key=$6::text AND j.batch_id IS NOT DISTINCT FROM $9::uuid AND j.state::text='submitting' AND j.lease_owner=$7::text"
+      " AND ($9::uuid IS NULL OR EXISTS(SELECT 1 FROM publish_batches b WHERE b.id=$9::uuid AND b.task_id=j.task_id))"
       " AND t.runtime_owner='rust' AND t.source_license::text<>'unknown' AND t.status::text<>'canceled' AND t.stopped_status IS NULL AND t.restart_generation=$8::integer"
       " AND a.is_active AND a.check_state='valid' AND a.platform::text=$5::text AND octet_length(a.secrets_encrypted) BETWEEN 1 AND 16384"
       " AND (a.rotated_at IS NULL OR (isfinite(a.rotated_at) AND extract(year FROM a.rotated_at AT TIME ZONE 'UTC') BETWEEN 1 AND 9999))"
@@ -109,7 +118,7 @@ bool vr_sau_worker_claim_capture_draft(vr_db_transaction *tx,const char *m,const
       " AND i.request_json->>'job_id'=j.id::text AND isfinite(i.lease_until) AND i.lease_until>clock_timestamp()"
       " AND j.xmin::text=(txid_current()%4294967296)::text AND i.xmin::text=(txid_current()%4294967296)::text AND o.xmin::text=(txid_current()%4294967296)::text"
       " AND NOT EXISTS(SELECT 1 FROM outbox_events dup WHERE dup.operation_key=o.operation_key AND dup.id<>o.id)";
-    if(!query(tx,sql,8,a,&r,e)||!row(r))goto done;
+    if(!query(tx,sql,9,a,&r,e)||!row(r))goto done;
     p=calloc(1,sizeof(*p));if(!p)goto done;
     if(!copy(r,0,p->metadata,sizeof(p->metadata),false)||!copy(r,1,p->name,sizeof(p->name),false)||
        !copy(r,2,p->credential,sizeof(p->credential),false)||!copy(r,3,p->rotation,sizeof(p->rotation),true)||
@@ -131,12 +140,13 @@ static bool claim_visible(vr_db_pool *db,const char *m,const vr_sau_worker_claim
     const vr_sau_draft_work *w=&p->work;
     if(!begin(db,m,cancel,&tx,&r,e))goto done;
     const char *a[]={w->task,w->account,w->job,w->event,w->platform,w->key,w->owner,w->generation,
-        p->metadata,p->name,p->credential,p->has_rotation?p->rotation:NULL};
+        p->metadata,p->name,p->credential,p->has_rotation?p->rotation:NULL,*w->batch?w->batch:NULL};
     if(!query(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs j JOIN tasks t ON t.id=j.task_id"
        " JOIN accounts a ON a.id=j.account_id JOIN operation_inbox i ON i.operation_key=j.operation_key"
        " JOIN outbox_events o ON o.operation_key=j.operation_key AND o.id=$4::uuid"
        " WHERE t.id=$1::uuid AND a.id=$2::uuid AND j.id=$3::uuid AND j.platform::text=$5::text AND j.operation_key=$6::text"
-       " AND j.batch_id IS NULL AND j.state::text='submitting' AND j.lease_owner=$7::text AND j.started_at IS NULL AND j.finished_at IS NULL"
+       " AND j.batch_id IS NOT DISTINCT FROM $13::uuid AND j.state::text='submitting' AND j.lease_owner=$7::text AND j.started_at IS NULL AND j.finished_at IS NULL"
+       " AND ($13::uuid IS NULL OR EXISTS(SELECT 1 FROM publish_batches b WHERE b.id=$13::uuid AND b.task_id=j.task_id))"
        " AND isfinite(j.lease_until) AND j.lease_until>clock_timestamp() AND t.runtime_owner='rust' AND t.source_license::text<>'unknown'"
        " AND t.status::text<>'canceled' AND t.stopped_status IS NULL AND t.restart_generation=$8::integer"
        " AND a.is_active AND a.check_state='valid' AND a.platform::text=$5::text"
@@ -147,7 +157,7 @@ static bool claim_visible(vr_db_pool *db,const char *m,const vr_sau_worker_claim
        " AND i.request_json->>'job_id'=j.id::text AND isfinite(i.lease_until) AND i.lease_until>clock_timestamp()"
        " AND o.status='native_running' AND o.lease_owner=$7::text AND o.delivered_at IS NULL AND o.aggregate_type='publish_job'"
        " AND o.aggregate_id=j.id::text AND o.event_type='publish.dispatch' AND o.task_name='social_publisher.process_job'"
-       " AND o.args_json->'args'=jsonb_build_array(j.id::text) AND isfinite(o.lease_until) AND o.lease_until>clock_timestamp())",12,a,&r,e)||!yes(r))goto done;
+       " AND o.args_json->'args'=jsonb_build_array(j.id::text) AND isfinite(o.lease_until) AND o.lease_until>clock_timestamp())",13,a,&r,e)||!yes(r))goto done;
     ok=true;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
@@ -176,12 +186,12 @@ bool vr_sau_worker_mark_started_draft(vr_db_pool *db,const char *m,
        " AND i.status IN ('pending','processing') AND i.request_json->>'platform'=a.platform::text AND i.request_json->>'account_name'=a.name"
        " WHERE a.id=$1::uuid)",1,(const char *const[]){w->account},&r,e)||!yes(r))goto done;
     char remaining[16];(void)snprintf(remaining,sizeof(remaining),"%u",timeout+30U);
-    const char *j[]={w->job,w->task,w->account,w->platform,w->key,p->metadata,w->owner,remaining};
-    if(!query(tx,"SELECT id FROM publish_jobs WHERE id=$1::uuid AND task_id=$2::uuid AND account_id IS NOT DISTINCT FROM $3::uuid AND batch_id IS NULL"
+    const char *j[]={w->job,w->task,w->account,w->platform,w->key,p->metadata,w->owner,remaining,*w->batch?w->batch:NULL};
+    if(!query(tx,"SELECT id FROM publish_jobs WHERE id=$1::uuid AND task_id=$2::uuid AND account_id IS NOT DISTINCT FROM $3::uuid AND batch_id IS NOT DISTINCT FROM $9::uuid"
        " AND platform::text=$4::text AND operation_key=$5::text AND encode(sha256(convert_to(meta_json::text,'UTF8')),'hex')=$6::text"
        " AND lease_owner=$7::text AND isfinite(lease_until) AND lease_until>clock_timestamp()+($8::bigint*interval '1 second')"
        " AND state::text='submitting' AND started_at IS NULL AND finished_at IS NULL AND COALESCE(external_id,'')=''"
-       " AND COALESCE(external_url,'')='' AND COALESCE(bvid,'')='' AND COALESCE(aid,'')='' FOR UPDATE",8,j,&r,e)||!row(r))goto done;
+       " AND COALESCE(external_url,'')='' AND COALESCE(bvid,'')='' AND COALESCE(aid,'')='' FOR UPDATE",9,j,&r,e)||!row(r))goto done;
     const char *o[]={w->event,w->key,w->job,w->owner,remaining};
     if(!query(tx,"SELECT id FROM outbox_events WHERE id=$1::uuid AND operation_key=$2::text AND aggregate_type='publish_job' AND aggregate_id=$3::text"
        " AND event_type='publish.dispatch' AND task_name='social_publisher.process_job' AND args_json->'args'=jsonb_build_array($3::text)"
@@ -191,6 +201,8 @@ bool vr_sau_worker_mark_started_draft(vr_db_pool *db,const char *m,
     if(!query(tx,"SELECT id FROM operation_inbox WHERE operation_key=$1::text AND runtime_engine='" ENGINE "' AND status='processing' AND request_json->>'job_id'=$2::text"
        " AND lease_owner=$3::text AND lease_token IS NULL AND completed_at IS NULL AND isfinite(lease_until)"
        " AND lease_until>clock_timestamp()+($4::bigint*interval '1 second') FOR UPDATE",4,i,&r,e)||!row(r))goto done;
+    if(*w->batch&&(!query(tx,"SELECT id FROM publish_batches WHERE id=$1::uuid AND task_id=$2::uuid",
+        2,(const char *const[]){w->batch,w->task},&r,e)||!row(r)))goto done;
     if(!active(cancel)||!marker_tx(tx,m,&r,e)||
        !query(tx,"UPDATE publish_jobs SET started_at=now(),updated_at=now() WHERE id=$1::uuid AND started_at IS NULL RETURNING started_at::text",
           1,(const char *const[]){w->job},&r,e)||!copy(r,0,p->started_at,sizeof(p->started_at),false)||!commit(&tx,e))goto done;
@@ -237,14 +249,14 @@ static bool classify(const vr_sau_observed_exit *v,outcome *out,vr_error *e){
 }
 static bool observed_fence(vr_db_transaction *tx,const vr_sau_worker_claim_proof *p,vr_db_result **r,vr_error *e){
     const vr_sau_draft_work *w=&p->work;
-    const char *a[]={w->job,w->task,w->account,w->event,w->platform,w->key,w->owner,p->started_at};
+    const char *a[]={w->job,w->task,w->account,w->event,w->platform,w->key,w->owner,p->started_at,*w->batch?w->batch:NULL};
     /* This exact started execution may settle even after elapsed lease
      * deadline if no other owner has replaced it. Rust finalize uses owner,
      * not fresh deadline; competing expiry/recovery serializes on Task. */
     static const char sql[]=
       "SELECT EXISTS(SELECT 1 FROM publish_jobs j JOIN operation_inbox i ON i.operation_key=j.operation_key"
       " JOIN outbox_events o ON o.operation_key=j.operation_key AND o.id=$4::uuid"
-      " WHERE j.id=$1::uuid AND j.task_id=$2::uuid AND j.account_id IS NOT DISTINCT FROM $3::uuid AND j.batch_id IS NULL"
+      " WHERE j.id=$1::uuid AND j.task_id=$2::uuid AND j.account_id IS NOT DISTINCT FROM $3::uuid AND j.batch_id IS NOT DISTINCT FROM $9::uuid"
       " AND j.platform::text=$5::text AND j.operation_key=$6::text AND j.state::text='submitting' AND j.lease_owner=$7::text"
       " AND j.started_at=$8::timestamptz AND j.finished_at IS NULL AND j.lease_until IS NOT NULL"
       " AND COALESCE(j.external_id,'')='' AND COALESCE(j.external_url,'')='' AND COALESCE(j.bvid,'')='' AND COALESCE(j.aid,'')=''"
@@ -254,7 +266,7 @@ static bool observed_fence(vr_db_transaction *tx,const vr_sau_worker_claim_proof
       " AND i.runtime_engine='" ENGINE "' AND i.status='processing' AND i.lease_owner=$7::text AND i.lease_until IS NOT NULL AND i.lease_token IS NULL"
       " AND i.completed_at IS NULL AND i.request_json->>'job_id'=j.id::text"
       " AND NOT EXISTS(SELECT 1 FROM outbox_events dup WHERE dup.operation_key=o.operation_key AND dup.id<>o.id))";
-    return query(tx,sql,8,a,r,e)&&yes(*r);
+    return query(tx,sql,9,a,r,e)&&yes(*r);
 }
 static bool observed_visible(vr_db_pool *db,const char *m,const vr_sau_worker_claim_proof *p,
     const atomic_bool *cancel,vr_error *e){
@@ -285,7 +297,7 @@ bool vr_sau_worker_finish_observed_draft(vr_db_pool *db,const char *m,
        !query(tx,"SELECT id FROM operation_inbox WHERE operation_key=$1::text FOR UPDATE",1,(const char *const[]){w->key},&r,e)||!row(r)||
        !observed_fence(tx,p,&r,e))goto done;
     const char *j[]={w->job,w->owner,result.state,result.code,result.timed_out?"true":"false",result.message,
-      w->task,w->account,w->key,w->platform,p->started_at};
+      w->task,w->account,w->key,w->platform,p->started_at,*w->batch?w->batch:NULL};
     if(!active(cancel)||!changed(tx,"WITH receipt AS MATERIALIZED (SELECT jsonb_build_object('driver','sau','runtime','rust','returncode',$4::integer,"
        "'timed_out',$5::boolean,'started',true,'message',$6::text,'receipt_verified',false) value)"
        " UPDATE publish_jobs SET state=$3::publish_state,response_json=CASE WHEN response_json IS NULL THEN receipt.value"
@@ -293,8 +305,8 @@ bool vr_sau_worker_finish_observed_draft(vr_db_pool *db,const char *m,
        " ELSE receipt.value||jsonb_build_object('previous_response',response_json) END,finished_at=COALESCE(finished_at,now()),"
        " lease_owner=NULL,lease_until=NULL,heartbeat_at=now(),updated_at=now() FROM receipt"
        " WHERE id=$1::uuid AND lease_owner=$2::text AND state::text='submitting' AND task_id=$7::uuid"
-       " AND account_id IS NOT DISTINCT FROM $8::uuid AND batch_id IS NULL AND operation_key=$9::text AND platform::text=$10::text"
-       " AND started_at=$11::timestamptz AND COALESCE(external_id,'')='' AND COALESCE(external_url,'')='' AND COALESCE(bvid,'')='' AND COALESCE(aid,'')=''",11,j,&r,e))goto done;
+       " AND account_id IS NOT DISTINCT FROM $8::uuid AND batch_id IS NOT DISTINCT FROM $12::uuid AND operation_key=$9::text AND platform::text=$10::text"
+       " AND started_at=$11::timestamptz AND COALESCE(external_id,'')='' AND COALESCE(external_url,'')='' AND COALESCE(bvid,'')='' AND COALESCE(aid,'')=''",12,j,&r,e))goto done;
     const char *i[]={w->key,w->owner,result.state,w->job};
     if(!changed(tx,"WITH receipt AS MATERIALIZED (SELECT jsonb_build_object('status',$3::text,'job_id',$4::text) value)"
        " UPDATE operation_inbox SET status='completed',result_json=CASE WHEN result_json IS NULL THEN receipt.value"
@@ -309,7 +321,10 @@ bool vr_sau_worker_finish_observed_draft(vr_db_pool *db,const char *m,
     if(!query(tx,"SELECT runtime_owner='rust' AND stopped_status IS NULL AND status::text<>'canceled' AND restart_generation=$2::integer FROM tasks WHERE id=$1::uuid",2,parent,&r,e)||!row(r))goto done;
     const char *valid=vr_db_result_value(r,0,0,NULL);
     if(!valid||(strcmp(valid,"t")&&strcmp(valid,"f")))goto done;
-    if(!strcmp(valid,"t")){
+    if(!strcmp(valid,"t")&&*w->batch){
+        if(!active(cancel)||!vr_publish_native_sau_observed_batch_reconcile_draft(tx,w->task,w->batch,w->job,w->event,
+            w->generation,p->started_at,m,e))goto done;
+    }else if(!strcmp(valid,"t")){
         const char *task[]={w->task,!strcmp(result.state,"submitted")?"SOCIAL_PUBLISH_UNVERIFIED":"SOCIAL_PUBLISH_UNKNOWN",result.message};
         if(!query(tx,"UPDATE tasks SET status='publishing'::task_status,error_code=$2::text,error_message=$3::text,updated_at=now()"
            " WHERE id=$1::uuid AND status::text NOT IN ('published','canceled')",3,task,&r,e))goto done;

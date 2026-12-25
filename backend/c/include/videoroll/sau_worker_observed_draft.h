@@ -7,7 +7,8 @@
  * is exported. Capture must be called within the same B106 claim
  * transaction after all three native leases are written, before commit.
  * No current caller. Both compile and fixture namespace/marker gates
- * required; only nonbatch work is admitted in this draft. */
+ * required; batch work additionally requires the independent B124 fixture
+ * gate and exact original observed terminal aggregate proof. */
 typedef struct vr_sau_worker_claim_proof vr_sau_worker_claim_proof;
 typedef struct {
     const vr_sau_draft_work *work;

@@ -61,8 +61,9 @@ start/spawn/kill, upload, dispatch, or route/status changes were performed.
   but task update only for exact current Rust parent generation and never
   overwrites published/canceled. Submitted -> publishing with original
   SOCIAL_PUBLISH_UNVERIFIED; other post-start terminal outcomes remain
-  publishing with SOCIAL_PUBLISH_UNKNOWN. No native batch claim/start here:
-  exact B124 observed-submitted/unknown aggregate extension still needed.
+  publishing with SOCIAL_PUBLISH_UNKNOWN. Native batch claim/start was held in B128; B133 source extension
+  adds exact observed-submitted/unknown aggregate, separately gated and
+  not actually qualified. See SAU_OBSERVED_BATCH_DRAFT.md.
 
 ## Activation and holds
 
