@@ -289,6 +289,29 @@ static uint64_t embedding_budget(yyjson_val *raw,const vr_embedding_test_input *
     uint64_t one=(uint64_t)ceil(seconds*1000.);
     return (local?one:one*3U)+5000U;
 }
+static bool embedding_selected(vr_db_pool *db,pthread_mutex_t *lane,const vr_diagnostic_route_owner *o,
+    int64_t deadline,const atomic_bool *cancel,owned_json *meta,owned_json *secret,bool *local,bool *uncertain){
+    snapshot s={0};bool ready=false;
+    if(!begin(&s,db,lane,deadline,cancel)||!projection(&s,embed_meta_query,0,NULL,deadline,cancel,meta))goto release;
+    yyjson_val *m=root(meta),*openai=last(m,"rag_embedding_openai");
+    if(!trimmed_same(str(m,"rag_embedding_provider","openai",true),o->mode,true)||
+       !trimmed_same(str(m,"rag_embedding_model","text-embedding-3-small",true),o->model,false))goto release;
+    *local=same(o->mode,"local");
+    if(*local){
+        if(!o->local_process_scope||!same(str(m,"rag_embedding_model_dir","/models/embeddings",true),o->model_dir)||
+           !same(str(m,"rag_embedding_device","openvino:CPU",true),o->device)||!vr_local_native_binding_ready())goto release;
+        ready=true;goto release;
+    }
+    if(!same(o->mode,"openai")||!o->credential_scope||!public_https(o->base_url))goto release;
+    const char *base=str(openai,"base_url","https://api.openai.com/v1",true);size_t off=0,n=0;
+    if(!base||!vr_management_trim_unicode_space(base,strlen(base),&off,&n))goto release;
+    if(!n)base="https://api.openai.com/v1";
+    if(!trimmed_same(base,o->base_url,false)||!projection(&s,embed_key_query,0,NULL,deadline,cancel,secret))goto release;
+    ready=true;
+release:
+    if(!end(&s)){*uncertain=true;ready=false;}
+    return ready&&live(deadline,cancel);
+}
 static void embedding_route(vr_db_pool *db,pthread_mutex_t *lane,const vr_diagnostic_route_owner *o,
     const char *body,size_t len,int64_t deadline,const atomic_bool *cancel,vr_diagnostic_route_result *r){
     vr_embedding_test_input in={0};vr_error e={0};bool plain=false;char *preflight=NULL;
@@ -298,27 +321,9 @@ static void embedding_route(vr_db_pool *db,pthread_mutex_t *lane,const vr_diagno
     /* Identity-changing and explicit credential overrides held at this
      * adapter; timeout/dimensions retained for existing typed core. */
     if(in.provider||in.model||in.api_key||in.base_url||in.model_dir||in.device){vr_embedding_test_input_clear(&in);return;}
-    snapshot s={0};owned_json meta={0},secret={0};char *env_key=NULL;size_t env_n=0;
-    yyjson_mut_doc *response=NULL;bool ready=false,local=false;
-    if(!begin(&s,db,lane,deadline,cancel)||!projection(&s,embed_meta_query,0,NULL,deadline,cancel,&meta))goto release;
-    yyjson_val *m=root(&meta),*openai=last(m,"rag_embedding_openai");
-    if(!trimmed_same(str(m,"rag_embedding_provider","openai",true),o->mode,true)||
-       !trimmed_same(str(m,"rag_embedding_model","text-embedding-3-small",true),o->model,false))goto release;
-    local=same(o->mode,"local");
-    if(local){
-        if(!o->local_process_scope||!same(str(m,"rag_embedding_model_dir","/models/embeddings",true),o->model_dir)||
-           !same(str(m,"rag_embedding_device","openvino:CPU",true),o->device)||!vr_local_native_binding_ready())goto release;
-        ready=true;goto release;
-    }
-    if(!same(o->mode,"openai")||!o->credential_scope||!public_https(o->base_url))goto release;
-    const char *base=str(openai,"base_url","https://api.openai.com/v1",true);size_t off=0,n=0;
-    if(!base||!vr_management_trim_unicode_space(base,strlen(base),&off,&n))goto release;
-    if(!n)base="https://api.openai.com/v1";
-    if(!trimmed_same(base,o->base_url,false)||!projection(&s,embed_key_query,0,NULL,deadline,cancel,&secret))goto release;
-    ready=true;
-release:
-    if(!end(&s)){r->ownership_uncertain=true;ready=false;}
-    if(ready&&live(deadline,cancel)){
+    owned_json meta={0},secret={0};char *env_key=NULL;size_t env_n=0;
+    yyjson_mut_doc *response=NULL;bool local=false;
+    if(embedding_selected(db,lane,o,deadline,cancel,&meta,&secret,&local,&r->ownership_uncertain)){
         yyjson_val *selected=local?root(&meta):root(&secret);
         if(remaining(deadline,cancel,embedding_budget(selected,&in,local))&&(local||env_fallback(last(last(selected,"rag_embedding_openai"),"api_key_enc"),
             "SUBTITLE_RAG_EMBEDDING_API_KEY",o,&env_key,&env_n))){
@@ -380,6 +385,42 @@ release:
 done:clear_key(env_key,env_n);free(view);clear_json(&input);clear_json(&meta);clear_json(&projected);clear_json(&secret);
 }
 #endif
+
+
+/* Knowledge owner is independent of a diagnostic test owner. Both have
+ * no constructor; the shared route authority is hard false. */
+bool vr_knowledge_snapshot_owner(const vr_diagnostic_route_owner *owner,vr_db_pool *db,pthread_mutex_t *lane){
+    if(!route_authority())return false;
+#if defined(VR_WITH_UNQUALIFIED_DIAGNOSTIC_ROUTE) && VR_WITH_UNQUALIFIED_DIAGNOSTIC_ROUTE == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1 && \
+    defined(VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES) && VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES == 1
+    return owner_ok(owner,VR_DIAG_ROUTE_KNOWLEDGE,db,lane);
+#else
+    (void)owner;(void)db;(void)lane;return false;
+#endif
+}
+int vr_knowledge_snapshot_load(const vr_diagnostic_route_owner *owner,vr_db_pool *db,pthread_mutex_t *lane,
+    int64_t deadline,const atomic_bool *cancel,vr_embedding_execution_snapshot **out,bool *uncertain,vr_error *e){
+    if(!out||*out||!uncertain||*uncertain||!e)return 500;
+    if(!vr_knowledge_snapshot_owner(owner,db,lane))return 501;
+#if defined(VR_WITH_UNQUALIFIED_DIAGNOSTIC_ROUTE) && VR_WITH_UNQUALIFIED_DIAGNOSTIC_ROUTE == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+    owned_json meta={0},secret={0};char *env_key=NULL;size_t env_n=0;bool local=false;int status=501;
+    if(embedding_selected(db,lane,owner,deadline,cancel,&meta,&secret,&local,uncertain)){
+        yyjson_val *selected=local?root(&meta):root(&secret);
+        vr_embedding_test_input empty={0};
+        if(remaining(deadline,cancel,embedding_budget(selected,&empty,local))&&
+           (local||env_fallback(last(last(selected,"rag_embedding_openai"),"api_key_enc"),
+              "SUBTITLE_RAG_EMBEDDING_API_KEY",owner,&env_key,&env_n))){
+            if(vr_embedding_execution_open(selected,env_key,out,e))status=200;
+            else status=e->code==VR_ERROR_INVALID_ARGUMENT?400:e->code==VR_ERROR_OUT_OF_MEMORY?500:501;
+        }
+    }
+    clear_key(env_key,env_n);clear_json(&meta);clear_json(&secret);return status;
+#else
+    (void)deadline;(void)cancel;return 501;
+#endif
+}
 
 void vr_subtitle_diagnostic_route_execute(vr_diagnostic_route_kind kind,vr_db_pool *db,pthread_mutex_t *lane,
     const vr_diagnostic_route_owner *owner,const char *body,size_t length,int64_t deadline,

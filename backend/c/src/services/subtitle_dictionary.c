@@ -654,19 +654,21 @@ done:
 /* Source-only full provider path, independent of existing no-key HTTP
  * handler. No repository target defines this additional numeric gate.
  * Trusted owning worker must independently qualify auth/raw ingress/MIME
- * and bounded env-key source; never take an authority flag from a request. */
+ * and opaque selected provider owner; no caller key or generic callback. */
 int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_length,
-    const char *configured_env_key,const atomic_bool *cancelled,int64_t deadline,
+    const vr_diagnostic_route_owner *owner,pthread_mutex_t *lane,vr_knowledge_effects *effects,
+    const atomic_bool *cancelled,int64_t deadline,
     char **response,vr_error *error){
-    if(!response)return 500;
+    if(!response||*response||!effects||effects->uncertain)return 500;
     *response=NULL;vr_error_clear(error);
 #if !defined(VR_WITH_UNQUALIFIED_DICTIONARY_PROMOTION) || VR_WITH_UNQUALIFIED_DICTIONARY_PROMOTION != 1 || \
     !defined(VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES) || VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES != 1 || \
     !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
-    (void)db;(void)raw;(void)raw_length;(void)configured_env_key;(void)cancelled;(void)deadline;
+    (void)db;(void)raw;(void)raw_length;(void)owner;(void)lane;(void)cancelled;(void)deadline;
     *response=strdup("{\"detail\":\"dictionary promotion embedding and persistence are not qualified\"}");
     return *response?501:500;
 #else
+    if(!vr_knowledge_snapshot_owner(owner,db,lane))return 501;
     vr_json_document *doc=NULL;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
     vr_knowledge_term_row row={0};char *domain=NULL;char id[37],item[37]={0};double confidence=.85;
     const char *status_input="approved";size_t status_length=8U;
@@ -725,7 +727,7 @@ int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_leng
      * transaction. Never call B96 while holding the active no-key lane. */
     vr_db_transaction_rollback(tx);tx=NULL;
     if(!vr_knowledge_term_active(cancelled,deadline))goto interrupted;
-    status=vr_knowledge_dictionary_execute_row(db,&row,configured_env_key,cancelled,deadline,item,error);
+    status=vr_knowledge_dictionary_execute_row(db,&row,owner,lane,effects,cancelled,deadline,item,error);
     if(status==200){
         unsigned char identity[16];
         if(item[36]!=0||strlen(item)!=36U||!vr_agent_uuid_parse(item,36U,identity)){status=500;goto done;}

@@ -76,8 +76,12 @@ static int field_check(yyjson_val *v,size_t index,int64_t *limit){
     if(yyjson_is_null(v)||yyjson_is_str(v))return 200;
     return yyjson_is_raw(v)?numeric(v,false,limit):422;
 }
-int vr_subtitle_knowledge_rebuild_preflight(const char *body,size_t length,
-    bool writes_enabled,const atomic_bool *cancelled,char **response,bool *plain){
+void vr_knowledge_rebuild_input_clear(vr_knowledge_rebuild_input *in){
+    if(in){free(in->item_type);free(in->status);memset(in,0,sizeof(*in));}
+}
+static int rebuild_parse(const char *body,size_t length,
+    bool writes_enabled,const atomic_bool *cancelled,vr_knowledge_rebuild_input *in,char **response,bool *plain){
+    if(in&&(in->item_type||in->status||in->limit))return 500;
     if(!response||!plain)return 500;
     *response=NULL;*plain=false;
     if(!active(cancelled))return business(response,plain,503,CANCELLED);
@@ -99,7 +103,7 @@ int vr_subtitle_knowledge_rebuild_preflight(const char *body,size_t length,
             ?business(response,plain,500,INTERNAL):reply(response,plain,400,SYNTAX_ERROR);
         goto done;
     }
-    yyjson_val *root=yyjson_doc_get_root(doc),*item_type=NULL;
+    yyjson_val *root=yyjson_doc_get_root(doc),*item_type=NULL,*status_filter=NULL;
     int64_t limit=1000;
     if(yyjson_is_obj(root)){
         bool seen[3]={false,false,false};
@@ -115,6 +119,7 @@ int vr_subtitle_knowledge_rebuild_preflight(const char *body,size_t length,
             int typed=field_check(value,field,&limit);
             if(typed!=200){status=typed_error(response,plain,typed);goto done;}
             if(field==0U)item_type=value;
+            if(field==1U)status_filter=value;
         }
     }else if(yyjson_is_arr(root)){
         size_t n=yyjson_arr_size(root);
@@ -124,6 +129,7 @@ int vr_subtitle_knowledge_rebuild_preflight(const char *body,size_t length,
             int typed=field_check(v,i,&limit);
             if(typed!=200){status=typed_error(response,plain,typed);goto done;}
             if(i==0U)item_type=v;
+            if(i==1U)status_filter=v;
         }
         if(n>3U){
             size_t p=first+1U;
@@ -146,11 +152,32 @@ int vr_subtitle_knowledge_rebuild_preflight(const char *body,size_t length,
         status=business(response,plain,400,"{\"detail\":\"invalid input: item_type must be term or document\"}");
     else if(limit<1||limit>10000)
         status=business(response,plain,400,"{\"detail\":\"invalid input: limit must be between 1 and 10000\"}");
-    else status=business(response,plain,501,HOLD);
+    else if(!in)status=business(response,plain,501,HOLD);
+    else{
+        status=200;
+        if(yyjson_is_str(status_filter)&&yyjson_get_len(status_filter)){
+            size_t n=yyjson_get_len(status_filter);const char *s=yyjson_get_str(status_filter);
+            if(n>65536U||memchr(s,0,n))status=business(response,plain,501,HOLD);
+            else if(!(in->status=strndup(s,n)))status=business(response,plain,500,INTERNAL);
+        }
+        if(status==200&&yyjson_is_str(item_type)&&!(in->item_type=strdup(yyjson_get_str(item_type))))
+            status=business(response,plain,500,INTERNAL);
+        if(status==200)in->limit=limit;
+    }
 done:
     yyjson_doc_free(doc);vr_crypto_clear(copy,length+YYJSON_PADDING_SIZE);free(copy);
     if(!active(cancelled)){
         free(*response);*response=NULL;status=business(response,plain,503,CANCELLED);
     }
+    if(status!=200)vr_knowledge_rebuild_input_clear(in);
     return status;
+}
+int vr_subtitle_knowledge_rebuild_preflight(const char *body,size_t length,
+    bool writes_enabled,const atomic_bool *cancelled,char **response,bool *plain){
+    return rebuild_parse(body,length,writes_enabled,cancelled,NULL,response,plain);
+}
+int vr_knowledge_rebuild_parse(const char *body,size_t length,bool writes_enabled,
+    const atomic_bool *cancelled,vr_knowledge_rebuild_input *in,char **response,bool *plain){
+    if(!in)return 500;
+    return rebuild_parse(body,length,writes_enabled,cancelled,in,response,plain);
 }

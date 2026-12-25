@@ -409,6 +409,15 @@ size_t vr_embedding_execution_dimensions(const vr_embedding_execution_snapshot *
     (void)p;return 0U;
 #endif
 }
+uint64_t vr_embedding_execution_budget_ms(const vr_embedding_execution_snapshot *p){
+#if defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+    if(!p||!isfinite(p->settings.timeout)||p->settings.timeout<1.||p->settings.timeout>600.)return UINT64_MAX;
+    uint64_t ms=(uint64_t)ceil(p->settings.timeout*1000.);
+    return (!strcmp(p->settings.provider,"local")?ms:ms*3U)+5000U;
+#else
+    (void)p;return UINT64_MAX;
+#endif
+}
 vr_embed_exec_outcome vr_embedding_execution_run(const vr_embedding_execution_snapshot *p,
     const char *text,size_t n,const atomic_bool *cancel,vr_embedding_vector *out,vr_error *e){
     if(out)memset(out,0,sizeof(*out));

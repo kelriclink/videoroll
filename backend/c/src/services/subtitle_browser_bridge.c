@@ -42,6 +42,12 @@ static void held(vr_subtitle_browser_result *r){
 #include <pthread.h>
 #include <stdatomic.h>
 #include <strings.h>
+#if defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
+#include "videoroll/subtitle_knowledge_execution.h"
+#include "videoroll/subtitle_knowledge_import_validate.h"
+#include "videoroll/subtitle_knowledge_rebuild_preflight.h"
+#include <stdio.h>
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS == 1
 #include "videoroll/subtitle_diagnostic_route.h"
 #endif
@@ -60,6 +66,9 @@ typedef struct {const char *bytes;size_t length;} span;
  * client bool/header can substitute normalized LWS URI. Request consumed
  * once, owned by worker; cancel/stopping/lane outlive all worker effects. */
 static unsigned char authority;
+#if defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
+static unsigned char knowledge_authority,knowledge_parser_authority;
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS == 1
 /* No registration/constructor for private diagnostic authority. */
 static unsigned char diagnostic_authority;
@@ -77,6 +86,11 @@ struct vr_subtitle_browser_request {
     const vr_config *config;
     vr_db_pool *database;
     atomic_bool consumed;
+#if defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
+    const unsigned char *knowledge_marker,*knowledge_parser_marker;
+    const vr_diagnostic_route_owner *knowledge_owner;
+    int64_t knowledge_deadline;
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS == 1
     const unsigned char *diagnostic_marker;
     const vr_diagnostic_route_owner *diagnostic_owner;
@@ -692,6 +706,104 @@ void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
     finish(out,status,plain,payload);
     out->retained_model=retained_model;out->retained_kind=retained_kind;
     out->model_ownership_uncertain=ownership_uncertain;out->model_effect_confirmed=effect_confirmed;
+#endif
+}
+
+static bool knowledge_authority_available(void){return false;}
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
+/* Exact simple unquoted boundary only; general Multer syntax held.
+ * Private parser proof already owns complete body+framing. */
+static const char *knowledge_boundary(span h){
+    static const char prefix[]="multipart/form-data;",parameter[]="boundary=";
+    if(!single_header(h)||h.length<=sizeof(prefix)-1U||strncasecmp(h.bytes,prefix,sizeof(prefix)-1U))return NULL;
+    const char *p=h.bytes+sizeof(prefix)-1U,*end=h.bytes+h.length;
+    while(p<end&&*p==' ')++p;
+    if((size_t)(end-p)<=sizeof(parameter)-1U||strncasecmp(p,parameter,sizeof(parameter)-1U))return NULL;
+    p+=sizeof(parameter)-1U;size_t n=(size_t)(end-p);
+    if(!n||n>70U)return NULL;
+    for(size_t i=0;i<n;++i){unsigned char c=(unsigned char)p[i];
+        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'))return NULL;
+    }
+    return p;
+}
+static bool knowledge_writes(void){
+    const char *v=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    return v&&(!strcmp(v,"1")||!strcmp(v,"true"));
+}
+#endif
+void vr_subtitle_browser_knowledge_dispatch(vr_db_pool *db,const vr_config *config,vr_subtitle_browser_request *request,
+    vr_subtitle_browser_result *out){
+    if(!fresh(out))return;held(out);
+    if(!knowledge_authority_available())return; /* before auth/DB/env/input */
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
+    if(!request||request->knowledge_marker!=&knowledge_authority||!secondary(WRITE|IO)||
+       !vr_knowledge_snapshot_owner(request->knowledge_owner,db,request->shared_lane)||
+       !vr_knowledge_term_active(request->cancel,request->knowledge_deadline)||
+       !authorize_request(db,config,request,out))return;
+    const vr_subtitle_gateway_proof proof={.trusted_complete_raw_target=true,.browser_authenticated=true};
+    vr_subtitle_gateway_plan plan=vr_subtitle_gateway_classify(&proof,request->method.bytes,
+        request->method.length,request->raw_target.bytes,request->raw_target.length);
+    static const route knowledge_routes[]={
+        {"upsert_knowledge_item_view","POST","/api/v1/subtitle/knowledge/items","","",VR_SUBTITLE_PARAM_NONE,KNOW_LIST,BODY|WRITE|IO,SELF},
+        {"rebuild_knowledge_embeddings_view","POST","/api/v1/subtitle/knowledge/rebuild-embeddings","","",VR_SUBTITLE_PARAM_NONE,KNOW_LIST,BODY|WRITE|IO,SELF},
+        {"promote_dictionary_entry_view","POST","/api/v1/subtitle/dictionaries/promote","","",VR_SUBTITLE_PARAM_NONE,DICT_PROMOTE,BODY|WRITE|IO,SELF},
+        {"import_knowledge_items_view","POST","/api/v1/subtitle/knowledge/import","","",VR_SUBTITLE_PARAM_NONE,KNOW_LIST,WRITE|IO,SELF}
+    };
+    if(plan.decision!=VR_SUBTITLE_GATEWAY_HANDLER_PLAN||!plan.handler||plan.query_length||stopped(request))return;
+    size_t i=0;while(i<sizeof(knowledge_routes)/sizeof(knowledge_routes[0])&&strcmp(plan.handler,knowledge_routes[i].handler))++i;
+    if(i>=sizeof(knowledge_routes)/sizeof(knowledge_routes[0])||!literal_route(request,&plan,&knowledge_routes[i]))return;
+    const char *body=request->body.bytes;size_t n=request->body.length;
+    if(n&&!body)return;
+    const char *boundary=NULL;
+    if(i==3U){
+        if(request->knowledge_parser_marker!=&knowledge_parser_authority)return;
+        boundary=knowledge_boundary(request->content_type);if(!boundary)return;
+        if(n>VR_KNOWLEDGE_IMPORT_BODY_MAX){rejected(out,413,false);return;}
+    }else{
+        if(!json_media(request->content_type)){rejected(out,415,true);return;}
+        if(n>BODY_MAX){rejected(out,413,true);return;}
+    }
+    if(!body)body="";
+    vr_knowledge_effects effects={0};vr_error error={0};
+    yyjson_mut_doc *doc=NULL;char *payload=NULL;const char *detail=NULL;bool plain=false;int status=501;
+    const vr_diagnostic_route_owner *owner=request->knowledge_owner;pthread_mutex_t *lane=request->shared_lane;
+    const atomic_bool *cancel=request->cancel;int64_t deadline=request->knowledge_deadline;
+    if(i==0U){
+        char id[37]={0};
+        status=vr_knowledge_item_execute(db,body,n,owner,lane,&effects,cancel,deadline,id,&detail,&error);
+        if(status==200){
+            char receipt[64];int len=snprintf(receipt,sizeof(receipt),"{\"id\":\"%s\"}",id);
+            if(strlen(id)!=36U||len<0||(size_t)len>=sizeof(receipt)||!(payload=strdup(receipt)))status=500;
+        }
+    }else if(i==1U){
+        vr_knowledge_rebuild_input input={0};char *preflight=NULL;
+        status=vr_knowledge_rebuild_parse(body,n,knowledge_writes(),cancel,&input,&preflight,&plain);
+        free(preflight);
+        if(status==200)status=vr_knowledge_rebuild_execute(db,input.item_type,input.status,input.limit,
+            owner,lane,&effects,cancel,deadline,&doc,&error);
+        vr_knowledge_rebuild_input_clear(&input);
+    }else if(i==2U){
+        status=vr_dictionary_promote_execute(db,body,n,owner,lane,&effects,cancel,deadline,&payload,&error);
+    }else if(!knowledge_writes())status=409;
+    else{
+        vr_knowledge_import_batch batch={0};
+        status=vr_knowledge_import_parse_batch(boundary,body,n,cancel,&batch,&detail);
+        if(status==200)status=vr_knowledge_import_execute_rows(db,batch.format,yyjson_doc_get_root(batch.rows),
+            batch.lang,batch.lang_len,batch.domain,batch.domain_len,owner,lane,&effects,cancel,deadline,&doc,&error);
+        vr_knowledge_import_batch_clear(&batch);
+    }
+    if(status==200&&doc&&!payload){payload=yyjson_mut_write(doc,0U,NULL);if(!payload)status=500;}
+    yyjson_mut_doc_free(doc);(void)detail;
+    /* Known partial commits survive even if later row/receipt fails;
+     * unknown ownership must not emit success or be auto-retried. */
+    if(effects.uncertain)status=501;
+    finish(out,status,plain,payload);
+    out->model_effect_confirmed=effects.commits!=0;
+    if(effects.uncertain){out->model_ownership_uncertain=true;out->retained_kind=5U;}
+#else
+    (void)db;(void)config;(void)request;
 #endif
 }
 

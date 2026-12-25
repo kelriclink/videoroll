@@ -3,6 +3,7 @@
 #include "videoroll/db.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#include "videoroll/subtitle_knowledge_execution.h"
 
 /* Read-only original dictionary management projections. */
 bool vr_dictionary_sources(vr_db_pool *db, const char *enabled, const char *term,
@@ -25,6 +26,7 @@ int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const a
 /* Dormant B117 full row projection → B96 worker execution. Hard default-off
  * before parser/settings/DB; caller must qualify raw/auth/MIME/env snapshot. */
 int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_length,
-    const char *configured_env_key,const atomic_bool *cancelled,int64_t deadline,
+    const vr_diagnostic_route_owner *owner,pthread_mutex_t *lane,vr_knowledge_effects *effects,
+    const atomic_bool *cancelled,int64_t deadline,
     char **response,vr_error *error);
 #endif

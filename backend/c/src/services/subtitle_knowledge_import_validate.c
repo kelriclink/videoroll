@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_knowledge_import_validate.h"
 #include "videoroll/subtitle_knowledge_import_rows.h"
 #include "videoroll/subtitle_knowledge_validate.h"
@@ -235,5 +236,93 @@ int vr_knowledge_import_validate(const char *boundary,const char *body,size_t le
         }else *detail=KNOWLEDGE_IMPORT_NO_EFFECT;
     }
     if(!alive(cancelled)){free(*response);*response=NULL;*detail="knowledge import interrupted";return 503;}
+    return status;
+}
+
+void vr_knowledge_import_batch_clear(vr_knowledge_import_batch *b){
+    if(b){yyjson_doc_free(b->rows);memset(b,0,sizeof(*b));}
+}
+/* Rust parses Value before typed rows. Top-level row fields are handled
+ * last-wins by prepare_row; nested duplicate Values are held before any
+ * write rather than pass a representation with ambiguous consumer rules. */
+static bool nested_unique(yyjson_val *v,unsigned depth,const atomic_bool *cancel){
+    if(!alive(cancel)||depth>127U)return false;
+    if(yyjson_is_arr(v)){yyjson_val *x;size_t i,n;
+        yyjson_arr_foreach(v,i,n,x)if(!nested_unique(x,depth+1U,cancel))return false;
+    }else if(yyjson_is_obj(v)){
+        if(yyjson_obj_size(v)>128U)return false;
+        yyjson_val *k,*x;size_t i,n;
+        yyjson_obj_foreach(v,i,n,k,x){
+            if(depth){
+                yyjson_val *other,*unused;size_t j,m;
+                yyjson_obj_foreach(v,j,m,other,unused){
+                    (void)unused;if(j>=i)break;
+                    if(yyjson_get_len(k)==yyjson_get_len(other)&&
+                        !memcmp(yyjson_get_str(k),yyjson_get_str(other),yyjson_get_len(k)))return false;
+                }
+            }
+            if(!nested_unique(x,depth+1U,cancel))return false;
+        }
+    }
+    return true;
+}
+int vr_knowledge_import_parse_batch(const char *boundary,const char *body,size_t length,
+    const atomic_bool *cancelled,vr_knowledge_import_batch *out,const char **detail){
+    if(!out||out->rows||out->format||!detail)return 500;
+    *detail=KNOWLEDGE_IMPORT_NO_EFFECT;
+    if(!alive(cancelled))return 503;
+    if(length>VR_KNOWLEDGE_IMPORT_BODY_MAX){*detail="payload too large: knowledge import request exceeds bounded limit";return 413;}
+    form f={.format="auto",.format_len=4U,.lang="zh",.lang_len=2U,.cancelled=cancelled};
+    int status=vr_multipart_visit_fields(boundary,body,length,VR_KNOWLEDGE_IMPORT_BODY_MAX,cancelled,field,&f);
+    if(status!=200){*detail=f.detail?f.detail:"invalid input: invalid knowledge import multipart";return status;}
+    if(!f.file_present){*detail="invalid input: knowledge import file missing";return 400;}
+    const char *format=format_resolve(&f);
+    if(!format){*detail="invalid input: knowledge import format must be csv, json, or srt";return 400;}
+    const char *data=f.file;size_t n=f.file_len;
+    if(n>=3U&&!memcmp(data,"\xef\xbb\xbf",3U)){data+=3U;n-=3U;}
+    if(!utf8(data,n)){*detail="invalid input: knowledge import file must be UTF-8";return 400;}
+    yyjson_doc *doc=NULL,*result=NULL;yyjson_mut_doc *filtered=NULL;char *raw=NULL;
+    if(!strcmp(format,"json")){
+        doc=yyjson_read(data,n,0U);
+        if(!doc){*detail="invalid input: invalid knowledge import JSON";return 400;}
+        yyjson_val *root=yyjson_doc_get_root(doc),*entries=root,*k,*v;size_t i,count;
+        bool uncertain=false;
+        status=501;
+        if(!value_depth(root,0U,cancelled,&uncertain)||uncertain||
+            yyjson_doc_get_val_count(doc)>KNOWLEDGE_IMPORT_SHAPE_MAX)goto done;
+        if(yyjson_is_obj(root))yyjson_obj_foreach(root,i,count,k,v)if(key_is(k,"items"))entries=v;
+        if(!yyjson_is_arr(entries)){*detail="invalid input: JSON import must be an array or object with items array";status=400;goto done;}
+        filtered=yyjson_mut_doc_new(NULL);yyjson_mut_val *arr=filtered?yyjson_mut_arr(filtered):NULL;
+        if(!arr){status=500;goto done;}
+        yyjson_mut_doc_set_root(filtered,arr);size_t rows=0;
+        yyjson_arr_foreach(entries,i,count,v){
+            if(!yyjson_is_obj(v))continue;
+            if(++rows>KNOWLEDGE_IMPORT_ROWS){*detail="invalid input: knowledge import contains more than 2000 items";status=400;goto done;}
+            if(!nested_unique(v,0U,cancelled))goto done;
+            yyjson_mut_val *copy=yyjson_val_mut_copy(filtered,v);
+            if(!copy||!yyjson_mut_arr_append(arr,copy)){status=500;goto done;}
+        }
+        size_t bytes=0;raw=yyjson_mut_write(filtered,0U,&bytes);
+        if(!raw){status=500;goto done;}
+        if(bytes>32U*1024U*1024U)goto done;
+        result=yyjson_read(raw,bytes,0U);if(!result){status=500;goto done;}
+    }else{
+        size_t count=0;status=vr_knowledge_import_rows(format,f.filename,f.file,f.file_len,
+            f.lang,f.lang_len,f.domain,f.domain_len,cancelled,&raw,&count,detail);
+        if(status!=200)goto done;
+        if(!raw||strnlen(raw,32U*1024U*1024U+1U)>32U*1024U*1024U){status=501;goto done;}
+        result=yyjson_read(raw,strlen(raw),0U);
+        if(!result||!yyjson_is_arr(yyjson_doc_get_root(result))||
+           yyjson_arr_size(yyjson_doc_get_root(result))!=count||
+           yyjson_doc_get_val_count(result)>KNOWLEDGE_IMPORT_SHAPE_MAX){status=501;goto done;}
+    }
+    if(!alive(cancelled)){status=503;goto done;}
+    out->rows=result;result=NULL;out->format=format;
+    memcpy(out->lang,f.lang,sizeof(out->lang));out->lang_len=f.lang_len;
+    memcpy(out->domain,f.domain,sizeof(out->domain));out->domain_len=f.domain_len;
+    *detail=NULL;status=200;
+done:
+    free(raw);yyjson_mut_doc_free(filtered);yyjson_doc_free(doc);yyjson_doc_free(result);
+    if(!alive(cancelled)){vr_knowledge_import_batch_clear(out);*detail="knowledge import interrupted";return 503;}
     return status;
 }
