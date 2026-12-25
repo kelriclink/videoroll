@@ -11,7 +11,7 @@ typedef struct {
     /* Actual model effect evidence is private to worker, not HTTP body.
      * Unknown-null retained is possible. Clear refuses uncertainty. */
     void *retained_model;
-    unsigned retained_kind; /* 1 download, 2 delete, 3 upload (stream owns ticket), 4 diagnostic internal owner, 5 knowledge transaction/process owner */
+    unsigned retained_kind; /* 1 download, 2 delete, 3 upload (stream owns ticket), 4 diagnostic internal owner, 5 knowledge transaction/process owner, 6 model inventory owner */
     bool model_ownership_uncertain,model_effect_confirmed;
 } vr_subtitle_browser_result;
 void vr_subtitle_browser_result_clear(vr_subtitle_browser_result *);
@@ -23,6 +23,10 @@ void vr_subtitle_browser_dispatch(vr_db_pool *,const vr_config *,
  * routed through generic 2MiB JSON. Unknown/confirmed partial commits
  * are private evidence; never retry after either on transport failure. */
 void vr_subtitle_browser_knowledge_dispatch(vr_db_pool *,const vr_config *,
+    vr_subtitle_browser_request *,vr_subtitle_browser_result *);
+/* Existing-root model inventory, separate private owner and no route
+ * registration. Retained read/lock uncertainty is never a success. */
+void vr_subtitle_browser_inventory_dispatch(vr_db_pool *,const vr_config *,
     vr_subtitle_browser_request *,vr_subtitle_browser_result *);
 /* Separate streaming upload path; opaque private parser/worker state,
  * no constructor or producer. Not generic buffered JSON dispatch.

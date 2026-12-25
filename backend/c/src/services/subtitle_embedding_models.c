@@ -1,4 +1,8 @@
+#if defined(VR_WITH_UNQUALIFIED_MODEL_INVENTORY) && VR_WITH_UNQUALIFIED_MODEL_INVENTORY == 1
+#define _GNU_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "videoroll/subtitle_embedding_models.h"
 #include "videoroll/subtitle_translate_settings.h"
 #include "videoroll/json.h"
@@ -518,4 +522,241 @@ int vr_subtitle_whisper_models_read(const atomic_bool *cancelled,char **response
     const char *root=getenv("SUBTITLE_WHISPER_MODEL_DIR");
     *response=NULL;
     return inventory(root?root:"/models/whisper",true,cancelled,response,e);
+}
+/* B190 independent existing-root operator read. The active inventory
+ * functions above deliberately remain source-identical. No registration
+ * or authority constructor; hard false even with all macros enabled. */
+static bool inventory_authority(void){return false;}
+#if defined(VR_WITH_UNQUALIFIED_MODEL_INVENTORY) && VR_WITH_UNQUALIFIED_MODEL_INVENTORY == 1 && \
+    defined(VR_WITH_UNQUALIFIED_MODEL_FS_OWNER) && VR_WITH_UNQUALIFIED_MODEL_FS_OWNER == 1
+#include "videoroll/model_fs_owner.h"
+#include "model_download_settings_private.h"
+#include <linux/openat2.h>
+#include <sys/syscall.h>
+static unsigned char inventory_marker;
+struct vr_inventory_owner {
+    const unsigned char *marker;
+    vr_inventory_kind kind;
+    vr_db_pool *db;pthread_mutex_t *lane;
+    const char *approved_root;
+    bool immutable_config_epoch;
+    vr_model_fs_root_proof root;
+};
+struct vr_inventory_retained {
+    vr_model_fs_owner *owner;
+    int root_fd;
+    struct stat root_stamp;bool root_stamped;
+    char *approved_root;
+};
+typedef struct {
+    vr_inventory_retained *ticket;const atomic_bool *cancel;
+    int64_t deadline;size_t entries;bool uncertain;
+} owned_scan;
+static int inventory_open(int parent,const char *name,uint64_t flags){
+#ifdef SYS_openat2
+    struct open_how h={.flags=flags,.resolve=RESOLVE_BENEATH|RESOLVE_NO_XDEV|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS};
+    return (int)syscall(SYS_openat2,parent,name,&h,sizeof(h));
+#else
+    (void)parent;(void)name;(void)flags;errno=ENOSYS;return -1;
+#endif
+}
+static bool inventory_close(owned_scan *s,int fd){
+    /* Linux close consumes a valid descriptor even if it reports an
+     * error. Never retry a possibly reused descriptor. */
+    if(close(fd)==0)return true;s->uncertain=true;return false;
+}
+static bool inventory_closedir(owned_scan *s,DIR *dir){
+    if(!closedir(dir))return true;s->uncertain=true;return false;
+}
+static bool inventory_stamp(const struct stat *a,const struct stat *b){
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_mode==b->st_mode&&
+        a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&a->st_nlink==b->st_nlink&&a->st_size==b->st_size&&
+        a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
+        a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+static bool inventory_ready(owned_scan *s){
+    if(s->uncertain||!md_cfg_live(s->deadline,s->cancel))return false;
+    vr_model_fs_result rc=vr_model_fs_verify_root_fd(s->ticket->owner,s->ticket->root_fd);
+    if(rc==VR_MODEL_FS_OK)return true;
+    if(rc==VR_MODEL_FS_UNCERTAIN)s->uncertain=true;
+    return false;
+}
+static int64_t inventory_now_ms(void){
+    struct timespec now;if(clock_gettime(CLOCK_MONOTONIC,&now))return -1;
+    return (int64_t)now.tv_sec*1000+now.tv_nsec/1000000;
+}
+static bool inventory_visit(owned_scan *s){
+    if(s->entries>=MODEL_MAX_ENTRIES)return false;
+    ++s->entries;return inventory_ready(s);
+}
+static bool inventory_named(owned_scan *s,int parent,const char *leaf,int fd,const struct stat *original,bool directory){
+    if(!inventory_ready(s))return false;
+    struct stat held,named;
+    int check=inventory_open(parent,leaf,O_PATH|O_NOFOLLOW|O_CLOEXEC|(directory?O_DIRECTORY:0));
+    bool okay=check>=0&&!fstat(fd,&held)&&!fstat(check,&named)&&
+        inventory_stamp(original,&held)&&inventory_stamp(original,&named);
+    if(check>=0&&!inventory_close(s,check))okay=false;
+    if(!okay)s->uncertain=true;
+    return okay;
+}
+static bool inventory_tree(owned_scan *s,int fd,unsigned depth,uint64_t *total){
+    if(depth>MODEL_MAX_DEPTH||!inventory_ready(s))return false;
+    struct stat before,after;if(fstat(fd,&before)||!S_ISDIR(before.st_mode)){s->uncertain=true;return false;}
+    int dupfd=fcntl(fd,F_DUPFD_CLOEXEC,0);if(dupfd<0)return false;
+    DIR *dir=fdopendir(dupfd);if(!dir){(void)inventory_close(s,dupfd);return false;}
+    bool okay=true;
+    while(okay){
+        if(!inventory_ready(s)){okay=false;break;}
+        errno=0;struct dirent *entry=readdir(dir);
+        if(!entry){okay=errno==0;break;}
+        if(dot(entry->d_name))continue;
+        if(!inventory_visit(s)){okay=false;break;}
+        struct stat st;if(fstatat(fd,entry->d_name,&st,AT_SYMLINK_NOFOLLOW)){s->uncertain=true;okay=false;break;}
+        bool regular=S_ISREG(st.st_mode),directory=S_ISDIR(st.st_mode);
+        if(!regular&&!directory)continue; /* no traversal of symlinks or special files */
+        int child=inventory_open(fd,entry->d_name,(directory?O_RDONLY|O_DIRECTORY:O_PATH)|O_NOFOLLOW|O_CLOEXEC);
+        if(child<0){okay=false;break;} /* cross-mount or changed path held */
+        okay=inventory_named(s,fd,entry->d_name,child,&st,directory);
+        if(okay&&regular){if(st.st_size<0)okay=false;else add_bytes(total,(uint64_t)st.st_size);}
+        else if(okay)okay=inventory_tree(s,child,depth+1U,total);
+        if(okay)okay=inventory_named(s,fd,entry->d_name,child,&st,directory);
+        if(!inventory_close(s,child))okay=false;
+    }
+    if(!inventory_closedir(s,dir))okay=false;
+    if(okay&&(fstat(fd,&after)||!inventory_stamp(&before,&after))){s->uncertain=true;okay=false;}
+    return okay&&inventory_ready(s);
+}
+static int inventory_sealed(owned_scan *s,const char *root,bool whisper,char **out,vr_error *e){
+    int fd=s->ticket->root_fd;
+    if(!inventory_ready(s))return 501;
+    struct stat before,after;if(fstat(fd,&before)){s->uncertain=true;return 501;}
+    int dupfd=fcntl(fd,F_DUPFD_CLOEXEC,0);if(dupfd<0)return 500;
+    DIR *dir=fdopendir(dupfd);if(!dir){(void)inventory_close(s,dupfd);return 500;}
+    UErrorCode icu_status=U_ZERO_ERROR;UCaseMap *cm=whisper?NULL:ucasemap_open("root",0,&icu_status);
+    model *rows=calloc(MODEL_MAX_ROWS,sizeof(*rows));size_t count=0;int status=500;
+    if(!rows||U_FAILURE(icu_status))goto done;
+    for(;;){
+        if(!inventory_ready(s)){status=501;break;}
+        errno=0;struct dirent *entry=readdir(dir);
+        if(!entry){status=errno?501:200;break;}
+        if(dot(entry->d_name))continue;
+        if(!inventory_visit(s)){status=501;break;}
+        struct stat st;if(fstatat(fd,entry->d_name,&st,AT_SYMLINK_NOFOLLOW)){s->uncertain=true;status=501;break;}
+        if(!S_ISDIR(st.st_mode))continue;
+        /* A crashed writer's reserved tree is not an ordinary model. Do
+         * not silently filter it into a successful partial inventory. */
+        if(!strncmp(entry->d_name,".vr-model-",10U)){status=501;break;}
+        if(whisper&&entry->d_name[0]=='.')continue;
+        if(count>=MODEL_MAX_ROWS){status=501;break;}
+        model *m=&rows[count];m->order=count++;
+        m->name=lossy(entry->d_name);m->path=display_path(root,entry->d_name);
+        m->key=m->name?(whisper?strdup(m->name):lower(cm,m->name)):NULL;
+        if(!m->name||!m->path||!m->key)break;
+        int child=inventory_open(fd,entry->d_name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if(child<0){status=501;break;}
+        bool okay=inventory_named(s,fd,entry->d_name,child,&st,true)&&inventory_tree(s,child,1U,&m->bytes);
+        if(okay)okay=inventory_named(s,fd,entry->d_name,child,&st,true);
+        if(!inventory_close(s,child))okay=false;
+        if(!okay){status=501;break;}
+    }
+    if(status==200){
+        if(fstat(fd,&after)||!inventory_stamp(&before,&after)){s->uncertain=true;status=501;}
+        else if(!inventory_ready(s)||!encode_models(rows,count,out,e))status=501;
+    }
+done:
+    for(size_t i=0;i<count;++i){free(rows[i].name);free(rows[i].path);free(rows[i].key);}
+    free(rows);if(cm)ucasemap_close(cm);
+    if(!inventory_closedir(s,dir))status=501;
+    return status;
+}
+static bool inventory_drop(vr_inventory_retained *t,bool complete){
+    if(vr_model_fs_root_path_matches(t->owner,t->approved_root,true)!=VR_MODEL_FS_OK)return false;
+    if(t->root_fd>=0){
+        struct stat now;int flags=fcntl(t->root_fd,F_GETFL);
+        if(!t->root_stamped||flags<0||(flags&O_PATH)||(flags&O_ACCMODE)!=O_RDONLY||fstat(t->root_fd,&now)||
+           now.st_dev!=t->root_stamp.st_dev||now.st_ino!=t->root_stamp.st_ino||!S_ISDIR(now.st_mode)||
+           (complete&&!inventory_stamp(&t->root_stamp,&now))||
+           vr_model_fs_verify_root_fd(t->owner,t->root_fd)!=VR_MODEL_FS_OK)return false;
+        int fd=t->root_fd;t->root_fd=-1;if(close(fd))return false;
+    }
+    return vr_model_fs_release(&t->owner)==VR_MODEL_FS_OK;
+}
+#endif
+bool vr_inventory_owner_ready(const vr_inventory_owner *o,vr_inventory_kind k,vr_db_pool *db,pthread_mutex_t *lane){
+    if(!inventory_authority())return false;
+#if defined(VR_WITH_UNQUALIFIED_MODEL_INVENTORY) && VR_WITH_UNQUALIFIED_MODEL_INVENTORY == 1 && \
+    defined(VR_WITH_UNQUALIFIED_MODEL_FS_OWNER) && VR_WITH_UNQUALIFIED_MODEL_FS_OWNER == 1
+    return o&&o->marker==&inventory_marker&&o->kind==k&&o->db==db&&o->lane==lane&&
+        o->approved_root&&strnlen(o->approved_root,4097U)<=4096U&&o->immutable_config_epoch&&o->root.exclusive_all_writers_and_active_model_users;
+#else
+    (void)o;(void)k;(void)db;(void)lane;return false;
+#endif
+}
+void vr_model_inventory_execute(vr_inventory_kind k,vr_db_pool *db,pthread_mutex_t *lane,const vr_inventory_owner *o,
+    const char *body,size_t length,int64_t deadline,const atomic_bool *cancel,vr_inventory_result *r){
+    if(!r||r->status||r->body||r->retained||r->ownership_uncertain)return;
+    *r=(vr_inventory_result){.status=501};
+    if(!vr_inventory_owner_ready(o,k,db,lane))return;
+#if defined(VR_WITH_UNQUALIFIED_MODEL_INVENTORY) && VR_WITH_UNQUALIFIED_MODEL_INVENTORY == 1 && \
+    defined(VR_WITH_UNQUALIFIED_MODEL_FS_OWNER) && VR_WITH_UNQUALIFIED_MODEL_FS_OWNER == 1
+    if(!md_cfg_live(deadline,cancel))return;
+    bool whisper=k==VR_INVENTORY_WHISPER_GET;
+    if(!whisper&&k!=VR_INVENTORY_EMBEDDING_GET&&k!=VR_INVENTORY_EMBEDDING_POST)return;
+    char *supplied=NULL,*configured=NULL,*selected=NULL;size_t supplied_n=0;
+    if(k==VR_INVENTORY_EMBEDDING_POST){
+        int rc=vr_subtitle_embedding_dir_request(body,length,&supplied,&supplied_n,&r->body);
+        if(rc!=200){r->status=(unsigned)rc;r->plain=rc==400||rc==422;goto done;}
+    }else if(length)goto done;
+    if(whisper){
+        const char *env=getenv("SUBTITLE_WHISPER_MODEL_DIR");
+        if(!env)env="/models/whisper";
+        size_t n=strnlen(env,4097U);if(!n||n>4096U)goto done;
+        selected=strndup(env,n);
+    }else{
+        /* Rust view trims stored root, but supplied nonblank path keeps
+         * its original bytes. Resolve config even if supplied is nonblank. */
+        md_cfg_result rc=md_cfg_project(db,lane,true,deadline,cancel,&configured);
+        if(rc!=MD_CFG_OK){if(rc==MD_CFG_UNCERTAIN)r->ownership_uncertain=true;goto done;}
+        size_t at=0,n=0;
+        if(!vr_management_trim_unicode_space(configured,strlen(configured),&at,&n))goto done;
+        if(vr_subtitle_embedding_root_select(configured+at,n,supplied,supplied_n,&selected)!=200)goto done;
+    }
+    if(!selected||selected[0]!='/'||!selected[1]||strnlen(selected,4097U)>4096U||
+       strcmp(selected,o->approved_root)||!md_cfg_live(deadline,cancel))goto done;
+    /* B144's existing-root preprovisioned cooperative lock is stricter
+     * than Rust ordinary read. Missing root/gate/lock is intentionally held. */
+    vr_inventory_retained *t=calloc(1,sizeof(*t));if(!t){r->status=500;goto done;}
+    t->root_fd=-1;t->approved_root=selected;selected=NULL;
+    vr_model_fs_result entered=vr_model_fs_acquire(&o->root,"inventory",true,deadline,cancel,&t->owner);
+    if(entered!=VR_MODEL_FS_OK){
+        if(t->owner||entered==VR_MODEL_FS_UNCERTAIN){vr_model_fs_retain_uncertain(t->owner);r->retained=t;t=NULL;r->ownership_uncertain=true;}
+        else if(entered==VR_MODEL_FS_BUSY)r->status=503;
+        goto cleanup;
+    }
+    bool uncertain=false;int status=501;vr_error error={0};
+    vr_model_fs_result proof=vr_model_fs_root_path_matches(t->owner,t->approved_root,false);
+    if(proof==VR_MODEL_FS_OK)proof=vr_model_fs_root_dup(t->owner,&t->root_fd);
+    if(proof==VR_MODEL_FS_OK){
+        if(fstat(t->root_fd,&t->root_stamp)||!S_ISDIR(t->root_stamp.st_mode))uncertain=true;
+        else t->root_stamped=true;
+        int64_t now=inventory_now_ms();
+        if(!uncertain&&now>=0&&now<deadline){
+            owned_scan s={.ticket=t,.cancel=cancel,.deadline=deadline<now+10000?deadline:now+10000};
+            status=inventory_sealed(&s,t->approved_root,whisper,&r->body,&error);
+            uncertain=s.uncertain;
+        }
+    }else if(proof==VR_MODEL_FS_UNCERTAIN)uncertain=true;
+    if(uncertain||!inventory_drop(t,status==200)){
+        vr_model_fs_retain_uncertain(t->owner);r->retained=t;t=NULL;r->ownership_uncertain=true;status=501;
+    }
+    if(status==200&&(!md_cfg_live(deadline,cancel)||!r->body))status=501;
+    if(status!=200){free(r->body);r->body=NULL;}
+    r->status=(unsigned)status;
+cleanup:
+    if(t){free(t->approved_root);free(t);}
+done:
+    free(supplied);free(configured);free(selected);
+#else
+    (void)body;(void)length;(void)deadline;(void)cancel;
+#endif
 }

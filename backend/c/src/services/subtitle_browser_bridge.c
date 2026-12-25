@@ -72,6 +72,9 @@ static unsigned char authority;
 #if defined(VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DICTIONARY_EFFECTS == 1
 static unsigned char dictionary_authority,dictionary_parser_authority,dictionary_event_authority;
 #endif
+#if defined(VR_WITH_SUBTITLE_BROWSER_INVENTORY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_INVENTORY_EFFECTS == 1
+static unsigned char inventory_browser_marker;
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
 static unsigned char knowledge_authority,knowledge_parser_authority;
 #endif
@@ -98,6 +101,11 @@ struct vr_subtitle_browser_request {
     int64_t dictionary_deadline;
     uint64_t dictionary_body_length;
     bool dictionary_length_known,dictionary_no_body_delivered,dictionary_framing_exact;
+#endif
+#if defined(VR_WITH_SUBTITLE_BROWSER_INVENTORY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_INVENTORY_EFFECTS == 1
+    const unsigned char *inventory_marker;
+    const vr_inventory_owner *inventory_owner;
+    int64_t inventory_deadline;
 #endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_KNOWLEDGE_EFFECTS == 1
     const unsigned char *knowledge_marker,*knowledge_parser_marker;
@@ -719,6 +727,46 @@ void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
     finish(out,status,plain,payload);
     out->retained_model=retained_model;out->retained_kind=retained_kind;
     out->model_ownership_uncertain=ownership_uncertain;out->model_effect_confirmed=effect_confirmed;
+#endif
+}
+
+static bool inventory_browser_authority(void){return false;}
+void vr_subtitle_browser_inventory_dispatch(vr_db_pool *db,const vr_config *config,vr_subtitle_browser_request *request,
+    vr_subtitle_browser_result *out){
+    if(!fresh(out))return;held(out);
+    if(!inventory_browser_authority())return; /* before raw/auth/DB/env/FS */
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_INVENTORY_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_INVENTORY_EFFECTS == 1
+    if(!request||request->inventory_marker!=&inventory_browser_marker||!request->inventory_owner||
+       !secondary(WRITE|IO)||!authorize_request(db,config,request,out))return;
+    const vr_subtitle_gateway_proof proof={.trusted_complete_raw_target=true,.browser_authenticated=true};
+    vr_subtitle_gateway_plan plan=vr_subtitle_gateway_classify(&proof,request->method.bytes,
+        request->method.length,request->raw_target.bytes,request->raw_target.length);
+    static const route inventory_routes[]={
+        {"list_embedding_models","GET","/api/v1/subtitle/embedding/models","","",VR_SUBTITLE_PARAM_NONE,EMBED_LIST,IO,SELF},
+        {"list_embedding_models_for_dir","POST","/api/v1/subtitle/embedding/models/list","","",VR_SUBTITLE_PARAM_NONE,EMBED_LIST,BODY|IO,SELF},
+        {"list_whisper_models","GET","/api/v1/subtitle/models","","",VR_SUBTITLE_PARAM_NONE,WHISPER_LIST,IO,SELF}
+    };
+    if(plan.decision!=VR_SUBTITLE_GATEWAY_HANDLER_PLAN||!plan.handler||plan.query_length||stopped(request))return;
+    size_t i=0;while(i<sizeof(inventory_routes)/sizeof(inventory_routes[0])&&strcmp(plan.handler,inventory_routes[i].handler))++i;
+    if(i>=sizeof(inventory_routes)/sizeof(inventory_routes[0])||!literal_route(request,&plan,&inventory_routes[i]))return;
+    vr_inventory_kind k=i==0U?VR_INVENTORY_EMBEDDING_GET:i==1U?VR_INVENTORY_EMBEDDING_POST:VR_INVENTORY_WHISPER_GET;
+    if(!vr_inventory_owner_ready(request->inventory_owner,k,db,request->shared_lane))return;
+    if(k==VR_INVENTORY_EMBEDDING_POST){
+        if(!json_media(request->content_type)){rejected(out,415,true);return;}
+        if(request->body.length>BODY_MAX){rejected(out,413,true);return;}
+        if(request->body.length&&!request->body.bytes)return;
+    }else if(request->body.length)return;
+    vr_inventory_result result={0};
+    vr_model_inventory_execute(k,db,request->shared_lane,request->inventory_owner,
+        request->body.bytes,request->body.length,request->inventory_deadline,request->cancel,&result);
+    if(result.retained||result.ownership_uncertain){
+        free(result.body);held(out);out->retained_kind=6U;out->retained_model=result.retained;
+        out->model_ownership_uncertain=true;return;
+    }
+    finish(out,(int)result.status,result.plain,result.body);
+#else
+    (void)db;(void)config;(void)request;
 #endif
 }
 

@@ -23,4 +23,14 @@ int vr_subtitle_embedding_models_list(vr_db_pool *db,pthread_mutex_t *config_lan
 /* Original Whisper list initializes the operator-configured directory only
  * when missing, filters dot directories, and sorts without case folding. */
 int vr_subtitle_whisper_models_read(const atomic_bool *cancelled,char **response,vr_error *error);
+/* B190 distinct owner-bound inspection. No registered owner constructor,
+ * no arbitrary caller path authority. Never creates root, lock or model.
+ * Retained inspection ownership is private, never a response DTO. */
+typedef enum {VR_INVENTORY_EMBEDDING_GET,VR_INVENTORY_EMBEDDING_POST,VR_INVENTORY_WHISPER_GET} vr_inventory_kind;
+typedef struct vr_inventory_owner vr_inventory_owner;
+typedef struct vr_inventory_retained vr_inventory_retained;
+typedef struct {unsigned status;bool plain,ownership_uncertain;char *body;vr_inventory_retained *retained;} vr_inventory_result;
+bool vr_inventory_owner_ready(const vr_inventory_owner *,vr_inventory_kind,vr_db_pool *,pthread_mutex_t *);
+void vr_model_inventory_execute(vr_inventory_kind,vr_db_pool *,pthread_mutex_t *,const vr_inventory_owner *,
+    const char *body,size_t length,int64_t deadline,const atomic_bool *,vr_inventory_result *);
 #endif
