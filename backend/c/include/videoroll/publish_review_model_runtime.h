@@ -17,7 +17,7 @@ int vr_review_model_run(vr_db_pool *db,const char *task,
  * work ownership may mint this private authority. No callback, context,
  * host or token. Hard-off even with configured compile gates absent the
  * unique unexported authority identity. */
-typedef struct vr_review_trusted_authority vr_review_trusted_authority;
+bool vr_review_trusted_authority_is_valid(const vr_review_trusted_authority *authority);
 int vr_review_model_run_trusted(vr_db_pool *db,const char *task,
     vr_review_text title,vr_review_text summary,vr_review_text subtitle,vr_review_text rules,
     const vr_review_trusted_authority *authority,const atomic_bool *cancel,char **report,vr_error *error);

@@ -137,7 +137,7 @@ int vr_bili_direct_locked_context_valid_draft(vr_bili_direct_locked_check check,
 }
 static int direct_enqueue_core(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
     const char *body,size_t length,const atomic_bool *cancel,
-    vr_review_transport transport,void *transport_context,char **response,bool *plain_error,bool *commit_uncertain,vr_error *e){
+    vr_review_transport transport,void *transport_context,bool trusted,const vr_review_trusted_authority *authority,char **response,bool *plain_error,bool *commit_uncertain,vr_error *e){
     if(!response||!plain_error)return fail(e,500,"internal server error");
     *response=NULL;*plain_error=false;
 #if !defined(VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE) || VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE != 1 || !defined(VR_ENABLE_QUALIFIED_BILIBILI_PREPARE) || VR_ENABLE_QUALIFIED_BILIBILI_PREPARE != 1
@@ -146,6 +146,14 @@ static int direct_enqueue_core(vr_db_pool *db,const vr_config *cfg,vr_publish_me
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT) || VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT != 1
     if(transport)return fail(e,501,"AI publication review transport is not enabled");
 #endif
+    if(trusted){
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1
+        return fail(e,501,"Bilibili trusted locked media scope not qualified");
+#endif
+        if(!scope||!commit_uncertain||!vr_review_trusted_binding_allowed(authority)||transport||transport_context||!cancel)
+            return fail(e,501,"publication review trusted authority not qualified");
+        if(!active(cancel))return fail(e,503,"Bilibili preparation canceled");
+    }else if(authority||transport||transport_context)return fail(e,501,"publication review transport authority not qualified");
     if(!db||!cfg)return fail(e,500,"internal server error");
     vr_bili_direct_candidate c={0};vr_bili_prepared_publish prepared={0};
     yyjson_doc *plan=NULL;char *parts_json=NULL;
@@ -161,8 +169,10 @@ static int direct_enqueue_core(vr_db_pool *db,const vr_config *cfg,vr_publish_me
     /* Same exact typed ArchiveMeta snapshot used for review and B89 intent.
      * Force=false; no skip flag, no fake stored approval or externally
      * supplied review result. No transaction spans model/credential work. */
-    status=vr_publish_review_ensure_approved(db,cfg->storage_root,c.task_id,
-         c.archive_meta_json,cancel,transport,transport_context,e);
+    status=trusted?vr_publish_review_ensure_approved_trusted(db,cfg->storage_root,c.task_id,
+         c.archive_meta_json,authority,cancel,e):
+         vr_publish_review_ensure_approved(db,cfg->storage_root,c.task_id,
+         c.archive_meta_json,cancel,NULL,NULL,e);
     if(status!=200)goto done;
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
     status=500;
@@ -203,7 +213,7 @@ done:
 
 int vr_bili_direct_enqueue(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,const atomic_bool *cancel,
     vr_review_transport transport,void *transport_context,char **response,bool *plain_error,vr_error *e){
-    return direct_enqueue_core(db,cfg,NULL,body,length,cancel,transport,transport_context,response,plain_error,NULL,e);
+    return direct_enqueue_core(db,cfg,NULL,body,length,cancel,transport,transport_context,false,NULL,response,plain_error,NULL,e);
 }
 int vr_bili_direct_enqueue_locked_draft(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
     const char *body,size_t length,const atomic_bool *cancel,vr_review_transport transport,void *transport_context,
@@ -215,6 +225,30 @@ int vr_bili_direct_enqueue_locked_draft(vr_db_pool *db,const vr_config *cfg,vr_p
     char task[37]={0},account[37]={0};bool selected=false;
     int status=vr_bili_direct_scope_identity_draft(body,length,task,account,&selected,plain_error,e);if(status!=200)return status;
     status=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(status!=200)return status;
-    return direct_enqueue_core(db,cfg,scope,body,length,cancel,transport,transport_context,response,plain_error,commit_uncertain,e);
+    return direct_enqueue_core(db,cfg,scope,body,length,cancel,transport,transport_context,false,NULL,response,plain_error,commit_uncertain,e);
+#endif
+ }
+int vr_bili_direct_enqueue_trusted(vr_db_pool *db,const vr_config *cfg,
+    const char *body,size_t length,const vr_review_trusted_authority *authority,const atomic_bool *cancel,
+    char **response,bool *plain_error,vr_error *e){
+    (void)db;(void)cfg;(void)body;(void)length;(void)cancel;
+    if(!response||*response||!plain_error)return fail(e,500,"internal server error");
+    *plain_error=false;
+    if(!vr_review_trusted_binding_allowed(authority))return fail(e,501,"publication review trusted authority not qualified");
+    return fail(e,501,"Bilibili trusted locked media scope not qualified");
+}
+int vr_bili_direct_enqueue_trusted_locked_draft(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
+    const char *body,size_t length,const vr_review_trusted_authority *authority,const atomic_bool *cancel,
+    char **response,bool *plain_error,bool *commit_uncertain,vr_error *e){
+    if(!response||*response||!plain_error||!commit_uncertain||*commit_uncertain||!scope)
+        return fail(e,501,"Bilibili locked direct output or scope not qualified");
+    if(!vr_review_trusted_binding_allowed(authority))return fail(e,501,"publication review trusted authority not qualified");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE) || VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE != 1
+    return fail(e,501,"Bilibili locked direct admission not qualified");
+#else
+    char task[37]={0},account[37]={0};bool selected=false;
+    int status=vr_bili_direct_scope_identity_draft(body,length,task,account,&selected,plain_error,e);if(status!=200)return status;
+    status=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(status!=200)return status;
+    return direct_enqueue_core(db,cfg,scope,body,length,cancel,NULL,NULL,true,authority,response,plain_error,commit_uncertain,e);
 #endif
 }

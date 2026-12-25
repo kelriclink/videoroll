@@ -47,6 +47,16 @@ static const char *field(yyjson_val *o,const char *key,bool *valid){
 #define VR_REVIEW_TRUSTED_SOURCE 1
 #include "publish_review_trusted.inc"
 #endif
+/* Read-only exact authority/compile/origin validation, for enclosing
+ * review/admission to hold before reading materials or selecting keys. */
+bool vr_review_trusted_authority_is_valid(const vr_review_trusted_authority *authority){
+#if defined(VR_REVIEW_TRUSTED_SOURCE) && defined(VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT) && VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT == 1
+    trusted_origin origin={0};
+    return trusted_authority_valid(authority)&&trusted_origin_init(&origin);
+#else
+    (void)authority;return false;
+#endif
+}
 static int resolve(vr_db_pool *db,const vr_review_fixture_context *fixture,vr_model_provider *provider,vr_error *e){
     /* No generic callback may select credentials, even in a future
      * transport-enabled build. Only the exact validated fixture uses this

@@ -618,10 +618,38 @@ int vr_publish_review_social_snapshot_draft(const char *snapshot,char **canonica
     return 200;
 }
 
+typedef enum {REVIEW_TRUST_NONE,REVIEW_TRUST_FORCE,REVIEW_TRUST_DIRECT,REVIEW_TRUST_SOCIAL} review_trust_mode;
+bool vr_review_trusted_binding_allowed(const vr_review_trusted_authority *authority){
+#if defined(VR_WITH_PUBLISH_REVIEW_TRUSTED_BINDING) && VR_WITH_PUBLISH_REVIEW_TRUSTED_BINDING == 1
+    return vr_review_trusted_authority_is_valid(authority);
+#else
+    (void)authority;return false;
+#endif
+}
+static bool review_trusted_task(const char *s){
+    if(!s||strlen(s)!=36U)return false;
+    for(size_t i=0;i<36U;++i){
+        unsigned char c=(unsigned char)s[i];
+        if(i==8U||i==13U||i==18U||i==23U){if(c!='-')return false;}
+        else if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
+    }
+    return true;
+}
 static int review_impl(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
     const char *typed_snapshot,bool force,const vr_review_fixture_context *social_fixture,const atomic_bool *cancel,
-    vr_review_transport transport,void *transport_context,char **response,bool *plain_error,vr_error *err){
+    vr_review_transport transport,void *transport_context,review_trust_mode trust,const vr_review_trusted_authority *authority,
+    char **response,bool *plain_error,vr_error *err){
     int status=500;*response=NULL;*plain_error=false;vr_error_clear(err);
+    /* Before body, DB, storage or provider. Caller callback/context cannot
+     * authorize review; fixture path retains its separate proof. */
+    if(trust!=REVIEW_TRUST_NONE){
+        if(!vr_review_trusted_binding_allowed(authority)||!review_trusted_task(task)||!db||!root||!cancel||
+           transport||transport_context||social_fixture||force!=(trust==REVIEW_TRUST_FORCE)||
+           (trust!=REVIEW_TRUST_FORCE&&trust!=REVIEW_TRUST_DIRECT&&trust!=REVIEW_TRUST_SOCIAL))
+            return run_fail(err,501,"publication review trusted authority not qualified");
+        if(atomic_load(cancel))return run_fail(err,503,"review canceled");
+    }else if(authority||(!social_fixture&&(transport||transport_context)))
+        return run_fail(err,501,"publication review transport authority not qualified");
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT) || VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT != 1
     if(transport)return run_fail(err,501,"AI publication review transport is not enabled");
 #endif
@@ -636,7 +664,7 @@ static int review_impl(vr_db_pool *db,const char *root,const char *task,const ch
         if(!body||!length||length>RUN_REVIEW_BODY_MAX||!run_depth(body,length)||
            !vr_json_parse(body,length,RUN_REVIEW_BODY_MAX,&input,err)){
             *plain_error=true;status=run_fail(err,400,"Failed to parse the request body as JSON");goto done;}
-    }else if(social_fixture){
+    }else if(social_fixture||trust==REVIEW_TRUST_SOCIAL){
         /* Rust review(meta,force=false) accepts original social Value:
          * no Bilibili ArchiveMeta defaults/aliasing or field deletion. The
          * entire canonical Value, not only title/desc, is fingerprinted. */
@@ -719,7 +747,7 @@ static int review_impl(vr_db_pool *db,const char *root,const char *task,const ch
         }else{
             /* Preserve current public HTTP gate until a vetted actual adapter
              * is integrated. No client input can supply that adapter. */
-            if(!transport){status=run_fail(err,501,"AI publication review is not migrated");goto done;}
+            if(!transport&&trust==REVIEW_TRUST_NONE){status=run_fail(err,501,"AI publication review is not migrated");goto done;}
             missing=!*title&&!*summary&&sub_n==0;
             if(missing){
                 mode="input_missing";risk="input_missing";reason=strdup("缺少可供审核的标题、简介或字幕");
@@ -732,7 +760,10 @@ static int review_impl(vr_db_pool *db,const char *root,const char *task,const ch
                  * model calls without an open task/settings transaction. No
                  * advisory or task row lock may span provider IO/usage writes. */
                 vr_db_transaction_rollback(tx);tx=NULL;
-                int model_status=social_fixture?vr_review_model_run_fixture(db,task,
+                int model_status=trust!=REVIEW_TRUST_NONE?vr_review_model_run_trusted(db,task,
+                   (vr_review_text){title,strlen(title)},(vr_review_text){summary,strlen(summary)},
+                   (vr_review_text){sub,sub_n},(vr_review_text){rules,rules_n},authority,cancel,&model_report,err):
+                   social_fixture?vr_review_model_run_fixture(db,task,
                    (vr_review_text){title,strlen(title)},(vr_review_text){summary,strlen(summary)},
                    (vr_review_text){sub,sub_n},(vr_review_text){rules,rules_n},social_fixture,cancel,&model_report,err):
                    vr_review_model_run(db,task,
@@ -802,7 +833,7 @@ done:
 int vr_publish_review_run_with_transport(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
     const atomic_bool *cancel,vr_review_transport transport,void *transport_context,
     char **response,bool *plain_error,vr_error *err){
-    return review_impl(db,root,task,body,length,NULL,true,NULL,cancel,transport,transport_context,response,plain_error,err);
+    return review_impl(db,root,task,body,length,NULL,true,NULL,cancel,transport,transport_context,REVIEW_TRUST_NONE,NULL,response,plain_error,err);
 }
 static int ensure_decision(int status,char *response,vr_error *err){
     vr_json_document *doc=NULL;
@@ -826,7 +857,7 @@ int vr_publish_review_ensure_approved(vr_db_pool *db,const char *root,const char
 #endif
     if(!db||!root||!task||!snapshot)return run_fail(err,500,"internal server error");
     char *response=NULL;bool plain=false;
-    int status=review_impl(db,root,task,NULL,0,snapshot,false,NULL,cancel,transport,transport_context,&response,&plain,err);
+    int status=review_impl(db,root,task,NULL,0,snapshot,false,NULL,cancel,transport,transport_context,REVIEW_TRUST_NONE,NULL,&response,&plain,err);
     return ensure_decision(status,response,err);
 }
 int vr_publish_review_ensure_social_approved(vr_db_pool *db,const char *root,const char *task,const char *meta,
@@ -839,7 +870,35 @@ int vr_publish_review_ensure_social_approved(vr_db_pool *db,const char *root,con
        strcmp(root,fixture->storage_root)||!vr_review_fixture_validate(fixture,cancel,err))
         return run_fail(err,501,"generic social publication review fixture not qualified");
     char *response=NULL;bool plain=false;
-    int status=review_impl(db,root,task,NULL,0,meta,false,fixture,cancel,vr_review_fixture_transport,(void*)fixture,&response,&plain,err);
+    int status=review_impl(db,root,task,NULL,0,meta,false,fixture,cancel,vr_review_fixture_transport,(void*)fixture,REVIEW_TRUST_NONE,NULL,&response,&plain,err);
+    return ensure_decision(status,response,err);
+}
+
+int vr_publish_review_run_trusted(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
+    const vr_review_trusted_authority *authority,const atomic_bool *cancel,char **response,bool *plain_error,vr_error *err){
+    if(!response||*response||!plain_error)return run_fail(err,500,"internal server error");
+    *response=NULL;*plain_error=false;
+    if(!vr_review_trusted_binding_allowed(authority))return run_fail(err,501,"publication review trusted authority not qualified");
+    return review_impl(db,root,task,body,length,NULL,true,NULL,cancel,NULL,NULL,REVIEW_TRUST_FORCE,authority,response,plain_error,err);
+}
+int vr_publish_review_ensure_approved_trusted(vr_db_pool *db,const char *root,const char *task,
+    const char *snapshot,const vr_review_trusted_authority *authority,const atomic_bool *cancel,vr_error *err){
+#if !defined(VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE) || VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE != 1
+    return run_fail(err,501,"Bilibili admission review bridge is not enabled");
+#endif
+    if(!vr_review_trusted_binding_allowed(authority)||!snapshot)return run_fail(err,501,"publication review trusted authority not qualified");
+    char *response=NULL;bool plain=false;
+    int status=review_impl(db,root,task,NULL,0,snapshot,false,NULL,cancel,NULL,NULL,REVIEW_TRUST_DIRECT,authority,&response,&plain,err);
+    return ensure_decision(status,response,err);
+}
+int vr_publish_review_ensure_social_approved_trusted(vr_db_pool *db,const char *root,const char *task,
+    const char *meta,const vr_review_trusted_authority *authority,const atomic_bool *cancel,vr_error *err){
+#if !defined(VR_WITH_SOCIAL_REVIEW_TRUSTED_BINDING) || VR_WITH_SOCIAL_REVIEW_TRUSTED_BINDING != 1
+    return run_fail(err,501,"social publication review trusted binding not enabled");
+#endif
+    if(!vr_review_trusted_binding_allowed(authority)||!meta)return run_fail(err,501,"publication review trusted authority not qualified");
+    char *response=NULL;bool plain=false;
+    int status=review_impl(db,root,task,NULL,0,meta,false,NULL,cancel,NULL,NULL,REVIEW_TRUST_SOCIAL,authority,&response,&plain,err);
     return ensure_decision(status,response,err);
 }
 
