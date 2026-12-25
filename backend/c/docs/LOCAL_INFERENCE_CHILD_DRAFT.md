@@ -22,10 +22,10 @@ No env inheritance; fixed --serve, allowlisted derived OpenVINO/Silero library
 and lock/cache environment; offline flags, locale. Runtime PATH/HOME/device env
 variants, CUDA Python/metrics bridge and additional launch policy held.
 
-Linux _Fork, parent-death kill, no-new-privs, reset signal mask, blocking one-byte launch gate after inherited peer close, execveat exact
+Linux _Fork with catchable signals blocked, child resets dispositions and unblocks only immediately before exec, parent restore required. Parent-death kill, no-new-privs, blocking one-byte launch gate after inherited peer close, execveat exact
 pinned executable fd, fixed socketpair stdin/out, null stderr, close_range
-unrelated descriptors. Parent rejects SIGCHLD auto-reap disposition, requires sole-waiter proof, pidfd and revalidates pinned ELF plus authority before
-gate release; failure closes gate and retains exact child for sole waiter.
+unrelated descriptors. Parent requires default SIGCHLD/no auto-reap before fork/pidfd/reap, sole-waiter proof, pidfd and revalidates pinned ELF plus authority before
+gate release; failure closes gate and retains exact child for sole waiter. Parent mask restoration failure retains poisoned ownership even with no child or after exact reap; no false clean release.
 No process group/broad/numeric signals, no fabricated readiness; reply only
 from the fixed channel. Child owner must prove executable and runtime spawn no
 uncontained children and no escaped socket/FD copies; this is not descendant

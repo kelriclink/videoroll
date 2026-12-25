@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,7 @@
 struct vr_local_inference_child {
     pid_t pid;
     int pidfd, channel;
-    bool poisoned, released_gate, close_attempted;
+    bool poisoned, released_gate, close_attempted, mask_uncertain;
     const vr_local_child_proof *proof;
 };
 static int64_t now_ms(void){
@@ -69,6 +70,10 @@ static bool null_device(int fd){
 }
 static void close_once(int *fd){if(*fd>=0){int n=*fd;*fd=-1;(void)close(n);}}
 static int pinfd(int fd){return fcntl(fd,F_DUPFD_CLOEXEC,4);}
+static bool sole_disposition(void){
+    struct sigaction sa;
+    return !sigaction(SIGCHLD,NULL,&sa)&&sa.sa_handler==SIG_DFL&&!(sa.sa_flags&SA_NOCLDWAIT);
+}
 static int pidfd_for(pid_t p){
 #ifdef SYS_pidfd_open
     return (int)syscall(SYS_pidfd_open,p,0);
@@ -161,16 +166,21 @@ static bool make_env(const vr_local_child_proof *p,environment *e){
  * The native executable is an owned ELF descriptor, not a path re-open. */
 static void child_main(int executable_fd,int null_fd,int channel,pid_t parent,char *name,environment *env){
 #if defined(SYS_close_range) && defined(SYS_execveat)
-    sigset_t empty;
-    if(prctl(PR_SET_PDEATHSIG,SIGKILL)<0||getppid()!=parent||
-       prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)<0||sigemptyset(&empty)||sigprocmask(SIG_SETMASK,&empty,NULL))_exit(126);
+    sigset_t empty;struct sigaction reset={.sa_handler=SIG_DFL};
+    /* Parent blocked catchable signals before _Fork. No inherited handler
+     * may run during child descriptor preparation or launch gate. */
+    if(sigemptyset(&empty)||sigemptyset(&reset.sa_mask))_exit(126);
+    for(int sig=1;sig<NSIG;sig++)if(sig!=SIGKILL&&sig!=SIGSTOP&&
+        sigaction(sig,&reset,NULL)!=0&&errno!=EINVAL)_exit(126);
+    if(getppid()!=parent||prctl(PR_SET_PDEATHSIG,SIGKILL)<0||getppid()!=parent||
+       prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)<0)_exit(126);
     if(dup2(channel,STDIN_FILENO)<0||dup2(channel,STDOUT_FILENO)<0||dup2(null_fd,STDERR_FILENO)<0||
        dup3(executable_fd,3,O_CLOEXEC)<0||syscall(SYS_close_range,4U,UINT_MAX,0U)<0)_exit(126);
     /* Close inherited parent socket end before waiting, so parent closing
      * the gate really yields EOF even if no pidfd could be obtained. */
     unsigned char gate=0;ssize_t n;
     do{n=read(STDIN_FILENO,&gate,1);}while(n<0&&errno==EINTR);
-    if(n!=1||gate!='G'||getppid()!=parent)_exit(126);
+    if(n!=1||gate!='G'||getppid()!=parent||sigprocmask(SIG_SETMASK,&empty,NULL)!=0)_exit(126);
     char *argv[]={name,"--serve",NULL};
     (void)syscall(SYS_execveat,3,"",argv,env->values,AT_EMPTY_PATH);
 #else
@@ -182,8 +192,7 @@ vr_local_child_outcome vr_local_child_start(const vr_local_child_proof *p,int64_
     const atomic_bool *cancel,vr_local_inference_child **out){
     if(!out||*out||!p||!p->verify||!active(deadline,cancel)||
        !p->verify(p->context,VR_LOCAL_CHILD_LAUNCH,NULL,0))return VR_LOCAL_CHILD_HELD;
-    struct sigaction sa;
-    if(sigaction(SIGCHLD,NULL,&sa)||sa.sa_handler==SIG_IGN||(sa.sa_flags&SA_NOCLDWAIT))return VR_LOCAL_CHILD_HELD;
+    if(!sole_disposition())return VR_LOCAL_CHILD_HELD;
     environment env={0};
     if(!make_env(p,&env)||!executable(p->executable_fd,&p->executable_identity)||!null_device(p->null_fd))return VR_LOCAL_CHILD_HELD;
     vr_local_inference_child *h=calloc(1,sizeof(*h));if(!h)return VR_LOCAL_CHILD_HELD;
@@ -192,14 +201,23 @@ vr_local_child_outcome vr_local_child_start(const vr_local_child_proof *p,int64_
     if(ex<0||null<0||!executable(ex,&p->executable_identity)||!null_device(null)||
        socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,sv)<0||(child=pinfd(sv[1]))<0||
        !active(deadline,cancel)||!p->verify(p->context,VR_LOCAL_CHILD_LAUNCH,NULL,0))goto no_child;
+    sigset_t all,prior;
+    if(!sole_disposition()||sigfillset(&all)||pthread_sigmask(SIG_SETMASK,&all,&prior)!=0)goto no_child;
     pid_t parent=getpid(),pid=_Fork();
     if(pid==0)child_main(ex,null,child,parent,(char*)p->executable_name,&env);
-    if(pid<0)goto no_child;
+    bool restored=pthread_sigmask(SIG_SETMASK,&prior,NULL)==0;
+    if(pid<0){
+        if(restored)goto no_child;
+        h->mask_uncertain=h->poisoned=true;*out=h;
+        close_once(&child);close_once(&sv[0]);close_once(&sv[1]);close_once(&ex);close_once(&null);
+        return VR_LOCAL_CHILD_UNCERTAIN;
+    }
     h->pid=pid;h->channel=sv[0];sv[0]=-1;
     close_once(&child);close_once(&sv[1]);close_once(&null);
-    *out=h;h->pidfd=pidfd_for(pid);
+    *out=h;h->mask_uncertain=!restored;
+    if(sole_disposition())h->pidfd=pidfd_for(pid);
     unsigned char go='G';
-    if(h->pidfd<0||!active(deadline,cancel)||!executable(ex,&p->executable_identity)||
+    if(!restored||h->pidfd<0||!active(deadline,cancel)||!executable(ex,&p->executable_identity)||
        !p->verify(p->context,VR_LOCAL_CHILD_LAUNCH,NULL,0)||
        !transfer(h->channel,&go,1,true,deadline,cancel)){
         close_once(&ex);close_once(&h->channel);h->poisoned=true;
@@ -236,21 +254,25 @@ vr_local_child_outcome vr_local_child_close(vr_local_inference_child **owned){
     vr_local_inference_child *h=*owned;if(h->close_attempted)return VR_LOCAL_CHILD_UNCERTAIN;
     h->close_attempted=true;close_once(&h->channel);
     h->poisoned=true;
+    if(h->pid<=0||!sole_disposition())return VR_LOCAL_CHILD_UNCERTAIN;
     /* No numeric PID signal. Keep unreaped leader as sole waiter even if
      * pidfd allocation failed. EOF gate prevents launch in that case. */
     int status=0;pid_t rc;
     do{rc=waitpid(h->pid,&status,WNOHANG);}while(rc<0&&errno==EINTR);
     if(rc==0){
-        if(h->pidfd>=0&&!signal_own(h->pidfd))return VR_LOCAL_CHILD_UNCERTAIN;
+        if(!sole_disposition()||(h->pidfd>=0&&!signal_own(h->pidfd)))return VR_LOCAL_CHILD_UNCERTAIN;
         int64_t start=now_ms();if(start<0)return VR_LOCAL_CHILD_UNCERTAIN;
         while(now_ms()>=0&&now_ms()-start<2000){
+            if(!sole_disposition())return VR_LOCAL_CHILD_UNCERTAIN;
             do{rc=waitpid(h->pid,&status,WNOHANG);}while(rc<0&&errno==EINTR);
             if(rc!=0)break;
             struct timespec pause={0,20000000L};(void)nanosleep(&pause,NULL);
         }
     }
     if(rc!=h->pid)return VR_LOCAL_CHILD_UNCERTAIN;
-    close_once(&h->pidfd);free(h);*owned=NULL;return VR_LOCAL_CHILD_OK;
+    h->pid=0;close_once(&h->pidfd);
+    if(h->mask_uncertain)return VR_LOCAL_CHILD_UNCERTAIN;
+    free(h);*owned=NULL;return VR_LOCAL_CHILD_OK;
 }
 #else
 vr_local_child_outcome vr_local_child_start(const vr_local_child_proof *p,int64_t d,const atomic_bool *c,vr_local_inference_child **o){
