@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native dubbing control, ordinary DB-only pause/cancel; risky cancel partial."""
+"""Legacy fixture helpers for native dubbing control; use the modern B80 executable."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -99,81 +99,9 @@ def check_transition(before,after,action,*,owner="rust",job_state="awaiting",tas
     assert after==want,(action,after,want)
 
 def main():
-    db=f.initialize()
-    with tempfile.TemporaryDirectory(prefix="vr-dub-control-") as tmp:
-        root=Path(tmp);a=root/"r";b=root/"c";a.mkdir();b.mkdir()
-        rust=f.start(f.RUST,a,db);c=None
-        try:
-            c=f.start(f.C,b,db);rp,cp=rust[2],c[2]
-            for action in ("pause","cancel"):
-                for opts in ({},{"job_state":"pending"},{"job_state":"running","mirror":"queued"},
-                             {"task_state":"published"},{"owner":"python"},{"remote":False}):
-                    states=[]
-                    for port in (rp,cp):
-                        x=fixture(**opts);before=snapshot(x)
-                        result=call(port,x[0],x[2],action)
-                        assert result==(200,{"job_id":x[2],"status":"paused" if action=="pause" else "canceled"}),(action,opts,result)
-                        after=snapshot(x);states.append(after)
-                        check_transition(before,after,action,**{k:v for k,v in opts.items() if k!="remote"})
-                        assert call(port,x[0],x[2],action)==(409,{"detail":"conflict: YouDub stage is not currently controllable"})
-                        assert snapshot(x)==after
-                    assert states[0]==states[1]
-            print("PASS exact workflow-only pause/cancel, native lease/fence/mirror/task/event, repeat refusal",flush=True)
-            for opts,expected in (
-                ({"workflow_state":"paused"},(409,{"detail":"conflict: YouDub stage is not currently controllable"})),
-                ({"workflow_state":"failed"},(409,{"detail":"conflict: YouDub stage is not currently controllable"})),
-                ({"workflow_stage":"render"},(409,{"detail":"conflict: YouDub stage is not currently controllable"})),
-                ({"job_state":"failed"},(409,{"detail":"conflict: YouDub stage is not currently controllable"})),
-                ({"stage":"download","remote":False},(404,{"detail":"resource not found: V2 dubbing job missing"})),
-                ({"batch":True},(409,{"detail":"conflict: native batch publication already admitted; verify individual target receipts"}))):
-                for port in (rp,cp):
-                    x=fixture(**opts);before=snapshot(x)
-                    for action in ("pause","cancel"):assert call(port,x[0],x[2],action)==expected,(opts,port,action)
-                    assert snapshot(x)==before
-            # Pause with risky sibling external publish still preserves that
-            # receipt exactly; only cancel's special mark_uncertain is absent.
-            for port in (rp,cp):
-                x=fixture(risky=True);before=snapshot(x)
-                assert call(port,x[0],x[2],"pause")[0]==200
-                check_transition(before,snapshot(x),"pause")
-            x=fixture(risky=True);before=snapshot(x)
-            assert call(cp,x[0],x[2],"cancel")==(
-                409,{"detail":"conflict: external publication outcome requires reconciliation before dubbing cancellation"})
-            assert snapshot(x)==before
-            assert sql("SELECT count(*) FROM publish_jobs")=="0"
-            x=fixture();before=snapshot(x)
-            for port in (rp,cp):
-                assert call(port,x[0],x[2],auth=False)==(401,{"detail":"not authorized"})
-                assert call(port,x[0],str(uuid4()))==(404,{"detail":"resource not found: V2 dubbing job missing"})
-                assert call(port,x[0],x[2],"bad")==(400,{"detail":"invalid input: YouDub control action must be pause or cancel"})
-            for query in ("","?action=pause&action=cancel"):
-                assert call(rp,x[0],x[2],raw_query=query)==call(cp,x[0],x[2],raw_query=query)
-            for t,j in (("bad-id",x[2]),(x[0],"bad-id")):
-                rr,cc=call(rp,t,j),call(cp,t,j);assert rr==cc and rr[0]==400,(rr,cc)
-            assert snapshot(x)==before
-            print("PASS original refusal precedence and native-batch fence, C-only risky cancellation rollback, auth/query/path",flush=True)
-            # Original two concurrent cancels serialize on Task. Exactly
-            # one transition succeeds; the loser rechecks state or preflight.
-            x=fixture()
-            with ThreadPoolExecutor(max_workers=4) as pool:results=list(pool.map(lambda p:call(p,x[0],x[2],"cancel"),[rp,cp,rp,cp]))
-            assert sorted(z[0] for z in results)==[200,409,409,409],results
-            assert snapshot(x)["events"]==[["workflow.canceled",{},True]]
-            for port in (rp,cp):
-                x=fixture();before=snapshot(x)
-                sql(f"""CREATE FUNCTION fail_dub_control() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN IF NEW.kind='workflow.canceled' AND NEW.workflow_id='{x[1]}'
-                    THEN RAISE EXCEPTION 'fixture failure'; END IF; RETURN NEW; END $$;
-                    CREATE TRIGGER fail_dub_control BEFORE INSERT ON workflow_events FOR EACH ROW EXECUTE FUNCTION fail_dub_control()""")
-                assert call(port,x[0],x[2],"cancel")[0]==500
-                assert snapshot(x)==before
-                sql("DROP TRIGGER fail_dub_control ON workflow_events; DROP FUNCTION fail_dub_control()")
-            assert sql("SELECT count(*) FROM workflow_events WHERE kind='job.claimed'")=="0"
-            assert sql("SELECT count(*) FROM assets")=="0"
-            print("PASS mixed Rust/C concurrent cancellation once and trigger atomic rollback; no model/Worker/media/publish",flush=True)
-        finally:
-            if c:f.stop(c)
-            f.stop(rust)
-if __name__=="__main__":
-    try:main()
-    finally:
-        if f.created:subprocess.run(["docker","rm","-f","-v",f.CONTAINER],check=True,stdout=subprocess.DEVNULL)
+    raise SystemExit(
+        "Legacy executable retired: run dubbing_control_uncertain_differential.py "
+        "with its isolated PostgreSQL fixture, explicit binary hashes and network namespace."
+    )
+
+if __name__=="__main__":main()

@@ -124,7 +124,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "GET", "/tasks/{task_id}/assets/{asset_id}/stream", "stream_task_asset", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/dubbing_jobs", "dubbing_history", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/confirm", "retired_legacy_workflow", NULL, "implemented", "inventory_only", false},
-    {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/control", "control", NULL, "partial", "inventory_only", false},
+    {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/control", "control", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/rerun", "retired_legacy_workflow", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/tasks/{task_id}/dubbing_jobs/{job_id}/retry", "retry", "RemoteJobResponse", "partial", "inventory_only", false},
     {"orchestrator_api", "GET", "/tasks/{task_id}/playout-assets", "list_task_playout_assets", "list[PlayoutAssetLinkRead]", "implemented", "inventory_only", false},

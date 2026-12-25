@@ -145,6 +145,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/task_playout.c
         src/services/task_upload.c
         src/services/task_control.c
+        src/services/publish_cancel_reconcile.c
         src/services/task_create.c
     src/services/task_resume_recent.c
         src/services/task_youtube_download.c

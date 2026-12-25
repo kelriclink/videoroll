@@ -4,6 +4,7 @@
 
 #include "videoroll/crypto.h"
 #include "videoroll/task_publish_reconcile.h"
+#include "videoroll/publish_cancel_reconcile.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -639,12 +640,15 @@ int vr_dubbing_job_control(vr_db_pool *database,const char *task_id,
     if (!database || !task_id || !job_id || !action || !error) return 500;
     vr_error_clear(error);
     if (!vr_db_query_params(database,
-        "SELECT id FROM tasks t WHERE id=$1::uuid"
+        "SELECT CASE WHEN created_at IS NULL OR updated_at IS NULL OR NOT isfinite(created_at) OR NOT isfinite(updated_at)"
+        " OR extract(year FROM created_at AT TIME ZONE 'UTC')>262142 OR extract(year FROM updated_at AT TIME ZONE 'UTC')>262142"
+        " THEN false ELSE true END FROM tasks t WHERE id=$1::uuid"
         " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
         1,(const char *const[]){task_id},&row,error)) goto done;
     if (!vr_db_result_rows(row)) {
         status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
     }
+    if (!read_boolean(row,&blocked) || !blocked) goto done;
     vr_db_result_free(row);row=NULL;
     pause=!strcmp(action,"pause");
     if (!pause && strcmp(action,"cancel")) {
@@ -697,12 +701,28 @@ int vr_dubbing_job_control(vr_db_pool *database,const char *task_id,
     vr_db_result_free(row);row=NULL;
     if (!pause) {
         if (!vr_db_transaction_query(tx,
-            "SELECT id FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='publish'"
+            "SELECT id::text FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='publish'"
             " AND state IN ('running','awaiting') FOR UPDATE",
             1,(const char *const[]){flow},&row,error)) goto done;
         if (vr_db_result_rows(row)) {
-            status=409;vr_error_set(error,VR_ERROR_CONFLICT,
-                "external publication outcome requires reconciliation before dubbing cancellation");goto done;
+            char risky[37];
+            if (!value_copy(row,0U,0U,risky,sizeof(risky))) goto done;
+            vr_db_result_free(row);row=NULL;
+            if (!command(tx,"UPDATE vr2_jobs SET state='unknown',lease_token=NULL,lease_until=NULL,"
+                " last_error='canceled during external publish: verify platform result',updated_at=now() WHERE id=$1::uuid",
+                1,(const char *const[]){risky},error)) goto done;
+            if (!vr_publish_cancel_mark_uncertain(tx,flow,error)) {
+                if (error->code==VR_ERROR_CONFLICT) status=409;
+                goto done;
+            }
+            if (!command(tx,"UPDATE vr2_workflows SET state='unknown',last_error='external publish outcome uncertain',updated_at=now() WHERE id=$1::uuid",
+                1,(const char *const[]){flow},error) ||
+                !command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+                " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'workflow.cancel_publish_unknown','{}'::jsonb)",
+                2,(const char *const[]){flow,risky},error)) goto done;
+            /* Original uncertain publication returns the same canceled DTO,
+             * but it deliberately skips ordinary remote/subtitle/task cancel. */
+            goto commit_control;
         }
         vr_db_result_free(row);row=NULL;
     }
@@ -728,8 +748,21 @@ int vr_dubbing_job_control(vr_db_pool *database,const char *task_id,
     if (!command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " VALUES(gen_random_uuid(),$1::uuid,NULL,$2,'{}'::jsonb)",
         2,(const char *const[]){flow,pause?"workflow.paused":"workflow.canceled"},error)) goto done;
+commit_control:
     if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
-    tx=NULL;status=200;
+    tx=NULL;
+    /* Scheduler::pause/cancel commit first, then read actual WorkflowInfo.
+     * Keep safe 500 on corrupt timestamps instead of reproducing a panic. */
+    if (!vr_db_query_params(database,
+        "SELECT CASE WHEN created_at IS NULL OR updated_at IS NULL OR NOT isfinite(created_at) OR NOT isfinite(updated_at)"
+        " OR extract(year FROM created_at AT TIME ZONE 'UTC')>262142 OR extract(year FROM updated_at AT TIME ZONE 'UTC')>262142"
+        " THEN false ELSE true END FROM vr2_workflows WHERE id=$1::uuid",
+        1,(const char *const[]){flow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"workflow %s",flow);goto done;
+    }
+    if (!read_boolean(row,&blocked) || !blocked) goto done;
+    status=200;
 done:
     vr_db_result_free(row);
     if (tx) vr_db_transaction_rollback(tx);
