@@ -6,6 +6,7 @@
 #include "videoroll/storage.h"
 #include <yyjson.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -269,11 +270,79 @@ static bool bili_receipt(vr_db_transaction *tx,const char *id,char **body,vr_err
     vr_db_result_free(r);return ok;
 }
 
-int vr_bili_publish_prepared_tx(vr_db_transaction *tx,const vr_bili_prepared_publish *x,const char *batch_id,
-    bool task_action,const char *parent,const atomic_bool *cancel,char **response,vr_error *e){
+/* A verified parent never escapes its owning transaction. Public
+ * caller-owned Bilibili tx still rejects every parent UUID. */
+typedef struct {
+    char task[37],flow[37],job[37],lease[37],generation[16];
+    vr_db_transaction *owner_tx;
+    bool verified;
+} locked_auto_parent;
+static int lock_auto_parent(vr_db_transaction *tx,const char *task,
+    const vr_publish_auto_parent *in,locked_auto_parent *out,vr_error *e){
+    memset(out,0,sizeof(*out));
+    if(!in||!uuid(in->task_id)||strcmp(in->task_id,task)||!in->stage||strcmp(in->stage,"publish")||
+       !uuid(in->workflow_id)||!uuid(in->job_id)||!uuid(in->lease_token))
+        return fail(e,409,"conflict: invalid automatic publication parent");
+    memcpy(out->task,in->task_id,37);memcpy(out->flow,in->workflow_id,37);
+    memcpy(out->job,in->job_id,37);memcpy(out->lease,in->lease_token,37);
+    int len=snprintf(out->generation,sizeof(out->generation),"%" PRId32,in->generation);
+    if(len<1||(size_t)len>=sizeof(out->generation))return fail(e,501,"automatic publication parent generation is not qualified");
+    vr_db_result *r=NULL;bool flow=false,job=false;int status=500;
+    const char *flow_params[]={out->flow,out->task,out->generation};
+    /* Task -> workflow -> job. Check the job even if flow is not running,
+     * as the original Rust transaction does. */
+    if(!q(tx,"SELECT state FROM vr2_workflows WHERE id=$1::uuid AND task_id=$2::uuid AND generation=$3::integer AND current_stage='publish' FOR UPDATE",3,flow_params,&r,e))goto done;
+    flow=vr_db_result_rows(r)==1&&col(r,0,0,"running");
+    vr_db_result_free(r);r=NULL;
+    const char *job_params[]={out->job,out->flow,out->task,out->lease,out->generation};
+    if(!q(tx,"SELECT id::text FROM vr2_jobs WHERE id=$1::uuid AND workflow_id=$2::uuid AND task_id=$3::uuid"
+        " AND stage='publish' AND state='running' AND lease_token=$4::uuid AND lease_until>now()"
+        " AND generation=$5::integer AND isfinite(lease_until) AND lease_until>clock_timestamp() FOR UPDATE",5,job_params,&r,e))goto done;
+    job=vr_db_result_rows(r)==1&&col(r,0,0,out->job);
+    if(!flow||!job){status=fail(e,409,"conflict: automatic publish stage lease lost");goto done;}
+    out->owner_tx=tx;out->verified=true;status=200;
+done:
+    vr_db_result_free(r);return status;
+}
+/* Rust compares lease with transaction now(). Additional wall-clock /
+ * finite / job generation proof holds slow or corrupt leases safely. */
+static int current_auto_parent(vr_db_transaction *tx,const locked_auto_parent *p,vr_error *e){
+    if(!p||!p->verified||p->owner_tx!=tx)return fail(e,501,"automatic publication parent proof is not qualified");
+    bool current=false;const char *params[]={p->job,p->flow,p->task,p->lease,p->generation};
+    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+       " WHERE j.id=$1::uuid AND j.workflow_id=$2::uuid AND j.task_id=$3::uuid AND j.lease_token=$4::uuid"
+       " AND j.generation=$5::integer AND w.generation=$5::integer AND w.task_id=$3::uuid"
+       " AND j.stage='publish' AND w.current_stage='publish' AND j.state='running' AND w.state='running'"
+       " AND isfinite(j.lease_until) AND j.lease_until>now() AND j.lease_until>clock_timestamp())",5,params,&current,e))return 500;
+    return current?200:fail(e,409,"conflict: automatic publish stage lease lost");
+}
+static int awaiting_auto_parent(vr_db_transaction *tx,const locked_auto_parent *p,const char *batch,vr_error *e){
+    int status=current_auto_parent(tx,p,e);if(status!=200)return status;
+    char ticket[64],event_id[37];int n=snprintf(ticket,sizeof(ticket),"native-batch:%s",batch);
+    if(n<1||(size_t)n>=sizeof(ticket)||!uuid4(event_id))return 500;
+    const char *params[]={p->job,ticket,p->flow,p->task,p->lease,p->generation};
+    vr_db_result *r=NULL;unsigned long affected=0;
+    bool ok=q(tx,"UPDATE vr2_jobs SET state='awaiting',external_ticket=$2::text,lease_token=NULL,lease_until=NULL,updated_at=now()"
+       " WHERE id=$1::uuid AND workflow_id=$3::uuid AND task_id=$4::uuid AND lease_token=$5::uuid"
+       " AND generation=$6::integer AND stage='publish' AND state='running'"
+       " AND isfinite(lease_until) AND lease_until>now() AND lease_until>clock_timestamp()",6,params,&r,e)
+       &&vr_db_result_affected_rows(r,&affected);
+    vr_db_result_free(r);if(!ok)return 500;
+    if(affected!=1)return fail(e,409,"conflict: automatic publish stage lease lost");
+    if(!cmd(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+       " VALUES($1::uuid,$2::uuid,$3::uuid,'job.awaiting',jsonb_build_object('ticket',$4::text))",
+       4,(const char *const[]){event_id,p->flow,p->job,ticket},true,e))return 500;
+    return 200;
+}
+static int bili_publish_prepared_tx_core(vr_db_transaction *tx,const vr_bili_prepared_publish *x,const char *batch_id,
+    bool task_action,const locked_auto_parent *parent,const atomic_bool *cancel,char **response,vr_error *e){
     if(!response||!tx)return fail(e,500,"internal server error");
     *response=NULL;
-    if(!bili_valid(x)||(batch_id&&!uuid(batch_id))||parent||(task_action&&batch_id))
+#if !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
+    if(parent)return fail(e,501,"automatic publication admission is not enabled");
+#endif
+    if(!bili_valid(x)||(batch_id&&!uuid(batch_id))||(task_action&&batch_id)||
+       (parent&&(!parent->verified||parent->owner_tx!=tx||!batch_id||task_action||strcmp(parent->task,x->task_id))))
         return fail(e,501,"Bilibili prepared admission proof is not qualified");
     if(!active(cancel,e))return 503;
     vr_db_result *r=NULL;int status=500;bool yes=false,active_batch=true;
@@ -322,16 +391,30 @@ int vr_bili_publish_prepared_tx(vr_db_transaction *tx,const vr_bili_prepared_pub
     if(!strcmp(task_state,"CANCELED")||(!bound&&(!strcmp(task_state,"PUBLISHED")||!strcmp(task_state,"PUBLISHING")))){
         status=fail(e,409,"conflict: terminal or already publishing task cannot publish again");goto done;
     }
-    const char *ap[]={task,account};
-    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
-        " WHERE j.task_id=$1::uuid AND j.stage='publish'"
-        " AND j.state IN ('pending','running','awaiting','unknown','succeeded')"
-        " AND (w.configuration->'bilibili_direct_v1' IS NULL OR w.configuration->'bilibili_direct_v1'->>'account_id' IS NOT DISTINCT FROM $2::text))",2,ap,&yes,e))goto done;
-    if(yes){status=fail(e,409,"conflict: another Rust publisher already owns or completed this task");goto done;}
-    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_workflows WHERE task_id=$1::uuid"
-        " AND state IN ('running','paused','unknown') AND (configuration->'bilibili_direct_v1' IS NULL OR"
-        " configuration->'bilibili_direct_v1'->>'account_id' IS NOT DISTINCT FROM $2::text))",2,ap,&yes,e))goto done;
-    if(yes){status=fail(e,409,"conflict: another workflow owns this task");goto done;}
+    if(parent){
+        status=current_auto_parent(tx,parent,e);if(status!=200)goto done;status=500;
+        const char *ap[]={task,account,parent->flow};
+        if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+            " WHERE j.task_id=$1::uuid AND w.id<>$3::uuid AND j.stage='publish'"
+            " AND j.state IN ('pending','running','awaiting','unknown','succeeded')"
+            " AND (w.configuration->'bilibili_direct_v1' IS NULL OR w.configuration->'bilibili_direct_v1'->>'account_id' IS NOT DISTINCT FROM $2::text))",3,ap,&yes,e))goto done;
+        if(yes){status=fail(e,409,"conflict: another Rust publisher already owns or completed this task");goto done;}
+        if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_workflows WHERE task_id=$1::uuid AND id<>$3::uuid"
+            " AND state IN ('running','paused','unknown') AND (configuration->'bilibili_direct_v1' IS NULL OR"
+            " configuration->'bilibili_direct_v1'->>'account_id' IS NOT DISTINCT FROM $2::text))",3,ap,&yes,e))goto done;
+        if(yes){status=fail(e,409,"conflict: another workflow owns this task");goto done;}
+    }else{
+        const char *ap[]={task,account};
+        if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+            " WHERE j.task_id=$1::uuid AND j.stage='publish'"
+            " AND j.state IN ('pending','running','awaiting','unknown','succeeded')"
+            " AND (w.configuration->'bilibili_direct_v1' IS NULL OR w.configuration->'bilibili_direct_v1'->>'account_id' IS NOT DISTINCT FROM $2::text))",2,ap,&yes,e))goto done;
+        if(yes){status=fail(e,409,"conflict: another Rust publisher already owns or completed this task");goto done;}
+        if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_workflows WHERE task_id=$1::uuid"
+            " AND state IN ('running','paused','unknown') AND (configuration->'bilibili_direct_v1' IS NULL OR"
+            " configuration->'bilibili_direct_v1'->>'account_id' IS NOT DISTINCT FROM $2::text))",2,ap,&yes,e))goto done;
+        if(yes){status=fail(e,409,"conflict: another workflow owns this task");goto done;}
+    }
     for(size_t i=0;i<x->part_count;i++){
         const char *kind=i?"video_dubbed":"video_final";
         status=owned(tx,task,kind,x->parts[i].key,false,i?"conflict: Bilibili video_dubbed asset does not belong to the task":
@@ -408,6 +491,13 @@ done:
     vr_db_result_free(r);
     if(status!=200){free(*response);*response=NULL;if(status==500)fail(e,500,"internal server error");}
     return status;
+}
+int vr_bili_publish_prepared_tx(vr_db_transaction *tx,const vr_bili_prepared_publish *x,const char *batch_id,
+    bool task_action,const char *parent,const atomic_bool *cancel,char **response,vr_error *e){
+    if(!response||!tx)return fail(e,500,"internal server error");
+    *response=NULL;
+    if(parent)return fail(e,501,"Bilibili prepared admission proof is not qualified");
+    return bili_publish_prepared_tx_core(tx,x,batch_id,task_action,NULL,cancel,response,e);
 }
 static bool add_platform(char **body,const char *platform_name){
     yyjson_doc *d=document(*body,JSON_MAX);yyjson_mut_doc *m=NULL;char *out=NULL;
@@ -547,7 +637,7 @@ static int mixed_social(vr_db_transaction *tx,const vr_mixed_prepared_publish *x
     status=social_enqueue(tx,job,operation,e);
 done:vr_db_result_free(r);free(name);return status;
 }
-static bool mixed_valid(const vr_mixed_prepared_publish *x){
+static bool mixed_valid(const vr_mixed_prepared_publish *x,bool automatic){
     if(!x||!uuid(x->task_id)||!x->storage_root||!*x->storage_root||!key_valid(x->video_key)||
        (x->cover_key&&!key_valid(x->cover_key))||!fp(x->fingerprint)||!x->target_count||x->target_count>4U)return false;
     bool bili=false;
@@ -561,7 +651,7 @@ static bool mixed_valid(const vr_mixed_prepared_publish *x){
                strcmp(b->video_key,x->video_key)||!equal_optional(b->cover_key,x->cover_key)||!equal_optional(b->account_id,t->account_id))return false;
         }else if(t->bilibili||!t->account_id||!object(t->metadata_json,META_MAX,true)||!object(t->options_json,OPTIONS_MAX,false))return false;
     }
-    return bili?x->target_count>=2U:x->target_count<=3U;
+    return bili?(automatic||x->target_count>=2U):x->target_count<=3U;
 }
 static bool mixed_lists(const vr_mixed_prepared_publish *x,char **expected,char **platforms){
     *expected=NULL;*platforms=NULL;yyjson_mut_doc *d=yyjson_mut_doc_new(NULL),*p=yyjson_mut_doc_new(NULL);
@@ -582,37 +672,60 @@ done:
     yyjson_mut_doc_free(d);yyjson_mut_doc_free(p);
     if(!ok){free(*expected);free(*platforms);*expected=NULL;*platforms=NULL;}return ok;
 }
-int vr_mixed_publish_prepared(vr_db_pool *db,const vr_mixed_prepared_publish *x,const atomic_bool *cancel,char **response,vr_error *e){
+static int mixed_publish_prepared_core(vr_db_pool *db,const vr_mixed_prepared_publish *x,
+    const vr_publish_auto_parent *parent,const atomic_bool *cancel,char **response,vr_error *e){
     if(!response||!db)return fail(e,500,"internal server error");*response=NULL;
     if(!mixed_enabled())return fail(e,409,"conflict: native mixed publication requires native-only outbox and explicit native SAU/mixed opt-in");
-    if(!mixed_valid(x))return fail(e,501,"mixed publication prepared proof is not qualified");
+#if !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
+    if(parent)return fail(e,501,"automatic publication admission is not enabled");
+#endif
+    if(!mixed_valid(x,parent!=NULL))return fail(e,501,"mixed publication prepared proof is not qualified");
     if(!active(cancel,e))return 503;
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;int status=500;bool ready=false,yes=false,missing=false;
     char batch[37],*expected=NULL,*platforms=NULL,*bili_response=NULL;const char *task=x->task_id,*t[]={task};
+    locked_auto_parent locked={0};
     if(!vr_db_transaction_begin(db,&tx,e)||!cmd(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,false,e))goto done;
     if(!q(tx,"SELECT status::text FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' AND source_license::text<>'unknown' FOR UPDATE",1,t,&r,e))goto done;
     if(vr_db_result_rows(r))ready=col(r,0,0,"rendered")||col(r,0,0,"approved")||col(r,0,0,"ready_for_review")||col(r,0,0,"subtitle_ready");
     vr_db_result_free(r);r=NULL;
-    /* Same locked mixed replay before new writes. Existing HTTP guard
-     * remains the fast replay before account/media/review preparation. */
-    status=vr_publish_mixed_receipt_tx(tx,task,x->fingerprint,cancel,response,&missing,e);
-    if(status==200){status=500;goto commit;}
-    if(!missing)goto done;status=500;vr_error_clear(e);
+    if(!parent){
+        /* Manual same locked mixed replay before new writes. Automatic
+         * current claimed WorkItem never enters the manual replay shortcut. */
+        status=vr_publish_mixed_receipt_tx(tx,task,x->fingerprint,cancel,response,&missing,e);
+        if(status==200){status=500;goto commit;}
+        if(!missing)goto done;status=500;vr_error_clear(e);
+    }else{
+        status=lock_auto_parent(tx,task,parent,&locked,e);
+        if(status!=200)goto done;status=500;
+    }
     if(!ready){status=fail(e,409,"conflict: mixed admission requires a licensed, ready Rust task");goto done;}
-    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid)"
+    if(parent){
+        status=current_auto_parent(tx,&locked,e);if(status!=200)goto done;status=500;
+        const char *occupied[]={task,locked.flow,locked.job};
+        if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid)"
+            " OR EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1::uuid)"
+            " OR EXISTS(SELECT 1 FROM vr2_social_publish_intents WHERE task_id=$1::uuid)"
+            " OR EXISTS(SELECT 1 FROM vr2_workflows WHERE task_id=$1::uuid AND id<>$2::uuid AND state IN ('running','paused','unknown'))"
+            " OR EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1::uuid AND id<>$3::uuid AND stage='publish' AND state IN ('pending','running','awaiting','unknown','succeeded'))",3,occupied,&yes,e))goto done;
+    }else if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid)"
         " OR EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1::uuid)"
         " OR EXISTS(SELECT 1 FROM vr2_social_publish_intents WHERE task_id=$1::uuid)"
         " OR EXISTS(SELECT 1 FROM vr2_workflows WHERE task_id=$1::uuid AND state IN ('running','paused','unknown'))"
         " OR EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1::uuid AND stage='publish' AND state IN ('pending','running','awaiting','unknown','succeeded'))",1,t,&yes,e))goto done;
     if(yes){status=fail(e,409,"conflict: existing publication or active workflow requires reconciliation before mixed admission");goto done;}
     if(!uuid4(batch)||!mixed_lists(x,&expected,&platforms))goto done;
-    if(!cmd(tx,"INSERT INTO publish_batches(id,task_id,state,expected_targets,request_json,outcomes_json,cleanup_delivery_version)"
+    if(parent){
+        if(!cmd(tx,"INSERT INTO publish_batches(id,task_id,state,expected_targets,request_json,outcomes_json,cleanup_delivery_version)"
+            " VALUES($1::uuid,$2::uuid,'active',$3::jsonb,jsonb_build_object('runtime','rust-mixed-v1','fingerprint',$4::text,'platforms',$5::jsonb,"
+            " 'auto_parent',jsonb_build_object('workflow_id',$6::uuid,'job_id',$7::uuid,'generation',$8::integer)),'{}'::jsonb,2)",
+            8,(const char *const[]){batch,task,expected,x->fingerprint,platforms,locked.flow,locked.job,locked.generation},true,e))goto done;
+    }else if(!cmd(tx,"INSERT INTO publish_batches(id,task_id,state,expected_targets,request_json,outcomes_json,cleanup_delivery_version)"
         " VALUES($1::uuid,$2::uuid,'active',$3::jsonb,jsonb_build_object('runtime','rust-mixed-v1','fingerprint',$4::text,'platforms',$5::jsonb,'auto_parent',NULL),'{}'::jsonb,2)",
         5,(const char *const[]){batch,task,expected,x->fingerprint,platforms},true,e))goto done;
     /* Bilibili is inserted first within the SAME transaction. No commit
      * or worker handoff until all native targets and receipt are durable. */
     for(size_t i=0;i<x->target_count;i++)if(x->targets[i].bilibili){
-        status=vr_bili_publish_prepared_tx(tx,x->targets[i].bilibili,batch,false,NULL,cancel,&bili_response,e);
+        status=bili_publish_prepared_tx_core(tx,x->targets[i].bilibili,batch,false,parent?&locked:NULL,cancel,&bili_response,e);
         if(status!=200)goto done;status=500;free(bili_response);bili_response=NULL;
     }
     const char *keys[]={x->video_key,x->cover_key},*kinds[]={"video_final","cover_image"};
@@ -628,6 +741,10 @@ int vr_mixed_publish_prepared(vr_db_pool *db,const vr_mixed_prepared_publish *x,
     }
     if(!cmd(tx,"UPDATE tasks SET active_publish_batch_id=$2::uuid,status='publishing',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid",
         2,(const char *const[]){task,batch},true,e))goto done;
+    if(parent){
+        if(!active(cancel,e)){status=503;goto done;}
+        status=awaiting_auto_parent(tx,&locked,batch,e);if(status!=200)goto done;status=500;
+    }
     status=vr_publish_mixed_receipt_tx(tx,task,x->fingerprint,cancel,response,&missing,e);
     if(missing){status=fail(e,409,"conflict: mixed admission missing batch");goto done;}
     if(status!=200)goto done;status=500;
@@ -636,8 +753,22 @@ commit:
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}tx=NULL;status=200;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);free(expected);free(platforms);free(bili_response);
+    vr_crypto_clear(&locked,sizeof(locked));
     if(status!=200){free(*response);*response=NULL;if(status==500)fail(e,500,"internal server error");}
     return status;
+}
+
+int vr_mixed_publish_prepared(vr_db_pool *db,const vr_mixed_prepared_publish *x,const atomic_bool *cancel,char **response,vr_error *e){
+    return mixed_publish_prepared_core(db,x,NULL,cancel,response,e);
+}
+int vr_mixed_publish_prepared_auto(vr_db_pool *db,const vr_mixed_prepared_publish *x,
+    const vr_publish_auto_parent *parent,const atomic_bool *cancel,char **response,vr_error *e){
+    if(!response)return fail(e,500,"internal server error");*response=NULL;
+#if !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
+    return fail(e,501,"automatic publication admission is not enabled");
+#endif
+    if(!parent)return fail(e,409,"conflict: invalid automatic publication parent");
+    return mixed_publish_prepared_core(db,x,parent,cancel,response,e);
 }
 
 /* Original nonmixed publish_all intentionally permits per-target partial

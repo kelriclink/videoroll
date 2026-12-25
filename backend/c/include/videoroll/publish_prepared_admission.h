@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* Internal continuation of the original Rust Prepared boundary, never a
  * wire/request schema. Caller must derive these fields from the original
@@ -45,7 +46,8 @@ typedef struct {
     size_t target_count;
 } vr_mixed_prepared_publish;
 
-/* parent_workflow must be NULL until automatic-parent lease ownership is implemented. */
+/* Public caller-owned transaction always requires parent_workflow=NULL.
+ * The separate gated automatic mixed admission owns the private locked proof. */
 int vr_bili_publish_prepared_tx(vr_db_transaction *tx,
     const vr_bili_prepared_publish *input,const char *batch_id,
     bool task_action,const char *parent_workflow,const atomic_bool *cancel,
@@ -69,4 +71,15 @@ int vr_social_publish_all_prepared(vr_db_pool *db,const vr_social_prepared_outco
 int vr_mixed_publish_prepared(vr_db_pool *db,
     const vr_mixed_prepared_publish *input,const atomic_bool *cancel,
     char **response,vr_error *error);
+/* Exact claimed Rust WorkItem identity; never a wire/request DTO or proof
+ * by itself. Automatic admission locks current task, workflow, generation
+ * and publish job lease before any exclusion. Hard-off unless independently
+ * reviewed automatic admission compile gate is enabled. Caller still must
+ * qualify original target/media/review preparation. No Worker/dispatch. */
+typedef struct {
+    const char *task_id,*workflow_id,*job_id,*stage,*lease_token;
+    int32_t generation;
+} vr_publish_auto_parent;
+int vr_mixed_publish_prepared_auto(vr_db_pool *db,const vr_mixed_prepared_publish *input,
+    const vr_publish_auto_parent *parent,const atomic_bool *cancel,char **response,vr_error *error);
 #endif
