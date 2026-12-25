@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/render_management.h"
+#include "videoroll/bilibili_worker_observed_draft.h"
 #include "render_receipt.h"
 
 #include "videoroll/download_runtime.h"
@@ -1671,4 +1672,33 @@ done:
     }
     free(json);
     return code;
+}
+
+/* B137 opt-in only: reuse the original queue pause ledger in the same
+ * verified Bili terminal transaction. No existing caller changed. */
+bool vr_worker_record_bili_publish_failure_draft(vr_db_transaction *tx,const char *task,const char *flow,
+    const char *job,const char *lease,const char *generation,const char *marker,const char *message,bool *triggered,vr_error *e){
+#if defined(VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER == 1
+    if(tx&&task&&flow&&job&&lease&&generation&&marker&&message&&*message&&strlen(message)<=8192U&&triggered){
+        const char *paths[][2]={{"/proc/self/ns/net","/proc/1/ns/net"},{"/proc/self/ns/mnt","/proc/1/ns/mnt"}};
+        for(size_t i=0;i<2;i++){
+            char a[128],b[128];ssize_t n=readlink(paths[i][0],a,sizeof(a)),m=readlink(paths[i][1],b,sizeof(b));
+            if(n<=0||m<=0||n>=(ssize_t)sizeof(a)||m>=(ssize_t)sizeof(b)||(n==m&&!memcmp(a,b,(size_t)n)))goto held;
+        }
+        bool current=false;
+        if(failure_tx_boolean(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL"
+            " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($6::uuid::text))"
+            " AND EXISTS(SELECT 1 FROM tasks t JOIN vr2_workflows w ON w.task_id=t.id JOIN vr2_jobs j ON j.workflow_id=w.id AND j.task_id=t.id"
+            " WHERE t.id=$1::uuid AND t.runtime_owner='rust' AND t.status='publishing' AND t.stopped_status IS NULL"
+            " AND w.id=$2::uuid AND w.generation=$5::integer AND w.state='running' AND w.current_stage='publish'"
+            " AND j.id=$3::uuid AND j.generation=$5::integer AND j.stage='publish' AND j.state='running'"
+            " AND j.lease_token=$4::uuid AND isfinite(j.lease_until) AND j.lease_until>clock_timestamp())",
+            6,(const char *const[]){task,flow,job,lease,generation,marker},&current)&&current&&
+            failure_record_queue_error(tx,task,"publish",message,strlen(message),triggered))return true;
+    }
+held:
+#else
+    (void)tx;(void)task;(void)flow;(void)job;(void)lease;(void)generation;(void)marker;(void)message;(void)triggered;
+#endif
+    vr_error_set(e,VR_ERROR_CONFLICT,"%s","Bilibili publish repeat-error transaction is not qualified");return false;
 }
