@@ -1,6 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/egress_fetch_lifecycle.h"
 #include "videoroll/youtube_rss_transport.h"
+#include "videoroll/youtube_home_transport.h"
+#include "videoroll/crypto.h"
+#include "yyjson.h"
+#include <openssl/evp.h>
 #include <curl/curl.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -579,10 +583,10 @@ typedef struct {
     CURL *curl;
     curl_socket_t fd;
     unsigned sockets,status,interim,fields;
-    size_t header_bytes,used;
+    size_t header_bytes,used,body_capacity;
     unsigned char *body;
     uint64_t content_length;
-    bool have_status,final,header_stop,overflow,unsafe,expired,have_length,have_chunked;
+    bool have_status,final,header_stop,overflow,unsafe,expired,have_length,have_chunked,cap_at_header;
 } rss_connection;
 static bool rss_active(rss_connection *c){
     if(c->unsafe||c->expired)return false;
@@ -632,6 +636,7 @@ static size_t rss_header(char *p,size_t size,size_t nmemb,void *opaque){
         /* Reqwest returns non-success before reading the body; no redirects,
          * no MIME gate, no parsing auth/cookie/Location response data. */
         if(c->status<200U||c->status>=300U){c->header_stop=true;return 0;}
+        if(c->cap_at_header&&c->have_length&&c->content_length>c->body_capacity){c->overflow=true;return 0;}
         return wire;
     }
     if(++c->fields>FIELD_MAX)return rss_bad(c);
@@ -670,7 +675,7 @@ static size_t rss_body(char *p,size_t size,size_t nmemb,void *opaque){
     if(!rss_active(c))return 0;
     if((size&&nmemb>SIZE_MAX/size)||!c->final||c->header_stop||c->overflow)return rss_bad(c);
     size_t n=size*nmemb;
-    if(n>RSS_BODY_MAX-c->used){c->overflow=true;return 0;}
+    if(n>c->body_capacity-c->used){c->overflow=true;return 0;}
     if(n)memcpy(c->body+c->used,p,n);
     c->used+=n;return n;
 }
@@ -698,7 +703,7 @@ static bool rss_target(const vr_youtube_subscription_intent *intent,vr_egress_ta
 static rss_wire_outcome rss_exchange(const vr_egress_target *target,const struct sockaddr_storage *pin,
     int64_t deadline,const atomic_bool *cancel,vr_source_provider_delivery *delivery,unsigned char **owned_body){
     static const char ua[]="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
-    rss_connection c={.target=*target,.pin=*pin,.deadline=deadline,.cancel=cancel,.fd=CURL_SOCKET_BAD};
+    rss_connection c={.target=*target,.pin=*pin,.deadline=deadline,.cancel=cancel,.fd=CURL_SOCKET_BAD,.body_capacity=RSS_BODY_MAX};
     struct curl_slist *resolved=NULL;
     rss_wire_outcome result=RSS_HELD;
     if(!rss_active(&c)||!vr_egress_public_address(pin))return c.expired?RSS_TRANSFER_FAILED:RSS_HELD;
@@ -781,5 +786,354 @@ done:
     free(body);op->release(lease);
     if(!applied&&*outcome==VR_SOURCE_PROVIDER_HELD)
         vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube direct RSS transport held");
+    return applied;
+}
+
+/* B160 Home direct transport. Same exact B153 pinned H1/frame/peer
+ * primitives, separate absent private authority for claim+cookie owner.
+ * Do not reuse /fetch auth or RSS owner. No live credential accessor. */
+#define HOME_WIRE_MAX 12000000U
+#define HOME_COOKIE_MAX 8192U
+#define HOME_FIELD_MAX 256U
+static const char home_origin[]="https://www.youtube.com";
+static const char home_ua[]="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+static const char home_public_key[]="AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+typedef struct {
+    char cookie[HOME_COOKIE_MAX+1U],timezone[129];
+    size_t cookie_length;
+} home_private_credentials;
+typedef struct {
+    bool (*qualified_claim)(const vr_youtube_home_due *);
+    egress_transport_operator transport;
+    /* Future owned normalized Cookie header (original validated
+     * youtube_settings + cookie_header), direct/no proxy settings, synthetic
+     * marker-only lease. Owner verifies exact claim and cleans independently.
+     * No real file, settings/environment or credential read implemented. */
+    bool (*synthetic_credentials)(egress_transport_lease *,const vr_youtube_home_due *,home_private_credentials *);
+} home_transport_owner;
+static bool home_transport_authority(void){return false;}
+static const home_transport_owner *home_transport_operator(void){return NULL;}
+typedef struct {
+    char visitor[HOME_FIELD_MAX+1U],sid[HOME_FIELD_MAX+1U];
+} home_cookie_projection;
+typedef struct {
+    char key[129],visitor[HOME_FIELD_MAX+1U],version[HOME_FIELD_MAX+1U],
+         os[HOME_FIELD_MAX+1U],os_version[HOME_FIELD_MAX+1U],browser[HOME_FIELD_MAX+1U],
+         browser_version[HOME_FIELD_MAX+1U],make[HOME_FIELD_MAX+1U],model[HOME_FIELD_MAX+1U],timezone[HOME_FIELD_MAX+1U];
+} home_session_projection;
+typedef enum {HOME_WIRE_HELD=0,HOME_WIRE_FAILED,HOME_WIRE_BOUND,HOME_WIRE_READY} home_wire_outcome;
+typedef struct {
+    unsigned status;
+    unsigned char *body;
+    size_t length;
+    bool known_length;
+    uint64_t content_length;
+} home_wire_response;
+static void home_response_clear(home_wire_response *r){
+    if(r->body){vr_crypto_clear(r->body,r->length);free(r->body);}
+    *r=(home_wire_response){0};
+}
+static bool home_ascii_word(const char *p,size_t n,bool space){
+    for(size_t i=0;i<n;i++){
+        unsigned char c=(unsigned char)p[i];
+        if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='-'||
+             c=='.'||(space&&(c==' '||c=='/'||c==':'||c=='+'||c=='('||c==')'))))return false;
+    }
+    return true;
+}
+static bool home_marker(const char *p,size_t n,const char *prefix){
+    size_t k=strlen(prefix);return n>k&&n<=HOME_FIELD_MAX&&!memcmp(p,prefix,k)&&home_ascii_word(p,n,false);
+}
+static bool home_copy(char *out,size_t cap,const char *p,size_t n){
+    if(n>=cap||memchr(p,0,n))return false;
+    memcpy(out,p,n);out[n]=0;return true;
+}
+static bool home_credentials_project(const home_private_credentials *raw,home_cookie_projection *out){
+    /* Exact normalized syntax (first name wins already resolved by private
+     * original validator); marker values only, no actual cookie ever. */
+    if(!raw->cookie_length||raw->cookie_length>HOME_COOKIE_MAX||
+       strnlen(raw->cookie,sizeof(raw->cookie))!=raw->cookie_length)return false;
+    size_t tz=strnlen(raw->timezone,sizeof(raw->timezone));
+    if(!tz||tz>=sizeof(raw->timezone)||!home_ascii_word(raw->timezone,tz,true)||memchr(raw->timezone,' ',tz))return false;
+    typedef struct {const char *name;size_t length;} name_ref;
+    name_ref seen[64];size_t count=0,pos=0;unsigned sid_rank=4U;
+    strcpy(out->visitor,"visitor");out->sid[0]=0;
+    while(pos<raw->cookie_length){
+        size_t start=pos;
+        while(pos<raw->cookie_length&&raw->cookie[pos]!='='&&raw->cookie[pos]!=';')++pos;
+        size_t name_n=pos-start;
+        if(!name_n||name_n>64U||count>=64U||pos>=raw->cookie_length||raw->cookie[pos]!='='||
+           !home_ascii_word(raw->cookie+start,name_n,false))return false;
+        for(size_t i=0;i<count;i++)if(seen[i].length==name_n&&!memcmp(seen[i].name,raw->cookie+start,name_n))return false;
+        seen[count++]=(name_ref){raw->cookie+start,name_n};
+        size_t val=++pos;while(pos<raw->cookie_length&&raw->cookie[pos]!=';')++pos;
+        size_t val_n=pos-val;
+        if(!home_marker(raw->cookie+val,val_n,"fixture-cookie-"))return false;
+        const char *name=raw->cookie+start;
+        if(name_n==18U&&!memcmp(name,"VISITOR_INFO1_LIVE",18U)){
+            if(!home_copy(out->visitor,sizeof(out->visitor),raw->cookie+val,val_n))return false;
+        }
+        static const char *const sid_names[]={"SAPISID","__Secure-3PAPISID","APISID"};
+        for(unsigned i=0;i<3U;i++){
+            if(name_n==strlen(sid_names[i])&&!memcmp(name,sid_names[i],name_n)&&i<sid_rank){
+                if(!home_copy(out->sid,sizeof(out->sid),raw->cookie+val,val_n))return false;
+                sid_rank=i;
+            }
+        }
+        if(pos<raw->cookie_length){
+            if(pos+2U>=raw->cookie_length||raw->cookie[pos+1U]!=' ')return false;
+            pos+=2U;
+        }
+    }
+    return count>0;
+}
+static bool home_session_field(char *out,size_t cap,yyjson_val *v,const char *fallback){
+    const char *value=fallback;size_t n=strlen(fallback);
+    if(yyjson_is_str(v)&&yyjson_get_len(v)){value=yyjson_get_str(v);n=yyjson_get_len(v);}
+    /* Bounded ASCII JSON/header-safe subset. Unknown escape/Unicode
+     * values held rather than truncating or silently using a default. */
+    return home_ascii_word(value,n,true)&&home_copy(out,cap,value,n);
+}
+/* Check all decoded bootstrap values even if the session projection ignores
+ * them, including old duplicate map values. Do not use yyjson's broader
+ * depth envelope to fabricate a Rust serde success. */
+static bool home_session_tree(yyjson_val *v,unsigned depth,size_t *nodes){
+    if(!v||depth>127U||*nodes>=200000U)return false;
+    ++*nodes;
+    if(yyjson_is_obj(v)){
+        if(depth>=127U||yyjson_obj_size(v)>1024U)return false;
+        yyjson_obj_iter iter=yyjson_obj_iter_with(v);yyjson_val *key;
+        while((key=yyjson_obj_iter_next(&iter))!=NULL)
+            if(!home_session_tree(yyjson_obj_iter_get_val(key),depth+1U,nodes))return false;
+    }else if(yyjson_is_arr(v)){
+        if(depth>=127U)return false;
+        yyjson_arr_iter iter=yyjson_arr_iter_with(v);yyjson_val *child;
+        while((child=yyjson_arr_iter_next(&iter))!=NULL)
+            if(!home_session_tree(child,depth+1U,nodes))return false;
+    }
+    return true;
+}
+static bool home_session_decode(const home_wire_response *sw,const home_private_credentials *credentials,
+    const home_cookie_projection *cookie,home_session_projection *s){
+    yyjson_doc *doc=NULL;yyjson_val *config=NULL,*device=NULL;
+    if(sw->status>=200U&&sw->status<300U&&sw->length>=4U&&!memcmp(sw->body,")]}'",4U)){
+        yyjson_read_err err={0};doc=yyjson_read_opts((char*)(void*)(sw->body+4U),sw->length-4U,0,NULL,&err);
+        if(!doc&&(err.code==YYJSON_READ_ERROR_MEMORY_ALLOCATION||err.code==YYJSON_READ_ERROR_INVALID_NUMBER||
+                  err.code==YYJSON_READ_ERROR_DEPTH||err.code==YYJSON_READ_ERROR_INVALID_STRING))return false;
+        if(doc){
+            yyjson_val *root=yyjson_doc_get_root(doc);size_t nodes=0;
+            if(!home_session_tree(root,0U,&nodes)){yyjson_doc_free(doc);return false;}
+            config=yyjson_arr_get(yyjson_arr_get(root,0U),2U);
+            device=yyjson_arr_get(yyjson_arr_get(config,0U),0U);
+        }
+    }
+    bool ok=home_session_field(s->key,sizeof(s->key),yyjson_arr_get(config,1U),home_public_key)&&
+        (!strcmp(s->key,home_public_key)||home_marker(s->key,strlen(s->key),"fixture-key-"));
+#define HOME_PICK(field,index,fallback) if(ok)ok=home_session_field(s->field,sizeof(s->field),yyjson_arr_get(device,index),fallback)
+    HOME_PICK(visitor,13U,cookie->visitor);
+    HOME_PICK(version,16U,"2.20260206.01.00");
+    HOME_PICK(os,17U,"Windows");
+    HOME_PICK(os_version,18U,"10.0");
+    HOME_PICK(browser,86U,"Chrome");
+    HOME_PICK(browser_version,87U,"125.0.0.0");
+    HOME_PICK(make,11U,"");
+    HOME_PICK(model,12U,"");
+    HOME_PICK(timezone,79U,credentials->timezone);
+#undef HOME_PICK
+    if(ok&&strcmp(s->visitor,"visitor")&&!home_marker(s->visitor,strlen(s->visitor),"fixture-cookie-")&&
+       !home_marker(s->visitor,strlen(s->visitor),"fixture-visitor-"))ok=false;
+    yyjson_doc_free(doc);return ok;
+}
+static bool home_auth_header(const home_cookie_projection *cookie,char out[128]){
+    out[0]=0;if(!cookie->sid[0])return true;
+    time_t now=time(NULL);if(now<0)return false;
+    char source[512];unsigned char hash[EVP_MAX_MD_SIZE];unsigned n=0;
+    int len=snprintf(source,sizeof(source),"%llu %s %s",(unsigned long long)now,cookie->sid,home_origin);
+    bool ok=len>0&&(size_t)len<sizeof(source)&&EVP_Digest(source,(size_t)len,hash,&n,EVP_sha1(),NULL)==1&&n==20U;
+    vr_crypto_clear(source,sizeof(source));
+    if(ok){
+        int prefix=snprintf(out,128U,"SAPISIDHASH %llu_",(unsigned long long)now);
+        if(prefix<0||(size_t)prefix+40U>=128U)ok=false;
+        else for(size_t i=0;i<20U;i++)(void)snprintf(out+(size_t)prefix+i*2U,3U,"%02x",hash[i]);
+    }
+    vr_crypto_clear(hash,sizeof(hash));return ok;
+}
+static bool home_request_json(const home_session_projection *s,const vr_youtube_home_browse_intent *intent,
+    char out[8192],size_t *length){
+    if(intent->page>3U||(intent->page==0U&&intent->synthetic_continuation)||
+       (intent->page>0U&&(!intent->synthetic_continuation||intent->continuation_length!=strlen(intent->synthetic_continuation)||
+        !home_marker(intent->synthetic_continuation,intent->continuation_length,"fixture-cont-"))))return false;
+    /* All interpolated values were restricted to JSON quote/backslash-free
+     * ASCII in home_session_field/marker; exact original context keys. */
+    int n=snprintf(out,8192U,
+        "{\"context\":{\"client\":{\"hl\":\"en\",\"gl\":\"US\",\"clientName\":\"WEB\","
+        "\"clientVersion\":\"%s\",\"visitorData\":\"%s\",\"userAgent\":\"%s\",\"osName\":\"%s\","
+        "\"osVersion\":\"%s\",\"browserName\":\"%s\",\"browserVersion\":\"%s\",\"deviceMake\":\"%s\",\"deviceModel\":\"%s\","
+        "\"timeZone\":\"%s\",\"remoteHost\":\"\",\"screenDensityFloat\":1,\"screenHeightPoints\":1440,\"screenPixelDensity\":1,"
+        "\"screenWidthPoints\":2560,\"platform\":\"DESKTOP\",\"clientFormFactor\":\"UNKNOWN_FORM_FACTOR\","
+        "\"userInterfaceTheme\":\"USER_INTERFACE_THEME_LIGHT\",\"utcOffsetMinutes\":0,\"memoryTotalKbytes\":\"8000000\","
+        "\"originalUrl\":\"https://www.youtube.com/\",\"mainAppWebInfo\":{\"graftUrl\":\"https://www.youtube.com/\","
+        "\"pwaInstallabilityStatus\":\"PWA_INSTALLABILITY_STATUS_UNKNOWN\",\"webDisplayMode\":\"WEB_DISPLAY_MODE_BROWSER\","
+        "\"isWebNativeShareAvailable\":true}},\"user\":{\"enableSafetyMode\":false,\"lockedSafetyMode\":false},"
+        "\"request\":{\"useSsl\":true,\"internalExperimentFlags\":[]}},\"%s\":\"%s\"}",
+        s->version,s->visitor,home_ua,s->os,s->os_version,s->browser,s->browser_version,s->make,s->model,s->timezone,
+        intent->page?"continuation":"browseId",intent->page?intent->synthetic_continuation:"FEwhat_to_watch");
+    if(n<0||(size_t)n>=8192U)return false;
+    *length=(size_t)n;return true;
+}
+static bool home_header(struct curl_slist **list,const char *name,const char *value){
+    char line[HOME_COOKIE_MAX+256U];size_t n=strlen(value);
+    if(n>HOME_COOKIE_MAX||strpbrk(value,"\r\n"))return false;
+    int len=snprintf(line,sizeof(line),"%s: %s",name,value);
+    bool ok=len>=0&&(size_t)len<sizeof(line);
+    if(ok){struct curl_slist *next=curl_slist_append(*list,line);ok=next!=NULL;if(next)*list=next;}
+    vr_crypto_clear(line,sizeof(line));return ok;
+}
+static void home_headers_clear(struct curl_slist *list){
+    for(struct curl_slist *node=list;node;node=node->next)if(node->data)vr_crypto_clear(node->data,strlen(node->data));
+    curl_slist_free_all(list);
+}
+static bool home_sw_headers(const home_private_credentials *credentials,const home_cookie_projection *cookie,struct curl_slist **headers){
+    char timezone[129],line[512];size_t n=strlen(credentials->timezone);
+    memcpy(timezone,credentials->timezone,n+1U);for(size_t i=0;i<n;i++)if(timezone[i]=='/')timezone[i]='.';
+    int len=snprintf(line,sizeof(line),"PREF=tz=%s;VISITOR_INFO1_LIVE=%s;",timezone,cookie->visitor);
+    bool ok=len>0&&(size_t)len<sizeof(line)&&home_header(headers,"Referer","https://www.youtube.com/sw.js")&&home_header(headers,"Cookie",line);
+    vr_crypto_clear(line,sizeof(line));vr_crypto_clear(timezone,sizeof(timezone));return ok;
+}
+static bool home_browse_headers(const home_private_credentials *credentials,const home_cookie_projection *cookie,
+    const home_session_projection *session,struct curl_slist **headers){
+    char auth[128];bool ok=home_auth_header(cookie,auth)&&
+        home_header(headers,"Origin",home_origin)&&home_header(headers,"Referer","https://www.youtube.com/")&&
+        home_header(headers,"Cookie",credentials->cookie)&&home_header(headers,"X-YouTube-Client-Name","1")&&
+        home_header(headers,"X-YouTube-Client-Version",session->version)&&home_header(headers,"X-Goog-Visitor-Id",session->visitor)&&
+        home_header(headers,"Content-Type","application/json");
+    if(ok&&auth[0])ok=home_header(headers,"Authorization",auth)&&home_header(headers,"X-Goog-Authuser","0");
+    vr_crypto_clear(auth,sizeof(auth));return ok;
+}
+static bool home_target(bool browse,const home_session_projection *session,vr_egress_target *target){
+    char url[512];int n;
+    if(browse){
+        if(!session||(!home_marker(session->key,strlen(session->key),"fixture-key-")&&strcmp(session->key,home_public_key)))return false;
+        n=snprintf(url,sizeof(url),"https://www.youtube.com/youtubei/v1/browse?key=%s&prettyPrint=false",session->key);
+    }else n=snprintf(url,sizeof(url),"https://www.youtube.com/sw.js_data");
+    vr_egress_rejection reject={0};
+    return n>0&&(size_t)n<sizeof(url)&&vr_egress_target_candidate(url,(size_t)n,target,&reject)&&target->https&&!target->literal&&
+        target->port==443&&!strcmp(target->host,"www.youtube.com")&&!strcmp(target->canonical_url,url);
+}
+static home_wire_outcome home_exchange(const egress_transport_operator *op,egress_transport_lease *lease,
+    const vr_egress_target *target,unsigned hop,bool browse,struct curl_slist *headers,const char *body,size_t length,
+    const atomic_bool *cancel,home_wire_response *out){
+    int64_t start=now_ms();if(start<0||start>INT64_MAX-20000)return HOME_WIRE_HELD;
+    int64_t deadline=start+20000;
+    egress_owned_answers answers={0};struct sockaddr_storage pin={0};vr_egress_rejection reject={0};
+    if(!op->resolve(lease,target,hop,deadline,cancel,&answers)||!op->verify_owned(lease,&answers)||
+       answers.hop!=hop||memcmp(answers.target.host,target->host,sizeof(target->host))||answers.target.port!=target->port||
+       memcmp(answers.target.canonical_url,target->canonical_url,sizeof(target->canonical_url))||
+       !answers.target.https||answers.target.literal||!answers.count||answers.count>VR_EGRESS_ADDRESS_LIMIT||
+       !vr_egress_validate_answers(target,answers.addresses,answers.count,&pin,&reject)||
+       (cancel&&atomic_load(cancel)))return HOME_WIRE_HELD;
+    rss_connection c={.target=*target,.pin=pin,.deadline=deadline,.cancel=cancel,.fd=CURL_SOCKET_BAD,
+        .body_capacity=HOME_WIRE_MAX,.cap_at_header=true};
+    struct curl_slist *resolved=NULL;home_wire_outcome result=HOME_WIRE_HELD;
+    if(!rss_active(&c))return c.expired?HOME_WIRE_FAILED:HOME_WIRE_HELD;
+    c.body=malloc(HOME_WIRE_MAX);if(!c.body)goto done;
+    c.curl=curl_easy_init();if(!c.curl||!fixed_resolve_list(target,&pin,&resolved))goto done;
+    int64_t now=now_ms();if(now<0||now>=deadline||deadline-now>20000)goto done;
+    long remaining=(long)(deadline-now);
+#define HOME_OPT(k,v) do{if(curl_easy_setopt(c.curl,k,v)!=CURLE_OK)goto done;}while(0)
+    HOME_OPT(CURLOPT_URL,target->canonical_url);
+    if(browse){
+        if(!body||!length||length>=8192U)goto done;
+        HOME_OPT(CURLOPT_POST,1L);HOME_OPT(CURLOPT_POSTFIELDS,body);HOME_OPT(CURLOPT_POSTFIELDSIZE_LARGE,(curl_off_t)length);
+    }else HOME_OPT(CURLOPT_HTTPGET,1L);
+    HOME_OPT(CURLOPT_PROTOCOLS_STR,"https");HOME_OPT(CURLOPT_REDIR_PROTOCOLS_STR,"https");
+    HOME_OPT(CURLOPT_FOLLOWLOCATION,0L);HOME_OPT(CURLOPT_PROXY,"");HOME_OPT(CURLOPT_NOPROXY,"*");
+    HOME_OPT(CURLOPT_NETRC,CURL_NETRC_IGNORED);HOME_OPT(CURLOPT_UNRESTRICTED_AUTH,0L);
+    HOME_OPT(CURLOPT_HTTPAUTH,(long)CURLAUTH_NONE);HOME_OPT(CURLOPT_PROXYAUTH,(long)CURLAUTH_NONE);
+    HOME_OPT(CURLOPT_SSL_VERIFYPEER,1L);HOME_OPT(CURLOPT_SSL_VERIFYHOST,2L);
+    HOME_OPT(CURLOPT_FRESH_CONNECT,1L);HOME_OPT(CURLOPT_FORBID_REUSE,1L);
+    HOME_OPT(CURLOPT_RESOLVE,resolved);HOME_OPT(CURLOPT_OPENSOCKETFUNCTION,rss_socket);HOME_OPT(CURLOPT_OPENSOCKETDATA,&c);
+    HOME_OPT(CURLOPT_USERAGENT,home_ua);HOME_OPT(CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);
+    HOME_OPT(CURLOPT_PATH_AS_IS,1L);HOME_OPT(CURLOPT_HTTP_CONTENT_DECODING,0L);
+    HOME_OPT(CURLOPT_HTTPHEADER,headers);HOME_OPT(CURLOPT_VERBOSE,0L);
+    HOME_OPT(CURLOPT_NOSIGNAL,1L);HOME_OPT(CURLOPT_CONNECTTIMEOUT_MS,remaining);HOME_OPT(CURLOPT_TIMEOUT_MS,remaining);
+    HOME_OPT(CURLOPT_HEADERFUNCTION,rss_header);HOME_OPT(CURLOPT_HEADERDATA,&c);
+    HOME_OPT(CURLOPT_WRITEFUNCTION,rss_body);HOME_OPT(CURLOPT_WRITEDATA,&c);
+    HOME_OPT(CURLOPT_NOPROGRESS,0L);HOME_OPT(CURLOPT_XFERINFOFUNCTION,rss_progress);HOME_OPT(CURLOPT_XFERINFODATA,&c);
+#undef HOME_OPT
+    if(!rss_active(&c))goto done;
+    CURLcode rc=curl_easy_perform(c.curl);
+    if(c.unsafe||(cancel&&atomic_load(cancel)))goto done;
+    int64_t completed=now_ms();if(completed<0)goto done;if(completed>=deadline)c.expired=true;
+    if(c.final&&c.header_stop&&!c.overflow&&!c.expired&&rc==CURLE_WRITE_ERROR){
+        out->status=c.status;result=HOME_WIRE_READY;
+    }else if(c.final&&!c.header_stop&&c.overflow&&rc==CURLE_WRITE_ERROR)result=HOME_WIRE_BOUND;
+    else if(c.final&&!c.header_stop&&!c.overflow&&!c.expired&&rc==CURLE_OK){
+        if(c.have_length&&c.content_length!=(uint64_t)c.used)goto done;
+        out->status=c.status;out->body=c.body;out->length=c.used;out->known_length=c.have_length;out->content_length=c.content_length;
+        c.body=NULL;result=HOME_WIRE_READY;
+    }else if(c.final&&!c.header_stop&&(rc==CURLE_PARTIAL_FILE||rc==CURLE_RECV_ERROR||rc==CURLE_OPERATION_TIMEDOUT||
+             (c.expired&&rc==CURLE_ABORTED_BY_CALLBACK)))result=HOME_WIRE_FAILED;
+    else if(!c.final&&!c.have_status&&!c.header_stop&&c.sockets==1U&&
+            (rc==CURLE_COULDNT_CONNECT||rc==CURLE_OPERATION_TIMEDOUT))result=HOME_WIRE_FAILED;
+done:
+    if(c.curl)curl_easy_cleanup(c.curl);
+    curl_slist_free_all(resolved);
+    if(c.body){vr_crypto_clear(c.body,c.used);free(c.body);}
+    return result;
+}
+bool vr_youtube_home_transport_execute_draft(vr_youtube_home_due *claim,const atomic_bool *cancel,
+    vr_youtube_home_browse_state *outcome,char **json,size_t *length,vr_error *e){
+    if(outcome)*outcome=VR_HOME_BROWSE_HELD;
+    if(!home_transport_authority()){vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube Home transport not qualified");return false;}
+    const home_transport_owner *owner=home_transport_operator();
+    if(!owner||!owner->qualified_claim||!owner->synthetic_credentials||!owner->transport.acquire||
+       !owner->transport.resolve||!owner->transport.verify_owned||!owner->transport.release||!claim||!outcome||
+       !json||*json||!length||!e||(cancel&&atomic_load(cancel))||!owner->qualified_claim(claim))return false;
+    const egress_transport_operator *op=&owner->transport;
+    egress_transport_lease *lease=op->acquire(cancel);if(!lease)return false;
+    home_private_credentials credentials={0};home_cookie_projection cookie={0};home_session_projection session={0};
+    vr_youtube_home_browse *browse=NULL;home_wire_response response={0};
+    struct curl_slist *headers=NULL;char body[8192]={0};size_t body_length=0;
+    vr_egress_target target={0};bool applied=false;
+    vr_youtube_home_browse_gate gate={.independently_reviewed_synthetic_pages=true};
+    if(!vr_youtube_home_browse_begin(claim,&gate,&browse,e)||
+       !owner->synthetic_credentials(lease,claim,&credentials)||!home_credentials_project(&credentials,&cookie)||
+       !home_target(false,NULL,&target)||
+       !home_sw_headers(&credentials,&cookie,&headers))goto done;
+    home_wire_outcome wire=home_exchange(op,lease,&target,0U,false,headers,NULL,0,cancel,&response);
+    home_headers_clear(headers);headers=NULL;
+    if(wire==HOME_WIRE_HELD||wire==HOME_WIRE_BOUND||(cancel&&atomic_load(cancel)))goto done;
+    /* Original SW failure/non-success falls back to an empty session;
+     * unsafe/bounded ambiguity never becomes fabricated success. */
+    if(wire==HOME_WIRE_FAILED)home_response_clear(&response);
+    if(!home_session_decode(&response,&credentials,&cookie,&session))goto done;
+    home_response_clear(&response);
+    while(vr_youtube_home_browse_get_state(browse)==VR_HOME_BROWSE_NEEDS_PAGE){
+        if(cancel&&atomic_load(cancel))goto done;
+        vr_youtube_home_browse_intent intent;
+        if(!vr_youtube_home_browse_next(browse,&intent)||!home_target(true,&session,&target)||
+           !home_request_json(&session,&intent,body,&body_length)||!home_browse_headers(&credentials,&cookie,&session,&headers))goto done;
+        wire=home_exchange(op,lease,&target,intent.page+1U,true,headers,body,body_length,cancel,&response);
+        home_headers_clear(headers);headers=NULL;vr_crypto_clear(body,sizeof(body));body_length=0;
+        if(wire==HOME_WIRE_HELD||(cancel&&atomic_load(cancel)))goto done;
+        vr_youtube_home_browse_page page={.page=intent.page,.synthetic_continuation=intent.synthetic_continuation,
+            .continuation_length=intent.continuation_length};
+        if(wire==HOME_WIRE_READY){
+            page.complete_delivery=true;page.http_status=response.status;page.body=response.body;page.body_length=response.length;
+            page.content_length_known=response.known_length;page.content_length=response.content_length;
+        }
+        /* Exact ordinary failure or proven browse bound => typed incomplete
+         * delivery. SW bound held above; original SW text was unbounded. */
+        vr_youtube_home_browse_state state=vr_youtube_home_browse_accept(browse,&page,cancel,e);
+        home_response_clear(&response);
+        if(state==VR_HOME_BROWSE_HELD)goto done;
+    }
+    applied=vr_youtube_home_browse_apply(&browse,claim,cancel,outcome,json,length,e);
+done:
+    home_headers_clear(headers);home_response_clear(&response);vr_youtube_home_browse_free(browse);
+    vr_crypto_clear(&credentials,sizeof(credentials));vr_crypto_clear(&cookie,sizeof(cookie));vr_crypto_clear(&session,sizeof(session));
+    vr_crypto_clear(body,sizeof(body));vr_crypto_clear(&target,sizeof(target));op->release(lease);
+    if(!applied&&*outcome==VR_HOME_BROWSE_HELD)vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube Home transport held");
     return applied;
 }
