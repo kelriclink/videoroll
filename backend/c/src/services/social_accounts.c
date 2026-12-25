@@ -5,6 +5,8 @@
 #include "videoroll/json.h"
 
 #include <curl/curl.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,16 @@ typedef struct {
     size_t length;
     const atomic_bool *cancelled;
 } reply_buffer;
+
+typedef enum {
+    SAU_ACCOUNTS_GET, SAU_HEALTH_GET, SAU_SESSION_GET,
+    SAU_SESSION_DELETE, SAU_ACCOUNT_DELETE
+} sau_resource;
+
+/* Fixed method/resource pairs only. No caller-supplied URL path or verb. */
+static bool sau_uuid_resource(sau_resource resource) {
+    return resource==SAU_SESSION_GET || resource==SAU_SESSION_DELETE || resource==SAU_ACCOUNT_DELETE;
+}
 
 static bool response_json(const char *prefix, const char *detail, size_t length,
                           char **body) {
@@ -49,7 +61,7 @@ static unsigned int error_response(unsigned int code, const char *prefix,
  * does not admit an IPv6 HTTP origin; preserve this measured behavior.
  * External HTTP is rejected before adding the HMAC or making any request. */
 static unsigned int sau_url(const char *base, const char *platform,
-                                 const char *session_id, bool health,
+                                 const char *resource_id, sau_resource kind,
                                  CURLU **result, char **body) {
     CURLU *url = curl_url();
     if (url == NULL) return 500U;
@@ -78,22 +90,23 @@ static unsigned int sau_url(const char *base, const char *platform,
         goto done;
     }
     char resource[64];
-    (void)snprintf(resource,sizeof(resource),"%s",health?"/health":"/accounts");
-    if (session_id != NULL) {
+    (void)snprintf(resource,sizeof(resource),"%s",kind==SAU_HEALTH_GET?"/health":"/accounts");
+    if (sau_uuid_resource(kind)) {
         /* Only canonical lowercase UUID is admitted, not arbitrary path text. */
-        if (strlen(session_id) != 36U) {
+        if (resource_id == NULL || strlen(resource_id) != 36U) {
             status = error_response(400U, "invalid input: ", "invalid SAU resource path", body);
             goto done;
         }
         for (size_t i = 0; i < 36U; ++i) {
-            const char c = session_id[i];
+            const char c = resource_id[i];
             if ((i == 8U || i == 13U || i == 18U || i == 23U) ? c != '-' :
                 !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
                 status = error_response(400U, "invalid input: ", "invalid SAU resource path", body);
                 goto done;
             }
         }
-        (void)snprintf(resource, sizeof(resource), "/login-sessions/%s", session_id);
+        (void)snprintf(resource, sizeof(resource), "%s/%s",
+                       kind==SAU_ACCOUNT_DELETE?"/accounts":"/login-sessions", resource_id);
     }
     if (curl_url_set(url, CURLUPART_PATH, resource, 0U) != CURLUE_OK) {
         status = 500U;
@@ -218,23 +231,46 @@ static unsigned int parsed_response(long status, vr_json_document *doc,
     return okay ? mapped : 500U;
 }
 
+/* A local HTTP account write must not leak its HMAC to a non-loopback
+ * destination if NSS maps localhost unexpectedly. HTTPS retains configured
+ * trusted-origin semantics and normal TLS peer/host verification. */
+static curl_socket_t account_loopback_socket(void *opaque,curlsocktype purpose,
+                                              struct curl_sockaddr *address) {
+    const uint16_t expected=*(const uint16_t *)opaque;
+    bool local=false;
+    if (purpose!=CURLSOCKTYPE_IPCXN || address->socktype!=SOCK_STREAM) return CURL_SOCKET_BAD;
+    if(address->family==AF_INET && address->addrlen==sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *a=(const struct sockaddr_in *)&address->addr;
+        local=ntohl(a->sin_addr.s_addr)==INADDR_LOOPBACK && ntohs(a->sin_port)==expected;
+    } else if(address->family==AF_INET6 && address->addrlen==sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *a=(const struct sockaddr_in6 *)&address->addr;
+        local=IN6_IS_ADDR_LOOPBACK(&a->sin6_addr) && !a->sin6_scope_id && ntohs(a->sin6_port)==expected;
+    }
+    if (!local) return CURL_SOCKET_BAD;
+    return socket(address->family,address->socktype|SOCK_CLOEXEC,address->protocol);
+}
+
 static unsigned int social_request(const vr_config *config, const char *platform,
-                                   const char *session_id, bool cancel_session, bool health,
+                                   const char *resource_id, sau_resource kind,
                                    const atomic_bool *cancelled, char **body) {
     CURLU *url = NULL;
     CURL *client = NULL;
-    struct curl_slist *headers = NULL;
+    struct curl_slist *headers = NULL, *resolved = NULL;
+    uint16_t local_port=0U;
     vr_json_document *doc = NULL;
     char header[96] = {0};
     reply_buffer reply = {.cancelled = cancelled};
     vr_error error;
     *body = NULL;
+    if ((platform && kind!=SAU_ACCOUNTS_GET) || (resource_id && !sau_uuid_resource(kind)) ||
+        (sau_uuid_resource(kind) && !resource_id))
+        return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
     if (platform != NULL && strcmp(platform, "douyin") && strcmp(platform, "xiaohongshu") &&
         strcmp(platform, "kuaishou"))
         return error_response(400U, "invalid input: ", "unsupported SAU platform", body);
     if (config->social_publisher_url == NULL || !vr_curl_runtime_init(&error))
         return error_response(502U, "", "upstream temporarily unavailable", body);
-    unsigned int result = sau_url(config->social_publisher_url, platform, session_id, health, &url, body);
+    unsigned int result = sau_url(config->social_publisher_url, platform, resource_id, kind, &url, body);
     if (result != 200U) return result;
     result = 502U;
     if (!sau_header(config->legacy_internal_secret, header)) goto done;
@@ -257,10 +293,37 @@ static unsigned int social_request(const vr_config *config, const char *platform
         curl_easy_setopt(client, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK ||
         /* Service origin directly, never send the HMAC to a proxy. */
         curl_easy_setopt(client, CURLOPT_PROXY, "") != CURLE_OK) goto done;
-    /* Only the dedicated cancel wrapper requests DELETE. No upload body,
-     * query, redirect, automatic fallback or application-level retry. */
-    if (cancel_session && curl_easy_setopt(client, CURLOPT_CUSTOMREQUEST, "DELETE") != CURLE_OK)
-        goto done;
+    /* For the new account-write resource only, pin localhost to loopback
+     * and verify the actual dial address/port before creating a socket. */
+    if (kind==SAU_ACCOUNT_DELETE) {
+        char *scheme=NULL,*host=NULL,*port=NULL;
+        bool safe=curl_url_get(url,CURLUPART_SCHEME,&scheme,0U)==CURLUE_OK;
+        if(safe && !strcasecmp(scheme,"http")) {
+            safe=curl_url_get(url,CURLUPART_HOST,&host,0U)==CURLUE_OK &&
+                curl_url_get(url,CURLUPART_PORT,&port,CURLU_DEFAULT_PORT)==CURLUE_OK;
+            unsigned int n=0U;
+            for(const char *p=safe?port:"";*p && safe;++p) {
+                if(*p<'0'||*p>'9'||n>(65535U-(unsigned int)(*p-'0'))/10U) safe=false;
+                else n=n*10U+(unsigned int)(*p-'0');
+            }
+            safe=safe && n>0U;
+            if(safe) local_port=(uint16_t)n;
+            if(safe && !strcasecmp(host,"localhost")) {
+                char entry[96];
+                int count=snprintf(entry,sizeof(entry),"%s:%u:127.0.0.1,[::1]",host,n);
+                safe=count>0 && (size_t)count<sizeof(entry) && (resolved=curl_slist_append(NULL,entry))!=NULL &&
+                    curl_easy_setopt(client,CURLOPT_RESOLVE,resolved)==CURLE_OK;
+            } else if(safe) safe=!strcmp(host,"127.0.0.1");
+            if(safe) safe=curl_easy_setopt(client,CURLOPT_OPENSOCKETFUNCTION,account_loopback_socket)==CURLE_OK &&
+                curl_easy_setopt(client,CURLOPT_OPENSOCKETDATA,&local_port)==CURLE_OK;
+        }
+        curl_free(scheme);curl_free(host);curl_free(port);
+        if(!safe)goto done;
+    }
+    /* Only dedicated DELETE resource wrappers select this fixed method.
+     * No upload body, query, redirect, fallback or application-level retry. */
+    if ((kind==SAU_SESSION_DELETE || kind==SAU_ACCOUNT_DELETE) &&
+        curl_easy_setopt(client,CURLOPT_CUSTOMREQUEST,"DELETE")!=CURLE_OK)goto done;
     if (cancelled != NULL && atomic_load(cancelled)) goto done;
     long status = 0;
     if (curl_easy_perform(client) != CURLE_OK ||
@@ -274,6 +337,7 @@ done:
     if (client) curl_easy_cleanup(client);
     if (headers && headers->data) vr_crypto_clear(headers->data, strlen(headers->data));
     curl_slist_free_all(headers);
+    curl_slist_free_all(resolved);
     vr_crypto_clear(header, sizeof(header));
     curl_url_cleanup(url);
     if (result == 502U && *body == NULL)
@@ -283,23 +347,29 @@ done:
 
 unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
                                     const atomic_bool *cancelled, char **body) {
-    return social_request(config, platform, NULL, false, false, cancelled, body);
+    return social_request(config, platform, NULL, SAU_ACCOUNTS_GET, cancelled, body);
 }
 
 unsigned int vr_social_login_session_get(const vr_config *config, const char *session_id,
                                          const atomic_bool *cancelled, char **body) {
     if (session_id == NULL)
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
-    return social_request(config, NULL, session_id, false, false, cancelled, body);
+    return social_request(config, NULL, session_id, SAU_SESSION_GET, cancelled, body);
 }
 
 unsigned int vr_social_login_session_cancel(const vr_config *config, const char *session_id,
                                             const atomic_bool *cancelled, char **body) {
     if (session_id == NULL)
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
-    return social_request(config, NULL, session_id, true, false, cancelled, body);
+    return social_request(config, NULL, session_id, SAU_SESSION_DELETE, cancelled, body);
+}
+
+unsigned int vr_social_account_delete(const vr_config *config,const char *account_id,
+                                      const atomic_bool *cancelled,char **body) {
+    if(!account_id)return error_response(400U,"invalid input: ","invalid SAU resource path",body);
+    return social_request(config,NULL,account_id,SAU_ACCOUNT_DELETE,cancelled,body);
 }
 
 unsigned int vr_social_health_get(const vr_config *config,const atomic_bool *cancelled,char **body) {
-    return social_request(config,NULL,NULL,false,true,cancelled,body);
+    return social_request(config,NULL,NULL,SAU_HEALTH_GET,cancelled,body);
 }

@@ -113,7 +113,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_RESOURCES} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -280,7 +280,11 @@ static void *workdir_job_run(void *argument) {
         job->status = vr_dubbing_status(context->config, context->database, job->dubbing_summary,
                                         &job->cancelled, &job->body);
     } else if (job->social_accounts) {
-        if (job->native_sau_list && job->session_id[0])
+        if (job->kind==VR_FS_SOCIAL_ACCOUNT_DELETE)
+            job->status=vr_social_account_delete(context->config,job->session_id,&job->cancelled,&job->body);
+        else if (job->kind==VR_FS_SAU_ACCOUNT_DISABLE)
+            job->status=vr_sau_native_account_disable(context->database,job->session_id,&job->cancelled,&job->body);
+        else if (job->native_sau_list && job->session_id[0])
             job->status = vr_sau_native_session(context->database, job->session_id, &job->cancelled, &job->body);
         else if (job->native_sau_list)
             job->status = vr_sau_native_accounts(context->database, job->platform, &job->cancelled, &job->body);
@@ -5608,7 +5612,29 @@ static int sau_native_import_disabled(struct lws *wsi,vr_http_session *session){
     return sau_native_reply(wsi,session,409U,
         "{\"detail\":\"conflict: native SAU account check worker not explicitly enabled\"}","application/json");
 }
-static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_context *context) {
+/* B94 source-only adapter. LWS currently normalizes the HTTP target
+ * before these callbacks; no trustworthy raw-method/path/peer proof is
+ * available here. Not an environment or build switch: activation requires
+ * a separately reviewed first-hop raw allowlist and exclusive ingress.
+ * Both existing external behaviors (501) remain unchanged. */
+static bool sau_account_delete_ingress_qualified(void) { return false; }
+
+static int sau_account_delete_draft(struct lws *wsi,vr_http_session *session,
+                                    vr_http_context *context,const char *path,bool native) {
+    const char *prefix=native?"/accounts/":"/settings/publish/social/accounts/";
+    char id[37],message[VR_HTTP_PATH_CAPACITY+256U];
+    size_t n=strlen(prefix);
+    /* Only the already canonical UUID spelling, never a prefix/suffix or
+     * lexical expansion. Auth is completed by the caller's existing role. */
+    if(strncmp(path,prefix,n)||strlen(path+n)!=36U||
+       !read_uuid_from_path(path,prefix,"account_id",NULL,id,message)||strcmp(path+n,id))
+        return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid social account ID",
+                                       "text/plain; charset=utf-8",NULL,NULL);
+    return start_deferred_job_impl(wsi,session,context,true,NULL,id,false,false,false,false,false,native,
+        native?VR_FS_SAU_ACCOUNT_DISABLE:VR_FS_SOCIAL_ACCOUNT_DELETE,NULL,NULL);
+}
+
+static int sau_native_dispatch(struct lws *wsi, vr_http_session *session, vr_http_context *context) {
     if(!strcmp(session->path,"/health")){
         if(!strcmp(session->method,"GET"))return queue_response(wsi,session,200U,"{\"status\":\"ok\",\"driver\":\"sau\"}");
         if(!strcmp(session->method,"HEAD"))return queue_header_only(wsi,200U,sizeof("{\"status\":\"ok\",\"driver\":\"sau\"}")-1U,"application/json",NULL);
@@ -5641,6 +5667,8 @@ static int sau_native_dispatch(struct lws *wsi,vr_http_session *session,vr_http_
         return sau_native_reply(wsi,session,409U,
             "{\"detail\":\"conflict: native SAU account check worker not explicitly enabled\"}","application/json");
     }
+    if(account_resource&&!strcmp(session->method,"DELETE")&&sau_account_delete_ingress_qualified())
+        return sau_account_delete_draft(wsi,session,context,session->path,true);
     if(account_resource&&!strcmp(session->method,"POST"))
         return sau_native_import_disabled(wsi,session);
     if(accounts)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
@@ -6422,6 +6450,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "list_social_publish_accounts") == 0) {
         return social_accounts_handler(wsi, session, context);
     }
+    if (strcmp(route->service,"orchestrator_api")==0 && !strcmp(session->method,"DELETE") &&
+        !strcmp(route->handler,"delete_social_publish_account") && sau_account_delete_ingress_qualified())
+        return sau_account_delete_draft(wsi,session,context,path,false);
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         ((strcmp(session->method, "GET") == 0 &&
           strcmp(route->handler, "get_social_login_session") == 0) ||
