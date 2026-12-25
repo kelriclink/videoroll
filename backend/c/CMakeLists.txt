@@ -1092,6 +1092,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_upload_terminal_fixture_test PRIVATE vr_yyjson PkgConfig::ICU_UC)
     target_compile_options(vr_upload_terminal_fixture_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # Dormant synthetic embedding snapshot composition, no actual operations.
+    add_library(vr_embedding_download_draft STATIC EXCLUDE_FROM_ALL
+        src/services/subtitle_embedding_download.c src/services/snapshot_request_tuple.c
+        src/services/embedding_manifest_fixture.c src/services/model_finalize_virtual.c)
+    target_include_directories(vr_embedding_download_draft PRIVATE include)
+    target_link_libraries(vr_embedding_download_draft PRIVATE vr_services vr_yyjson PkgConfig::ICU_UC)
+    target_compile_options(vr_embedding_download_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     add_executable(vr_embedding_snapshot_composition_test tests/embedding_snapshot_composition.c src/services/embedding_snapshot_composition.c src/services/snapshot_request_tuple.c src/services/embedding_manifest_fixture.c src/services/model_finalize_virtual.c)
     target_include_directories(vr_embedding_snapshot_composition_test PRIVATE include)
     target_link_libraries(vr_embedding_snapshot_composition_test PRIVATE vr_yyjson PkgConfig::ICU_UC)

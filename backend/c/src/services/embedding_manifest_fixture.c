@@ -180,3 +180,102 @@ done:
     yyjson_doc_free(stream);yyjson_doc_free(doc);free(tree);free(entries);
     return error;
 }
+
+/* Incremental typed ledger with original validation ordering. Independent of
+ * the old whole-response fixture adapter; uses the same pure decode, path,
+ * sorted collision and output projection helpers. No actual stream or file. */
+typedef enum {PLAN_READY,PLAN_RESPONSE,PLAN_STREAM,PLAN_DONE,PLAN_FAILED,PLAN_TAKEN} plan_phase;
+struct vr_embedding_manifest_plan {
+    yyjson_doc *doc;
+    entry *entries,**tree;
+    size_t count,index,chunks;
+    uint64_t total,before;
+    plan_phase phase;
+    const char *error;
+};
+static const char *plan_fail(vr_embedding_manifest_plan *p,const char *error){
+    if(!p)return error;
+    if(p->phase!=PLAN_FAILED){p->phase=PLAN_FAILED;p->error=error;}
+    return p->error;
+}
+void vr_embedding_manifest_free(vr_embedding_manifest_plan *p){
+    if(!p)return;
+    yyjson_doc_free(p->doc);free(p->entries);free(p->tree);free(p);
+}
+const char *vr_embedding_manifest_begin(const char *raw,size_t len,const atomic_bool *cancel,
+    vr_embedding_manifest_plan **out){
+    if(!out||*out)return "fixture_hold";
+    if(!active(cancel))return "cancelled";
+    if(!raw||len>INPUT_CAP||!depth(raw,len))return "fixture_hold";
+    vr_embedding_manifest_plan *p=calloc(1,sizeof(*p));if(!p)return "internal";
+    const char *error="manifest_invalid";
+    p->doc=yyjson_read(raw,len,YYJSON_READ_NUMBER_AS_RAW);
+    yyjson_val *rows=p->doc?siblings(yyjson_doc_get_root(p->doc)):NULL;
+    if(!yyjson_is_arr(rows))goto fail;
+    p->count=yyjson_arr_size(rows);
+    /* Rust checks file count only AFTER full typed manifest decode. Do not
+     * allocate an oversized entry table. Validate each bounded JSON row first. */
+    if(p->count>FIXTURE_FILES){
+        size_t i,max;yyjson_val *row;
+        yyjson_arr_foreach(rows,i,max,row){
+            entry temp={0};
+            if(!active(cancel)){error="cancelled";goto fail;}
+            if(!sibling(row,&temp))goto fail;
+        }
+        error=p->count>100000U?"manifest_too_many":"fixture_hold";goto fail;
+    }
+    p->entries=calloc(p->count?p->count:1U,sizeof(*p->entries));
+    p->tree=calloc(p->count?p->count:1U,sizeof(*p->tree));
+    if(!p->entries||!p->tree){error="internal";goto fail;}
+    size_t i,max;yyjson_val *row;
+    yyjson_arr_foreach(rows,i,max,row){
+        if(!active(cancel)){error="cancelled";goto fail;}
+        if(!sibling(row,&p->entries[i]))goto fail;
+    }
+    if(!active(cancel)){error="cancelled";goto fail;}
+    p->phase=p->count?PLAN_READY:PLAN_DONE;*out=p;return NULL;
+fail:vr_embedding_manifest_free(p);return error;
+}
+bool vr_embedding_manifest_done(const vr_embedding_manifest_plan *p){return p&&p->phase==PLAN_DONE;}
+const char *vr_embedding_manifest_next(vr_embedding_manifest_plan *p,vr_embedding_manifest_file *file){
+    if(file)memset(file,0,sizeof(*file));
+    if(!p||!file||p->phase!=PLAN_READY||p->index>=p->count)return plan_fail(p,"fixture_hold");
+    entry *e=&p->entries[p->index];
+    if(!path_valid(e->path))return plan_fail(p,"path_invalid");
+    if(e->declared&&(e->size>UINT64_MAX-p->total||e->size+p->total>SNAPSHOT_CAP))
+        return plan_fail(p,"snapshot_limit");
+    *file=(vr_embedding_manifest_file){e->path.s,e->path.n,p->index,e->declared,e->size};
+    p->phase=PLAN_RESPONSE;return NULL;
+}
+const char *vr_embedding_manifest_response(vr_embedding_manifest_plan *p,size_t index,bool upstream_ok,bool create_ok){
+    if(!p||p->phase!=PLAN_RESPONSE||index!=p->index)return plan_fail(p,"fixture_hold");
+    if(!upstream_ok)return plan_fail(p,"upstream_failed");
+    if(!create_ok||!create_new(p->tree,p->index,&p->entries[p->index]))return plan_fail(p,"virtual_collision");
+    p->before=p->total;p->phase=PLAN_STREAM;return NULL;
+}
+const char *vr_embedding_manifest_chunk(vr_embedding_manifest_plan *p,size_t index,uint64_t bytes){
+    if(!p||p->phase!=PLAN_STREAM||index!=p->index)return plan_fail(p,"fixture_hold");
+    if(p->chunks>=FIXTURE_CHUNKS)return plan_fail(p,"fixture_hold");
+    ++p->chunks;
+    if(bytes>UINT64_MAX-p->total)return plan_fail(p,"size_overflow");
+    p->total+=bytes;
+    if(p->total>SNAPSHOT_CAP)return plan_fail(p,"snapshot_limit");
+    return NULL;
+}
+const char *vr_embedding_manifest_stream_failure(vr_embedding_manifest_plan *p,size_t index,bool upstream){
+    if(!p||p->phase!=PLAN_STREAM||index!=p->index)return plan_fail(p,"fixture_hold");
+    return plan_fail(p,upstream?"upstream_failed":"file_io");
+}
+const char *vr_embedding_manifest_sync(vr_embedding_manifest_plan *p,size_t index,bool sync_ok){
+    if(!p||p->phase!=PLAN_STREAM||index!=p->index)return plan_fail(p,"fixture_hold");
+    if(!sync_ok)return plan_fail(p,"file_io");
+    p->entries[p->index].actual=p->total-p->before;
+    ++p->index;p->phase=p->index==p->count?PLAN_DONE:PLAN_READY;return NULL;
+}
+const char *vr_embedding_manifest_take(vr_embedding_manifest_plan *p,uint64_t *total,char **out){
+    if(total)*total=0;
+    if(!p||!total||!out||*out||p->phase!=PLAN_DONE)return plan_fail(p,"fixture_hold");
+    *out=ledger(p->entries,p->count,p->total);
+    if(!*out)return plan_fail(p,"internal");
+    *total=p->total;p->phase=PLAN_TAKEN;return NULL;
+}
