@@ -16,6 +16,7 @@ option(VR_WITH_SAU_OBSERVED_WORKER_DRAFT "Build noninstallable observed SAU Work
 option(VR_WITH_SOCIAL_REVIEW_DRAFT "Build noninstallable social publication review source smoke" OFF)
 option(VR_WITH_EXPLICIT_AFTER_RENDER_PUBLICATION_DRAFT "Build noninstallable automatic after_render upstream source smoke" OFF)
 option(VR_WITH_BILI_OBSERVED_WORKER_DRAFT "Build noninstallable observed Bili Worker draft" OFF)
+option(VR_WITH_DYNAMIC_PROFILE_PUBLICATION_DRAFT "Build noninstallable dynamic automatic publication source draft" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -306,6 +307,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_executable(vr_social_review_draft EXCLUDE_FROM_ALL tests/publish_review_social_draft.c)
         target_link_libraries(vr_social_review_draft PRIVATE vr_services)
         target_compile_options(vr_social_review_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    endif()
+    if(VR_WITH_DYNAMIC_PROFILE_PUBLICATION_DRAFT)
+        add_executable(vr_dynamic_profile_publication_draft EXCLUDE_FROM_ALL
+            tests/dynamic_publish_profile_draft.c src/services/dynamic_publish_profile_draft.c
+            src/services/publish_all_prepare_draft.c)
+        target_link_libraries(vr_dynamic_profile_publication_draft PRIVATE vr_services vr_yyjson)
+        target_compile_options(vr_dynamic_profile_publication_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
     if(VR_WITH_EXPLICIT_AFTER_RENDER_PUBLICATION_DRAFT)
         add_executable(vr_explicit_after_render_publication_draft EXCLUDE_FROM_ALL

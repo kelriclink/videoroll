@@ -375,7 +375,7 @@ int vr_publish_all_prepare_auto_draft(vr_db_pool *db,const vr_config *cfg,const 
     const char *body,size_t length,const vr_publish_all_proof_adapters *ops,vr_publish_auto_recheck recheck,void *context,
     const atomic_bool *cancel,char **response,vr_error *e){
     if(!response)return fail(e,500,"internal server error");*response=NULL;
-#if !defined(VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION) || VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION != 1 || !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
+#if ((!defined(VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION) || VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION != 1) && (!defined(VR_ENABLE_QUALIFIED_DYNAMIC_PROFILE_PUBLICATION) || VR_ENABLE_QUALIFIED_DYNAMIC_PROFILE_PUBLICATION != 1)) || !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
     return fail(e,501,"automatic after_render upstream admission is not enabled");
 #endif
     if(!parent||!recheck)return fail(e,501,"automatic publication upstream proof not qualified");
