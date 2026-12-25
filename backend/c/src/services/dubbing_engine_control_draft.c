@@ -326,6 +326,279 @@ static bool service_verb(bool start,const atomic_bool *cancel){
  * mistaken direct call can only parse the bounded request and return 501.
  * A later reviewed caller must supply all raw ingress and execution
  * ownership proofs; do not replace this with client-controlled facts. */
+/* B102 native YouDub orchestration. These private typed operations require
+ * a separately qualified process/producer owner. Nothing supplies one in
+ * this tree. No request controls commands, paths, PID or operator identity. */
+typedef enum {YD_VOX, YD_MOSS} yd_provider;
+typedef enum {YD_ABSENT,YD_WARMING,YD_READY,YD_IDLE_RELEASED,YD_UNCERTAIN} yd_state;
+typedef struct {
+    yd_state state; yd_provider provider;
+    pid_t pid; uint64_t start_ticks; int pidfd;
+} yd_resident;
+typedef struct {
+    const char *runtime,*python,*bridge,*vox,*moss,*codec;
+} yd_paths;
+typedef struct {
+    /* Cooperating Rust/C/Python admission fence. Must remain held until
+     * leave; neither an advisory lock alone nor a status snapshot suffices. */
+    bool (*enter)(int dir,const yd_paths *,const atomic_bool *);
+    void (*leave)(void);
+    /* Observe pinned pidfd + starttime/UID/exe/exact argv/runtime env and
+     * owned Unix peer; ABSENT includes proof no unowned live socket.
+     * WARMING never infers readiness from the PID or absent socket.
+     * Each observation bounded 400ms; never return a borrowed pidfd. */
+    bool (*observe)(int dir,const yd_paths *,yd_resident *,const atomic_bool *);
+    /* Stop only the retained exact pidfd/start identity. TERM 5s then
+     * KILL 5s, revalidate identity; prove dead socket and own stale files. */
+    bool (*stop)(int dir,const yd_paths *,const yd_resident *);
+    /* Fixed .videoroll-native-gpu.lock ownership; no probe/spawn until
+     * producer fence and GPU gate are both qualified. Probe fixed
+     * nvidia-smi memory.free, first line, 8s attempts/2s gap, max3. */
+    bool (*gpu_enter)(int dir,const yd_paths *,const atomic_bool *);
+    void (*gpu_leave)(void);
+    bool (*gpu_free_mib)(int64_t *,const atomic_bool *);
+    /* Only trusted reviewed Python + bridge --serve, fixed provider/env,
+     * owned receipt, detached session, exact launch PID file and log
+     * offset before returning. Return true only for confirmed new child.
+     * Uncertain launch is retained, never a fabricated successful receipt. */
+    bool (*launch)(int dir,const yd_paths *,yd_provider,yd_resident *,const atomic_bool *);
+} yd_operator;
+static const yd_operator *qualified_youdub_operator(void){return NULL;}
+static bool yd_identity(const yd_resident *r){
+    return r->pid>=2&&r->start_ticks>0U&&r->pidfd>=0;
+}
+static void yd_clear(yd_resident *r){
+    if(r->pidfd>=0)close(r->pidfd);
+    *r=(yd_resident){.state=YD_UNCERTAIN,.pidfd=-1};
+}
+static bool yd_path(char out[PATH_MAX],const char *root,const char *suffix){
+    int n=snprintf(out,PATH_MAX,"%s/%s",root,suffix);
+    return n>0&&n<PATH_MAX;
+}
+static bool yd_entry(const char *root,const char *suffix,bool large){
+    char path[PATH_MAX];struct stat st;
+    return yd_path(path,root,suffix)&&trusted_entry(path,false,false)&&
+      lstat(path,&st)==0&&secure_meta(&st,false)&&(!large||st.st_size>1000000000LL);
+}
+static bool yd_ready(const yd_paths *p,yd_provider provider){
+    if(!trusted_entry(p->python,false,true)||
+       !yd_entry(p->runtime,"backend/app/pipeline.py",false)||
+       !yd_entry(p->runtime,"submodule/demucs/demucs/api.py",false))return false;
+    if(provider==YD_VOX)return yd_entry(p->vox,"model.safetensors",true)&&yd_entry(p->vox,"audiovae.pth",false);
+    if(!yd_entry(p->moss,"config.json",false)||!yd_entry(p->moss,"chat_template.jinja",false)||
+       !yd_entry(p->moss,"model.safetensors.index.json",false)||!yd_entry(p->codec,"config.json",false)||
+       !yd_entry(p->codec,"model.safetensors.index.json",false))return false;
+    char leaf[64];
+    for(unsigned i=1;i<=4U;++i){
+        (void)snprintf(leaf,sizeof(leaf),"model-%05u-of-00004.safetensors",i);
+        if(!yd_entry(p->moss,leaf,true))return false;
+    }
+    for(unsigned i=1;i<=2U;++i){
+        (void)snprintf(leaf,sizeof(leaf),"model-%05u-of-00002.safetensors",i);
+        if(!yd_entry(p->codec,leaf,true))return false;
+    }
+    return true;
+}
+#define YD_CONTROL "videoroll-control.json"
+#define YD_LOCK ".videoroll-control.lock"
+#define YD_START_LOCK ".videoroll-resident-start.lock"
+#define YD_CONTROL_CAP 65536U
+typedef struct {bool absent;struct stat before;yyjson_doc *value;} yd_control;
+static bool yd_same_stamp(const struct stat *a,const struct stat *b){
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_mode==b->st_mode&&
+      a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&a->st_nlink==b->st_nlink&&
+      a->st_size==b->st_size&&a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
+      a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+static bool yd_control_same(int dir,const yd_control *v){
+    struct stat now;
+    int rc=fstatat(dir,YD_CONTROL,&now,AT_SYMLINK_NOFOLLOW);
+    if(v->absent)return rc!=0&&errno==ENOENT;
+    return rc==0&&secure_meta(&now,false)&&now.st_nlink==1&&yd_same_stamp(&now,&v->before);
+}
+static bool yd_load(int dir,yd_control *v){
+    memset(v,0,sizeof(*v));char *raw=NULL,*canon=NULL;size_t n=0,cn=0;vr_json_document *doc=NULL;
+    vr_error e;int pin=openat(dir,YD_CONTROL,O_PATH|O_NOFOLLOW|O_CLOEXEC),fd=-1;
+    bool ok=false;
+    if(pin<0){if(errno!=ENOENT)return false;v->absent=true;v->value=yyjson_read("{}",2U,0);return v->value!=NULL;}
+    if(fstat(pin,&v->before)!=0||!secure_meta(&v->before,false)||v->before.st_nlink!=1||
+       v->before.st_size<0||v->before.st_size>YD_CONTROL_CAP||!yd_control_same(dir,v))goto done;
+    /* Reopen the pinned regular inode, never an unqualified path or device. */
+    char proc[64];struct stat opened;
+    (void)snprintf(proc,sizeof(proc),"/proc/self/fd/%d",pin);
+    fd=open(proc,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+    if(fd<0||fstat(fd,&opened)!=0||!yd_same_stamp(&opened,&v->before))goto done;
+    n=(size_t)v->before.st_size;raw=malloc(n+1U);if(!raw)goto done;
+    size_t used=0;while(used<n){ssize_t got=read(fd,raw+used,n-used);if(got<0&&errno==EINTR)continue;if(got<=0)goto done;used+=(size_t)got;}
+    char extra;ssize_t k;do k=read(fd,&extra,1U);while(k<0&&errno==EINTR);
+    if(k!=0||!yd_control_same(dir,v))goto done;
+    /* A malformed bounded file is retained, rather than overwriting unknown
+     * state. Original nonobject JSON is replaced with an object on write. */
+    if(!depth_ok(raw,n)||!vr_json_parse(raw,n,YD_CONTROL_CAP,&doc,&e)||
+       !vr_json_write_canonical(doc,YD_CONTROL_CAP,&canon,&cn,&e))goto done;
+    v->value=yyjson_read(canon,cn,0);ok=v->value!=NULL;
+done:
+    if(fd>=0)close(fd);close(pin);free(raw);free(canon);vr_json_document_free(doc);return ok;
+}
+static bool yd_named_lock(int dir,int fd,const char *fixed_name){
+    struct stat a,b;
+    return fd>=0&&fstat(fd,&a)==0&&fstatat(dir,fixed_name,&b,AT_SYMLINK_NOFOLLOW)==0&&
+      secure_meta(&a,false)&&secure_meta(&b,false)&&a.st_nlink==1&&b.st_nlink==1&&
+      a.st_dev==b.st_dev&&a.st_ino==b.st_ino;
+}
+static int yd_lock(int dir,const char *fixed_name,const atomic_bool *cancel){
+    int pin=openat(dir,fixed_name,O_PATH|O_NOFOLLOW|O_CLOEXEC),fd=-1;
+    if(pin<0){
+        if(errno!=ENOENT)return -1;
+        fd=openat(dir,fixed_name,O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0600);
+    }else{
+        struct stat a,b;char proc[64];
+        if(!yd_named_lock(dir,pin,fixed_name)||fstat(pin,&a)!=0){close(pin);return -1;}
+        (void)snprintf(proc,sizeof(proc),"/proc/self/fd/%d",pin);
+        fd=open(proc,O_RDWR|O_NONBLOCK|O_CLOEXEC);
+        bool exact=fd>=0&&fstat(fd,&b)==0&&a.st_dev==b.st_dev&&a.st_ino==b.st_ino;
+        close(pin);if(!exact){if(fd>=0)close(fd);return -1;}
+    }
+    if(!yd_named_lock(dir,fd,fixed_name)){if(fd>=0)close(fd);return -1;}
+    int64_t now=ms_now();if(now<0){close(fd);return -1;}const int64_t end=now+10000LL;
+    while(!cancelled(cancel)){
+        if(flock(fd,LOCK_EX|LOCK_NB)==0){if(yd_named_lock(dir,fd,fixed_name))return fd;break;}
+        if(errno!=EWOULDBLOCK&&errno!=EAGAIN)break;
+        now=ms_now();if(now<0||now>=end)break;
+        struct timespec delay={.tv_nsec=100000000L};(void)nanosleep(&delay,NULL);
+    }
+    close(fd);return -1;
+}
+static unsigned yd_busy(vr_db_pool *db,bool transition,const atomic_bool *cancel){
+    if(!transition)return 200U;
+    static const char py[]="SELECT count(*) FROM dubbing_jobs WHERE request_json->>'model_path' IN ('youdub:voxcpm2','youdub:moss-tts') AND status IN('queued','preparing','synthesizing','aligning','mixing','rendering','pause_requested','cancel_requested')";
+    static const char rs[]="SELECT count(*) FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id WHERE j.stage='dubbing' AND (j.state='awaiting' OR (j.state IN ('running','processing') AND j.lease_until>now()) OR (w.state IN ('running','paused') AND w.generation=j.generation AND j.state IN ('pending','running','processing')))";
+    vr_db_transaction *tx=NULL;vr_error e;bool python=false,rust=false;
+    bool ok=!cancelled(cancel)&&vr_db_transaction_begin(db,&tx,&e)&&
+      tx_command(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,&e)&&
+      tx_command(tx,"SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",0,NULL,&e)&&
+      tx_count(tx,py,0,NULL,&python,&e)&&tx_count(tx,rs,0,NULL,&rust,&e)&&!cancelled(cancel);
+    if(tx)vr_db_transaction_rollback(tx);
+    return !ok?500U:(python||rust?409U:200U);
+}
+typedef enum {YD_UNWRITTEN,YD_PERSISTED,YD_COMMIT_UNCERTAIN} yd_persist;
+static yd_persist yd_write(int dir,const yd_control *old,bool enabled,bool resident){
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);if(!doc)return YD_UNWRITTEN;
+    yyjson_val *original=yyjson_doc_get_root(old->value);
+    yyjson_mut_val *root=yyjson_is_obj(original)?yyjson_val_mut_copy(doc,original):yyjson_mut_obj(doc);
+    char *raw=NULL;size_t n=0;yd_persist result=YD_UNWRITTEN;
+    if(!root||!yyjson_mut_obj_put(root,yyjson_mut_str(doc,"enabled"),yyjson_mut_bool(doc,enabled))||
+       !yyjson_mut_obj_put(root,yyjson_mut_str(doc,"resident"),yyjson_mut_bool(doc,resident)))goto done;
+    yyjson_mut_doc_set_root(doc,root);raw=yyjson_mut_write(doc,0,&n);
+    if(!raw||!n||n>YD_CONTROL_CAP-1U||!yd_control_same(dir,old))goto done;
+    unsigned char random[16];char name[64];static const char hex[]="0123456789abcdef";
+    if(!random_bytes(random,sizeof(random)))goto done;
+    memcpy(name,".control-",9U);
+    for(size_t i=0;i<16U;++i){name[9U+i*2U]=hex[random[i]>>4];name[10U+i*2U]=hex[random[i]&15U];}
+    name[41]=0;
+    int fd=openat(dir,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(fd<0)goto done;
+    struct stat own,now;bool identified=fstat(fd,&own)==0&&secure_meta(&own,false)&&own.st_nlink==1,ok=identified;
+    size_t off=0;
+    while(ok&&off<n+1U){const char *src=off<n?raw+off:"\n";size_t remain=off<n?n-off:1U;ssize_t k=write(fd,src,remain);if(k<0&&errno==EINTR)continue;if(k<=0)ok=false;else off+=(size_t)k;}
+    if(ok)ok=fsync(fd)==0;
+    if(close(fd)!=0)ok=false;
+    bool named=identified&&fstatat(dir,name,&now,AT_SYMLINK_NOFOLLOW)==0&&now.st_dev==own.st_dev&&now.st_ino==own.st_ino;
+    if(ok&&named&&yd_control_same(dir,old)){
+        result=YD_COMMIT_UNCERTAIN;
+        if(renameat(dir,name,dir,YD_CONTROL)==0&&fsync(dir)==0)result=YD_PERSISTED;
+        goto done; /* Retain uncertainty after any rename attempt. */
+    }
+    if(named&&fstatat(dir,name,&now,AT_SYMLINK_NOFOLLOW)==0&&now.st_dev==own.st_dev&&now.st_ino==own.st_ino)(void)unlinkat(dir,name,0);
+done:
+    free(raw);yyjson_mut_doc_free(doc);return result;
+}
+static unsigned int yd_control_run(const vr_config *config,vr_db_pool *db,
+        const engine_request *req,const atomic_bool *cancel,char **body){
+    if(req->model_set)return reply(body,400U,"invalid input: model selection requires Index-Echo");
+    const yd_operator *op=qualified_youdub_operator();
+    /* No operator is available. Even if the outer B95 gate were changed,
+     * fail before querying paths, DB, files, GPU or process state. */
+    if(!op||!op->enter||!op->leave||!op->observe||!op->stop||!op->gpu_enter||!op->gpu_leave||!op->gpu_free_mib||!op->launch)
+        return reply(body,501U,"C native YouDub resident operator is not qualified");
+    yd_paths p={0};char py[PATH_MAX],vox[PATH_MAX];
+    p.runtime=config->youdub_runtime?config->youdub_runtime:getenv("VIDEOROLL_YOUDUB_RUNTIME");
+    if(!p.runtime)p.runtime="/DATA/youdub-runtime";
+    p.python=config->youdub_python?config->youdub_python:getenv("VIDEOROLL_YOUDUB_PYTHON");
+    if(!p.python){if(!yd_path(py,p.runtime,"venv/bin/python"))return reply(body,409U,"conflict: YouDub runtime not qualified");p.python=py;}
+    p.bridge=config->youdub_bridge?config->youdub_bridge:getenv("VIDEOROLL_V2_YOUDUB_BRIDGE");
+    p.vox=getenv("VOXCPM_MODEL_DIR");
+    if(!p.vox){if(!yd_path(vox,p.runtime,"models/OpenBMB__VoxCPM2-modelscope"))return reply(body,409U,"conflict: YouDub model path not qualified");p.vox=vox;}
+    p.moss=getenv("MOSS_TTS_MODEL_DIR");if(!p.moss)p.moss="/DATA/videoroll-moss-ab-20261203/models/MOSS-TTS-v1.5";
+    p.codec=getenv("MOSS_TTS_CODEC_DIR");if(!p.codec)p.codec="/DATA/videoroll-moss-ab-20261203/models/MOSS-Audio-Tokenizer";
+    if(cancelled(cancel)||!p.bridge||!trusted_entry(p.bridge,false,false))return reply(body,409U,"conflict: YouDub bridge not qualified");
+    int dir=trusted_dir(p.runtime,true),lock=-1,start=-1;unsigned status=500U;const char *detail="internal server error";
+    bool entered=false,gpu=false,newly=false;yd_control old={0};
+    yd_resident seen={.state=YD_UNCERTAIN,.pidfd=-1},launched={.state=YD_UNCERTAIN,.pidfd=-1};
+    yd_persist persisted=YD_UNWRITTEN;
+    if(dir<0||(lock=yd_lock(dir,YD_LOCK,cancel))<0){status=409U;detail="conflict: YouDub control lock busy or unqualified";goto done;}
+    if(!yd_load(dir,&old))goto done;
+    yyjson_val *root=yyjson_doc_get_root(old.value),*v=yyjson_obj_get(root,"tts_provider");
+    yd_provider provider=YD_VOX;
+    if(yyjson_is_str(v)){
+        const char *s=yyjson_get_str(v);size_t n=yyjson_get_len(v);
+        if(n==8U&&!memcmp(s,"moss-tts",8U))provider=YD_MOSS;
+        else if(n!=7U||memcmp(s,"voxcpm2",7U)){status=409U;detail="conflict: YouDub provider not qualified";goto done;}
+    }
+    const bool was=yyjson_is_true(yyjson_obj_get(root,"resident"));
+    const bool requested=(req->resident_set?req->resident:was)&&req->enabled;
+    if(req->enabled&&!yd_ready(&p,provider)){status=409U;detail=provider==YD_MOSS?"conflict: YouDub moss-tts runtime/model is not ready":"conflict: YouDub voxcpm2 runtime/model is not ready";goto done;}
+    /* Native restart is intentionally not a force-restart flag (Rust ignores
+     * it here); only the residency transition/disable active predicate. */
+    if(cancelled(cancel)||!op->enter(dir,&p,cancel))goto done;entered=true;
+    status=yd_busy(db,!req->enabled||requested!=was,cancel);
+    if(status!=200U){if(status==409U)detail="conflict: queued/running YouDub jobs must finish before disabling or changing model residency";goto done;}
+    status=502U;detail="upstream temporarily unavailable";
+    if((start=yd_lock(dir,YD_START_LOCK,cancel))<0)goto done;
+    int64_t now=ms_now();if(now<0)goto done;const int64_t end=now+(provider==YD_MOSS?1800000LL:180000LL);
+    for(;;){
+        if(cancelled(cancel)||!same_runtime(p.runtime,dir)||!yd_named_lock(dir,lock,YD_LOCK)||!yd_named_lock(dir,start,YD_START_LOCK)||!yd_control_same(dir,&old))goto done;
+        yd_clear(&seen);
+        if(!op->observe(dir,&p,&seen,cancel)||seen.state==YD_UNCERTAIN)goto done;
+        if(seen.state==YD_ABSENT){if(seen.pidfd>=0)goto done;break;}
+        if(!yd_identity(&seen))goto done;
+        if(!requested||((seen.state==YD_READY||seen.state==YD_IDLE_RELEASED)&&seen.provider!=provider)){
+            if(!op->stop(dir,&p,&seen))goto done;
+            yd_clear(&seen);
+            if(!op->observe(dir,&p,&seen,cancel)||seen.state!=YD_ABSENT||seen.pidfd>=0)goto done;
+            break;
+        }
+        if((seen.state==YD_READY||seen.state==YD_IDLE_RELEASED)&&seen.provider==provider)break;
+        if(seen.state!=YD_WARMING||!requested)goto done;
+        now=ms_now();if(now<0||now>=end)goto done;
+        struct timespec delay={.tv_nsec=500000000L};(void)nanosleep(&delay,NULL);
+    }
+    if(requested&&seen.state==YD_ABSENT){
+        if(cancelled(cancel)||!yd_ready(&p,provider)||!op->gpu_enter(dir,&p,cancel))goto done;
+        gpu=true;int64_t mib=0;
+        if(!op->gpu_free_mib(&mib,cancel)||mib<(provider==YD_MOSS?24000LL:12000LL)){
+            status=409U;detail="conflict: YouDub residency GPU memory gate not satisfied";goto done;
+        }
+        if(cancelled(cancel)||!same_runtime(p.runtime,dir)||!yd_named_lock(dir,lock,YD_LOCK)||!yd_named_lock(dir,start,YD_START_LOCK)||!yd_control_same(dir,&old))goto done;
+        if(!op->launch(dir,&p,provider,&launched,cancel)||!yd_identity(&launched)||launched.provider!=provider)goto done;
+        newly=true;
+    }
+    if(cancelled(cancel)||!same_runtime(p.runtime,dir)||!yd_named_lock(dir,lock,YD_LOCK)||!yd_named_lock(dir,start,YD_START_LOCK)||!yd_control_same(dir,&old))goto done;
+    persisted=yd_write(dir,&old,req->enabled,requested);
+    if(persisted!=YD_PERSISTED)goto done;
+    status=200U;
+done:
+    /* On a pre-rename error after actual new launch only, compensate by
+     * stopping the exact owned receipt. Never stop an existing reused
+     * resident or guess after uncertain rename/fsync/identity. */
+    if(newly&&persisted==YD_UNWRITTEN&&same_runtime(p.runtime,dir)&&
+       yd_named_lock(dir,lock,YD_LOCK)&&yd_named_lock(dir,start,YD_START_LOCK)&&yd_control_same(dir,&old))
+        (void)op->stop(dir,&p,&launched);
+    yd_clear(&seen);yd_clear(&launched);if(gpu)op->gpu_leave();
+    if(entered)op->leave();yyjson_doc_free(old.value);
+    if(start>=0)close(start);if(lock>=0)close(lock);if(dir>=0)close(dir);
+    return status==200U?vr_dubbing_status(config,db,false,cancel,body):reply(body,status,detail);
+}
+
 static bool engine_control_authority(void){return false;}
 
 unsigned int vr_dubbing_engine_control_draft(const vr_config *config,vr_db_pool *db,
@@ -342,10 +615,7 @@ unsigned int vr_dubbing_engine_control_draft(const vr_config *config,vr_db_pool 
         return reply(body,501U,"C native dubbing engine control is not enabled");
     const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
     if(!backend||strcmp(backend,"index-echo")){
-        if(req.model_set)return reply(body,400U,"invalid input: model selection requires Index-Echo");
-        /* Native YouDub resident process identity/socket/GPU and atomic
-         * control-file rollback are not yet migrated. Never approximate. */
-        return reply(body,501U,"C native YouDub engine control is not migrated yet");
+        return yd_control_run(config,db,&req,cancel,body);
     }
     if(req.resident_set||((req.restart||req.model_set)&&!req.enabled))
         return reply(body,400U,"invalid input: invalid Index-Echo service control");

@@ -7,7 +7,8 @@
  * this until the raw ingress, operator runtime trust, process identity and
  * isolated full-contract gates have been independently qualified.
  * Hard-false authority before environment/FS/DB/process (default 501);
- * Index-Echo branch orchestration; native YouDub explicitly held. */
+ * Index-Echo and native YouDub orchestration; resident process operator
+ * remains absent and separately hard-held. */
 unsigned int vr_dubbing_engine_control_draft(const vr_config *,vr_db_pool *,
         const char *body,size_t length,const atomic_bool *cancel,char **response,bool *plain_error);
 #endif
