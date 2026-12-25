@@ -2,6 +2,7 @@
 #include "videoroll/egress_fetch_lifecycle.h"
 #include "videoroll/youtube_rss_transport.h"
 #include "videoroll/youtube_home_transport.h"
+#include "videoroll/youtube_home_run.h"
 #include "videoroll/crypto.h"
 #include "yyjson.h"
 #include <openssl/evp.h>
@@ -1136,4 +1137,162 @@ done:
     vr_crypto_clear(body,sizeof(body));vr_crypto_clear(&target,sizeof(target));op->release(lease);
     if(!applied&&*outcome==VR_HOME_BROWSE_HELD)vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube Home transport held");
     return applied;
+}
+
+/* B170: exact single Home due/manual run context owner, source-only.
+ * Same optional TU as B160, not linked into the production route/worker. */
+struct vr_youtube_home_run {
+    vr_youtube_home_due *claim;
+    vr_youtube_home_browse *browse;
+    vr_youtube_home_run_state state;
+    vr_youtube_home_run_summary summary;
+    uint64_t heartbeat_interval;
+    int64_t heartbeat_at,last_clock;
+};
+static bool home_run_enabled(void){
+#if defined(VR_YOUTUBE_HOME_RUN_REVIEWED_FIXTURE_ONLY) && VR_YOUTUBE_HOME_RUN_REVIEWED_FIXTURE_ONLY == 1 && defined(VR_YOUTUBE_HOME_BROWSE_REVIEWED_FIXTURE_ONLY) && VR_YOUTUBE_HOME_BROWSE_REVIEWED_FIXTURE_ONLY == 1 && defined(VR_YOUTUBE_HOME_DUE_REVIEWED_FIXTURE_ONLY) && VR_YOUTUBE_HOME_DUE_REVIEWED_FIXTURE_ONLY == 1
+    return true;
+#else
+    return false;
+#endif
+}
+static bool home_run_gate_ok(const vr_youtube_home_run_gate *g,vr_youtube_home_run_context context){
+    if(!home_run_enabled()||!g||!g->independently_reviewed_owned_run||!g->due_gate.owned_database_validated||
+       !g->due_gate.isolated_synthetic_feed)return false;
+    switch(context){
+    case VR_HOME_RUN_WORKER_DUE:return g->worker_fixture_context;
+    case VR_HOME_RUN_CLI_DUE:return g->cli_fixture_context;
+    case VR_HOME_RUN_MANUAL_FORCE:return g->authenticated_manual_fixture;
+    default:return false;
+    }
+}
+static bool home_run_active(const atomic_bool *cancel){return !cancel||!atomic_load(cancel);}
+static vr_youtube_home_run_state home_run_stop(vr_youtube_home_run *r,vr_youtube_home_run_state state,vr_error *e,const char *detail){
+    if(r)r->state=state;
+    if(detail)vr_error_set(e,VR_ERROR_UNAVAILABLE,"%s",detail);
+    return state;
+}
+void vr_youtube_home_run_free(vr_youtube_home_run *r){
+    if(!r)return;
+    vr_youtube_home_browse_free(r->browse);vr_youtube_home_due_free(r->claim);free(r);
+}
+static bool home_run_next_heartbeat(vr_youtube_home_run *r){
+    int64_t now=now_ms();if(now<0||now<r->last_clock||now>INT64_MAX-(int64_t)r->heartbeat_interval*1000)return false;
+    r->last_clock=now;r->heartbeat_at=now+(int64_t)r->heartbeat_interval*1000;return true;
+}
+vr_youtube_home_run_state vr_youtube_home_run_begin(vr_db_pool *db,const vr_youtube_home_run_gate *gate,
+    vr_youtube_home_run_context context,int64_t configured_ttl,const atomic_bool *cancel,vr_youtube_home_run **out,vr_error *e){
+    if(!home_run_gate_ok(gate,context)||!db||!out||*out||!e||!home_run_active(cancel)){
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"synthetic Home run gate held");return VR_HOME_RUN_HELD;
+    }
+    vr_youtube_home_run *r=calloc(1,sizeof(*r));if(!r){vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"Home run owner allocation failed");return VR_HOME_RUN_ERROR;}
+    r->summary.context=context;r->summary.worker_tick_seconds=context==VR_HOME_RUN_WORKER_DUE?60U:0U;
+    int64_t ttl=configured_ttl<30?30:configured_ttl>3600?3600:configured_ttl;
+    r->heartbeat_interval=(uint64_t)ttl/3U;
+    if(r->heartbeat_interval<5U)r->heartbeat_interval=5U;
+    if(r->heartbeat_interval>60U)r->heartbeat_interval=60U;
+    vr_youtube_home_due_options options;
+    vr_youtube_home_due_result result=context==VR_HOME_RUN_MANUAL_FORCE?
+        vr_youtube_home_force_claim(db,&gate->due_gate,gate->authenticated_manual_fixture,ttl,cancel,&r->claim,&options,e):
+        vr_youtube_home_due_claim(db,&gate->due_gate,ttl,cancel,&r->claim,&options,e);
+    *out=r;
+    if(result==VR_HOME_DUE_CONFLICT)return home_run_stop(r,VR_HOME_RUN_CONFLICT,e,NULL);
+    if(result==VR_HOME_DUE_SKIPPED){
+        if(context==VR_HOME_RUN_MANUAL_FORCE){
+            vr_error_set(e,VR_ERROR_CONFLICT,"conflict: YouTube home scan did not run");
+            return home_run_stop(r,VR_HOME_RUN_CONFLICT,e,NULL);
+        }
+        vr_error_clear(e);return home_run_stop(r,VR_HOME_RUN_SKIPPED,e,NULL);
+    }
+    if(result!=VR_HOME_DUE_CLAIMED||!r->claim)
+        return home_run_stop(r,result==VR_HOME_DUE_HELD?VR_HOME_RUN_HELD:VR_HOME_RUN_ERROR,e,NULL);
+    vr_youtube_home_browse_gate bg={.independently_reviewed_synthetic_pages=true};
+    if(!home_run_active(cancel)||!home_run_next_heartbeat(r)||!vr_youtube_home_browse_begin(r->claim,&bg,&r->browse,e))
+        return home_run_stop(r,VR_HOME_RUN_HELD,e,"synthetic Home claim continuation held");
+    return home_run_stop(r,VR_HOME_RUN_NEEDS_PAGE,e,NULL);
+}
+vr_youtube_home_run_state vr_youtube_home_run_get_state(const vr_youtube_home_run *r){
+    return home_run_enabled()&&r?r->state:VR_HOME_RUN_HELD;
+}
+bool vr_youtube_home_run_summary_read(const vr_youtube_home_run *r,vr_youtube_home_run_summary *out){
+    if(!home_run_enabled()||!r||!out)return false;
+    *out=r->summary;return true;
+}
+bool vr_youtube_home_run_view(const vr_youtube_home_run *r,vr_youtube_home_run_intent *out){
+    if(!home_run_enabled()||!r||!out||!r->claim||!r->browse||r->state!=VR_HOME_RUN_NEEDS_PAGE)return false;
+    *out=(vr_youtube_home_run_intent){.context=r->summary.context,.heartbeat_interval_seconds=r->heartbeat_interval};
+    return vr_youtube_home_browse_next(r->browse,&out->page);
+}
+bool vr_youtube_home_run_heartbeat(vr_youtube_home_run *r,const atomic_bool *cancel,vr_error *e){
+    if(!home_run_enabled()||!r||!e||!r->claim||(r->state!=VR_HOME_RUN_NEEDS_PAGE&&r->state!=VR_HOME_RUN_READY&&r->state!=VR_HOME_RUN_FEED_FAILED))return false;
+    int64_t now=now_ms();
+    if(!home_run_active(cancel)||now<0||now<r->last_clock){
+        home_run_stop(r,VR_HOME_RUN_HELD,e,"synthetic Home heartbeat interrupted or clock held");return false;
+    }
+    r->last_clock=now;
+    if(now<r->heartbeat_at)return true;
+    if(!vr_youtube_home_due_renew(r->claim,cancel,e)||!home_run_next_heartbeat(r)||!home_run_active(cancel)){
+        home_run_stop(r,VR_HOME_RUN_HELD,e,"synthetic Home lease lost or heartbeat uncertain");return false;
+    }
+    vr_error_clear(e);return true;
+}
+vr_youtube_home_run_state vr_youtube_home_run_accept(vr_youtube_home_run *r,const vr_youtube_home_browse_page *input,
+    const atomic_bool *cancel,vr_error *e){
+    if(!home_run_enabled()||!r||!r->browse||!e||r->state!=VR_HOME_RUN_NEEDS_PAGE)return VR_HOME_RUN_HELD;
+    if(!vr_youtube_home_run_heartbeat(r,cancel,e))return VR_HOME_RUN_HELD;
+    vr_youtube_home_browse_state state=vr_youtube_home_browse_accept(r->browse,input,cancel,e);
+    if(state==VR_HOME_BROWSE_HELD)return home_run_stop(r,VR_HOME_RUN_HELD,e,NULL);
+    /* B158 whole parse may take time; do not rely on the pre-page renewal.
+     * No actual transport heartbeat worker exists in this draft. */
+    if(!vr_youtube_home_run_heartbeat(r,cancel,e))return VR_HOME_RUN_HELD;
+    if(state==VR_HOME_BROWSE_READY)return home_run_stop(r,VR_HOME_RUN_READY,e,NULL);
+    if(state==VR_HOME_BROWSE_FAILED)return home_run_stop(r,VR_HOME_RUN_FEED_FAILED,e,NULL);
+    if(state==VR_HOME_BROWSE_NEEDS_PAGE)return VR_HOME_RUN_NEEDS_PAGE;
+    return home_run_stop(r,VR_HOME_RUN_HELD,e,"synthetic Home browse phase held");
+}
+static vr_youtube_home_run_state home_run_applied(vr_youtube_home_run *r,bool applied,vr_youtube_home_browse_state outcome,
+    char **json,size_t *length,vr_error *e){
+    if(applied&&outcome==VR_HOME_BROWSE_READY&&*json&&*length){
+        r->summary.did_run=true;vr_error_clear(e);return home_run_stop(r,VR_HOME_RUN_COMPLETED,e,NULL);
+    }
+    if(applied&&outcome==VR_HOME_BROWSE_FAILED&&!*json&&!*length){
+        /* A successful failure-history update is not a successful run;
+         * original run_inner propagates its execute error after release. */
+        r->summary.known_failure_recorded=true;
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube Home scan failed");
+        return home_run_stop(r,VR_HOME_RUN_FAILED,e,NULL);
+    }
+    free(*json);*json=NULL;*length=0;
+    if(e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"Home result or committed receipt uncertain");
+    return home_run_stop(r,VR_HOME_RUN_HELD,e,NULL);
+}
+vr_youtube_home_run_state vr_youtube_home_run_finish(vr_youtube_home_run *r,const atomic_bool *cancel,
+    char **json,size_t *length,vr_error *e){
+    if(!home_run_enabled()||!r||!e||!json||*json||!length||!r->claim||!r->browse||
+       (r->state!=VR_HOME_RUN_READY&&r->state!=VR_HOME_RUN_FEED_FAILED))return VR_HOME_RUN_HELD;
+    *length=0;
+    if(!vr_youtube_home_run_heartbeat(r,cancel,e))return VR_HOME_RUN_HELD;
+    vr_youtube_home_browse_state outcome=VR_HOME_BROWSE_HELD;
+    bool applied=vr_youtube_home_browse_apply(&r->browse,r->claim,cancel,&outcome,json,length,e);
+    return home_run_applied(r,applied,outcome,json,length,e);
+}
+/* B160 private owner is absent; separate Home run transport authority
+ * also hard false until old settings snapshot/heartbeat/credentials
+ * independently qualified. No current process/timer/DB/transport invocation. */
+static bool home_run_native_authority(void){return false;}
+vr_youtube_home_run_state vr_youtube_home_run_native(vr_youtube_home_run *r,const atomic_bool *cancel,
+    char **json,size_t *length,vr_error *e){
+    if(!home_run_enabled()||!home_run_native_authority()){
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"native Home run transport held");return VR_HOME_RUN_HELD;
+    }
+    if(!r||!e||!json||*json||!length||!r->claim||!r->browse||r->state!=VR_HOME_RUN_NEEDS_PAGE)return VR_HOME_RUN_HELD;
+    *length=0;vr_youtube_home_run_intent intent;
+    if(!vr_youtube_home_run_view(r,&intent)||intent.page.page!=0U||!vr_youtube_home_run_heartbeat(r,cancel,e))
+        return home_run_stop(r,VR_HOME_RUN_HELD,e,"native Home run phase held");
+    /* B160 must own its sole initial B158 page sequence, never replace
+     * an in-progress synthetic page owner or take another DB claim. */
+    vr_youtube_home_browse_free(r->browse);r->browse=NULL;
+    vr_youtube_home_browse_state outcome=VR_HOME_BROWSE_HELD;
+    bool applied=vr_youtube_home_transport_execute_draft(r->claim,cancel,&outcome,json,length,e);
+    return home_run_applied(r,applied,outcome,json,length,e);
 }

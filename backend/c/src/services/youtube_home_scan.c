@@ -1282,48 +1282,66 @@ static bool due_check(vr_youtube_home_due *d,vr_error *e){
     if(ok&&!held)vr_error_set(e,VR_ERROR_CONFLICT,"YouTube home scan lease lost; refusing new workflows");
     return ok&&held;
 }
-vr_youtube_home_due_result vr_youtube_home_due_claim(vr_db_pool *database,const vr_youtube_home_due_gate *gate,
-    int64_t configured_ttl,const atomic_bool *cancel,vr_youtube_home_due **out,vr_youtube_home_due_options *options,vr_error *e){
+static vr_youtube_home_due_result home_claim_impl(vr_db_pool *database,const vr_youtube_home_due_gate *gate,
+    bool force,int64_t configured_ttl,const atomic_bool *cancel,vr_youtube_home_due **out,vr_youtube_home_due_options *options,vr_error *e){
     if(options)*options=(vr_youtube_home_due_options){0};
     if(!out||*out||!options||!e||!due_gate(gate)||!due_active(cancel))return VR_HOME_DUE_HELD;
     vr_error_clear(e);
     if(!database){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"missing Home due database");return VR_HOME_DUE_ERROR;}
-    bool paused=false;
-    if(!vr_download_queue_paused(database,&paused,e))return VR_HOME_DUE_ERROR;
-    if(paused)return VR_HOME_DUE_SKIPPED;
+    if(!force){
+        bool paused=false;
+        if(!vr_download_queue_paused(database,&paused,e))return VR_HOME_DUE_ERROR;
+        if(paused)return VR_HOME_DUE_SKIPPED;
+    }
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;vr_youtube_home_due *d=NULL;
     vr_youtube_home_due_result status=VR_HOME_DUE_ERROR;unsigned long changed=0;
     char start[40],until[40],uuid[37],compact[33]={0};
-    if(!vr_db_transaction_begin(database,&tx,e)||!due_timeout(tx,e)||!tx_query(tx,
+    if(!vr_db_transaction_begin(database,&tx,e)||!due_timeout(tx,e))goto done;
+    if(force){
+        /* Original run_inner(force=true) inserts a missing settings row
+         * inside the same transaction, before taking its row lock. */
+        if(!tx_query(tx,"INSERT INTO app_settings(key,value_json,version) VALUES($1,'{}'::jsonb,1) ON CONFLICT(key) DO NOTHING",
+            1,(const char *const[]){VR_YOUTUBE_HOME_SETTINGS_KEY},&r,e))goto done;
+        vr_db_result_free(r);r=NULL;
+    }
+    if(!tx_query(tx,
         "SELECT COALESCE(value_json->'home_scan_enabled'='true'::jsonb,false),"
         DUE_NUMBER("home_scan_interval_minutes") ","
         "COALESCE(jsonb_typeof(value_json->'home_scan_lock_owner')='string' AND value_json->>'home_scan_lock_owner'<>'',false),"
         DUE_TIMESTAMP("home_scan_lock_until") "," DUE_TIMESTAMP("home_scan_last_finished_at") "," DUE_TIMESTAMP("home_scan_last_started_at") ","
         DUE_NUMBER("home_scan_limit") ",COALESCE(value_json->'home_scan_long_videos_only'='true'::jsonb,false),"
         DUE_NUMBER("home_scan_min_duration_seconds") ","
-        DUE_LONG("home_scan_lock_until") " OR " DUE_LONG("home_scan_last_finished_at") " OR " DUE_LONG("home_scan_last_started_at")
+        DUE_LONG("home_scan_lock_until") " OR " DUE_LONG("home_scan_last_finished_at") " OR " DUE_LONG("home_scan_last_started_at") ","
+        DUE_LONG("home_scan_lock_until")
         " FROM app_settings WHERE key=$1 FOR UPDATE",1,(const char *const[]){VR_YOUTUBE_HOME_SETTINGS_KEY},&r,e))goto done;
     if(vr_db_result_rows(r)==0U){status=VR_HOME_DUE_SKIPPED;goto done;}
     if(vr_db_result_rows(r)!=1U)goto done;
-    bool enabled=false,owner=false,long_only=false,long_timestamp=false;
-    if(!due_bool(r,0U,&enabled)||!due_bool(r,2U,&owner)||!due_bool(r,7U,&long_only)||!due_bool(r,9U,&long_timestamp))goto done;
-    if(!enabled){status=VR_HOME_DUE_SKIPPED;goto done;}
-    if(long_timestamp){status=VR_HOME_DUE_HELD;goto done;}
+    bool enabled=false,owner=false,long_only=false,long_timestamp=false,long_lock=false;
+    if(!due_bool(r,0U,&enabled)||!due_bool(r,2U,&owner)||!due_bool(r,7U,&long_only)||
+       !due_bool(r,9U,&long_timestamp)||!due_bool(r,10U,&long_lock))goto done;
+    if(!force&&!enabled){status=VR_HOME_DUE_SKIPPED;goto done;}
+    if((!force&&long_timestamp)||(force&&owner&&long_lock)){status=VR_HOME_DUE_HELD;goto done;}
     const char *lock_until=vr_db_result_value(r,0U,3U,NULL),*finished=vr_db_result_value(r,0U,4U,NULL),*started=vr_db_result_value(r,0U,5U,NULL);
     due_time now,baseline,expiration;
     if(!due_clock(&now))goto done;
     if(owner&&lock_until){
         if(!due_parse(lock_until,&expiration)){status=VR_HOME_DUE_HELD;goto done;}
-        if(due_cmp(expiration,now)>0){status=VR_HOME_DUE_SKIPPED;goto done;}
+        if(due_cmp(expiration,now)>0){
+            status=force?VR_HOME_DUE_CONFLICT:VR_HOME_DUE_SKIPPED;
+            if(force)vr_error_set(e,VR_ERROR_CONFLICT,"conflict: YOUTUBE_HOME_SCAN_ALREADY_RUNNING: another home scan is active");
+            goto done;
+        }
     }
-    const char *chosen=finished?finished:started;
-    int64_t interval=due_i64(vr_db_result_value(r,0U,1U,NULL),60);
-    if(interval<1)interval=1;
-    if(interval>1440)interval=1440;
-    if(chosen){
-        if(!due_parse(chosen,&baseline)){status=VR_HOME_DUE_HELD;goto done;}
-        baseline.sec+=interval*60;
-        if(due_cmp(now,baseline)<0){status=VR_HOME_DUE_SKIPPED;goto done;}
+    if(!force){
+        const char *chosen=finished?finished:started;
+        int64_t interval=due_i64(vr_db_result_value(r,0U,1U,NULL),60);
+        if(interval<1)interval=1;
+        if(interval>1440)interval=1440;
+        if(chosen){
+            if(!due_parse(chosen,&baseline)){status=VR_HOME_DUE_HELD;goto done;}
+            baseline.sec+=interval*60;
+            if(due_cmp(now,baseline)<0){status=VR_HOME_DUE_SKIPPED;goto done;}
+        }
     }
     uint64_t limit=due_u64(vr_db_result_value(r,0U,6U,NULL),10);
     if(limit<1U)limit=1U;
@@ -1335,12 +1353,19 @@ vr_youtube_home_due_result vr_youtube_home_due_claim(vr_db_pool *database,const 
     d->database=database;d->ttl=configured_ttl<30?30:configured_ttl>3600?3600:configured_ttl;
     d->options=(vr_youtube_home_due_options){(size_t)limit,long_only,minimum};
     if(now.sec>INT64_MAX-d->ttl||!due_text(now,start)||!due_text((due_time){now.sec+d->ttl,now.nano},until)||!random_uuid(uuid,compact,e))goto done;
-    int n=snprintf(d->owner,sizeof(d->owner),"youtube-router:c-due:%ld:%s",(long)getpid(),compact);
+    int n=snprintf(d->owner,sizeof(d->owner),force?"youtube-router:c-force:%ld:%s":"youtube-router:c-due:%ld:%s",(long)getpid(),compact);
     if(n<1||(size_t)n>=sizeof(d->owner))goto done;
     if(!due_active(cancel)){status=VR_HOME_DUE_HELD;goto done;}
-    if(!tx_query(tx,"UPDATE app_settings SET value_json=value_json||jsonb_build_object("
+    /* Original force acquire object(old) defaults nonobjects to {}, so
+     * JSONB array/scalar concatenation must never create an array lease. */
+    static const char force_update[]="UPDATE app_settings SET value_json="
+        "(CASE WHEN jsonb_typeof(value_json)='object' THEN value_json ELSE '{}'::jsonb END)||jsonb_build_object("
         "'home_scan_lock_owner',$2::text,'home_scan_lock_until',$3::text,'home_scan_last_started_at',$4::text),"
-        "version=version+1,updated_at=now() WHERE key=$1",4,
+        "version=version+1,updated_at=now() WHERE key=$1";
+    static const char due_update[]="UPDATE app_settings SET value_json=value_json||jsonb_build_object("
+        "'home_scan_lock_owner',$2::text,'home_scan_lock_until',$3::text,'home_scan_last_started_at',$4::text),"
+        "version=version+1,updated_at=now() WHERE key=$1";
+    if(!tx_query(tx,force?force_update:due_update,4,
         (const char *const[]){VR_YOUTUBE_HOME_SETTINGS_KEY,d->owner,until,start},&r,e)||
         !affected(r,&changed,e)||changed!=1UL)goto done;
     if(!due_active(cancel)){status=VR_HOME_DUE_HELD;goto done;}
@@ -1353,6 +1378,20 @@ done:
     if(status==VR_HOME_DUE_SKIPPED||status==VR_HOME_DUE_CLAIMED)vr_error_clear(e);
     else if(status==VR_HOME_DUE_HELD)vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube Home due state outside qualified bounds");
     return status;
+}
+vr_youtube_home_due_result vr_youtube_home_due_claim(vr_db_pool *database,const vr_youtube_home_due_gate *gate,
+    int64_t configured_ttl,const atomic_bool *cancel,vr_youtube_home_due **out,vr_youtube_home_due_options *options,vr_error *e){
+    return home_claim_impl(database,gate,false,configured_ttl,cancel,out,options,e);
+}
+vr_youtube_home_due_result vr_youtube_home_force_claim(vr_db_pool *database,const vr_youtube_home_due_gate *gate,
+    bool trusted_manual_fixture,int64_t configured_ttl,const atomic_bool *cancel,
+    vr_youtube_home_due **out,vr_youtube_home_due_options *options,vr_error *e){
+#if defined(VR_YOUTUBE_HOME_RUN_REVIEWED_FIXTURE_ONLY) && VR_YOUTUBE_HOME_RUN_REVIEWED_FIXTURE_ONLY == 1 && defined(VR_YOUTUBE_HOME_BROWSE_REVIEWED_FIXTURE_ONLY) && VR_YOUTUBE_HOME_BROWSE_REVIEWED_FIXTURE_ONLY == 1
+    if(trusted_manual_fixture)return home_claim_impl(database,gate,true,configured_ttl,cancel,out,options,e);
+#else
+    (void)database;(void)gate;(void)trusted_manual_fixture;(void)configured_ttl;(void)cancel;(void)out;(void)options;
+#endif
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"synthetic Home manual force gate held");return VR_HOME_DUE_HELD;
 }
 #undef DUE_LONG
 #undef DUE_TIMESTAMP

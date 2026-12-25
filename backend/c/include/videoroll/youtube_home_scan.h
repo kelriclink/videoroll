@@ -18,11 +18,17 @@ bool vr_youtube_home_scan_run_json(vr_db_pool *database, const vr_config *config
 typedef struct vr_youtube_home_due vr_youtube_home_due;
 typedef struct {bool owned_database_validated,isolated_synthetic_feed;} vr_youtube_home_due_gate;
 typedef struct {size_t limit;bool long_only;uint64_t min_duration_seconds;} vr_youtube_home_due_options;
-typedef enum {VR_HOME_DUE_HELD=0,VR_HOME_DUE_SKIPPED,VR_HOME_DUE_CLAIMED,VR_HOME_DUE_ERROR} vr_youtube_home_due_result;
+typedef enum {VR_HOME_DUE_HELD=0,VR_HOME_DUE_SKIPPED,VR_HOME_DUE_CLAIMED,VR_HOME_DUE_ERROR,VR_HOME_DUE_CONFLICT} vr_youtube_home_due_result;
 /* configured_ttl is the already parsed source TTL (900 default), clamped
  * 30..3600; this adapter does not read ambient environment. */
 vr_youtube_home_due_result vr_youtube_home_due_claim(vr_db_pool *,const vr_youtube_home_due_gate *,
     int64_t configured_ttl,const atomic_bool *,vr_youtube_home_due **,vr_youtube_home_due_options *,vr_error *);
+/* Separate dormant manual force admission; requires independently proven
+ * authenticated synthetic manual context and an additional compile gate.
+ * Does not activate the existing live manual endpoint. */
+vr_youtube_home_due_result vr_youtube_home_force_claim(vr_db_pool *,const vr_youtube_home_due_gate *,
+    bool trusted_manual_fixture,int64_t configured_ttl,const atomic_bool *,
+    vr_youtube_home_due **,vr_youtube_home_due_options *,vr_error *);
 /* Owned typed options only; no settings/credential or mutation. */
 bool vr_youtube_home_due_view(const vr_youtube_home_due *,vr_youtube_home_due_options *);
 /* Renewal only on exact active owner; no expired lease revival. */
