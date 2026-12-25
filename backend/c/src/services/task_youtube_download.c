@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/task_youtube_download.h"
@@ -10,6 +11,9 @@
 #include "videoroll/youtube_sources.h"
 #include "youtube_asset_time.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1028,6 +1032,50 @@ done:
     return status;
 }
 
+/* Rust valid_media checks metadata, not a readable regular-file descriptor.
+ * Walk pinned directory descriptors, no symlink following, and inspect the
+ * leaf without opening its contents (a directory, FIFO or empty file is false). */
+static int enqueue_media(const char *root,const char *key,vr_error *error){
+    size_t n=strlen(key);char path[1025];
+    if(!vr_storage_key_valid(key,n)){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid storage key");return -1;}
+    memcpy(path,key,n+1U);
+    int dir=open(root,O_PATH|O_DIRECTORY|O_CLOEXEC);
+    if(dir<0){vr_error_set(error,VR_ERROR_INTERNAL,"storage root is unavailable");return -1;}
+    char *part=path;
+    for(;;){
+        char *slash=strchr(part,'/');if(slash)*slash='\0';
+        int fd=openat(dir,part,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+        int cause=errno;close(dir);
+        if(fd<0){if(cause==ENOENT){vr_error_clear(error);return 0;}vr_error_set(error,VR_ERROR_INTERNAL,"storage path is unavailable");return -1;}
+        struct stat st;
+        if(fstat(fd,&st)){close(fd);vr_error_set(error,VR_ERROR_INTERNAL,"storage path is unavailable");return -1;}
+        if(S_ISLNK(st.st_mode)){close(fd);vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"symbolic link in storage path");return -1;}
+        if(!slash){close(fd);vr_error_clear(error);return S_ISREG(st.st_mode)&&st.st_size>0?1:0;}
+        if(!S_ISDIR(st.st_mode)){close(fd);vr_error_set(error,VR_ERROR_INTERNAL,"storage path is unavailable");return -1;}
+        dir=fd;part=slash+1;
+    }
+}
+static bool enqueue_command(vr_db_transaction *tx,const char *sql,int n,const char *const args[],vr_error *error){
+    vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,n,args,&r,error);vr_db_result_free(r);return ok;
+}
+static int enqueue_workflow_receipt(vr_db_pool *db,const char *workflow,vr_error *error){
+    vr_db_result *r=NULL;int status=500;
+    static const char read_flow[]="SELECT CASE WHEN created_at IS NULL OR updated_at IS NULL OR NOT isfinite(created_at) OR NOT isfinite(updated_at)"
+       " OR extract(year FROM created_at AT TIME ZONE 'UTC')>262142 OR extract(year FROM updated_at AT TIME ZONE 'UTC')>262142 THEN false ELSE true END"
+       " FROM vr2_workflows WHERE id=$1::uuid";
+    if(!vr_db_query_params(db,read_flow,1,&workflow,&r,error))goto done;
+    if(vr_db_result_rows(r)==0U){vr_error_set(error,VR_ERROR_NOT_FOUND,"workflow %s",workflow);status=404;goto done;}
+    const char *v=vr_db_result_value(r,0U,0U,NULL);
+    if(!v||strcmp(v,"t"))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!vr_db_query_params(db,"SELECT EXISTS(SELECT 1 FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='download')",1,&workflow,&r,error))goto done;
+    v=vr_db_result_value(r,0U,0U,NULL);
+    if(v&&!strcmp(v,"t"))status=200;
+    else if(v&&!strcmp(v,"f")){vr_error_set(error,VR_ERROR_UNAVAILABLE,"download stage was not persisted");status=502;}
+done:
+    vr_db_result_free(r);if(status==500)vr_error_set(error,VR_ERROR_INTERNAL,"internal server error");return status;
+}
+
 int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
                                           const char *storage_root,
                                           const char *task_id,
@@ -1060,40 +1108,40 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
         " ELSE 'ok' END FROM assets WHERE task_id=$1::uuid"
         " AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1";
     static const char latest_workflow_sql[] =
-        "SELECT state,current_stage,configuration @> $2::jsonb"
+        "SELECT state,current_stage,NOT EXISTS(SELECT 1 FROM jsonb_each($2::jsonb) x"
+        " WHERE configuration->x.key IS DISTINCT FROM x.value),id::text"
         " FROM vr2_workflows WHERE task_id=$1::uuid"
         " ORDER BY generation DESC LIMIT 1 FOR UPDATE";
     static const char overrides[] =
         "{\"manual_download_only\":true,\"manual_download_enqueued\":true,"
         "\"legacy_auto_runtime_profile\":false,\"auto_publish\":false,"
         "\"auto_publish_platforms\":[],\"auto_dub_p2\":false}";
-    static const char insert_sql[] =
+    static const char insert_workflow_sql[] =
         "WITH previous AS (SELECT generation,configuration FROM vr2_workflows"
         " WHERE task_id=$1::uuid ORDER BY generation DESC LIMIT 1),"
         " base AS (SELECT COALESCE((SELECT generation FROM previous),0)+1 AS generation,"
-        " COALESCE((SELECT configuration FROM previous),'{}'::jsonb) AS configuration),"
-        " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+        " COALESCE((SELECT configuration FROM previous),'{}'::jsonb) AS configuration)"
+        " INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
         " SELECT gen_random_uuid(),$1::uuid,generation,'running','download',"
+        " CASE WHEN jsonb_typeof(configuration)='object' THEN"
         " (configuration-ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
         " 'p1_first','parallel_echo','parallel_youdub','post_publish_p2',"
-        " 'post_publish_auto_append']::text[])||$2::jsonb FROM base"
-        " RETURNING id,generation),"
-        " job AS (INSERT INTO operation_inbox(id,operation_key,status,request_json,workflow_id,"
-        " task_id,stage,generation,max_attempts,runtime_engine)"
-        " SELECT gen_random_uuid(),'vr2:'||id::text||':download:'||generation::text,"
-        " 'pending','{}'::jsonb,id,$1::uuid,'download',generation,4,'rust-v2'"
-        " FROM workflow RETURNING id,workflow_id),"
-        " task AS (UPDATE tasks SET status='created'::task_status,error_code=NULL,"
-        " error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
-        " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
-        " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',"
-        " jsonb_build_object('generation',generation,'stage','download') FROM workflow)"
-        " SELECT jsonb_build_object('task_id',$1::uuid,'status','queued')::text FROM job";
+        " 'post_publish_auto_append']::text[])||$2::jsonb ELSE configuration END FROM base"
+        " RETURNING id::text,generation::text";
+    static const char insert_job_sql[] =
+        "INSERT INTO operation_inbox(id,operation_key,request_json,workflow_id,task_id,stage,generation,max_attempts,runtime_engine)"
+        " VALUES(gen_random_uuid(),'vr2:'||$1::uuid::text||':download:'||$3::integer::text,'{}'::jsonb,"
+        " $1::uuid,$2::uuid,'download',$3::integer,4,'rust-v2') ON CONFLICT(operation_key) DO NOTHING";
+    static const char clear_task_sql[] =
+        "UPDATE tasks SET status='created'::task_status,error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid";
+    static const char restart_event_sql[] =
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES(gen_random_uuid(),$1::uuid,NULL,"
+        " 'workflow.restarted_from_stage',jsonb_build_object('generation',$2::integer,'stage','download'))";
     vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
     int status = 500;
     const char *value;
-    char operation_key[64];
+    char operation_key[64], workflow_id[37]={0}, generation[16]={0};
 
     if (json != NULL) *json = NULL;
     if (database == NULL || storage_root == NULL || task_id == NULL ||
@@ -1204,9 +1252,16 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
                              "unable to copy raw video key");
                 goto done;
             }
-            int media = raw_copy == NULL ? 0 : valid_media(storage_root, raw_copy, error);
+            int media = raw_copy == NULL ? 0 : enqueue_media(storage_root, raw_copy, error);
             free(raw_copy);
-            if (media < 0) goto done;
+            if (media < 0) {
+                if(error->code==VR_ERROR_INVALID_ARGUMENT) {
+                    const char *why=strcmp(error->message,"symbolic link in storage path")==0?"symbolic link in storage path":"invalid storage key";
+                    if(!plain_error(transaction,"invalid input: ",why,json,error)) goto done;
+                    status=400;
+                }
+                goto done;
+            }
             if (media == 1) {
                 if (!task_status_json(transaction, task_id, "completed", json, error)) goto done;
                 status = 200;
@@ -1256,48 +1311,6 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
         goto done;
     }
 
-    if (!vr_db_transaction_query(transaction, latest_workflow_sql, 2,
-            (const char *const[]){task_id, overrides}, &result, error)) goto done;
-    if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
-        vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 3U) {
-        vr_error_set(error, VR_ERROR_INTERNAL,
-                     "latest YouTube workflow lookup returned an invalid result");
-        goto done;
-    }
-    if (vr_db_result_rows(result) == 1U) {
-        const char *flow_state = vr_db_result_value(result, 0U, 0U, NULL);
-        const char *stage = vr_db_result_value(result, 0U, 1U, NULL);
-        const char *matches = vr_db_result_value(result, 0U, 2U, NULL);
-        if (flow_state != NULL && strcmp(flow_state, "unknown") == 0) {
-            vr_db_result_free(result);
-            result = NULL;
-            if (!plain_error(transaction, "conflict: ",
-                    "uncertain external workflow must be reconciled first", json, error)) goto done;
-            status = 409;
-            goto done;
-        }
-        if (flow_state != NULL && strcmp(flow_state, "running") == 0 &&
-            stage != NULL && strcmp(stage, "download") == 0 &&
-            matches != NULL && strcmp(matches, "t") == 0) {
-            vr_db_result_free(result);
-            result = NULL;
-            if (!task_status_json(transaction, task_id, "queued", json, error)) goto done;
-            status = 200;
-            goto done;
-        }
-        if (flow_state != NULL && (strcmp(flow_state, "running") == 0 ||
-                                   strcmp(flow_state, "paused") == 0)) {
-            vr_db_result_free(result);
-            result = NULL;
-            if (!plain_error(transaction, "conflict: ",
-                    "another workflow is active or paused; stop or resume it before restarting",
-                    json, error)) goto done;
-            status = 409;
-            goto done;
-        }
-    }
-    vr_db_result_free(result);
-    result = NULL;
     if (!vr_db_transaction_query(transaction, publication_fence_sql, 1,
             (const char *const[]){task_id}, &result, error)) goto done;
     value = vr_db_result_value(result, 0U, 0U, NULL);
@@ -1317,20 +1330,66 @@ int vr_task_youtube_download_enqueue_json(vr_db_pool *database,
     }
     vr_db_result_free(result);
     result = NULL;
-    if (!vr_db_transaction_query(transaction, insert_sql, 2,
+    if (!vr_db_transaction_query(transaction, latest_workflow_sql, 2,
             (const char *const[]){task_id, overrides}, &result, error)) goto done;
     if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
-        vr_db_result_rows(result) != 1U || vr_db_result_columns(result) != 1U) {
-        vr_error_set(error, VR_ERROR_UNAVAILABLE,
-                     "download stage was not persisted");
+        vr_db_result_rows(result) > 1U || vr_db_result_columns(result) != 4U) {
+        vr_error_set(error, VR_ERROR_INTERNAL,
+                     "latest YouTube workflow lookup returned an invalid result");
         goto done;
     }
-    value = vr_db_result_value(result, 0U, 0U, NULL);
-    if (value == NULL || (*json = strdup(value)) == NULL) {
-        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY,
-                     "unable to copy queued download response");
-        goto done;
+    if (vr_db_result_rows(result) == 1U) {
+        const char *flow_state = vr_db_result_value(result, 0U, 0U, NULL);
+        const char *stage = vr_db_result_value(result, 0U, 1U, NULL);
+        const char *matches = vr_db_result_value(result, 0U, 2U, NULL);
+        if (flow_state != NULL && strcmp(flow_state, "unknown") == 0) {
+            vr_db_result_free(result);
+            result = NULL;
+            if (!plain_error(transaction, "conflict: ",
+                    "uncertain external workflow must be reconciled first", json, error)) goto done;
+            status = 409;
+            goto done;
+        }
+        if (flow_state != NULL && strcmp(flow_state, "running") == 0 &&
+            stage != NULL && strcmp(stage, "download") == 0) {
+            if(matches==NULL)goto done;
+            if(strcmp(matches,"t")!=0) {
+                vr_db_result_free(result);result=NULL;
+                if(!plain_error(transaction,"conflict: ","same stage already running with different settings; cannot mutate an active generation",json,error))goto done;
+                status=409;goto done;
+            }
+            const char *id=vr_db_result_value(result,0U,3U,NULL);
+            if(!id||strlen(id)!=36U)goto done;
+            memcpy(workflow_id,id,37U);
+            vr_db_result_free(result);result=NULL;
+            if(!task_status_json(transaction,task_id,"queued",json,error))goto done;
+            status=200;goto done;
+        }
+        if (flow_state != NULL && (strcmp(flow_state, "running") == 0 ||
+                                   strcmp(flow_state, "paused") == 0)) {
+            vr_db_result_free(result);
+            result = NULL;
+            if (!plain_error(transaction, "conflict: ",
+                    "another workflow is active or paused; stop or resume it before restarting",
+                    json, error)) goto done;
+            status = 409;
+            goto done;
+        }
     }
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(transaction, insert_workflow_sql, 2,
+            (const char *const[]){task_id, overrides}, &result, error)) goto done;
+    if (vr_db_result_type(result) != VR_DB_RESULT_ROWS ||
+        vr_db_result_rows(result)!=1U || vr_db_result_columns(result)!=2U) goto done;
+    const char *id=vr_db_result_value(result,0U,0U,NULL),*gen=vr_db_result_value(result,0U,1U,NULL);
+    if(!id||strlen(id)!=36U||!gen||strlen(gen)>=sizeof(generation))goto done;
+    memcpy(workflow_id,id,37U);memcpy(generation,gen,strlen(gen)+1U);
+    vr_db_result_free(result);result=NULL;
+    if(!enqueue_command(transaction,insert_job_sql,3,(const char *const[]){workflow_id,task_id,generation},error)||
+       !enqueue_command(transaction,clear_task_sql,1,(const char *const[]){task_id},error)||
+       !enqueue_command(transaction,restart_event_sql,2,(const char *const[]){workflow_id,generation},error)||
+       !task_status_json(transaction,task_id,"queued",json,error))goto done;
     status = 200;
 done:
     vr_db_result_free(result);
@@ -1341,6 +1400,23 @@ done:
                 free(*json);
                 *json = NULL;
                 return 500;
+            }
+            transaction=NULL;
+            /* Rust commits restart_at before reading WorkflowInfo and then checks the
+             * actual persisted download job. A suppressed INSERT is a 502, not a
+             * rollback of a generation the scheduler already committed. */
+            if(workflow_id[0]) {
+                const int post=enqueue_workflow_receipt(database,workflow_id,error);
+                if(post!=200){
+                    free(*json);*json=NULL;
+                    if(post==404){
+                        char detail[100];
+                        snprintf(detail,sizeof(detail),"{\"detail\":\"resource not found: workflow %s\"}",workflow_id);
+                        *json=strdup(detail);
+                        if(!*json)return 500;
+                    }
+                    return post;
+                }
             }
         } else {
             vr_db_transaction_rollback(transaction);

@@ -2446,14 +2446,12 @@ static int resume_recent_failed_tasks(struct lws *wsi, vr_http_session *session,
 static int enqueue_youtube_download(struct lws *wsi, vr_http_session *session,
                                     const vr_http_context *context,
                                     const char *path) {
-    char task_id[37];
+    char task_id[37], invalid_uuid[VR_HTTP_PATH_CAPACITY+256U];
     char *response = NULL;
     vr_error error;
     int status;
-    if (!task_uuid_from_path(path, "/actions/youtube_download_enqueue", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid task_id\"}");
-    }
+    if (!read_uuid_from_path(path,"/tasks/","task_id","/actions/youtube_download_enqueue",task_id,invalid_uuid))
+        return queue_response_with_type(wsi,session,400U,invalid_uuid,"text/plain; charset=utf-8",NULL,NULL);
     status = vr_task_youtube_download_enqueue_json(context->database,
         context->config->storage_root, task_id, &response, &error);
     if (response == NULL) {
@@ -2461,12 +2459,12 @@ static int enqueue_youtube_download(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi, session,
             status == HTTP_STATUS_BAD_REQUEST ? HTTP_STATUS_BAD_REQUEST :
                 status == HTTP_STATUS_NOT_FOUND ? HTTP_STATUS_NOT_FOUND :
-                HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                status == HTTP_STATUS_BAD_GATEWAY ? HTTP_STATUS_BAD_GATEWAY : HTTP_STATUS_INTERNAL_SERVER_ERROR,
             status == HTTP_STATUS_BAD_REQUEST
                 ? "{\"detail\":\"invalid download enqueue request\"}"
                 : status == HTTP_STATUS_NOT_FOUND
-                    ? "{\"detail\":\"resource not found: V2-owned task not found\"}"
-                    : "{\"detail\":\"internal server error\"}");
+                    ? "{\"detail\":\"resource not found\"}"
+                    : status==HTTP_STATUS_BAD_GATEWAY ? "{\"detail\":\"upstream temporarily unavailable\"}" : "{\"detail\":\"internal server error\"}");
     }
     const int queued = queue_response(wsi, session, (unsigned int)status, response);
     free(response);
