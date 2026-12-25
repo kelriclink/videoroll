@@ -222,6 +222,23 @@ static bool view(vr_json_document *out,const vr_json_document *d,bool preserve_r
 #undef ROOT_BOOL
     return true;
 }
+bool vr_subtitle_asr_external_diagnostic_view(const char *raw,size_t length,char **response,vr_error *e){
+    if(!response||*response||!raw)return false;
+    vr_json_document *d=NULL,*out=NULL;size_t n=0;
+    bool ok=vr_asr_stored_json_parse(raw,length,ASR_MAX,&d,e)&&vr_json_parse("{}",2,ASR_MAX,&out,e);
+    if(ok){
+        vr_json_value ext=field(d,vr_json_root_value(d),"external_whisper");
+        ok=set_url(out,string(d,ext,"base_url",env("SUBTITLE_EXTERNAL_WHISPER_BASE_URL","")),e)&&
+           vr_json_object_set_i64(out,"external_whisper_batch_size",integer(d,ext,"batch_size",env_i("SUBTITLE_EXTERNAL_WHISPER_BATCH_SIZE",1),1,32,true),e)&&
+           vr_json_object_set_bool(out,"external_whisper_vad_enabled",boolean(d,ext,"vad_enabled",env_b("SUBTITLE_EXTERNAL_WHISPER_VAD_ENABLED",true)),e)&&
+           set_double(out,"external_whisper_vad_threshold",number(d,ext,"vad_threshold",env_f("SUBTITLE_EXTERNAL_WHISPER_VAD_THRESHOLD",.5),.1,.95),true,e)&&
+           vr_json_object_set_i64(out,"external_whisper_min_silence_ms",integer(d,ext,"min_silence_ms",env_i("SUBTITLE_EXTERNAL_WHISPER_MIN_SILENCE_MS",2000),50,5000,true),e)&&
+           vr_json_object_set_i64(out,"external_whisper_speech_pad_ms",integer(d,ext,"speech_pad_ms",env_i("SUBTITLE_EXTERNAL_WHISPER_SPEECH_PAD_MS",400),0,2000,false),e)&&
+           vr_json_object_set_bool(out,"external_whisper_condition_on_previous_text",boolean(d,ext,"condition_on_previous_text",env_b("SUBTITLE_EXTERNAL_WHISPER_CONDITION_ON_PREVIOUS_TEXT",true)),e)&&
+           vr_json_write(out,response,&n,e);
+    }
+    vr_json_document_free(d);vr_json_document_free(out);return ok;
+}
 bool vr_subtitle_asr_settings_read(vr_db_pool *db,char **response,vr_error *e) {
     vr_db_result *res=NULL;vr_json_document *raw=NULL,*out=NULL;*response=NULL;
     if (!vr_db_query_params(db,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.asr'),'{}'::jsonb)::text",

@@ -11,7 +11,7 @@ typedef struct {
     /* Actual model effect evidence is private to worker, not HTTP body.
      * Unknown-null retained is possible. Clear refuses uncertainty. */
     void *retained_model;
-    unsigned retained_kind; /* 1 download, 2 delete, 3 upload (stream owns ticket) */
+    unsigned retained_kind; /* 1 download, 2 delete, 3 upload (stream owns ticket), 4 diagnostic internal owner */
     bool model_ownership_uncertain,model_effect_confirmed;
 } vr_subtitle_browser_result;
 void vr_subtitle_browser_result_clear(vr_subtitle_browser_result *);

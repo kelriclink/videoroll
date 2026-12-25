@@ -42,6 +42,9 @@ static void held(vr_subtitle_browser_result *r){
 #include <pthread.h>
 #include <stdatomic.h>
 #include <strings.h>
+#if defined(VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS == 1
+#include "videoroll/subtitle_diagnostic_route.h"
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
 #include "videoroll/model_download_route.h"
 #include "videoroll/subtitle_model_delete_draft.h"
@@ -57,6 +60,10 @@ typedef struct {const char *bytes;size_t length;} span;
  * client bool/header can substitute normalized LWS URI. Request consumed
  * once, owned by worker; cancel/stopping/lane outlive all worker effects. */
 static unsigned char authority;
+#if defined(VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS == 1
+/* No registration/constructor for private diagnostic authority. */
+static unsigned char diagnostic_authority;
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
 /* No constructors/producers. Distinct trusted raw/auth worker, model
  * operator registration, parser admission and parser event evidence. */
@@ -70,6 +77,11 @@ struct vr_subtitle_browser_request {
     const vr_config *config;
     vr_db_pool *database;
     atomic_bool consumed;
+#if defined(VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS == 1
+    const unsigned char *diagnostic_marker;
+    const vr_diagnostic_route_owner *diagnostic_owner;
+    int64_t diagnostic_deadline;
+#endif
 #if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
     const unsigned char *model_marker,*upload_parser_marker;
     const vr_snapshot_operator_input *download_owner;
@@ -179,11 +191,19 @@ static const route routes[]={
     {"get_intel_hardware_view","GET","/api/v1/subtitle/hardware/intel","","",VR_SUBTITLE_PARAM_NONE,INTEL,IO,NO_LANE},
     {"get_task_subtitle_quality","GET","/api/v1/subtitle/tasks/","/quality","task_id",VR_SUBTITLE_PARAM_UUID,QUALITY,IO,SELF},
     {"get_task_translation_context","GET","/api/v1/subtitle/tasks/","/translation-context","task_id",VR_SUBTITLE_PARAM_UUID,CONTEXT,IO,SELF},
+#if defined(VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS == 1
+    {"translate_test","POST","/api/v1/subtitle/translate/test","","",VR_SUBTITLE_PARAM_NONE,TRANSLATE_TEST,BODY|WRITE|IO|DEFAULT_QUERY,SELF},
+    {"test_embedding","POST","/api/v1/subtitle/embedding/test","","",VR_SUBTITLE_PARAM_NONE,EMBED_TEST,BODY|WRITE|IO|DEFAULT_QUERY,SELF},
+    {"test_external_whisper","POST","/api/v1/subtitle/asr/external/test","","",VR_SUBTITLE_PARAM_NONE,ASR_EXTERNAL,BODY|WRITE|IO|DEFAULT_QUERY,SELF},
+    {"test_groq_whisper","POST","/api/v1/subtitle/asr/groq/test","","",VR_SUBTITLE_PARAM_NONE,ASR_GROQ,BODY|WRITE|IO|DEFAULT_QUERY,SELF},
+    {"test_cloudflare_workers_ai","POST","/api/v1/subtitle/asr/cloudflare/test","","",VR_SUBTITLE_PARAM_NONE,ASR_CF,BODY|WRITE|IO|DEFAULT_QUERY,SELF},
+#else
     {"translate_test","POST","/api/v1/subtitle/translate/test","","",VR_SUBTITLE_PARAM_NONE,TRANSLATE_TEST,BODY,DIRECT},
     {"test_embedding","POST","/api/v1/subtitle/embedding/test","","",VR_SUBTITLE_PARAM_NONE,EMBED_TEST,BODY,NO_LANE},
     {"test_external_whisper","POST","/api/v1/subtitle/asr/external/test","","",VR_SUBTITLE_PARAM_NONE,ASR_EXTERNAL,BODY,NO_LANE},
     {"test_groq_whisper","POST","/api/v1/subtitle/asr/groq/test","","",VR_SUBTITLE_PARAM_NONE,ASR_GROQ,BODY,NO_LANE},
     {"test_cloudflare_workers_ai","POST","/api/v1/subtitle/asr/cloudflare/test","","",VR_SUBTITLE_PARAM_NONE,ASR_CF,BODY,NO_LANE},
+#endif
     {"test_model_download_proxy","POST","/api/v1/subtitle/models/proxy/test","","",VR_SUBTITLE_PARAM_NONE,PROXY_TEST,BODY,NO_LANE},
     {"download_whisper_model","POST","/api/v1/subtitle/models/download","","",VR_SUBTITLE_PARAM_NONE,WHISPER_DOWNLOAD,BODY,NO_LANE},
 #if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
@@ -592,6 +612,21 @@ void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
             status=501;
 #endif
             break;
+#if defined(VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_DIAGNOSTIC_EFFECTS == 1
+        case TRANSLATE_TEST:case EMBED_TEST:case ASR_EXTERNAL:case ASR_GROQ:case ASR_CF:
+            if(request->diagnostic_marker==&diagnostic_authority&&request->diagnostic_owner&&lane&&
+               secondary(WRITE|IO)&&!stopped(request)){
+                vr_diagnostic_route_kind kind=op->op==TRANSLATE_TEST?VR_DIAG_ROUTE_TRANSLATE:
+                    op->op==EMBED_TEST?VR_DIAG_ROUTE_EMBEDDING:op->op==ASR_EXTERNAL?VR_DIAG_ROUTE_ASR_EXTERNAL:
+                    op->op==ASR_GROQ?VR_DIAG_ROUTE_ASR_GROQ:VR_DIAG_ROUTE_ASR_CLOUDFLARE;
+                vr_diagnostic_route_result result={0};
+                vr_subtitle_diagnostic_route_execute(kind,db,lane,request->diagnostic_owner,body,n,
+                    request->diagnostic_deadline,request->cancel,&result);
+                status=(int)result.status;plain=result.plain;payload=result.body;
+                if(result.ownership_uncertain){ownership_uncertain=true;retained_kind=4U;status=501;}
+            }
+            break;
+#else
         case TRANSLATE_TEST:
             status=vr_translate_test_validate(db,body,n,&detail,&plain,&error);
             break;
@@ -607,6 +642,7 @@ void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
         case ASR_CF:
             status=vr_subtitle_asr_test_preflight(VR_ASR_TEST_CLOUDFLARE,body,n,request->cancel,&payload,&plain);
             break;
+#endif
         case PROXY_TEST:
             status=vr_subtitle_model_proxy_test_preflight(body,n,request->cancel,&payload,&plain);
             break;
