@@ -1506,6 +1506,13 @@ int vr_remote_preflight_consume(vr_remote_preflight **owner,const vr_remote_pref
     const char *body,size_t body_length,char **response,size_t *response_length,vr_error *error) {
     vr_error local_error;
     if(!error)error=&local_error;
+    if(response&&*response){
+        /* Reject an occupied output without discarding it; ticket remains
+         * one-shot even on caller error, as the original staged contract. */
+        vr_remote_preflight_abort(owner);
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"remote response requires empty owned slot");
+        return 500;
+    }
     if(response)*response=NULL;
     if(response_length)*response_length=0U;
     /* Transfer ownership even on rejection; never leave a reusable ticket.

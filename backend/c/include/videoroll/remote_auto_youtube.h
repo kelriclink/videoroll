@@ -35,7 +35,8 @@ typedef struct {
  * Caller owns one slot (never copies pointers), DB outlives ticket. */
 int vr_remote_preflight_begin(vr_db_pool *,const vr_remote_preflight_gate *,
     const char *authorization,const char *idempotency,vr_remote_preflight **out,vr_error *);
-/* Always consumes/clears ticket, even rejection. Abort on transport close. */
+/* Always consumes/clears ticket, even rejection. Abort on transport close.
+ * Response output owner must be empty; occupied response is preserved. */
 int vr_remote_preflight_consume(vr_remote_preflight **owner,const vr_remote_preflight_gate *,
     const char *body,size_t body_length,char **response,size_t *response_length,vr_error *);
 void vr_remote_preflight_abort(vr_remote_preflight **owner);
