@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_publish_lifecycle_draft.h"
 #include "videoroll/sau_direct_admission.h"
+#include "videoroll/publish_cancel_reconcile.h"
 #include "videoroll/storage.h"
 #include "videoroll/crypto.h"
 #include "subtitle_request.h"
@@ -15,6 +16,13 @@
 #define PENDING " WHERE t.runtime_owner='rust' AND " VR_SAU_PENDING_FENCE VR_SAU_PENDING_READY
 static bool hold(vr_error *e,const char *s){vr_error_set(e,VR_ERROR_CONFLICT,"%s",s);return false;}
 static bool active(const atomic_bool *c){return !c||!atomic_load(c);}
+static bool batch_enabled(void){
+#if defined(VR_ENABLE_QUALIFIED_SAU_BATCH_LIFECYCLE) && VR_ENABLE_QUALIFIED_SAU_BATCH_LIFECYCLE == 1
+    return true;
+#else
+    return false;
+#endif
+}
 static bool distinct(const char *self,const char *init){
     char a[128],b[128];ssize_t n=readlink(self,a,sizeof(a)),m=readlink(init,b,sizeof(b));
     return n>0&&m>0&&n<(ssize_t)sizeof(a)&&m<(ssize_t)sizeof(b)&&(n!=m||memcmp(a,b,(size_t)n));
@@ -122,9 +130,25 @@ bool vr_sau_publish_claim_draft(vr_db_pool *db,bool enabled,const char *m,unsign
            !active(cancel)||!marker_tx(tx,m,&r,e)||!commit(&tx,e))goto done;
         *result=VR_SAU_DRAFT_ACKNOWLEDGED;ok=true;goto done;
     }
-    /* Original batch reconciler owns aggregate writes. This draft may
-     * observe pending batch work but never claim it until integrated. */
-    if(*w->batch){ok=true;goto done;}
+    /* Batch claim remains hard-held in normal source build. In a
+     * future separately qualified fixture build, lock exact owned batch and
+     * require the expected target before any lease acquisition. */
+    if(*w->batch){
+        if(!batch_enabled()){ok=true;goto done;}
+        if(!query(tx,"SELECT id::text FROM publish_batches WHERE id=$1::uuid AND task_id=$2::uuid FOR UPDATE",
+           2,(const char *const[]){w->batch,w->task},&r,e)||vr_db_result_rows(r)!=1U)goto done;
+        const char *target_params[]={w->batch,w->task,w->platform,*w->account?w->account:NULL};
+        if(!pred(tx,"WITH b AS MATERIALIZED (SELECT CASE WHEN jsonb_typeof(expected_targets)='array'"
+           " AND octet_length(expected_targets::text)<=65536 THEN expected_targets ELSE '[]'::jsonb END AS items"
+           " FROM publish_batches WHERE id=$1::uuid AND task_id=$2::uuid),"
+           " targets AS (SELECT CASE WHEN jsonb_typeof(x.v->'platform')='string' THEN x.v->>'platform' END p,"
+           " CASE WHEN jsonb_typeof(x.v->'account_id')='string' AND x.v->>'account_id'<>'' THEN x.v->>'account_id' ELSE 'default' END a,"
+           " CASE WHEN jsonb_typeof(x.v->'key')='string' AND x.v->>'key'<>'' THEN x.v->>'key' END k"
+           " FROM b CROSS JOIN LATERAL jsonb_array_elements(items) x(v))"
+           " SELECT count(*) BETWEEN 1 AND 64 AND count(DISTINCT p||':'||a)=count(*)"
+           " AND COALESCE(bool_and(p IN ('bilibili','douyin','xiaohongshu','kuaishou') AND (k IS NULL OR k=p||':'||a)),false)"
+           " AND COALESCE(bool_or(p=$3::text AND a=COALESCE($4::text,'default')),false) FROM targets",4,target_params,&r,&yes,e)||!yes)goto done;
+    }
     w->account_valid=false;
     if(*w->account){
         if(!pred(tx,"SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1::uuid AND is_active AND check_state='valid' AND platform::text=$2)",2,(const char *const[]){w->account,w->platform},&r,&yes,e))goto done;
@@ -144,7 +168,7 @@ done:
 }
 bool vr_sau_publish_media_snapshot_draft(vr_db_pool *db,const char *m,const vr_sau_draft_work *w,
     const atomic_bool *cancel,bool *owned,vr_error *e){
-    if(!owned)return false;*owned=false;if(!work_ok(w))return hold(e,"SAU work identity not qualified");
+    if(!owned)return false;*owned=false;if(!work_ok(w)||(*w->batch&&!batch_enabled()))return hold(e,"SAU work identity not qualified");
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false,yes=false;
     if(!begin(db,m,cancel,&tx,&r,e)||!lock_parent(tx,w,&r,e)||!lock_ledgers(tx,w,&r,e))goto done;
     const char *p[]={w->job,w->task,w->owner};
@@ -176,7 +200,7 @@ bool vr_sau_publish_start_draft(const vr_sau_draft_work *w,vr_error *e){
  * Never synthesize submitted/published or a platform receipt. */
 bool vr_sau_publish_finish_draft(vr_db_pool *db,const char *m,const vr_sau_draft_work *w,vr_sau_draft_outcome outcome,
     const atomic_bool *cancel,vr_error *e){
-    if(!work_ok(w)||*w->batch)return hold(e,"SAU finalization requires qualified nonbatch lease");
+    if(!work_ok(w)||(*w->batch&&!batch_enabled()))return hold(e,"SAU finalization requires qualified nonbatch lease");
     bool expired=outcome==VR_SAU_DRAFT_EXPIRED;
     const char *message=NULL,*state=expired?"unknown":"failed",*parent=expired?"publishing":"failed";
     switch(outcome){
@@ -189,11 +213,11 @@ bool vr_sau_publish_finish_draft(vr_db_pool *db,const char *m,const vr_sau_draft
     }
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false,yes=false;
     if(!begin(db,m,cancel,&tx,&r,e)||!lock_parent(tx,w,&r,e)||!lock_ledgers(tx,w,&r,e))goto done;
-    const char *params[]={w->event,w->job,w->task,*w->account?w->account:NULL,w->owner,w->key,w->platform,expired?"true":"false"};
+    const char *params[]={w->event,w->job,w->task,*w->account?w->account:NULL,w->owner,w->key,w->platform,expired?"true":"false",*w->batch?w->batch:NULL};
     /* Exact owner and cross-ledger identity, no external evidence. A
      * before-start failure cannot overwrite even one started marker. */
     if(!pred(tx,"SELECT EXISTS(SELECT 1" JOIN " WHERE e.id=$1::uuid AND j.id=$2::uuid AND j.task_id=$3::uuid "
-       " AND j.account_id IS NOT DISTINCT FROM $4::uuid AND j.batch_id IS NULL AND j.platform::text=$7 "
+       " AND j.account_id IS NOT DISTINCT FROM $4::uuid AND j.batch_id IS NOT DISTINCT FROM $9::uuid AND j.platform::text=$7 "
        " AND j.operation_key=$6 AND j.state::text='submitting' AND j.lease_owner=$5 AND e.lease_owner=$5 AND i.lease_owner=$5 "
        " AND j.lease_until IS NOT NULL AND e.lease_until IS NOT NULL AND i.lease_until IS NOT NULL "
        " AND e.status='native_running' AND e.delivered_at IS NULL AND e.event_type='publish.dispatch' AND e.aggregate_type='publish_job' "
@@ -202,15 +226,15 @@ bool vr_sau_publish_finish_draft(vr_db_pool *db,const char *m,const vr_sau_draft
        " AND COALESCE(j.external_id,'')='' AND COALESCE(j.external_url,'')='' AND COALESCE(j.bvid,'')='' AND COALESCE(j.aid,'')='' "
        " AND NOT EXISTS(SELECT 1 FROM outbox_events dup WHERE dup.operation_key=e.operation_key AND dup.id<>e.id) "
        " AND (CASE WHEN $8::boolean THEN j.lease_until<=now() AND e.lease_until<=now() AND i.lease_until<=now() "
-       " ELSE j.started_at IS NULL AND i.started_at IS NULL AND j.finished_at IS NULL AND NOT j.upload_active AND j.upload_progress=0 END))",8,params,&r,&yes,e)||!yes)goto done;
-    const char *pj[]={w->job,w->owner,state,message,w->task,*w->account?w->account:NULL,w->key,w->platform,expired?"true":"false"};
+       " ELSE j.started_at IS NULL AND i.started_at IS NULL AND j.finished_at IS NULL AND NOT j.upload_active AND j.upload_progress=0 END))",9,params,&r,&yes,e)||!yes)goto done;
+    const char *pj[]={w->job,w->owner,state,message,w->task,*w->account?w->account:NULL,w->key,w->platform,expired?"true":"false",*w->batch?w->batch:NULL};
     if(!active(cancel)||!changed(tx,"WITH receipt AS MATERIALIZED (SELECT jsonb_build_object('driver','sau','runtime','rust','returncode',NULL::integer,'timed_out',false,"
       "'started',$9::boolean,'message',$4::text,'receipt_verified',false) AS value) UPDATE publish_jobs SET state=$3::publish_state,"
       "response_json=CASE WHEN response_json IS NULL THEN receipt.value WHEN jsonb_typeof(response_json)='object' THEN response_json||receipt.value||jsonb_build_object('previous_response',response_json)"
       " ELSE receipt.value||jsonb_build_object('previous_response',response_json) END,finished_at=COALESCE(finished_at,now()),lease_owner=NULL,lease_until=NULL,"
       " heartbeat_at=now(),updated_at=now() FROM receipt WHERE id=$1::uuid AND lease_owner=$2 AND state::text='submitting' AND task_id=$5::uuid "
-      " AND account_id IS NOT DISTINCT FROM $6::uuid AND batch_id IS NULL AND operation_key=$7 AND platform::text=$8 AND COALESCE(external_id,'')='' "
-      " AND COALESCE(external_url,'')='' AND COALESCE(bvid,'')='' AND COALESCE(aid,'')=''",9,pj,&r,e))goto done;
+      " AND account_id IS NOT DISTINCT FROM $6::uuid AND batch_id IS NOT DISTINCT FROM $10::uuid AND operation_key=$7 AND platform::text=$8 AND COALESCE(external_id,'')='' "
+      " AND COALESCE(external_url,'')='' AND COALESCE(bvid,'')='' AND COALESCE(aid,'')=''",10,pj,&r,e))goto done;
     const char *in[]={w->key,w->owner,state,w->job};
     if(!changed(tx,"WITH receipt AS MATERIALIZED (SELECT jsonb_build_object('status',$3::text,'job_id',$4::text) AS value) "
        "UPDATE operation_inbox SET status='completed',result_json=CASE WHEN result_json IS NULL THEN receipt.value "
@@ -223,7 +247,9 @@ bool vr_sau_publish_finish_draft(vr_db_pool *db,const char *m,const vr_sau_draft
        " AND aggregate_id=$4 AND event_type='publish.dispatch' AND task_name='social_publisher.process_job' AND args_json->'args'=jsonb_build_array($4::text)",4,ev,&r,e))goto done;
     const char *pp[]={w->task,*w->generation?w->generation:NULL};
     if(!pred(tx,"SELECT runtime_owner='rust' AND stopped_status IS NULL AND status::text<>'canceled' AND ($2::int IS NULL OR restart_generation=$2::int) FROM tasks WHERE id=$1::uuid",2,pp,&r,&yes,e))goto done;
-    if(yes){
+    if(yes&&*w->batch){
+        if(!active(cancel)||!vr_publish_native_sau_batch_reconcile_draft(tx,w->task,w->batch,w->job,w->event,*w->generation?w->generation:NULL,m,e))goto done;
+    }else if(yes){
         const char *tp[]={w->task,parent,expired?"SOCIAL_PUBLISH_UNKNOWN":"SOCIAL_PUBLISH_FAILED",message};
         if(!query(tx,"UPDATE tasks SET status=$2::task_status,error_code=$3,error_message=$4,updated_at=now() WHERE id=$1::uuid AND status::text NOT IN ('published','canceled')",4,tp,&r,e))goto done;
     }
@@ -269,9 +295,9 @@ bool vr_sau_publish_recover_expired_draft(vr_db_pool *db,const char *m,const ato
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);if(!ok)return false;
     for(size_t i=0;i<n;++i){
-        /* Original historical recovery has no generation. Hold batch until
-         * the real batch reconciler is integrated; never reacquire lease. */
-        if(*items[i].batch)continue;
+        /* Historical recovery has no generation. Batch uses the same
+         * qualified owned terminal transaction; never reacquire lease. */
+        if(*items[i].batch&&!batch_enabled())continue;
         if(!active(cancel)||!vr_sau_publish_finish_draft(db,m,&items[i],VR_SAU_DRAFT_EXPIRED,cancel,e))return false;
         ++*count;
     }

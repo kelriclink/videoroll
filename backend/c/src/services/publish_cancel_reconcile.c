@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* This module only records uncertainty and admits database outbox receipts.
  * Caller owns the original Task -> Workflow -> Job locks and transaction. */
@@ -146,7 +147,7 @@ static bool settle_parent(vr_db_transaction *tx,const char *task,const char *bat
            execute(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES(gen_random_uuid(),$1::uuid,$2::uuid,$3::text,jsonb_build_object('batch_id',$4::uuid,'confirmed',$5::boolean,'batch_state',$6::text))",6,(const char *const[]){flow,job,success?"workflow.succeeded":"job.unknown",batch,confirmed,target},e);
 }
 #define CHRONO_VALID(col) "CASE WHEN " col " IS NULL THEN true WHEN NOT isfinite(" col ") THEN false WHEN extract(year FROM " col " AT TIME ZONE 'UTC')>262142 THEN false ELSE true END"
-static bool reconcile(vr_db_transaction *tx,const char *task,const char *batch,vr_error *e){
+static bool reconcile(vr_db_transaction *tx,const char *task,const char *batch,bool native_events,vr_error *e){
     vr_db_result *b=NULL,*r=NULL;yyjson_doc *expected=NULL,*outcomes=NULL,*request=NULL,*historical=NULL;
     target_list keys={0};key_set seen={0};bool ok=false;
     const char *p[]={task,batch};
@@ -158,7 +159,7 @@ static bool reconcile(vr_db_transaction *tx,const char *task,const char *batch,v
     batch_state target=evaluate(&keys,r,yyjson_doc_get_root(outcomes));const char *name=state_name(target);
     vr_db_result_free(r);r=NULL;free_targets(&keys);
     if(!execute(tx,"UPDATE publish_batches SET state=$2::text,finished_at=CASE WHEN $2::text='succeeded' AND state<>'succeeded' THEN now() WHEN $3::boolean THEN COALESCE(finished_at,now()) ELSE NULL END,updated_at=now() WHERE id=$1::uuid",3,(const char *const[]){batch,name,target==ACTIVE?"false":"true"},e))goto done;
-    if(target!=ACTIVE){
+    if(native_events&&target!=ACTIVE){
         bool prior_same=col_eq(b,0,0,name);
         if(prior_same&&!col_eq(b,0,4,"t")){internal(e);goto done;}
         if((!prior_same||col_eq(b,0,3,"t"))&&!enqueue(tx,task,batch,target,false,NULL,e))goto done;
@@ -191,12 +192,101 @@ static bool reconcile(vr_db_transaction *tx,const char *task,const char *batch,v
     const char *code=active||all_succeeded?NULL:good?"PUBLISH_PARTIAL_FAILURE":"PUBLISH_FAILED";
     const char *message=active||all_succeeded?NULL:good?"one or more publish targets failed; retry only failed targets":"all publish targets failed";
     if(!execute(tx,"UPDATE tasks SET status=$2::task_status,error_code=$3::text,error_message=$4::text,updated_at=now() WHERE id=$1::uuid AND status<>'canceled'::task_status",4,(const char *const[]){task,status,code,message},e))goto done;
-    if(all_succeeded&&cleanup_allowed&&!enqueue(tx,task,batch,target,true,finished,e))goto done;
+    if(native_events&&all_succeeded&&cleanup_allowed&&!enqueue(tx,task,batch,target,true,finished,e))goto done;
     request=doc_col(b,0,5);if(!request){internal(e);goto done;}
     ok=settle_parent(tx,task,batch,yyjson_doc_get_root(request),target,e);
 done:
     free_targets(&keys);set_free(&seen);yyjson_doc_free(historical);yyjson_doc_free(expected);yyjson_doc_free(outcomes);yyjson_doc_free(request);
     vr_db_result_free(b);vr_db_result_free(r);return ok;
+}
+/* The new SAU entry is deliberately not a normal production transaction
+ * API. B106 already owns the synthetic marker, Task and native ledgers.
+ * The separate fixture gate + namespace + socket/marker are rechecked here
+ * before any additional read or write, and normal B80 uses reconcile(true)
+ * unchanged. Actual owned DB/container/no-route proof remains external. */
+static bool draft_distinct(const char *a,const char *b){
+    char x[128],y[128];ssize_t n=readlink(a,x,sizeof(x)),m=readlink(b,y,sizeof(y));
+    return n>0&&m>0&&n<(ssize_t)sizeof(x)&&m<(ssize_t)sizeof(y)&&(n!=m||memcmp(x,y,(size_t)n));
+}
+static bool draft_uuid(const char *s){
+    unsigned char b[16];if(!s||strlen(s)!=36U||!vr_agent_uuid_parse(s,36,b))return false;
+    char canonical[37];const char hex[]="0123456789abcdef";size_t at=0;
+    for(size_t i=0;i<16;i++){if(i==4||i==6||i==8||i==10)canonical[at++]='-';canonical[at++]=hex[b[i]>>4];canonical[at++]=hex[b[i]&15];}
+    canonical[at]=0;return !strcmp(s,canonical);
+}
+bool vr_publish_native_sau_batch_reconcile_draft(vr_db_transaction *tx,
+    const char *task,const char *batch,const char *job,const char *event,
+    const char *generation,const char *marker,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_SAU_BATCH_LIFECYCLE) || VR_ENABLE_QUALIFIED_SAU_BATCH_LIFECYCLE != 1
+    return conflict(e,"native SAU batch reconciliation is not enabled");
+#endif
+    if(!tx||!draft_uuid(task)||!draft_uuid(batch)||!draft_uuid(job)||!draft_uuid(event)||!draft_uuid(marker)||
+       !draft_distinct("/proc/self/ns/net","/proc/1/ns/net")||
+       !draft_distinct("/proc/self/ns/mnt","/proc/1/ns/mnt"))
+        return conflict(e,"native SAU batch fixture not qualified");
+    vr_db_result *r=NULL;
+    bool ok=vr_db_transaction_query(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL"
+        " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&marker,&r,e);
+    bool owned=ok&&vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);r=NULL;
+    if(!owned)return conflict(e,"native SAU batch fixture not qualified");
+    /* Recheck the exact terminal receipt ledgers that B106 just wrote.
+     * No arbitrary batch id, no verified/submitted claim, no stale parent.
+     * The previous lease ownership is proved by the same caller's locked
+     * finalization; this is the post-transition durable fence. */
+    const char *proof[]={task,batch,job,event,generation};
+    static const char terminal_sql[]=
+      "SELECT EXISTS(SELECT 1 FROM publish_jobs j JOIN tasks t ON t.id=j.task_id"
+      " JOIN operation_inbox i ON i.operation_key=j.operation_key JOIN outbox_events o ON o.id=$4::uuid AND o.operation_key=j.operation_key"
+      " WHERE j.id=$3::uuid AND j.task_id=$1::uuid AND j.batch_id=$2::uuid AND j.operation_key='publish-job:'||j.id::text"
+      /* The three physical rows must all have been written by this
+       * top-level transaction, not a previously acknowledged receipt.
+       * PostgreSQL xmin is the low 32-bit transaction id. Fixture does
+       * not use SAVEPOINT/subtransactions. */
+      " AND j.xmin::text=(txid_current()%4294967296)::text AND i.xmin::text=(txid_current()%4294967296)::text"
+      " AND o.xmin::text=(txid_current()%4294967296)::text"
+      " AND j.platform::text IN ('douyin','xiaohongshu','kuaishou') AND j.state::text IN ('failed','unknown')"
+      " AND j.response_json->>'driver'='sau' AND j.response_json->>'runtime'='rust' AND j.response_json->'receipt_verified'='false'::jsonb"
+      " AND j.finished_at IS NOT NULL AND j.lease_owner IS NULL AND j.lease_until IS NULL"
+      " AND COALESCE(j.external_id,'')='' AND COALESCE(j.external_url,'')='' AND COALESCE(j.bvid,'')='' AND COALESCE(j.aid,'')=''"
+      " AND i.runtime_engine='rust-sau-publish' AND i.status='completed' AND i.completed_at IS NOT NULL"
+      " AND i.lease_owner IS NULL AND i.lease_until IS NULL AND i.lease_token IS NULL"
+      " AND i.request_json->>'job_id'=j.id::text AND i.result_json->>'job_id'=j.id::text AND i.result_json->>'status'=j.state::text"
+      " AND o.status='native_completed' AND o.delivered_at IS NOT NULL AND o.lease_owner IS NULL AND o.lease_until IS NULL"
+      " AND o.task_name='social_publisher.process_job' AND o.event_type='publish.dispatch' AND o.aggregate_type='publish_job'"
+      " AND o.aggregate_id=j.id::text AND o.args_json->'args'=jsonb_build_array(j.id::text)"
+      " AND NOT EXISTS(SELECT 1 FROM outbox_events dup WHERE dup.operation_key=o.operation_key AND dup.id<>o.id)"
+      " AND t.runtime_owner='rust' AND t.stopped_status IS NULL AND t.status::text<>'canceled'"
+      " AND ($5::integer IS NULL OR t.restart_generation=$5::integer))";
+    if(!vr_db_transaction_query(tx,terminal_sql,5,proof,&r,e))return false;
+    bool terminal=vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);r=NULL;
+    if(!terminal)return conflict(e,"native SAU terminal batch receipt is not qualified");
+    /* Original native_events switch: only Rust mixed/auto Bili batches
+     * admit native follow-up receipts. Legacy marker cases still update
+     * original aggregate and parent, never insert Python/native events. */
+    const char *params[]={batch,task};
+    if(!vr_db_transaction_query(tx,"SELECT COALESCE(request_json->>'runtime' IN ('rust-mixed-v1','rust-auto-bilibili-v1'),false)"
+        " FROM publish_batches WHERE id=$1::uuid AND task_id=$2::uuid",2,params,&r,e))return false;
+    bool row=vr_db_result_rows(r)==1&&(col_eq(r,0,0,"t")||col_eq(r,0,0,"f"));
+    bool native_events=row&&col_eq(r,0,0,"t");vr_db_result_free(r);r=NULL;
+    if(!row)return conflict(e,"original publish batch missing during reconciliation");
+    /* B80 dynamic helper is production existing code; B124 limits ONLY
+     * this synthetic entry's read projection. Check all historical target
+     * rows before the shared helper transfers them, not just current ones. */
+    static const char bounded_sql[]=
+      "WITH history AS MATERIALIZED (SELECT expected_targets,outcomes_json,request_json FROM publish_batches WHERE task_id=$1::uuid),"
+      " limits AS (SELECT count(*) n,COALESCE(sum(octet_length(expected_targets::text)+octet_length(outcomes_json::text)+octet_length(request_json::text)),0) bytes,"
+      " COALESCE(bool_and(expected_targets IS NOT NULL AND outcomes_json IS NOT NULL AND request_json IS NOT NULL AND NOT jsonb_path_exists(expected_targets,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+      " AND NOT jsonb_path_exists(outcomes_json,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+      " AND NOT jsonb_path_exists(request_json,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+      " AND NOT jsonb_path_exists(expected_targets,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')"
+      " AND NOT jsonb_path_exists(outcomes_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')"
+      " AND NOT jsonb_path_exists(request_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')),false) qualified FROM history)"
+      " SELECT n BETWEEN 1 AND 1024 AND bytes<=2097152 AND qualified"
+      " AND (SELECT count(*) FROM publish_jobs WHERE batch_id=$2::uuid)<=4096 FROM limits";
+    if(!vr_db_transaction_query(tx,bounded_sql,2,(const char *const[]){task,batch},&r,e))return false;
+    bool qualified=vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);
+    if(!qualified)return conflict(e,"native SAU batch ledger exceeds fixture qualification");
+    return reconcile(tx,task,batch,native_events,e);
 }
 bool vr_publish_cancel_mark_uncertain(vr_db_transaction *tx,const char *flow,vr_error *e){
     static const char details[]="{\"recovery\":\"unknown\",\"error\":\"native publisher canceled while external result uncertain\",\"native_bilibili\":true,\"confirmed\":false,\"verify_platform_before_retry\":true}";
@@ -217,7 +307,7 @@ bool vr_publish_cancel_mark_uncertain(vr_db_transaction *tx,const char *flow,vr_
         if(strlen(v)!=36){internal(e);goto done;}memcpy(batch,v,37);vr_db_result_free(r);r=NULL;
         if(!vr_db_transaction_query(tx,"SELECT task_id::text FROM publish_jobs WHERE id=$1::uuid",1,(const char *const[]){id},&r,e))goto done;
         v=vr_db_result_value(r,0,0,NULL);if(!v||strlen(v)!=36){internal(e);goto done;}memcpy(task,v,37);
-        ok=reconcile(tx,task,batch,e);
+        ok=reconcile(tx,task,batch,true,e);
     }else ok=execute(tx,"UPDATE tasks SET status='failed'::task_status,error_code='PUBLISH_OUTCOME_UNKNOWN',error_message='Bilibili outcome uncertain: verify the archive on the platform before retry',updated_at=now() WHERE id=(SELECT task_id FROM publish_jobs WHERE id=$1::uuid) AND runtime_owner='rust' AND status='publishing'::task_status",1,(const char *const[]){id},e);
 done:vr_db_result_free(r);return ok;
 }
