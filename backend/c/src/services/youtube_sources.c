@@ -5944,8 +5944,9 @@ static bool subscription_report(const vr_youtube_subscription_due *d,size_t disc
        vr_json_write(doc,json,length,e))ok=true;
     vr_json_document_free(doc);return ok;
 }
-bool vr_youtube_subscription_finish(vr_youtube_subscription_due *d,const atomic_bool *cancel,
-    char **json,size_t *length,vr_error *e){
+static bool subscription_finish_impl(vr_youtube_subscription_due *d,const atomic_bool *cancel,
+    char **json,size_t *length,vr_youtube_subscription_finish_outcome *outcome,vr_error *e){
+    if(outcome)*outcome=VR_SUB_FINISH_HELD;
     if(json)*json=NULL;
     if(length)*length=0;
     if(!subscription_enabled()||!d||d->consumed||!e||!json||!length)return false;
@@ -5953,6 +5954,11 @@ bool vr_youtube_subscription_finish(vr_youtube_subscription_due *d,const atomic_
     char created_ids[200][37],started_ids[200][37];const char *created[200],*started[200];
     size_t discovered=0,duplicates=0,created_count=0,started_count=0,selected=0;
     bool feed_completed=d->phase==VR_SUB_FEED_READY,succeeded=false;
+    /* Even if history settles, a later intake/DB/lease failure can hide
+     * an uncertain per-item receipt. Only the completely known all-feed
+     * failure has no item side effect and is safe to advance in the tick. */
+    bool known_feed_failure=d->phase==VR_SUB_FEED_FAILED&&d->failure&&
+        !strcmp(d->failure,"all YouTube feed fetch attempts failed");
     char enqueue_error[1001]="";const char *failure=NULL;
     if(!feed_completed){failure=d->failure?d->failure:"YouTube source scan interrupted";goto settle;}
     discovered=d->feed.count;
@@ -5990,10 +5996,25 @@ settle:
         if(!source_scan_finish(d->database,d->uuid,d->token,feed_completed,discovered,created_count,duplicates,started_count,
            failure?failure:enqueue_error[0]?enqueue_error:NULL,true,&finish_error)){
             succeeded=false;*e=finish_error;
-        }else if(!succeeded){*e=original;if(e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"%s",failure?failure:"YouTube source scan failed");}
+        }else{
+            if(outcome)*outcome=succeeded?VR_SUB_FINISH_SUCCEEDED:
+                known_feed_failure?VR_SUB_FINISH_FAILED:VR_SUB_FINISH_HELD;
+            if(!succeeded){*e=original;if(e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"%s",failure?failure:"YouTube source scan failed");}
+        }
     }
     if(!succeeded){free(*json);*json=NULL;*length=0;}else vr_error_clear(e);
     return succeeded;
+}
+bool vr_youtube_subscription_finish(vr_youtube_subscription_due *d,const atomic_bool *cancel,
+    char **json,size_t *length,vr_error *e){
+    return subscription_finish_impl(d,cancel,json,length,NULL,e);
+}
+vr_youtube_subscription_finish_outcome vr_youtube_subscription_finish_owned(
+    vr_youtube_subscription_due *d,const atomic_bool *cancel,char **json,size_t *length,vr_error *e){
+    if(!json||*json||!length)return VR_SUB_FINISH_HELD;
+    vr_youtube_subscription_finish_outcome outcome=VR_SUB_FINISH_HELD;
+    (void)subscription_finish_impl(d,cancel,json,length,&outcome,e);
+    return outcome;
 }
 void vr_youtube_subscription_free(vr_youtube_subscription_due *d){
     if(d){scan_feed_clear(&d->feed);if(d->proof){vr_crypto_clear(d->proof,strlen(d->proof));free(d->proof);}

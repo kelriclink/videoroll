@@ -121,6 +121,14 @@ bool vr_youtube_subscription_attempt(vr_youtube_subscription_due *,vr_youtube_su
 /* Once only: returns original Rust scheduled ScanReport durable projection,
  * not the browser wrapper's DTO. Per-item source transaction remains private. */
 bool vr_youtube_subscription_finish(vr_youtube_subscription_due *,const atomic_bool *,char **json,size_t *,vr_error *);
+/* Distinguish exact committed report or known all-feed failure from
+ * uncertain item effects (even if history settled). Existing bool
+ * wrapper unchanged. A successful report may include an
+ * enqueue error recorded in history, matching original Rust Ok(report).
+ * Requires an empty output owner (*json == NULL), refuses existing report. */
+typedef enum {VR_SUB_FINISH_HELD=0,VR_SUB_FINISH_SUCCEEDED,VR_SUB_FINISH_FAILED} vr_youtube_subscription_finish_outcome;
+vr_youtube_subscription_finish_outcome vr_youtube_subscription_finish_owned(
+    vr_youtube_subscription_due *,const atomic_bool *,char **json,size_t *,vr_error *);
 /* In-memory free only; uncertain lease expires, never blind clearing. */
 void vr_youtube_subscription_free(vr_youtube_subscription_due *);
 
