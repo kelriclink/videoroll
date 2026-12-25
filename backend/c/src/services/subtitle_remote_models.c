@@ -2,6 +2,7 @@
 #include "videoroll/subtitle_remote_models.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
+#include "videoroll/catalog_dns.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <time.h>
@@ -11,12 +12,10 @@
 #include <string.h>
 #include <strings.h>
 #include <unicode/utf8.h>
-#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
 #include "videoroll/secret_compat.h"
 #include "yyjson.h"
 #include "videoroll/crypto.h"
 #include "videoroll/curl_runtime.h"
-#endif
 #define CATALOG_FRAME_MAX 2097152U
 #define BASE_MAX 2048U
 static int reply(char **out,int code,const char *detail) {
@@ -37,14 +36,6 @@ static bool raw_clean(const char *raw,size_t n) {
     }
     return true;
 }
-static bool public_v4(const unsigned char o[4]) {
-    return o[0]>0 && o[0]<224 && o[0]!=10 && o[0]!=127 &&
-        !(o[0]==169&&o[1]==254) && !(o[0]==172&&o[1]>=16&&o[1]<=31) &&
-        !(o[0]==192&&o[1]==168) && !(o[0]==100&&o[1]>=64&&o[1]<=127) &&
-        !(o[0]==192&&o[1]==0&&(o[2]==0||o[2]==2)) && !(o[0]==192&&o[1]==88&&o[2]==99) &&
-        !(o[0]==198&&(o[1]==18||o[1]==19)) && !(o[0]==198&&o[1]==51&&o[2]==100) &&
-        !(o[0]==203&&o[1]==0&&o[2]==113);
-}
 static bool test_enabled(void) {
 #ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
     const char *v=getenv("VIDEOROLL_V2_ALLOW_TEST_MODEL_CATALOG_LOOPBACK");
@@ -53,8 +44,15 @@ static bool test_enabled(void) {
     return false;
 #endif
 }
-static int endpoint(const char *base,size_t n,char **url,bool *mock,const char **detail) {
-    *url=NULL;*mock=false;
+typedef struct {
+    char *url;
+    char host[254];
+    uint16_t port;
+    bool mock,literal;
+    vr_catalog_addresses addresses;
+} catalog_target;
+static int endpoint(const char *base,size_t n,catalog_target *target,const char **detail) {
+    memset(target,0,sizeof(*target));
     if(n>BASE_MAX || !present(base,n)){*detail="invalid input: remote provider URL invalid";return 400;}
     if(!raw_clean(base,n)){*detail="invalid input: remote model URL invalid";return 400;}
     while(n && base[n-1]=='/')--n;
@@ -85,44 +83,41 @@ static int endpoint(const char *base,size_t n,char **url,bool *mock,const char *
     authority+=3;
     size_t alen=strcspn(authority,"/");
     if(memchr(authority,'@',alen)||memchr(authority,'%',alen))goto done;
-    unsigned char ip[4],v6[16];
-    bool v4=inet_pton(AF_INET,host,ip)==1;
-    bool literal_loopback=v4&&ip[0]==127U;
-    bool exact_mock=!strcmp(host,"127.0.0.1") && alen>=9U &&
-        !memcmp(authority,"127.0.0.1",9U) && (alen==9U||authority[9]==':');
+    size_t hostlen=strlen(host);
+    if(host[0]=='[') {
+        if(hostlen<3U||host[hostlen-1]!=']'||hostlen-2U>=sizeof(target->host))goto done;
+        memcpy(target->host,host+1,hostlen-2U);target->host[hostlen-2U]=0;
+    }else{
+        if(!hostlen||hostlen>=sizeof(target->host))goto done;
+        memcpy(target->host,host,hostlen+1U);
+    }
+    if(curl_url_get(u,CURLUPART_PORT,&part,CURLU_DEFAULT_PORT)!=CURLUE_OK||!part)goto done;
+    char *portend=NULL;unsigned long port=strtoul(part,&portend,10);
+    if(!portend||*portend||!port||port>65535UL){*detail="invalid input: remote model port invalid";goto done;}
+    target->port=(uint16_t)port;
+    vr_catalog_address address;
+    target->literal=vr_catalog_numeric(target->host,&address);
+    bool exact_mock=!strcmp(host,"127.0.0.1")&&alen>=9U&&
+        !memcmp(authority,"127.0.0.1",9U)&&(alen==9U||authority[9]==':');
     if(!strcmp(scheme,"http")) {
-        if(!test_enabled()||!literal_loopback||!exact_mock){
+        if(!test_enabled()||!target->literal||!exact_mock){
             *detail="invalid input: remote model catalog requires HTTPS public origin";goto done;
         }
-        *mock=true;
-    } else {
-        if(v4 && !public_v4(ip)) {*detail="invalid input: remote model address is not permitted";goto done;}
-        if(host[0]=='[') {
-            size_t hlen=strlen(host);
-            char literal[128];
-            if(hlen<3||hlen>=sizeof(literal)||host[hlen-1]!=']')goto done;
-            memcpy(literal,host+1,hlen-2);literal[hlen-2]=0;
-            if(inet_pton(AF_INET6,literal,v6)!=1 || (v6[0]&0xe0U)!=0x20U ||
-                (v6[0]==0x20&&v6[1]==0x01&&v6[2]==0x0d&&v6[3]==0xb8)) {
-                *detail="invalid input: remote model address is not permitted";goto done;
-            }
-        }
-        /* Public HTTPS and DNS are never dialed: resolver, per-address
-         * pinning, TLS and transport acceptance remain separate work. */
-        status=501;*detail="remote model public HTTPS transport not migrated";goto done;
+        target->mock=true;
+    }else if(target->literal&&!vr_catalog_public(&address)){
+        *detail="invalid input: remote model address is not permitted";goto done;
     }
+    if(target->literal){target->addresses.result=VR_CATALOG_DNS_OK;target->addresses.count=1U;target->addresses.addresses[0]=address;}
     if(curl_url_get(u,CURLUPART_URL,&normalized,0)!=CURLUE_OK)goto done;
-    *url=strdup(normalized);
-    status=*url?200:500;*detail="internal server error";
+    target->url=strdup(normalized);
+    status=target->url?200:500;*detail="internal server error";
 done:
     curl_free(scheme);curl_free(host);curl_free(part);curl_free(normalized);
     if(u)curl_url_cleanup(u);
     return status;
 }
-#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
-/* Fixture-only transport code absent from default builds. The exact literal
- * origin is asserted again at the point of I/O; credentials cannot be sent
- * to any other address, proxy, TLS host, or redirect. */
+/* The same bounded response/parser/credential path serves normal HTTPS
+ * and explicitly compiled literal loopback fixtures. */
 typedef struct {char *data;size_t n;bool overflow;const atomic_bool *cancel;} body;
 static size_t receive(char *p,size_t size,size_t nmemb,void *opaque) {
     body *b=opaque;
@@ -221,16 +216,70 @@ static int parse_models(const char *bytes,size_t n,char **response) {
     yyjson_mut_doc_free(out);yyjson_doc_free(doc);
     return *response?200:reply(response,500,"internal server error");
 }
-static int fetch_mock(const char *url,const char *encoded,size_t enc_len,const atomic_bool *cancel,char **response,vr_error *e) {
-    if(!test_enabled()||strncmp(url,"http://127.0.0.1",16U)||
-       (url[16]!=':'&&url[16]!='/'))return reply(response,501,"remote model public HTTPS transport not migrated");
+static bool pinned_address(const catalog_target *target,const struct curl_sockaddr *socket_address) {
+    vr_catalog_address actual={0};uint16_t port=0;
+    if(socket_address->family==AF_INET&&socket_address->addrlen==sizeof(struct sockaddr_in)){
+        const struct sockaddr_in *v=(const struct sockaddr_in *)&socket_address->addr;
+        actual.family=4U;memcpy(actual.bytes,&v->sin_addr,4U);port=ntohs(v->sin_port);
+    }else if(socket_address->family==AF_INET6&&socket_address->addrlen==sizeof(struct sockaddr_in6)){
+        const struct sockaddr_in6 *v=(const struct sockaddr_in6 *)&socket_address->addr;
+        if(v->sin6_scope_id)return false;
+        actual.family=6U;memcpy(actual.bytes,&v->sin6_addr,16U);port=ntohs(v->sin6_port);
+    }else return false;
+    if(port!=target->port||socket_address->socktype!=SOCK_STREAM||
+       (!target->mock&&!vr_catalog_public(&actual)))return false;
+    for(uint32_t i=0;i<target->addresses.count;++i)
+        if(vr_catalog_address_equal(&actual,&target->addresses.addresses[i]))return true;
+    return false;
+}
+static curl_socket_t opensocket(void *opaque,curlsocktype purpose,struct curl_sockaddr *address) {
+    catalog_target *target=opaque;
+    if(purpose!=CURLSOCKTYPE_IPCXN||!pinned_address(target,address))return CURL_SOCKET_BAD;
+    return socket(address->family,address->socktype|SOCK_CLOEXEC,address->protocol);
+}
+static struct curl_slist *resolve_list(const catalog_target *target) {
+    if(target->literal)return NULL;
+    char entry[1200];int used=snprintf(entry,sizeof(entry),"%s:%u:",target->host,(unsigned)target->port);
+    if(used<0||(size_t)used>=sizeof(entry))return NULL;
+    for(uint32_t i=0;i<target->addresses.count;++i){
+        const vr_catalog_address *a=&target->addresses.addresses[i];
+        char ip[INET6_ADDRSTRLEN];
+        if(!inet_ntop(a->family==4U?AF_INET:AF_INET6,a->bytes,ip,sizeof(ip)))return NULL;
+        int n=snprintf(entry+(size_t)used,sizeof(entry)-(size_t)used,"%s%s%s%s",
+            i?",":"",a->family==6U?"[":"",ip,a->family==6U?"]":"");
+        if(n<0||(size_t)n>=sizeof(entry)-(size_t)used)return NULL;used+=n;
+    }
+    return curl_slist_append(NULL,entry);
+}
+static int fetch_catalog(catalog_target *target,const char *encoded,size_t enc_len,const atomic_bool *cancel,char **response,vr_error *e) {
+    if(target->mock&&(!test_enabled()||strcmp(target->host,"127.0.0.1")||!target->literal))
+        return reply(response,400,"invalid input: remote model catalog requires HTTPS public origin");
+    if(!target->literal){
+        /* Resolve before decoding the saved secret. All addresses from the
+         * bounded, owned self-exec must pass independent public checks. */
+        if(!vr_catalog_dns_resolve(target->host,target->port,cancel,&target->addresses))
+            return reply(response,502,"upstream temporarily unavailable");
+        if(target->addresses.result==VR_CATALOG_DNS_RESTRICTED)
+            return reply(response,400,"invalid input: remote model DNS resolves to a restricted IP");
+        if(target->addresses.result==VR_CATALOG_DNS_EXCESS)
+            return reply(response,400,"invalid input: remote model DNS returned too many addresses");
+        if(target->addresses.result==VR_CATALOG_DNS_EMPTY)
+            return reply(response,400,"invalid input: remote model DNS returned no addresses");
+        if(target->addresses.result!=VR_CATALOG_DNS_OK)
+            return reply(response,502,"upstream temporarily unavailable");
+    }
+    if(!target->addresses.count||target->addresses.count>VR_CATALOG_DNS_MAX||
+       (cancel&&atomic_load(cancel)))return reply(response,502,"upstream temporarily unavailable");
+    for(uint32_t i=0;i<target->addresses.count;++i)
+        if(!target->mock&&!vr_catalog_public(&target->addresses.addresses[i]))
+            return reply(response,400,"invalid input: remote model address is not permitted");
     char *token=NULL;size_t token_n=0;
     if(!vr_secret_compat_decode(encoded,enc_len,&token,&token_n,e)) {
         return reply(response,e&&e->code==VR_ERROR_INVALID_ARGUMENT?400:502,e&&e->code==VR_ERROR_INVALID_ARGUMENT?"invalid input: stored credential is oversized":"upstream temporarily unavailable");
     }
     int code=502;const char *detail="upstream temporarily unavailable";
     char *header=NULL;
-    CURL *curl=NULL;struct curl_slist *headers=NULL;
+    CURL *curl=NULL;struct curl_slist *headers=NULL,*resolved=NULL;
     body b={.cancel=cancel};
     if(token_n && (token_n>16384U||memchr(token,'\r',token_n)||memchr(token,'\n',token_n))){
         code=400;detail="invalid input: invalid stored translation token";goto done;}
@@ -252,8 +301,15 @@ static int fetch_mock(const char *url,const char *encoded,size_t enc_len,const a
         if(!headers)goto done;
     }
 #define OPT(k,v) if(curl_easy_setopt(curl,k,v)!=CURLE_OK)goto done
-    OPT(CURLOPT_URL,url);OPT(CURLOPT_PROTOCOLS_STR,"http");OPT(CURLOPT_REDIR_PROTOCOLS_STR,"http");
+    if(!target->literal){resolved=resolve_list(target);if(!resolved)goto done;}
+    OPT(CURLOPT_URL,target->url);
+    OPT(CURLOPT_PROTOCOLS_STR,target->mock?"http":"https");
+    OPT(CURLOPT_REDIR_PROTOCOLS_STR,target->mock?"http":"https");
     OPT(CURLOPT_FOLLOWLOCATION,0L);OPT(CURLOPT_PROXY,"");OPT(CURLOPT_NOPROXY,"*");
+    OPT(CURLOPT_SSL_VERIFYPEER,1L);OPT(CURLOPT_SSL_VERIFYHOST,2L);
+    OPT(CURLOPT_UNRESTRICTED_AUTH,0L);OPT(CURLOPT_FRESH_CONNECT,1L);
+    OPT(CURLOPT_RESOLVE,resolved);OPT(CURLOPT_OPENSOCKETFUNCTION,opensocket);
+    OPT(CURLOPT_OPENSOCKETDATA,target);
     OPT(CURLOPT_NOSIGNAL,1L);OPT(CURLOPT_HTTPGET,1L);OPT(CURLOPT_CONNECTTIMEOUT_MS,5000L);OPT(CURLOPT_TIMEOUT_MS,15000L);
     OPT(CURLOPT_HTTPHEADER,headers);OPT(CURLOPT_WRITEFUNCTION,receive);OPT(CURLOPT_WRITEDATA,&b);
     OPT(CURLOPT_NOPROGRESS,0L);OPT(CURLOPT_XFERINFOFUNCTION,progress);OPT(CURLOPT_XFERINFODATA,&b);
@@ -268,12 +324,12 @@ static int fetch_mock(const char *url,const char *encoded,size_t enc_len,const a
     code=parse_models(b.data,b.n,response);detail=NULL;
 done:
     if(curl)curl_easy_cleanup(curl);
+    curl_slist_free_all(resolved);
     if(headers){for(struct curl_slist *h=headers;h;h=h->next)vr_crypto_clear(h->data,strlen(h->data));curl_slist_free_all(headers);}
     if(header){vr_crypto_clear(header,strlen(header));free(header);}
     vr_secret_compat_free(token,token_n);free(b.data);
     return detail?reply(response,code,detail):code;
 }
-#endif
 /* Unlike the projection-only query, original read_catalog deserializes the
  * entire JSONB Value. Bound materialization in PG; distinguish known serde
  * failures from conservative C-specific budgets. No raw catalog or arbitrary
@@ -326,11 +382,8 @@ int vr_subtitle_remote_models_read(vr_db_pool *db,pthread_mutex_t *lane,const ch
     if(!catalog_lock(lane,cancel))return reply(response,503,"remote model catalog interrupted or busy");
     vr_db_result *r=NULL;
     vr_db_transaction *tx=NULL;
-    int code=500;const char *detail="internal server error";char *url=NULL;
-    bool mock=false;
-#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
+    int code=500;const char *detail="internal server error";catalog_target target={0};
     char *encoded=NULL;size_t encoded_n=0;
-#endif
     if(!catalog_alive(cancel))goto interrupted;
     if(!vr_db_transaction_begin(db,&tx,error)||
        !catalog_set(tx,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",error)||
@@ -349,11 +402,10 @@ int vr_subtitle_remote_models_read(vr_db_pool *db,pthread_mutex_t *lane,const ch
     if(!base_state||!strcmp(base_state,"missing")){code=400;detail="invalid input: remote provider URL missing";goto done;}
     if(!strcmp(base_state,"long")){code=400;detail="invalid input: remote provider URL invalid";goto done;}
     if(strcmp(base_state,"ok")||!base)goto done;
-    code=endpoint(base,base_n,&url,&mock,&detail);
-#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
-    if(code==200&&mock) {
-        /* A second read is pinned to the same read-only snapshot. No key
-         * projection on missing, rejected, public or disabled origins. */
+    code=endpoint(base,base_n,&target,&detail);
+    if(code==200) {
+        /* Copy ciphertext only from the same read-only snapshot; decode
+         * only after all destination proofs and releasing the DB lane. */
         static const char key_sql[]=CATALOG_CTE
             " SELECT CASE WHEN jsonb_typeof(item->'api_key_enc')='string' "
             "THEN item->>'api_key_enc' ELSE '' END FROM item";
@@ -368,7 +420,6 @@ int vr_subtitle_remote_models_read(vr_db_pool *db,pthread_mutex_t *lane,const ch
         }
         memcpy(encoded,enc,encoded_n);encoded[encoded_n]=0;
     }
-#endif
     if(!catalog_alive(cancel))goto interrupted;
     goto done;
 interrupted:
@@ -377,14 +428,12 @@ done:
     vr_db_result_free(r);
     if(tx)vr_db_transaction_rollback(tx);
     (void)pthread_mutex_unlock(lane);
-#ifdef VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK
-    if(code==200&&mock&&encoded) {
+    if(code==200&&encoded) {
         if(catalog_alive(cancel)){
-            code=fetch_mock(url,encoded,encoded_n,cancel,response,error);detail=NULL;
+            code=fetch_catalog(&target,encoded,encoded_n,cancel,response,error);detail=NULL;
         }else{code=503;detail="remote model catalog interrupted or busy";}
     }
     if(encoded){vr_crypto_clear(encoded,encoded_n);free(encoded);}
-#endif
-    free(url);
+    free(target.url);
     return detail?reply(response,code,detail):code;
 }

@@ -2,6 +2,7 @@
 #include "videoroll/config.h"
 #ifdef VR_HAVE_BACKEND_LIBRARIES
 #include "videoroll/db.h"
+#include "videoroll/catalog_dns.h"
 #include "videoroll/download_reuse.h"
 #include "videoroll/download_runtime.h"
 #include "videoroll/http_server.h"
@@ -394,6 +395,11 @@ static int recover_failed_media(const char *job_id,bool dubbing) {
 }
 
 int main(int argc, char **argv) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    /* Fixed self-exec resolver, no configuration or database initialization. */
+    if (argc == 5 && strcmp(argv[1], "internal-catalog-resolve") == 0)
+        return vr_catalog_dns_child(argv[2],argv[3],argv[4]);
+#endif
     if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
         return 0;

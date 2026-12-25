@@ -161,6 +161,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_knowledge_term.c
         src/services/subtitle_providers.c
         src/services/subtitle_remote_models.c
+        src/services/catalog_dns.c
         src/services/subtitle_translate_settings.c
         src/services/subtitle_auto_profile.c
         src/services/subtitle_asr_settings.c

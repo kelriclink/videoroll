@@ -207,7 +207,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"subtitle_service", "POST", "/subtitle/translate/model-providers", "create_model_provider", NULL, "implemented", "inventory_only", true},
     {"subtitle_service", "DELETE", "/subtitle/translate/model-providers/{provider_id}", "remove_model_provider", NULL, "implemented", "inventory_only", true},
     {"subtitle_service", "PUT", "/subtitle/translate/model-providers/{provider_id}", "update_model_provider", NULL, "implemented", "inventory_only", true},
-    {"subtitle_service", "GET", "/subtitle/translate/model-providers/{provider_id}/remote-models", "remote_model_provider_models", NULL, "partial", "inventory_only", true},
+    {"subtitle_service", "GET", "/subtitle/translate/model-providers/{provider_id}/remote-models", "remote_model_provider_models", NULL, "implemented", "inventory_only", true},
     {"subtitle_service", "GET", "/subtitle/translate/settings", "get_translate_settings_view", "TranslateSettingsRead", "implemented", "inventory_only", true},
     {"subtitle_service", "PUT", "/subtitle/translate/settings", "put_translate_settings_view", "TranslateSettingsRead", "implemented", "inventory_only", true},
     {"subtitle_service", "POST", "/subtitle/translate/test", "translate_test", "TranslateTestResponse", "partial", "inventory_only", true},
