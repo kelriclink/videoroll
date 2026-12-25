@@ -92,25 +92,41 @@ static bool request_fields(yyjson_val *root,vr_bili_direct_candidate *c,bool *fo
     if(v&&!yyjson_is_null(v)&&!ref_parse(v,&input))return false;
     return true;
 }
-static int enabled(vr_db_pool *db,const vr_config *cfg,vr_error *e){
+int vr_bili_direct_scope_identity_draft(const char *body,size_t length,char task[37],char account[37],
+    bool *has_account,bool *plain_error,vr_error *e){
+    if(!task||!account||task[0]||account[0]||!has_account||!plain_error)return fail(e,501,"Bilibili scope identity output must be empty");
+    *plain_error=false;yyjson_doc *d=NULL;vr_bili_direct_candidate c={0};bool force=false;text mode={"bilibili_predict",16U};
+    int status=500;
+    if(!body||!length||length>INPUT_LIMIT||!(d=yyjson_read(body,length,YYJSON_READ_NUMBER_AS_RAW))){
+        *plain_error=true;status=fail(e,400,"Failed to parse the request body as JSON");goto done;
+    }
+    yyjson_val *root=yyjson_doc_get_root(d);
+    if(!qualified(root,0)){status=fail(e,501,"Bilibili request exceeds qualified Value bounds");goto done;}
+    if(!request_fields(root,&c,&force,&mode)){*plain_error=true;status=fail(e,422,"Failed to deserialize the JSON body into the target type");goto done;}
+    memcpy(task,c.task_id,37);memcpy(account,c.account_id,37);*has_account=c.has_account;status=200;
+done:yyjson_doc_free(d);return status;
+}
+static int enabled(vr_db_pool *db,const vr_config *cfg,char bound[65],vr_error *e){
     /* Rust short-circuit: native config first, then effective platform toggle.
      * Default Bili enabled, only a JSON Boolean overrides it. */
     if(!cfg->native_bilibili_allowed)return fail(e,409,"native Bilibili publisher not enabled");
-    static const char sql[]="WITH raw AS (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='publish.platforms'),'{}'::jsonb) AS value)"
+    static const char sql[]="WITH raw AS (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='publish.platforms'),'{}'::jsonb) AS value,EXISTS(SELECT 1 FROM app_settings WHERE key='publish.platforms') AS present)"
       " SELECT CASE WHEN octet_length(value::text)<=2097152 AND NOT jsonb_path_exists(value,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
       " AND NOT jsonb_path_exists(value,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')"
-      " THEN CASE WHEN jsonb_typeof(value->'bilibili')='boolean' THEN (value->>'bilibili')::boolean ELSE true END END FROM raw";
+      " THEN CASE WHEN jsonb_typeof(value->'bilibili')='boolean' THEN (value->>'bilibili')::boolean ELSE true END END, CASE WHEN NOT $1::boolean THEN NULL WHEN NOT present THEN 'absent' WHEN octet_length(value::text)<=2097152 THEN encode(sha256(convert_to(value::text,'UTF8')),'hex') END FROM raw";
     vr_db_result *r=NULL;int status=500;
-    if(vr_db_query_params(db,sql,0,NULL,&r,e)){
+    if(vr_db_query_params(db,sql,1,(const char *const[]){bound?"true":"false"},&r,e)){
         size_t n=0;const char *v=vr_db_result_value(r,0,0,&n);
         if(!v)status=fail(e,501,"Bilibili settings exceed qualified bounds");
-        else if(n==1&&v[0]=='t')status=200;
+        else if(n==1&&v[0]=='t'){
+            status=200;if(bound){const char *d=vr_db_result_value(r,0,1,NULL);if(!d||(!strcmp(d,"absent")?false:strlen(d)!=64))status=fail(e,501,"Bilibili platform digest not qualified");else memcpy(bound,d,strlen(d)+1U);}
+        }
         else if(n==1&&v[0]=='f')status=fail(e,409,"native Bilibili publisher not enabled");
     }
     vr_db_result_free(r);return status;
 }
 static bool active(const atomic_bool *cancel){return !cancel||!atomic_load(cancel);}
-int vr_bili_direct_prepare_candidate(vr_db_pool *db,const vr_config *cfg,
+static int prepare_candidate_core(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
     const char *body,size_t length,const atomic_bool *cancel,
     vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
     if(!c||!plain_error)return fail(e,500,"internal server error");
@@ -129,7 +145,7 @@ int vr_bili_direct_prepare_candidate(vr_db_pool *db,const vr_config *cfg,
         *plain_error=true;status=fail(e,422,"Failed to deserialize the JSON body into the target type");goto done;
     }
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
-    status=enabled(db,cfg,e);if(status!=200)goto done;
+    status=enabled(db,cfg,scope?c->platform_row_digest:NULL,e);if(status!=200)goto done;
     if(force){status=fail(e,409,"force_retry risks duplicate external archives; reconcile before retry");goto done;}
     if(!equals(mode,"meta")&&!equals(mode,"bilibili_predict")&&!equals(mode,"ai_summary")){
         status=fail(e,409,"unsupported Bilibili typeid_mode");goto done;
@@ -142,7 +158,7 @@ int vr_bili_direct_prepare_candidate(vr_db_pool *db,const vr_config *cfg,
     status=vr_bili_prepared_meta(meta,meta_n,&c->archive_meta_json,e);if(status!=200)goto done;
     status=vr_bilibili_direct_media_plan(body,length,&c->media_plan_json,e);if(status!=200)goto done;
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
-    status=vr_bili_prepared_credential_fingerprint(db,cfg,c->has_account?c->account_id:NULL,&c->has_fingerprint,c->cookie_fingerprint,e);
+    status=scope?vr_bili_prepared_credential_fingerprint_bound_draft(db,cfg,scope,c->task_id,c->has_account?c->account_id:NULL,&c->has_fingerprint,c->cookie_fingerprint,c->credential_row_digest,cancel,e):vr_bili_prepared_credential_fingerprint(db,cfg,c->has_account?c->account_id:NULL,&c->has_fingerprint,c->cookie_fingerprint,e);
     if(status!=200)goto done;
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
     /* Success means candidate only. Review and exact original admission
@@ -151,4 +167,21 @@ done:
     free(meta);yyjson_doc_free(d);
     if(status!=200)vr_bili_direct_candidate_clear(c);
     return status;
+}
+
+int vr_bili_direct_prepare_candidate(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,const atomic_bool *cancel,
+    vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
+    return prepare_candidate_core(db,cfg,NULL,body,length,cancel,c,plain_error,e);
+}
+int vr_bili_direct_prepare_bound_draft(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
+    const char *body,size_t length,const atomic_bool *cancel,vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
+    if(!c||c->archive_meta_json||c->media_plan_json||c->task_id[0]||!plain_error)return fail(e,501,"Bilibili candidate output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_BILIBILI_PREPARE) || VR_ENABLE_QUALIFIED_BILIBILI_PREPARE != 1
+    return fail(e,501,"Bilibili locked preparation not qualified");
+#else
+    char task[37]={0},account[37]={0};bool selected=false;
+    int status=vr_bili_direct_scope_identity_draft(body,length,task,account,&selected,plain_error,e);if(status!=200)return status;
+    status=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(status!=200)return status;
+    return prepare_candidate_core(db,cfg,scope,body,length,cancel,c,plain_error,e);
+#endif
 }

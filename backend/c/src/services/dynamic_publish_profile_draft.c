@@ -393,7 +393,7 @@ int vr_auto_profile_admit_draft(vr_db_pool *db,const vr_config *cfg,const vr_pub
 #endif
     if(!cfg||!p||!proof||!proof->media_context||!proof->media_stage||!proof->media_locked||direct!=cfg->native_bilibili_allowed||mixed!=(env_true("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY")&&env_true("VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH")&&env_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")))
         return fail(e,501,"automatic publication runtime policy not qualified");
-    int authority=vr_publish_media_locked_verify_draft(proof,p->task_id,cancel,e);if(authority!=200)return authority;
+    int authority=vr_publish_media_locked_runtime_verify_draft(proof,db,cfg,p->task_id,cancel,e);if(authority!=200)return authority;
     vr_auto_profile_prepared prepared={0};
     int status=profile_prepare_core(db,p,mixed,direct,metadata,resolver,context,proof,cancel,&prepared,e);
     *branch=prepared.branch;if(status!=200)goto done;

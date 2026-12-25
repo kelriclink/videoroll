@@ -63,9 +63,81 @@ static bool prepare_projection(const vr_bili_direct_candidate *c,const vr_config
     if(!*parts_json||n>PLAN_MAX){free(*parts_json);*parts_json=NULL;return false;}
     out->video_parts_json=*parts_json;return true;
 }
-int vr_bili_direct_enqueue(vr_db_pool *db,const vr_config *cfg,
+typedef struct {
+    vr_publish_media_scope *scope;vr_db_pool *db;const vr_config *cfg;
+    const vr_bili_direct_candidate *candidate;const vr_bili_prepared_publish *prepared;
+} direct_locked_context;
+#if defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) && VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT == 1
+static int one_locked(vr_db_transaction *tx,const char *sql,int count,const char *const values[],const char *detail,vr_error *e){
+    vr_db_result *r=NULL;int status=500;
+    if(vr_db_transaction_query(tx,sql,count,values,&r,e)){
+        if(vr_db_result_rows(r)==1U)status=200;
+        else{vr_error_set(e,VR_ERROR_CONFLICT,"%s",detail);status=409;}
+    }
+    vr_db_result_free(r);return status;
+}
+static int direct_locked(void *opaque,vr_db_transaction *tx,const vr_bili_prepared_publish *x,
+    const char *batch,const atomic_bool *cancel,vr_error *e){
+    direct_locked_context *c=opaque;
+    if(!c||!tx||x!=c->prepared||!active(cancel))return fail(e,501,"Bilibili locked direct proof not qualified");
+    const vr_bili_direct_candidate *a=c->candidate;
+    if(!a||strcmp(a->task_id,x->task_id)||a->has_batch!=(batch!=NULL)||(batch&&strcmp(a->batch_id,batch))||
+       a->has_account!=(x->account_id!=NULL)||(x->account_id&&strcmp(a->account_id,x->account_id)))
+        return fail(e,501,"Bilibili locked direct identity not qualified");
+    int status=vr_publish_media_direct_scope_bound_draft(c->scope,c->db,c->cfg,x->task_id,tx,cancel,e);if(status!=200)return status;
+    /* Policy and credential digests were derived from the exact SELECT
+     * row that supplied prepare/credential normalization, not a second
+     * pool read or user-supplied digest. Absent settings row cannot be
+     * protected with a row lock; hold only a new intent. */
+    if(!digest(a->platform_row_digest)||!digest(a->credential_row_digest))
+        return fail(e,501,"Bilibili locked settings row absent or not qualified");
+    const char *policy=a->platform_row_digest,*cred=a->credential_row_digest;
+    status=one_locked(tx,"SELECT key FROM app_settings WHERE key='publish.platforms' AND octet_length(value_json::text)<=2097152"
+       " AND encode(sha256(convert_to(value_json::text,'UTF8')),'hex')=$1"
+       " AND CASE WHEN jsonb_typeof(value_json->'bilibili')='boolean' THEN (value_json->>'bilibili')::boolean ELSE true END FOR SHARE",
+       1,&policy,"Bilibili platform settings changed",e);
+    if(status!=200)return status;
+    if(a->has_account){
+        const char *p[]={a->account_id,cred};
+        if(!a->has_fingerprint||!x->cookie_fingerprint||strcmp(a->cookie_fingerprint,x->cookie_fingerprint))
+            return fail(e,501,"Bilibili credential fingerprint not qualified");
+        status=one_locked(tx,"SELECT id FROM accounts WHERE id=$1::uuid AND platform::text='bilibili' AND is_active"
+          " AND octet_length(secrets_encrypted)<=16384 AND encode(sha256(convert_to(jsonb_build_array(secrets_encrypted,rotated_at AT TIME ZONE 'UTC')::text,'UTF8')),'hex')=$2 FOR UPDATE",
+          2,p,"Bilibili account or credentials changed",e);
+    }else{
+        status=one_locked(tx,"SELECT key FROM app_settings WHERE key='bilibili.auth' AND octet_length(value_json::text)<=2097152"
+          " AND encode(sha256(convert_to(value_json::text,'UTF8')),'hex')=$1 FOR SHARE",1,&cred,"Bilibili default credential settings changed",e);
+    }
+    if(status!=200)return status;
+    if(!x->part_count||x->part_count>2||!x->video_key||strcmp(x->parts[0].key,x->video_key))return fail(e,501,"Bilibili locked parts not qualified");
+    /* This callback is reached after original fast prior receipt and
+     * exclusion checks. Original direct only tests regular/nonempty
+     * P1/P2/cover, no shared filesystem identity or ffprobe required. */
+    for(size_t i=0;i<x->part_count;i++){
+        status=vr_publish_media_direct_asset_tx_draft(c->scope,tx,i?VR_MEDIA_DUB:VR_MEDIA_FINAL,x->parts[i].key,cancel,e);
+        if(status!=200)return status;
+    }
+    if(x->cover_key){
+        status=vr_publish_media_direct_asset_tx_draft(c->scope,tx,VR_MEDIA_COVER,x->cover_key,cancel,e);if(status!=200)return status;
+    }
+    return vr_publish_media_recheck_tx_draft(c->scope,tx,cancel,e);
+}
+#endif
+int vr_bili_direct_locked_context_valid_draft(vr_bili_direct_locked_check check,void *opaque,vr_db_transaction *tx,
+    const vr_bili_prepared_publish *x,const char *batch,const atomic_bool *cancel,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1
+    return fail(e,501,"Bilibili locked direct context not qualified");
+#else
+    direct_locked_context *c=opaque;
+    if(check!=direct_locked||!c||!x||c->prepared!=x||!c->candidate||
+       c->candidate->has_batch!=(batch!=NULL)||(batch&&strcmp(batch,c->candidate->batch_id)))
+        return fail(e,501,"Bilibili locked direct context not qualified");
+    return vr_publish_media_direct_scope_bind_tx_draft(c->scope,c->db,c->cfg,x->task_id,tx,cancel,e);
+#endif
+}
+static int direct_enqueue_core(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
     const char *body,size_t length,const atomic_bool *cancel,
-    vr_review_transport transport,void *transport_context,char **response,bool *plain_error,vr_error *e){
+    vr_review_transport transport,void *transport_context,char **response,bool *plain_error,bool *commit_uncertain,vr_error *e){
     if(!response||!plain_error)return fail(e,500,"internal server error");
     *response=NULL;*plain_error=false;
 #if !defined(VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE) || VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE != 1 || !defined(VR_ENABLE_QUALIFIED_BILIBILI_PREPARE) || VR_ENABLE_QUALIFIED_BILIBILI_PREPARE != 1
@@ -78,7 +150,8 @@ int vr_bili_direct_enqueue(vr_db_pool *db,const vr_config *cfg,
     vr_bili_direct_candidate c={0};vr_bili_prepared_publish prepared={0};
     yyjson_doc *plan=NULL;char *parts_json=NULL;
     vr_db_transaction *tx=NULL;vr_db_result *set=NULL;
-    int status=vr_bili_direct_prepare_candidate(db,cfg,body,length,cancel,&c,plain_error,e);
+    int status=scope?vr_bili_direct_prepare_bound_draft(db,cfg,scope,body,length,cancel,&c,plain_error,e):
+        vr_bili_direct_prepare_candidate(db,cfg,body,length,cancel,&c,plain_error,e);
     if(status!=200)goto done;
     if(!c.media_plan_json||strlen(c.media_plan_json)>PLAN_MAX||
        !(plan=yyjson_read(c.media_plan_json,strlen(c.media_plan_json),0))||
@@ -99,11 +172,26 @@ int vr_bili_direct_enqueue(vr_db_pool *db,const vr_config *cfg,
     /* Independent direct route does NOT create an implicit task-action
      * batch, add platform to its receipt, or permit automatic parent bypass.
      * Explicit batch ownership and original prior receipt checks are B89. */
+#if defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) && VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT == 1
+    if(scope){
+        direct_locked_context context={scope,db,cfg,&c,&prepared};
+        status=vr_bili_publish_prepared_tx_locked_draft(tx,&prepared,c.has_batch?c.batch_id:NULL,
+            direct_locked,&context,cancel,response,e);
+    }else
+#endif
     status=vr_bili_publish_prepared_tx(tx,&prepared,c.has_batch?c.batch_id:NULL,
         false,NULL,cancel,response,e);
     if(status!=200)goto done;
     if(!active(cancel)){status=fail(e,503,"Bilibili admission canceled");goto done;}
-    if(!vr_db_transaction_commit(tx,e)){tx=NULL;status=500;goto done;}tx=NULL;
+#if defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) && VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT == 1
+    if(scope){
+        status=vr_publish_media_direct_commit_begin_draft(scope,tx,e);if(status!=200)goto done;
+        bool committed=vr_db_transaction_commit(tx,e);tx=NULL;
+        int observed=vr_publish_media_direct_commit_end_draft(scope,committed,e);
+        if(!committed||observed!=200){if(commit_uncertain)*commit_uncertain=true;status=500;goto done;}
+    }else
+#endif
+    {if(!vr_db_transaction_commit(tx,e)){tx=NULL;status=500;goto done;}tx=NULL;}
     status=200;
 done:
     vr_db_result_free(set);if(tx)vr_db_transaction_rollback(tx);
@@ -111,4 +199,22 @@ done:
     free(parts_json);yyjson_doc_free(plan);vr_bili_direct_candidate_clear(&c);
     if(status==500)fail(e,500,"internal server error");
     return status;
+}
+
+int vr_bili_direct_enqueue(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,const atomic_bool *cancel,
+    vr_review_transport transport,void *transport_context,char **response,bool *plain_error,vr_error *e){
+    return direct_enqueue_core(db,cfg,NULL,body,length,cancel,transport,transport_context,response,plain_error,NULL,e);
+}
+int vr_bili_direct_enqueue_locked_draft(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
+    const char *body,size_t length,const atomic_bool *cancel,vr_review_transport transport,void *transport_context,
+    char **response,bool *plain_error,bool *commit_uncertain,vr_error *e){
+    if(!response||*response||!plain_error||!commit_uncertain||*commit_uncertain)return fail(e,501,"Bilibili locked direct output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE) || VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE != 1
+    return fail(e,501,"Bilibili locked direct admission not qualified");
+#else
+    char task[37]={0},account[37]={0};bool selected=false;
+    int status=vr_bili_direct_scope_identity_draft(body,length,task,account,&selected,plain_error,e);if(status!=200)return status;
+    status=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(status!=200)return status;
+    return direct_enqueue_core(db,cfg,scope,body,length,cancel,transport,transport_context,response,plain_error,commit_uncertain,e);
+#endif
 }

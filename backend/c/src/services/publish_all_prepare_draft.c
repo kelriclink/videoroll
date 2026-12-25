@@ -272,7 +272,7 @@ static int prepare_social(vr_db_pool *db,const vr_config *cfg,const char *task,y
     return 200;
 }
 typedef struct {
-    const vr_publish_all_proof_adapters *ops;
+    const vr_publish_all_proof_adapters *ops;vr_db_pool *db;const vr_config *cfg;
     vr_publish_auto_locked_recheck upstream;
     void *upstream_context;
 } locked_bridge;
@@ -293,7 +293,7 @@ int vr_publish_locked_context_valid_draft(vr_publish_locked_check check,void *op
 #endif
     const locked_bridge *b=opaque;
     if(check!=locked_bridge_check||!b||!b->ops||!task)return fail(e,501,"publication locked preparation context not qualified");
-    return vr_publish_media_locked_verify_draft(b->ops,task,cancel,e);
+    return vr_publish_media_locked_runtime_verify_draft(b->ops,b->db,b->cfg,task,cancel,e);
 }
 static int independent(vr_db_pool *db,const vr_config *cfg,const char *task,yyjson_val *root,
     const vr_publish_all_proof_adapters *ops,locked_bridge *locked,const atomic_bool *cancel,char **response,vr_error *e){
@@ -426,8 +426,8 @@ int vr_publish_all_prepare_locked_draft(vr_db_pool *db,const vr_config *cfg,cons
 #if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1
     return fail(e,501,"publication locked preparation not qualified");
 #endif
-    int authority=vr_publish_media_locked_verify_draft(ops,task,cancel,e);if(authority!=200)return authority;
-    locked_bridge b={ops,NULL,NULL};
+    int authority=vr_publish_media_locked_runtime_verify_draft(ops,db,cfg,task,cancel,e);if(authority!=200)return authority;
+    locked_bridge b={ops,db,cfg,NULL,NULL};
     return prepare_core(db,cfg,task,body,length,NULL,ops,NULL,NULL,&b,cancel,response,e);
 }
 int vr_publish_all_prepare_auto_locked_draft(vr_db_pool *db,const vr_config *cfg,const vr_publish_auto_parent *parent,
@@ -438,7 +438,7 @@ int vr_publish_all_prepare_auto_locked_draft(vr_db_pool *db,const vr_config *cfg
     return fail(e,501,"automatic locked preparation not qualified");
 #endif
     if(!parent||!recheck||!upstream)return fail(e,501,"automatic locked upstream proof not qualified");
-    int authority=vr_publish_media_locked_verify_draft(ops,parent->task_id,cancel,e);if(authority!=200)return authority;
-    locked_bridge b={ops,upstream,context};
+    int authority=vr_publish_media_locked_runtime_verify_draft(ops,db,cfg,parent->task_id,cancel,e);if(authority!=200)return authority;
+    locked_bridge b={ops,db,cfg,upstream,context};
     return prepare_core(db,cfg,parent->task_id,body,length,parent,ops,recheck,context,&b,cancel,response,e);
 }

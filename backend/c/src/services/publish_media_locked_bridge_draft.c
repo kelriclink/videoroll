@@ -61,3 +61,27 @@ int vr_publish_media_locked_verify_draft(const vr_publish_all_proof_adapters *op
         return held(e,"publication locked media adapter origin not qualified");
     return vr_publish_media_scope_task_draft(ops->media_context,task,cancel,e);
 }
+
+int vr_publish_media_locked_runtime_verify_draft(const vr_publish_all_proof_adapters *ops,vr_db_pool *db,const vr_config *cfg,
+    const char *task,const atomic_bool *cancel,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return held(e,"publication locked media runtime not qualified");
+#endif
+    int status=vr_publish_media_locked_verify_draft(ops,task,cancel,e);if(status!=200)return status;
+    return vr_publish_media_shared_scope_verify_draft(ops->media_context,db,cfg,task,cancel,e);
+}
+int vr_publish_manual_locked_admit_draft(vr_db_pool *db,const vr_config *cfg,const char *task,const char *body,size_t length,
+    vr_publish_media_scope *scope,const vr_publish_all_proof_adapters *account_review,const atomic_bool *cancel,
+    char **response,vr_error *e){
+    if(!response||*response)return held(e,"manual publication output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION) || VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION != 1
+    return held(e,"manual publication locked operator not qualified");
+#endif
+    if(!account_review||!scope)return held(e,"manual publication account/review scope not qualified");
+    int status=vr_publish_media_shared_scope_verify_draft(scope,db,cfg,task,cancel,e);if(status!=200)return status;
+    /* Immutable supplied account/review context; only media fields in the
+     * local copy may be bound, no owner or external context overwritten. */
+    vr_publish_all_proof_adapters proof=*account_review;
+    status=vr_publish_media_bind_locked_draft(&proof,scope,e);if(status!=200)return status;
+    return vr_publish_all_prepare_locked_draft(db,cfg,task,body,length,&proof,cancel,response,e);
+}

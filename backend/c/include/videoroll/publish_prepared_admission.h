@@ -52,6 +52,15 @@ int vr_bili_publish_prepared_tx(vr_db_transaction *tx,
     const vr_bili_prepared_publish *input,const char *batch_id,
     bool task_action,const char *parent_workflow,const atomic_bool *cancel,
     char **response,vr_error *error);
+/* New direct-only private gate. Callback occurs after original prior
+ * receipt and task/batch/occupation checks, before first legacy pin or
+ * new write. No implicit task-action batch or automatic parent. */
+typedef int (*vr_bili_direct_locked_check)(void *,vr_db_transaction *,const vr_bili_prepared_publish *,
+    const char *batch,const atomic_bool *,vr_error *);
+int vr_bili_direct_locked_context_valid_draft(vr_bili_direct_locked_check,void *,vr_db_transaction *,
+    const vr_bili_prepared_publish *,const char *batch,const atomic_bool *,vr_error *);
+int vr_bili_publish_prepared_tx_locked_draft(vr_db_transaction *,const vr_bili_prepared_publish *,
+    const char *batch,vr_bili_direct_locked_check,void *,const atomic_bool *,char **,vr_error *);
 int vr_bili_publish_prepared(vr_db_pool *db,
     const vr_bili_prepared_publish *input,const atomic_bool *cancel,
     char **response,vr_error *error);

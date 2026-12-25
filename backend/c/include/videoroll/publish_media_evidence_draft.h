@@ -13,6 +13,20 @@ typedef struct vr_publish_media_process_authority vr_publish_media_process_autho
 typedef enum { VR_MEDIA_FINAL,VR_MEDIA_COVER,VR_MEDIA_DUB,VR_MEDIA_RAW,VR_MEDIA_METADATA } vr_publish_media_kind;
 int vr_publish_media_scope_open_draft(vr_db_pool *,const vr_config *,const char *task,
     const char *trusted_ffprobe_sha256,const vr_publish_media_process_authority *,const atomic_bool *,vr_publish_media_scope **,vr_error *);
+/* Separate original direct Bilibili lane: lazy root pin only after
+ * prior receipt/owner/conflict checks inside the caller transaction.
+ * No SAU shared-root or ffprobe prerequisite, never used for mixed. */
+int vr_publish_media_direct_scope_open_draft(vr_db_pool *,const vr_config *,const char *task,
+    const vr_publish_media_process_authority *,const atomic_bool *,vr_publish_media_scope **,vr_error *);
+int vr_publish_media_direct_scope_verify_draft(vr_publish_media_scope *,vr_db_pool *,const vr_config *,const char *task,const atomic_bool *,vr_error *);
+int vr_publish_media_direct_scope_bind_tx_draft(vr_publish_media_scope *,vr_db_pool *,const vr_config *,const char *task,vr_db_transaction *,const atomic_bool *,vr_error *);
+int vr_publish_media_direct_scope_bound_draft(vr_publish_media_scope *,vr_db_pool *,const vr_config *,const char *task,vr_db_transaction *,const atomic_bool *,vr_error *);
+/* One-shot commit fence: no pointer dereference after commit releases TX.
+ * Unknown commit retains scope; never re-admit or close blindly. */
+int vr_publish_media_direct_commit_begin_draft(vr_publish_media_scope *,vr_db_transaction *,vr_error *);
+int vr_publish_media_direct_commit_end_draft(vr_publish_media_scope *,bool committed,vr_error *);
+int vr_publish_media_direct_asset_tx_draft(vr_publish_media_scope *,vr_db_transaction *,vr_publish_media_kind,
+    const char *key,const atomic_bool *,vr_error *);
 /* On unconfirmed child cleanup retain scope/identity; caller must hold the lane. */
 int vr_publish_media_scope_close_draft(vr_publish_media_scope **,vr_error *);
 /* Evidence retained on pinned descriptors until caller closes the scope.
@@ -28,6 +42,7 @@ int vr_publish_media_probe_adapter_draft(void *,const vr_config *,const char *ta
 /* Confirm exact retained descriptor proof, not merely a prior status.
  * expected SHA/size may be absent only where original has none. */
 int vr_publish_media_scope_task_draft(vr_publish_media_scope *,const char *task,const atomic_bool *,vr_error *);
+int vr_publish_media_shared_scope_verify_draft(vr_publish_media_scope *,vr_db_pool *,const vr_config *,const char *task,const atomic_bool *,vr_error *);
 int vr_publish_media_require_draft(vr_publish_media_scope *,const char *task,const char *root,
     vr_publish_media_kind,const char *key,const char *expected_sha,uint64_t expected_size,const atomic_bool *,vr_error *);
 int vr_publish_media_recheck_tx_draft(vr_publish_media_scope *,vr_db_transaction *,const atomic_bool *,vr_error *);

@@ -6,5 +6,9 @@
  * process authority. Never accepts a request path/root/credential or
  * unqualified context boolean. Account/model operators remain separate. */
 int vr_publish_media_locked_verify_draft(const vr_publish_all_proof_adapters *,const char *task,const atomic_bool *,vr_error *);
+int vr_publish_media_locked_runtime_verify_draft(const vr_publish_all_proof_adapters *,vr_db_pool *,const vr_config *,
+    const char *task,const atomic_bool *,vr_error *);
+int vr_publish_manual_locked_admit_draft(vr_db_pool *,const vr_config *,const char *task,const char *body,size_t length,
+    vr_publish_media_scope *,const vr_publish_all_proof_adapters *account_review,const atomic_bool *,char **,vr_error *);
 int vr_publish_media_bind_locked_draft(vr_publish_all_proof_adapters *,vr_publish_media_scope *,vr_error *);
 #endif

@@ -292,7 +292,7 @@ int vr_explicit_after_render_publish_draft(vr_db_pool *db,const vr_config *cfg,c
     return fail(e,501,"explicit after_render publication upstream is not enabled");
 #endif
     if(!db||!cfg||!cfg->storage_root||!ops||!ops->media_stage||!ops->media_context||!ops->media_locked||!parent_ok(p))return fail(e,409,"conflict: invalid automatic publication parent");
-    int authority=vr_publish_media_locked_verify_draft(ops,p->task_id,cancel,e);if(authority!=200)return authority;
+    int authority=vr_publish_media_locked_runtime_verify_draft(ops,db,cfg,p->task_id,cancel,e);if(authority!=200)return authority;
     proof original={0};char *result=NULL;yyjson_doc *receipt=NULL;vr_db_result *r=NULL;
     int status=prove(db,cfg,p,cancel,&original,e);
     if(status!=200)goto done;

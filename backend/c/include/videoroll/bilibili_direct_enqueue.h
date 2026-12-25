@@ -2,6 +2,7 @@
 #define VIDEOROLL_BILIBILI_DIRECT_ENQUEUE_H
 #include "videoroll/config.h"
 #include "videoroll/publish_review.h"
+#include "videoroll/publish_media_evidence_draft.h"
 
 /* Internal direct /bilibili/publish orchestration only. No task-action or
  * mixed/automatic parent semantics. Full input starts at raw original typed
@@ -13,4 +14,11 @@ int vr_bili_direct_enqueue(vr_db_pool *db,const vr_config *cfg,
     const char *body,size_t length,const atomic_bool *cancel,
     vr_review_transport transport,void *transport_context,
     char **response,bool *plain_error,vr_error *error);
+/* New distinct direct-only lane. Root-only opaque scope is lazy: the
+ * original prior receipt can return without opening media. No implicit
+ * task-action batch and no mixed/automatic parent. Caller keeps ownership
+ * of scope through commit/uncertainty, response must initially be NULL. */
+int vr_bili_direct_enqueue_locked_draft(vr_db_pool *,const vr_config *,vr_publish_media_scope *,
+    const char *body,size_t length,const atomic_bool *,vr_review_transport,void *,
+    char **response,bool *plain_error,bool *commit_uncertain,vr_error *);
 #endif

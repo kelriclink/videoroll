@@ -53,7 +53,7 @@ static const vr_publish_media_process_authority *registered_authority=NULL;
 struct vr_publish_media_scope{
     vr_db_pool *db;const vr_config *cfg;const vr_publish_media_process_authority *authority;
     char task[37];char *root_path,*shared_path,*binary_path;
-    int root,shared,binary;struct stat root_id,binary_id;
+    int root,shared,binary;struct stat root_id,binary_id;bool direct,direct_consumed,direct_commit_pending,direct_commit_uncertain;vr_db_transaction *direct_tx;
     char binary_sha[65];media entries[EVIDENCE_MAX];size_t count;pid_t pending_child;bool pending_group,tainted;
 };
 typedef struct {const atomic_bool *cancel;double end;} duration_guard;
@@ -128,12 +128,18 @@ static bool trusted_executable(const struct stat *s){
       (s->st_mode&(S_IXUSR|S_IXGRP|S_IXOTH))&&s->st_size>0&&(uint64_t)s->st_size<=UINT64_C(134217728);
 }
 static bool root_current(vr_publish_media_scope *s){
-    struct stat a,b,c,d;int root=absolute(s->root_path,O_PATH|O_DIRECTORY),shared=absolute(s->shared_path,O_PATH|O_DIRECTORY);
-    bool ok=root>=0&&shared>=0&&!fstat(root,&a)&&!fstat(shared,&b)&&!fstat(s->root,&c)&&!fstat(s->shared,&d)&&
-       trusted_root(&a)&&trusted_root(&b)&&trusted_root(&c)&&trusted_root(&d)&&root_equal(&s->root_id,&a)&&root_equal(&a,&b)&&root_equal(&a,&c)&&root_equal(&a,&d);
+    struct stat a,b,c,d;int root=absolute(s->root_path,O_PATH|O_DIRECTORY),shared=-1;
+    bool ok=root>=0&&s->root>=0&&!fstat(root,&a)&&!fstat(s->root,&c)&&trusted_root(&a)&&trusted_root(&c)&&
+       root_equal(&s->root_id,&a)&&root_equal(&a,&c);
+    if(!s->direct){
+        shared=absolute(s->shared_path,O_PATH|O_DIRECTORY);
+        ok=ok&&shared>=0&&s->shared>=0&&!fstat(shared,&b)&&!fstat(s->shared,&d)&&
+          trusted_root(&b)&&trusted_root(&d)&&root_equal(&a,&b)&&root_equal(&a,&d);
+    }
     if(root>=0)close(root);if(shared>=0)close(shared);return ok;
 }
 static bool binary_current(vr_publish_media_scope *s){
+    if(s->direct)return s->binary<0&&!s->binary_path;
     struct stat a,b;int fd=absolute(s->binary_path,O_RDONLY|O_NONBLOCK);
     bool ok=fd>=0&&!fstat(fd,&a)&&!fstat(s->binary,&b)&&trusted_executable(&a)&&same(&s->binary_id,&a)&&same(&a,&b);
     if(fd>=0)close(fd);return ok;
@@ -170,6 +176,81 @@ int vr_publish_media_scope_open_draft(vr_db_pool *db,const vr_config *cfg,const 
     }
     *out=s;return 200;
 done:scope_free(s);return rc;
+}
+int vr_publish_media_direct_scope_open_draft(vr_db_pool *db,const vr_config *cfg,const char *task,
+    const vr_publish_media_process_authority *authority,const atomic_bool *cancel,vr_publish_media_scope **out,vr_error *e){
+    if(!out||*out)return fail(e,501,"Bilibili direct media output scope must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return fail(e,501,"Bilibili direct media evidence not qualified");
+#endif
+    if(!authority_valid(authority)||!db||!cfg||!owner_uuid(task)||!cfg->native_bilibili_allowed||!cfg->storage_root||
+       cfg->storage_root[0]!='/'||!cfg->storage_root[1]||strlen(cfg->storage_root)>4096||
+       !vr_storage_key_valid(cfg->storage_root+1,strlen(cfg->storage_root+1))||!active(cancel))
+        return fail(e,501,"Bilibili direct media scope not qualified");
+    vr_publish_media_scope *s=calloc(1,sizeof(*s));if(!s)return 500;
+    s->direct=true;s->root=s->shared=s->binary=-1;s->db=db;s->cfg=cfg;s->authority=authority;memcpy(s->task,task,37);
+    s->root_path=strdup(cfg->storage_root);
+    if(!s->root_path){scope_free(s);return 500;}
+    /* Root remains unopened until actual new intent, after original
+     * prior receipt under task/batch locks; existing receipt survives
+     * retained-media removal or currently absent physical root. */
+    *out=s;return 200;
+}
+static int direct_identity(vr_publish_media_scope *s,vr_db_pool *db,const vr_config *cfg,const char *task,
+    const atomic_bool *cancel,vr_error *e){
+    if(!s||!s->direct||s->tainted||!authority_valid(s->authority)||!db||s->db!=db||!cfg||s->cfg!=cfg||!cfg->native_bilibili_allowed||
+       !task||strcmp(s->task,task)||!cfg->storage_root||strcmp(s->root_path,cfg->storage_root)||!active(cancel)||
+       (s->root>=0&&!root_current(s)))return fail(e,501,"Bilibili direct media authority/task not qualified");
+    return 200;
+}
+int vr_publish_media_direct_scope_verify_draft(vr_publish_media_scope *s,vr_db_pool *db,const vr_config *cfg,const char *task,
+    const atomic_bool *cancel,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return fail(e,501,"Bilibili direct media evidence not qualified");
+#endif
+    int status=direct_identity(s,db,cfg,task,cancel,e);if(status!=200)return status;
+    return !s->direct_consumed?200:fail(e,501,"Bilibili direct media scope already bound to one transaction");
+}
+int vr_publish_media_direct_scope_bind_tx_draft(vr_publish_media_scope *s,vr_db_pool *db,const vr_config *cfg,const char *task,
+    vr_db_transaction *tx,const atomic_bool *cancel,vr_error *e){
+    if(!tx)return fail(e,501,"Bilibili direct final transaction not qualified");
+    int status=vr_publish_media_direct_scope_verify_draft(s,db,cfg,task,cancel,e);if(status!=200)return status;
+    s->direct_tx=tx;s->direct_consumed=true;return 200;
+}
+int vr_publish_media_direct_scope_bound_draft(vr_publish_media_scope *s,vr_db_pool *db,const vr_config *cfg,const char *task,
+    vr_db_transaction *tx,const atomic_bool *cancel,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return fail(e,501,"Bilibili direct media evidence not qualified");
+#endif
+    int status=direct_identity(s,db,cfg,task,cancel,e);if(status!=200)return status;
+    return tx&&s->direct_tx==tx?200:fail(e,501,"Bilibili direct final transaction not owned");
+}
+int vr_publish_media_direct_commit_begin_draft(vr_publish_media_scope *s,vr_db_transaction *tx,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return fail(e,501,"Bilibili direct commit proof not qualified");
+#endif
+    if(!s||!s->direct||!authority_valid(s->authority)||!tx||s->direct_tx!=tx||s->direct_commit_pending||s->direct_commit_uncertain)
+        return fail(e,501,"Bilibili direct commit transaction not qualified");
+    s->direct_commit_pending=true;return 200;
+}
+int vr_publish_media_direct_commit_end_draft(vr_publish_media_scope *s,bool committed,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return fail(e,501,"Bilibili direct commit proof not qualified");
+#endif
+    if(!s||!s->direct||!s->direct_commit_pending||!authority_valid(s->authority))return fail(e,503,"Bilibili direct commit confirmation unavailable");
+    s->direct_tx=NULL;
+    if(!committed){s->direct_commit_uncertain=true;return fail(e,503,"Bilibili direct commit outcome uncertain");}
+    s->direct_commit_pending=false;return 200;
+}
+static int direct_root(vr_publish_media_scope *s,vr_error *e){
+    if(s->root>=0)return root_current(s)?200:fail(e,409,"Bilibili direct storage root changed");
+    int root=absolute(s->root_path,O_PATH|O_DIRECTORY);struct stat identity;
+    if(root<0||fstat(root,&identity)||!trusted_root(&identity)){
+        if(root>=0)close(root);return fail(e,409,"Bilibili direct storage root not qualified");
+    }
+    s->root=root;s->root_id=identity;
+    if(!root_current(s))return fail(e,409,"Bilibili direct storage root changed");
+    return 200;
 }
 /* Exact ledger fields only. Always read a fixed task+kind+key; transaction
  * callers may additionally lock task and these exact rows. */
@@ -367,12 +448,25 @@ done:
     if(rc==200)m->video_probed=true;
     return rc;
 }
+static int collect_file(vr_publish_media_scope *s,media *m,bool probe_video,const atomic_bool *cancel,vr_error *e){
+    if(!active(cancel)||!root_current(s))return fail(e,503,"publication media canceled or root changed");
+    m->fd=open_under(s->root,m->key,O_RDONLY|O_NONBLOCK,true);
+    if(m->fd<0||fstat(m->fd,&m->identity)||!S_ISREG(m->identity.st_mode)||m->identity.st_size<=0||
+       (m->identity.st_uid!=0&&m->identity.st_uid!=geteuid())||(m->identity.st_mode&(S_IWGRP|S_IWOTH))||
+       (!m->before.has_sha&&!m->before.registry&&m->identity.st_nlink!=1)||
+       (uint64_t)m->identity.st_size>MEDIA_MAX)return fail(e,409,"conflict: publication media missing, empty or not regular");
+    double start=now();if(start<0)return 500;duration_guard g={cancel,start+HASH_TIMEOUT};
+    if(!vr_storage_fd_sha256_controlled(m->fd,m->sha,&m->size,guarded,&g,e))return 503;
+    if(m->size!=(uint64_t)m->identity.st_size||!ledger_matches(&m->before,m->sha,m->size)||!file_current(s,m)||!root_current(s))
+        return fail(e,409,"conflict: original asset checksum, size or identity mismatch");
+    return probe_video?probe(s,m,cancel,e):200;
+}
 int vr_publish_media_asset_draft(vr_publish_media_scope *s,vr_publish_media_kind kind,const char *key,
     const atomic_bool *cancel,vr_error *e){
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
     return fail(e,501,"publication media evidence not qualified");
 #endif
-    if(!s||s->tainted||!authority_valid(s->authority)||!key||strlen(key)>KEY_MAX||!kind_name(kind)||!vr_publish_all_task_key_draft(s->task,key)||!active(cancel)||!root_current(s))
+    if(!s||s->direct||s->tainted||!authority_valid(s->authority)||!key||strlen(key)>KEY_MAX||!kind_name(kind)||!vr_publish_all_task_key_draft(s->task,key)||!active(cancel)||!root_current(s))
         return fail(e,409,"conflict: publication media path/owner not qualified");
     for(size_t i=0;i<s->count;i++)if(s->entries[i].kind==kind&&!strcmp(s->entries[i].key,key)){
         media *old=&s->entries[i];ledger current;
@@ -381,17 +475,7 @@ int vr_publish_media_asset_draft(vr_publish_media_scope *s,vr_publish_media_kind
     }
     if(s->count==EVIDENCE_MAX)return fail(e,501,"publication media evidence limit exceeded");
     media m={.fd=-1,.kind=kind};strcpy(m.key,key);int rc=snapshot(s,kind,key,&m.before,e);if(rc!=200)return rc;
-    if(!active(cancel))return fail(e,503,"publication media canceled");
-    m.fd=open_under(s->root,key,O_RDONLY|O_NONBLOCK,true);
-    if(m.fd<0||fstat(m.fd,&m.identity)||!S_ISREG(m.identity.st_mode)||m.identity.st_size<=0||
-       (m.identity.st_uid!=0&&m.identity.st_uid!=geteuid())||(m.identity.st_mode&(S_IWGRP|S_IWOTH))||
-       (!m.before.has_sha&&!m.before.registry&&m.identity.st_nlink!=1)||
-       (uint64_t)m.identity.st_size>MEDIA_MAX){rc=fail(e,409,"conflict: publication media missing, empty or not regular");goto done;}
-    double start=now();if(start<0){rc=500;goto done;}duration_guard g={cancel,start+HASH_TIMEOUT};
-    if(!vr_storage_fd_sha256_controlled(m.fd,m.sha,&m.size,guarded,&g,e)){rc=503;goto done;}
-    if(m.size!=(uint64_t)m.identity.st_size||!ledger_matches(&m.before,m.sha,m.size)||!file_current(s,&m)||!root_current(s)){
-        rc=fail(e,409,"conflict: original asset checksum, size or identity mismatch");goto done;}
-    if(kind==VR_MEDIA_FINAL){rc=probe(s,&m,cancel,e);if(rc!=200)goto done;}
+    rc=collect_file(s,&m,kind==VR_MEDIA_FINAL,cancel,e);if(rc!=200)goto done;
     ledger after;rc=snapshot(s,kind,key,&after,e);
     if(rc!=200)goto done;
     if(!ledger_same(&m.before,&after)||!file_current(s,&m)||!active(cancel)){
@@ -400,13 +484,38 @@ int vr_publish_media_asset_draft(vr_publish_media_scope *s,vr_publish_media_kind
     s->entries[s->count++]=m;return 200;
 done:if(s->tainted&&m.fd>=0){s->entries[s->count++]=m;return rc;}if(m.fd>=0)close(m.fd);return rc;
 }
+int vr_publish_media_direct_asset_tx_draft(vr_publish_media_scope *s,vr_db_transaction *tx,
+    vr_publish_media_kind kind,const char *key,const atomic_bool *cancel,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return fail(e,501,"Bilibili direct media evidence not qualified");
+#endif
+    if(!s||!tx||!s->direct||s->direct_tx!=tx||s->tainted||!authority_valid(s->authority)||!active(cancel)||!key||strlen(key)>KEY_MAX||
+       (kind!=VR_MEDIA_FINAL&&kind!=VR_MEDIA_DUB&&kind!=VR_MEDIA_COVER)||!vr_publish_all_task_key_draft(s->task,key))
+        return fail(e,501,"Bilibili direct locked media scope not qualified");
+    for(size_t i=0;i<s->count;i++)if(s->entries[i].kind==kind&&!strcmp(s->entries[i].key,key)){
+        const media *m=&s->entries[i];ledger current;int rc=ledger_read(tx,s->task,kind,key,true,&current,e);
+        if(rc!=200)return rc;
+        return ledger_same(&m->before,&current)&&file_current(s,m)&&root_current(s)?200:fail(e,409,"conflict: Bilibili direct media receipt changed");
+    }
+    if(s->count==EVIDENCE_MAX)return fail(e,501,"Bilibili direct media evidence limit exceeded");
+    media m={.fd=-1,.kind=kind};strcpy(m.key,key);
+    int rc=ledger_read(tx,s->task,kind,key,true,&m.before,e);if(rc!=200)return rc;
+    rc=direct_root(s,e);if(rc!=200)return rc;
+    rc=collect_file(s,&m,false,cancel,e);if(rc!=200)goto done;
+    ledger after;rc=ledger_read(tx,s->task,kind,key,true,&after,e);
+    if(rc!=200)goto done;
+    if(!ledger_same(&m.before,&after)||!file_current(s,&m)||!active(cancel)){
+        rc=fail(e,409,"conflict: Bilibili direct media receipt changed");goto done;}
+    s->entries[s->count++]=m;return 200;
+done:if(m.fd>=0)close(m.fd);return rc;
+}
 int vr_publish_media_probe_adapter_draft(void *context,const vr_config *cfg,const char *task,const char *video,
     const char *cover,bool mixed,const atomic_bool *cancel,vr_error *e){
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
     return fail(e,501,"publication media evidence not qualified");
 #endif
     (void)mixed;vr_publish_media_scope *s=context;
-    if(!s||s->cfg!=cfg||!task||strcmp(s->task,task)||!cfg->storage_root||!cfg->social_storage_root||
+    if(!s||s->direct||s->cfg!=cfg||!task||strcmp(s->task,task)||!cfg->storage_root||!cfg->social_storage_root||
        strcmp(s->root_path,cfg->storage_root)||strcmp(s->shared_path,cfg->social_storage_root))
        return fail(e,501,"publication media scope not qualified");
     int rc=vr_publish_media_asset_draft(s,VR_MEDIA_FINAL,video,cancel,e);
@@ -417,16 +526,26 @@ int vr_publish_media_scope_task_draft(vr_publish_media_scope *s,const char *task
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
     return fail(e,501,"publication media evidence not qualified");
 #endif
-    if(!s||s->tainted||!authority_valid(s->authority)||(task&&strcmp(task,s->task))||!active(cancel)||!root_current(s))
+    if(!s||s->direct||s->tainted||!authority_valid(s->authority)||(task&&strcmp(task,s->task))||!active(cancel)||!root_current(s))
         return fail(e,501,"publication media scope authority/task not qualified");
     return 200;
+}
+int vr_publish_media_shared_scope_verify_draft(vr_publish_media_scope *s,vr_db_pool *db,const vr_config *cfg,const char *task,
+    const atomic_bool *cancel,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return fail(e,501,"publication media evidence not qualified");
+#endif
+    if(!s||s->direct||!db||s->db!=db||!cfg||s->cfg!=cfg||!task||!cfg->storage_root||!cfg->social_storage_root||
+       strcmp(s->root_path,cfg->storage_root)||strcmp(s->shared_path,cfg->social_storage_root))
+       return fail(e,501,"publication media scope database/config not qualified");
+    return vr_publish_media_scope_task_draft(s,task,cancel,e);
 }
 int vr_publish_media_require_draft(vr_publish_media_scope *s,const char *task,const char *root,
     vr_publish_media_kind kind,const char *key,const char *sha,uint64_t size,const atomic_bool *cancel,vr_error *e){
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
     return fail(e,501,"publication media evidence not qualified");
 #endif
-    if(!s||s->tainted||!authority_valid(s->authority)||!task||strcmp(task,s->task)||(root&&strcmp(root,s->root_path))||
+    if(!s||s->direct||s->tainted||!authority_valid(s->authority)||!task||strcmp(task,s->task)||(root&&strcmp(root,s->root_path))||
         !key||!active(cancel)||!root_current(s))return fail(e,501,"publication retained media proof not qualified");
     for(size_t i=0;i<s->count;i++){
         const media *m=&s->entries[i];
@@ -442,7 +561,7 @@ int vr_publish_media_recheck_tx_draft(vr_publish_media_scope *s,vr_db_transactio
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
     return fail(e,501,"publication media evidence not qualified");
 #endif
-    if(!s||s->tainted||!authority_valid(s->authority)||!tx||!s->count||!active(cancel)||!root_current(s)||!binary_current(s))return fail(e,501,"publication media final recheck not qualified");
+    if(!s||s->tainted||!authority_valid(s->authority)||!tx||(s->direct&&s->direct_tx!=tx)||!s->count||!active(cancel)||!root_current(s)||!binary_current(s))return fail(e,501,"publication media final recheck not qualified");
     vr_db_result *r=NULL;int rc=500;const char *task=s->task;
     if(!vr_db_transaction_query(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",1,&task,&r,e))goto done;
     if(vr_db_result_rows(r)!=1){rc=fail(e,409,"conflict: Rust task ownership changed");goto done;}
@@ -454,7 +573,7 @@ int vr_publish_media_recheck_tx_draft(vr_publish_media_scope *s,vr_db_transactio
         char sha[65];uint64_t bytes=0;
         if(!ledger_compatible(m,&l)||!file_current(s,m)||!guarded(&g,e)||
            !vr_storage_fd_sha256_controlled(m->fd,sha,&bytes,guarded,&g,e)||bytes!=m->size||strcmp(sha,m->sha)||
-           !ledger_matches(&l,sha,bytes)||!file_current(s,m)||(m->kind==VR_MEDIA_FINAL&&!m->video_probed)){
+           !ledger_matches(&l,sha,bytes)||!file_current(s,m)||(!s->direct&&m->kind==VR_MEDIA_FINAL&&!m->video_probed)){
             rc=fail(e,409,"conflict: publication media evidence changed");goto done;
         }
     }
@@ -468,6 +587,7 @@ int vr_publish_media_scope_close_draft(vr_publish_media_scope **scope,vr_error *
     /* Never release the owner/descriptor scope while descendant cleanup
      * identity is uncertain. A supervisor must prove final absence under
      * the original ownership fence; do not signal an unknown/reused PID. */
+    if(s->direct_commit_pending||s->direct_commit_uncertain)return fail(e,503,"publication media scope retained: direct commit unconfirmed");
     if(s->tainted||s->pending_child>0)return fail(e,503,"publication media scope retained: child cleanup unconfirmed");
     scope_free(s);*scope=NULL;return 200;
 }

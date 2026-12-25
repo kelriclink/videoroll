@@ -142,16 +142,24 @@ static bool use_credential(const sink *target,span cookie,span csrf,const char *
     (void)cookie;(void)csrf;(void)fingerprint;(void)e;return false;
 #endif
 }
-static int default_credential(vr_db_pool *db,const vr_config *cfg,const sink *target,vr_error *e){
+static bool row_sha(vr_db_result *r,size_t col,char out[65],bool allow_absent){
+    const char *v=vr_db_result_value(r,0,col,NULL);if(!v)return false;
+    if(allow_absent&&!strcmp(v,"absent")){memcpy(out,v,7);return true;}
+    if(strlen(v)!=64)return false;
+    for(size_t i=0;i<64;i++)if(!((v[i]>='0'&&v[i]<='9')||(v[i]>='a'&&v[i]<='f')))return false;
+    memcpy(out,v,65);return true;
+}
+static int default_credential(vr_db_pool *db,const vr_config *cfg,const sink *target,char bound[65],vr_error *e){
+    if(target&&(bound||!qualified_wire_registry_authority()))return fail(e,501,"default worker credential consumer not qualified");
     /* Qualify entire stored Value before projecting only three credential
      * fields. Existing stored origin and startup fallback precedence match. */
-    static const char sql[]="WITH raw AS (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='bilibili.auth'),'{}'::jsonb) AS value)"
+    static const char sql[]="WITH raw AS (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='bilibili.auth'),'{}'::jsonb) AS value,EXISTS(SELECT 1 FROM app_settings WHERE key='bilibili.auth') AS present)"
       " SELECT CASE WHEN octet_length(value::text)<=2097152 AND NOT jsonb_path_exists(value,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
       " AND NOT jsonb_path_exists(value,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')"
-      " THEN jsonb_build_object('cookie_enc',value->'cookie_enc','sessdata_enc',value->'sessdata_enc','bili_jct_enc',value->'bili_jct_enc')::text END FROM raw";
+      " THEN jsonb_build_object('cookie_enc',value->'cookie_enc','sessdata_enc',value->'sessdata_enc','bili_jct_enc',value->'bili_jct_enc')::text END, CASE WHEN NOT $1::boolean THEN NULL WHEN NOT present THEN 'absent' WHEN octet_length(value::text)<=2097152 THEN encode(sha256(convert_to(value::text,'UTF8')),'hex') END FROM raw";
     vr_db_result *row=NULL;yyjson_doc *doc=NULL;
     secret cookie={0},sess={0},jct={0},csrf={0},jsonbuf={0};int status=500;
-    if(!vr_db_query_params(db,sql,0,NULL,&row,e))goto done;
+    if(!vr_db_query_params(db,sql,1,(const char *const[]){bound?"true":"false"},&row,e))goto done;
     size_t n=0;const char *raw=vr_db_result_value(row,0,0,&n);
     if(!raw||n>JSON_LIMIT||!(doc=secret_doc((span){raw,n},&jsonbuf))){status=fail(e,501,"Bilibili credential record exceeds qualified bounds");goto done;}
     yyjson_val *o=yyjson_doc_get_root(doc);
@@ -185,6 +193,7 @@ static int default_credential(vr_db_pool *db,const vr_config *cfg,const sink *ta
     }
     status=csrf_valid(token)?200:fail(e,400,"Bilibili CSRF token invalid");
     if(status==200&&!use_credential(target,canonical,token,NULL,e))status=fail(e,409,"Bilibili worker credential binding changed");
+    if(status==200&&bound&&!row_sha(row,1,bound,true))status=fail(e,501,"Bilibili auth row digest not qualified");
 done:
     clear(&cookie);clear(&sess);clear(&jct);clear(&csrf);
     yyjson_doc_free(doc);clear(&jsonbuf);vr_db_result_free(row);return status;
@@ -205,13 +214,15 @@ static bool col(vr_db_result *r,size_t i,const char *expected){
  * copy, and the separately hard-off Worker may consume it synchronously.
  * These paths are mutually exclusive; no raw credential is returned. */
 static int selected_credential(vr_db_pool *db,vr_db_transaction *tx,bool lock_row,const char *account,
-    char digest[65],secret *transport_cookie,char row_token[16],const sink *target,vr_error *e){
+    char digest[65],secret *transport_cookie,char row_token[16],const sink *target,char bound[65],vr_error *e){
 #if !defined(VR_WITH_BILI_NAMED_CHECK) || VR_WITH_BILI_NAMED_CHECK != 1 || !defined(VR_WITH_BILI_NAMED_CONTROL) || VR_WITH_BILI_NAMED_CONTROL != 1
     if(tx||lock_row||transport_cookie||row_token)return fail(e,501,"named Bilibili account check is not qualified");
 #endif
     if(lock_row&&!tx)return fail(e,501,"selected account row lock is not qualified");
-    if(target&&(tx||lock_row||transport_cookie||row_token||!qualified_wire_registry_authority()))
+    if(target&&(tx||lock_row||transport_cookie||row_token||bound||!qualified_wire_registry_authority()))
         return fail(e,501,"selected account worker credential consumer not qualified");
+    if(bound&&(tx||lock_row||transport_cookie||row_token||target))
+        return fail(e,501,"selected account bound credential mode is not qualified");
     if(!canonical_account(account))return fail(e,501,"selected account identity is not qualified");
     vr_db_result *row=NULL;yyjson_doc *doc=NULL;
     secret outer={0},cookie={0},explicit_csrf={0},final_cookie={0},final_csrf={0},jsonbuf={0};int status=500;
@@ -221,9 +232,10 @@ static int selected_credential(vr_db_pool *db,vr_db_transaction *tx,bool lock_ro
     static const char sql[]="SELECT platform::text,is_active::text,CASE WHEN platform::text='bilibili' AND is_active AND octet_length(secrets_encrypted)<=16384 THEN secrets_encrypted END,"
        " CASE WHEN rotated_at IS NULL THEN 'absent' WHEN isfinite(rotated_at) AND rotated_at>='0001-01-01 00:00:00+00'::timestamptz AND rotated_at<'10000-01-01 00:00:00+00'::timestamptz THEN 'valid' ELSE 'held' END,"
        " CASE WHEN rotated_at IS NOT NULL AND isfinite(rotated_at) AND rotated_at>='0001-01-01 00:00:00+00'::timestamptz AND rotated_at<'10000-01-01 00:00:00+00'::timestamptz THEN (extract(epoch FROM rotated_at)*1000000)::bigint::text END";
-    char statement[sizeof(sql)+96U];
+    static const char bound_sql[]=", CASE WHEN platform::text='bilibili' AND is_active AND octet_length(secrets_encrypted)<=16384 THEN encode(sha256(convert_to(jsonb_build_array(secrets_encrypted,rotated_at AT TIME ZONE 'UTC')::text,'UTF8')),'hex') END";
+    char statement[sizeof(sql)+sizeof(bound_sql)+96U];
     int written=snprintf(statement,sizeof(statement),"%s%s FROM accounts WHERE id=$1::uuid%s",
-        sql,row_token?", xmin::text":"",lock_row?" FOR UPDATE":"");
+        sql,row_token?", xmin::text":bound?bound_sql:"",lock_row?" FOR UPDATE":"");
     if(written<0||(size_t)written>=sizeof(statement))goto done;
     if(tx){
         if(!vr_db_transaction_query(tx,statement,1,&account,&row,e))goto done;
@@ -288,10 +300,12 @@ static int selected_credential(vr_db_pool *db,vr_db_transaction *tx,bool lock_ro
     if(status==200&&transport_cookie&&!copy(transport_cookie,canonical))
         status=fail(e,500,"allocation failed");
     if(status==200&&!use_credential(target,canonical,token,digest,e))status=fail(e,409,"Bilibili worker credential binding changed");
+    if(status==200&&bound&&!row_sha(row,5,bound,false))status=fail(e,501,"Bilibili credential row digest not qualified");
 done:
     if(status!=200){
         vr_crypto_clear(digest,65U);
         if(row_token)vr_crypto_clear(row_token,16U);
+        if(bound)vr_crypto_clear(bound,65U);
         if(transport_cookie)clear(transport_cookie);
     }
     clear(&outer);clear(&cookie);clear(&explicit_csrf);clear(&final_cookie);clear(&final_csrf);
@@ -305,7 +319,7 @@ int vr_bili_prepared_credential_fingerprint(vr_db_pool *db,const vr_config *cfg,
     return fail(e,501,"Bilibili direct preparation is not enabled");
 #endif
     if(!db||!cfg)return fail(e,500,"internal server error");
-    int status=account?selected_credential(db,NULL,false,account,output,NULL,NULL,NULL,e):default_credential(db,cfg,NULL,e);
+    int status=account?selected_credential(db,NULL,false,account,output,NULL,NULL,NULL,NULL,e):default_credential(db,cfg,NULL,NULL,e);
     if(status==200&&account)*has=true;
     if(status!=200)output[0]=0;
     return status;
@@ -474,7 +488,7 @@ int vr_bilibili_named_account_check(vr_db_pool *db,const char *account_id,
     vr_db_result_free(row);row=NULL;
     if(!vr_db_transaction_query(tx,"SET LOCAL log_parameter_max_length_on_error=0",0,NULL,&row,e))goto done;
     vr_db_result_free(row);row=NULL;
-    status=selected_credential(db,tx,false,account_id,before_hex,&cookie,before_row,NULL,e);
+    status=selected_credential(db,tx,false,account_id,before_hex,&cookie,before_row,NULL,NULL,e);
     if(status!=200)goto done;
     status=500;
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}tx=NULL;
@@ -497,7 +511,7 @@ int vr_bilibili_named_account_check(vr_db_pool *db,const char *account_id,
     /* Hold exact selected row lock across second resolution and write. The
      * row token adds conservative stale-state rejection to original digest
      * comparison, including a concurrent replacement with identical Cookie. */
-    status=selected_credential(db,tx,true,account_id,after_hex,NULL,after_row,NULL,e);
+    status=selected_credential(db,tx,true,account_id,after_hex,NULL,after_row,NULL,NULL,e);
     if(status!=200)goto done;
     if(!digest_bytes(before_hex,before)||!digest_bytes(after_hex,after)){status=fail(e,500,"credential fingerprint failed");goto done;}
     if(strcmp(before_row,after_row)||!vr_crypto_constant_time_equal(before,after,32U)){
@@ -551,7 +565,22 @@ int vr_bili_worker_consume_credential(vr_db_pool *db,const vr_config *cfg,const 
         vr_db_result_rows(r)==1U&&col(r,0,"t");vr_db_result_free(r);
     if(!qualified)return fail(e,409,"Bilibili Worker private credential marker missing");
     sink target={fingerprint,binding,consumer,ctx};char digest[65]={0};
-    int status=account?selected_credential(db,NULL,false,account,digest,NULL,NULL,&target,e):default_credential(db,cfg,&target,e);
+    int status=account?selected_credential(db,NULL,false,account,digest,NULL,NULL,&target,NULL,e):default_credential(db,cfg,&target,NULL,e);
     vr_crypto_clear(digest,sizeof(digest));return status;
+#endif
+}
+
+int vr_bili_prepared_credential_fingerprint_bound_draft(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
+    const char *task,const char *account,bool *has,char output[65],char bound[65],const atomic_bool *cancel,vr_error *e){
+    if(!output||!bound||output[0]||bound[0]||!has)return fail(e,501,"Bilibili bound credential output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1 || !defined(VR_ENABLE_QUALIFIED_BILIBILI_PREPARE) || VR_ENABLE_QUALIFIED_BILIBILI_PREPARE != 1
+    return fail(e,501,"Bilibili locked credential proof not qualified");
+#else
+    int authority=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(authority!=200)return authority;
+    *has=false;
+    int status=account?selected_credential(db,NULL,false,account,output,NULL,NULL,NULL,bound,e):default_credential(db,cfg,NULL,bound,e);
+    if(status==200&&account)*has=true;
+    if(status!=200){output[0]=0;bound[0]=0;}
+    return status;
 #endif
 }

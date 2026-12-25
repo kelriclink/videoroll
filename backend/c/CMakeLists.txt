@@ -23,6 +23,7 @@ option(VR_WITH_SAU_PROCESS_DRAFT "Build noninstallable qualified SAU process sou
 option(VR_WITH_LOCKED_PUBLICATION_RECHECK_DRAFT "Build noninstallable locked publication proof source draft" OFF)
 option(VR_WITH_BILI_WIRE_BRIDGE_DRAFT "Build noninstallable Bili observed wire bridge" OFF)
 option(VR_WITH_BILI_SUBTITLE_CONTINUATION_DRAFT "Build noninstallable native subtitle continuation draft" OFF)
+option(VR_WITH_LOCKED_BILIBILI_DIRECT_DRAFT "Build noninstallable direct Bilibili locked publication source draft" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -357,6 +358,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
             src/services/publish_all_prepare_draft.c src/services/publish_media_locked_bridge_draft.c)
         target_link_libraries(vr_publish_media_evidence_draft PRIVATE vr_services vr_yyjson Threads::Threads)
         target_compile_options(vr_publish_media_evidence_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    endif()
+    if(VR_WITH_LOCKED_BILIBILI_DIRECT_DRAFT)
+        add_executable(vr_locked_bilibili_direct_draft EXCLUDE_FROM_ALL
+            tests/bilibili_direct_locked_draft.c src/services/publish_media_evidence_draft.c
+            src/services/publish_media_locked_bridge_draft.c src/services/publish_all_prepare_draft.c)
+        target_link_libraries(vr_locked_bilibili_direct_draft PRIVATE vr_services vr_yyjson Threads::Threads)
+        target_compile_options(vr_locked_bilibili_direct_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
     if(VR_WITH_LOCKED_PUBLICATION_RECHECK_DRAFT)
         add_executable(vr_locked_publication_recheck_draft EXCLUDE_FROM_ALL

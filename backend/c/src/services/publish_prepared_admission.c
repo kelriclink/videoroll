@@ -335,7 +335,8 @@ static int awaiting_auto_parent(vr_db_transaction *tx,const locked_auto_parent *
     return 200;
 }
 static int bili_publish_prepared_tx_core(vr_db_transaction *tx,const vr_bili_prepared_publish *x,const char *batch_id,
-    bool task_action,const locked_auto_parent *parent,const atomic_bool *cancel,char **response,vr_error *e){
+    bool task_action,const locked_auto_parent *parent,vr_bili_direct_locked_check direct_check,void *direct_context,
+    const atomic_bool *cancel,char **response,vr_error *e){
     if(!response||!tx)return fail(e,500,"internal server error");
     *response=NULL;
 #if !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
@@ -414,6 +415,12 @@ static int bili_publish_prepared_tx_core(vr_db_transaction *tx,const vr_bili_pre
             " AND state IN ('running','paused','unknown') AND (configuration->'bilibili_direct_v1' IS NULL OR"
             " configuration->'bilibili_direct_v1'->>'account_id' IS NOT DISTINCT FROM $2::text))",2,ap,&yes,e))goto done;
         if(yes){status=fail(e,409,"conflict: another workflow owns this task");goto done;}
+    }
+    if(direct_check){
+        if(task_action||parent){status=fail(e,501,"Bilibili direct locked proof not qualified");goto done;}
+        status=direct_check(direct_context,tx,x,bound,cancel,e);
+        if(status!=200)goto done;status=500;
+        if(!active(cancel,e)){status=503;goto done;}
     }
     for(size_t i=0;i<x->part_count;i++){
         const char *kind=i?"video_dubbed":"video_final";
@@ -497,7 +504,19 @@ int vr_bili_publish_prepared_tx(vr_db_transaction *tx,const vr_bili_prepared_pub
     if(!response||!tx)return fail(e,500,"internal server error");
     *response=NULL;
     if(parent)return fail(e,501,"Bilibili prepared admission proof is not qualified");
-    return bili_publish_prepared_tx_core(tx,x,batch_id,task_action,NULL,cancel,response,e);
+    return bili_publish_prepared_tx_core(tx,x,batch_id,task_action,NULL,NULL,NULL,cancel,response,e);
+}
+int vr_bili_publish_prepared_tx_locked_draft(vr_db_transaction *tx,const vr_bili_prepared_publish *x,
+    const char *batch,vr_bili_direct_locked_check check,void *context,const atomic_bool *cancel,char **response,vr_error *e){
+    if(!response||*response)return fail(e,501,"Bilibili locked direct output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT) || VR_ENABLE_QUALIFIED_LOCKED_BILIBILI_DIRECT != 1
+    return fail(e,501,"Bilibili locked direct admission not qualified");
+#else
+    int authority=vr_bili_direct_locked_context_valid_draft(check,context,tx,x,batch,cancel,e);
+    if(authority!=200)return authority;
+#endif
+    if(!tx||!check)return fail(e,501,"Bilibili locked direct proof not qualified");
+    return bili_publish_prepared_tx_core(tx,x,batch,false,NULL,check,context,cancel,response,e);
 }
 static bool add_platform(char **body,const char *platform_name){
     yyjson_doc *d=document(*body,JSON_MAX);yyjson_mut_doc *m=NULL;char *out=NULL;
@@ -747,7 +766,7 @@ static int mixed_publish_prepared_core(vr_db_pool *db,const vr_mixed_prepared_pu
     /* Bilibili is inserted first within the SAME transaction. No commit
      * or worker handoff until all native targets and receipt are durable. */
     for(size_t i=0;i<x->target_count;i++)if(x->targets[i].bilibili){
-        status=bili_publish_prepared_tx_core(tx,x->targets[i].bilibili,batch,false,parent?&locked:NULL,cancel,&bili_response,e);
+        status=bili_publish_prepared_tx_core(tx,x->targets[i].bilibili,batch,false,parent?&locked:NULL,NULL,NULL,cancel,&bili_response,e);
         if(status!=200)goto done;status=500;free(bili_response);bili_response=NULL;
     }
     const char *keys[]={x->video_key,x->cover_key},*kinds[]={"video_final","cover_image"};
