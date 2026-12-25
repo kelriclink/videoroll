@@ -485,3 +485,14 @@ int vr_sau_direct_admission(vr_db_pool *db,const char *path,const char *json,siz
     if(status==200)status=admit(db,&q,response,e);
     clear(&q);return status;
 }
+
+int vr_sau_normalize_meta_prepared(const char *platform,const char *json,size_t n,char **metadata,vr_error *e){
+    if(!metadata)return fail(e,500,"internal server error");
+    *metadata=NULL;
+    if(!platform||(strcmp(platform,"douyin")&&strcmp(platform,"xiaohongshu")&&strcmp(platform,"kuaishou")))
+        return fail(e,400,"invalid input: unsupported SAU publish platform");
+    if(!json||!n||n>65536U)return fail(e,400,"invalid input: meta must be a JSON object <=64 KiB");
+    yyjson_doc *d=yyjson_read(json,n,YYJSON_READ_NUMBER_AS_RAW);yyjson_val *v=d?yyjson_doc_get_root(d):NULL;
+    int status=v&&shape(v,0)?normalize(v,platform,metadata,e):fail(e,501,"canonical SAU metadata subset not qualified");
+    yyjson_doc_free(d);return status;
+}

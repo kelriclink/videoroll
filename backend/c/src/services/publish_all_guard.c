@@ -287,3 +287,36 @@ done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
     yyjson_doc_free(input);yyjson_doc_free(canonical);free(serialized);return status;
 }
+
+int vr_publish_all_decode_draft(const char *body,size_t length,char **canonical,char fp[65],vr_error *e){
+    if(!canonical||!fp)return fail(e,500,"internal server error");
+    *canonical=NULL;fp[0]=0;
+    yyjson_doc *input=NULL;yyjson_val *v[FIELDS]={0};int status=500;
+    if(!body||!length||length>LIMIT||!depth_ok(body,length)||!(input=yyjson_read(body,length,0))){
+        status=fail(e,400,"Failed to parse the request body as JSON");goto done;}
+    if(!fields(yyjson_doc_get_root(input),v)){
+        status=fail(e,422,"Failed to deserialize the JSON body into the target type");goto done;}
+    if(yyjson_is_arr(yyjson_doc_get_root(input))&&yyjson_arr_size(yyjson_doc_get_root(input))>FIELDS){
+        status=fail(e,400,"Failed to parse the request body as JSON");goto done;}
+    /* Both mixed request and independent social delivery fingerprints must
+     * avoid collapsing unqualified serde numeric representations. */
+    if(!integer_only(yyjson_doc_get_root(input))||negative_zero(body,length)){
+        status=fail(e,501,"publish_all numeric fingerprint is not qualified");goto done;}
+    *canonical=canonical_request(v,e);
+    if(!*canonical||!fingerprint(*canonical,fp))goto done;
+    status=200;
+done:
+    yyjson_doc_free(input);
+    if(status!=200){free(*canonical);*canonical=NULL;fp[0]=0;}
+    return status;
+}
+int vr_publish_all_targets_draft(const char *canonical,bool native_mixed,bool *has_bili,vr_error *e){
+    if(!canonical||!has_bili||strlen(canonical)>LIMIT)return fail(e,500,"internal server error");
+    *has_bili=false;yyjson_doc *d=yyjson_read(canonical,strlen(canonical),0);yyjson_val *v[FIELDS]={0};
+    if(!d||!fields(yyjson_doc_get_root(d),v)){yyjson_doc_free(d);return fail(e,501,"publish_all canonical projection not qualified");}
+    size_t i,max;yyjson_val *p;
+    yyjson_arr_foreach(v[PLATFORMS],i,max,p)if(platform(p)==0)*has_bili=true;
+    int status=*has_bili&&!native_mixed?fail(e,409,"conflict: native mixed publication requires native-only outbox and explicit native SAU/mixed opt-in"):
+        target_preflight(v,native_mixed,*has_bili,e);
+    yyjson_doc_free(d);return status;
+}
