@@ -104,21 +104,35 @@ done:
     for(size_t i=0;i<used;++i){free(list[i].name);free(list[i].value);}
     return ok;
 }
+bool vr_egress_response_header_plan(unsigned code,const vr_egress_response_field *fields,size_t count,
+    unsigned hop,unsigned max_redirects,vr_egress_headers_plan *plan,
+    const vr_egress_response_field **location,vr_egress_fetch_error *e){
+    if(!plan||!location)return failed(e);
+    *plan=VR_EGRESS_HEADERS_BODY;*location=NULL;
+    if(code<100U||code>999U||max_redirects>5U||hop>max_redirects||!valid_fields(fields,count))return failed(e);
+    const vr_egress_response_field *mime=NULL;
+    for(size_t i=0;i<count;++i){
+        if(!mime&&eq(fields[i].name,fields[i].name_len,"content-type"))mime=&fields[i];
+        if(!*location&&eq(fields[i].name,fields[i].name_len,"location"))*location=&fields[i];
+    }
+    bool proposed=redirect(code)&&visible(*location),empty=redirect(code)&&!proposed;
+    if(proposed&&hop>=max_redirects)return denied(e,"egress redirect limit exceeded");
+    if(!proposed&&!empty&&!content_type(mime))return denied(e,"egress response content type is not allowed");
+    *plan=proposed?VR_EGRESS_HEADERS_REDIRECT:empty?VR_EGRESS_HEADERS_EMPTY:VR_EGRESS_HEADERS_BODY;
+    if(!proposed)*location=NULL;
+    if(e)*e=(vr_egress_fetch_error){200U,NULL};
+    return true;
+}
 bool vr_egress_response_project(unsigned code,const char *url,size_t url_len,
     const vr_egress_response_field *fields,size_t count,unsigned hop,unsigned max_redirects,
     const vr_egress_response_body *body,char **out,vr_egress_fetch_error *e){
     if(!out)return failed(e);
     *out=NULL;
-    if(code<100U||code>999U||!url||!url_len||url_len>4096U||max_redirects>5U||hop>max_redirects||
-       !valid_fields(fields,count)||!body||!body->bytes||!body->limit||body->limit>2000000U||body->used>body->limit)return failed(e);
-    const vr_egress_response_field *mime=NULL,*location=NULL;
-    for(size_t i=0;i<count;++i){
-        if(!mime&&eq(fields[i].name,fields[i].name_len,"content-type"))mime=&fields[i];
-        if(!location&&eq(fields[i].name,fields[i].name_len,"location"))location=&fields[i];
-    }
-    bool proposed=redirect(code)&&visible(location),empty=redirect(code)&&!proposed;
-    if(proposed&&hop>=max_redirects)return denied(e,"egress redirect limit exceeded");
-    if(!proposed&&!empty&&!content_type(mime))return denied(e,"egress response content type is not allowed");
+    if(!url||!url_len||url_len>4096U||
+       !body||!body->bytes||!body->limit||body->limit>2000000U||body->used>body->limit)return failed(e);
+    vr_egress_headers_plan plan;const vr_egress_response_field *location=NULL;
+    if(!vr_egress_response_header_plan(code,fields,count,hop,max_redirects,&plan,&location,e))return false;
+    bool proposed=plan==VR_EGRESS_HEADERS_REDIRECT,empty=plan==VR_EGRESS_HEADERS_EMPTY;
     yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);yyjson_mut_val *root=d?yyjson_mut_obj(d):NULL;
     if(!root){yyjson_mut_doc_free(d);return failed(e);}
     yyjson_mut_doc_set_root(d,root);bool ok=false;unsigned char *base64=NULL;

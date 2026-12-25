@@ -15,6 +15,11 @@ bool vr_egress_response_body_init(vr_egress_response_body *,size_t limit);
  * subsequent nonempty chunk arrives. Caller stops on truncated. */
 bool vr_egress_response_body_append(vr_egress_response_body *,const unsigned char *,size_t);
 void vr_egress_response_body_clear(vr_egress_response_body *);
+/* Header-only admission shared by projection and staged body reader.
+ * Location is a borrowed raw span and must be revalidated, never dialed. */
+typedef enum {VR_EGRESS_HEADERS_BODY=0,VR_EGRESS_HEADERS_EMPTY,VR_EGRESS_HEADERS_REDIRECT} vr_egress_headers_plan;
+bool vr_egress_response_header_plan(unsigned status,const vr_egress_response_field *,size_t,
+    unsigned hop,unsigned max_redirects,vr_egress_headers_plan *,const vr_egress_response_field **location,vr_egress_fetch_error *);
 /* JSON test result {"status":200,"response": original DTO} or
  * {"status":0,"location": raw ASCII Location}; the latter is only a
  * proposal, not validated redirect/new target. Error via static detail. */

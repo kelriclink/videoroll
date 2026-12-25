@@ -827,6 +827,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_agent_verification_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     if(VR_WITH_EGRESS_FETCH_CONTRACT_TEST)
+        add_library(vr_egress_fetch_lifecycle_draft STATIC EXCLUDE_FROM_ALL
+            src/services/egress_fetch_lifecycle.c src/services/egress_fetch_contract.c
+            src/services/egress_fetch_response.c src/services/egress_policy.c)
+        target_include_directories(vr_egress_fetch_lifecycle_draft PRIVATE include)
+        target_link_libraries(vr_egress_fetch_lifecycle_draft PRIVATE vr_yyjson PkgConfig::ICU_UC OpenSSL::Crypto vr_external_deps m)
+        target_compile_options(vr_egress_fetch_lifecycle_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
         add_executable(vr_egress_fetch_contract_test tests/egress_fetch_contract.c src/services/egress_fetch_contract.c)
         target_include_directories(vr_egress_fetch_contract_test PRIVATE include)
         target_link_libraries(vr_egress_fetch_contract_test PRIVATE vr_yyjson PkgConfig::ICU_UC m)
