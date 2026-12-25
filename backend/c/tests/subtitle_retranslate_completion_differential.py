@@ -154,6 +154,36 @@ class OwnedPG(wire.PrivatePG):
                 m["Destination"]=="/var/run/postgresql"]==[str(self.socket)]
         assert self.socket.is_relative_to(self.root)
 
+    def snapshot(self):
+        # Exactly the original count/sorted full-row JSON text/MD5 digest for
+        # every ordinary public table; one psql process/transaction rather
+        # than one Docker exec per table. PostgreSQL quotes table identifiers.
+        script=r"""
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT coalesce(json_agg(tablename ORDER BY tablename),'[]') FROM pg_tables WHERE schemaname='public';
+SELECT format($stmt$SELECT json_build_array(%L,count(*)::text || ':' ||
+  md5(coalesce(string_agg(to_jsonb(t)::text, E'\n' ORDER BY to_jsonb(t)::text),'')))::text
+  FROM public.%I t$stmt$,tablename,tablename)
+FROM pg_tables WHERE schemaname='public' ORDER BY tablename
+\gexec
+COMMIT;
+"""
+        output=self.docker("exec","-i",self.container,"psql","-X","-U","postgres","-Atq",
+                           "-v","ON_ERROR_STOP=1",input=script,
+                           stdout=subprocess.PIPE,text=True).stdout.splitlines()
+        names=json.loads(output[0])
+        digests=[json.loads(line) for line in output[1:]]
+        assert len(names)==len(digests) and [row[0] for row in digests]==names
+        assert all(isinstance(row,list) and len(row)==2 and
+                   re.fullmatch(r"[0-9]+:[0-9a-f]{32}",row[1]) for row in digests)
+        return hashlib.sha256(json.dumps(digests,separators=(",",":")).encode()).hexdigest()
+
+    def assert_snapshot_equivalence(self):
+        # Compare independently with the original unbatched algorithm in both
+        # the initial and populated fixture state; no concurrent mutations.
+        assert self.snapshot()==super().snapshot()
+        print("PASS batched/unbatched full-table digest equivalence",flush=True)
+
     def close(self):
         self.verify()
         ident=self.container
@@ -184,6 +214,7 @@ def main():
                 launch_uncertain=False
             ports=[i[2] for i in instances]
             settings(pg)
+            pg.assert_snapshot_equivalence()
             refused=successes=0
             def refusal(expect, indices=[1], **kw):
                 nonlocal refused
@@ -216,6 +247,7 @@ def main():
                     assert state["operation_inbox"][-1]["id"]==r[2]["job_id"]
                 a,b=[normalized(rows(pg,s[0]),s) for s in seeds]
                 assert a==b, (a,b)
+                if successes==0:pg.assert_snapshot_equivalence()
                 # Existing active generation with a terminal or non-ready job.
                 for state,expected in (("running",200),("succeeded",200),("failed",409),("unknown",409)):
                     for s,r in zip(seeds,results):
