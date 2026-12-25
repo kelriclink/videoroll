@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/explicit_after_render_publication_draft.h"
 #include "videoroll/storage.h"
+#include "videoroll/publish_media_locked_bridge_draft.h"
 #include "videoroll/json.h"
 #include "videoroll/crypto.h"
 #include "subtitle_request.h"
@@ -241,19 +242,66 @@ static int recheck(void *opaque,const vr_publish_auto_parent *p,const atomic_boo
     }
     proof_clear(&current);return status;
 }
+/* Same transaction as B118 task/flow/publish lease, never pool reads.
+ * Source/config/render references are locked before the first batch write. */
+static bool locked_row(vr_db_transaction *tx,const char *sql,int n,const char *const params[],vr_error *e){
+    vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,n,params,&r,e)&&vr_db_result_rows(r)==1U;
+    vr_db_result_free(r);return ok;
+}
+static int locked_recheck(void *opaque,vr_db_transaction *tx,const vr_publish_auto_parent *p,const atomic_bool *cancel,vr_error *e){
+    const recheck_context *c=opaque;if(!c||!tx||!parent_ok(p)||!active(cancel))return fail(e,501,"explicit automatic locked proof not qualified");
+    const proof *a=c->original;char gen[24],raw_size[24],video_size[24];
+    snprintf(gen,sizeof(gen),"%" PRId32,p->generation);snprintf(raw_size,sizeof(raw_size),"%" PRIu64,a->raw_size);snprintf(video_size,sizeof(video_size),"%" PRIu64,a->video_size);
+    const char *w[]={p->workflow_id,p->task_id,gen,a->configured,a->raw,a->raw_sha};
+    if(!locked_row(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid AND task_id=$2::uuid AND generation=$3::integer"
+      " AND configuration->'after_render_publish'=$4::jsonb AND configuration->'after_render_input'->>'key'=$5"
+      " AND configuration->'after_render_input'->>'sha256'=$6 AND state='running' AND current_stage='publish' FOR UPDATE",6,w,e))
+        return fail(e,409,"conflict: explicit after_render configuration changed");
+    const char *raw[]={p->task_id,a->raw,a->raw_sha,raw_size};
+    if(!locked_row(tx,"SELECT a.id FROM assets a WHERE a.id=(SELECT id FROM assets WHERE task_id=$1::uuid AND kind='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1)"
+       " AND a.task_id=$1::uuid AND a.kind='video_raw' AND a.storage_key=$2 AND a.sha256=$3 AND a.size_bytes=$4::bigint FOR UPDATE OF a",4,raw,e))
+        return fail(e,409,"conflict: explicit after_render original video changed");
+    const char *r[]={a->render_job,p->workflow_id,p->task_id,gen,a->render_digest,a->video};
+    if(!locked_row(tx,"SELECT id FROM vr2_jobs WHERE id=$1::uuid AND workflow_id=$2::uuid AND task_id=$3::uuid AND generation=$4::integer"
+       " AND stage='render' AND state='succeeded' AND encode(sha256(convert_to(result::text,'UTF8')),'hex')=$5"
+       " AND result->>'storage_key'=$6 AND COALESCE(result->'reused'='true'::jsonb,false)=false FOR UPDATE",6,r,e))
+        return fail(e,409,"conflict: after_render render receipt changed during preparation");
+    const char *asset[]={p->task_id,a->video,a->video_sha,video_size,p->workflow_id};
+    if(!locked_row(tx,"SELECT a.id FROM assets a JOIN storage_objects o ON o.storage_key=a.storage_key JOIN storage_object_refs r ON r.storage_key=a.storage_key"
+       " WHERE a.task_id=$1::uuid AND a.kind='video_final' AND a.storage_key=$2 AND a.sha256=$3 AND a.size_bytes=$4::bigint"
+       " AND o.state='live' AND o.checksum_sha256=$3 AND o.size_bytes=$4::bigint AND r.owner_type='workflow'"
+       " AND r.owner_id=$5::uuid AND r.role='video_final' ORDER BY a.created_at DESC,a.id DESC LIMIT 1 FOR UPDATE OF a,o,r",5,asset,e))
+        return fail(e,409,"conflict: after_render rendered asset ownership mismatch");
+    if(a->remote){
+        const char *rp[]={a->execution,a->asset,p->task_id,p->workflow_id,a->render_job,a->video,a->video_sha,video_size,gen,a->render_digest};
+        if(!locked_row(tx,"SELECT e.id FROM render_executions e JOIN assets a ON a.id=$2::uuid JOIN vr2_jobs j ON j.id=e.job_id"
+           " WHERE e.id=$1::uuid AND e.task_id=$3::uuid AND e.workflow_id=$4::uuid AND e.runtime_engine='rust-v2' AND e.state='completed'"
+           " AND j.id=$5::uuid AND j.task_id=$3::uuid AND j.workflow_id=$4::uuid AND j.generation=$9::integer AND j.stage='render' AND j.state='succeeded'"
+           " AND e.output_json=j.result AND a.task_id=$3::uuid AND a.kind='video_final' AND a.storage_key=$6 AND a.sha256=$7 AND a.size_bytes=$8::bigint"
+           " AND j.result->>'storage_key'=$6 AND j.result->'remote_completed'='true'::jsonb"
+           " AND encode(sha256(convert_to(j.result::text,'UTF8')),'hex')=$10 FOR UPDATE OF e,a,j",10,rp,e))
+            return fail(e,409,"conflict: remote render receipt or asset digest mismatch");
+    }
+    return active(cancel)?200:fail(e,503,"automatic publication canceled");
+}
 int vr_explicit_after_render_publish_draft(vr_db_pool *db,const vr_config *cfg,const vr_publish_auto_parent *p,
     const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,vr_after_render_receipt *out,vr_error *e){
-    if(!out)return 500;memset(out,0,sizeof(*out));
-#if !defined(VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION) || VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION) || VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION != 1 || !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
+    if(!out||out->batch_id[0]||out->ticket[0]||out->already_awaiting||out->commit_uncertain)return fail(e,501,"after_render receipt output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1 || !defined(VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION) || VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION) || VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION != 1 || !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
     (void)db;(void)cfg;(void)p;(void)ops;(void)cancel;
     return fail(e,501,"explicit after_render publication upstream is not enabled");
 #endif
-    if(!db||!cfg||!cfg->storage_root||!ops||!parent_ok(p))return fail(e,409,"conflict: invalid automatic publication parent");
+    if(!db||!cfg||!cfg->storage_root||!ops||!ops->media_stage||!ops->media_context||!ops->media_locked||!parent_ok(p))return fail(e,409,"conflict: invalid automatic publication parent");
+    int authority=vr_publish_media_locked_verify_draft(ops,p->task_id,cancel,e);if(authority!=200)return authority;
     proof original={0};char *result=NULL;yyjson_doc *receipt=NULL;vr_db_result *r=NULL;
     int status=prove(db,cfg,p,cancel,&original,e);
     if(status!=200)goto done;
+    status=ops->media_stage(ops->media_context,p->task_id,VR_PUBLISH_MEDIA_RAW,original.raw,original.raw_sha,original.raw_size,cancel,e);
+    if(status!=200)goto done;
+    status=ops->media_stage(ops->media_context,p->task_id,VR_PUBLISH_MEDIA_FINAL,original.video,original.video_sha,original.video_size,cancel,e);
+    if(status!=200)goto done;
     recheck_context ctx={db,cfg,&original};
-    status=vr_publish_all_prepare_auto_draft(db,cfg,p,original.payload,strlen(original.payload),ops,recheck,&ctx,cancel,&result,e);
+    status=vr_publish_all_prepare_auto_locked_draft(db,cfg,p,original.payload,strlen(original.payload),ops,recheck,locked_recheck,&ctx,cancel,&result,e);
     if(status!=200){
         /* B118 commit failure may be uncertain; never blindly retry. */
         if(status==500)out->commit_uncertain=true;goto done;

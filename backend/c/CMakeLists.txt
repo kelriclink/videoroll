@@ -20,6 +20,7 @@ option(VR_WITH_DYNAMIC_PROFILE_PUBLICATION_DRAFT "Build noninstallable dynamic a
 option(VR_WITH_BILI_WIRE_DRAFT "Build noninstallable qualified Bili wire controller" OFF)
 option(VR_WITH_PUBLISH_MEDIA_EVIDENCE_DRAFT "Build noninstallable publication media evidence source draft" OFF)
 option(VR_WITH_SAU_PROCESS_DRAFT "Build noninstallable qualified SAU process source" OFF)
+option(VR_WITH_LOCKED_PUBLICATION_RECHECK_DRAFT "Build noninstallable locked publication proof source draft" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -311,8 +312,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     endif()
     if(VR_WITH_PUBLISH_ALL_PREPARATION_DRAFT)
         add_executable(vr_publish_all_prepare_draft EXCLUDE_FROM_ALL
-            tests/publish_all_prepare_draft.c src/services/publish_all_prepare_draft.c)
-        target_link_libraries(vr_publish_all_prepare_draft PRIVATE vr_services vr_yyjson)
+            tests/publish_all_prepare_draft.c src/services/publish_all_prepare_draft.c
+            src/services/publish_media_evidence_draft.c src/services/publish_media_locked_bridge_draft.c)
+        target_link_libraries(vr_publish_all_prepare_draft PRIVATE vr_services vr_yyjson Threads::Threads)
         target_compile_options(vr_publish_all_prepare_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
     if(VR_WITH_SAU_OBSERVED_WORKER_DRAFT)
@@ -329,22 +331,31 @@ if(VR_WITH_BACKEND_LIBRARIES)
     if(VR_WITH_DYNAMIC_PROFILE_PUBLICATION_DRAFT)
         add_executable(vr_dynamic_profile_publication_draft EXCLUDE_FROM_ALL
             tests/dynamic_publish_profile_draft.c src/services/dynamic_publish_profile_draft.c
-            src/services/publish_all_prepare_draft.c)
-        target_link_libraries(vr_dynamic_profile_publication_draft PRIVATE vr_services vr_yyjson)
+            src/services/publish_all_prepare_draft.c src/services/publish_media_evidence_draft.c src/services/publish_media_locked_bridge_draft.c)
+        target_link_libraries(vr_dynamic_profile_publication_draft PRIVATE vr_services vr_yyjson Threads::Threads)
         target_compile_options(vr_dynamic_profile_publication_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
     if(VR_WITH_PUBLISH_MEDIA_EVIDENCE_DRAFT)
         add_executable(vr_publish_media_evidence_draft EXCLUDE_FROM_ALL
             tests/publish_media_evidence_draft.c src/services/publish_media_evidence_draft.c
-            src/services/publish_all_prepare_draft.c)
+            src/services/publish_all_prepare_draft.c src/services/publish_media_locked_bridge_draft.c)
         target_link_libraries(vr_publish_media_evidence_draft PRIVATE vr_services vr_yyjson Threads::Threads)
         target_compile_options(vr_publish_media_evidence_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
+    endif()
+    if(VR_WITH_LOCKED_PUBLICATION_RECHECK_DRAFT)
+        add_executable(vr_locked_publication_recheck_draft EXCLUDE_FROM_ALL
+            tests/publish_locked_recheck_draft.c src/services/publish_all_prepare_draft.c
+            src/services/publish_media_evidence_draft.c src/services/publish_media_locked_bridge_draft.c
+            src/services/explicit_after_render_publication_draft.c src/services/dynamic_publish_profile_draft.c)
+        target_link_libraries(vr_locked_publication_recheck_draft PRIVATE vr_services vr_yyjson Threads::Threads)
+        target_compile_options(vr_locked_publication_recheck_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
     if(VR_WITH_EXPLICIT_AFTER_RENDER_PUBLICATION_DRAFT)
         add_executable(vr_explicit_after_render_publication_draft EXCLUDE_FROM_ALL
             tests/explicit_after_render_publication_draft.c
-            src/services/explicit_after_render_publication_draft.c src/services/publish_all_prepare_draft.c)
-        target_link_libraries(vr_explicit_after_render_publication_draft PRIVATE vr_services vr_yyjson)
+            src/services/explicit_after_render_publication_draft.c src/services/publish_all_prepare_draft.c
+            src/services/publish_media_evidence_draft.c src/services/publish_media_locked_bridge_draft.c)
+        target_link_libraries(vr_explicit_after_render_publication_draft PRIVATE vr_services vr_yyjson Threads::Threads)
         target_compile_options(vr_explicit_after_render_publication_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
     add_executable(vr_terminal_native_core_test tests/terminal_native_core.c)

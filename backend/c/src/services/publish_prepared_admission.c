@@ -533,7 +533,7 @@ static bool social_receipt(vr_db_transaction *tx,const char *id,char **body,vr_e
         " FROM vr2_social_publish_intents WHERE id=$1::uuid",1,&id,&r,e)&&vr_db_result_rows(r)==1&&output(r,0,0,body);
     vr_db_result_free(r);return ok;
 }
-int vr_social_publish_prepared(vr_db_pool *db,const vr_social_prepared_publish *x,const atomic_bool *cancel,char **response,vr_error *e){
+static int social_publish_prepared_core(vr_db_pool *db,const vr_social_prepared_publish *x,vr_publish_locked_check check,void *context,const atomic_bool *cancel,char **response,vr_error *e){
     if(!response||!db)return fail(e,500,"internal server error");*response=NULL;
     if(!social_valid(x)||mixed_enabled())return fail(e,501,"legacy SAU prepared admission proof is not qualified");
     if(!active(cancel,e))return 503;
@@ -543,6 +543,7 @@ int vr_social_publish_prepared(vr_db_pool *db,const vr_social_prepared_publish *
     if(!q(tx,"SELECT runtime_owner FROM tasks WHERE id=$1::uuid FOR UPDATE",1,t,&r,e))goto done;
     if(!vr_db_result_rows(r)||!col(r,0,0,"rust")){status=fail(e,409,"conflict: Rust task ownership changed");goto done;}
     vr_db_result_free(r);r=NULL;
+    if(check){status=check(context,tx,NULL,x,NULL,cancel,e);if(status!=200)goto done;status=500;}
     status=original_pin(tx,x->storage_root,task,"video_final",x->video_key,cancel,e);if(status!=200)goto done;status=500;
     if(x->cover_key){status=original_pin(tx,x->storage_root,task,"cover_image",x->cover_key,cancel,e);if(status!=200)goto done;status=500;}
     if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1')",1,t,&yes,e))goto done;
@@ -616,6 +617,22 @@ static int social_enqueue(vr_db_transaction *tx,const char *job,const char *oper
     if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE operation_key=$1::text AND runtime_engine='rust-sau-publish')",1,&operation,&yes,e))return 500;
     return yes?200:fail(e,409,"conflict: legacy operation owns SAU dispatch");
 }
+
+int vr_social_publish_prepared(vr_db_pool *db,const vr_social_prepared_publish *x,const atomic_bool *cancel,char **response,vr_error *e){
+    return social_publish_prepared_core(db,x,NULL,NULL,cancel,response,e);
+}
+int vr_social_publish_prepared_locked_draft(vr_db_pool *db,const vr_social_prepared_publish *x,
+    vr_publish_locked_check check,void *context,const atomic_bool *cancel,char **response,vr_error *e){
+    if(!response||*response)return fail(e,501,"publication locked output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1
+    return fail(e,501,"publication locked proof not qualified");
+#else
+    int authority=vr_publish_locked_context_valid_draft(check,context,x?x->task_id:NULL,cancel,e);
+    if(authority!=200)return authority;
+#endif
+    if(!check)return fail(e,501,"publication locked proof not qualified");
+    return social_publish_prepared_core(db,x,check,context,cancel,response,e);
+}
 static int mixed_social(vr_db_transaction *tx,const vr_mixed_prepared_publish *x,const vr_mixed_prepared_target *target,
                         const char *batch,vr_error *e){
     vr_db_result *r=NULL;char *name=NULL;int status=500;bool busy=false;char job[37],operation[64];
@@ -673,7 +690,7 @@ done:
     if(!ok){free(*expected);free(*platforms);*expected=NULL;*platforms=NULL;}return ok;
 }
 static int mixed_publish_prepared_core(vr_db_pool *db,const vr_mixed_prepared_publish *x,
-    const vr_publish_auto_parent *parent,const atomic_bool *cancel,char **response,vr_error *e){
+    const vr_publish_auto_parent *parent,vr_publish_locked_check check,void *context,const atomic_bool *cancel,char **response,vr_error *e){
     if(!response||!db)return fail(e,500,"internal server error");*response=NULL;
     if(!mixed_enabled())return fail(e,409,"conflict: native mixed publication requires native-only outbox and explicit native SAU/mixed opt-in");
 #if !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
@@ -713,6 +730,11 @@ static int mixed_publish_prepared_core(vr_db_pool *db,const vr_mixed_prepared_pu
         " OR EXISTS(SELECT 1 FROM vr2_workflows WHERE task_id=$1::uuid AND state IN ('running','paused','unknown'))"
         " OR EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1::uuid AND stage='publish' AND state IN ('pending','running','awaiting','unknown','succeeded'))",1,t,&yes,e))goto done;
     if(yes){status=fail(e,409,"conflict: existing publication or active workflow requires reconciliation before mixed admission");goto done;}
+    if(check){
+        status=check(context,tx,x,NULL,parent,cancel,e);if(status!=200)goto done;status=500;
+        if(parent){status=current_auto_parent(tx,&locked,e);if(status!=200)goto done;status=500;}
+        if(!active(cancel,e)){status=503;goto done;}
+    }
     if(!uuid4(batch)||!mixed_lists(x,&expected,&platforms))goto done;
     if(parent){
         if(!cmd(tx,"INSERT INTO publish_batches(id,task_id,state,expected_targets,request_json,outcomes_json,cleanup_delivery_version)"
@@ -759,7 +781,7 @@ done:
 }
 
 int vr_mixed_publish_prepared(vr_db_pool *db,const vr_mixed_prepared_publish *x,const atomic_bool *cancel,char **response,vr_error *e){
-    return mixed_publish_prepared_core(db,x,NULL,cancel,response,e);
+    return mixed_publish_prepared_core(db,x,NULL,NULL,NULL,cancel,response,e);
 }
 int vr_mixed_publish_prepared_auto(vr_db_pool *db,const vr_mixed_prepared_publish *x,
     const vr_publish_auto_parent *parent,const atomic_bool *cancel,char **response,vr_error *e){
@@ -768,15 +790,28 @@ int vr_mixed_publish_prepared_auto(vr_db_pool *db,const vr_mixed_prepared_publis
     return fail(e,501,"automatic publication admission is not enabled");
 #endif
     if(!parent)return fail(e,409,"conflict: invalid automatic publication parent");
-    return mixed_publish_prepared_core(db,x,parent,cancel,response,e);
+    return mixed_publish_prepared_core(db,x,parent,NULL,NULL,cancel,response,e);
 }
 
+
+int vr_mixed_publish_prepared_locked_draft(vr_db_pool *db,const vr_mixed_prepared_publish *x,
+    const vr_publish_auto_parent *parent,vr_publish_locked_check check,void *context,const atomic_bool *cancel,char **response,vr_error *e){
+    if(!response||*response)return fail(e,501,"publication locked output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1
+    return fail(e,501,"publication locked proof not qualified");
+#else
+    int authority=vr_publish_locked_context_valid_draft(check,context,x?x->task_id:NULL,cancel,e);
+    if(authority!=200)return authority;
+#endif
+    if(!check)return fail(e,501,"publication locked proof not qualified");
+    return mixed_publish_prepared_core(db,x,parent,check,context,cancel,response,e);
+}
 /* Original nonmixed publish_all intentionally permits per-target partial
  * results. Each accepted target owns its own durable intent transaction;
  * do not fabricate a shared batch or roll back a previous successful target.
  * Unknown/failed existing intent contributes an explicit error and result. */
-int vr_social_publish_all_prepared(vr_db_pool *db,const vr_social_prepared_outcome *targets,
-    size_t n,const atomic_bool *cancel,char **response,vr_error *e){
+static int social_publish_all_prepared_core(vr_db_pool *db,const vr_social_prepared_outcome *targets,
+    size_t n,vr_publish_locked_check check,void *context,const atomic_bool *cancel,char **response,vr_error *e){
     if(!response||!db)return fail(e,500,"internal server error");*response=NULL;
     if(!targets||!n||n>3U||mixed_enabled())return fail(e,501,"nonmixed publish_all prepared proof is not qualified");
     for(size_t i=0;i<n;i++){
@@ -798,8 +833,9 @@ int vr_social_publish_all_prepared(vr_db_pool *db,const vr_social_prepared_outco
             continue;
         }
         vr_error_clear(&inner);
-        int sc=vr_social_publish_prepared(db,t->prepared,cancel,&one,&inner);
+        int sc=social_publish_prepared_core(db,t->prepared,check,context,cancel,&one,&inner);
         if(sc!=200){
+            if(check&&sc!=400&&sc!=404&&sc!=409){status=sc;*e=inner;goto done;}
             if(!yyjson_mut_obj_add_strcpy(d,errors,t->platform,inner.message))goto done;
             continue;
         }
@@ -829,4 +865,24 @@ done:
     free(one);yyjson_mut_doc_free(d);
     if(status!=200){free(*response);*response=NULL;if(status==500)fail(e,500,"internal server error");}
     return status;
+}
+
+int vr_social_publish_all_prepared(vr_db_pool *db,const vr_social_prepared_outcome *targets,size_t n,
+    const atomic_bool *cancel,char **response,vr_error *e){
+    return social_publish_all_prepared_core(db,targets,n,NULL,NULL,cancel,response,e);
+}
+int vr_social_publish_all_prepared_locked_draft(vr_db_pool *db,const vr_social_prepared_outcome *targets,size_t n,
+    vr_publish_locked_check check,void *context,const atomic_bool *cancel,char **response,vr_error *e){
+    if(!response||*response)return fail(e,501,"publication locked output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1
+    return fail(e,501,"publication locked proof not qualified");
+#else
+    if(!targets||!n||n>3U)return fail(e,501,"publication locked targets not qualified");
+    for(size_t i=0;i<n;i++)if(targets[i].prepared){
+        int authority=vr_publish_locked_context_valid_draft(check,context,targets[i].prepared->task_id,cancel,e);
+        if(authority!=200)return authority;
+    }
+#endif
+    if(!check)return fail(e,501,"publication locked proof not qualified");
+    return social_publish_all_prepared_core(db,targets,n,check,context,cancel,response,e);
 }

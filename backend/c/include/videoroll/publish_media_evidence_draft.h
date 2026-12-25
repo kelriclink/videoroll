@@ -25,5 +25,10 @@ int vr_publish_media_probe_adapter_draft(void *,const vr_config *,const char *ta
 /* Call only inside the exact caller's final ownership/lease transaction,
  * retaining all locks and scope through commit. Read+lock only; original
  * B118 legacy pin/intent still owns writes. No existing code installs this. */
+/* Confirm exact retained descriptor proof, not merely a prior status.
+ * expected SHA/size may be absent only where original has none. */
+int vr_publish_media_scope_task_draft(vr_publish_media_scope *,const char *task,const atomic_bool *,vr_error *);
+int vr_publish_media_require_draft(vr_publish_media_scope *,const char *task,const char *root,
+    vr_publish_media_kind,const char *key,const char *expected_sha,uint64_t expected_size,const atomic_bool *,vr_error *);
 int vr_publish_media_recheck_tx_draft(vr_publish_media_scope *,vr_db_transaction *,const atomic_bool *,vr_error *);
 #endif

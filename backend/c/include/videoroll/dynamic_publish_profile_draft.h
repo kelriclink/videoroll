@@ -23,7 +23,7 @@ typedef int (*vr_auto_publish_tags_draft)(void *,const vr_publish_auto_parent *,
 /* Prepared payload and evidence, not admission or a StageOutcome. Caller
  * must repeat exact snapshot and media/account proof before B118 atomic
  * admission, including generation/config/profile stability. */
-typedef struct {vr_auto_publish_branch branch;char *body,*snapshot,*p2_key;} vr_auto_profile_prepared;
+typedef struct {vr_auto_publish_branch branch;char *body,*snapshot,*p2_key;char p2_job[37],p2_digest[65];} vr_auto_profile_prepared;
 void vr_auto_profile_prepared_clear(vr_auto_profile_prepared *);
 int vr_auto_profile_prepare_draft(vr_db_pool *,const vr_publish_auto_parent *,
     bool mixed_enabled,bool native_bili_allowed,vr_auto_publish_metadata_draft,vr_auto_publish_tags_draft,void *,

@@ -1,6 +1,7 @@
 #define _XOPEN_SOURCE 700
 #include "videoroll/publish_all_prepare_draft.h"
 #include "videoroll/publish_all_guard.h"
+#include "videoroll/publish_media_locked_bridge_draft.h"
 #include "videoroll/publish_prepared_admission.h"
 #include "videoroll/bilibili_direct_prepare.h"
 #include "videoroll/sau_direct_admission.h"
@@ -242,7 +243,7 @@ static bool social_digest(const char *task_unused,const prep *t,vr_error *e,char
 done:free(raw);free(sorted);yyjson_doc_free(meta);yyjson_doc_free(opts);yyjson_mut_doc_free(d);return ok;
 }
 static int prepare_social(vr_db_pool *db,const vr_config *cfg,const char *task,yyjson_val *root,prep *t,
-    bool mixed,const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,vr_error *e){
+    bool mixed,bool locked,const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,vr_error *e){
     int status;
     if(!mixed){status=parent_social(db,task,e);if(status!=200)return status;}
     status=social_enabled(db,cfg,t->platform,e);if(status!=200)return status;
@@ -265,13 +266,37 @@ static int prepare_social(vr_db_pool *db,const vr_config *cfg,const char *task,y
     if((!video&&!yyjson_is_null(vv))||(!cover&&!yyjson_is_null(cv)))return fail(e,501,"publication key projection not qualified");
     status=asset(db,task,"video_final",video,&t->video,e);if(status!=200)return status;
     if(cover){status=asset(db,task,"cover_image",cover,&t->cover,e);if(status!=200)return status;}
-    status=ops->media_probe(ops->context,cfg,task,t->video,t->cover,false,cancel,e);if(status!=200)return status;
+    status=ops->media_probe(locked?ops->media_context:ops->context,cfg,task,t->video,t->cover,false,cancel,e);if(status!=200)return status;
     if(!social_digest(task,t,e,t->fingerprint))return fail(e,501,"SAU canonical fingerprint not qualified");
     t->social=(vr_social_prepared_publish){task,t->platform,t->account,t->video,t->cover,t->meta,t->options,cfg->storage_root,t->fingerprint};
     return 200;
 }
+typedef struct {
+    const vr_publish_all_proof_adapters *ops;
+    vr_publish_auto_locked_recheck upstream;
+    void *upstream_context;
+} locked_bridge;
+static int locked_bridge_check(void *opaque,vr_db_transaction *tx,const vr_mixed_prepared_publish *mixed,
+    const vr_social_prepared_publish *social,const vr_publish_auto_parent *parent,const atomic_bool *cancel,vr_error *e){
+    const locked_bridge *b=opaque;
+    if(!b||!b->ops||!b->ops->media_locked||!b->ops->media_context||!tx||!active(cancel))
+        return fail(e,501,"publication locked media proof not qualified");
+    if(parent){
+        if(!mixed||social||!b->upstream)return fail(e,501,"automatic locked upstream proof not qualified");
+        int status=b->upstream(b->upstream_context,tx,parent,cancel,e);if(status!=200)return status;
+    }
+    return b->ops->media_locked(b->ops->media_context,tx,mixed,social,parent,cancel,e);
+}
+int vr_publish_locked_context_valid_draft(vr_publish_locked_check check,void *opaque,const char *task,const atomic_bool *cancel,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1
+    return fail(e,501,"publication locked preparation context not qualified");
+#endif
+    const locked_bridge *b=opaque;
+    if(check!=locked_bridge_check||!b||!b->ops||!task)return fail(e,501,"publication locked preparation context not qualified");
+    return vr_publish_media_locked_verify_draft(b->ops,task,cancel,e);
+}
 static int independent(vr_db_pool *db,const vr_config *cfg,const char *task,yyjson_val *root,
-    const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,char **response,vr_error *e){
+    const vr_publish_all_proof_adapters *ops,locked_bridge *locked,const atomic_bool *cancel,char **response,vr_error *e){
     yyjson_val *platforms=yyjson_obj_get(root,"platforms");size_t n=yyjson_arr_size(platforms),accepted=0,published=0;
     yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);yyjson_mut_val *o=d?yyjson_mut_obj(d):NULL,*result=d?yyjson_mut_obj(d):NULL,*errors=d?yyjson_mut_obj(d):NULL;
     int status=500;
@@ -279,13 +304,13 @@ static int independent(vr_db_pool *db,const vr_config *cfg,const char *task,yyjs
     for(size_t i=0;i<n;++i){
         prep t={0};vr_error inner={0};char *one=NULL;yyjson_doc *receipt=NULL;const char *p=str(yyjson_arr_get(platforms,i));bool ok=false;
         if(!p||!active(cancel)){status=503;goto item_done;}
-        int sc=choose_target(root,p,false,&t,&inner);if(sc==200)sc=prepare_social(db,cfg,task,root,&t,false,ops,cancel,&inner);
+        int sc=choose_target(root,p,false,&t,&inner);if(sc==200)sc=prepare_social(db,cfg,task,root,&t,false,locked!=NULL,ops,cancel,&inner);
         /* Ordinary business refusals belong to this target; local or
          * unqualified proof failures stop without fabricating a result.
          * Prior committed targets remain durable, never roll them back. */
         if(sc!=200&&sc!=400&&sc!=404&&sc!=409){status=sc;*e=inner;goto item_done;}
         vr_social_prepared_outcome target={p,sc==200?&t.social:NULL,sc==200?NULL:inner.message};
-        sc=vr_social_publish_all_prepared(db,&target,1U,cancel,&one,&inner);
+        sc=locked?vr_social_publish_all_prepared_locked_draft(db,&target,1U,locked_bridge_check,locked,cancel,&one,&inner):vr_social_publish_all_prepared(db,&target,1U,cancel,&one,&inner);
         if(sc!=200){status=sc;*e=inner;goto item_done;}
         receipt=one?yyjson_read(one,strlen(one),0):NULL;
         yyjson_val *r=receipt?yyjson_doc_get_root(receipt):NULL,*rv=yyjson_obj_get(yyjson_obj_get(r,"results"),p),*err=yyjson_obj_get(yyjson_obj_get(r,"errors"),p);
@@ -309,7 +334,7 @@ done:yyjson_mut_doc_free(d);if(status!=200){free(*response);*response=NULL;}retu
 }
 static int prepare_core(vr_db_pool *db,const vr_config *cfg,const char *task,const char *body,size_t length,
     const vr_publish_auto_parent *parent,const vr_publish_all_proof_adapters *ops,vr_publish_auto_recheck recheck,void *recheck_context,
-    const atomic_bool *cancel,char **response,vr_error *e){
+    locked_bridge *locked,const atomic_bool *cancel,char **response,vr_error *e){
     if(!response)return fail(e,500,"internal server error");*response=NULL;
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION) || VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION != 1
     return fail(e,501,"publish_all preparation bridge is not qualified");
@@ -327,7 +352,7 @@ static int prepare_core(vr_db_pool *db,const vr_config *cfg,const char *task,con
     yyjson_val *root=yyjson_doc_get_root(doc);
     if(!mixed){
         if(!ops||!ops->media_probe||!ops->social_account||!ops->social_review){status=fail(e,501,"publication proof adapters not qualified");goto done;}
-        status=independent(db,cfg,task,root,ops,cancel,response,e);goto done;
+        status=independent(db,cfg,task,root,ops,locked,cancel,response,e);goto done;
     }
     /* Original replay comes before shared root, media, metadata/review
      * or account lookup and works after retention/credential rotation. */
@@ -343,7 +368,7 @@ static int prepare_core(vr_db_pool *db,const vr_config *cfg,const char *task,con
     }
     status=asset(db,task,"video_final",chosen_video,&video,e);if(status!=200)goto done;
     if(chosen_cover){status=asset(db,task,"cover_image",chosen_cover,&cover,e);if(status!=200)goto done;}
-    status=ops->media_probe(ops->context,cfg,task,video,cover,true,cancel,e);if(status!=200)goto done;
+    status=ops->media_probe(locked?ops->media_context:ops->context,cfg,task,video,cover,true,cancel,e);if(status!=200)goto done;
     yyjson_val *platforms=yyjson_obj_get(root,"platforms");size_t n=yyjson_arr_size(platforms);
     vr_mixed_prepared_publish prepared={.task_id=task,.storage_root=cfg->storage_root,.video_key=video,.cover_key=cover,.fingerprint=fp,.target_count=n};
     for(size_t i=0;i<n;++i){
@@ -351,8 +376,21 @@ static int prepare_core(vr_db_pool *db,const vr_config *cfg,const char *task,con
         const char *p=str(yyjson_arr_get(platforms,i));if(!p){status=501;goto done;}
         prep *t=&targets[i];status=choose_target(root,p,true,t,e);if(status!=200)goto done;
         if(!strcmp(p,"bilibili"))status=prepare_bili(db,cfg,task,root,t,video,cover,parent!=NULL,ops,cancel,e);
-        else status=prepare_social(db,cfg,task,root,t,true,ops,cancel,e);
+        else status=prepare_social(db,cfg,task,root,t,true,locked!=NULL,ops,cancel,e);
         if(status!=200)goto done;
+        if(locked&&!strcmp(p,"bilibili")){
+            /* Final key was already probed; P2 is original nonempty part
+             * proof, never execute ffprobe for a second unsupported path. */
+            for(size_t j=0;j<t->bili.part_count;j++){
+                const char *key=t->bili.parts[j].key;
+                status=ops->media_stage(ops->media_context,task,j?VR_PUBLISH_MEDIA_DUB:VR_PUBLISH_MEDIA_FINAL,key,NULL,0,cancel,e);
+                if(status!=200)goto done;
+            }
+            if(t->bili.cover_key){
+                status=ops->media_stage(ops->media_context,task,VR_PUBLISH_MEDIA_COVER,t->bili.cover_key,NULL,0,cancel,e);
+                if(status!=200)goto done;
+            }
+        }
         prepared.targets[i]=(vr_mixed_prepared_target){p,*t->account?t->account:NULL,t->meta,t->options,!strcmp(p,"bilibili")?&t->bili:NULL};
     }
     if(!active(cancel)){status=fail(e,503,"publication preparation canceled");goto done;}
@@ -360,8 +398,8 @@ static int prepare_core(vr_db_pool *db,const vr_config *cfg,const char *task,con
      * original file/ledger proof before atomic mixed intent commit. */
     if(parent){
         status=recheck(recheck_context,parent,cancel,e);if(status!=200)goto done;
-        status=vr_mixed_publish_prepared_auto(db,&prepared,parent,cancel,response,e);
-    }else status=vr_mixed_publish_prepared(db,&prepared,cancel,response,e);
+        status=locked?vr_mixed_publish_prepared_locked_draft(db,&prepared,parent,locked_bridge_check,locked,cancel,response,e):vr_mixed_publish_prepared_auto(db,&prepared,parent,cancel,response,e);
+    }else status=locked?vr_mixed_publish_prepared_locked_draft(db,&prepared,NULL,locked_bridge_check,locked,cancel,response,e):vr_mixed_publish_prepared(db,&prepared,cancel,response,e);
 done:
     for(size_t i=0;i<4U;++i)clear(&targets[i]);free(normalized);free(video);free(cover);yyjson_doc_free(doc);
     if(status!=200){free(*response);*response=NULL;}return status;
@@ -369,7 +407,7 @@ done:
 
 int vr_publish_all_prepare_draft(vr_db_pool *db,const vr_config *cfg,const char *task,const char *body,size_t length,
     const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,char **response,vr_error *e){
-    return prepare_core(db,cfg,task,body,length,NULL,ops,NULL,NULL,cancel,response,e);
+    return prepare_core(db,cfg,task,body,length,NULL,ops,NULL,NULL,NULL,cancel,response,e);
 }
 int vr_publish_all_prepare_auto_draft(vr_db_pool *db,const vr_config *cfg,const vr_publish_auto_parent *parent,
     const char *body,size_t length,const vr_publish_all_proof_adapters *ops,vr_publish_auto_recheck recheck,void *context,
@@ -379,5 +417,28 @@ int vr_publish_all_prepare_auto_draft(vr_db_pool *db,const vr_config *cfg,const 
     return fail(e,501,"automatic after_render upstream admission is not enabled");
 #endif
     if(!parent||!recheck)return fail(e,501,"automatic publication upstream proof not qualified");
-    return prepare_core(db,cfg,parent->task_id,body,length,parent,ops,recheck,context,cancel,response,e);
+    return prepare_core(db,cfg,parent->task_id,body,length,parent,ops,recheck,context,NULL,cancel,response,e);
+}
+
+int vr_publish_all_prepare_locked_draft(vr_db_pool *db,const vr_config *cfg,const char *task,
+    const char *body,size_t length,const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,char **response,vr_error *e){
+    if(!response||*response)return fail(e,501,"publication locked output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1
+    return fail(e,501,"publication locked preparation not qualified");
+#endif
+    int authority=vr_publish_media_locked_verify_draft(ops,task,cancel,e);if(authority!=200)return authority;
+    locked_bridge b={ops,NULL,NULL};
+    return prepare_core(db,cfg,task,body,length,NULL,ops,NULL,NULL,&b,cancel,response,e);
+}
+int vr_publish_all_prepare_auto_locked_draft(vr_db_pool *db,const vr_config *cfg,const vr_publish_auto_parent *parent,
+    const char *body,size_t length,const vr_publish_all_proof_adapters *ops,vr_publish_auto_recheck recheck,
+    vr_publish_auto_locked_recheck upstream,void *context,const atomic_bool *cancel,char **response,vr_error *e){
+    if(!response||*response)return fail(e,501,"publication locked output must be empty");
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1 || !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
+    return fail(e,501,"automatic locked preparation not qualified");
+#endif
+    if(!parent||!recheck||!upstream)return fail(e,501,"automatic locked upstream proof not qualified");
+    int authority=vr_publish_media_locked_verify_draft(ops,parent->task_id,cancel,e);if(authority!=200)return authority;
+    locked_bridge b={ops,upstream,context};
+    return prepare_core(db,cfg,parent->task_id,body,length,parent,ops,recheck,context,&b,cancel,response,e);
 }

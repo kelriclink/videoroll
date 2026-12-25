@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/dynamic_publish_profile_draft.h"
+#include "videoroll/publish_media_locked_bridge_draft.h"
 #include "videoroll/management.h"
 #include "videoroll/publish_meta.h"
 #include "videoroll/sau_direct_admission.h"
@@ -76,28 +77,35 @@ static const char SNAPSHOT[]=
     PROJECT("p","'auto_publish','auto_publish_platforms','publish_title_prefix','publish_use_youtube_cover','publish_typeid_mode','auto_dub_p2','auto_dub_p2_prefix'") " p FROM qualified)"
     " SELECT CASE WHEN octet_length(out::text)<=2097152 THEN out::text END FROM ("
     " SELECT jsonb_build_object('authorized',auth,'external',external,'config_digest',config_digest,'profile_digest',profile_digest,'profile',p,'overrides',c,"
+    " 'subtitle_id',(SELECT id::text FROM vr2_jobs WHERE workflow_id=$2::uuid AND stage='subtitle' AND state='succeeded' ORDER BY created_at DESC LIMIT 1),"
+    " 'subtitle_digest',(SELECT CASE WHEN octet_length(result::text)<=2097152 THEN encode(sha256(convert_to(result::text,'UTF8')),'hex') END FROM vr2_jobs WHERE workflow_id=$2::uuid AND stage='subtitle' AND state='succeeded' ORDER BY created_at DESC LIMIT 1),"
     " 'no_speech',COALESCE((SELECT result->>'no_speech'='true' FROM vr2_jobs WHERE workflow_id=$2::uuid AND stage='subtitle' AND state='succeeded' ORDER BY created_at DESC LIMIT 1),false),"
     " 'meta_key',(SELECT a.storage_key FROM assets a WHERE a.task_id=$3::uuid AND a.kind::text='metadata_json' ORDER BY created_at DESC,id DESC LIMIT 1),"
     " 'video',(SELECT a.storage_key FROM assets a WHERE a.task_id=$3::uuid AND a.kind::text='video_final' AND (a.storage_key NOT LIKE 'v2/%' OR EXISTS(SELECT 1 FROM storage_objects o WHERE o.storage_key=a.storage_key AND o.state='live')) ORDER BY created_at DESC,id DESC LIMIT 1),"
     " 'cover',(SELECT a.storage_key FROM assets a WHERE a.task_id=$3::uuid AND a.kind::text='cover_image' ORDER BY created_at DESC,id DESC LIMIT 1),"
     " 'accounts',CASE WHEN auth THEN (SELECT COALESCE(jsonb_object_agg(n,(SELECT id::text FROM accounts WHERE platform::text=n AND is_active AND check_state='valid' ORDER BY created_at DESC,id DESC LIMIT 1)),'{}'::jsonb) FROM unnest(ARRAY['douyin','xiaohongshu','kuaishou']) AS targets(n)) ELSE '{}'::jsonb END) out FROM fields) q";
-static int snapshot(vr_db_pool *db,const vr_publish_auto_parent *p,char **out,vr_error *e){
+static int snapshot(vr_db_pool *db,vr_db_transaction *tx,const vr_publish_auto_parent *p,char **out,vr_error *e){
     *out=NULL;if(!p||!uuid(p->job_id)||!uuid(p->workflow_id)||!uuid(p->task_id)||!uuid(p->lease_token)||!p->stage||strcmp(p->stage,"publish"))return fail(e,501,"automatic publication parent proof not qualified");
     char gen[32];snprintf(gen,sizeof(gen),"%d",p->generation);const char *params[]={p->job_id,p->workflow_id,p->task_id,p->lease_token,gen};
     vr_db_result *r=NULL;int status=500;
-    if(!vr_db_query_params(db,SNAPSHOT,5,params,&r,e))goto done;
+    if(!(tx?vr_db_transaction_query(tx,SNAPSHOT,5,params,&r,e):vr_db_query_params(db,SNAPSHOT,5,params,&r,e)))goto done;
     if(vr_db_result_rows(r)!=1){status=fail(e,409,"conflict: automatic publish stage lease or dynamic configuration lost");goto done;}
     size_t n=0;const char *v=vr_db_result_value(r,0,0,&n);
     if(!v||n==0||n>MAX||memchr(v,0,n)){status=fail(e,501,"automatic publication policy exceeds bounds");goto done;}
     *out=strndup(v,n);if(*out)status=200;
 done:vr_db_result_free(r);return status;
 }
-static int p2(vr_db_pool *db,const vr_publish_auto_parent *p,const char *selected,char **out,vr_error *e){
-    *out=NULL;const char *args[]={p->workflow_id,p->task_id,selected};vr_db_result *r=NULL;int status=500;
-    if(!vr_db_query_params(db,"SELECT r.output_video_key FROM vr2_dubbing_runs r JOIN vr2_jobs j ON j.id=r.job_id WHERE (($3::uuid IS NULL AND j.workflow_id=$1::uuid) OR j.id=$3::uuid) AND j.task_id=$2::uuid AND j.stage='dubbing' AND j.state='succeeded' AND r.model_status='succeeded' ORDER BY j.created_at DESC LIMIT 1",3,args,&r,e))goto done;
+typedef struct{char job[37],digest[65];} p2_identity;
+static bool hashstr(const char *s){if(!s||strlen(s)!=64)return false;for(size_t i=0;i<64;i++)if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;return true;}
+#define P2_SQL "SELECT dubbing_output_video_key,id::text,encode(sha256(convert_to(jsonb_build_array(workflow_id,generation,dubbing_source_video_key,dubbing_source_srt_key,dubbing_output_video_key,dubbing_model_job_id,dubbing_model_status,dubbing_run_created_at)::text,'UTF8')),'hex') FROM operation_inbox WHERE (($3::uuid IS NULL AND workflow_id=$1::uuid) OR id=$3::uuid) AND task_id=$2::uuid AND runtime_engine='rust-v2' AND stage='dubbing' AND status='succeeded' AND dubbing_model_status='succeeded' ORDER BY created_at DESC,id DESC LIMIT 1"
+static int p2(vr_db_pool *db,vr_db_transaction *tx,const vr_publish_auto_parent *p,const char *selected,char **out,p2_identity *identity,vr_error *e){
+    *out=NULL;memset(identity,0,sizeof(*identity));const char *args[]={p->workflow_id,p->task_id,selected};vr_db_result *r=NULL;int status=500;
+    if(!(tx?vr_db_transaction_query(tx,P2_SQL " FOR UPDATE",3,args,&r,e):vr_db_query_params(db,P2_SQL,3,args,&r,e)))goto done;
     size_t n=0;const char *v=vr_db_result_rows(r)==1?vr_db_result_value(r,0,0,&n):NULL;
     if(!v){status=selected?fail(e,409,"conflict: selected P2 receipt no longer succeeded"):200;goto done;}
-    if(n>KEY_MAX||memchr(v,0,n)||!key_valid(v)||!vr_publish_all_task_key_draft(p->task_id,v)){status=fail(e,501,"automatic P2 storage key not qualified");goto done;}
+    const char *job=vr_db_result_value(r,0,1,NULL),*hash=vr_db_result_value(r,0,2,NULL);
+    if(n>KEY_MAX||memchr(v,0,n)||!key_valid(v)||!vr_publish_all_task_key_draft(p->task_id,v)||!uuid(job)||!hashstr(hash)){status=fail(e,501,"automatic P2 storage key/receipt not qualified");goto done;}
+    memcpy(identity->job,job,37);memcpy(identity->digest,hash,65);
     *out=strndup(v,n);if(*out)status=200;
 done:vr_db_result_free(r);return status;
 }
@@ -241,16 +249,16 @@ done:
     free(shared);free(prefix);free(title1);free(title2);free(normal);free(social_desc);yyjson_doc_free(nd);yyjson_doc_free(md);yyjson_mut_doc_free(d);
     return status;
 }
-int vr_auto_profile_prepare_draft(vr_db_pool *db,const vr_publish_auto_parent *p,
+static int profile_prepare_core(vr_db_pool *db,const vr_publish_auto_parent *p,
     bool mixed,bool direct,vr_auto_publish_metadata_draft metadata,vr_auto_publish_tags_draft resolver,void *context,
-    const atomic_bool *cancel,vr_auto_profile_prepared *out,vr_error *e){
-    if(!out)return fail(e,500,"internal server error");memset(out,0,sizeof(*out));
+    const vr_publish_all_proof_adapters *proof,const atomic_bool *cancel,vr_auto_profile_prepared *out,vr_error *e){
+    if(!out||out->body||out->snapshot||out->p2_key||out->p2_job[0]||out->p2_digest[0])return fail(e,501,"automatic preparation output must be empty");memset(out,0,sizeof(*out));
 #if !defined(VR_ENABLE_QUALIFIED_DYNAMIC_PROFILE_PUBLICATION) || VR_ENABLE_QUALIFIED_DYNAMIC_PROFILE_PUBLICATION != 1
     return fail(e,501,"dynamic automatic publication not qualified");
 #endif
     if(!db||!p||!active(cancel))return fail(e,503,"automatic publication canceled");
     char *raw=NULL,*again=NULL,*meta=NULL,*adjusted=NULL,*author=NULL,*dub=NULL,*dub_again=NULL;yyjson_doc *doc=NULL;
-    int status=snapshot(db,p,&raw,e);if(status!=200)goto done;
+    p2_identity selected_identity={0},again_identity={0};int status=snapshot(db,NULL,p,&raw,e);if(status!=200)goto done;
     doc=read_doc(raw);if(!doc){status=500;goto done;}yyjson_val *r=yyjson_doc_get_root(doc),*profile=yyjson_obj_get(r,"profile"),*over=yyjson_obj_get(r,"overrides");
     vr_auto_publish_selection s;status=selection(profile,over,&s,e);if(status!=200)goto done;
     out->branch=vr_auto_publish_branch_draft(&s,mixed,direct);
@@ -262,6 +270,9 @@ int vr_auto_profile_prepare_draft(vr_db_pool *db,const vr_publish_auto_parent *p
     const char *metadata_key=getstr(r,"meta_key",NULL);
     if((metadata_key&&(!key_valid(metadata_key)||!vr_publish_all_task_key_draft(p->task_id,metadata_key)))||!metadata){status=fail(e,501,"automatic source metadata adapter not qualified");goto done;}
     if(!active(cancel)){status=fail(e,503,"automatic publication canceled");goto done;}
+    if(proof&&metadata_key){
+        status=proof->media_stage(proof->media_context,p->task_id,VR_PUBLISH_MEDIA_METADATA,metadata_key,NULL,0,cancel,e);if(status!=200)goto done;
+    }
     status=metadata(context,p,has_bili,metadata_key,cancel,&meta,&author,e);
     if(status!=200)goto done;
     if(!meta||!author||strlen(meta)>MAX||strlen(author)>MAX){status=fail(e,501,"automatic metadata receipt not qualified");goto done;}
@@ -281,32 +292,41 @@ int vr_auto_profile_prepare_draft(vr_db_pool *db,const vr_publish_auto_parent *p
         if(!has_bili||no_speech){status=fail(e,409,"conflict: selected P2 incompatible with current targets or no-speech source");goto done;}
     }
     if(has_bili&&!no_speech&&(chosen||yyjson_get_bool(yyjson_obj_get(profile,"auto_dub_p2")))){
-        status=p2(db,p,chosen,&dub,e);if(status!=200)goto done;
+        status=p2(db,NULL,p,chosen,&dub,&selected_identity,e);if(status!=200)goto done;
     }
     if(!active(cancel)){status=fail(e,503,"automatic publication canceled");goto done;}
     const char *vkey=getstr(r,"video",NULL),*ckey=yyjson_get_bool(yyjson_obj_get(profile,"publish_use_youtube_cover"))?getstr(r,"cover",NULL):NULL;
     if(!vkey){status=fail(e,404,"resource not found: task video_final asset missing for SAU publication");goto done;}
     if(!vr_publish_all_task_key_draft(p->task_id,vkey)||(ckey&&!vr_publish_all_task_key_draft(p->task_id,ckey))){status=fail(e,409,"conflict: automatic publication media key not owned by task");goto done;}
+    if(proof&&dub){status=proof->media_stage(proof->media_context,p->task_id,VR_PUBLISH_MEDIA_DUB,dub,NULL,0,cancel,e);if(status!=200)goto done;}
     status=body(r,&s,has_bili,adjusted,author,dub,&out->body,e);if(status!=200)goto done;
     /* Same selection, account choice, media keys and parent before release.
      * Final lock-bound snapshot comparison remains required at B118. */
-    status=snapshot(db,p,&again,e);if(status!=200)goto done;
+    status=snapshot(db,NULL,p,&again,e);if(status!=200)goto done;
     if(strcmp(raw,again)){status=fail(e,409,"conflict: automatic publication policy or asset selection changed");goto done;}
     if(has_bili&&!no_speech&&(chosen||yyjson_get_bool(yyjson_obj_get(profile,"auto_dub_p2")))){
-        status=p2(db,p,chosen,&dub_again,e);if(status!=200)goto done;
-        if((!dub)!=(!dub_again)||(dub&&strcmp(dub,dub_again))){status=fail(e,409,"conflict: automatic P2 receipt changed");goto done;}
+        status=p2(db,NULL,p,chosen,&dub_again,&again_identity,e);if(status!=200)goto done;
+        if((!dub)!=(!dub_again)||(dub&&(strcmp(dub,dub_again)||strcmp(selected_identity.job,again_identity.job)||strcmp(selected_identity.digest,again_identity.digest)))){status=fail(e,409,"conflict: automatic P2 receipt changed");goto done;}
     }
-    out->snapshot=raw;raw=NULL;out->p2_key=dub;dub=NULL;status=200;
+    out->snapshot=raw;raw=NULL;out->p2_key=dub;dub=NULL;memcpy(out->p2_job,selected_identity.job,37);memcpy(out->p2_digest,selected_identity.digest,65);status=200;
 done:
     if(status!=200){vr_auto_publish_branch branch=out->branch;vr_auto_profile_prepared_clear(out);out->branch=branch;}
     free(raw);free(again);free(meta);free(adjusted);free(author);free(dub);free(dub_again);yyjson_doc_free(doc);return status;
 }
 
+int vr_auto_profile_prepare_draft(vr_db_pool *db,const vr_publish_auto_parent *p,
+    bool mixed,bool direct,vr_auto_publish_metadata_draft metadata,vr_auto_publish_tags_draft resolver,void *context,
+    const atomic_bool *cancel,vr_auto_profile_prepared *out,vr_error *e){
+    (void)db;(void)p;(void)mixed;(void)direct;(void)metadata;(void)resolver;(void)context;(void)cancel;
+    if(!out||out->body||out->snapshot||out->p2_key||out->p2_job[0]||out->p2_digest[0])
+        return fail(e,501,"automatic preparation output must be empty");
+    return fail(e,501,"automatic preparation requires private locked media scope");
+}
 typedef struct {vr_db_pool *db;const vr_auto_profile_prepared *prepared;} recheck_ctx;
-static int recheck(void *context,const vr_publish_auto_parent *p,const atomic_bool *cancel,vr_error *e){
-    recheck_ctx *c=context;char *again=NULL,*dub=NULL;yyjson_doc *doc=NULL;int status=500;
+static int snapshot_recheck(void *context,vr_db_transaction *tx,const vr_publish_auto_parent *p,const atomic_bool *cancel,vr_error *e){
+    recheck_ctx *c=context;char *again=NULL,*dub=NULL;yyjson_doc *doc=NULL;int status=500;p2_identity identity={0};
     if(!active(cancel))return fail(e,503,"automatic publication canceled");
-    status=snapshot(c->db,p,&again,e);if(status!=200)goto done;
+    status=snapshot(tx?NULL:c->db,tx,p,&again,e);if(status!=200)goto done;
     if(strcmp(again,c->prepared->snapshot)){status=fail(e,409,"conflict: automatic publication policy or asset selection changed");goto done;}
     doc=read_doc(again);if(!doc){status=500;goto done;}yyjson_val *r=yyjson_doc_get_root(doc),*profile=yyjson_obj_get(r,"profile"),*o=yyjson_obj_get(r,"overrides");
     vr_auto_publish_selection s;status=selection(profile,o,&s,e);if(status!=200)goto done;
@@ -314,30 +334,72 @@ static int recheck(void *context,const vr_publish_auto_parent *p,const atomic_bo
     const char *id=getstr(o,"auto_publish_dubbing_job_id",NULL),*chosen=NULL;char canonical[37];
     if(id){if(!vr_subtitle_uuid(id,strlen(id),canonical)){status=fail(e,409,"conflict: selected P2 receipt changed");goto done;}chosen=canonical;}
     if(has_bili&&!yyjson_get_bool(yyjson_obj_get(r,"no_speech"))&&(chosen||yyjson_get_bool(yyjson_obj_get(profile,"auto_dub_p2")))){
-        status=p2(c->db,p,chosen,&dub,e);if(status!=200)goto done;
+        status=p2(tx?NULL:c->db,tx,p,chosen,&dub,&identity,e);if(status!=200)goto done;
     }
-    if((!dub)!=(!c->prepared->p2_key)||(dub&&strcmp(dub,c->prepared->p2_key))){status=fail(e,409,"conflict: automatic P2 receipt changed");goto done;}
+    if((!dub)!=(!c->prepared->p2_key)||(dub&&(strcmp(dub,c->prepared->p2_key)||strcmp(identity.job,c->prepared->p2_job)||strcmp(identity.digest,c->prepared->p2_digest)))){status=fail(e,409,"conflict: automatic P2 receipt changed");goto done;}
     status=200;
 done:free(again);free(dub);yyjson_doc_free(doc);return status;
+}
+static int recheck(void *context,const vr_publish_auto_parent *p,const atomic_bool *cancel,vr_error *e){
+    return snapshot_recheck(context,NULL,p,cancel,e);
+}
+static bool one_locked(vr_db_transaction *tx,const char *sql,int n,const char *const args[],vr_error *e){
+    vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,n,args,&r,e)&&vr_db_result_rows(r)==1U;
+    vr_db_result_free(r);return ok;
+}
+static int locked_recheck(void *context,vr_db_transaction *tx,const vr_publish_auto_parent *p,const atomic_bool *cancel,vr_error *e){
+    recheck_ctx *c=context;yyjson_doc *d=c?read_doc(c->prepared->snapshot):NULL;int rc=500;
+    if(!d||!tx||!active(cancel)){yyjson_doc_free(d);return fail(e,501,"automatic locked policy proof not qualified");}
+    yyjson_val *r=yyjson_doc_get_root(d),*profile=yyjson_obj_get(r,"profile"),*over=yyjson_obj_get(r,"overrides");
+    const char *ph=getstr(r,"profile_digest",NULL),*ch=getstr(r,"config_digest",NULL);
+    if(!hashstr(ph)||!hashstr(ch)){rc=fail(e,501,"automatic locked policy digest not qualified");goto done;}
+    char gen[32];snprintf(gen,sizeof(gen),"%d",p->generation);const char *w[]={p->workflow_id,p->task_id,gen,ch};
+    if(!one_locked(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid AND task_id=$2::uuid AND generation=$3::integer"
+       " AND state='running' AND current_stage='publish' AND NOT (configuration?'after_render_publish')"
+       " AND encode(sha256(convert_to(configuration::text,'UTF8')),'hex')=$4 FOR UPDATE",4,w,e)){
+        rc=fail(e,409,"conflict: automatic publication configuration changed");goto done;
+    }
+    /* Missing settings row cannot be predicate-locked by a row lock.
+     * Hold the mixed branch in this unusual case rather than assuming {}. */
+    if(!one_locked(tx,"SELECT key FROM app_settings WHERE key='subtitle.auto_profile' AND encode(sha256(convert_to(value_json::text,'UTF8')),'hex')=$1 FOR SHARE",1,&ph,e)){
+        rc=fail(e,409,"conflict: automatic publication profile absent or changed");goto done;
+    }
+    const char *sub=getstr(r,"subtitle_id",NULL),*sd=getstr(r,"subtitle_digest",NULL);
+    if(sub){
+        const char *params[]={sub,p->workflow_id,sd};
+        if(!uuid(sub)||!hashstr(sd)||!one_locked(tx,"SELECT id FROM vr2_jobs WHERE id=$1::uuid AND workflow_id=$2::uuid AND stage='subtitle' AND state='succeeded' AND encode(sha256(convert_to(result::text,'UTF8')),'hex')=$3 FOR UPDATE",3,params,e)){
+            rc=fail(e,409,"conflict: automatic subtitle receipt changed");goto done;}
+    }
+    vr_auto_publish_selection s;rc=selection(profile,over,&s,e);if(rc!=200)goto done;
+    for(size_t i=0;i<s.count;i++)if(strcmp(s.targets[i],"bilibili")){
+        const char *account=getstr(yyjson_obj_get(r,"accounts"),s.targets[i],NULL),*params[]={account,s.targets[i]};
+        if(!uuid(account)||!one_locked(tx,"SELECT id FROM accounts WHERE id=$1::uuid AND platform::text=$2 AND is_active AND check_state='valid' FOR UPDATE",2,params,e)){
+            rc=fail(e,409,"conflict: automatic publication account changed");goto done;}
+    }
+    /* Recompute exact bounded projection and lock the exact P2 physical
+     * receipt using this same tx, never a pool checkout. */
+    rc=snapshot_recheck(context,tx,p,cancel,e);
+done:yyjson_doc_free(d);return rc;
 }
 static bool env_true(const char *key){const char *v=getenv(key);return v&&!strcmp(v,"true");}
 int vr_auto_profile_admit_draft(vr_db_pool *db,const vr_config *cfg,const vr_publish_auto_parent *p,
     bool mixed,bool direct,vr_auto_publish_metadata_draft metadata,vr_auto_publish_tags_draft resolver,void *context,
     const vr_publish_all_proof_adapters *proof,const atomic_bool *cancel,
     vr_auto_publish_branch *branch,char **response,vr_error *e){
-    if(!branch||!response)return fail(e,500,"internal server error");
-    *branch=VR_AUTO_SKIP;*response=NULL;
-#if !defined(VR_ENABLE_QUALIFIED_DYNAMIC_PROFILE_PUBLICATION) || VR_ENABLE_QUALIFIED_DYNAMIC_PROFILE_PUBLICATION != 1 || !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION) || VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION != 1
+    if(!branch||!response||*response)return fail(e,501,"automatic admission output must be empty");
+    *branch=VR_AUTO_SKIP;
+#if !defined(VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK) || VR_ENABLE_QUALIFIED_LOCKED_PUBLICATION_RECHECK != 1 || !defined(VR_ENABLE_QUALIFIED_DYNAMIC_PROFILE_PUBLICATION) || VR_ENABLE_QUALIFIED_DYNAMIC_PROFILE_PUBLICATION != 1 || !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION) || VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION != 1
     return fail(e,501,"dynamic automatic admission not qualified");
 #endif
-    if(!cfg||!proof||direct!=cfg->native_bilibili_allowed||mixed!=(env_true("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY")&&env_true("VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH")&&env_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")))
+    if(!cfg||!p||!proof||!proof->media_context||!proof->media_stage||!proof->media_locked||direct!=cfg->native_bilibili_allowed||mixed!=(env_true("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY")&&env_true("VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH")&&env_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")))
         return fail(e,501,"automatic publication runtime policy not qualified");
+    int authority=vr_publish_media_locked_verify_draft(proof,p->task_id,cancel,e);if(authority!=200)return authority;
     vr_auto_profile_prepared prepared={0};
-    int status=vr_auto_profile_prepare_draft(db,p,mixed,direct,metadata,resolver,context,cancel,&prepared,e);
+    int status=profile_prepare_core(db,p,mixed,direct,metadata,resolver,context,proof,cancel,&prepared,e);
     *branch=prepared.branch;if(status!=200)goto done;
     if(prepared.branch==VR_AUTO_SKIP)goto done; /* caller owns durable skip, no invented batch */
     if(prepared.branch!=VR_AUTO_MIXED||!prepared.body){status=fail(e,501,"automatic mixed publication not qualified");goto done;}
     recheck_ctx c={db,&prepared};
-    status=vr_publish_all_prepare_auto_draft(db,cfg,p,prepared.body,strlen(prepared.body),proof,recheck,&c,cancel,response,e);
+    status=vr_publish_all_prepare_auto_locked_draft(db,cfg,p,prepared.body,strlen(prepared.body),proof,recheck,locked_recheck,&c,cancel,response,e);
 done:vr_auto_profile_prepared_clear(&prepared);return status;
 }

@@ -224,6 +224,15 @@ static bool ledger_matches(const ledger *l,const char *sha,uint64_t n){
     return n>0&&(!l->has_sha||!strcasecmp(l->sha,sha))&&(!l->has_size||l->size==n)&&
        (!l->registry||(l->live&&!strcmp(l->registry_sha,sha)&&l->registry_size==n));
 }
+/* A historical legacy row may become correctly registered between
+ * independent target transactions. Original pin permits the exact live
+ * hash/size only; no native, deleted, different or changed asset accepted. */
+static bool ledger_compatible(const media *m,const ledger *l){
+    if(ledger_same(&m->before,l))return true;
+    if(!strncmp(m->key,"v2/",3)||m->before.registry||!l->registry||!ledger_matches(l,m->sha,m->size))return false;
+    ledger copy=*l;copy.registry=false;copy.live=false;copy.registry_sha[0]=0;copy.registry_size=0;
+    return ledger_same(&m->before,&copy);
+}
 static bool file_current(vr_publish_media_scope *s,const media *m){
     struct stat a,b;int named=open_under(s->root,m->key,O_RDONLY|O_NONBLOCK,true);
     bool ok=named>=0&&!fstat(m->fd,&a)&&!fstat(named,&b)&&same(&m->identity,&a)&&same(&a,&b);
@@ -368,7 +377,7 @@ int vr_publish_media_asset_draft(vr_publish_media_scope *s,vr_publish_media_kind
     for(size_t i=0;i<s->count;i++)if(s->entries[i].kind==kind&&!strcmp(s->entries[i].key,key)){
         media *old=&s->entries[i];ledger current;
         int rc=snapshot(s,kind,key,&current,e);if(rc!=200)return rc;
-        return ledger_same(&old->before,&current)&&file_current(s,old)?200:fail(e,409,"conflict: publication media receipt changed");
+        return ledger_compatible(old,&current)&&file_current(s,old)?200:fail(e,409,"conflict: publication media receipt changed");
     }
     if(s->count==EVIDENCE_MAX)return fail(e,501,"publication media evidence limit exceeded");
     media m={.fd=-1,.kind=kind};strcpy(m.key,key);int rc=snapshot(s,kind,key,&m.before,e);if(rc!=200)return rc;
@@ -404,6 +413,31 @@ int vr_publish_media_probe_adapter_draft(void *context,const vr_config *cfg,cons
     if(rc==200&&cover)rc=vr_publish_media_asset_draft(s,VR_MEDIA_COVER,cover,cancel,e);
     return rc;
 }
+int vr_publish_media_scope_task_draft(vr_publish_media_scope *s,const char *task,const atomic_bool *cancel,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return fail(e,501,"publication media evidence not qualified");
+#endif
+    if(!s||s->tainted||!authority_valid(s->authority)||(task&&strcmp(task,s->task))||!active(cancel)||!root_current(s))
+        return fail(e,501,"publication media scope authority/task not qualified");
+    return 200;
+}
+int vr_publish_media_require_draft(vr_publish_media_scope *s,const char *task,const char *root,
+    vr_publish_media_kind kind,const char *key,const char *sha,uint64_t size,const atomic_bool *cancel,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
+    return fail(e,501,"publication media evidence not qualified");
+#endif
+    if(!s||s->tainted||!authority_valid(s->authority)||!task||strcmp(task,s->task)||(root&&strcmp(root,s->root_path))||
+        !key||!active(cancel)||!root_current(s))return fail(e,501,"publication retained media proof not qualified");
+    for(size_t i=0;i<s->count;i++){
+        const media *m=&s->entries[i];
+        if(m->kind==kind&&!strcmp(m->key,key)){
+            if((sha&&(!hex(sha)||strcasecmp(sha,m->sha)))||(size&&size!=m->size)||!file_current(s,m)||
+               (kind==VR_MEDIA_FINAL&&!m->video_probed))return fail(e,409,"conflict: publication retained media evidence mismatch");
+            return 200;
+        }
+    }
+    return fail(e,409,"conflict: publication retained media evidence missing");
+}
 int vr_publish_media_recheck_tx_draft(vr_publish_media_scope *s,vr_db_transaction *tx,const atomic_bool *cancel,vr_error *e){
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE) || VR_ENABLE_QUALIFIED_PUBLISH_MEDIA_EVIDENCE != 1
     return fail(e,501,"publication media evidence not qualified");
@@ -418,7 +452,7 @@ int vr_publish_media_recheck_tx_draft(vr_publish_media_scope *s,vr_db_transactio
         media *m=&s->entries[i];ledger l;
         rc=ledger_read(tx,s->task,m->kind,m->key,true,&l,e);if(rc!=200)goto done;
         char sha[65];uint64_t bytes=0;
-        if(!ledger_same(&m->before,&l)||!file_current(s,m)||!guarded(&g,e)||
+        if(!ledger_compatible(m,&l)||!file_current(s,m)||!guarded(&g,e)||
            !vr_storage_fd_sha256_controlled(m->fd,sha,&bytes,guarded,&g,e)||bytes!=m->size||strcmp(sha,m->sha)||
            !ledger_matches(&l,sha,bytes)||!file_current(s,m)||(m->kind==VR_MEDIA_FINAL&&!m->video_probed)){
             rc=fail(e,409,"conflict: publication media evidence changed");goto done;

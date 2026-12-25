@@ -82,4 +82,20 @@ typedef struct {
 } vr_publish_auto_parent;
 int vr_mixed_publish_prepared_auto(vr_db_pool *db,const vr_mixed_prepared_publish *input,
     const vr_publish_auto_parent *parent,const atomic_bool *cancel,char **response,vr_error *error);
+/* Qualified new lane only: exact prepared values under the owning final
+ * transaction, before its first new write (manual replay unaffected).
+ * Exactly one mixed/social input, parent only for automatic mixed.
+ * No callback may use the pool or perform provider/process work here. */
+typedef int (*vr_publish_locked_check)(void *,vr_db_transaction *,
+    const vr_mixed_prepared_publish *,const vr_social_prepared_publish *,const vr_publish_auto_parent *,
+    const atomic_bool *,vr_error *);
+/* Implemented by the private prepared bridge only; used under the
+ * locked compile gate to reject arbitrary callback/context. */
+int vr_publish_locked_context_valid_draft(vr_publish_locked_check,void *,const char *task,const atomic_bool *,vr_error *);
+int vr_mixed_publish_prepared_locked_draft(vr_db_pool *,const vr_mixed_prepared_publish *,
+    const vr_publish_auto_parent *,vr_publish_locked_check,void *,const atomic_bool *,char **,vr_error *);
+int vr_social_publish_prepared_locked_draft(vr_db_pool *,const vr_social_prepared_publish *,
+    vr_publish_locked_check,void *,const atomic_bool *,char **,vr_error *);
+int vr_social_publish_all_prepared_locked_draft(vr_db_pool *,const vr_social_prepared_outcome *,size_t,
+    vr_publish_locked_check,void *,const atomic_bool *,char **,vr_error *);
 #endif
