@@ -141,7 +141,8 @@ def main():
             expect(cp,x,reject("P2 retry requires intact original audio handoff evidence"))
             assert sql(f"SELECT row_to_json(e)::text FROM render_executions e WHERE id='{e}'")==before_exec
             x=seed();sql(f"UPDATE tasks SET status='published' WHERE id='{x[0]}'")
-            expect(cp,x,reject("post-publication retry requires original confirmed P1 reconciliation"))
+            expect(rp,x,reject("post-publication dubbing requires one confirmed native Bilibili P1"))
+            expect(cp,x,reject("post-publication dubbing requires one confirmed native Bilibili P1"))
             print("PASS provider/error precedence, prior/ownership/receipt/asset/status/fence/query/auth, partial branch safety",flush=True)
             x=seed()
             # Bounded off-reactor filesystem quota may transiently return

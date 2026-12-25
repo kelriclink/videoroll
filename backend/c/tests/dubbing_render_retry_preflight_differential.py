@@ -120,11 +120,14 @@ def main():
                 item=seed(raw='{}')
                 f.sql(f"UPDATE tasks SET created_at={f.literal(stamp)},updated_at={f.literal(stamp)} WHERE id='{item[0]}'")
                 pair(item,INVALID)
-            # All UUID shapes accepted by original parser remain *held*,
-            # not activated. Rust would go on to file hashes for these
-            # initial shapes, so never invoke Rust on these fixtures.
+            # Accepted model UUID spellings now proceed to proof validation.
+            # Remove input_key deliberately so no sentinel path can be opened.
+            def missing_input(s,conv):
+                model(s,conv(s["request"]["dubbing_model_job_id"]))
+                s["request"].pop("input_key")
+                return s
             for conv in (lambda x:x,lambda x:x.upper(),lambda x:x.replace("-",""),lambda x:"{"+x+"}",lambda x:"urn:uuid:"+x,lambda x:"URN:UUID:"+x):
-                hold(seed(lambda s:model(s,conv(s["request"]["dubbing_model_job_id"]))))
+                pair(seed(lambda s:missing_input(s,conv)),INVALID)
             hold(seed(raw='{"opaque":1.5e308}'))
             item=seed();f.sql(f"UPDATE render_executions SET render_spec=jsonb_set(render_spec,'{{opaque}}',to_jsonb(repeat('x',2100000))) WHERE id='{item[3]}'");hold(item)
             print("PASS",paired,"exact original render-only preflight refusals; retained",held,"conservative no-effect holds",flush=True)

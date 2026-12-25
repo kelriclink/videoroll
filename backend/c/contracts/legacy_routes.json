@@ -1613,7 +1613,7 @@
       "handler": "retry",
       "operation_id": null,
       "response_model": "RemoteJobResponse",
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

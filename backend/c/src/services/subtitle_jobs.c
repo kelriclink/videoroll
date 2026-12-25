@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 #include <unicode/uchar.h>
 #include <unicode/unorm2.h>
@@ -1820,18 +1821,274 @@ static bool dubbing_retry_provider(const char *runtime,const char *workflow,
     return true;
 }
 
-/* Scoped retry of a failed/quality-blocked native audio stage. Render-only
- * retry and post-published P2 append need their own proof/receipt path;
- * never replace those with a new model generation. */
-int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const char *task_id,
+/* Only the existing retry route uses these proofs. Files are hashed before
+ * transaction locks, with the existing no-follow/regular-file storage policy. */
+typedef struct {
+    const char *key;
+    const char *role;
+    char sha[65];
+    uint64_t size;
+} dubbing_retry_proof;
+
+static const char *retry_string(const vr_json_document *doc,vr_json_value parent,const char *field) {
+    const char *value=NULL;size_t n=0U;
+    return vr_json_value_is_string(doc,vr_json_object_get_value(doc,parent,field),&value,&n) &&
+        strlen(value)==n ? value : NULL;
+}
+
+static bool retry_hash_active(void *context,vr_error *error) {
+    const atomic_bool *const *cancelled=context;
+    if (*cancelled && atomic_load(*cancelled)) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"retry admission canceled");return false;
+    }
+    return true;
+}
+
+static int dubbing_retry_hash(const char *root,const char *key,const atomic_bool *cancelled,
+                             char sha[65],uint64_t *size,vr_error *error) {
+    if (!retry_hash_active(&cancelled,error)) return 503;
+    uint64_t opened=0U;
+    int fd=vr_storage_open_file(root,key,&opened,error);
+    if (fd<0) {
+        if (error->code==VR_ERROR_INVALID_ARGUMENT) return 400;
+        /* Rust AssetRegistry::sha256 propagates missing/open/read as Io. */
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to hash retry artifact");return 500;
+    }
+    bool okay=vr_storage_fd_sha256_controlled(fd,sha,size,retry_hash_active,&cancelled,error);
+    (void)close(fd);
+    if (!okay) return cancelled && atomic_load(cancelled)?503:500;
+    return 200;
+}
+
+static int dubbing_retry_receipt(vr_db_pool *database,const char *workflow,char **response,vr_error *error) {
+    vr_db_result *row=NULL;int status=500;
+    if (!vr_db_query_params(database,
+        "SELECT CASE WHEN created_at IS NULL OR updated_at IS NULL OR NOT isfinite(created_at)"
+        " OR NOT isfinite(updated_at) OR extract(year FROM created_at AT TIME ZONE 'UTC')>262142"
+        " OR extract(year FROM updated_at AT TIME ZONE 'UTC')>262142 THEN 'invalid' ELSE 'ok' END"
+        " FROM vr2_workflows WHERE id=$1::uuid",1,(const char *const[]){workflow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"workflow %s",workflow);goto done;
+    }
+    const char *value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value || strcmp(value,"ok")) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"retry workflow timestamps cannot decode as Chrono UTC");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_query_params(database,
+        "SELECT jsonb_build_object('job_id',id,'status',state)::text FROM vr2_jobs"
+        " WHERE workflow_id=$1::uuid AND stage='dubbing' ORDER BY created_at DESC LIMIT 1",
+        1,(const char *const[]){workflow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"new V2 workflow has no stage job");goto done;
+    }
+    if (reply(row,0U,response,error)) status=200;
+done:
+    vr_db_result_free(row);return status;
+}
+
+/* The caller already proved persisted identity and bounded complete Value.
+ * The six proofs follow the exact original iteration order; no synthesis
+ * fallback is possible after discovering a render execution. */
+static int dubbing_retry_render(vr_db_pool *database,const char *root,const char *task,const char *job,
+                                const char *execution,const char *workflow,const char *spec,
+                                const atomic_bool *cancelled,char **response,vr_error *error) {
+    static const char *const fields[]={"input_key","audio_key","ass_key","srt_key","voice_key","dubbing_source_srt_key"};
+    static const char *const roles[]={"input","audio","ass","srt"};
+    static const char *const refs[]={"input","dubbing_audio","dubbing_ass","dubbing_aligned_srt","dubbing_audio","source_srt"};
+    static const char *const extra_sha[]={"voice_sha256","dubbing_source_srt_sha256"};
+    static const char *const updates[]={
+        "UPDATE vr2_workflows SET state='running',last_error=NULL,configuration=(configuration-'after_render_publish'-'after_render_input')"
+        "||jsonb_build_object('auto_publish',false,'auto_publish_platforms','[]'::jsonb),updated_at=now() WHERE id=$1::uuid",
+        "UPDATE vr2_jobs SET state='awaiting',last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=NULL,updated_at=now() WHERE id=$1::uuid",
+        "UPDATE render_executions SET state='queued',attempt=0,worker_id=NULL,fence_token=NULL,lease_until=NULL,progress=0,"
+        "metrics='{}',output_json='{}',error_message=NULL,log_tail=NULL,started_at=now(),finished_at=NULL,heartbeat_at=NULL,updated_at=now() WHERE id=$1::uuid",
+        "UPDATE tasks SET status='rendered'::task_status,error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid"
+    };
+    vr_json_document *doc=NULL;vr_db_transaction *tx=NULL;vr_db_result *row=NULL;
+    dubbing_retry_proof proof[6]={0};
+    char prefix[96];int status=500;bool publication=false,eligible=false;
+    const char *value,*state,*job_state;
+    if (!vr_json_parse(spec,strlen(spec),2U*1024U*1024U,&doc,error)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"retry spec cannot decode as JSON Value");goto done;
+    }
+    vr_json_value top=vr_json_root_value(doc);
+    vr_json_value request=vr_json_object_get_value(doc,top,"request");
+    vr_json_value artifacts=vr_json_object_get_value(doc,top,"artifacts");
+    int prefix_result=snprintf(prefix,sizeof(prefix),"v2/dubbing/%s/%s/",task,job);
+    if (prefix_result<0 || (size_t)prefix_result>=sizeof(prefix)) goto done;
+    for (size_t i=0U;i<6U;++i) {
+        const char *key=retry_string(doc,request,fields[i]),*sha=NULL;
+        int64_t size=0;
+        if (!key || (i>0U && i<5U && strncmp(key,prefix,(size_t)prefix_result))) goto invalid;
+        if (i<4U) {
+            vr_json_value artifact=NULL;
+            for (size_t a=0U;a<4U;++a) {
+                vr_json_value candidate=vr_json_array_get_value(doc,artifacts,a);
+                const char *rk=retry_string(doc,candidate,"role"),*sk=retry_string(doc,candidate,"storage_key");
+                if (rk && sk && !strcmp(rk,roles[i]) && !strcmp(sk,key)) {artifact=candidate;break;}
+            }
+            if (!artifact || !vr_json_value_i64(doc,vr_json_object_get_value(doc,artifact,"size_bytes"),&size) || size<=0) goto invalid;
+            sha=retry_string(doc,artifact,"sha256");
+        } else sha=retry_string(doc,request,extra_sha[i-4U]);
+        if (!sha) goto invalid;
+        proof[i].key=key;proof[i].role=refs[i];
+        int result=dubbing_retry_hash(root,key,cancelled,proof[i].sha,&proof[i].size,error);
+        if (result!=200) {status=result;goto done;}
+        if (strcmp(sha,proof[i].sha) || !proof[i].size ||
+            (i<4U && proof[i].size!=(uint64_t)size)) goto invalid;
+    }
+    if (!retry_hash_active(&cancelled,error)) {status=503;goto done;}
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,
+        "SELECT runtime_owner,status::text,error_code FROM tasks WHERE id=$1::uuid FOR UPDATE",
+        1,(const char *const[]){task},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) goto done;
+    value=vr_db_result_value(row,0U,0U,NULL);
+    bool owner_ok=value && !strcmp(value,"rust");
+    state=vr_db_result_value(row,0U,1U,NULL);value=vr_db_result_value(row,0U,2U,NULL);
+    eligible=state && !strcmp(state,"failed") && value && !strcmp(value,"V2_REMOTE_RENDER_FAILED");
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "SELECT id::text,state,current_stage FROM vr2_workflows WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1 FOR UPDATE",1,(const char *const[]){task},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) goto done;
+    value=vr_db_result_value(row,0U,0U,NULL);state=vr_db_result_value(row,0U,1U,NULL);
+    const char *stage=vr_db_result_value(row,0U,2U,NULL);
+    bool flow_ok=value && !strcmp(value,workflow) && stage && !strcmp(stage,"dubbing");
+    bool flow_running=state && !strcmp(state,"running"),flow_failed=state && !strcmp(state,"failed");
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "SELECT state,external_ticket FROM vr2_jobs WHERE id=$1::uuid AND workflow_id=$2::uuid"
+        " AND task_id=$3::uuid AND stage='dubbing' FOR UPDATE",3,
+        (const char *const[]){job,workflow,task},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) goto invalid;
+    job_state=vr_db_result_value(row,0U,0U,NULL);value=vr_db_result_value(row,0U,1U,NULL);
+    bool ticket_ok=value && !strcmp(value,execution);
+    bool job_awaiting=job_state && !strcmp(job_state,"awaiting"),job_failed=job_state && !strcmp(job_state,"failed");
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "SELECT state,COALESCE(lease_until>now(),false),uploaded_asset_id IS NOT NULL,render_spec=$5::jsonb"
+        " FROM render_executions WHERE id=$1::uuid AND job_id=$2::uuid AND task_id=$3::uuid AND workflow_id=$4::uuid"
+        " AND runtime_engine='rust-v2' AND mode='dub_burn_in' FOR UPDATE",5,
+        (const char *const[]){execution,job,task,workflow,spec},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) goto invalid;
+    state=vr_db_result_value(row,0U,0U,NULL);value=vr_db_result_value(row,0U,3U,NULL);
+    if (!state || !value || strcmp(value,"t") || !owner_ok || !flow_ok || !ticket_ok) goto invalid;
+    /* Active replay deliberately precedes failed-state/lease/publication/ref checks. */
+    if (flow_running && job_awaiting && (!strcmp(state,"queued") || !strcmp(state,"running") || !strcmp(state,"uploading"))) {
+        vr_db_result_free(row);row=NULL;goto commit;
+    }
+    const char *live=vr_db_result_value(row,0U,1U,NULL),*uploaded=vr_db_result_value(row,0U,2U,NULL);
+    if (!(eligible && flow_failed && job_failed && !strcmp(state,"failed") && live && uploaded &&
+          !strcmp(live,"f") && !strcmp(uploaded,"f"))) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"P2 retry requires failed render without committed output or live lease");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,tx,
+        "SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid AND (state::text IN ('submitting','submitted','published','unknown')"
+        " OR external_id IS NOT NULL OR external_url IS NOT NULL)) OR EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1::uuid"
+        " AND stage='publish' AND (state IN ('pending','running','awaiting','unknown') OR (state='succeeded' AND COALESCE(result->>'skipped','')='')))",
+        1,(const char *const[]){task},&publication,error)) goto done;
+    if (publication) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"publication evidence blocks P2 retry");goto done;
+    }
+    if (!vr_db_transaction_query(tx,
+        "SELECT (SELECT storage_key FROM assets WHERE task_id=$1::uuid AND kind::text='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1),"
+        " (SELECT storage_key FROM assets WHERE task_id=$1::uuid AND kind::text='subtitle_srt' ORDER BY created_at DESC,id DESC LIMIT 1)",
+        1,(const char *const[]){task},&row,error)) goto done;
+    value=vr_db_result_value(row,0U,0U,NULL);const char *srt=vr_db_result_value(row,0U,1U,NULL);
+    if (!value || strcmp(value,proof[0].key) || !srt || strcmp(srt,proof[5].key)) goto invalid;
+    vr_db_result_free(row);row=NULL;
+    for (size_t i=0U;i<6U;++i) {
+        char size[32];(void)snprintf(size,sizeof(size),"%" PRIu64,proof[i].size);
+        if (!retry_hash_active(&cancelled,error)) {status=503;goto done;}
+        if (!vr_db_transaction_query(tx,
+            "SELECT o.storage_key FROM storage_objects o WHERE o.storage_key=$1 AND o.state='live'"
+            " AND o.checksum_sha256=$2 AND o.size_bytes=$3::bigint AND EXISTS(SELECT 1 FROM storage_object_refs r"
+            " WHERE r.storage_key=o.storage_key AND r.owner_type='workflow' AND r.owner_id=$4::uuid AND r.role=$5) FOR UPDATE OF o",
+            5,(const char *const[]){proof[i].key,proof[i].sha,size,workflow,proof[i].role},&row,error)) goto done;
+        if (!vr_db_result_rows(row)) goto invalid;
+        vr_db_result_free(row);row=NULL;
+        if (!vr_db_transaction_query(tx,"UPDATE storage_objects SET retain_until=GREATEST(retain_until,now()+interval '2 days') WHERE storage_key=$1",
+            1,(const char *const[]){proof[i].key},&row,error)) goto done;
+        vr_db_result_free(row);row=NULL;
+    }
+    const char *const ids[]={workflow,job,execution,task};
+    for (size_t i=0U;i<4U;++i) {
+        if (!vr_db_transaction_query(tx,updates[i],1,&ids[i],&row,error)) goto done;
+        vr_db_result_free(row);row=NULL;
+    }
+    if (!vr_db_transaction_query(tx,
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES(gen_random_uuid(),$1::uuid,$2::uuid,"
+        "'render.p2_requeued',jsonb_build_object('execution_id',$3::uuid,'reuse_audio',true))",
+        3,(const char *const[]){workflow,job,execution},&row,error)) goto done;
+    vr_db_result_free(row);row=NULL;
+commit:
+    if (!retry_hash_active(&cancelled,error)) {status=503;goto done;}
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;status=dubbing_retry_receipt(database,workflow,response,error);goto done;
+invalid:
+    status=409;vr_error_set(error,VR_ERROR_CONFLICT,"P2 retry requires intact original audio handoff evidence");
+done:
+    vr_db_result_free(row);if (tx) vr_db_transaction_rollback(tx);
+    vr_json_document_free(doc);return status;
+}
+
+/* Exactly one confirmed native single-part P1, with typed receipt proof.
+ * No append intent or external operation is created in this handler. */
+static int dubbing_retry_published(vr_db_transaction *tx,const char *task,char publication[37],vr_error *error) {
+    vr_db_result *row=NULL;vr_json_document *doc=NULL;int status=500;bool blocked=false;
+    if (!vr_db_transaction_query(tx,
+        "SELECT j.id::text,CASE WHEN octet_length(j.result::text)<=2097152 THEN j.result::text END"
+        " FROM vr2_jobs j JOIN publish_jobs p ON p.id=j.id AND p.task_id=j.task_id"
+        " WHERE j.task_id=$1::uuid AND j.stage='publish' AND j.state='succeeded' AND p.platform::text='bilibili'"
+        " AND p.state::text='published' AND j.result->>'native_bilibili'='true' AND j.result->>'confirmed'='true'"
+        " AND j.result->>'parts'='1' AND p.bvid=j.result->>'bvid' AND p.aid::text=j.result->>'aid' LIMIT 2",
+        1,(const char *const[]){task},&row,error)) goto done;
+    if (vr_db_result_rows(row)!=1U) goto invalid;
+    const char *id=vr_db_result_value(row,0U,0U,NULL);size_t n=0U;
+    const char *raw=vr_db_result_value(row,0U,1U,&n);
+    if (!id || strlen(id)!=36U || !raw || n>2U*1024U*1024U ||
+        !dubbing_provider_depth_ok(raw,n) || !vr_json_parse(raw,n,2U*1024U*1024U,&doc,error)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"retry publication receipt cannot decode as JSON Value");goto done;
+    }
+    vr_json_value result=vr_json_root_value(doc);
+    bool native=false,confirmed=false;int64_t aid=0,parts=0;
+    const char *bvid=retry_string(doc,result,"bvid");
+    if (!vr_json_value_is_bool(doc,vr_json_object_get_value(doc,result,"native_bilibili"),&native) || !native ||
+        !vr_json_value_is_bool(doc,vr_json_object_get_value(doc,result,"confirmed"),&confirmed) || !confirmed ||
+        !vr_json_value_i64(doc,vr_json_object_get_value(doc,result,"parts"),&parts) || parts!=1 ||
+        !vr_json_value_i64(doc,vr_json_object_get_value(doc,result,"aid"),&aid) || aid<=0 ||
+        !bvid || strncmp(bvid,"BV",2U) || strlen(bvid)>32U) goto invalid;
+    memcpy(publication,id,37U);
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(NULL,tx,
+        "SELECT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE task_id=$1::uuid AND state<>'failed')"
+        " OR EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=$1::uuid AND state::text IN ('draft','submitting','unknown'))"
+        " OR EXISTS(SELECT 1 FROM vr2_jobs WHERE task_id=$1::uuid AND stage='publish' AND state IN ('pending','running','awaiting','unknown'))"
+        " OR EXISTS(SELECT 1 FROM vr2_social_publish_intents WHERE task_id=$1::uuid AND state NOT IN ('submitted','published','failed'))"
+        " OR EXISTS(SELECT 1 FROM vr2_workflows WHERE task_id=$1::uuid AND state IN ('running','paused','unknown'))",
+        1,(const char *const[]){task},&blocked,error)) goto done;
+    if (blocked) {
+        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"another active or uncertain publication/workflow owns this task");goto done;
+    }
+    status=200;goto done;
+invalid:
+    status=409;vr_error_set(error,VR_ERROR_CONFLICT,"post-publication dubbing requires one confirmed native Bilibili P1");
+done:
+    vr_json_document_free(doc);vr_db_result_free(row);return status;
+}
+
+/* Bodyless native retry: render reuse first, otherwise scheduler admission. */
+int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const char *root,const char *task_id,
                                const char *job_id,const atomic_bool *cancelled,char **response,vr_error *error) {
     static const char render_retry[]=
         "SELECT EXISTS(SELECT 1 FROM render_executions WHERE runtime_engine='rust-v2' AND mode='dub_burn_in'"
         " AND job_id=$1::uuid AND task_id=$2::uuid)";
     /* Original retry_render_only decodes the complete render_spec Value
      * then tests identity, model UUID and four-artifact shape before any
-     * storage access. Project only bounded structural evidence. No positive
-     * render retry or even file proof is admitted by this preflight. */
+     * storage access. Read the exact bounded spec and detached identities. */
     static const char render_retry_initial[]=
         "SELECT CASE WHEN render_spec IS NULL THEN 'invalid'"
         " WHEN octet_length(render_spec::text)>2097152 THEN 'bounded'"
@@ -1846,7 +2103,8 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
         " THEN jsonb_array_length(render_spec->'artifacts')=4 ELSE false END,false)::text,"
         " CASE WHEN jsonb_typeof(render_spec#>'{request,dubbing_model_job_id}')='string'"
         " AND octet_length(render_spec#>>'{request,dubbing_model_job_id}') IN (32,36,38,45)"
-        " THEN render_spec#>>'{request,dubbing_model_job_id}' END"
+        " THEN render_spec#>>'{request,dubbing_model_job_id}' END,"
+        " id::text,workflow_id::text,CASE WHEN octet_length(render_spec::text)<=2097152 THEN render_spec::text END"
         " FROM render_executions WHERE runtime_engine='rust-v2' AND mode='dub_burn_in'"
         " AND job_id=$1::uuid AND task_id=$2::uuid";
     static const char insert_sql[]=
@@ -1855,15 +2113,19 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
         " COALESCE((SELECT configuration FROM prev),'{}'::jsonb) config),"
         " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
         " SELECT gen_random_uuid(),$1::uuid,generation,'running','dubbing',CASE WHEN jsonb_typeof(config)='object' THEN"
+        " CASE WHEN $3::uuid IS NOT NULL THEN jsonb_build_object('manual_dub_operation_key',NULL,'auto_dub_p2',true,"
+        " 'dubbing',jsonb_build_object('enabled',true),'auto_publish',false,'auto_publish_platforms','[]'::jsonb,"
+        " 'post_publish_p2',$3::uuid,'post_publish_auto_append',COALESCE(config->'post_publish_auto_append'='true'::jsonb,false))"
+        " ||CASE WHEN $4::boolean THEN '{\"parallel_echo\":true}'::jsonb ELSE '{}'::jsonb END ELSE"
         " (config-ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
         " 'p1_first','parallel_echo','parallel_youdub','post_publish_p2','post_publish_auto_append']::text[])"
         " ||jsonb_build_object('manual_dub_operation_key',NULL,'auto_dub_p2',true,'dubbing',"
-        " jsonb_build_object('enabled',true,'provider',$2::text),'auto_publish',false,'auto_publish_platforms','[]'::jsonb)"
+        " jsonb_build_object('enabled',true,'provider',$2::text),'auto_publish',false,'auto_publish_platforms','[]'::jsonb) END"
         " ELSE config END FROM base RETURNING id,generation),"
         " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
         " SELECT gen_random_uuid(),id,$1::uuid,'dubbing',generation,'vr2:'||id::text||':dubbing:'||generation::text,'{}'::jsonb,5,'rust-v2'"
         " FROM workflow ON CONFLICT(operation_key) DO NOTHING RETURNING id),"
-        " task AS (UPDATE tasks SET status='rendered',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
+        " task AS (UPDATE tasks SET status=(CASE WHEN $3::uuid IS NOT NULL THEN 'published' ELSE 'rendered' END)::task_status,error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
         " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',jsonb_build_object('generation',generation,'stage','dubbing')"
         " FROM workflow) SELECT id::text FROM workflow";
@@ -1871,12 +2133,13 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
     vr_db_result *row=NULL;
     vr_db_transaction *tx=NULL;
     bool yes=false,create=true;
-    char workflow[37],provider[9],fallback[9]={0};
+    char workflow[37],publication[37]={0},provider[9],fallback[9]={0};
+    bool post_publish=false;
     bool has_fallback=false;
     const char *value,*state,*quality;
     size_t fallback_length=0U;
     int status=500;
-    if (!database || !runtime || !task_id || !job_id || !response || !error) return 500;
+    if (!database || !runtime || !root || !task_id || !job_id || !response || !error) return 500;
     *response=NULL;vr_error_clear(error);
     if (cancelled && atomic_load(cancelled)) return 503;
     if (!vr_db_query_params(database,"SELECT id,"
@@ -1890,19 +2153,16 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
     if (!vr_db_result_rows(row)) {
         status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
     }
-    /* V1Task eagerly decodes its timestamps before retry_render_only.
-     * Qualify only this new render-only preflight path; leave the existing
-     * non-render retry branch unchanged in this change. */
+    /* Rust read_task eagerly decodes timestamp fields before either branch. */
     const char *task_time=vr_db_result_value(row,0U,1U,NULL);
-    bool render_task_time_ok=task_time && !strcmp(task_time,"ok");
+    if (!task_time || strcmp(task_time,"ok")) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"retry task timestamps cannot decode as Chrono UTC");goto done;
+    }
     vr_db_result_free(row);row=NULL;
     if (!vr_db_query_params(database,render_retry_initial,2,
         (const char *const[]){job_id,task_id},&row,error)) goto done;
     if (vr_db_result_rows(row)>1U) goto done;
     if (vr_db_result_rows(row)==1U) {
-        if (!render_task_time_ok) {
-            vr_error_set(error,VR_ERROR_INTERNAL,"render-only retry task timestamps cannot decode as Chrono UTC");goto done;
-        }
         const char *guard=vr_db_result_value(row,0U,0U,NULL);
         if (!guard || strcmp(guard,"ok")) {
             if (guard && !strcmp(guard,"bounded")) goto render_only;
@@ -1915,7 +2175,17 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
         if (!identity || strcmp(identity,"true") || !vr_agent_uuid_parse(model,model_length,model_uuid)) {
             status=409;vr_error_set(error,VR_ERROR_CONFLICT,"P2 retry requires intact original audio handoff evidence");goto done;
         }
-        goto render_only;
+        const char *execution_id=vr_db_result_value(row,0U,3U,NULL),*flow=vr_db_result_value(row,0U,4U,NULL);
+        size_t spec_length=0U;const char *spec_value=vr_db_result_value(row,0U,5U,&spec_length);
+        char execution[37],flow_id[37],*spec=NULL;
+        if (!execution_id || strlen(execution_id)!=36U || !flow || strlen(flow)!=36U || !spec_value ||
+            spec_length>2U*1024U*1024U || !(spec=malloc(spec_length+1U))) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"unable to detach retry spec");goto done;
+        }
+        memcpy(execution,execution_id,37U);memcpy(flow_id,flow,37U);memcpy(spec,spec_value,spec_length+1U);
+        vr_db_result_free(row);row=NULL;
+        status=dubbing_retry_render(database,root,task_id,job_id,execution,flow_id,spec,cancelled,response,error);
+        free(spec);goto done;
     }
     vr_db_result_free(row);row=NULL;
     if (!vr_db_query_params(database,
@@ -1959,9 +2229,7 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
     }
     state=vr_db_result_value(row,0U,0U,NULL);
     if (!state) goto done;
-    if (!strcmp(state,"PUBLISHED")) {
-        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"post-publication retry requires original confirmed P1 reconciliation");goto done;
-    }
+    post_publish=!strcmp(state,"PUBLISHED");
     if (!strcmp(state,"CANCELED") || !strcmp(state,"PUBLISHING")) {
         status=409;vr_error_set(error,VR_ERROR_CONFLICT,"task status %s forbids stage restart",state);goto done;
     }
@@ -1970,8 +2238,13 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
      * native render-only intent blocks a new synthesis generation. */
     if (!handoff_bool(database,tx,render_retry,2,(const char *const[]){job_id,task_id},&yes,error)) goto done;
     if (yes) goto render_only;
-    if (!handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
-    if (yes) {
+    if (post_publish) {
+        status=dubbing_retry_published(tx,task_id,publication,error);
+        if (status!=200) goto done;
+        status=500;
+    }
+    if (!post_publish && !handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (!post_publish && yes) {
         status=409;vr_error_set(error,VR_ERROR_CONFLICT,"a queued, successful or uncertain publication blocks restart; verify external outcome first");goto done;
     }
     if (!vr_db_transaction_query(tx,
@@ -2013,7 +2286,9 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
         if (!yes) {
             status=409;vr_error_set(error,VR_ERROR_CONFLICT,"requested stage needs a translated SRT");goto done;
         }
-        if (!vr_db_transaction_query(tx,insert_sql,2,(const char *const[]){task_id,provider},&row,error)) goto done;
+        const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+        if (!vr_db_transaction_query(tx,insert_sql,4,(const char *const[]){task_id,provider,
+            post_publish?publication:NULL,backend && !strcmp(backend,"index-echo")?"true":"false"},&row,error)) goto done;
         value=vr_db_result_value(row,0U,0U,NULL);
         if (!value || strlen(value)!=36U) goto done;
         memcpy(workflow,value,37U);vr_db_result_free(row);row=NULL;
@@ -2021,14 +2296,7 @@ int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const ch
     if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
     if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
     tx=NULL;
-    if (!vr_db_query_params(database,
-        "SELECT jsonb_build_object('job_id',id,'status',state)::text FROM vr2_jobs"
-        " WHERE workflow_id=$1::uuid AND stage='dubbing' ORDER BY created_at DESC LIMIT 1",
-        1,(const char *const[]){workflow},&row,error)) goto done;
-    if (!vr_db_result_rows(row)) {
-        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"new V2 workflow has no stage job");goto done;
-    }
-    if (reply(row,0U,response,error)) status=200;
+    status=dubbing_retry_receipt(database,workflow,response,error);
     goto done;
 render_only:
     status=409;vr_error_set(error,VR_ERROR_CONFLICT,"P2 render-only retry requires original audio handoff verification");

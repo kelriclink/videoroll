@@ -380,7 +380,7 @@ static void *workdir_job_run(void *argument) {
         if (!runtime) runtime="/DATA/youdub-runtime";
         vr_error error;
         int status=job->kind==VR_FS_DUB_RETRY?
-            vr_dubbing_retry_admission(context->database,runtime,job->task_id,job->job_id,
+            vr_dubbing_retry_admission(context->database,runtime,context->config->storage_root,job->task_id,job->job_id,
                                         &job->cancelled,&job->body,&error):
             vr_manual_dubbing_admission(context->database,context->config,job->task_id,
                 job->request_body,job->request_length,&job->cancelled,&job->body,&error);

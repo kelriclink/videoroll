@@ -37,8 +37,8 @@ int vr_auto_publish_admission(vr_db_pool *database,const char *task_id,const cha
 int vr_auto_dubbing_admission(vr_db_pool *database,const char *task_id,bool runtime_configured,
                               char **response,vr_error *error);
 
-/* Prepublication native audio retry only; render-only/postpublished guarded. */
-int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const char *task_id,
+/* Native dubbing retry admission, including verified render reuse and P1 receipt. */
+int vr_dubbing_retry_admission(vr_db_pool *database,const char *runtime,const char *root,const char *task_id,
                                const char *job_id,const atomic_bool *cancelled,char **response,vr_error *error);
 
 /* Manual native prepublication admission only. */
