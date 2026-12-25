@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_diagnostic_execution.h"
 #include "videoroll/embedding_snapshot_execution.h"
+#include "videoroll/local_embedding_execution.h"
 #include <stdio.h>
 #include "videoroll/subtitle_diagnostic_transport.h"
 #include "videoroll/model_usage.h"
@@ -307,10 +308,10 @@ static vr_embed_exec_outcome embedding_remote(const embedding_settings *s,const 
     }
     if(!strcmp(s->provider,"local")){
         if(strcasecmp(s->device,"openvino")&&strcasecmp(s->device,"openvino:cpu")&&
-           strcasecmp(s->device,"openvino:gpu")&&strcasecmp(s->device,"openvino:gpu.0")&&strcasecmp(s->device,"openvino:gpu.1"))
-            fail(e,VR_ERROR_INVALID_ARGUMENT,"local embedding requires an OpenVINO device");
-        else fail(e,VR_ERROR_UNAVAILABLE,"local embedding adapter is not qualified");
-        return VR_EMBED_EXEC_HELD;
+           strcasecmp(s->device,"openvino:gpu")&&strcasecmp(s->device,"openvino:gpu.0")&&strcasecmp(s->device,"openvino:gpu.1")){
+            fail(e,VR_ERROR_INVALID_ARGUMENT,"local embedding requires an OpenVINO device");return VR_EMBED_EXEC_HELD;
+        }
+        return vr_local_embedding_execute(s->model_dir,s->model,s->device,s->timeout,s->dimensions,text,length,cancel,vector,e);
     }
     if(strcmp(s->provider,"openai")){fail(e,VR_ERROR_INVALID_ARGUMENT,"unknown embedding provider");return VR_EMBED_EXEC_FAILED;}
     if(!s->key||!s->key_n){fail(e,VR_ERROR_UNAVAILABLE,"OpenAI embedding API key is not set");return VR_EMBED_EXEC_FAILED;}

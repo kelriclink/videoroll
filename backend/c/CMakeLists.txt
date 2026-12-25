@@ -152,6 +152,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/translation_prompt.c
         src/services/translate_test.c
         src/services/subtitle_diagnostic_execution.c
+        src/services/local_embedding_execution.c
         src/services/translation_fit.c
         src/services/publish_review.c
         src/services/publish_review_model_core.c
