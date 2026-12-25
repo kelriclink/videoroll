@@ -58,6 +58,13 @@ bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *plan,
     const vr_snapshot_request_result *tuple=vr_whisper_snapshot_tuple(plan);
     const char *manifest_url=vr_whisper_snapshot_manifest_url(plan);
     if(!tuple||!tuple->ready||!manifest_url)return false;
+    if(vr_snapshot_plan_is_embedding(plan)){
+#if !defined(VR_WITH_UNQUALIFIED_EMBEDDING_SNAPSHOT) || VR_WITH_UNQUALIFIED_EMBEDDING_SNAPSHOT != 1
+        return false;
+#else
+        if(!vr_snapshot_plan_embedding_root(plan))return false;
+#endif
+    }
     void *ctx=ops->context,*tx=NULL;
     bool uncertain=false,prior=false,stage=false,backup=false,blob=false,file=false;
     char *raw=NULL,*url=NULL,*ledger=NULL;size_t len=0;

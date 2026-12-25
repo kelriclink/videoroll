@@ -59,18 +59,24 @@ static bool text(yyjson_val *v,vr_snapshot_text *out,bool optional){
     if(!yyjson_is_str(v)||yyjson_get_len(v)>FIELD_CAP)return false;
     *out=(vr_snapshot_text){yyjson_get_str(v),yyjson_get_len(v)};return true;
 }
-bool vr_embedding_download_begin(const vr_embedding_download_gate *gate,const vr_embedding_download_config *cfg,
-    const char *raw,size_t len,const atomic_bool *cancel,vr_embedding_download_plan **out,vr_embedding_download_error *e){
+struct vr_embedding_download_request {
+    yyjson_doc *doc;
+    vr_snapshot_text model,name,dir,revision;
+    bool force;
+};
+void vr_embedding_download_request_free(vr_embedding_download_request *req){
+    if(req){yyjson_doc_free(req->doc);free(req);}
+}
+bool vr_embedding_download_parse_request(const char *raw,size_t len,const atomic_bool *cancel,
+    vr_embedding_download_request **out,vr_embedding_download_error *e){
     if(!out||*out)return internal(NULL,e);
-    if(!enabled(gate))return error(e,501U,"C embedding download is not migrated yet");
     if(!active(cancel))return hold(NULL,e);
     if(!raw||len>BODY_CAP||!depth(raw,len))return hold(NULL,e);
     yyjson_doc *doc=yyjson_read(raw,len,YYJSON_READ_NUMBER_AS_RAW);
     if(!doc)return error(e,400U,"invalid embedding download JSON");
     yyjson_val *root=yyjson_doc_get_root(doc),*v[5]={0};
     static const char *const keys[]={"model","name","model_dir","revision","force"};
-    bool result=false;
-    vr_embedding_download_plan *p=NULL;
+    vr_embedding_download_request *p=NULL;bool result=false;
     if(yyjson_is_obj(root)){
         size_t i,n;yyjson_val *k,*value;
         yyjson_obj_foreach(root,i,n,k,value){
@@ -87,26 +93,58 @@ bool vr_embedding_download_begin(const vr_embedding_download_gate *gate,const vr
     vr_snapshot_text model,name,dir,rev;
     if(!text(v[0],&model,false)||!text(v[1],&name,true)||!text(v[2],&dir,true)||
        !text(v[3],&rev,true)||(v[4]&&!yyjson_is_bool(v[4]))){(void)hold(NULL,e);goto done;}
+    p=calloc(1,sizeof(*p));if(!p){(void)internal(NULL,e);goto done;}
+    p->doc=doc;doc=NULL;p->model=model;p->name=name;p->dir=dir;p->revision=rev;
+    p->force=v[4]&&yyjson_get_bool(v[4]);*out=p;result=true;
+    if(e)*e=(vr_embedding_download_error){0};
+done:yyjson_doc_free(doc);return result;
+}
+bool vr_embedding_download_materialize_request(const vr_embedding_download_request *req,
+    const vr_embedding_download_config *cfg,const atomic_bool *cancel,vr_snapshot_request_result *tuple,
+    char **selected_root,vr_embedding_download_error *e){
+    if(!req||!tuple||!selected_root||*selected_root)return internal(NULL,e);
+    *tuple=(vr_snapshot_request_result){0};
+    if(!active(cancel))return hold(NULL,e);
     /* Genuine embedding wrapper first loads effective translate settings
      * and selects root, even if snapshot writes are disabled. No DB reads. */
-    if(!cfg||!cfg->config_ok){(void)internal(NULL,e);goto done;}
-    if(cfg->effective_root.len>FIELD_CAP||(!cfg->effective_root.data&&cfg->effective_root.len)){(void)hold(NULL,e);goto done;}
-    p=calloc(1,sizeof(*p));if(!p){(void)internal(NULL,e);goto done;}
-    int selection=vr_subtitle_embedding_root_select(cfg->effective_root.data,cfg->effective_root.len,dir.data,dir.len,&p->root);
-    if(selection!=200){(void)internal(NULL,e);goto done;}
+    if(!cfg||!cfg->config_ok)return internal(NULL,e);
+    if(cfg->effective_root.len>FIELD_CAP||(!cfg->effective_root.data&&cfg->effective_root.len))return hold(NULL,e);
+    char *path=NULL;
+    int selection=vr_subtitle_embedding_root_select(cfg->effective_root.data,cfg->effective_root.len,req->dir.data,req->dir.len,&path);
+    if(selection!=200){free(path);return internal(NULL,e);}
     const char *flag=cfg->writes_enabled?"true":"false";
-    vr_snapshot_request_input req={.typed=true,.embedding_wrapper=true,.prior_wrapper_qualified=true,
-        .gate={flag,strlen(flag)},.model=model,.name=name,.revision=rev,.force=v[4]&&yyjson_get_bool(v[4])};
-    p->tuple=vr_snapshot_request_tuple(&req);
-    if(!p->tuple.ready){
-        if(p->tuple.status)(void)error(e,p->tuple.status,p->tuple.detail);
-        else (void)hold(NULL,e);
-        goto done;
+    vr_snapshot_request_input in={.typed=true,.embedding_wrapper=true,.prior_wrapper_qualified=true,
+        .gate={flag,strlen(flag)},.model=req->model,.name=req->name,.revision=req->revision,.force=req->force};
+    vr_snapshot_request_result materialized=vr_snapshot_request_tuple(&in);
+    if(!materialized.ready){
+        free(path);
+        if(materialized.status)return error(e,materialized.status,materialized.detail);
+        return hold(NULL,e);
     }
-    if(!active(cancel)){(void)hold(NULL,e);goto done;}
-    p->phase=DL_DESTINATION;*out=p;p=NULL;result=true;
+    if(!active(cancel)){free(path);return hold(NULL,e);}
+    *tuple=materialized;*selected_root=path;
     if(e)*e=(vr_embedding_download_error){0};
-done:yyjson_doc_free(doc);vr_embedding_download_free(p);return result;
+    return true;
+}
+bool vr_embedding_download_materialize(const vr_embedding_download_config *cfg,
+    const char *raw,size_t len,const atomic_bool *cancel,vr_snapshot_request_result *tuple,
+    char **selected_root,vr_embedding_download_error *e){
+    if(!tuple||!selected_root||*selected_root)return internal(NULL,e);
+    *tuple=(vr_snapshot_request_result){0};
+    vr_embedding_download_request *req=NULL;
+    if(!vr_embedding_download_parse_request(raw,len,cancel,&req,e))return false;
+    bool ok=vr_embedding_download_materialize_request(req,cfg,cancel,tuple,selected_root,e);
+    vr_embedding_download_request_free(req);return ok;
+}
+bool vr_embedding_download_begin(const vr_embedding_download_gate *gate,const vr_embedding_download_config *cfg,
+    const char *raw,size_t len,const atomic_bool *cancel,vr_embedding_download_plan **out,vr_embedding_download_error *e){
+    if(!out||*out)return internal(NULL,e);
+    if(!enabled(gate))return error(e,501U,"C embedding download is not migrated yet");
+    vr_snapshot_request_result tuple={0};char *root=NULL;
+    if(!vr_embedding_download_materialize(cfg,raw,len,cancel,&tuple,&root,e))return false;
+    vr_embedding_download_plan *p=calloc(1,sizeof(*p));
+    if(!p){free(root);return internal(NULL,e);}
+    p->tuple=tuple;p->root=root;p->phase=DL_DESTINATION;*out=p;return true;
 }
 bool vr_embedding_download_view_plan(const vr_embedding_download_plan *p,vr_embedding_download_view *view){
     if(!view)return false;

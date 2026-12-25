@@ -15,6 +15,23 @@ typedef struct {
     vr_snapshot_text effective_root; /* already qualified effective config text */
 } vr_embedding_download_config;
 typedef struct {unsigned status;char detail[192];} vr_embedding_download_error;
+/* Split typed extraction before loading config, then materialize. No
+ * DB/FS, config reads, settings writes or authority; opaque parsed fields
+ * retain exact lengths and null/missing semantics. */
+typedef struct vr_embedding_download_request vr_embedding_download_request;
+bool vr_embedding_download_parse_request(const char *,size_t,const atomic_bool *,
+    vr_embedding_download_request **,vr_embedding_download_error *);
+void vr_embedding_download_request_free(vr_embedding_download_request *);
+bool vr_embedding_download_materialize_request(const vr_embedding_download_request *,
+    const vr_embedding_download_config *,const atomic_bool *,vr_snapshot_request_result *,
+    char **root,vr_embedding_download_error *);
+/* Shared pure typed extraction + effective-root selection. No route,
+ * authority or configuration access. The caller owns root when returned;
+ * NULL selected root is the existing NUL path hold, not authorization.
+ * Preserve original extraction/config/gate order; never HTTP success. */
+bool vr_embedding_download_materialize(const vr_embedding_download_config *,
+    const char *,size_t,const atomic_bool *,vr_snapshot_request_result *tuple,char **root,
+    vr_embedding_download_error *);
 /* Returns true for a typed internal plan, NEVER an HTTP success. */
 bool vr_embedding_download_begin(const vr_embedding_download_gate *,const vr_embedding_download_config *,
     const char *,size_t,const atomic_bool *,vr_embedding_download_plan **,vr_embedding_download_error *);

@@ -12,7 +12,12 @@ typedef struct {
     /* Lock must cover the complete qualified model root/name across all
      * writers (download/upload/delete) and retain directory inode authority.
      * DONE requires tx; NO_EFFECT requires NULL; all else uncertain.
-     * The adapter must recheck the real raw/auth/write/operator evidence. */
+     * The adapter must recheck the real raw/auth/write/operator evidence;
+     * for embedding, use vr_snapshot_plan_is_embedding and exact
+     * vr_snapshot_plan_embedding_root, revalidate settings generation and
+     * root descriptor identity. Never use Whisper root for an embedding plan.
+     * All plan/URL/path/buffer arguments are borrowed only for a callback;
+     * retained transactions must own copies of any required evidence. */
     vr_snapshot_op (*lock)(void *,const vr_whisper_snapshot_plan *,int64_t,const atomic_bool *,void **tx);
     vr_snapshot_op (*probe)(void *,void *,bool *prior_exists);
     /* exact bound manifest URL and credentials, <=2MiB malloc body; no

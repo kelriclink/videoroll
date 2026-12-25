@@ -6,10 +6,11 @@
 #include "yyjson.h"
 #include <unicode/utf8.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #define URL_CAP 16384U
-struct vr_whisper_snapshot_plan {vr_snapshot_request_result tuple;char *manifest;};
+struct vr_whisper_snapshot_plan {vr_snapshot_request_result tuple;char *manifest,*embedding_root;bool embedding;};
 static bool ordinary(unsigned char c){
     return(c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||
         c=='-'||c=='_'||c=='.'||c=='~';
@@ -108,6 +109,43 @@ done:vr_whisper_snapshot_free(p);yyjson_doc_free(d);
     if(!ok&&!*detail)*detail=strdup("{\"detail\":\"Whisper snapshot control held\"}");
     return ok;
 }
+static bool ordinary_root(const char *p){
+    if(!p||p[0]!='/'||!p[1])return false;
+    size_t len=strnlen(p,8193U);if(len>8192U||p[len-1U]=='/')return false;
+    size_t at=1U;
+    for(size_t i=1U;i<=len;++i){
+        if(i<len&&p[i]!='/')continue;
+        if(!segment_safe(p+at,i-at))return false;
+        at=i+1U;
+    }
+    return true;
+}
+static bool embedding_error(vr_embedding_download_error *e,unsigned status,const char *detail){
+    if(e){*e=(vr_embedding_download_error){.status=status};
+        (void)snprintf(e->detail,sizeof(e->detail),"%s",detail);}
+    return false;
+}
+bool vr_embedding_snapshot_prepare(const vr_embedding_download_request *req,
+    const vr_embedding_download_config *cfg,const char *approved_root,const atomic_bool *cancel,
+    vr_whisper_snapshot_plan **out,vr_embedding_download_error *e){
+    if(!out||*out)return embedding_error(e,500U,"internal server error");
+    vr_snapshot_request_result tuple={0};char *selected=NULL;
+    if(!vr_embedding_download_materialize_request(req,cfg,cancel,&tuple,&selected,e))return false;
+    /* Do not turn legacy arbitrary path selection into write authority.
+     * Hold alternate paths, even valid aliases, until operator root proof. */
+    if(!ordinary_root(selected)||!ordinary_root(approved_root)||strcmp(selected,approved_root)){
+        free(selected);return embedding_error(e,503U,"embedding download root outside qualified scope");
+    }
+    if(cancel&&atomic_load(cancel)){free(selected);return embedding_error(e,503U,"embedding download canceled");}
+    vr_whisper_snapshot_plan *p=calloc(1,sizeof(*p));
+    if(!p){free(selected);return embedding_error(e,500U,"internal server error");}
+    p->tuple=tuple;p->embedding=true;p->embedding_root=selected;
+    p->manifest=url(&tuple,NULL,0);
+    if(!p->manifest){vr_whisper_snapshot_free(p);return embedding_error(e,503U,"embedding model URL outside qualified scope");}
+    *out=p;if(e)*e=(vr_embedding_download_error){0};return true;
+}
+bool vr_snapshot_plan_is_embedding(const vr_whisper_snapshot_plan *p){return p&&p->embedding;}
+const char *vr_snapshot_plan_embedding_root(const vr_whisper_snapshot_plan *p){return p?p->embedding_root:NULL;}
 const vr_snapshot_request_result *vr_whisper_snapshot_tuple(const vr_whisper_snapshot_plan *p){return p?&p->tuple:NULL;}
 const char *vr_whisper_snapshot_manifest_url(const vr_whisper_snapshot_plan *p){return p?p->manifest:NULL;}
 bool vr_whisper_snapshot_blob_url(const vr_whisper_snapshot_plan *p,const char *name,size_t n,char **out){
@@ -115,4 +153,4 @@ bool vr_whisper_snapshot_blob_url(const vr_whisper_snapshot_plan *p,const char *
     *out=NULL;if(!p||!name||!n)return false;
     *out=url(&p->tuple,name,n);return *out!=NULL;
 }
-void vr_whisper_snapshot_free(vr_whisper_snapshot_plan *p){if(p){free(p->manifest);free(p);}}
+void vr_whisper_snapshot_free(vr_whisper_snapshot_plan *p){if(p){free(p->manifest);free(p->embedding_root);free(p);}}
