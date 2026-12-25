@@ -3227,6 +3227,77 @@ invalid:
     return false;
 }
 
+/* Original Axum typed Json/Optional<Json> extraction before any service work.
+ * Exact existing canonical method/path only, no raw alias qualification. */
+typedef enum { YT_POST_TEXT,YT_POST_BOOL,YT_POST_I32,YT_POST_DATE } yt_post_type;
+typedef struct {const char *key;yt_post_type type;bool required,nullable;} yt_post_field;
+unsigned int vr_youtube_post_preflight(const char *handler,const char *path,
+    const char *body,size_t length,bool json_mime,bool mime_present) {
+    static const yt_post_field create[]={
+        {"source_type",YT_POST_TEXT,false,true},{"source_id",YT_POST_TEXT,false,true},
+        {"source_url",YT_POST_TEXT,false,true},{"license",YT_POST_TEXT,false,false},
+        {"proof_url",YT_POST_TEXT,false,true},{"enabled",YT_POST_BOOL,false,false},
+        {"scan_interval_minutes",YT_POST_I32,false,false},{"scan_limit",YT_POST_I32,false,false},
+        {"auto_process",YT_POST_BOOL,false,false}};
+    static const yt_post_field scan[]={{"limit",YT_POST_I32,false,true},{"auto_process",YT_POST_BOOL,false,true}};
+    static const yt_post_field identity[]={
+        {"source_type",YT_POST_TEXT,true,false},{"source_id",YT_POST_TEXT,true,false},
+        {"since",YT_POST_DATE,false,true},{"limit",YT_POST_I32,false,false},{"auto_process",YT_POST_BOOL,false,false}};
+    static const yt_post_field ingest[]={
+        {"url",YT_POST_TEXT,true,false},{"license",YT_POST_TEXT,false,false},
+        {"proof_url",YT_POST_TEXT,false,true},{"auto_publish",YT_POST_BOOL,false,true}};
+    const yt_post_field *fields=NULL;size_t count=0U;bool optional=false;
+    if (!handler || !path) return 404U;
+    const char *local=!strncmp(path,"/api/v1",7U)?path+7U:path;
+    if (!strcmp(handler,"create_source") && !strcmp(local,"/youtube/sources")) {
+        fields=create;count=sizeof(create)/sizeof(create[0]);
+    } else if (!strcmp(handler,"scan_source") && !strcmp(local,"/youtube/scan")) {
+        fields=identity;count=sizeof(identity)/sizeof(identity[0]);
+    } else if (!strcmp(handler,"ingest_single") && !strcmp(local,"/youtube/ingest")) {
+        fields=ingest;count=sizeof(ingest)/sizeof(ingest[0]);
+    } else if (!strcmp(handler,"scan_source_by_row_id") || !strcmp(handler,"start_source_scan")) {
+        static const char prefix[]="/youtube/sources/";char id[37];vr_error err;
+        const char *suffix=!strcmp(handler,"start_source_scan")?"/scan/start":"/scan";
+        if (strncmp(local,prefix,sizeof(prefix)-1U)) return 404U;
+        if (!source_uuid_from_path(local,id,&err)) return 400U;
+        if (strcmp(local+sizeof(prefix)-1U+36U,suffix)) return 404U;
+        fields=scan;count=sizeof(scan)/sizeof(scan[0]);optional=true;
+    } else return 404U;
+    /* No new acceptance of nonempty bodies without JSON MIME. */
+    if (!mime_present && !length && optional) return 0U;
+    if (!json_mime) return 415U;
+    if (length>VR_YOUTUBE_SOURCES_JSON_LIMIT) return 413U;
+    vr_json_document *doc=NULL;vr_error err;
+    if (!vr_json_parse(body,length,VR_YOUTUBE_SOURCES_JSON_LIMIT,&doc,&err))
+        return err.code==VR_ERROR_OUT_OF_MEMORY?500U:400U;
+    unsigned int status=422U;
+    if (!vr_json_root_is_object(doc)) goto done;
+    vr_json_value root=vr_json_root_value(doc);
+    for (size_t i=0U;i<count;++i) {
+        const yt_post_field *f=&fields[i];size_t n=vr_json_object_key_count(doc,f->key);
+        if (n>1U || (!n && f->required)) goto done;
+        if (!n) continue;
+        vr_json_value v=vr_json_object_get_value(doc,root,f->key);
+        if (vr_json_value_is_null(doc,v)) {if (!f->nullable) goto done;continue;}
+        if (f->type==YT_POST_BOOL) {
+            bool b;if (!vr_json_value_is_bool(doc,v,&b)) goto done;
+        } else if (f->type==YT_POST_I32) {
+            int64_t k;if(!vr_json_value_i64(doc,v,&k)||k<INT32_MIN||k>INT32_MAX) goto done;
+        } else {
+            const char *s=NULL;size_t nbytes=0U;
+            if (!vr_json_value_is_string(doc,v,&s,&nbytes)) goto done;
+            if (memchr(s,'\0',nbytes)) {status=400U;goto done;}
+            if (f->type==YT_POST_DATE) {
+                int64_t epoch;uint32_t ns;
+                if (!scan_parse_rfc3339(s,nbytes,&epoch,&ns)) goto done;
+            }
+        }
+    }
+    status=0U;
+done:
+    vr_json_document_free(doc);return status;
+}
+
 static bool decode_utf8(const unsigned char *text, size_t remaining,
                         size_t *width) {
     size_t needed;
@@ -3430,13 +3501,33 @@ static bool valid_license(const char *license) {
 static bool load_source_json(vr_db_pool *database, const char *id,
                              char **json, size_t *json_length,
                              vr_error *error) {
-    char sql[1024];
+#define VR_YT_SOURCE_US(expr) "to_char((" expr ") AT TIME ZONE 'UTC','US')"
+#define VR_YT_SOURCE_UTC(expr) "CASE WHEN " expr " IS NULL THEN NULL ELSE " \
+    " to_char((" expr ") AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') ||" \
+    " CASE WHEN " VR_YT_SOURCE_US(expr) "='000000' THEN ''" \
+    " WHEN right(" VR_YT_SOURCE_US(expr) ",3)='000' THEN '.'||left(" \
+    VR_YT_SOURCE_US(expr) ",3) ELSE '.'||" VR_YT_SOURCE_US(expr) " END||'Z' END"
+    static const char front[]=
+        "SELECT CASE WHEN source_row.created_at IS NULL OR source_row.updated_at IS NULL"
+        " OR source_row.scan_running IS NULL OR NOT isfinite(source_row.created_at) OR NOT isfinite(source_row.updated_at)"
+        " OR COALESCE(NOT isfinite(source_row.last_scan_started_at),false)"
+        " OR COALESCE(NOT isfinite(source_row.last_scan_finished_at),false)"
+        " OR COALESCE(NOT isfinite(source_row.last_nonempty_scan_finished_at),false)"
+        " THEN NULL ELSE (to_jsonb(source_row)||jsonb_build_object("
+        "'created_at'," VR_YT_SOURCE_UTC("source_row.created_at") ","
+        "'updated_at'," VR_YT_SOURCE_UTC("source_row.updated_at") ","
+        "'last_scan_started_at'," VR_YT_SOURCE_UTC("source_row.last_scan_started_at") ","
+        "'last_scan_finished_at'," VR_YT_SOURCE_UTC("source_row.last_scan_finished_at") ","
+        "'last_nonempty_scan_finished_at'," VR_YT_SOURCE_UTC("source_row.last_nonempty_scan_finished_at")
+        "))::text END FROM (";
+#undef VR_YT_SOURCE_UTC
+#undef VR_YT_SOURCE_US
+    static const char tail[]=" WHERE id=$1::uuid) source_row";
+    char sql[sizeof(front)+sizeof(source_fields_sql)+sizeof(tail)];
     const char *parameters[] = {id};
     vr_db_result *result = NULL;
     bool succeeded = false;
-    int sql_length = snprintf(sql, sizeof(sql),
-        "SELECT row_to_json(source_row)::text FROM (%s WHERE id=$1::uuid) source_row",
-        source_fields_sql);
+    int sql_length = snprintf(sql,sizeof(sql),"%s%s%s",front,source_fields_sql,tail);
     if (sql_length < 0 || (size_t)sql_length >= sizeof(sql)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to build YouTube source query");
         return false;
@@ -3444,6 +3535,8 @@ static bool load_source_json(vr_db_pool *database, const char *id,
     if (!query(database, sql, 1, parameters, &result, error)) return false;
     if (vr_db_result_rows(result) == 0U) {
         vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
+    } else if (vr_db_result_is_null(result,0U,0U)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"source receipt cannot decode as Chrono UTC");
     } else {
         succeeded = copy_json_column(result, json, json_length, error);
     }
@@ -4405,8 +4498,11 @@ static bool source_scan_claim(vr_db_pool *database, const char *source_uuid,
         "scan_lock_until=now()+($3::bigint*interval '1 second'),last_scan_started_at=now(),"
         "last_scan_error=NULL,updated_at=now() WHERE id=$2::uuid AND "
         "(scan_lock_until IS NULL OR scan_lock_until<now()) RETURNING "
-        "to_char(last_scan_started_at AT TIME ZONE 'UTC',"
-        "'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')";
+        "to_char(last_scan_started_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS')||"
+        " CASE WHEN to_char(last_scan_started_at AT TIME ZONE 'UTC','US')='000000' THEN ''"
+        " WHEN right(to_char(last_scan_started_at AT TIME ZONE 'UTC','US'),3)='000'"
+        " THEN '.'||left(to_char(last_scan_started_at AT TIME ZONE 'UTC','US'),3)"
+        " ELSE '.'||to_char(last_scan_started_at AT TIME ZONE 'UTC','US') END||'Z'";
     char ttl_text[32];
     const char *parameters[3];
     vr_db_result *result = NULL;

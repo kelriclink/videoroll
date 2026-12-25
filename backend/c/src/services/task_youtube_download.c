@@ -85,19 +85,14 @@ static bool plain_error(vr_db_transaction *transaction, const char *prefix,
 
 static int valid_media(const char *storage_root, const char *storage_key,
                        vr_error *error) {
-    uint64_t file_size = 0U;
-    int descriptor = vr_storage_open_file(storage_root, storage_key,
-                                          &file_size, error);
-    if (descriptor < 0) {
-        if (error->code == VR_ERROR_NOT_FOUND) {
-            vr_error_clear(error);
-            return 0;
-        }
-        return -1;
+    bool exists=false,regular=false,nonempty=false;
+    if (!vr_storage_probe_leaf(storage_root,storage_key,&exists,&regular,&nonempty,error)) return -1;
+    /* Keep the prior conservative refusal for nonregular objects on this
+       synchronous write path; do not turn a directory/device into admission. */
+    if (exists && !regular) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"storage file is unavailable");return -1;
     }
-    (void)close(descriptor);
-    vr_error_clear(error);
-    return file_size > 0U ? 1 : 0;
+    return nonempty?1:0;
 }
 
 static bool database_json(vr_db_pool *database, const char *sql, int count,
@@ -784,7 +779,11 @@ int vr_task_youtube_download_json(vr_db_pool *database,
         }
         int present = valid_media(config->storage_root, raw_key, error);
         if (present < 0) {
-            status = error->code == VR_ERROR_INVALID_ARGUMENT ? 400 : 500;
+            if (error->code==VR_ERROR_INVALID_ARGUMENT) {
+                char detail[sizeof(error->message)];memcpy(detail,error->message,sizeof(detail));
+                detail[sizeof(detail)-1U]='\0';
+                status=direct_error(database,400,"invalid input: ",detail,json,error);
+            } else status=500;
             goto done;
         }
         if (present > 0) {
@@ -793,7 +792,16 @@ int vr_task_youtube_download_json(vr_db_pool *database,
             if (status == 503) {
                 status=direct_error(database,503,"","YouTube metadata asset timestamp exceeds qualified conversion bounds",json,error);goto done;
             }
-            if (status != 200 || metadata == NULL) goto done;
+            if (status != 200 || metadata == NULL) {
+                char detail[sizeof(error->message)];memcpy(detail,error->message,sizeof(detail));
+                detail[sizeof(detail)-1U]='\0';
+                /* AppError's stable public envelope, not internal transport text. */
+                if (status==400) status=direct_error(database,400,"invalid input: ",detail,json,error);
+                else if (status==404) status=direct_error(database,404,"resource not found: ",detail,json,error);
+                else if (status==502) status=direct_error(database,502,"","upstream temporarily unavailable",json,error);
+                else status=500;
+                goto done;
+            }
             status=500; /* subsequent receipt qualification must succeed */
             asset_result = latest_asset_json(database, task_id, "cover_image",
                                              &cover_asset, error);
@@ -823,7 +831,11 @@ int vr_task_youtube_download_json(vr_db_pool *database,
                 present = valid_media(config->storage_root, cover_key_copy, error);
                 free(cover_key_copy);
                 if (present < 0) {
-                    status = error->code == VR_ERROR_INVALID_ARGUMENT ? 400 : 500;
+                    if (error->code==VR_ERROR_INVALID_ARGUMENT) {
+                        char detail[sizeof(error->message)];memcpy(detail,error->message,sizeof(detail));
+                        detail[sizeof(detail)-1U]='\0';
+                        status=direct_error(database,400,"invalid input: ",detail,json,error);
+                    } else status=500;
                     goto done;
                 }
                 if (present == 0) {
@@ -861,7 +873,11 @@ int vr_task_youtube_download_json(vr_db_pool *database,
             bool queued = false;
             if (succeeded && !recover_missing_source(database, config->storage_root,
                                                      task_id, &queued, error)) {
-                status = error->code == VR_ERROR_INVALID_ARGUMENT ? 400 : 500;
+                if (error->code==VR_ERROR_INVALID_ARGUMENT) {
+                    char detail[sizeof(error->message)];memcpy(detail,error->message,sizeof(detail));
+                    detail[sizeof(detail)-1U]='\0';
+                    status=direct_error(database,400,"invalid input: ",detail,json,error);
+                } else status=500;
                 goto done;
             }
             status = direct_download_conflict(database,
@@ -1036,24 +1052,9 @@ done:
  * Walk pinned directory descriptors, no symlink following, and inspect the
  * leaf without opening its contents (a directory, FIFO or empty file is false). */
 static int enqueue_media(const char *root,const char *key,vr_error *error){
-    size_t n=strlen(key);char path[1025];
-    if(!vr_storage_key_valid(key,n)){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid storage key");return -1;}
-    memcpy(path,key,n+1U);
-    int dir=open(root,O_PATH|O_DIRECTORY|O_CLOEXEC);
-    if(dir<0){vr_error_set(error,VR_ERROR_INTERNAL,"storage root is unavailable");return -1;}
-    char *part=path;
-    for(;;){
-        char *slash=strchr(part,'/');if(slash)*slash='\0';
-        int fd=openat(dir,part,O_PATH|O_NOFOLLOW|O_CLOEXEC);
-        int cause=errno;close(dir);
-        if(fd<0){if(cause==ENOENT){vr_error_clear(error);return 0;}vr_error_set(error,VR_ERROR_INTERNAL,"storage path is unavailable");return -1;}
-        struct stat st;
-        if(fstat(fd,&st)){close(fd);vr_error_set(error,VR_ERROR_INTERNAL,"storage path is unavailable");return -1;}
-        if(S_ISLNK(st.st_mode)){close(fd);vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"symbolic link in storage path");return -1;}
-        if(!slash){close(fd);vr_error_clear(error);return S_ISREG(st.st_mode)&&st.st_size>0?1:0;}
-        if(!S_ISDIR(st.st_mode)){close(fd);vr_error_set(error,VR_ERROR_INTERNAL,"storage path is unavailable");return -1;}
-        dir=fd;part=slash+1;
-    }
+    bool exists=false,regular=false,nonempty=false;
+    if (!vr_storage_probe_leaf(root,key,&exists,&regular,&nonempty,error)) return -1;
+    return nonempty?1:0;
 }
 static bool enqueue_command(vr_db_transaction *tx,const char *sql,int n,const char *const args[],vr_error *error){
     vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,n,args,&r,error);vr_db_result_free(r);return ok;

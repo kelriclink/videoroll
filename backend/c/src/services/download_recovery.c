@@ -157,11 +157,11 @@ bool vr_download_recover_missing(vr_db_transaction *tx,
         vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "copy source recovery proof"); goto done;
     }
     vr_db_result_free(row); row = NULL;
-    uint64_t size = 0U;
-    int fd = vr_storage_open_file(storage_root, key, &size, error);
-    if (fd >= 0) { (void)close(fd); goto refuse; } /* even an empty existing file is not missing */
-    if (error->code != VR_ERROR_NOT_FOUND) goto done;
-    vr_error_clear(error);
+    bool exists=false,regular=false,nonempty=false;
+    if (!vr_storage_probe_leaf(storage_root,key,&exists,&regular,&nonempty,error)) goto done;
+    /* Rust symlink_metadata: any existing leaf, including an empty file,
+       directory or device, refuses recovery. Never open the object's data. */
+    if (exists) goto refuse;
 
     if (!query(tx, object_lock, 1, (const char *const[]){key}, 1U, &row, error)) goto done;
     value = vr_db_result_rows(row) == 1U ? vr_db_result_value(row, 0U, 0U, NULL) : NULL;

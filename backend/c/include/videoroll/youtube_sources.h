@@ -9,6 +9,10 @@
 
 bool vr_youtube_sources_list_json(vr_db_pool *database, char **json,
                                   size_t *json_length, vr_error *error);
+/* Canonical existing POST typed extraction; 0 accepted, else HTTP status. */
+unsigned int vr_youtube_post_preflight(const char *handler,const char *path,
+    const char *body,size_t body_length,bool json_mime,bool mime_present);
+
 bool vr_youtube_sources_create_json(vr_db_pool *database, const vr_config *config,
                                     const char *body, size_t body_length,
                                     char **json, size_t *json_length,

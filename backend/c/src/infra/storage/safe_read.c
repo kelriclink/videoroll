@@ -154,6 +154,45 @@ static int open_storage_key(const char *storage_root, const char *key,
     return -1;
 }
 
+bool vr_storage_probe_leaf(const char *root,const char *key,
+    bool *exists,bool *regular,bool *nonempty,vr_error *error) {
+    size_t n=key?strlen(key):0U;char path[VR_STORAGE_KEY_LIMIT+1U];
+    if (!exists || !regular || !nonempty || !root || !root[0] ||
+        !vr_storage_key_valid(key,n)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid storage key");return false;
+    }
+    *exists=*regular=*nonempty=false;
+    memcpy(path,key,n+1U);
+    int dir=open(root,O_PATH|O_DIRECTORY|O_CLOEXEC);
+    if (dir<0) {vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"storage root is unavailable");return false;}
+    char *part=path;
+    for (;;) {
+        char *slash=strchr(part,'/');if (slash) *slash='\0';
+        int fd=openat(dir,part,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+        const int cause=errno;(void)close(dir);
+        if (fd<0) {
+            if (cause==ENOENT) {vr_error_clear(error);return true;}
+            vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"storage path is unavailable");return false;
+        }
+        struct stat st;
+        if (fstat(fd,&st)!=0) {
+            const int failure=errno;(void)close(fd);
+            vr_error_set_io(error,VR_ERROR_INTERNAL,failure,"storage path is unavailable");return false;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            (void)close(fd);vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"symbolic link in storage path");return false;
+        }
+        if (!slash) {
+            (void)close(fd);*exists=true;*regular=S_ISREG(st.st_mode);
+            *nonempty=*regular && st.st_size>0;vr_error_clear(error);return true;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            (void)close(fd);vr_error_set(error,VR_ERROR_INTERNAL,"storage path is unavailable");return false;
+        }
+        dir=fd;part=slash+1;
+    }
+}
+
 int vr_storage_open_file(const char *storage_root, const char *storage_key,
                          uint64_t *file_size, vr_error *error) {
     struct stat status;

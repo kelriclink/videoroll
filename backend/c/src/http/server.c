@@ -2485,8 +2485,10 @@ static int download_youtube_action(struct lws *wsi, vr_http_session *session,
     vr_error error;
     int status;
     if (!task_uuid_from_path(path, "/actions/youtube_download", task_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid task_id\"}");
+        /* No new UUID spellings: retain the existing canonical admission.
+           Dynamic Axum Path diagnostic text is a separate hold. */
+        return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid task_id",
+                                        "text/plain; charset=utf-8",NULL,NULL);
     }
     vr_error_clear(&error);
     status = vr_task_youtube_download_json(context->database, context->config,
@@ -3830,6 +3832,23 @@ static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
     if (patch && !worker_json_content_type(wsi))
         return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`",
             "text/plain; charset=utf-8",NULL,NULL);
+    const bool post=strcmp(session->method,"POST")==0;
+    if (post) {
+        const unsigned int rejected=vr_youtube_post_preflight(handler,session->path,
+            session->request_body,session->request_body_length,worker_json_content_type(wsi),
+            lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,0)>0);
+        if (rejected) {
+            if (rejected==404U) return queue_response(wsi,session,404U,
+                !strcmp(context->service_role,"orchestrator_api")?
+                    "{\"detail\":\"youtube browser operation not found\"}":"{\"detail\":\"Not Found\"}");
+            if (rejected==500U) return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
+            const char *detail=rejected==415U?"Expected request with `Content-Type: application/json`":
+                rejected==413U?"Failed to buffer the request body":
+                rejected==422U?"Failed to deserialize the JSON body into the target type":
+                "Failed to parse the request body";
+            return queue_response_with_type(wsi,session,rejected,detail,"text/plain; charset=utf-8",NULL,NULL);
+        }
+    }
     if (strcmp(handler, "list_sources") == 0) {
         succeeded = vr_youtube_sources_list_json(context->database, &response,
                                                   &response_length, &error);
@@ -3875,6 +3894,17 @@ static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
             const char *message=mutation_status==500U?"internal server error":error.message;
             (void)snprintf(detail,sizeof(detail),"%s%s",prefix,message);
             return queue_render_management_detail(wsi,session,mutation_status,detail);
+        }
+        if (post) {
+            unsigned int status=500U;const char *prefix="",*message="internal server error";
+            if (error.code==VR_ERROR_INVALID_ARGUMENT) {status=400U;prefix="invalid input: ";message=error.message;}
+            else if (error.code==VR_ERROR_NOT_FOUND) {status=404U;prefix="resource not found: ";message=error.message;}
+            else if (error.code==VR_ERROR_CONFLICT) {status=409U;prefix="conflict: ";message=error.message;}
+            else if (error.code==VR_ERROR_UNAVAILABLE) {
+                status=asynchronous?503U:502U;message=asynchronous?"scan worker temporarily unavailable":"upstream temporarily unavailable";
+            }
+            char detail[sizeof(error.message)+32U];(void)snprintf(detail,sizeof(detail),"%s%s",prefix,message);
+            return queue_render_management_detail(wsi,session,status,detail);
         }
         char body[384];
         unsigned int status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
@@ -6374,14 +6404,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             status>=500?"internal server error":error.message);
         return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
     }
-    /* The original GET YouTube browser wildcard permits only /youtube/sources,
-     * while PATCH and DELETE admit only /youtube/sources/{id}. The concrete
-     * more-specific adapters already own those operations. Deny every
-     * remaining GET/PATCH/DELETE wildcard after browser auth; no new write
-     * registration, arbitrary proxy, or raw-target trust. LWS normalization
-     * remains a separate ingress qualification blocker. */
+    /* Concrete canonical YouTube GET/POST/PATCH/DELETE adapters own the
+     * allowed operations. Deny remaining wildcards after browser auth;
+     * never forward arbitrary decoded paths or expand raw-target trust. */
     if (!strcmp(route->service,"orchestrator_api") &&
-        (!strcmp(session->method,"GET") || !strcmp(session->method,"PATCH") || !strcmp(session->method,"DELETE")) &&
+        (!strcmp(session->method,"GET") || !strcmp(session->method,"POST") ||
+         !strcmp(session->method,"PATCH") || !strcmp(session->method,"DELETE")) &&
         !strcmp(route->handler,"proxy_youtube_browser_operation"))
         return queue_response(wsi,session,HTTP_STATUS_NOT_FOUND,
                               "{\"detail\":\"youtube browser operation not found\"}");
