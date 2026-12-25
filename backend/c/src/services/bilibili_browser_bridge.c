@@ -17,6 +17,13 @@ static void hold(vr_bili_browser_result *out){
 #include "videoroll/bilibili_account_control.h"
 #include "videoroll/bilibili_direct_prepare.h"
 #include "videoroll/bilibili_job.h"
+#if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1
+#include "videoroll/bilibili_read.h"
+#include "videoroll/bilibili_discovery.h"
+#endif
+#if defined(VR_WITH_BILI_BROWSER_DIRECT_ADMISSION) && VR_WITH_BILI_BROWSER_DIRECT_ADMISSION == 1
+#include "videoroll/bilibili_direct_enqueue.h"
+#endif
 #include "videoroll/json.h"
 #include "videoroll/subtitle_browser_gateway.h"
 #include <stdatomic.h>
@@ -107,12 +114,14 @@ static bool ordinary_json(gate_span v){
     return true;
 }
 typedef enum {READ_AUTH,WRITE_AUTH,READ_SETTINGS,WRITE_SETTINGS,LIST_ACCOUNTS,SAVE_ACCOUNT,
-              DISABLE_ACCOUNT,CHECK_ACCOUNT} bridge_operation;
+              DISABLE_ACCOUNT,CHECK_ACCOUNT,READ_TYPES,READ_ME,READ_DISCOVERY,READ_JOB,
+              RECOMMEND_TYPE,DIRECT_PUBLISH} bridge_operation;
 typedef struct {
     const char *handler,*method,*literal_prefix,*literal_suffix;
     bridge_operation operation;bool uuid;
 } bridge_route;
-/* Explicit operation subset. All other B120 intents remain held here. */
+/* Explicit original B120 Bilibili intents. External transport, direct
+ * admission and recommendation qualification are separate holds. */
 static const bridge_route operations[]={
     {"get_auth_settings","GET","/api/v1/bilibili/auth/settings","",READ_AUTH,false},
     {"put_auth_settings","PUT","/api/v1/bilibili/auth/settings","",WRITE_AUTH,false},
@@ -121,7 +130,13 @@ static const bridge_route operations[]={
     {"list_named_accounts","GET","/api/v1/bilibili/accounts","",LIST_ACCOUNTS,false},
     {"save_named_account","POST","/api/v1/bilibili/accounts","",SAVE_ACCOUNT,false},
     {"disable_named_account","DELETE","/api/v1/bilibili/accounts/","",DISABLE_ACCOUNT,true},
-    {"check_named_account","POST","/api/v1/bilibili/accounts/","/check",CHECK_ACCOUNT,true}
+    {"check_named_account","POST","/api/v1/bilibili/accounts/","/check",CHECK_ACCOUNT,true},
+    {"get_archive_types","GET","/api/v1/bilibili/archive/types","",READ_TYPES,false},
+    {"get_auth_me","GET","/api/v1/bilibili/auth/me","",READ_ME,false},
+    {"bilibili_discovery","GET","/api/v1/bilibili/discovery","",READ_DISCOVERY,false},
+    {"get_job","GET","/api/v1/bilibili/publish/jobs/","",READ_JOB,true},
+    {"recommend_archive_type","POST","/api/v1/bilibili/archive/type/recommend","",RECOMMEND_TYPE,false},
+    {"publish","POST","/api/v1/bilibili/publish","",DIRECT_PUBLISH,false}
 };
 static bool span_equal(gate_span actual,const char *expected){
     size_t n=strlen(expected);return actual.bytes&&actual.length==n&&!memcmp(actual.bytes,expected,n);
@@ -146,7 +161,7 @@ static bool literal_route(const vr_bili_browser_request *r,const vr_browser_gate
                !memcmp(r->raw_target.bytes,op->literal_prefix,p);
     }
     if(plan->parameter_type!=VR_SUBTITLE_PARAM_UUID||plan->parameter_length!=36U||
-       !plan->parameter_name||strcmp(plan->parameter_name,"account_id")||
+       !plan->parameter_name||strcmp(plan->parameter_name,op->operation==READ_JOB?"job_id":"account_id")||
        path_n!=p+36U+s||memcmp(r->raw_target.bytes,op->literal_prefix,p)||
        memcmp(r->raw_target.bytes+p,plan->parameter,36U)||
        memcmp(r->raw_target.bytes+p+36U,op->literal_suffix,s))return false;
@@ -157,6 +172,100 @@ static bool literal_route(const vr_bili_browser_request *r,const vr_browser_gate
     }
     return plan->parameter[36]=='\0';
 }
+/* Original Discovery Query<refresh:bool>, default false. Decode only the
+ * raw query's form keys/selected value; never use these bytes as path or URL.
+ * Noncanonical malformed encodings remain held rather than forwarded. */
+static int query_hex(unsigned char c){
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='A'&&c<='F')return c-'A'+10;
+    if(c>='a'&&c<='f')return c-'a'+10;
+    return -1;
+}
+static bool query_decode(const char *raw,size_t n,char *out,size_t *length){
+    size_t at=0U;
+    for(size_t i=0;i<n;++i){
+        unsigned char c=(unsigned char)raw[i];
+        if(c=='%'){
+            if(n-i<3U)return false;
+            int hi=query_hex((unsigned char)raw[i+1U]),lo=query_hex((unsigned char)raw[i+2U]);
+            if(hi<0||lo<0)return false;
+            c=(unsigned char)(hi*16+lo);i+=2U;
+        }else if(c=='+')c=' ';
+        if(c==0U||c<32U||c>=127U)return false;
+        out[at++]=(char)c;
+    }
+    out[at]='\0';*length=at;return true;
+}
+static unsigned discovery_refresh(const vr_bili_browser_request *r,const vr_browser_gateway_plan *p,bool *refresh,const char **detail){
+    *refresh=false;*detail=NULL;if(!p->query_present)return 0U;
+    if(p->query_offset>r->raw_target.length||
+       p->query_length!=r->raw_target.length-p->query_offset||
+       p->query_length>VR_SUBTITLE_GATEWAY_TARGET_CAP)return 501U;
+    const char *raw=r->raw_target.bytes+p->query_offset;size_t n=p->query_length,pos=0U;bool seen=false;
+    while(pos<n){
+        size_t end=pos;while(end<n&&raw[end]!='&')++end;
+        size_t eq=pos;while(eq<end&&raw[eq]!='=')++eq;
+        char key[VR_SUBTITLE_GATEWAY_TARGET_CAP+1U];size_t key_n=0;
+        if(!query_decode(raw+pos,eq-pos,key,&key_n))return 501U;
+        if(key_n==7U&&!memcmp(key,"refresh",7U)){
+            if(seen){*detail="Failed to deserialize query string: duplicate field `refresh`";return 400U;}
+            seen=true;
+            size_t first=eq<end?eq+1U:eq;
+            char value[VR_SUBTITLE_GATEWAY_TARGET_CAP+1U];size_t value_n=0;
+            if(!query_decode(raw+first,end-first,value,&value_n))return 501U;
+            if(value_n==4U&&!memcmp(value,"true",4U))*refresh=true;
+            else if(value_n==5U&&!memcmp(value,"false",5U))*refresh=false;
+            else {*detail="Failed to deserialize query string: refresh: provided string was not `true` or `false`";return 400U;}
+        }
+        pos=end+1U;
+    }
+    return 0U;
+}
+/* B115's recommend implementation is noninstallable fixture-only. Do not
+ * link or call that transport in a browser bridge. Port the pure original
+ * TypeRecommendRequest extraction here, then keep actual provider held. */
+static bool lower_uuid(const char *s,size_t n){
+    if(!s||n!=36U)return false;
+    for(size_t i=0;i<n;++i){
+        unsigned char c=(unsigned char)s[i];
+        if(i==8U||i==13U||i==18U||i==23U){if(c!='-')return false;}
+        else if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
+    }
+    return true;
+}
+static unsigned recommend_preflight(const char *body,size_t n){
+    vr_json_document *doc=NULL;vr_error error;
+    if(!vr_json_parse(body,n,BODY_CAP,&doc,&error))
+        return error.code==VR_ERROR_OUT_OF_MEMORY?500U:400U;
+    unsigned status=422U;
+    if(!vr_json_root_is_object(doc)||vr_json_object_key_count(doc,"task_id")>1U||
+       vr_json_object_key_count(doc,"text")>1U)goto done;
+    if(vr_json_object_has(doc,"task_id")&&!vr_json_object_is_null(doc,"task_id")){
+        const char *id=NULL;size_t len=0;
+        if(!vr_json_object_string(doc,"task_id",&id,&len))goto done;
+        if(!lower_uuid(id,len)){status=501U;goto done;}
+    }
+    if(vr_json_object_has(doc,"text")&&!vr_json_object_is_null(doc,"text")){
+        const char *text=NULL;size_t len=0;
+        if(!vr_json_object_string(doc,"text",&text,&len))goto done;
+        if(memchr(text,0,len)){status=501U;goto done;}
+    }
+    status=501U; /* actual authenticated partition/model resolution not qualified */
+done:
+    vr_json_document_free(doc);return status;
+}
+#if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1
+/* This flag protects only dormant bridge discovery calls. Future actual
+ * activation must also prove the existing discovery worker cannot run
+ * concurrently (its cache is process-owned). */
+static atomic_flag discovery_busy=ATOMIC_FLAG_INIT;
+static bool no_test_origins(void){
+    return !getenv("VIDEOROLL_V2_ALLOW_TEST_BILIBILI_LOOPBACK")&&
+           !getenv("VIDEOROLL_V2_TEST_BILIBILI_BASE")&&
+           !getenv("VIDEOROLL_V2_ALLOW_TEST_BILI_DISCOVERY_LOOPBACK")&&
+           !getenv("VIDEOROLL_V2_TEST_BILI_DISCOVERY_BASE");
+}
+#endif
 static bool stopped(const vr_bili_browser_request *r){
     return !r->cancel||!r->stopping||atomic_load(r->cancel)||atomic_load(r->stopping);
 }
@@ -179,9 +288,40 @@ static bool safe_business_message(const char *message){
         "meta.title is required","meta.title must contain 1–80 characters","meta.typeid must be positive",
         "meta.tags must be an array or comma-separated text","meta.tags limited to 10",
         "meta.desc must be text","meta.source must be text","meta.dynamic must be text",
-        "meta.copyright must be 1 or 2","meta.source required for reposts","invalid Bilibili metadata flags"
+        "meta.copyright must be 1 or 2","meta.source required for reposts","invalid Bilibili metadata flags",
+        "native Bilibili publisher not enabled","force_retry risks duplicate external archives; reconcile before retry",
+        "unsupported Bilibili typeid_mode","reposted Bilibili video requires original source"
     };
     for(size_t i=0;i<sizeof(allowed)/sizeof(allowed[0]);++i)if(!strcmp(message,allowed[i]))return true;
+    return false;
+}
+/* B89 durable admission errors already carry original AppError prefix.
+ * Map fixed known public text without a second prefix. Unknown text remains
+ * generic, never return a credential, path or review provider diagnostic. */
+static bool direct_prefixed(const char *message,int status){
+    static const char *const invalid[]={
+        "invalid input: symbolic link in storage path","invalid input: publish batch does not exist",
+        "invalid input: publish batch does not belong to this task",
+        "invalid input: Bilibili default account is not an expected batch target"};
+    static const char *const conflict[]={
+        "conflict: storage key does not match task namespace","conflict: original asset does not belong to Rust task",
+        "conflict: original asset is not a regular file","conflict: original asset checksum or size mismatch",
+        "conflict: original asset registry identity mismatch",
+        "conflict: publish batch expected_targets must be a list","conflict: publish batch target count outside 1..64",
+        "conflict: invalid original publish target platform","conflict: publish target key does not match its platform/account",
+        "conflict: duplicate publish target in batch","conflict: Bilibili publication requires a licensed source",
+        "conflict: previous Bilibili publish belongs to a different batch; reconcile before reusing it",
+        "conflict: task belongs to a native mixed publication batch","conflict: publish batch is no longer active",
+        "conflict: terminal or already publishing task cannot publish again",
+        "conflict: another Rust publisher already owns or completed this task","conflict: another workflow owns this task",
+        "conflict: P2 dubbing job has not succeeded for this task",
+        "conflict: unbatched publication history requires reconciliation before a new target batch",
+        "conflict: previous Bilibili receipt requires reconciliation"};
+    if(status==404)return !strcmp(message,"resource not found: Rust-owned task not found");
+    const char *const *list=status==400?invalid:status==409?conflict:NULL;
+    size_t count=status==400?sizeof(invalid)/sizeof(invalid[0]):
+        status==409?sizeof(conflict)/sizeof(conflict[0]):0U;
+    for(size_t i=0;i<count;++i)if(!strcmp(message,list[i]))return true;
     return false;
 }
 static void finish(vr_bili_browser_result *out,int status,char *payload,const vr_error *error,bool typed){
@@ -250,7 +390,8 @@ void vr_bili_browser_dispatch(vr_db_pool *db,const vr_config *config,
     if(stopped(request)){
         literal(out,503U,"application/json","{\"detail\":\"service temporarily unavailable\"}");return;
     }
-    bool typed=op->operation==WRITE_AUTH||op->operation==WRITE_SETTINGS||op->operation==SAVE_ACCOUNT;
+    bool typed=op->operation==WRITE_AUTH||op->operation==WRITE_SETTINGS||op->operation==SAVE_ACCOUNT||
+        op->operation==RECOMMEND_TYPE||op->operation==DIRECT_PUBLISH;
     if(typed&&!ordinary_json(request->content_type)){
         literal(out,415U,"text/plain; charset=utf-8","Expected request with `Content-Type: application/json`");return;
     }
@@ -259,7 +400,20 @@ void vr_bili_browser_dispatch(vr_db_pool *db,const vr_config *config,
     }
     if(typed&&request->body.length&&!request->body.bytes)return;
     const char *body=request->body.bytes?request->body.bytes:"";
-    size_t n=request->body.length;char *answer=NULL;int status=501;
+    size_t n=request->body.length;char *answer=NULL;int status=501;bool plain=false,refresh=false;
+    if(op->operation==RECOMMEND_TYPE){
+        unsigned rejected=recommend_preflight(body,n);
+        if(rejected==400U||rejected==422U)literal(out,rejected,"text/plain; charset=utf-8",
+            rejected==400U?"Failed to parse the request body as JSON":"Failed to deserialize the JSON body into the target type");
+        else if(rejected==500U)literal(out,500U,"application/json","{\"detail\":\"internal server error\"}");
+        /* B115 fixture transport is never a browser handler. Other inputs held. */
+        return;
+    }
+    if(op->operation==READ_DISCOVERY){
+        const char *detail=NULL;unsigned rejected=discovery_refresh(request,&plan,&refresh,&detail);
+        if(rejected==400U&&detail)literal(out,400U,"text/plain; charset=utf-8",detail);
+        if(rejected)return;
+    }
     vr_error_clear(&error);
     /* All execution routes here are dormant, not LWS route registration.
      * Future qualified orchestration must also use a bounded owned worker
@@ -274,6 +428,41 @@ void vr_bili_browser_dispatch(vr_db_pool *db,const vr_config *config,
         case DISABLE_ACCOUNT:status=vr_bilibili_named_account_disable(db,plan.parameter,&answer,&error);break;
         case CHECK_ACCOUNT:status=vr_bilibili_named_account_check(db,plan.parameter,request->cancel,
             request->stopping,request->deadline_ms,&answer,&error);break;
+        case READ_JOB:status=(int)vr_bilibili_job_read(db,plan.parameter,request->cancel,&answer);break;
+        case RECOMMEND_TYPE:return; /* handled pure above, no provider */
+#if defined(VR_WITH_BILI_BROWSER_EXTERNAL_READS) && VR_WITH_BILI_BROWSER_EXTERNAL_READS == 1
+        case READ_TYPES:case READ_ME:
+            if(!no_test_origins())return;
+            status=vr_bilibili_metadata_read(db,op->operation==READ_TYPES,request->cancel,
+                request->stopping,request->deadline_ms,&answer,&error);break;
+        case READ_DISCOVERY:
+            if(!no_test_origins()||atomic_flag_test_and_set(&discovery_busy))return;
+            status=(int)vr_bilibili_discovery(db,refresh,request->cancel,&answer);
+            atomic_flag_clear(&discovery_busy);break;
+#else
+        case READ_TYPES:case READ_ME:case READ_DISCOVERY:(void)refresh;return;
+#endif
+#if defined(VR_WITH_BILI_BROWSER_DIRECT_ADMISSION) && VR_WITH_BILI_BROWSER_DIRECT_ADMISSION == 1
+        case DIRECT_PUBLISH:
+            /* No arbitrary review/model callback or fixture origin. Actual
+             * force=false cached review only, B114/B108/B89 gates unchanged.
+             * No Worker is dispatched here. */
+            status=vr_bili_direct_enqueue(db,config,body,n,request->cancel,NULL,NULL,&answer,&plain,&error);break;
+#else
+        case DIRECT_PUBLISH:return;
+#endif
+    }
+    if(op->operation==READ_JOB&&answer&&
+       ((status==404&&!strcmp(answer,"{\"detail\":\"resource not found: job not found\"}"))||
+        (status==503&&!strcmp(answer,"{\"detail\":\"service unavailable: Bilibili receipt timestamp exceeds qualified bounds\"}")))){
+        owned(out,(unsigned)status,answer);return;
+    }
+    if(op->operation==DIRECT_PUBLISH&&plain&&(status==400||status==422)){
+        free(answer);literal(out,(unsigned)status,"text/plain; charset=utf-8",status==400?
+            "Failed to parse the request body as JSON":"Failed to deserialize the JSON body into the target type");return;
+    }
+    if(op->operation==DIRECT_PUBLISH&&direct_prefixed(error.message,status)){
+        free(answer);json_detail(out,(unsigned)status,error.message);return;
     }
     finish(out,status,answer,&error,typed);
 #endif
