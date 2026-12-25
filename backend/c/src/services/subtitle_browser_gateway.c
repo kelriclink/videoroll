@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <unicode/utf8.h>
 
-enum {GET=1U,POST=2U,PUT=4U,DEL=8U};
+enum {GET=1U,POST=2U,PUT=4U,DEL=8U,PATCH=16U};
 typedef enum {OUT_NONE,OUT_NONEMPTY,OUT_PROVIDER,OUT_UUID} outer_param;
 typedef struct {
     const char *pattern;
@@ -12,7 +12,7 @@ typedef struct {
     outer_param outer_type;
     vr_subtitle_gateway_param native_type;
     const char *param;
-    const char *handlers[4];
+    const char *handlers[5];
 } route;
 /* Rust browser_gateway_v1 legacy_allowed/native_extension versus its
  * actual concrete service_router. The two method sets are distinct:
@@ -69,7 +69,29 @@ static const route table[]={
     DYNAMIC("/subtitle/dictionaries/entries/{entry_id}",PUT|DEL,OUT_NONEMPTY,VR_SUBTITLE_PARAM_UUID,"entry_id",N,N,"update_dictionary_entry_view","delete_dictionary_entry_view"),
     DYNAMIC("/subtitle/knowledge/items/{item_id}",PUT|DEL,OUT_NONEMPTY,VR_SUBTITLE_PARAM_UUID,"item_id",N,N,N,"delete_knowledge_item_view"),
     DYNAMIC("/subtitle/jobs/{job_id}",GET,OUT_NONEMPTY,VR_SUBTITLE_PARAM_UUID,"job_id","get_job",N,N,N),
-    DYNAMIC("/subtitle/embedding/models/{name}",DEL,OUT_NONEMPTY,VR_SUBTITLE_PARAM_STRING,"name",N,N,N,"delete_embedding_model")
+    DYNAMIC("/subtitle/embedding/models/{name}",DEL,OUT_NONEMPTY,VR_SUBTITLE_PARAM_STRING,"name",N,N,N,"delete_embedding_model"),
+    /* Exact Bilibili legacy_allowed and native_extension. Extension names
+     * are the original Rust functions, not evidence of an active C route. */
+    STATIC("/bilibili/archive/types",GET,"get_archive_types",N,N,N),
+    STATIC("/bilibili/publish/settings",GET|PUT,"get_publish_settings",N,"put_publish_settings",N),
+    STATIC("/bilibili/auth/settings",GET|PUT,"get_auth_settings",N,"put_auth_settings",N),
+    STATIC("/bilibili/auth/me",GET,"get_auth_me",N,N,N),
+    STATIC("/bilibili/archive/type/recommend",POST,N,"recommend_archive_type",N,N),
+    STATIC("/bilibili/discovery",GET,"bilibili_discovery",N,N,N),
+    STATIC("/bilibili/publish",POST,N,"publish",N,N),
+    STATIC("/bilibili/accounts",GET|POST,"list_named_accounts","save_named_account",N,N),
+    DYNAMIC("/bilibili/publish/jobs/{job_id}",GET,OUT_NONEMPTY,VR_SUBTITLE_PARAM_UUID,"job_id","get_job",N,N,N),
+    DYNAMIC("/bilibili/accounts/{account_id}",DEL,OUT_NONEMPTY,VR_SUBTITLE_PARAM_UUID,"account_id",N,N,N,"disable_named_account"),
+    DYNAMIC("/bilibili/accounts/{account_id}/check",POST,OUT_NONEMPTY,VR_SUBTITLE_PARAM_UUID,"account_id",N,"check_named_account",N,N),
+    /* YouTube GET source by ID exists in the native router ONLY; deliberately
+     * no outer GET bit. No direct-service or internal HMAC delegation. */
+    STATIC("/youtube/sources",GET|POST,"list_sources","create_source",N,N),
+    STATIC("/youtube/ingest",POST,N,"ingest_single",N,N),
+    {"/youtube/sources/{source_pk}",PATCH|DEL,OUT_NONEMPTY,VR_SUBTITLE_PARAM_UUID,"id",
+        {"get_one",N,N,"delete_source","patch_source"}},
+    DYNAMIC("/youtube/sources/{source_pk}/scan",POST,OUT_NONEMPTY,VR_SUBTITLE_PARAM_UUID,"id",N,"scan_source_by_row_id",N,N),
+    DYNAMIC("/youtube/sources/{source_pk}/scan/start",POST,OUT_NONEMPTY,VR_SUBTITLE_PARAM_UUID,"id",N,"start_source_scan",N,N),
+    STATIC("/youtube/scan",POST,N,"scan_source",N,N)
 };
 #undef N
 #undef DYNAMIC
@@ -126,7 +148,9 @@ static unsigned method_mask(const char *s,size_t n){
     if(equal(m,"POST"))return POST;
     if(equal(m,"PUT"))return PUT;
     if(equal(m,"DELETE"))return DEL;
-    /* Original gateway wildcard does NOT admit HEAD, OPTIONS or PATCH. */
+    if(equal(m,"PATCH"))return PATCH;
+    /* Original gateway wildcard does NOT admit HEAD or OPTIONS. PATCH is
+     * restricted to the explicit YouTube source identity row. */
     return 0;
 }
 static bool provider(span s){
@@ -175,15 +199,18 @@ static const route *best(const span *path,size_t n,size_t *capture){
     return chosen;
 }
 static const char *handler(const route *r,unsigned method){
-    switch(method){case GET:return r->handlers[0];case POST:return r->handlers[1];case PUT:return r->handlers[2];case DEL:return r->handlers[3];default:return NULL;}
+    switch(method){case GET:return r->handlers[0];case POST:return r->handlers[1];case PUT:return r->handlers[2];case DEL:return r->handlers[3];case PATCH:return r->handlers[4];default:return NULL;}
 }
 static const char *allow(const route *r){
-    unsigned mask=0;for(size_t i=0;i<4U;i++)if(r->handlers[i])mask|=1U<<i;
+    unsigned mask=0;for(size_t i=0;i<5U;i++)if(r->handlers[i])mask|=1U<<i;
     switch(mask){
     case GET:return "GET,HEAD";
     case POST:return "POST";
     case PUT:return "PUT";
     case DEL:return "DELETE";
+    case PATCH:return "PATCH";
+    case PATCH|DEL:return "PATCH,DELETE";
+    case GET|PATCH|DEL:return "GET,HEAD,PATCH,DELETE";
     case GET|POST:return "GET,HEAD,POST";
     case GET|PUT:return "GET,HEAD,PUT";
     case PUT|DEL:return "PUT,DELETE";
@@ -198,7 +225,7 @@ static void canonical_uuid(char out[37],const unsigned char bytes[16]){
     }
     out[at]=0;
 }
-vr_subtitle_gateway_plan vr_subtitle_gateway_classify(const vr_subtitle_gateway_proof *proof,
+vr_browser_gateway_plan vr_browser_gateway_classify(const vr_browser_gateway_proof *proof,
     const char *method,size_t method_len,const char *raw,size_t len){
     vr_subtitle_gateway_plan out={0};
     if(!proof||!proof->trusted_complete_raw_target||!proof->browser_authenticated||
@@ -212,13 +239,25 @@ vr_subtitle_gateway_plan vr_subtitle_gateway_classify(const vr_subtitle_gateway_
     const char *question=memchr(raw,'?',len);
     size_t path_len=question?(size_t)(question-raw):len;
     if(question){out.query_present=true;out.query_offset=path_len+1U;out.query_length=len-out.query_offset;}
-    static const char prefix[]="/api/v1/subtitle/";
-    if(path_len<=sizeof(prefix)-1U||memcmp(raw,prefix,sizeof(prefix)-1U)){
-        out.decision=VR_SUBTITLE_GATEWAY_NOT_OUTER_ROUTE;out.status=404U;return out;
+    static const struct {
+        const char *prefix,*refusal;
+        vr_browser_gateway_domain domain;
+    } domains[]={
+        {"/api/v1/subtitle/","subtitle browser operation not found",VR_BROWSER_DOMAIN_SUBTITLE},
+        {"/api/v1/bilibili/","bilibili browser operation not found",VR_BROWSER_DOMAIN_BILIBILI},
+        {"/api/v1/youtube/","youtube browser operation not found",VR_BROWSER_DOMAIN_YOUTUBE}
+    };
+    const char *refusal=NULL;
+    for(size_t i=0;i<sizeof(domains)/sizeof(domains[0]);i++){
+        size_t n=strlen(domains[i].prefix);
+        if(path_len>n&&!memcmp(raw,domains[i].prefix,n)){
+            out.domain=domains[i].domain;refusal=domains[i].refusal;break;
+        }
     }
+    if(!refusal){out.decision=VR_SUBTITLE_GATEWAY_NOT_OUTER_ROUTE;out.status=404U;return out;}
     if(path_len>=VR_SUBTITLE_GATEWAY_PATH_CAP)return out;
     out.decision=VR_SUBTITLE_GATEWAY_OUTER_REFUSAL;out.status=404U;
-    out.detail="subtitle browser operation not found";
+    out.detail=refusal;
     pieces p;
     static const size_t nested=sizeof("/api/v1")-1U;
     if(!split(raw+nested,path_len-nested,&p))return out;
@@ -262,4 +301,14 @@ vr_subtitle_gateway_plan vr_subtitle_gateway_classify(const vr_subtitle_gateway_
     }
     out.handler=call;out.route_template=raw_route->pattern;
     out.decision=VR_SUBTITLE_GATEWAY_HANDLER_PLAN;out.status=0;return out;
+}
+
+vr_subtitle_gateway_plan vr_subtitle_gateway_classify(const vr_subtitle_gateway_proof *proof,
+    const char *method,size_t method_len,const char *raw,size_t len){
+    vr_subtitle_gateway_plan plan=vr_browser_gateway_classify(proof,method,method_len,raw,len);
+    if(plan.domain==VR_BROWSER_DOMAIN_BILIBILI||plan.domain==VR_BROWSER_DOMAIN_YOUTUBE){
+        return (vr_subtitle_gateway_plan){.decision=VR_SUBTITLE_GATEWAY_NOT_OUTER_ROUTE,.status=404U,
+            .query_present=plan.query_present,.query_offset=plan.query_offset,.query_length=plan.query_length};
+    }
+    return plan;
 }

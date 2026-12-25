@@ -18,6 +18,11 @@ typedef enum {
     VR_SUBTITLE_GATEWAY_TYPED_REJECT,
     VR_SUBTITLE_GATEWAY_HANDLER_PLAN
 } vr_subtitle_gateway_decision;
+/* Generic browser domains share raw parser/outer/native matching.
+ * Existing subtitle entry point is restricted to its own domain. */
+typedef enum {
+    VR_BROWSER_DOMAIN_NONE=0,VR_BROWSER_DOMAIN_SUBTITLE,VR_BROWSER_DOMAIN_BILIBILI,VR_BROWSER_DOMAIN_YOUTUBE
+} vr_browser_gateway_domain;
 typedef enum {
     VR_SUBTITLE_PARAM_NONE=0,VR_SUBTITLE_PARAM_STRING,VR_SUBTITLE_PARAM_UUID
 } vr_subtitle_gateway_param;
@@ -25,6 +30,7 @@ typedef enum {
 #define VR_SUBTITLE_GATEWAY_TARGET_CAP 4096U
 typedef struct {
     vr_subtitle_gateway_decision decision;
+    vr_browser_gateway_domain domain;
     unsigned status; /* 0 for held/handler plan (never HTTP success) */
     const char *detail; /* NULL for inner body/extractor hold */
     const char *allow; /* original method mismatch header projection */
@@ -40,5 +46,11 @@ typedef struct {
  * Never call a concrete route by normalizing/reassembling the decoded path.
  * Handler plan is an intent, not authorization or evidence of migration. */
 vr_subtitle_gateway_plan vr_subtitle_gateway_classify(const vr_subtitle_gateway_proof *,
+    const char *method,size_t method_len,const char *raw_target,size_t target_len);
+/* Generic exact nested /api/v1/{subtitle,bilibili,youtube}/... policy,
+ * same trusted raw-target and browser auth prerequisites. No dispatch. */
+typedef vr_subtitle_gateway_proof vr_browser_gateway_proof;
+typedef vr_subtitle_gateway_plan vr_browser_gateway_plan;
+vr_browser_gateway_plan vr_browser_gateway_classify(const vr_browser_gateway_proof *,
     const char *method,size_t method_len,const char *raw_target,size_t target_len);
 #endif
