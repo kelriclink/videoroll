@@ -105,8 +105,9 @@ static int failure(const char *error,const struct timespec *start,char **respons
     int n=snprintf(out,sizeof(out),"{\"ok\":false,\"status_code\":null,\"elapsed_ms\":%lld,\"text\":\"\",\"segments\":0,\"error\":\"invalid input: %s\"}",elapsed,error);
     return n>0&&(size_t)n<sizeof(out)?literal_response(200,out,response):500;
 }
-int vr_subtitle_asr_test_preflight(vr_asr_test_kind kind,const char *body,size_t length,
-                                  const atomic_bool *cancelled,char **response,bool *plain){
+int vr_subtitle_asr_test_qualify(vr_asr_test_kind kind,const char *body,size_t length,
+                                  const atomic_bool *cancelled,char **response,bool *plain,bool *qualified){
+    if(qualified)*qualified=false;
     if(!response||!plain)return 500;
     *response=NULL;*plain=false;
     if(!alive(cancelled))return literal_response(503,"{\"detail\":\"ASR test interrupted\"}",response);
@@ -143,6 +144,7 @@ int vr_subtitle_asr_test_preflight(vr_asr_test_kind kind,const char *body,size_t
         }
         if((status=bool_check(root,"vad_enabled",response))||
            (status=bool_check(root,"condition_on_previous_text",response)))goto done;
+        if(qualified)*qualified=true;
         goto held;
     }
     case VR_ASR_TEST_GROQ: {
@@ -153,6 +155,7 @@ int vr_subtitle_asr_test_preflight(vr_asr_test_kind kind,const char *body,size_t
         if(!equals(model,"whisper-large-v3")&&!equals(model,"whisper-large-v3-turbo")){
             status=failure("Groq Whisper model must be whisper-large-v3 or whisper-large-v3-turbo",&started,response);goto done;
         }
+        if(qualified)*qualified=true;
         goto held;
     }
     case VR_ASR_TEST_CLOUDFLARE: {
@@ -166,6 +169,7 @@ int vr_subtitle_asr_test_preflight(vr_asr_test_kind kind,const char *body,size_t
         if(!valid_cf_model(trimmed(root,"model",""))){
             status=failure("Cloudflare Workers AI model must be a valid @cf/ model ID",&started,response);goto done;
         }
+        if(qualified)*qualified=true;
         goto held;
     }
     }
@@ -175,6 +179,11 @@ done:
     yyjson_doc_free(doc);
     if(copy)vr_crypto_clear(copy,length+YYJSON_PADDING_SIZE);
     free(copy);
-    if(!alive(cancelled)){free(*response);*response=NULL;*plain=false;status=literal_response(503,"{\"detail\":\"ASR test interrupted\"}",response);}
+    if(!alive(cancelled)){free(*response);*response=NULL;*plain=false;if(qualified)*qualified=false;status=literal_response(503,"{\"detail\":\"ASR test interrupted\"}",response);}
     return status;
+}
+
+int vr_subtitle_asr_test_preflight(vr_asr_test_kind kind,const char *body,size_t length,
+                                  const atomic_bool *cancelled,char **response,bool *plain){
+    return vr_subtitle_asr_test_qualify(kind,body,length,cancelled,response,plain,NULL);
 }

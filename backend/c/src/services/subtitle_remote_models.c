@@ -451,17 +451,19 @@ done:
  * its existing URL suffix, token decode and response semantics. */
 void vr_subtitle_diagnostic_result_clear(vr_subtitle_diagnostic_result *out) {
     if(!out)return;
-    yyjson_doc_free(out->model.envelope);memset(out,0,sizeof(*out));
+    yyjson_doc_free(out->model.envelope);
+    if(out->raw){vr_crypto_clear(out->raw,out->raw_capacity);free(out->raw);}
+    memset(out,0,sizeof(*out));
 }
-bool vr_subtitle_diagnostic_https_post(const char *url,const char *token,size_t token_n,
+static bool diagnostic_post(const char *url,const char *token,size_t token_n,
     const char *payload,size_t payload_n,const char *user_agent,uint64_t timeout_ms,
-    size_t max_bytes,bool chat,const atomic_bool *cancel,
+    size_t max_bytes,bool chat,bool raw_wire,bool multipart,const atomic_bool *cancel,
     vr_subtitle_diagnostic_result *out,vr_error *e) {
     if(!out)return false;
     memset(out,0,sizeof(*out));out->model.outcome=VR_MODEL_LOCAL_ERROR;
 #if !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
     (void)url;(void)token;(void)token_n;(void)payload;(void)payload_n;(void)user_agent;
-    (void)timeout_ms;(void)max_bytes;(void)chat;(void)cancel;
+    (void)timeout_ms;(void)max_bytes;(void)chat;(void)raw_wire;(void)multipart;(void)cancel;
     vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle provider execution is not qualified");
     return false;
 #else
@@ -471,7 +473,8 @@ bool vr_subtitle_diagnostic_https_post(const char *url,const char *token,size_t 
     if(!url||strlen(url)>BASE_MAX||!raw_clean(url,strlen(url))||
        !payload||!payload_n||payload_n>256U*1024U||!max_bytes||max_bytes>CATALOG_FRAME_MAX||
        timeout_ms<1000U||timeout_ms>600000U||(token_n&&!token)||token_n>8192U||
-       (user_agent&&strcmp(user_agent,"Index-Translate-Client/1.0"))) {
+       (user_agent&&strcmp(user_agent,"Index-Translate-Client/1.0"))||
+       (multipart&&!raw_wire)||(raw_wire&&(chat||user_agent))) {
         vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid subtitle diagnostic transport arguments");return false;
     }
     if(!catalog_alive(cancel)){out->model.outcome=VR_MODEL_CANCELED;return false;}
@@ -504,7 +507,9 @@ bool vr_subtitle_diagnostic_https_post(const char *url,const char *token,size_t 
     if(!vr_curl_runtime_init(e))goto done;
     b.data=malloc(max_bytes);curl=curl_easy_init();
     if(!b.data||!curl)goto done;
-    headers=curl_slist_append(NULL,"Content-Type: application/json");
+    headers=curl_slist_append(NULL,multipart?
+        "Content-Type: multipart/form-data; boundary=" VR_ASR_WIRE_BOUNDARY:
+        "Content-Type: application/json");
     if(!headers)goto done;
     if(token_n){
         header=malloc(token_n+23U);if(!header)goto done;
@@ -546,6 +551,7 @@ bool vr_subtitle_diagnostic_https_post(const char *url,const char *token,size_t 
         out->model.outcome=VR_MODEL_OVERSIZED;
         out->model.oversized_declared=rc==CURLE_FILESIZE_EXCEEDED||(declared>=0&&(uint64_t)declared>max_bytes);
     }else if(rc!=CURLE_OK||!status)out->model.outcome=status?VR_MODEL_READ_ERROR:VR_MODEL_TRANSPORT_ERROR;
+    else if(raw_wire)out->model.outcome=VR_MODEL_SUCCESS;
     else {
         char *ct=NULL;bool sse=false;
         (void)curl_easy_getinfo(curl,CURLINFO_CONTENT_TYPE,&ct);
@@ -554,6 +560,10 @@ bool vr_subtitle_diagnostic_https_post(const char *url,const char *token,size_t 
         if(vr_model_decode_chat(b.data,b.n,sse,max_bytes,&out->model.envelope,e))
             out->model.outcome=VR_MODEL_SUCCESS;
         else out->model.outcome=e&&e->code==VR_ERROR_OUT_OF_MEMORY?VR_MODEL_LOCAL_ERROR:VR_MODEL_INVALID_JSON;
+    }
+    if(raw_wire&&rc==CURLE_OK&&!b.overflow&&
+       (out->model.outcome==VR_MODEL_SUCCESS||out->model.outcome==VR_MODEL_HTTP_ERROR)){
+        out->raw=b.data;out->raw_length=b.n;out->raw_capacity=max_bytes;out->raw_complete=true;b.data=NULL;
     }
     finished=true;
 done:
@@ -568,5 +578,26 @@ done:
     if(!finished&&out->model.outcome!=VR_MODEL_CANCELED)
         vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle diagnostic destination or setup held");
     return finished;
+#endif
+}
+
+bool vr_subtitle_diagnostic_https_post(const char *url,const char *token,size_t token_n,
+    const char *payload,size_t payload_n,const char *user_agent,uint64_t timeout_ms,
+    size_t max_bytes,bool chat,const atomic_bool *cancel,
+    vr_subtitle_diagnostic_result *out,vr_error *e){
+    return diagnostic_post(url,token,token_n,payload,payload_n,user_agent,timeout_ms,max_bytes,
+        chat,false,false,cancel,out,e);
+}
+bool vr_subtitle_diagnostic_asr_post(const char *url,const char *token,size_t token_n,
+    const char *payload,size_t payload_n,bool multipart,const atomic_bool *cancel,
+    vr_subtitle_diagnostic_result *out,vr_error *e){
+#if !defined(VR_WITH_UNQUALIFIED_ASR_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_ASR_DIAGNOSTICS != 1 || \
+    !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
+    (void)url;(void)token;(void)token_n;(void)payload;(void)payload_n;(void)multipart;(void)cancel;
+    if(out){memset(out,0,sizeof(*out));out->model.outcome=VR_MODEL_LOCAL_ERROR;}
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"ASR diagnostic wire execution is not qualified");return false;
+#else
+    return diagnostic_post(url,token,token_n,payload,payload_n,NULL,30000U,2U*1024U*1024U,
+        false,true,multipart,cancel,out,e);
 #endif
 }
