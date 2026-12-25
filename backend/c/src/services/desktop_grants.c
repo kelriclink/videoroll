@@ -7,7 +7,9 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <yyjson.h>
 #include <time.h>
 
 #define SECRET_LIMIT 8192U
@@ -30,6 +32,26 @@ static bool gate_valid(const vr_desktop_grants_gate *gate,bool proxy) {
         gate->raw_target_validated && gate->ordered_cookie_headers_validated &&
         (!proxy || gate->trusted_proxy_scope_validated);
 }
+
+/* B172 private raw listener request. No constructor, registrar or caller
+ * exists. Independent authority remains false even in manually opted builds.
+ * Its eventual sole owner must prove exact raw bytes/header framing, proxy
+ * identity+overwrite, one request lifecycle and off-loop DB execution. */
+struct vr_desktop_listener_request {
+    vr_db_pool *db;
+    const char *legacy_secret; /* immutable config owned by trusted listener */
+    vr_desktop_span method,target;
+    const vr_desktop_span *cookies;
+    size_t cookie_count;
+    vr_desktop_grants_proxy_headers proxy;
+    bool raw_valid,ordered_headers,private_proxy,no_body,consumed;
+};
+static bool listener_authority(void){return false;}
+static bool live_listener(const vr_desktop_listener_request *r,bool proxy){
+    return listener_authority()&&r&&r->raw_valid&&r->ordered_headers&&
+        (!proxy||r->private_proxy);
+}
+
 static bool nonblank(const char *text,size_t limit) {
     if (!text) return false;
     size_t n=strnlen(text,limit+1U),start,length;
@@ -146,15 +168,15 @@ static const char *create_detail(vr_desktop_result value) {
     default:return internal;
     }
 }
-unsigned vr_desktop_grants_issue(vr_db_pool *db,const char *secret,
-    const vr_desktop_grants_gate *gate,const vr_desktop_span *cookies,size_t n,
-    vr_desktop_span body,vr_desktop_grants_reply *reply) {
+static unsigned issue_core(vr_db_pool *db,const char *secret,
+    const vr_desktop_grants_gate *gate,const vr_desktop_listener_request *listener,
+    const vr_desktop_span *cookies,size_t n,vr_desktop_span body,vr_desktop_grants_reply *reply) {
     if(!reply)return 500U;
     vr_desktop_grants_reply_clear(reply);
     char owner[65]={0},token[44]={0},hash[65]={0},id[37]={0},expiry[40]={0};
     vr_db_result *row=NULL;vr_error err;vr_error_clear(&err);
     unsigned status=500U;const char *detail=internal;
-    if(!gate_valid(gate,false)||!authenticate(db,secret,cookies,n,owner)){
+    if((!gate_valid(gate,false)&&!live_listener(listener,false))||!authenticate(db,secret,cookies,n,owner)){
         status=401U;detail=disabled;goto done;
     }
     vr_desktop_request request;
@@ -197,6 +219,11 @@ done:
     if(status!=200U)vr_desktop_grants_reply_clear(reply);
     return finish(reply,status,detail);
 }
+unsigned vr_desktop_grants_issue(vr_db_pool *db,const char *secret,
+    const vr_desktop_grants_gate *gate,const vr_desktop_span *cookies,size_t n,
+    vr_desktop_span body,vr_desktop_grants_reply *reply) {
+    return issue_core(db,secret,gate,NULL,cookies,n,body,reply);
+}
 static vr_desktop_span col(vr_db_result *row,size_t index) {
     size_t n=0;const char *s=vr_db_result_value(row,0U,index,&n);return (vr_desktop_span){s,n};
 }
@@ -212,15 +239,15 @@ static const char *scope_detail(vr_desktop_result value) {
     default:return denied;
     }
 }
-unsigned vr_desktop_grants_authorize(vr_db_pool *db,const char *secret,
-    const vr_desktop_grants_gate *gate,const vr_desktop_span *cookies,size_t n,
-    const vr_desktop_grants_proxy_headers *headers,vr_desktop_grants_reply *reply) {
+static unsigned authorize_core(vr_db_pool *db,const char *secret,
+    const vr_desktop_grants_gate *gate,const vr_desktop_listener_request *listener,
+    const vr_desktop_span *cookies,size_t n,const vr_desktop_grants_proxy_headers *headers,vr_desktop_grants_reply *reply) {
     if(!reply)return 500U;
     vr_desktop_grants_reply_clear(reply);
     char owner[65]={0},now[40]={0};vr_desktop_scope scope={0};
     vr_db_transaction *tx=NULL;vr_db_result *row=NULL,*time_row=NULL,*update=NULL;
     vr_error err;vr_error_clear(&err);unsigned status=500U;const char *detail=internal;
-    if(!gate_valid(gate,true)||!authenticate(db,secret,cookies,n,owner)){
+    if((!gate_valid(gate,true)&&!live_listener(listener,true))||!authenticate(db,secret,cookies,n,owner)){
         status=401U;detail=disabled;goto done;
     }
     /* Trusted proxy transport must prove singleton occurrence and absence.
@@ -287,4 +314,170 @@ done:
     if(tx)vr_db_transaction_rollback(tx);
     vr_crypto_clear(&scope,sizeof(scope));vr_crypto_clear(owner,sizeof(owner));vr_crypto_clear(now,sizeof(now));
     return finish(reply,status,detail);
+}
+
+unsigned vr_desktop_grants_authorize(vr_db_pool *db,const char *secret,
+    const vr_desktop_grants_gate *gate,const vr_desktop_span *cookies,size_t n,
+    const vr_desktop_grants_proxy_headers *headers,vr_desktop_grants_reply *reply) {
+    return authorize_core(db,secret,gate,NULL,cookies,n,headers,reply);
+}
+
+/* The future trusted listener owns this ticket from header admission to
+ * frame completion or abort; no socket or worker registration in B172. */
+#define LISTENER_COOKIE_BYTES 32768U
+#define LISTENER_COOKIE_COUNT 128U
+struct vr_desktop_listener_ticket {
+    vr_desktop_listener_request proof;
+    vr_desktop_span cookies[LISTENER_COOKIE_COUNT];
+    char cookie_bytes[LISTENER_COOKIE_BYTES],secret[SECRET_LIMIT+1U];
+    unsigned char body[VR_DESKTOP_GRANT_BODY_MAX];
+    size_t received;
+    int64_t deadline;
+};
+static bool listener_active(int64_t deadline,const atomic_bool *cancel){
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)||t.tv_sec<0||t.tv_sec>INT64_MAX/1000-1)return false;
+    return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000<deadline&&
+        (!cancel||!atomic_load(cancel));
+}
+static bool listener_empty(const vr_desktop_listener_reply *r){
+    return r&&!r->handled&&!r->json&&!r->length&&!r->effect_attempted;
+}
+void vr_desktop_listener_reply_clear(vr_desktop_listener_reply *r){
+    if(!r)return;
+    if(r->json){vr_crypto_clear(r->json,r->length);free(r->json);}
+    *r=(vr_desktop_listener_reply){0};
+}
+static unsigned listener_reply(vr_desktop_listener_reply *r,unsigned status,
+    const char *detail,const vr_desktop_grants_reply *grant,bool effect){
+    if(!listener_empty(r))return 409U;
+    r->handled=true;r->status=status;r->effect_attempted=effect;
+    if(status==204U)return status;
+    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o=d?yyjson_mut_obj(d):NULL;
+    bool ok=o!=NULL;
+    if(ok&&grant&&status==200U){
+        ok=yyjson_mut_obj_add_strcpy(d,o,"token",grant->token)&&
+            yyjson_mut_obj_add_strcpy(d,o,"desktop_type",grant->desktop_type)&&
+            yyjson_mut_obj_add_strcpy(d,o,"resource_id",grant->resource_id)&&
+            yyjson_mut_obj_add_strcpy(d,o,"expires_at",grant->expires_at)&&
+            yyjson_mut_obj_add_uint(d,o,"reconnect_limit",grant->reconnect_limit);
+    }else if(ok){
+        ok=yyjson_mut_obj_add_strcpy(d,o,"detail",detail?detail:internal);
+    }
+    if(ok){yyjson_mut_doc_set_root(d,o);r->json=yyjson_mut_write(d,0,&r->length);}
+    yyjson_mut_doc_free(d);
+    /* A failed post-commit receipt is not a rollback or permission to retry. */
+    if(!r->json){r->length=0;r->status=500U;}
+    return r->status;
+}
+void vr_desktop_listener_abort(vr_desktop_listener_ticket **owned){
+    if(!owned||!*owned)return;
+    vr_desktop_listener_ticket *t=*owned;*owned=NULL;
+    vr_crypto_clear(t,sizeof(*t));free(t);
+}
+static bool listener_headers_bounded(const vr_desktop_listener_request *r){
+    if(!r->cookies||r->cookie_count>LISTENER_COOKIE_COUNT)return false;
+    size_t total=0;
+    for(size_t i=0;i<r->cookie_count;i++){
+        vr_desktop_span s=r->cookies[i];
+        if(!s.data||s.length>LISTENER_COOKIE_BYTES-total)return false;
+        total+=s.length;
+    }
+    return true;
+}
+static bool copy_listener(vr_desktop_listener_ticket *t,const vr_desktop_listener_request *r){
+    if(!r->db||!r->legacy_secret||!listener_headers_bounded(r))return false;
+    size_t k=strnlen(r->legacy_secret,SECRET_LIMIT+1U);
+    if(!k||k>SECRET_LIMIT)return false;
+    memcpy(t->secret,r->legacy_secret,k+1U);
+    size_t at=0;
+    for(size_t i=0;i<r->cookie_count;i++){
+        vr_desktop_span s=r->cookies[i];
+        if(!s.data||s.length>LISTENER_COOKIE_BYTES-at)return false;
+        memcpy(t->cookie_bytes+at,s.data,s.length);
+        t->cookies[i]=(vr_desktop_span){t->cookie_bytes+at,s.length};
+        at+=s.length;
+    }
+    /* Snapshot exact header order and bytes, not a normalized reconstructed
+     * cookie. Config epoch/lifetime is an opaque listener qualification. */
+    t->proof.db=r->db;t->proof.legacy_secret=t->secret;
+    t->proof.cookies=t->cookies;t->proof.cookie_count=r->cookie_count;
+    t->proof.raw_valid=true;t->proof.ordered_headers=true;t->proof.consumed=true;
+    return true;
+}
+unsigned vr_desktop_listener_begin(vr_desktop_listener_request *r,int64_t deadline,
+    const atomic_bool *cancel,vr_desktop_listener_ticket **out,vr_desktop_listener_reply *reply){
+    if(!out||*out||!listener_empty(reply))return 409U;
+    if(!live_listener(r,false))return listener_reply(reply,501U,"desktop listener not qualified",NULL,false);
+    if(r->consumed)return listener_reply(reply,409U,"conflict: desktop request already consumed",NULL,false);
+    r->consumed=true;
+    if(!eq(r->method,"POST")||!eq(r->target,"/api/v1/desktop/grants"))
+        return listener_reply(reply,404U,"resource not found: unsupported route",NULL,false);
+    if(!listener_active(deadline,cancel))
+        return listener_reply(reply,503U,"desktop request interrupted",NULL,false);
+    vr_desktop_listener_ticket *t=calloc(1,sizeof(*t));
+    if(!t)return listener_reply(reply,500U,internal,NULL,false);
+    t->deadline=deadline;
+    char owner[65]={0};
+    bool auth=copy_listener(t,r)&&authenticate(t->proof.db,t->secret,t->cookies,t->proof.cookie_count,owner);
+    vr_crypto_clear(owner,sizeof(owner));
+    if(!auth){vr_desktop_listener_abort(&t);return listener_reply(reply,401U,disabled,NULL,false);}
+    if(!listener_active(deadline,cancel)){vr_desktop_listener_abort(&t);return listener_reply(reply,503U,"desktop request interrupted",NULL,false);}
+    *out=t;return 100U; /* internal admission sentinel, NOT HTTP 100 Continue */
+}
+unsigned vr_desktop_listener_feed(vr_desktop_listener_ticket **owned,const void *bytes,
+    size_t n,const atomic_bool *cancel,vr_desktop_listener_reply *reply){
+    if(!owned||!*owned||!listener_empty(reply))return 409U;
+    vr_desktop_listener_ticket *t=*owned;
+    if(!live_listener(&t->proof,false)||!listener_active(t->deadline,cancel)){
+        vr_desktop_listener_abort(owned);return listener_reply(reply,503U,"desktop request interrupted",NULL,false);
+    }
+    if(n>VR_DESKTOP_GRANT_BODY_MAX-t->received||(n&&!bytes)){
+        vr_desktop_listener_abort(owned);
+        return listener_reply(reply,413U,create_detail(VR_DESKTOP_PAYLOAD_TOO_LARGE),NULL,false);
+    }
+    if(n)memcpy(t->body+t->received,bytes,n);
+    t->received+=n;return 100U;
+}
+unsigned vr_desktop_listener_finish(vr_desktop_listener_ticket **owned,bool complete_frame,
+    const atomic_bool *cancel,vr_desktop_listener_reply *reply){
+    if(!owned||!*owned||!listener_empty(reply))return 409U;
+    vr_desktop_listener_ticket *t=*owned;
+    if(!live_listener(&t->proof,false)||!listener_active(t->deadline,cancel)){
+        vr_desktop_listener_abort(owned);return listener_reply(reply,503U,"desktop request interrupted",NULL,false);
+    }
+    if(!complete_frame){
+        vr_desktop_listener_abort(owned);
+        return listener_reply(reply,413U,create_detail(VR_DESKTOP_PAYLOAD_TOO_LARGE),NULL,false);
+    }
+    /* One attempt, reauth at issue_core before typed body parsing. Even an
+     * ambiguous insert or receipt allocation failure consumes the ticket. */
+    *owned=NULL;
+    vr_desktop_grants_reply grant={0};
+    unsigned status=issue_core(t->proof.db,t->secret,NULL,&t->proof,t->cookies,t->proof.cookie_count,
+        (vr_desktop_span){(const char *)t->body,t->received},&grant);
+    unsigned result=listener_reply(reply,status,grant.detail,&grant,true);
+    vr_desktop_grants_reply_clear(&grant);vr_desktop_listener_abort(&t);
+    return result;
+}
+unsigned vr_desktop_listener_authorize(vr_desktop_listener_request *r,int64_t deadline,
+    const atomic_bool *cancel,vr_desktop_listener_reply *reply){
+    if(!listener_empty(reply))return 409U;
+    if(!live_listener(r,true))return listener_reply(reply,501U,"desktop proxy listener not qualified",NULL,false);
+    if(r->consumed)return listener_reply(reply,409U,"conflict: desktop request already consumed",NULL,false);
+    r->consumed=true;
+    if(!eq(r->method,"GET")||(!eq(r->target,"/desktop/authorize")&&!eq(r->target,"/api/v1/desktop/authorize")))
+        return listener_reply(reply,404U,"resource not found: unsupported route",NULL,false);
+    if(!r->no_body||!listener_active(deadline,cancel)||!listener_headers_bounded(r)||
+       r->proxy.original_uri.length>VR_DESKTOP_GRANT_URI_MAX||r->proxy.grant.length>VR_DESKTOP_GRANT_URI_MAX||
+       r->proxy.resource.length>VR_DESKTOP_GRANT_URI_MAX)
+        return listener_reply(reply,503U,"desktop proxy request not qualified",NULL,false);
+    /* Exact proxy scope only, cookie auth precedes policy and row-lock.
+     * The 403 may durably revoke/expire/exhaust and 204 may consume one
+     * reconnect; never retry a handled authorization on delivery failure. */
+    vr_desktop_grants_reply grant={0};
+    unsigned status=authorize_core(r->db,r->legacy_secret,NULL,r,r->cookies,r->cookie_count,&r->proxy,&grant);
+    unsigned result=listener_reply(reply,status,grant.detail,NULL,true);
+    vr_desktop_grants_reply_clear(&grant);return result;
 }

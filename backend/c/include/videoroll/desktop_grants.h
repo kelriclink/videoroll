@@ -1,6 +1,7 @@
 #ifndef VIDEOROLL_DESKTOP_GRANTS_H
 #define VIDEOROLL_DESKTOP_GRANTS_H
 
+#include <stdatomic.h>
 #include "videoroll/db.h"
 #include "videoroll/desktop_grants_policy.h"
 
@@ -47,5 +48,32 @@ unsigned vr_desktop_grants_authorize(vr_db_pool *db, const char *legacy_secret,
 /* Call after consuming the response, even on failure. Token is returned only
  * by successful issuance; never log or persist the plaintext token. */
 void vr_desktop_grants_reply_clear(vr_desktop_grants_reply *reply);
+
+
+/* B172 dormant private listener lifecycle. Request authority is opaque and
+ * unminted; no constructor or normal server caller. The trusted worker must
+ * provide a complete raw literal target, exact ordered header occurrences,
+ * framed body and proxy-derived overwrite proof. Numeric flags do not grant it.
+ * Reply must be zero initialized. Owned body contains sensitive token on 200;
+ * deliver once without logging and clear. effect_attempted prohibits retries
+ * even after a response allocation/disconnect failure or ambiguous DB commit. */
+typedef struct vr_desktop_listener_request vr_desktop_listener_request;
+typedef struct vr_desktop_listener_ticket vr_desktop_listener_ticket;
+typedef struct {
+    unsigned status;
+    bool handled,effect_attempted;
+    char *json;
+    size_t length;
+} vr_desktop_listener_reply;
+unsigned vr_desktop_listener_begin(vr_desktop_listener_request *,int64_t deadline,
+    const atomic_bool *,vr_desktop_listener_ticket **,vr_desktop_listener_reply *);
+unsigned vr_desktop_listener_feed(vr_desktop_listener_ticket **,const void *,size_t,
+    const atomic_bool *,vr_desktop_listener_reply *);
+unsigned vr_desktop_listener_finish(vr_desktop_listener_ticket **,bool complete_frame,
+    const atomic_bool *,vr_desktop_listener_reply *);
+void vr_desktop_listener_abort(vr_desktop_listener_ticket **);
+unsigned vr_desktop_listener_authorize(vr_desktop_listener_request *,int64_t deadline,
+    const atomic_bool *,vr_desktop_listener_reply *);
+void vr_desktop_listener_reply_clear(vr_desktop_listener_reply *);
 
 #endif
