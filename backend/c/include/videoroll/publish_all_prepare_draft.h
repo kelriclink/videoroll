@@ -3,6 +3,7 @@
 #include "videoroll/config.h"
 #include "videoroll/db.h"
 #include "videoroll/publish_review.h"
+#include "videoroll/publish_prepared_admission.h"
 #include <stdatomic.h>
 /* Internal adapters supplied by a separately qualified runtime only.
  * No HTTP field can set these proofs. A successful media probe covers
@@ -22,4 +23,12 @@ typedef struct {
  * independently qualified; no repository target enables the macro. */
 int vr_publish_all_prepare_draft(vr_db_pool *,const vr_config *,const char *task,
     const char *body,size_t length,const vr_publish_all_proof_adapters *,const atomic_bool *,char **response,vr_error *);
+bool vr_publish_all_task_key_draft(const char *task,const char *key);
+/* Automatic orchestration only from trusted exact WorkItem verifier.
+ * Recheck observes upstream original/raw/render proof after preparation
+ * immediately before B118 locks/commits the parent. No HTTP caller. */
+typedef int (*vr_publish_auto_recheck)(void *,const vr_publish_auto_parent *,const atomic_bool *,vr_error *);
+int vr_publish_all_prepare_auto_draft(vr_db_pool *,const vr_config *,const vr_publish_auto_parent *,
+    const char *body,size_t length,const vr_publish_all_proof_adapters *,vr_publish_auto_recheck,void *,
+    const atomic_bool *,char **response,vr_error *);
 #endif

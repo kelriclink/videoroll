@@ -72,7 +72,7 @@ static int shared_root(const vr_config *cfg,vr_error *e){
        return fail(e,503,"service unavailable: SAU sidecar or HMAC secret not configured");
     return 200;
 }
-static bool task_key(const char *task,const char *key){
+bool vr_publish_all_task_key_draft(const char *task,const char *key){
     /* Original storage::task_asset_key; B89 repeats exact key/row/media
      * proof inside the final transaction. */
     static const char *const native[]={"raw","sub","render","dubbing","artifacts","youtube-meta","subtitles"};
@@ -99,7 +99,7 @@ static int asset(vr_db_pool *db,const char *task,const char *kind,const char *ch
     if(!vr_db_result_rows(r)){char msg[128];(void)snprintf(msg,sizeof(msg),"resource not found: task %s asset missing for SAU publication",kind);status=fail(e,404,msg);goto done;}
     size_t n=0;const char *v=vr_db_result_value(r,0,0,&n);
     if(!v||!n||n>KMAX||memchr(v,0,n)){status=fail(e,501,"publication asset key outside qualified bounds");goto done;}
-    if(!task_key(task,v)){status=fail(e,409,"conflict: SAU asset key does not match task");goto done;}
+    if(!vr_publish_all_task_key_draft(task,v)){status=fail(e,409,"conflict: SAU asset key does not match task");goto done;}
     *key=strndup(v,n);if(*key)status=200;
 done:vr_db_result_free(r);return status;
 }
@@ -193,18 +193,18 @@ static bool bili_projection(prep *t,const vr_config *cfg,const char *task,const 
     t->parts=serialize(original,MAX);out->video_parts_json=t->parts;return t->parts!=NULL;
 }
 static int prepare_bili(vr_db_pool *db,const vr_config *cfg,const char *task,yyjson_val *root,prep *t,
-    const char *video,const char *cover,const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,vr_error *e){
+    const char *video,const char *cover,bool automatic,const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,vr_error *e){
     vr_json_payload saved={0};char *normalized=NULL,*a=NULL,*b=NULL,*request=NULL;int status=500;bool plain=false;
     yyjson_doc *opts=NULL;
     vr_task_read_status read=vr_task_publish_meta_json(db,cfg->storage_root,task,&saved,e);
     if(read!=VR_TASK_READ_OK&&read!=VR_TASK_READ_ITEM_NOT_FOUND){status=fail(e,501,"Bilibili saved metadata proof unavailable");goto done;}
     if(t->meta&&!vr_publish_meta_normalize_json(t->meta,strlen(t->meta),&normalized,e)){status=400;goto done;}
-    if(saved.data&&normalized){
+    if(!automatic&&saved.data&&normalized){
         a=canonical(saved.data,e);b=canonical(normalized,e);
         if(!a||!b){status=501;goto done;}
         if(strcmp(a,b)){status=fail(e,409,"conflict: save changed Bilibili draft first");goto done;}
     }
-    const char *meta=saved.data?saved.data:normalized;
+    const char *meta=automatic?(normalized?normalized:saved.data):(saved.data?saved.data:normalized);
     if(!meta){status=fail(e,400,"invalid input: Bilibili metadata missing");goto done;}
     opts=yyjson_read(t->options,strlen(t->options),0);if(!opts)goto done;
     yyjson_val *o=yyjson_doc_get_root(opts),*mode=yyjson_obj_get(o,"typeid_mode");
@@ -307,20 +307,22 @@ item_done:
     if(*response&&length<=MAX)status=200;
 done:yyjson_mut_doc_free(d);if(status!=200){free(*response);*response=NULL;}return status;
 }
-int vr_publish_all_prepare_draft(vr_db_pool *db,const vr_config *cfg,const char *task,const char *body,size_t length,
-    const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,char **response,vr_error *e){
+static int prepare_core(vr_db_pool *db,const vr_config *cfg,const char *task,const char *body,size_t length,
+    const vr_publish_auto_parent *parent,const vr_publish_all_proof_adapters *ops,vr_publish_auto_recheck recheck,void *recheck_context,
+    const atomic_bool *cancel,char **response,vr_error *e){
     if(!response)return fail(e,500,"internal server error");*response=NULL;
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION) || VR_ENABLE_QUALIFIED_PUBLISH_ALL_PREPARATION != 1
     return fail(e,501,"publish_all preparation bridge is not qualified");
 #endif
     if(!db||!cfg||!task)return fail(e,500,"internal server error");
+    if(parent&&(!parent->task_id||strcmp(parent->task_id,task)||!recheck))return fail(e,501,"automatic publication upstream proof not qualified");
     char uuid[37];if(!vr_subtitle_uuid(task,strlen(task),uuid)||strcmp(uuid,task))return fail(e,400,"invalid input: invalid task UUID");
     if(!active(cancel))return fail(e,503,"publication preparation canceled");
     char *normalized=NULL,fp[65],*video=NULL,*cover=NULL;yyjson_doc *doc=NULL;prep targets[4]={0};
     bool mixed=mixed_enabled(),has_bili=false,missing=false;int status;
     status=vr_publish_all_decode_draft(body,length,&normalized,fp,e);if(status!=200)goto done;
     status=visible(db,task,e);if(status!=200)goto done;
-    status=vr_publish_all_targets_draft(normalized,mixed,&has_bili,e);if(status!=200)goto done;
+    status=parent?vr_publish_all_targets_auto_draft(normalized,mixed,e):vr_publish_all_targets_draft(normalized,mixed,&has_bili,e);if(status!=200)goto done;
     doc=yyjson_read(normalized,strlen(normalized),0);if(!doc){status=500;goto done;}
     yyjson_val *root=yyjson_doc_get_root(doc);
     if(!mixed){
@@ -329,8 +331,10 @@ int vr_publish_all_prepare_draft(vr_db_pool *db,const vr_config *cfg,const char 
     }
     /* Original replay comes before shared root, media, metadata/review
      * or account lookup and works after retention/credential rotation. */
-    status=fast_replay(db,task,fp,cancel,&missing,response,e);
-    if(status==200||!missing)goto done;
+    if(!parent){
+        status=fast_replay(db,task,fp,cancel,&missing,response,e);
+        if(status==200||!missing)goto done;
+    }
     if(!ops||!ops->media_probe||!ops->social_review){status=fail(e,501,"publication proof adapters not qualified");goto done;}
     status=shared_root(cfg,e);if(status!=200)goto done;
     const char *chosen_video=str(yyjson_obj_get(root,"video_key")),*chosen_cover=str(yyjson_obj_get(root,"cover_key"));
@@ -346,7 +350,7 @@ int vr_publish_all_prepare_draft(vr_db_pool *db,const vr_config *cfg,const char 
         if(!active(cancel)){status=fail(e,503,"publication preparation canceled");goto done;}
         const char *p=str(yyjson_arr_get(platforms,i));if(!p){status=501;goto done;}
         prep *t=&targets[i];status=choose_target(root,p,true,t,e);if(status!=200)goto done;
-        if(!strcmp(p,"bilibili"))status=prepare_bili(db,cfg,task,root,t,video,cover,ops,cancel,e);
+        if(!strcmp(p,"bilibili"))status=prepare_bili(db,cfg,task,root,t,video,cover,parent!=NULL,ops,cancel,e);
         else status=prepare_social(db,cfg,task,root,t,true,ops,cancel,e);
         if(status!=200)goto done;
         prepared.targets[i]=(vr_mixed_prepared_target){p,*t->account?t->account:NULL,t->meta,t->options,!strcmp(p,"bilibili")?&t->bili:NULL};
@@ -354,8 +358,26 @@ int vr_publish_all_prepare_draft(vr_db_pool *db,const vr_config *cfg,const char 
     if(!active(cancel)){status=fail(e,503,"publication preparation canceled");goto done;}
     /* B89 repeats replay under lock, then all target/account/asset and
      * original file/ledger proof before atomic mixed intent commit. */
-    status=vr_mixed_publish_prepared(db,&prepared,cancel,response,e);
+    if(parent){
+        status=recheck(recheck_context,parent,cancel,e);if(status!=200)goto done;
+        status=vr_mixed_publish_prepared_auto(db,&prepared,parent,cancel,response,e);
+    }else status=vr_mixed_publish_prepared(db,&prepared,cancel,response,e);
 done:
     for(size_t i=0;i<4U;++i)clear(&targets[i]);free(normalized);free(video);free(cover);yyjson_doc_free(doc);
     if(status!=200){free(*response);*response=NULL;}return status;
+}
+
+int vr_publish_all_prepare_draft(vr_db_pool *db,const vr_config *cfg,const char *task,const char *body,size_t length,
+    const vr_publish_all_proof_adapters *ops,const atomic_bool *cancel,char **response,vr_error *e){
+    return prepare_core(db,cfg,task,body,length,NULL,ops,NULL,NULL,cancel,response,e);
+}
+int vr_publish_all_prepare_auto_draft(vr_db_pool *db,const vr_config *cfg,const vr_publish_auto_parent *parent,
+    const char *body,size_t length,const vr_publish_all_proof_adapters *ops,vr_publish_auto_recheck recheck,void *context,
+    const atomic_bool *cancel,char **response,vr_error *e){
+    if(!response)return fail(e,500,"internal server error");*response=NULL;
+#if !defined(VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION) || VR_ENABLE_QUALIFIED_EXPLICIT_AFTER_RENDER_PUBLICATION != 1 || !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
+    return fail(e,501,"automatic after_render upstream admission is not enabled");
+#endif
+    if(!parent||!recheck)return fail(e,501,"automatic publication upstream proof not qualified");
+    return prepare_core(db,cfg,parent->task_id,body,length,parent,ops,recheck,context,cancel,response,e);
 }

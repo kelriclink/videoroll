@@ -15,4 +15,5 @@ int vr_publish_mixed_receipt_tx(vr_db_transaction *tx,const char *task_id,
  * fingerprint and target eligibility; no HTTP route/DB effect. */
 int vr_publish_all_decode_draft(const char *body,size_t length,char **canonical,char fingerprint_hex[65],vr_error *);
 int vr_publish_all_targets_draft(const char *canonical,bool native_mixed,bool *has_bili,vr_error *);
+int vr_publish_all_targets_auto_draft(const char *canonical,bool native_mixed,vr_error *);
 #endif

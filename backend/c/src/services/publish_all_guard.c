@@ -101,13 +101,13 @@ static bool fingerprint(const char *s,char out[65]){
     return true;
 }
 static bool bypass(yyjson_val *const v[FIELDS]){return yyjson_get_bool(v[SKIP])||yyjson_get_bool(v[FORCE])||yyjson_get_bool(v[FRESH]);}
-static int target_preflight(yyjson_val *const v[FIELDS],bool mixed,bool bili,vr_error *e){
+static int target_preflight(yyjson_val *const v[FIELDS],bool mixed,bool bili,bool automatic,vr_error *e){
     if(mixed&&!present(v[PLATFORMS]))return fail(e,400,"invalid input: explicit platforms required");
     if(!bili&&(bypass(v)||present(v[PARTS])||present(v[MODE])))return fail(e,400,"invalid input: multi-platform V2 SAU does not support review bypass, forced retry, fresh batch or video_parts");
     if(!present(v[PLATFORMS]))return fail(e,400,"invalid input: publish_all requires an explicit platform list; no hidden targets are selected");
     size_t n=yyjson_arr_size(v[PLATFORMS]);
     if(!bili&&(n<1||n>3))return fail(e,400,"invalid input: publish_all requires 1–3 SAU platforms");
-    if(bili&&(n<2||n>4||bypass(v)))return fail(e,400,"invalid input: native publication requires explicit targets without bypass or forced retry");
+    if(bili&&(n<(automatic?1U:2U)||n>4||bypass(v)))return fail(e,400,"invalid input: native publication requires explicit targets without bypass or forced retry");
     unsigned seen=0;size_t i,max;yyjson_val *p,*k,*value;
     yyjson_arr_foreach(v[PLATFORMS],i,max,p){
         int j=platform(p);
@@ -270,7 +270,7 @@ int vr_publish_all_guard(vr_db_pool *db,const vr_config *cfg,const char *task,co
     size_t i,max;yyjson_val *p;
     yyjson_arr_foreach(v[PLATFORMS],i,max,p)if(platform(p)==0)bili=true;
     if(bili&&!mixed){status=fail(e,409,"conflict: native mixed publication requires native-only outbox and explicit native SAU/mixed opt-in");goto done;}
-    status=target_preflight(v,mixed,bili,e);if(status!=200)goto done;status=500;
+    status=target_preflight(v,mixed,bili,false,e);if(status!=200)goto done;status=500;
     if(mixed&&(!integer_only(yyjson_doc_get_root(input))||negative_zero(body,length))){
         status=fail(e,501,"mixed receipt numeric fingerprint is not qualified");goto done;
     }
@@ -317,6 +317,16 @@ int vr_publish_all_targets_draft(const char *canonical,bool native_mixed,bool *h
     size_t i,max;yyjson_val *p;
     yyjson_arr_foreach(v[PLATFORMS],i,max,p)if(platform(p)==0)*has_bili=true;
     int status=*has_bili&&!native_mixed?fail(e,409,"conflict: native mixed publication requires native-only outbox and explicit native SAU/mixed opt-in"):
-        target_preflight(v,native_mixed,*has_bili,e);
+        target_preflight(v,native_mixed,*has_bili,false,e);
     yyjson_doc_free(d);return status;
+}
+
+int vr_publish_all_targets_auto_draft(const char *canonical,bool native_mixed,vr_error *e){
+    if(!canonical||strlen(canonical)>LIMIT)return fail(e,500,"internal server error");
+    if(!native_mixed)return fail(e,409,"conflict: native mixed publication requires native-only outbox and explicit native SAU/mixed opt-in");
+    yyjson_doc *d=yyjson_read(canonical,strlen(canonical),0);yyjson_val *v[FIELDS]={0};
+    if(!d||!fields(yyjson_doc_get_root(d),v)){yyjson_doc_free(d);return fail(e,501,"publish_all canonical projection not qualified");}
+    size_t i,max;yyjson_val *p;bool bili=false;
+    yyjson_arr_foreach(v[PLATFORMS],i,max,p)if(platform(p)==0)bili=true;
+    int status=target_preflight(v,true,bili,true,e);yyjson_doc_free(d);return status;
 }

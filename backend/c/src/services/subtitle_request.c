@@ -997,3 +997,11 @@ void vr_subtitle_request_free(vr_subtitle_request *request) {
     free(request->render);
     free(request->after_render_publish_json);
 }
+
+bool vr_subtitle_validate_after_render_draft(const char *raw,size_t length,char **normalized,vr_error *error){
+    if(!normalized)return invalid(error,"invalid after_render PublishAllRequest");
+    *normalized=NULL;vr_json_document *doc=NULL;
+    bool ok=raw&&length&&length<=2U*1024U*1024U&&vr_json_parse(raw,length,2U*1024U*1024U,&doc,error)&&
+        standalone_publish_payload(doc,vr_json_root_value(doc),normalized,error);
+    vr_json_document_free(doc);return ok;
+}

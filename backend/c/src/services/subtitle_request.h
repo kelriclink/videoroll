@@ -44,4 +44,5 @@ bool vr_subtitle_asset_digest(vr_db_transaction *tx, const char *root,
                               const char *task, const char *kind, const char *key,
                               char digest[65], vr_error *error);
 
+bool vr_subtitle_validate_after_render_draft(const char *raw,size_t length,char **normalized,vr_error *);
 #endif
