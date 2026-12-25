@@ -218,6 +218,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_asr_settings.c
         src/services/subtitle_asr_test.c
         src/services/subtitle_asr_execution.c
+        src/services/remote_asr_admission.c
         src/services/asr_diagnostic_media.c
         src/services/subtitle_model_proxy_test.c
         src/services/subtitle_model_proxy_execution.c
