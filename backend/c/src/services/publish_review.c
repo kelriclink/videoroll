@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/publish_review.h"
+#include "videoroll/publish_review_model_runtime.h"
 
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
@@ -544,15 +545,20 @@ static bool run_time(char out[64]){
     else snprintf(out+k,64-k,".%09ld+00:00",ts.tv_nsec);
     return true;
 }
-int vr_publish_review_run(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
-    const atomic_bool *cancel,char **response,bool *plain_error,vr_error *err){
+int vr_publish_review_run_with_transport(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
+    const atomic_bool *cancel,vr_review_transport transport,void *transport_context,
+    char **response,bool *plain_error,vr_error *err){
     int status=500;*response=NULL;*plain_error=false;vr_error_clear(err);
-    vr_json_document *input=NULL,*meta_doc=NULL,*settings=NULL,*result=NULL;
+#if !defined(VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT) || VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT != 1
+    if(transport)return run_fail(err,501,"AI publication review transport is not enabled");
+#endif
+    vr_json_document *input=NULL,*meta_doc=NULL,*settings=NULL,*result=NULL,*model_doc=NULL;
     vr_db_transaction *tx=NULL;vr_db_result *row=NULL;
-    char *saved=NULL,*provided=NULL,*meta=NULL,*cfg=NULL,*sub=NULL,*title=NULL,*summary=NULL,*reason=NULL,*lower[3]={NULL};
+    char *saved=NULL,*provided=NULL,*meta=NULL,*cfg=NULL,*sub=NULL,*title=NULL,*summary=NULL,*reason=NULL,*model_report=NULL,*lower[3]={NULL};
     size_t saved_n=0,provided_n=0,cfg_n=0,sub_n=0,chars=0,n[3]={0},ln[3]={0};
     const char *text[3]={NULL},*matches[300];size_t match_n[300],matched=0;
-    UCaseMap *map=NULL;char fp[65],now[64];bool enabled=true;
+    UCaseMap *map=NULL;char fp[65],now[64];bool enabled=true,approved=false,missing=false;
+    const char *mode=NULL,*risk=NULL;
     if(!body||!length||length>RUN_REVIEW_BODY_MAX||!run_depth(body,length)||
        !vr_json_parse(body,length,RUN_REVIEW_BODY_MAX,&input,err)){
         *plain_error=true;status=run_fail(err,400,"Failed to parse the request body as JSON");goto done;}
@@ -603,39 +609,94 @@ int vr_publish_review_run(vr_db_pool *db,const char *root,const char *task,const
             for(size_t k=0;k<3;k++)if(wl&&memmem(lower[k],ln[k],w,wl)){hit=true;break;}
             free(w);if(hit){matches[matched]=word;match_n[matched++]=wn;}
         }
-        if(!matched){status=run_fail(err,501,"AI publication review is not migrated");goto done;}
-        size_t rn=strlen("命中违禁词：");for(size_t i=0;i<matched;i++)rn+=match_n[i]+(i?2U:0U);
-        reason=malloc(rn+1U);if(!reason)goto done;
-        size_t pos=strlen("命中违禁词：");memcpy(reason,"命中违禁词：",pos);
-        for(size_t i=0;i<matched;i++){if(i){memcpy(reason+pos,", ",2);pos+=2;}memcpy(reason+pos,matches[i],match_n[i]);pos+=match_n[i];}
-        reason[pos]=0;if(!run_time(now))goto done;
+        if(matched){
+            mode="blocked_words";risk="blocked_word";
+            size_t rn=strlen("命中违禁词：");for(size_t i=0;i<matched;i++)rn+=match_n[i]+(i?2U:0U);
+            reason=malloc(rn+1U);if(!reason)goto done;
+            size_t pos=strlen("命中违禁词：");memcpy(reason,"命中违禁词：",pos);
+            for(size_t i=0;i<matched;i++){if(i){memcpy(reason+pos,", ",2);pos+=2;}memcpy(reason+pos,matches[i],match_n[i]);pos+=match_n[i];}
+            reason[pos]=0;
+        }else{
+            /* Preserve current public HTTP gate until a vetted actual adapter
+             * is integrated. No client input can supply that adapter. */
+            if(!transport){status=run_fail(err,501,"AI publication review is not migrated");goto done;}
+            missing=!*title&&!*summary&&sub_n==0;
+            if(missing){
+                mode="input_missing";risk="input_missing";reason=strdup("缺少可供审核的标题、简介或字幕");
+                if(!reason)goto done;
+            }else{
+                const char *rules="";size_t rules_n=0;
+                (void)vr_json_value_is_string(settings,vr_json_object_get_value(settings,vr_json_root_value(settings),"ai_rules"),&rules,&rules_n);
+                if(!rules)rules="";
+                /* Snapshot and fingerprint are captured; Rust performs its
+                 * model calls without an open task/settings transaction. No
+                 * advisory or task row lock may span provider IO/usage writes. */
+                vr_db_transaction_rollback(tx);tx=NULL;
+                int model_status=vr_review_model_run(db,task,
+                   (vr_review_text){title,strlen(title)},(vr_review_text){summary,strlen(summary)},
+                   (vr_review_text){sub,sub_n},(vr_review_text){rules,rules_n},transport,transport_context,cancel,&model_report,err);
+                if(model_status==502){
+                    vr_error_clear(err);mode="config_missing";risk="review_unavailable";
+                    reason=strdup("AI 审核无法完成，请检查模型配置与服务并重试");
+                    if(!reason)goto done;
+                }else if(model_status==200){
+                    mode="ai";
+                    if(!model_report||!vr_json_parse(model_report,strlen(model_report),65536U,&model_doc,err)||
+                       !vr_json_object_bool(model_doc,"approved",&approved))goto done;
+                }else{status=model_status;goto done;}
+            }
+        }
+        if(!run_time(now))goto done;
     }
     if(!vr_json_parse("{}",2,16,&result,err)||
        !vr_json_object_set_bool(result,"enabled",enabled,err)||!vr_json_object_set_bool(result,"checked",enabled,err)||
-       !(enabled?vr_json_object_set_bool(result,"ok",false,err):vr_json_object_set_null(result,"ok",err))||
-       !(enabled?vr_json_object_set_string(result,"reason",reason,strlen(reason),err):vr_json_object_set_null(result,"reason",err))||
+       !(enabled?vr_json_object_set_bool(result,"ok",approved,err):vr_json_object_set_null(result,"ok",err))||
        !vr_json_object_set_string_array(result,"matched_blocked_words",matches,match_n,matched,err)||
-       !(enabled?vr_json_object_set_string(result,"review_mode","blocked_words",13,err):vr_json_object_set_null(result,"review_mode",err))||
-       !vr_json_object_set_string_array(result,"risk_tags",enabled?(const char*[]){"blocked_word"}:NULL,enabled?(size_t[]){12}:NULL,enabled?1:0,err)||
-       !vr_json_object_set_string(result,"title",title,strlen(title),err)||!vr_json_object_set_string(result,"summary",summary,strlen(summary),err)||
+       !(enabled?vr_json_object_set_string(result,"review_mode",mode,strlen(mode),err):vr_json_object_set_null(result,"review_mode",err))||
+       !(missing?vr_json_object_set_null(result,"title",err):vr_json_object_set_string(result,"title",title,strlen(title),err))||
+       !(missing?vr_json_object_set_null(result,"summary",err):vr_json_object_set_string(result,"summary",summary,strlen(summary),err))||
        !vr_json_object_set_i64(result,"subtitle_chars",(int64_t)chars,err)||
-       !(enabled?vr_json_object_set_string(result,"checked_at",now,strlen(now),err):vr_json_object_set_null(result,"checked_at",err))||
-       !vr_json_write(result,response,&length,err))goto done;
+       !(enabled?vr_json_object_set_string(result,"checked_at",now,strlen(now),err):vr_json_object_set_null(result,"checked_at",err)))goto done;
+    if(model_doc){
+        vr_json_value m=vr_json_root_value(model_doc);
+        static const char *fields[]={"reason","risk_tags","batches_total","batches_checked"};
+        for(size_t i=0;i<sizeof(fields)/sizeof(*fields);i++){
+            vr_json_value value=vr_json_object_get_value(model_doc,m,fields[i]);
+            if(!value||!vr_json_object_copy_value_last(result,fields[i],model_doc,value,err))goto done;
+        }
+    }else if(!(enabled?vr_json_object_set_string(result,"reason",reason,strlen(reason),err):vr_json_object_set_null(result,"reason",err))||
+       !vr_json_object_set_string_array(result,"risk_tags",risk?&risk:NULL,risk?(size_t[]){strlen(risk)}:NULL,risk?1:0,err))goto done;
+    if(!vr_json_write(result,response,&length,err))goto done;
     if(cancel&&atomic_load(cancel))goto done;
     if(enabled){
-        const char *p[]={task,fp,*response};
-        if(!run_exec(tx,"UPDATE tasks SET publish_review_fingerprint=$2,publish_review_approved=false,publish_review_result=$3::jsonb,publish_review_checked_at=now() WHERE id=$1::uuid AND runtime_owner='rust'",3,p,err))goto done;
-        if(cancel&&atomic_load(cancel))goto done;
-        if(!vr_db_transaction_commit(tx,err)){tx=NULL;goto done;}tx=NULL;
+        const char *p[]={task,fp,approved?"true":"false",*response};
+        static const char sql[]="UPDATE tasks SET publish_review_fingerprint=$2,publish_review_approved=$3::boolean,publish_review_result=$4::jsonb,publish_review_checked_at=now() WHERE id=$1::uuid AND runtime_owner='rust'";
+        if(tx){
+            if(!run_exec(tx,sql,4,p,err))goto done;
+            if(cancel&&atomic_load(cancel))goto done;
+            if(!vr_db_transaction_commit(tx,err)){tx=NULL;goto done;}tx=NULL;
+        }else{
+            /* One independent original UPDATE after actual review. Concurrent
+             * settings/meta changes cannot turn this snapshot into current
+             * approval: GET and ensure_approved compare its fingerprint. */
+            vr_db_result *written=NULL;
+            bool ok=vr_db_query_params(db,sql,4,p,&written,err);
+            vr_db_result_free(written);if(!ok)goto done;
+        }
     }
     status=200;
 done:
     if(status!=200){free(*response);*response=NULL;}
     if(status==500)vr_error_set(err,VR_ERROR_INTERNAL,"internal server error");
     vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);
-    vr_json_document_free(input);vr_json_document_free(meta_doc);vr_json_document_free(settings);vr_json_document_free(result);
-    free(saved);free(provided);free(meta);free(cfg);free(sub);free(title);free(summary);free(reason);
+    vr_json_document_free(input);vr_json_document_free(meta_doc);vr_json_document_free(settings);vr_json_document_free(result);vr_json_document_free(model_doc);
+    free(saved);free(provided);free(meta);free(cfg);free(sub);free(title);free(summary);free(reason);free(model_report);
     for(size_t i=0;i<3;i++)free(lower[i]);
     if(map)ucasemap_close(map);
     return status;
+}
+
+int vr_publish_review_run(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
+    const atomic_bool *cancel,char **response,bool *plain_error,vr_error *err){
+    return vr_publish_review_run_with_transport(db,root,task,body,length,cancel,NULL,NULL,response,plain_error,err);
 }

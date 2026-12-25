@@ -147,6 +147,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_diagnostic_execution.c
         src/services/translation_fit.c
         src/services/publish_review.c
+        src/services/publish_review_model_core.c
+        src/services/publish_review_model_runtime.c
         src/services/task_publish_reconcile.c
         src/services/task_read.c
         src/services/task_playout.c

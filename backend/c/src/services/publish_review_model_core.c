@@ -192,63 +192,86 @@ static bool replace_reason(owned_text *reason,const char *prefix,size_t prefix_n
     free(reason->data);*reason=(owned_text){p,prefix_n+tail.length};
     return true;
 }
-int vr_review_model_aggregate(const vr_review_model_plan *plan,
-                              const vr_review_text *envelopes,size_t count,
-                              char **response,const char **detail) {
-    if (!response||!detail) return 500;
+struct vr_review_model_accumulator {
+    owned_text risks[REVIEW_RISK_MAX],reason;
+    size_t risk_n,checked,total;
+    bool approved,failed;
+};
+vr_review_model_accumulator *vr_review_model_accumulator_new(size_t total){
+    if(!total)return NULL;
+    vr_review_model_accumulator *a=calloc(1,sizeof(*a));
+    if(a){a->approved=true;a->total=total;}
+    return a;
+}
+void vr_review_model_accumulator_free(vr_review_model_accumulator *a){
+    if(!a)return;
+    free(a->reason.data);
+    for(size_t k=0;k<a->risk_n;k++)free(a->risks[k].data);
+    free(a);
+}
+int vr_review_model_accumulator_accept(vr_review_model_accumulator *a,
+    vr_review_text envelope,bool *complete,const char **detail){
+    if(!detail||!complete)return 500;
+    *complete=false;*detail="review core allocation failed";
+    if(!a||a->failed||!a->approved||a->checked>=a->total)return 500;
+    report r={0};
+    int status=parse_report(envelope,&r,detail);
+    if(status!=200){a->failed=true;return status;}
+    a->checked++;
+    for(size_t j=0;j<r.count;j++){
+        bool duplicate=false;
+        for(size_t k=0;k<a->risk_n;k++)if(same(a->risks[k],r.tags[j]))duplicate=true;
+        if(a->risk_n<REVIEW_RISK_MAX&&!duplicate){
+            a->risks[a->risk_n++]=r.tags[j];r.tags[j]=(owned_text){NULL,0};
+        }
+    }
+    char prefix[96];int n=0;
+    if(!r.approved){
+        a->approved=false;
+        n=snprintf(prefix,sizeof(prefix),"第 %zu/%zu 批未通过：",a->checked,a->total);
+    }
+    bool ok=n>=0&&(size_t)n<sizeof(prefix)&&replace_reason(&a->reason,prefix,(size_t)n,r.reason);
+    report_clear(&r);
+    if(!ok){a->failed=true;*detail="review core allocation failed";return 500;}
+    *complete=!a->approved||a->checked==a->total;*detail=NULL;return 200;
+}
+int vr_review_model_accumulator_finish(vr_review_model_accumulator *a,char **response,const char **detail){
+    if(!response||!detail)return 500;
     *response=NULL;*detail="review core allocation failed";
-    if (!plan || !plan->windows || !plan->count || (count && !envelopes)) return 500;
-    owned_text risks[REVIEW_RISK_MAX]={0},reason={0};
-    size_t risk_n=0,checked=0;
-    bool approved=true;
+    if(!a||a->failed||!a->checked||(a->approved&&a->checked!=a->total))return 500;
+    if(a->approved&&a->total>1U){
+        char all[96];int n=snprintf(all,sizeof(all),"全部 %zu 批审核通过",a->total);
+        if(n<0||(size_t)n>=sizeof(all)||!replace_reason(&a->reason,all,(size_t)n,(owned_text){"",0}))return 500;
+    }
     int status=500;
-    yyjson_mut_doc *out=NULL;
-    for (size_t i=0;i<plan->count;i++) {
-        report r={0};
-        vr_review_text envelope=i<count?envelopes[i]:(vr_review_text){NULL,0};
-        status=parse_report(envelope,&r,detail);
-        if (status!=200) goto done;
-        checked++;
-        for (size_t j=0;j<r.count;j++) {
-            bool duplicate=false;
-            for (size_t k=0;k<risk_n;k++) if (same(risks[k],r.tags[j])) duplicate=true;
-            if (risk_n<REVIEW_RISK_MAX && !duplicate) {
-                risks[risk_n++]=r.tags[j];r.tags[j]=(owned_text){NULL,0};
-            }
-        }
-        char prefix[96];int n=0;
-        if (!r.approved) {
-            approved=false;
-            n=snprintf(prefix,sizeof(prefix),"第 %zu/%zu 批未通过：",i+1U,plan->count);
-        }
-        bool ok=n>=0 && (size_t)n<sizeof(prefix) &&
-            replace_reason(&reason,prefix,(size_t)n,r.reason);
-        report_clear(&r);
-        if (!ok) { status=500;*detail="review core allocation failed";goto done; }
-        if (!approved) break;
-    }
-    if (approved && plan->count>1U) {
-        char all[96];int n=snprintf(all,sizeof(all),"全部 %zu 批审核通过",plan->count);
-        if (n<0 || (size_t)n>=sizeof(all) || !replace_reason(&reason,all,(size_t)n,(owned_text){"",0})) {
-            status=500;*detail="review core allocation failed";goto done;
-        }
-    }
-    status=500;*detail="review core allocation failed";
-    out=yyjson_mut_doc_new(NULL);
+    yyjson_mut_doc *out=yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root=out?yyjson_mut_obj(out):NULL,*tags=out?yyjson_mut_arr(out):NULL;
-    if (!root || !tags ||
-        !yyjson_mut_obj_add_bool(out,root,"approved",approved) ||
-        !yyjson_mut_obj_add_val(out,root,"reason",yyjson_mut_strncpy(out,reason.data,reason.length)) ||
-        !yyjson_mut_obj_add_val(out,root,"risk_tags",tags) ||
-        !yyjson_mut_obj_add_uint(out,root,"batches_total",(uint64_t)plan->count) ||
-        !yyjson_mut_obj_add_uint(out,root,"batches_checked",(uint64_t)checked)) goto done;
-    for (size_t k=0;k<risk_n;k++)
-        if (!yyjson_mut_arr_append(tags,yyjson_mut_strncpy(out,risks[k].data,risks[k].length))) goto done;
+    if(!root||!tags||
+       !yyjson_mut_obj_add_bool(out,root,"approved",a->approved)||
+       !yyjson_mut_obj_add_val(out,root,"reason",yyjson_mut_strncpy(out,a->reason.data,a->reason.length))||
+       !yyjson_mut_obj_add_val(out,root,"risk_tags",tags)||
+       !yyjson_mut_obj_add_uint(out,root,"batches_total",(uint64_t)a->total)||
+       !yyjson_mut_obj_add_uint(out,root,"batches_checked",(uint64_t)a->checked))goto done;
+    for(size_t k=0;k<a->risk_n;k++)if(!yyjson_mut_arr_append(tags,yyjson_mut_strncpy(out,a->risks[k].data,a->risks[k].length)))goto done;
     yyjson_mut_doc_set_root(out,root);
     *response=yyjson_mut_write(out,0,NULL);
-    if (*response) { status=200;*detail=NULL; }
+    if(*response){status=200;*detail=NULL;}
 done:
-    yyjson_mut_doc_free(out);free(reason.data);
-    for (size_t k=0;k<risk_n;k++) free(risks[k].data);
-    return status;
+    yyjson_mut_doc_free(out);return status;
+}
+int vr_review_model_aggregate(const vr_review_model_plan *plan,
+                              const vr_review_text *envelopes,size_t count,
+                              char **response,const char **detail){
+    if(!response||!detail)return 500;
+    *response=NULL;*detail="review core allocation failed";
+    if(!plan||!plan->windows||!plan->count||(count&&!envelopes))return 500;
+    vr_review_model_accumulator *a=vr_review_model_accumulator_new(plan->count);
+    if(!a)return 500;
+    int status=500;bool complete=false;
+    for(size_t i=0;i<plan->count;i++){
+        status=vr_review_model_accumulator_accept(a,i<count?envelopes[i]:(vr_review_text){NULL,0},&complete,detail);
+        if(status!=200||complete)break;
+    }
+    if(status==200&&complete)status=vr_review_model_accumulator_finish(a,response,detail);
+    vr_review_model_accumulator_free(a);return status;
 }

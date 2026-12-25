@@ -4,9 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Dormant pure core: no model, DB, transport, publication or approval write.
- * The caller supplies already-cleaned metadata/subtitle and synthetic
- * response envelopes. 501 means conservative migration/fixture hold. */
+/* Pure core: no model, DB, transport, publication or approval write.
+ * The caller supplies already-cleaned metadata/subtitle and bounded actual
+ * or isolated synthetic response envelopes. 501 means conservative hold. */
 typedef struct { const char *data; size_t length; } vr_review_text;
 typedef struct { size_t offset, length; } vr_review_window;
 typedef struct {
@@ -24,4 +24,14 @@ void vr_review_model_plan_clear(vr_review_model_plan *plan);
 int vr_review_model_aggregate(const vr_review_model_plan *plan,
                               const vr_review_text *envelopes, size_t count,
                               char **response, const char **detail);
+/* Streaming equivalent of aggregate, retaining at most 20 risk tags.
+ * One accepted envelope at a time, stop on rejection or first error;
+ * finish only after every required window or explicit model rejection. */
+typedef struct vr_review_model_accumulator vr_review_model_accumulator;
+vr_review_model_accumulator *vr_review_model_accumulator_new(size_t total);
+void vr_review_model_accumulator_free(vr_review_model_accumulator *acc);
+int vr_review_model_accumulator_accept(vr_review_model_accumulator *acc,
+    vr_review_text envelope,bool *complete,const char **detail);
+int vr_review_model_accumulator_finish(vr_review_model_accumulator *acc,
+    char **response,const char **detail);
 #endif
