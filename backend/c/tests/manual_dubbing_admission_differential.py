@@ -154,8 +154,8 @@ def main():
                 t,p=seed(receipt=("unknown",None));expect(port,t,p,reject("a queued, successful or uncertain publication blocks restart; verify external outcome first"))
                 t,p=seed(flows=(SUB,("paused","render","pending",{})));expect(port,t,p,reject("another workflow is active or paused; stop or resume it before restarting"))
             t,p=seed();sql(f"UPDATE tasks SET status='published' WHERE id='{t}'")
-            expect(cp,t,p,reject("post-publication dubbing requires original confirmed P1 reconciliation"))
-            print("PASS ownership/namespace/latest/legacy bytes+registry/receipt/state guards and C-only published partial refusal",flush=True)
+            for port in (rp,cp):expect(port,t,p,reject("post-publication dubbing requires one confirmed native Bilibili P1"))
+            print("PASS ownership/namespace/latest/legacy bytes+registry/receipt/state guards and missing P1 refusal",flush=True)
             t,p=seed()
             def attempt(port):
                 for _ in range(20):

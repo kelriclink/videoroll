@@ -2356,9 +2356,9 @@ static bool manual_dub_key(const char *key,size_t length,const char *task) {
     return !strcmp(id,task) && (native || tail!=NULL);
 }
 
-/* Manual native dubbing admission before publication. The existing
- * operation key is a durable receipt, not permission to mutate a newer
- * stage. New post-publication P2 append remains an explicitly refused scope. */
+/* Manual native dubbing admission, including the original confirmed P1
+ * exception. The operation key is a durable receipt, not permission to
+ * mutate a newer stage. No append intent or external operation is created. */
 int vr_manual_dubbing_admission(vr_db_pool *database,const vr_config *config,const char *task_id,
                                 const char *body,size_t length,const atomic_bool *cancelled,
                                 char **response,vr_error *error) {
@@ -2369,16 +2369,21 @@ int vr_manual_dubbing_admission(vr_db_pool *database,const vr_config *config,con
         " COALESCE((SELECT configuration FROM prev),'{}'::jsonb) config),"
         " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
         " SELECT gen_random_uuid(),$1::uuid,generation,'running','dubbing',CASE WHEN jsonb_typeof(config)='object' THEN"
+        " CASE WHEN $7::uuid IS NOT NULL THEN jsonb_build_object('manual_dub_operation_key',$2::text,'manual_dub_request',"
+        " jsonb_build_object('subtitle_job_id',$3::uuid,'source_video_key',$4::text,'model_path',$5::text),"
+        " 'auto_dub_p2',true,'dubbing',jsonb_build_object('enabled',true),'auto_publish',false,'auto_publish_platforms','[]'::jsonb,"
+        " 'post_publish_p2',$7::uuid,'post_publish_auto_append',false)"
+        " ||CASE WHEN $8::boolean THEN '{\"parallel_echo\":true}'::jsonb ELSE '{}'::jsonb END ELSE"
         " (config-ARRAY['source_recovery','manual_download_only','manual_download_enqueued',"
         " 'p1_first','parallel_echo','parallel_youdub','post_publish_p2','post_publish_auto_append']::text[])"
         " ||jsonb_build_object('manual_dub_operation_key',$2::text,'manual_dub_request',"
         " jsonb_build_object('subtitle_job_id',$3::uuid,'source_video_key',$4::text,'model_path',$5::text),"
         " 'auto_dub_p2',true,'dubbing',jsonb_build_object('enabled',true,'provider',$6::text),"
-        " 'auto_publish',false,'auto_publish_platforms','[]'::jsonb) ELSE config END FROM base RETURNING id,generation),"
+        " 'auto_publish',false,'auto_publish_platforms','[]'::jsonb) END ELSE config END FROM base RETURNING id,generation),"
         " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
         " SELECT gen_random_uuid(),id,$1::uuid,'dubbing',generation,'vr2:'||id::text||':dubbing:'||generation::text,'{}'::jsonb,5,'rust-v2'"
         " FROM workflow ON CONFLICT(operation_key) DO NOTHING RETURNING id),"
-        " task AS (UPDATE tasks SET status='rendered',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
+        " task AS (UPDATE tasks SET status=(CASE WHEN $7::uuid IS NOT NULL THEN 'published' ELSE 'rendered' END)::task_status,error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
         " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',jsonb_build_object('generation',generation,'stage','dubbing')"
         " FROM workflow) SELECT id::text FROM workflow";
@@ -2386,7 +2391,7 @@ int vr_manual_dubbing_admission(vr_db_pool *database,const vr_config *config,con
     vr_json_document *doc=NULL;
     vr_db_result *row=NULL;
     vr_db_transaction *tx=NULL;
-    char subtitle[37],workflow[37];
+    char subtitle[37],workflow[37],publication[37]={0};
     const char *sub_id=NULL,*raw=NULL,*op=NULL,*model="youdub:voxcpm2",*voice="reference",*provider=NULL,*value=NULL;
     size_t sub_length=0U,raw_length=0U,op_length=0U,model_length=14U,voice_length=9U;
     bool preview=false,yes=false,create=true;
@@ -2408,11 +2413,20 @@ int vr_manual_dubbing_admission(vr_db_pool *database,const vr_config *config,con
         (vr_json_object_has(doc,"model_path") && !vr_json_object_string(doc,"model_path",&model,&model_length)) ||
         (vr_json_object_has(doc,"voice") && !vr_json_object_string(doc,"voice",&voice,&voice_length)) ||
         (vr_json_object_has(doc,"preview_only") && !vr_json_object_bool(doc,"preview_only",&preview))) goto shape;
-    if (!vr_db_query_params(database,"SELECT id FROM tasks t WHERE id=$1::uuid"
+    if (!vr_db_query_params(database,"SELECT id,"
+        " CASE WHEN created_at IS NULL OR updated_at IS NULL"
+        " OR NOT isfinite(created_at) OR NOT isfinite(updated_at) THEN 'invalid'"
+        " WHEN extract(year FROM created_at AT TIME ZONE 'UTC')>262142"
+        " OR extract(year FROM updated_at AT TIME ZONE 'UTC')>262142 THEN 'invalid'"
+        " ELSE 'ok' END FROM tasks t WHERE id=$1::uuid"
         " AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",
         1,(const char *const[]){task_id},&row,error)) goto done;
     if (!vr_db_result_rows(row)) {
         status=404;vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
+    }
+    const char *task_time=vr_db_result_value(row,0U,1U,NULL);
+    if (!task_time || strcmp(task_time,"ok")) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"manual dubbing task timestamps cannot decode as Chrono UTC");goto done;
     }
     vr_db_result_free(row);row=NULL;
     bool vox=model_length==14U && !memcmp(model,"youdub:voxcpm2",14U);
@@ -2517,14 +2531,17 @@ int vr_manual_dubbing_admission(vr_db_pool *database,const vr_config *config,con
         goto finish;
     }
     vr_db_result_free(row);row=NULL;
-    if (!strcmp(task_state,"PUBLISHED")) {
-        status=409;vr_error_set(error,VR_ERROR_CONFLICT,"post-publication dubbing requires original confirmed P1 reconciliation");goto done;
+    const bool post_publish=!strcmp(task_state,"PUBLISHED");
+    if (post_publish) {
+        status=dubbing_retry_published(tx,task_id,publication,error);
+        if (status!=200) goto done;
+        status=500;
     }
     if (!strcmp(task_state,"CANCELED") || !strcmp(task_state,"PUBLISHING")) {
         status=409;vr_error_set(error,VR_ERROR_CONFLICT,"task status %s forbids stage restart",task_state);goto done;
     }
-    if (!handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
-    if (yes) {
+    if (!post_publish && !handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (!post_publish && yes) {
         status=409;vr_error_set(error,VR_ERROR_CONFLICT,"a queued, successful or uncertain publication blocks restart; verify external outcome first");goto done;
     }
     if (!vr_db_transaction_query(tx,
@@ -2567,7 +2584,8 @@ int vr_manual_dubbing_admission(vr_db_pool *database,const vr_config *config,con
         if (!yes) {
             status=409;vr_error_set(error,VR_ERROR_CONFLICT,"requested stage needs a translated SRT");goto done;
         }
-        if (!vr_db_transaction_query(tx,insert_sql,6,params,&row,error)) goto done;
+        if (!vr_db_transaction_query(tx,insert_sql,8,(const char *const[]){task_id,op,subtitle,raw,model,provider,
+            post_publish?publication:NULL,echo?"true":"false"},&row,error)) goto done;
         value=vr_db_result_value(row,0U,0U,NULL);
         if (!value || strlen(value)!=36U) goto done;
         memcpy(workflow,value,37U);vr_db_result_free(row);row=NULL;
@@ -2576,14 +2594,7 @@ finish:
     if (cancelled && atomic_load(cancelled)) {status=503;goto done;}
     if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
     tx=NULL;
-    if (!vr_db_query_params(database,
-        "SELECT jsonb_build_object('job_id',id,'status',state)::text FROM vr2_jobs"
-        " WHERE workflow_id=$1::uuid AND stage='dubbing' ORDER BY created_at DESC LIMIT 1",
-        1,(const char *const[]){workflow},&row,error)) goto done;
-    if (!vr_db_result_rows(row)) {
-        status=502;vr_error_set(error,VR_ERROR_UNAVAILABLE,"new V2 workflow has no stage job");goto done;
-    }
-    if (reply(row,0U,response,error)) status=200;
+    status=dubbing_retry_receipt(database,workflow,response,error);
     goto done;
 shape:
     status=422;vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native dubbing request fields");
