@@ -26,6 +26,7 @@ option(VR_WITH_BILI_SUBTITLE_CONTINUATION_DRAFT "Build noninstallable native sub
 option(VR_WITH_LOCKED_BILIBILI_DIRECT_DRAFT "Build noninstallable direct Bilibili locked publication source draft" OFF)
 option(VR_WITH_BILI_SUBTITLE_WIRE_ADAPTER_DRAFT "Build noninstallable Bili subtitle wire adapter" OFF)
 option(VR_WITH_BILI_COVER_SUBTITLE_BRIDGE_DRAFT "Build noninstallable cover and subtitle Worker continuation source" OFF)
+option(VR_WITH_H1_BROWSER_READ_DRAFT "Build dormant noninstallable raw H1 read adapter" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -982,6 +983,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    if(VR_WITH_H1_BROWSER_READ_DRAFT)
+        pkg_check_modules(LIBEVENT_H1 REQUIRED IMPORTED_TARGET libevent)
+        add_library(vr_h1_browser_read_draft STATIC EXCLUDE_FROM_ALL src/services/h1_browser_read_draft.c)
+        target_link_libraries(vr_h1_browser_read_draft PRIVATE vr_services PkgConfig::LIBEVENT_H1)
+        target_compile_options(vr_h1_browser_read_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+    endif()
     if(VR_WITH_EGRESS_FETCH_CONTRACT_TEST)
         add_library(vr_egress_fetch_lifecycle_draft STATIC EXCLUDE_FROM_ALL
             src/services/egress_fetch_lifecycle.c src/services/egress_fetch_contract.c
