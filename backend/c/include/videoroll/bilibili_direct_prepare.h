@@ -28,4 +28,11 @@ int vr_bili_direct_prepare_candidate(vr_db_pool *db,const vr_config *config,
  * Hard-off unless separate reviewed compile gate is enabled. */
 int vr_bili_prepared_credential_fingerprint(vr_db_pool *db,const vr_config *config,
     const char *account_id,bool *has_fingerprint,char output[65],vr_error *error);
+
+/* Dormant fixed official member check. Hard-off before DB/credentials/network
+ * unless separate named-control and named-check compile gates are enabled.
+ * No caller, route or arbitrary URL; normalized Cookie stays private. */
+int vr_bilibili_named_account_check(vr_db_pool *db,const char *account_id,
+    const atomic_bool *cancel,const atomic_bool *stopping,int64_t deadline_ms,
+    char **response,vr_error *error);
 #endif
