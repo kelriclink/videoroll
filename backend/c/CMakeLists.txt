@@ -176,6 +176,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_jobs.c
         src/services/subtitle_standalone_admission.c
         src/services/subtitle_model_upload_draft.c
+        src/services/model_zip_owned_extract.c
         src/services/subtitle_dictionary.c
         src/services/dictionary_import_core.c
         src/services/subtitle_knowledge.c
