@@ -121,6 +121,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/bilibili_type.c
         src/services/bilibili_direct.c
         src/services/manual_publish_guard.c
+        src/services/publish_prepared_admission.c
         src/services/publish_all_guard.c
         src/services/social_publish_read.c
         src/services/sau_direct_admission.c

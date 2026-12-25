@@ -193,7 +193,8 @@ static int expected_keys(yyjson_val *root,target targets[TARGET_LIMIT],size_t *n
     }
     return 200;
 }
-static int mixed_replay(vr_db_transaction *tx,const char *task,const char *fp,const atomic_bool *cancel,char **response,vr_error *e){
+int vr_publish_mixed_receipt_tx(vr_db_transaction *tx,const char *task,const char *fp,const atomic_bool *cancel,char **response,bool *missing,vr_error *e){
+    if(missing)*missing=false;
     vr_db_result *r=NULL;yyjson_doc *expected=NULL,*jobs=NULL;yyjson_mut_doc *d=NULL;
     int status=500;size_t n=0,ok=0,published=0,bytes=0;char batch[37];target targets[TARGET_LIMIT]={0};
     if(!q(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",1,&task,&r,e)||!vr_db_result_rows(r))goto done;
@@ -207,7 +208,7 @@ static int mixed_replay(vr_db_transaction *tx,const char *task,const char *fp,co
         " OR jsonb_path_exists(request_json,'strict $.** ? (@.type() == \"number\" && (@ >= 2e308 || @ <= -2e308))') THEN 'invalid'"
         " WHEN jsonb_path_exists(request_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'bounded'"
         " ELSE 'ok' END FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1' LIMIT 2 FOR UPDATE",1,&task,&r,e))goto done;
-    if(!vr_db_result_rows(r)){status=fail(e,501,"new mixed publication admission is not migrated");goto done;}
+    if(!vr_db_result_rows(r)){if(missing)*missing=true;status=fail(e,501,"new mixed publication admission is not migrated");goto done;}
     if(vr_db_result_rows(r)!=1){status=fail(e,409,"conflict: mixed batch receipt identity mismatch");goto done;}
     if(col(r,0,3,"invalid"))goto done;
     if(!col(r,0,3,"ok")){status=fail(e,501,"mixed receipt request exceeds safe decode proof");goto done;}
@@ -275,7 +276,7 @@ int vr_publish_all_guard(vr_db_pool *db,const vr_config *cfg,const char *task,co
     }
     serialized=canonical_request(v,e);
     if(!serialized||!fingerprint(serialized,fp)||!(canonical=yyjson_read(serialized,strlen(serialized),0))||!fields(yyjson_doc_get_root(canonical),cv))goto done;
-    if(mixed)status=mixed_replay(tx,task,fp,cancel,response,e);
+    if(mixed)status=vr_publish_mixed_receipt_tx(tx,task,fp,cancel,response,NULL,e);
     else{
         vr_db_transaction_rollback(tx);tx=NULL;
         status=sau_errors(db,cfg,task,cv,cancel,response,e);
