@@ -104,6 +104,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/terminal_pending.c
         src/services/terminal_native.c
         src/services/dubbing_status.c
+        src/services/dubbing_engine_control_draft.c
         src/services/index_echo_status.c
         src/services/render_management.c
         src/services/render_recovery.c
