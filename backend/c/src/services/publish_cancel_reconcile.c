@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/publish_cancel_reconcile.h"
 #include "videoroll/agent_verification.h"
+#include "sau_receipt_attest_internal.h"
 #include <yyjson.h>
 #include <stdint.h>
 #include <limits.h>
@@ -327,6 +328,34 @@ bool vr_publish_native_sau_observed_batch_reconcile_draft(vr_db_transaction *tx,
 #endif
     if(!started_at||!generation)return conflict(e,"native SAU observed batch proof is not qualified");
     return native_sau_batch_reconcile_core(tx,task,batch,job,event,generation,started_at,marker,e);
+}
+/* Independent operator confirmation, not a Worker-owned terminal lease.
+ * No existing aggregate path is loosened. This wrapper is hard OFF even if
+ * the numeric macro is defined until the separate private registry exists. */
+bool vr_publish_sau_attested_reconcile_private(vr_db_transaction *tx,const vr_sau_attest_ticket *ticket,const char *task,const char *job,
+    const char *batch,const char *account,const char *platform,const char *external_id,const char *attest,vr_error *e){
+#if defined(VR_ENABLE_QUALIFIED_SAU_RECEIPT_ATTEST_DRAFT) && VR_ENABLE_QUALIFIED_SAU_RECEIPT_ATTEST_DRAFT == 1
+    static const bool independent_registry=false;
+    if(!independent_registry||!vr_sau_attest_tx_scope_private(ticket,tx,task,job,batch,e))return conflict(e,"SAU operator aggregate authority not qualified");
+    vr_db_result *r=NULL;
+    bool ok=vr_db_transaction_query(tx,"SELECT EXISTS(SELECT 1 FROM tasks t JOIN publish_batches b ON b.id=$3::uuid AND b.task_id=t.id"
+        " JOIN publish_jobs j ON j.id=$2::uuid AND j.task_id=t.id AND j.batch_id=b.id"
+        " WHERE t.id=$1::uuid AND t.runtime_owner='rust' AND t.status<>'canceled' AND t.active_publish_batch_id=b.id AND b.request_json->>'runtime'='rust-mixed-v1'"
+        " AND j.account_id=$4::uuid AND j.platform::text=$5 AND j.state='published' AND j.external_id=$6 AND j.operation_key='publish-job:'||j.id::text"
+        " AND j.response_json->'runtime'='\"rust\"'::jsonb AND j.response_json->'driver'='\"sau\"'::jsonb AND j.response_json->'receipt_verified'='false'::jsonb"
+        " AND j.response_json->'operator_receipt'=$7::jsonb AND j.started_at IS NOT NULL AND j.lease_owner IS NULL AND j.lease_until IS NULL"
+        " AND j.xmin::text=(txid_current()%4294967296)::text AND EXISTS(SELECT 1 FROM operation_inbox i WHERE i.operation_key=j.operation_key"
+        " AND i.runtime_engine='rust-sau-publish' AND i.status='completed' AND i.lease_owner IS NULL AND i.lease_until IS NULL"
+        " AND i.request_json->>'job_id'=j.id::text AND i.result_json->>'job_id'=j.id::text AND i.result_json->>'status' IN ('submitted','unknown'))"
+        " AND (SELECT count(*) FROM outbox_events o WHERE o.operation_key=j.operation_key)=1 AND EXISTS(SELECT 1 FROM outbox_events o WHERE o.operation_key=j.operation_key"
+        " AND o.aggregate_id=j.id::text AND o.task_name='social_publisher.process_job' AND o.status='native_completed' AND o.lease_owner IS NULL AND o.lease_until IS NULL))",
+        7,(const char *const[]){task,job,batch,account,platform,external_id,attest},&r,e)&&vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");
+    vr_db_result_free(r);if(!ok)return conflict(e,"original SAU operator attestation ledger not qualified");
+    return reconcile(tx,task,batch,true,e);
+#else
+    (void)tx;(void)ticket;(void)task;(void)job;(void)batch;(void)account;(void)platform;(void)external_id;(void)attest;
+    return conflict(e,"SAU operator aggregate authority not qualified");
+#endif
 }
 bool vr_publish_cancel_mark_uncertain(vr_db_transaction *tx,const char *flow,vr_error *e){
     static const char details[]="{\"recovery\":\"unknown\",\"error\":\"native publisher canceled while external result uncertain\",\"native_bilibili\":true,\"confirmed\":false,\"verify_platform_before_retry\":true}";
