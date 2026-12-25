@@ -1,0 +1,47 @@
+#ifndef VIDEOROLL_MODEL_FS_OWNER_H
+#define VIDEOROLL_MODEL_FS_OWNER_H
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdatomic.h>
+/* Dormant local Linux owner. No root or lock provisioning, no request
+ * paths here. Anchor/root fd and expected identity are independently
+ * configured operator evidence, not client authority. */
+typedef struct vr_model_fs_owner vr_model_fs_owner;
+typedef enum {
+    VR_MODEL_FS_OK,VR_MODEL_FS_HELD,VR_MODEL_FS_NO_EFFECT,
+    VR_MODEL_FS_BUSY,VR_MODEL_FS_UNCERTAIN
+} vr_model_fs_result;
+typedef struct {
+    int anchor_fd,root_fd;
+    const char *root_leaf;
+    uint64_t anchor_dev,anchor_ino,root_dev,root_ino,root_mount;
+    uint64_t lock_dev,lock_ino;
+    bool exclusive_all_writers_and_active_model_users;
+} vr_model_fs_root_proof;
+/* Gate and real operator proof required; duplicates supplied fds, opens
+ * existing exact .vr-model-writer.lock, LOCK_EX|LOCK_NB. Retains owner
+ * if verification uncertain after acquisition; never create lock/root. */
+vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *,const char *model_name,
+    bool operator_qualified,int64_t deadline_ms,const atomic_bool *,vr_model_fs_owner **);
+vr_model_fs_result vr_model_fs_probe(vr_model_fs_owner *,bool *prior_exists);
+vr_model_fs_result vr_model_fs_stage(vr_model_fs_owner *);
+vr_model_fs_result vr_model_fs_directory(vr_model_fs_owner *,const char *path,size_t len);
+/* All parents within exact newly created stage; overwrite only existing
+ * exact regular staged file when explicit ordered ZIP duplicate allowed. */
+vr_model_fs_result vr_model_fs_file(vr_model_fs_owner *,const char *path,size_t len,bool overwrite);
+vr_model_fs_result vr_model_fs_write(vr_model_fs_owner *,const unsigned char *,size_t);
+vr_model_fs_result vr_model_fs_sync_close(vr_model_fs_owner *);
+vr_model_fs_result vr_model_fs_backup(vr_model_fs_owner *);
+vr_model_fs_result vr_model_fs_promote(vr_model_fs_owner *);
+vr_model_fs_result vr_model_fs_restore(vr_model_fs_owner *);
+vr_model_fs_result vr_model_fs_inspect(vr_model_fs_owner *,uint64_t *size);
+vr_model_fs_result vr_model_fs_remove_stage(vr_model_fs_owner *);
+vr_model_fs_result vr_model_fs_remove_backup(vr_model_fs_owner *);
+/* Known failure only: close exact file then remove exact owned stage.
+ * For an uncertain owner, all operations including cleanup fail closed. */
+vr_model_fs_result vr_model_fs_abort_file(vr_model_fs_owner *);
+/* Consumes owner only after confirmed no outstanding stage/backup/file.
+ * No blind retry on failed close; retained owner is poisoned. */
+vr_model_fs_result vr_model_fs_release(vr_model_fs_owner **);
+#endif
