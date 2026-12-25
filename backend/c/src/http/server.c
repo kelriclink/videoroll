@@ -3818,8 +3818,18 @@ static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
     bool succeeded;
     bool asynchronous = strcmp(handler, "start_source_scan") == 0;
     bool ingestion = strcmp(handler, "ingest_single") == 0;
+    bool patch=!strcmp(handler,"patch_source"),deletion=!strcmp(handler,"delete_source");
+    unsigned int mutation_status=500U;bool plain_error=false;
     bool deduped = false;
     int result;
+    /* Path extraction precedes Json extraction for the original PATCH.
+     * Never let wildcard suffixes select a source by a shorter prefix. */
+    if ((patch || deletion) && !vr_youtube_sources_mutation_path_valid(session->path))
+        return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid YouTube source ID",
+            "text/plain; charset=utf-8",NULL,NULL);
+    if (patch && !worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`",
+            "text/plain; charset=utf-8",NULL,NULL);
     if (strcmp(handler, "list_sources") == 0) {
         succeeded = vr_youtube_sources_list_json(context->database, &response,
                                                   &response_length, &error);
@@ -3829,8 +3839,8 @@ static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
             session->request_body_length, &response, &response_length, &error);
     } else if (strcmp(handler, "patch_source") == 0) {
         succeeded = vr_youtube_sources_patch_json(
-            context->database, session->path, session->request_body,
-            session->request_body_length, &response, &response_length, &error);
+            context->database,session->path,session->request_body,
+            session->request_body_length,&response,&response_length,&mutation_status,&plain_error,&error);
     } else if (strcmp(handler, "scan_source") == 0) {
         succeeded = vr_youtube_sources_scan_identity_json(
             context->database, context->config, session->request_body,
@@ -3855,6 +3865,17 @@ static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
                                                     &response, &response_length, &error);
     }
     if (!succeeded) {
+        if (patch || deletion) {
+            if (patch && plain_error) return queue_response_with_type(wsi,session,mutation_status,error.message,
+                "text/plain; charset=utf-8",NULL,NULL);
+            if (deletion) mutation_status=error.code==VR_ERROR_NOT_FOUND?404U:
+                                         error.code==VR_ERROR_INVALID_ARGUMENT?400U:500U;
+            char detail[384];
+            const char *prefix=mutation_status==400U?"invalid input: ":mutation_status==404U?"resource not found: ":"";
+            const char *message=mutation_status==500U?"internal server error":error.message;
+            (void)snprintf(detail,sizeof(detail),"%s%s",prefix,message);
+            return queue_render_management_detail(wsi,session,mutation_status,detail);
+        }
         char body[384];
         unsigned int status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
         const char *detail = "internal server error";
@@ -6353,13 +6374,14 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             status>=500?"internal server error":error.message);
         return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
     }
-    /* The original GET YouTube browser wildcard permits only literal
-     * /youtube/sources (already matched by the concrete, more-specific
-     * service adapter). Every remaining matched GET wildcard is denied
-     * after browser auth. Never forward an arbitrary decoded path or
-     * reuse the separate internal service HMAC. Raw LWS normalization
-     * is a remaining ingress qualification blocker. */
-    if (!strcmp(route->service,"orchestrator_api") && !strcmp(session->method,"GET") &&
+    /* The original GET YouTube browser wildcard permits only /youtube/sources,
+     * while PATCH and DELETE admit only /youtube/sources/{id}. The concrete
+     * more-specific adapters already own those operations. Deny every
+     * remaining GET/PATCH/DELETE wildcard after browser auth; no new write
+     * registration, arbitrary proxy, or raw-target trust. LWS normalization
+     * remains a separate ingress qualification blocker. */
+    if (!strcmp(route->service,"orchestrator_api") &&
+        (!strcmp(session->method,"GET") || !strcmp(session->method,"PATCH") || !strcmp(session->method,"DELETE")) &&
         !strcmp(route->handler,"proxy_youtube_browser_operation"))
         return queue_response(wsi,session,HTTP_STATUS_NOT_FOUND,
                               "{\"detail\":\"youtube browser operation not found\"}");

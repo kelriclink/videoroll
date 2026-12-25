@@ -32,9 +32,11 @@ bool vr_youtube_ingest_json(vr_db_pool *database, const char *body,
                             size_t body_length, bool *deduped,
                             char **json, size_t *json_length,
                             vr_error *error);
+bool vr_youtube_sources_mutation_path_valid(const char *path);
 bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
                                    const char *body, size_t body_length,
                                    char **json, size_t *json_length,
+                                   unsigned int *rejection_status,bool *plain_error,
                                    vr_error *error);
 bool vr_youtube_sources_delete_json(vr_db_pool *database, const char *path,
                                     char **json, size_t *json_length,
