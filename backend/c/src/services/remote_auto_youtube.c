@@ -764,7 +764,7 @@ done:
 }
 
 static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
-                                const char *license, const char *proof,
+                                const char *license, const char *proof, bool remote_readback,
                                 vr_remote_dispatch *dispatch, vr_error *error) {
     static const char advisory_sql[] =
         "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
@@ -784,6 +784,10 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
     static const char inbox_sql[] =
         "INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine) "
         "VALUES($1::uuid,$2::uuid,$3::uuid,'download',1,$4,'{}'::jsonb,4,'rust-v2') "
+        "ON CONFLICT(operation_key) DO NOTHING";
+    static const char remote_inbox_sql[] =
+        "INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine) "
+        "VALUES($1::uuid,$2::uuid,$3::uuid,'download',1,$4,'{}'::jsonb,$5::integer,'rust-v2') "
         "ON CONFLICT(operation_key) DO NOTHING";
     static const char event_sql[] =
         "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) "
@@ -898,13 +902,34 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
     parameters[1] = dispatch->task_id;
     parameters[2] = configuration;
     if (!execute_tx(transaction, workflow_sql, 3, parameters, error)) goto done;
+    const char *download_attempts = "4";
+    if (remote_readback) {
+        /* Rust insert_job reads this scalar from the inserted workflow even
+         * when its INSERT was suppressed or changed by a DB trigger. A
+         * missing row is a precommit database error, not a committed flow. */
+        if (!tx_query(transaction,
+            "SELECT COALESCE(configuration->'manual_download_only'='true'::jsonb,false)"
+            " AND NOT COALESCE(configuration->'manual_download_enqueued'='true'::jsonb,false)"
+            " FROM vr2_workflows WHERE id=$1::uuid",1,
+            (const char *const[]){dispatch->workflow_id},&result,error)) goto done;
+        const char *manual=vr_db_result_rows(result)==1U?vr_db_result_value(result,0U,0U,NULL):NULL;
+        if (!manual ||
+            (strcmp(manual,"t") && strcmp(manual,"f"))) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"remote workflow admission readback failed");goto done;
+        }
+        if (!strcmp(manual,"t")) download_attempts="1";
+        vr_db_result_free(result);result=NULL;
+    }
     (void)snprintf(operation_key, sizeof(operation_key),
                    "vr2:%s:download:1", dispatch->workflow_id);
     parameters[0] = job_compact;
     parameters[1] = dispatch->workflow_id;
     parameters[2] = dispatch->task_id;
     parameters[3] = operation_key;
-    if (!execute_tx(transaction, inbox_sql, 4, parameters, error)) goto done;
+    if (remote_readback) {
+        parameters[4]=download_attempts;
+        if (!execute_tx(transaction, remote_inbox_sql, 5, parameters, error)) goto done;
+    } else if (!execute_tx(transaction, inbox_sql, 4, parameters, error)) goto done;
     (void)snprintf(event_details, sizeof(event_details),
                    "{\"generation\":1,\"video_id\":\"%s\"}", video_id);
     parameters[0] = event_compact;
@@ -929,6 +954,74 @@ done:
     vr_crypto_clear(event_compact, sizeof(event_compact));
     vr_crypto_clear(unused_uuid, sizeof(unused_uuid));
     return success;
+}
+
+typedef enum {
+    VR_REMOTE_RECEIPT_OK,
+    VR_REMOTE_RECEIPT_FAILED,
+    VR_REMOTE_RECEIPT_HELD
+} vr_remote_receipt_outcome;
+
+/* Original scheduler returns Database::task then (only new intake)
+ * Scheduler::workflow, after COMMIT. Only their IDs enter the public answer,
+ * but the full typed row must decode first. Project the validation in PG to
+ * avoid transferring arbitrary historical text/configuration. No ownership
+ * or current state predicate: remote dedupe may select a historical V1 Task.
+ * Do not treat a valid but unqualified representation as a failed decode;
+ * retain the authoritative pending reservation instead (no automatic retry).
+ */
+static vr_remote_receipt_outcome remote_receipt_row(vr_db_pool *database,
+        const char *id,bool workflow,vr_error *error) {
+    static const char task_sql[] =
+        "SELECT CASE WHEN id IS NULL OR source_type IS NULL OR status IS NULL OR priority IS NULL OR created_at IS NULL OR updated_at IS NULL THEN 'invalid'"
+        " WHEN current_setting('server_encoding')<>'UTF8' OR NOT isfinite(created_at) OR NOT isfinite(updated_at)"
+        " OR EXTRACT(YEAR FROM created_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999"
+        " OR EXTRACT(YEAR FROM updated_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 'held'"
+        " WHEN COALESCE(octet_length(source_url),0)::bigint+COALESCE(octet_length(error_code),0)::bigint"
+        " +COALESCE(octet_length(error_message),0)::bigint+octet_length(source_type::text)::bigint"
+        " +octet_length(upper(status::text))::bigint>2097152 THEN 'held' ELSE 'ok' END"
+        " FROM tasks WHERE id=$1::uuid";
+    static const char workflow_sql[] =
+        "SELECT CASE WHEN id IS NULL OR task_id IS NULL OR generation IS NULL OR state IS NULL OR current_stage IS NULL"
+        " OR configuration IS NULL OR created_at IS NULL OR updated_at IS NULL THEN 'invalid'"
+        " WHEN current_setting('server_encoding')<>'UTF8' OR NOT isfinite(created_at) OR NOT isfinite(updated_at)"
+        " OR EXTRACT(YEAR FROM created_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999"
+        " OR EXTRACT(YEAR FROM updated_at AT TIME ZONE 'UTC') NOT BETWEEN 1 AND 9999 THEN 'held'"
+        " WHEN octet_length(configuration::text)>2097152 OR octet_length(state)::bigint"
+        " +octet_length(current_stage)::bigint+COALESCE(octet_length(last_error),0)::bigint>2097152 THEN 'held'"
+        " WHEN jsonb_path_exists(configuration,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') THEN 'held'"
+        " WHEN jsonb_path_exists(configuration,'strict $.** ? (@.type() == \"number\" && (@ >= 2e308 || @ <= -2e308))') THEN 'invalid'"
+        " WHEN jsonb_path_exists(configuration,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'held'"
+        " ELSE 'ok' END FROM vr2_workflows WHERE id=$1::uuid";
+    vr_db_result *row=NULL;
+    vr_remote_receipt_outcome outcome=VR_REMOTE_RECEIPT_FAILED;
+    if (!vr_db_query_params(database,workflow?workflow_sql:task_sql,1,
+                           (const char *const[]){id},&row,error)) goto done;
+    if (vr_db_result_rows(row)==0U) {
+        vr_error_set(error,VR_ERROR_NOT_FOUND,"resource not found: %s %s",workflow?"workflow":"task",id);
+        goto done;
+    }
+    const char *state=vr_db_result_rows(row)==1U?vr_db_result_value(row,0U,0U,NULL):NULL;
+    if (!state || !strcmp(state,"invalid")) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"remote scheduler committed receipt cannot decode");goto done;
+    }
+    if (!strcmp(state,"held")) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"remote scheduler committed receipt outside decode proof");
+        outcome=VR_REMOTE_RECEIPT_HELD;goto done;
+    }
+    if (strcmp(state,"ok")) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"remote scheduler committed receipt projection invalid");goto done;
+    }
+    vr_error_clear(error);outcome=VR_REMOTE_RECEIPT_OK;
+done:
+    vr_db_result_free(row);return outcome;
+}
+
+static vr_remote_receipt_outcome remote_receipt_readback(vr_db_pool *database,
+        const vr_remote_dispatch *dispatch,vr_error *error) {
+    vr_remote_receipt_outcome outcome=remote_receipt_row(database,dispatch->task_id,false,error);
+    if (outcome!=VR_REMOTE_RECEIPT_OK || dispatch->deduped) return outcome;
+    return remote_receipt_row(database,dispatch->workflow_id,true,error);
 }
 
 static bool make_response(const vr_remote_dispatch *dispatch, const char *source_id,
@@ -1011,7 +1104,7 @@ int vr_auto_youtube_post(vr_db_pool *database,const char *body,size_t body_lengt
     if (!vr_youtube_video_id_from_url(url_copy,video_id,error)) {
         status=error_status(error);goto done;
     }
-    if (!create_auto_youtube(database,video_id,license_copy,proof,&dispatch,error)) goto done;
+    if (!create_auto_youtube(database,video_id,license_copy,proof,false,&dispatch,error)) goto done;
     if (dispatch.deduped) {
         if (!vr_db_query_params(database,
             "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=$1::uuid AND"
@@ -1308,8 +1401,15 @@ static int dispatch_authorized(const vr_remote_preflight *ticket,
         result_status = remote_error_status(error);
         goto done;
     }
-    if (!create_auto_youtube(database, source_id, license, proof,
-                             &dispatch, error)) {
+    const bool created=create_auto_youtube(database,source_id,license,proof,true,&dispatch,error);
+    const vr_remote_receipt_outcome receipt=created?remote_receipt_readback(database,&dispatch,error):VR_REMOTE_RECEIPT_FAILED;
+    if (receipt==VR_REMOTE_RECEIPT_HELD) {
+        /* Rust may panic on unrepresentable Chrono timestamps; a conservative
+         * bound also cannot prove successful or failed decode. Never persist
+         * a fabricated completed/failed receipt or retry this reservation. */
+        result_status=502;goto done;
+    }
+    if (receipt!=VR_REMOTE_RECEIPT_OK) {
         vr_error dispatch_error = *error;
         if (!settle_request(database, token_hash, idempotency_key,
                             failed_response, false, error)) {
