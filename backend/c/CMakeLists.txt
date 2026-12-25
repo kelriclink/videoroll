@@ -238,6 +238,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/youtube_home_scan.c
         src/services/youtube_sources.c
         src/services/youtube_browser_bridge.c
+        src/services/youtube_source_provider_result.c
         src/infra/net/trusted_proxy.c
         src/infra/net/curl_runtime.c
     )
