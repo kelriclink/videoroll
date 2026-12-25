@@ -117,6 +117,10 @@ typedef struct {
     const vr_download_job_lease *lease;
     bool *suspended;
     double pause_at, heartbeat_at;
+    /* Optional, only installed for an owned explicit manual reuse lease. */
+    bool (*scope_check)(void *context, vr_error *error);
+    void *scope_context;
+    double scope_at;
 } verification_guard;
 
 static double verification_now(void) {
@@ -128,6 +132,10 @@ static double verification_now(void) {
 static bool verification_active(void *context, vr_error *error) {
     verification_guard *guard = context;
     double now = verification_now();
+    if (guard->scope_check && now<=0.0) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"manual scope clock unavailable");
+        return false;
+    }
     if (now >= guard->pause_at) {
         if (!vr_download_queue_paused(guard->database, guard->suspended, error)) {
             vr_error_set(error, VR_ERROR_INTERNAL, "verification pause check failed");
@@ -138,6 +146,12 @@ static bool verification_active(void *context, vr_error *error) {
             return false;
         }
         guard->pause_at = now + 5.0;
+    }
+    /* Check scope before extending a lease whose proof may have changed.
+     * Poll during controlled hashing and child waits, not for NULL callers. */
+    if (guard->scope_check && now>=guard->scope_at) {
+        if (!guard->scope_check(guard->scope_context,error)) return false;
+        guard->scope_at=now+1.0;
     }
     if (now >= guard->heartbeat_at) {
         bool held = false;
@@ -153,6 +167,14 @@ static bool verification_active(void *context, vr_error *error) {
         guard->heartbeat_at = now + 30.0;
     }
     return true;
+}
+
+/* Force scope at an I/O boundary, with no added DB call for existing
+ * ordinary/recovery callers. Never invoke while holding the settle tx. */
+static bool verification_scope_boundary(verification_guard *guard,vr_error *error) {
+    if (!guard || !guard->scope_check) return true;
+    guard->scope_at=0.0;
+    return verification_active(guard,error);
 }
 
 static void probe_child_io_exit(int error_fd,int cause) {
@@ -180,6 +202,12 @@ static bool probe_duration_impl(const char *binary, int file, verification_guard
         vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"ffprobe spawn pipe failed");return false;
     }
 
+    if (!verification_scope_boundary(guard,error)) {
+        close(output[0]);close(output[1]);
+        if (spawn_error[0]>=0) close(spawn_error[0]);
+        if (spawn_error[1]>=0) close(spawn_error[1]);
+        return false;
+    }
     pid_t child = fork();
     if (child == 0) {
         if (spawn_error[0]>=0) close(spawn_error[0]);
@@ -274,6 +302,8 @@ static bool probe_duration_impl(const char *binary, int file, verification_guard
             vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"ffprobe spawn failed");return false;
         }
     }
+    /* The child has been reaped. Accept no probe output after scope drift. */
+    if (!verification_scope_boundary(guard,error)) return false;
     if (!complete || waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         if (rust_errors && complete && waited==child) {
             vr_error_set(error,VR_ERROR_UNAVAILABLE,
@@ -348,7 +378,7 @@ bool vr_download_probe_duration(const char *binary, int file,
 bool vr_download_probe_duration_worker(vr_db_pool *database, const vr_config *config,
     const vr_download_job_lease *lease, bool *suspended, int file,
     int64_t *milliseconds, vr_error *error) {
-    verification_guard guard = {database,config,lease,suspended,0.0,0.0};
+    verification_guard guard = {.database=database,.config=config,.lease=lease,.suspended=suspended};
     return probe_duration(config->ffprobe_binary,file,&guard,milliseconds,error);
 }
 
@@ -559,6 +589,65 @@ static bool ordinary_verified_checksum(const char *sha) {
     return sha && strlen(sha)==64U && strspn(sha,"0123456789abcdefABCDEF")==64U;
 }
 
+/* Immutable registered-raw proof captured before the manual enqueue claim.
+ * The scope is local to this attempt; no new transport or fresh admission. */
+typedef struct {
+    vr_db_pool *database;
+    const vr_download_job_lease *lease;
+    const char *url,*asset_id,*key,*sha,*size;
+} manual_reuse_scope;
+
+static bool manual_reuse_scope_check(void *context,vr_error *error) {
+    const manual_reuse_scope *scope=context;
+    const vr_download_job_lease *lease=scope->lease;
+    vr_db_transaction *tx=NULL;
+    vr_db_result *row=NULL;
+    bool okay=false;
+    char generation[16];
+    (void)snprintf(generation,sizeof(generation),"%d",lease->generation);
+    /* Bound server-side proof work without changing a pooled connection's
+     * global settings. The existing pool-acquire timeout still applies;
+     * synchronous libpq socket I/O is not an absolute wall-clock deadline. */
+    if (!vr_db_transaction_begin(scope->database,&tx,error) ||
+        !vr_db_transaction_query(tx,"SET TRANSACTION READ ONLY",0,NULL,&row,error)) goto done;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='1s'",0,NULL,&row,error)) goto done;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SET LOCAL lock_timeout='250ms'",0,NULL,&row,error)) goto done;
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,
+        "SELECT EXISTS(SELECT 1 FROM tasks t JOIN vr2_workflows w ON w.task_id=t.id"
+        " JOIN vr2_jobs j ON j.workflow_id=w.id JOIN assets a ON a.task_id=t.id"
+        " WHERE t.id=$1::uuid AND w.id=$2::uuid AND j.id=$3::uuid AND j.lease_token=$4::uuid"
+        " AND j.state='running' AND j.lease_until>clock_timestamp() AND w.generation=j.generation"
+        " AND j.task_id=t.id AND j.generation=$10::int"
+        " AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status AND t.source_type='youtube' AND t.source_url=$5"
+        " AND w.state='running' AND w.current_stage='download' AND j.stage='download'"
+        " AND w.configuration->'manual_download_only'='true'::jsonb"
+        " AND w.configuration->'manual_download_enqueued'='true'::jsonb AND NOT (w.configuration ? 'source_recovery')"
+        " AND a.id=$6::uuid AND a.kind='video_raw'::asset_kind AND a.storage_key=$7 AND a.sha256=$8 AND a.size_bytes=$9::bigint"
+        " AND a.id=(SELECT id FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1)"
+        " AND (SELECT count(*) FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind AND storage_key=$7)=1"
+        " AND NOT EXISTS(SELECT 1 FROM operation_inbox op WHERE op.operation_key='youtube-download:'||t.id::text"
+        " AND op.status IN ('pending','queued','processing','unknown')))",
+        10,(const char *const[]){lease->task_id,lease->workflow_id,lease->job_id,lease->lease_token,
+                                scope->url,scope->asset_id,scope->key,scope->sha,scope->size,generation},&row,error)) goto done;
+    const char *eligible=vr_db_result_value(row,0,0,NULL);
+    if (vr_db_result_type(row)!=VR_DB_RESULT_ROWS || vr_db_result_rows(row)!=1U ||
+        vr_db_result_columns(row)!=1U || !eligible ||
+        (strcmp(eligible,"t")!=0 && strcmp(eligible,"f")!=0)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"invalid manual enqueued scope result");goto done;
+    }
+    if (strcmp(eligible,"f")==0) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"manual enqueued raw proof changed after claim");goto done;
+    }
+    okay=true;
+done:
+    vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    return okay;
+}
+
 /* Bounded ordinary download. A missing registered source requires its exact
  * historical checksum/path proof; Index-Echo is deliberately not claimed. */
 static bool ordinary_download(vr_db_pool *database, const vr_config *config,
@@ -587,7 +676,8 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     vr_youtube_downloaded_info *info=NULL;
     vr_youtube_downloaded_cover *cover=NULL;
     int fd=-1, destination=-1;
-    verification_guard guard={database,config,&lease,&suspended,0.0,0.0};
+    manual_reuse_scope manual_scope={0};
+    verification_guard guard={.database=database,.config=config,.lease=&lease,.suspended=&suspended};
     if (selected && !verification_active(&guard,error)) goto done;
     if (!vr_db_query_params(database,
         "SELECT a.id::text,a.storage_key,a.sha256,a.size_bytes::text,t.source_type::text,t.source_url"
@@ -699,27 +789,11 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
                                    &lease,&claimed,error)) goto done;
     if (!claimed) {okay=true;goto done;}
     if (manual_enqueued) {
-        if (!verification_active(&guard,error)) goto done;
-        if (!vr_db_query_params(database,
-            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN vr2_workflows w ON w.task_id=t.id"
-            " JOIN vr2_jobs j ON j.workflow_id=w.id JOIN assets a ON a.task_id=t.id"
-            " WHERE t.id=$1::uuid AND w.id=$2::uuid AND j.id=$3::uuid AND j.lease_token=$4::uuid"
-            " AND j.state='running' AND j.lease_until>clock_timestamp() AND w.generation=j.generation"
-            " AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status AND t.source_type='youtube' AND t.source_url=$5"
-            " AND w.state='running' AND w.current_stage='download' AND j.stage='download'"
-            " AND w.configuration->'manual_download_only'='true'::jsonb"
-            " AND w.configuration->'manual_download_enqueued'='true'::jsonb AND NOT (w.configuration ? 'source_recovery')"
-            " AND a.id=$6::uuid AND a.kind='video_raw'::asset_kind AND a.storage_key=$7 AND a.sha256=$8 AND a.size_bytes=$9::bigint"
-            " AND a.id=(SELECT id FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1)"
-            " AND (SELECT count(*) FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind AND storage_key=$7)=1"
-            " AND NOT EXISTS(SELECT 1 FROM operation_inbox op WHERE op.operation_key='youtube-download:'||t.id::text"
-            " AND op.status IN ('pending','queued','processing','unknown')))",
-            9,(const char *const[]){task_id,workflow_id,lease.job_id,lease.lease_token,fields[URL],
-                                   fields[ID],fields[KEY],fields[SHA],fields[SIZE]},&row,error)) goto done;
-        const char *eligible=vr_db_result_value(row,0,0,NULL);
-        bool same_proof=eligible && strcmp(eligible,"t")==0;
-        vr_db_result_free(row);row=NULL;
-        if (!same_proof) {vr_error_set(error,VR_ERROR_CONFLICT,"manual enqueued raw proof changed after claim");goto done;}
+        manual_scope=(manual_reuse_scope){.database=database,.lease=&lease,.url=fields[URL],
+            .asset_id=fields[ID],.key=fields[KEY],.sha=fields[SHA],.size=fields[SIZE]};
+        guard.scope_check=manual_reuse_scope_check;
+        guard.scope_context=&manual_scope;
+        if (!verification_scope_boundary(&guard,error)) goto done;
     }
     if (invalid_dispatch) {*error=dispatch_error;mapped_failure=true;goto done;}
     const bool transferred=fresh||historical;
@@ -821,7 +895,8 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     char sha[65], bytes[32], duration[32], generation[16];
     int64_t ms;
     if (fstat(fd,&before)!=0) {vr_error_set_io(error,VR_ERROR_UNAVAILABLE,errno,"unable to inspect registered source");goto done;}
-    if (!vr_storage_fd_sha256_controlled(fd,sha,&size,verification_active,&guard,error)) goto done;
+    if (!verification_scope_boundary(&guard,error) ||
+        !vr_storage_fd_sha256_controlled(fd,sha,&size,verification_active,&guard,error)) goto done;
     (void)snprintf(bytes,sizeof(bytes),"%" PRIu64,size);
     const bool mismatch=(fields[SHA] && strcasecmp(fields[SHA],sha)!=0) ||
         (fields[SIZE] && strcmp(fields[SIZE],bytes)!=0);
@@ -860,7 +935,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     }
     (void)snprintf(duration,sizeof(duration),"%" PRId64,ms);
     (void)snprintf(generation,sizeof(generation),"%d",lease.generation);
-    if (!verification_active(&guard,error)) goto done;
+    if (guard.scope_check ? !verification_scope_boundary(&guard,error) : !verification_active(&guard,error)) goto done;
     if (!vr_db_transaction_begin(database,&tx,error)) goto done;
     if (!lock_row(tx,"SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE",1,params,error) ||
         !lock_row(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid FOR UPDATE",1,&params[1],error) ||
@@ -1286,7 +1361,7 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     if (fstat(fd, &before) != 0) {
         vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to inspect recovery checkpoint"); goto done;
     }
-    verification_guard guard = {database,config,&lease,&suspended,0.0,0.0};
+    verification_guard guard = {.database=database,.config=config,.lease=&lease,.suspended=&suspended};
     if (!vr_storage_fd_sha256_controlled(fd,sha,&size,worker?verification_active:NULL,&guard,error)) {
         /* Only the original digest read's preserved OS errno is proven here.
          * Other I/O, transfer and metadata error paths stay in their current
