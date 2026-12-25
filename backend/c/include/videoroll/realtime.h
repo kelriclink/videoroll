@@ -30,8 +30,13 @@ typedef struct vr_realtime_v2_request vr_realtime_v2_request;
 typedef struct vr_realtime_v2_permit vr_realtime_v2_permit;
 unsigned vr_realtime_v2_prepare(vr_realtime *,vr_realtime_v2_request *,int64_t deadline,
     const atomic_bool *,vr_realtime_v2_permit **);
+/* Fixed H1 response PLAN only. The listener must confirm the actual wire
+ * write before established/timer. Empty output required; no extensions or
+ * subprotocol negotiated. Fixed fields Upgrade: websocket, Connection:
+ * Upgrade; accept contains exactly 28 base64 bytes plus NUL. */
+typedef struct { unsigned status; char accept[29]; } vr_realtime_v2_upgrade_plan;
 bool vr_realtime_v2_claim(vr_realtime *,vr_realtime_v2_request *,vr_realtime_v2_permit **,
-    const atomic_bool *,vr_realtime_session **);
+    const atomic_bool *,vr_realtime_session **,vr_realtime_v2_upgrade_plan *);
 void vr_realtime_v2_permit_discard(vr_realtime_v2_permit **);
 
 #endif

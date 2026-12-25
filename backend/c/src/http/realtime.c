@@ -10,6 +10,7 @@
 #include "videoroll/realtime_login_read.h"
 #include "videoroll/subtitle_queue.h"
 #include <libpq-fe.h>
+#include <openssl/evp.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <poll.h>
@@ -254,8 +255,13 @@ struct vr_realtime_v2_request {
     vr_realtime *rt;
     const void *connection_identity;
     uint64_t generation;
-    vr_desktop_span method,target;
+    vr_desktop_span method,target,http_version;
     raw_header internal_token,authorization,origin,host;
+    /* Exact raw singleton counts/spans, parsed by trusted H1 capture,
+     * never reconstructed from normalized LWS headers. */
+    raw_header connection,upgrade,ws_version,ws_key,extensions,protocols;
+    raw_header content_length,transfer_encoding,expect;
+    bool no_body,parser_boundary_exact;
     const vr_desktop_span *cookies;
     size_t cookie_count;
     bool raw_valid,ordered_headers,upgrade_valid,worker_lease;
@@ -268,6 +274,7 @@ struct vr_realtime_v2_permit {
     uint64_t generation;
     int64_t deadline;
     unsigned auth; /* 1 or the original post-upgrade close code */
+    char accept[29]; /* RFC6455 proof bound to same request */
 };
 static bool v2_authority(void){return false;}
 static bool raw_eq(vr_desktop_span s,const char *text){
@@ -283,6 +290,76 @@ static bool raw_visible(vr_desktop_span s){
         unsigned char c=(unsigned char)s.data[i];if(c<32U||c>=127U)return false;
     }
     return true;
+}
+/* Conservative literal H1 subset: no token-list aliases, OWS reconstruction,
+ * extension/subprotocol negotiation or alternate framing. Unsupported
+ * valid Rust inputs are qualification holds rather than accepted upgrades. */
+static bool raw_ascii_ieq(vr_desktop_span s,const char *text){
+    size_t n=strlen(text);if(!s.data||s.length!=n)return false;
+    for(size_t i=0;i<n;i++){
+        unsigned char a=(unsigned char)s.data[i],b=(unsigned char)text[i];
+        if(a>='A'&&a<='Z')a=(unsigned char)(a-'A'+'a');
+        if(b>='A'&&b<='Z')b=(unsigned char)(b-'A'+'a');
+        if(a!=b)return false;
+    }
+    return true;
+}
+static bool connection_upgrade(raw_header h){
+    if(h.occurrences!=1U||!raw_header_bound(h)||!raw_visible(h.value))return false;
+    /* Only upgrade, optionally a single keep-alive token; all other tokens,
+     * duplicate Upgrade/Keep-Alive, tabs and empty segments held. */
+    bool upgrade=false,keep=false;size_t at=0U;
+    while(at<h.value.length){
+        size_t end=at;while(end<h.value.length&&h.value.data[end]!=',')end++;
+        size_t first=at,last=end;
+        while(first<last&&h.value.data[first]==' ')first++;
+        while(last>first&&h.value.data[last-1U]==' ')last--;
+        vr_desktop_span t={.data=h.value.data+first,.length=last-first};
+        if(raw_ascii_ieq(t,"upgrade")&&!upgrade)upgrade=true;
+        else if(raw_ascii_ieq(t,"keep-alive")&&!keep)keep=true;
+        else return false;
+        if(end==h.value.length)break;
+        at=end+1U;if(at==h.value.length)return false;
+    }
+    return upgrade;
+}
+static bool absent_header(raw_header h){return h.occurrences==0U&&h.value.length==0U;}
+static bool v2_h1_accept(const vr_realtime_v2_request *q,char accept[29]){
+    if(!q->parser_boundary_exact||!q->no_body||!raw_eq(q->http_version,"HTTP/1.1")||
+       !raw_eq(q->method,"GET")||!raw_eq(q->target,"/api/v2/ws/events")||
+       q->host.occurrences!=1U||!raw_header_bound(q->host)||!raw_visible(q->host.value)||!q->host.value.length||
+       !connection_upgrade(q->connection)||q->upgrade.occurrences!=1U||
+       !raw_header_bound(q->upgrade)||!raw_ascii_ieq(q->upgrade.value,"websocket")||
+       q->ws_version.occurrences!=1U||!raw_header_bound(q->ws_version)||!raw_eq(q->ws_version.value,"13")||
+       q->ws_key.occurrences!=1U||!raw_header_bound(q->ws_key)||q->ws_key.value.length!=24U||
+       !absent_header(q->extensions)||!absent_header(q->protocols)||
+       !absent_header(q->transfer_encoding)||!absent_header(q->expect)||
+       !(absent_header(q->content_length)||(q->content_length.occurrences==1U&&
+          raw_header_bound(q->content_length)&&raw_eq(q->content_length.value,"0"))))return false;
+    /* Canonical padded base64 of exactly 16 bytes. DecodeBlock includes the
+     * two padded bytes; roundtrip rejects stray bits/noncanonical forms. */
+    const unsigned char *key=(const unsigned char*)q->ws_key.value.data;
+    for(size_t i=0;i<22U;i++){
+        unsigned char c=key[i];
+        if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='+'||c=='/'))return false;
+    }
+    if(key[22]!='='||key[23]!='=')return false;
+    unsigned char decoded[18],encoded[25],digest[EVP_MAX_MD_SIZE],proof[29];
+    static const char guid[]="258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    unsigned char material[24U+sizeof(guid)-1U];
+    bool ok=false;unsigned int digest_n=0U;
+    if(EVP_DecodeBlock(decoded,key,24)!=18||EVP_EncodeBlock(encoded,decoded,16)!=24||
+       memcmp(encoded,key,24U))goto done;
+    memcpy(material,key,24U);memcpy(material+24U,guid,sizeof(guid)-1U);
+    /* SHA1 mandated by RFC6455, only public handshake material, not an
+     * authentication hash. EVP failure holds; no fake accept value. */
+    if(EVP_Digest(material,sizeof(material),digest,&digest_n,EVP_sha1(),NULL)!=1||
+       digest_n!=20U||EVP_EncodeBlock(proof,digest,20)!=28)goto done;
+    memcpy(accept,proof,28U);accept[28]='\0';ok=true;
+done:
+    vr_crypto_clear(decoded,sizeof(decoded));vr_crypto_clear(encoded,sizeof(encoded));
+    vr_crypto_clear(digest,sizeof(digest));vr_crypto_clear(proof,sizeof(proof));vr_crypto_clear(material,sizeof(material));
+    return ok;
 }
 static bool v2_request_bound(const vr_realtime_v2_request *q){
     if(!q->raw_valid||!q->ordered_headers||!q->upgrade_valid||!q->worker_lease||
@@ -358,6 +435,8 @@ unsigned vr_realtime_v2_prepare(vr_realtime *r,vr_realtime_v2_request *q,
     bool outer=v2_token(r->config,q)||v2_cookie(r,q);
     if(!v2_active(deadline,cancel)||atomic_load(&r->stop))goto done;
     if(!outer){result=401U;goto done;}
+    char accept[29]={0};
+    if(!v2_h1_accept(q,accept)){result=503U;goto done;} /* unsupported framing hold, not exact Rust error */
     /* The original inner handler checks origin FIRST, then authenticates
      * cookie independently; do NOT reuse outer cookie/token result. */
     if(!v2_origin(q))inner=4403U;
@@ -367,6 +446,7 @@ unsigned vr_realtime_v2_prepare(vr_realtime *r,vr_realtime_v2_request *q,
     if(!permit){result=500U;goto done;}
     permit->rt=r;permit->request=q;permit->connection_identity=q->connection_identity;
     permit->generation=q->generation;permit->deadline=deadline;permit->auth=inner;
+    memcpy(permit->accept,accept,sizeof(permit->accept));
     *out=permit;result=101U; /* PLAN, never sends an upgrade */
 done:
     atomic_fetch_sub(&r->auth_inflight,1U);return result;
@@ -379,19 +459,24 @@ static vr_realtime_session *session_allocate(vr_realtime *r,unsigned auth){
     return s;
 }
 bool vr_realtime_v2_claim(vr_realtime *r,vr_realtime_v2_request *q,
-    vr_realtime_v2_permit **owned,const atomic_bool *cancel,vr_realtime_session **out){
-    if(!owned||!*owned||!out||*out||!v2_authority())return false;
+    vr_realtime_v2_permit **owned,const atomic_bool *cancel,vr_realtime_session **out,
+    vr_realtime_v2_upgrade_plan *plan){
+    if(!owned||!*owned||!out||*out||!plan||plan->status||!v2_authority())return false;
+    for(size_t i=0;i<sizeof(plan->accept);i++)if(plan->accept[i])return false;
     vr_realtime_v2_permit *p=*owned;
     if(!r||!q||p->rt!=r||p->request!=q||q->rt!=r||
        p->connection_identity!=q->connection_identity||p->generation!=q->generation||
        !atomic_load(&q->consumed))return false; /* wrong owner cannot consume */
-    unsigned auth=p->auth;
+    unsigned auth=p->auth;char accept[29]={0};
     bool current=v2_request_bound(q)&&!atomic_load(&r->stop)&&v2_active(p->deadline,cancel)&&
+        v2_h1_accept(q,accept)&&!memcmp(accept,p->accept,sizeof(accept))&&
         (auth==1U||auth==4401U||auth==4403U);
     vr_realtime_v2_permit_discard(owned); /* one use even on allocation failure */
     if(!current)return false;
     *out=session_allocate(r,auth);
-    return *out!=NULL; /* no socket/session callback until qualified listener */
+    if(!*out)return false;
+    memcpy(plan->accept,accept,sizeof(plan->accept));plan->status=101U;
+    return true; /* one-use response PLAN, not actual wire or established */
 }
 
 /* Existing live LWS path remains V1-only; B177 has no active raw listener
