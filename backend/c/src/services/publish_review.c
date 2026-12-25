@@ -3,6 +3,7 @@
 
 #include "videoroll/publish_review.h"
 #include "videoroll/publish_review_model_runtime.h"
+#include "videoroll/bilibili_prepared_meta.h"
 
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
@@ -545,9 +546,68 @@ static bool run_time(char out[64]){
     else snprintf(out+k,64-k,".%09ld+00:00",ts.tv_nsec);
     return true;
 }
-int vr_publish_review_run_with_transport(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
-    const atomic_bool *cancel,vr_review_transport transport,void *transport_context,
-    char **response,bool *plain_error,vr_error *err){
+/* Cache is selected only after enabled+fresh exact fingerprint. A malformed
+ * stored decision can never masquerade as disabled or approved. */
+static int cached_review(vr_db_transaction *tx,const char *task,const char *fp,
+    char **response,vr_error *err){
+    static const char sql[]="SELECT fingerprint,CASE WHEN octet_length(result::text)<=4194304"
+      " AND NOT jsonb_path_exists(result,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+      " AND NOT jsonb_path_exists(result,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')"
+      " THEN result::text END,approved::text FROM vr2_publish_reviews WHERE task_id=$1::uuid";
+    vr_db_result *r=NULL;vr_json_document *doc=NULL;int status=500;
+    if(!vr_db_transaction_query(tx,sql,1,&task,&r,err))goto done;
+    if(!vr_db_result_rows(r)){status=200;goto done;}
+    if(vr_db_result_rows(r)!=1)goto done;
+    size_t fn=0,n=0;const char *saved=vr_db_result_value(r,0,0,&fn),*json=vr_db_result_value(r,0,1,&n);
+    if(!saved||!json||n>4U*1024U*1024U){status=run_fail(err,501,"saved publication review exceeds qualified bounds");goto done;}
+    if(!vr_json_parse(json,n,4U*1024U*1024U,&doc,err))goto done;
+    if(fn!=64U||memcmp(saved,fp,64U)){status=200;goto done;}
+    const char *mode=NULL;size_t mode_n=0;
+    if(vr_json_object_string(doc,"review_mode",&mode,&mode_n)&&mode_n==14U&&!memcmp(mode,"config_missing",14U)){
+        /* Original explicitly retries unavailable configurations even if
+         * inputs and review settings have not changed. */
+        status=200;goto done;
+    }
+    bool enabled=false,ok=false,checked=false;
+    if(!vr_json_root_is_object(doc)||!vr_json_object_bool(doc,"enabled",&enabled)||!enabled||
+       !vr_json_object_bool(doc,"checked",&checked)||!checked||!vr_json_object_bool(doc,"ok",&ok)||
+       !mode||!((mode_n==2U&&!memcmp(mode,"ai",2))||
+                (mode_n==13U&&!memcmp(mode,"blocked_words",13))||
+                (mode_n==13U&&!memcmp(mode,"input_missing",13)))||
+       (ok&&(mode_n!=2U||memcmp(mode,"ai",2)))){
+        status=run_fail(err,501,"saved publication review decision is not qualified");goto done;
+    }
+    if(ok){
+        /* Conservative malformed-cache hold: ordinary Rust review writes
+         * the same approval column and complete actual batch receipt. No
+         * inconsistent/corrupt saved object may become admission proof. */
+        const char *approved_col=vr_db_result_value(r,0,2,NULL),*reason=NULL,*checked_at=NULL;
+        size_t reason_n=0,checked_n=0;uint64_t total=0,completed=0;
+        vr_json_value root=vr_json_root_value(doc),risks=vr_json_object_get_value(doc,root,"risk_tags");
+        if(!approved_col||strcmp(approved_col,"true")||
+           !vr_json_object_string(doc,"reason",&reason,&reason_n)||
+           !vr_json_object_string(doc,"checked_at",&checked_at,&checked_n)||!checked_n||
+           !vr_json_value_u64(doc,vr_json_object_get_value(doc,root,"batches_total"),&total)||!total||
+           !vr_json_value_u64(doc,vr_json_object_get_value(doc,root,"batches_checked"),&completed)||completed!=total||
+           !vr_json_value_is_array(doc,risks)||vr_json_value_size(doc,risks)>20U){
+            status=run_fail(err,501,"saved publication approval receipt is not qualified");goto done;
+        }
+        for(size_t i=0;i<vr_json_value_size(doc,risks);i++){
+            const char *tag=NULL;size_t tag_n=0;
+            if(!vr_json_value_is_string(doc,vr_json_array_get_value(doc,risks,i),&tag,&tag_n)){
+                status=run_fail(err,501,"saved publication approval receipt is not qualified");goto done;
+            }
+        }
+    }
+    *response=malloc(n+1U);if(!*response)goto done;
+    memcpy(*response,json,n);(*response)[n]=0;status=200;
+done:
+    vr_json_document_free(doc);vr_db_result_free(r);return status;
+}
+
+static int review_impl(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
+    const char *typed_snapshot,bool force,const atomic_bool *cancel,
+    vr_review_transport transport,void *transport_context,char **response,bool *plain_error,vr_error *err){
     int status=500;*response=NULL;*plain_error=false;vr_error_clear(err);
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT) || VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT != 1
     if(transport)return run_fail(err,501,"AI publication review transport is not enabled");
@@ -559,28 +619,39 @@ int vr_publish_review_run_with_transport(vr_db_pool *db,const char *root,const c
     const char *text[3]={NULL},*matches[300];size_t match_n[300],matched=0;
     UCaseMap *map=NULL;char fp[65],now[64];bool enabled=true,approved=false,missing=false;
     const char *mode=NULL,*risk=NULL;
-    if(!body||!length||length>RUN_REVIEW_BODY_MAX||!run_depth(body,length)||
-       !vr_json_parse(body,length,RUN_REVIEW_BODY_MAX,&input,err)){
-        *plain_error=true;status=run_fail(err,400,"Failed to parse the request body as JSON");goto done;}
+    if(force){
+        if(!body||!length||length>RUN_REVIEW_BODY_MAX||!run_depth(body,length)||
+           !vr_json_parse(body,length,RUN_REVIEW_BODY_MAX,&input,err)){
+            *plain_error=true;status=run_fail(err,400,"Failed to parse the request body as JSON");goto done;}
+    }else{
+        if(!typed_snapshot||!strlen(typed_snapshot)){status=run_fail(err,501,"typed publication review snapshot is not qualified");goto done;}
+        status=vr_bili_prepared_meta(typed_snapshot,strlen(typed_snapshot),&meta,err);
+        if(status!=200)goto done;
+        if(strcmp(typed_snapshot,meta)){status=run_fail(err,501,"typed publication review snapshot is not canonical");goto done;}
+        status=500;
+    }
     if(cancel&&atomic_load(cancel))goto done;
     if(!vr_db_transaction_begin(db,&tx,err)||
        !run_exec(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,err)||
-       !run_exec(tx,"SELECT pg_advisory_xact_lock(hashtextextended('vr2.publish.review.settings',0))",0,NULL,err)||
-       !vr_db_transaction_query(tx,"SELECT id FROM tasks t WHERE id=$1::uuid AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id)) FOR UPDATE",1,&task,&row,err))goto done;
-    if(!vr_db_result_rows(row)){status=run_fail(err,404,"V2 task not found");goto done;}
-    vr_db_result_free(row);row=NULL;
-    vr_json_value supplied=vr_json_object_get_last_value(input,vr_json_root_value(input),"meta");
-    if(vr_json_value_is_object(input,supplied)&&!vr_json_value_write(input,supplied,RUN_REVIEW_BODY_MAX,&provided,&provided_n,err))goto done;
-    /* Rust Option::or eagerly reads saved metadata even for explicit meta. */
-    if(!run_read_meta(tx,root,task,&saved,&saved_n,err)){status=error_status(err);goto done;}
-    if(!provided&&!saved){status=run_fail(err,400,"publish review requires Bilibili metadata");goto done;}
-    /* Body scan covers even duplicate/ignored fields conservatively when
-     * explicit metadata is supplied; saved raw file/JSONB is also checked. */
-    if((provided&&!run_numeric_exact(body,length))||(saved&&!run_numeric_exact(saved,saved_n))){
-        status=run_fail(err,501,"publication review numeric fingerprint is not qualified");goto done;
+       !run_exec(tx,"SELECT pg_advisory_xact_lock(hashtextextended('vr2.publish.review.settings',0))",0,NULL,err))goto done;
+    if(force){
+        if(!vr_db_transaction_query(tx,"SELECT id FROM tasks t WHERE id=$1::uuid AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id)) FOR UPDATE",1,&task,&row,err))goto done;
+        if(!vr_db_result_rows(row)){status=run_fail(err,404,"V2 task not found");goto done;}
+        vr_db_result_free(row);row=NULL;
+        vr_json_value supplied=vr_json_object_get_last_value(input,vr_json_root_value(input),"meta");
+        if(vr_json_value_is_object(input,supplied)&&!vr_json_value_write(input,supplied,RUN_REVIEW_BODY_MAX,&provided,&provided_n,err))goto done;
+        /* Rust Option::or eagerly reads saved metadata even for explicit meta. */
+        if(!run_read_meta(tx,root,task,&saved,&saved_n,err)){status=error_status(err);goto done;}
+        if(!provided&&!saved){status=run_fail(err,400,"publish review requires Bilibili metadata");goto done;}
+        if((provided&&!run_numeric_exact(body,length))||(saved&&!run_numeric_exact(saved,saved_n))){
+            status=run_fail(err,501,"publication review numeric fingerprint is not qualified");goto done;}
+        if(!vr_publish_meta_normalize_json(provided?provided:saved,provided?provided_n:saved_n,&meta,err)){
+            status=error_status(err);goto done;}
     }
-    if(!vr_publish_meta_normalize_json(provided?provided:saved,provided?provided_n:saved_n,&meta,err)){
-        status=error_status(err);goto done;}
+    /* Direct ensure_approved uses the exact already typed ArchiveMeta
+     * snapshot, rather than task action publish_meta normalization/saved
+     * fallback. Rust prepare does not take task visibility ownership here;
+     * B89 admission checks the task under the original transaction. */
     if(!vr_json_parse(meta,strlen(meta),65536U,&meta_doc,err)||
        !vr_settings_review_json_tx(tx,&cfg,&cfg_n,err)||
        !vr_json_parse(cfg,cfg_n,4U*1024U*1024U,&settings,err)){
@@ -593,6 +664,15 @@ int vr_publish_review_run_with_transport(vr_db_pool *db,const char *root,const c
     text[2]=sub;n[2]=sub_n;
     if(!run_chars(sub,sub_n,&chars)||!(title=run_limited(text[0],n[0],120))||!(summary=run_limited(text[1],n[1],3000))||
        !review_fingerprint(meta,strlen(meta),cfg,cfg_n,sub,sub_n,fp,err))goto done;
+    if(enabled&&!force){
+        status=cached_review(tx,task,fp,response,err);
+        if(status!=200)goto done;
+        if(*response){
+            if(cancel&&atomic_load(cancel)){status=run_fail(err,503,"review canceled");goto done;}
+            goto done; /* matched decision, no new check time or DB write */
+        }
+        status=500;
+    }
     if(enabled){
         UErrorCode ue=U_ZERO_ERROR;map=ucasemap_open("",0,&ue);
         if(U_FAILURE(ue)||!map)goto done;
@@ -696,6 +776,32 @@ done:
     return status;
 }
 
+int vr_publish_review_run_with_transport(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
+    const atomic_bool *cancel,vr_review_transport transport,void *transport_context,
+    char **response,bool *plain_error,vr_error *err){
+    return review_impl(db,root,task,body,length,NULL,true,cancel,transport,transport_context,response,plain_error,err);
+}
+int vr_publish_review_ensure_approved(vr_db_pool *db,const char *root,const char *task,const char *snapshot,
+    const atomic_bool *cancel,vr_review_transport transport,void *transport_context,vr_error *err){
+#if !defined(VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE) || VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE != 1
+    return run_fail(err,501,"Bilibili admission review bridge is not enabled");
+#endif
+    if(!db||!root||!task||!snapshot)return run_fail(err,500,"internal server error");
+    char *response=NULL;bool plain=false;
+    int status=review_impl(db,root,task,NULL,0,snapshot,false,cancel,transport,transport_context,&response,&plain,err);
+    vr_json_document *doc=NULL;
+    if(status==200){
+        if(!response||!vr_json_parse(response,strlen(response),4U*1024U*1024U,&doc,err)||!vr_json_root_is_object(doc)){
+            status=run_fail(err,501,"publication review decision is not qualified");
+        }else{
+            bool enabled=false,ok=false;
+            if(!vr_json_object_bool(doc,"enabled",&enabled))status=run_fail(err,501,"publication review decision is not qualified");
+            else if(enabled&&(!vr_json_object_bool(doc,"ok",&ok)||!ok))
+                status=run_fail(err,409,"Bilibili publication is blocked by the current review decision");
+        }
+    }
+    free(response);vr_json_document_free(doc);return status;
+}
 int vr_publish_review_run(vr_db_pool *db,const char *root,const char *task,const char *body,size_t length,
     const atomic_bool *cancel,char **response,bool *plain_error,vr_error *err){
     return vr_publish_review_run_with_transport(db,root,task,body,length,cancel,NULL,NULL,response,plain_error,err);

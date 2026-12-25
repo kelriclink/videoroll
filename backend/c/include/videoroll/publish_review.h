@@ -29,4 +29,10 @@ int vr_publish_review_run_with_transport(vr_db_pool *database,const char *storag
     const char *task_id,const char *body,size_t length,const atomic_bool *cancel,
     vr_review_transport transport,void *transport_context,char **response,
     bool *plain_error,vr_error *error);
+/* Exact direct typed metadata force=false review, not task-action
+ * force=true. Hard-off unless separate qualified bridge gate enabled.
+ * Success means only review allows this snapshot (disabled or approved). */
+int vr_publish_review_ensure_approved(vr_db_pool *db,const char *storage_root,const char *task,
+    const char *typed_snapshot,const atomic_bool *cancel,vr_review_transport transport,
+    void *transport_context,vr_error *error);
 #endif
