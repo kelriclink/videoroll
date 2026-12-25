@@ -8,10 +8,28 @@ typedef struct vr_subtitle_browser_request vr_subtitle_browser_request;
 typedef struct {
     unsigned status;const char *content_type,*allow,*body;
     char *owned_body; /* only this pointer released by clear */
+    /* Actual model effect evidence is private to worker, not HTTP body.
+     * Unknown-null retained is possible. Clear refuses uncertainty. */
+    void *retained_model;
+    unsigned retained_kind; /* 1 download, 2 delete, 3 upload (stream owns ticket) */
+    bool model_ownership_uncertain,model_effect_confirmed;
 } vr_subtitle_browser_result;
 void vr_subtitle_browser_result_clear(vr_subtitle_browser_result *);
-/* Fresh empty result. Normal build refuses before input/auth/DB/IO.
+/* Fresh zero-initialized empty result. Normal build refuses before input/auth/DB/IO.
  * Caller must own request until bounded off-reactor dispatch completes. */
 void vr_subtitle_browser_dispatch(vr_db_pool *,const vr_config *,
     vr_subtitle_browser_request *,vr_subtitle_browser_result *);
+/* Separate streaming upload path; opaque private parser/worker state,
+ * no constructor or producer. Not generic buffered JSON dispatch.
+ * Caller initializes *stream=NULL and each result empty. Unknown
+ * retains stream, never retry/clear; caller must poison owner domain. */
+typedef struct vr_subtitle_browser_upload vr_subtitle_browser_upload;
+typedef struct vr_subtitle_browser_upload_event vr_subtitle_browser_upload_event;
+void vr_subtitle_browser_upload_begin(vr_db_pool *,const vr_config *,vr_subtitle_browser_request *,
+    vr_subtitle_browser_upload **,vr_subtitle_browser_result *);
+void vr_subtitle_browser_upload_feed(vr_subtitle_browser_upload **,vr_subtitle_browser_upload_event *,
+    vr_subtitle_browser_result *);
+void vr_subtitle_browser_upload_finish(vr_subtitle_browser_upload **,vr_subtitle_browser_upload_event *,
+    vr_subtitle_browser_result *);
+bool vr_subtitle_browser_upload_abort(vr_subtitle_browser_upload **);
 #endif

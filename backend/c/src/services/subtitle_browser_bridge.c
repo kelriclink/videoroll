@@ -3,7 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 void vr_subtitle_browser_result_clear(vr_subtitle_browser_result *r){
-    if(r){free(r->owned_body);memset(r,0,sizeof(*r));}
+    if(r&&!r->retained_model&&!r->model_ownership_uncertain){free(r->owned_body);memset(r,0,sizeof(*r));}
+}
+static bool fresh(const vr_subtitle_browser_result *r){
+    return r&&!r->status&&!r->body&&!r->owned_body&&!r->retained_model&&
+        !r->model_ownership_uncertain&&!r->model_effect_confirmed;
 }
 static void literal(vr_subtitle_browser_result *r,unsigned status,const char *type,const char *body){
     *r=(vr_subtitle_browser_result){.status=status,.content_type=type,.body=body};
@@ -38,6 +42,12 @@ static void held(vr_subtitle_browser_result *r){
 #include <pthread.h>
 #include <stdatomic.h>
 #include <strings.h>
+#if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+#include "videoroll/model_download_route.h"
+#include "videoroll/subtitle_model_delete_draft.h"
+#include "videoroll/subtitle_model_upload_draft.h"
+#include <time.h>
+#endif
 #define HEADER_MAX 4096U
 #define BODY_MAX (2U*1024U*1024U)
 #define RESPONSE_MAX (4U*1024U*1024U)
@@ -47,6 +57,11 @@ typedef struct {const char *bytes;size_t length;} span;
  * client bool/header can substitute normalized LWS URI. Request consumed
  * once, owned by worker; cancel/stopping/lane outlive all worker effects. */
 static unsigned char authority;
+#if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+/* No constructors/producers. Distinct trusted raw/auth worker, model
+ * operator registration, parser admission and parser event evidence. */
+static unsigned char model_authority,upload_parser_authority,upload_event_authority,upload_stream_authority;
+#endif
 struct vr_subtitle_browser_request {
     const unsigned char *marker;
     span method,raw_target,authorization,browser_token,cookie,content_type,body;
@@ -55,6 +70,15 @@ struct vr_subtitle_browser_request {
     const vr_config *config;
     vr_db_pool *database;
     atomic_bool consumed;
+#if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+    const unsigned char *model_marker,*upload_parser_marker;
+    const vr_snapshot_operator_input *download_owner;
+    const vr_model_delete_proof *delete_owner;
+    const vr_upload_operator_input *upload_owner;
+    int64_t model_deadline;
+    span upload_field,upload_filename;
+    bool upload_first_field_present;
+#endif
 };
 enum {BODY=1U,WRITE=2U,DESTRUCTIVE=4U,IO=8U,DEFAULT_QUERY=16U};
 typedef enum {NO_LANE,DIRECT,SELF} lane_kind;
@@ -104,7 +128,11 @@ typedef enum {
     ASR_GROQ,
     ASR_CF,
     PROXY_TEST,
-    WHISPER_DOWNLOAD
+    WHISPER_DOWNLOAD,
+    EMBED_DOWNLOAD,
+    WHISPER_DELETE,
+    EMBED_DELETE,
+    WHISPER_UPLOAD
 } operation;
 typedef struct {
     const char *handler,*method,*prefix,*suffix,*param_name;
@@ -157,7 +185,12 @@ static const route routes[]={
     {"test_groq_whisper","POST","/api/v1/subtitle/asr/groq/test","","",VR_SUBTITLE_PARAM_NONE,ASR_GROQ,BODY,NO_LANE},
     {"test_cloudflare_workers_ai","POST","/api/v1/subtitle/asr/cloudflare/test","","",VR_SUBTITLE_PARAM_NONE,ASR_CF,BODY,NO_LANE},
     {"test_model_download_proxy","POST","/api/v1/subtitle/models/proxy/test","","",VR_SUBTITLE_PARAM_NONE,PROXY_TEST,BODY,NO_LANE},
-    {"download_whisper_model","POST","/api/v1/subtitle/models/download","","",VR_SUBTITLE_PARAM_NONE,WHISPER_DOWNLOAD,BODY,NO_LANE}
+    {"download_whisper_model","POST","/api/v1/subtitle/models/download","","",VR_SUBTITLE_PARAM_NONE,WHISPER_DOWNLOAD,BODY,NO_LANE},
+#if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+    {"download_embedding_model","POST","/api/v1/subtitle/embedding/models/download","","",VR_SUBTITLE_PARAM_NONE,EMBED_DOWNLOAD,BODY|WRITE|IO|DESTRUCTIVE|DEFAULT_QUERY,SELF},
+    {"delete_whisper_model","DELETE","/api/v1/subtitle/models/","","name",VR_SUBTITLE_PARAM_STRING,WHISPER_DELETE,WRITE|IO|DESTRUCTIVE|DEFAULT_QUERY,NO_LANE},
+    {"delete_embedding_model","DELETE","/api/v1/subtitle/embedding/models/","","name",VR_SUBTITLE_PARAM_STRING,EMBED_DELETE,WRITE|IO|DESTRUCTIVE|DEFAULT_QUERY,NO_LANE},
+#endif
 };
 static bool single_header(span h){
     /* Absent optional fields use owned empty NUL string. No embedded NUL,
@@ -210,7 +243,12 @@ static bool literal_route(const vr_subtitle_browser_request *r,const vr_subtitle
         if(op->param==VR_SUBTITLE_PARAM_UUID){
             if(i==8U||i==13U||i==18U||i==23U){if(c!='-')return false;}
             else if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
-        }else if(!((c>='0'&&c<='9')||(c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_'||c=='-'))return false;
+        }else{
+            bool alnum=(c>='0'&&c<='9')||(c>='a'&&c<='z')||(c>='A'&&c<='Z');
+            bool model=op->op==WHISPER_DELETE||op->op==EMBED_DELETE;
+            if(model&&(parameter>64U||(!i&&!alnum)))return false;
+            if(!alnum&&c!='_'&&c!='-'&&(!model||c!='.'))return false;
+        }
     }
     return true;
 }
@@ -266,23 +304,41 @@ static void finish(vr_subtitle_browser_result *r,int status,bool plain,char *pay
     }
     free(payload);rejected(r,status,plain);
 }
-#endif
-void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
+static bool authorize_request(vr_db_pool *db,const vr_config *config,
     vr_subtitle_browser_request *request,vr_subtitle_browser_result *out){
-    if(!out)return;held(out);
-#if !defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) || VR_WITH_SUBTITLE_BROWSER_BRIDGE != 1
-    (void)db;(void)config;(void)request;
-#else
     if(!request||request->marker!=&authority||!db||!config||
        request->database!=db||request->config!=config||stopped(request)||
        !request->method.bytes||!request->method.length||request->method.length>6U||
        !request->raw_target.bytes||!request->raw_target.length||request->raw_target.length>VR_SUBTITLE_GATEWAY_TARGET_CAP||
-       !single_header(request->authorization)||!single_header(request->browser_token)||!single_header(request->cookie))return;
-    bool unused=false;if(!atomic_compare_exchange_strong(&request->consumed,&unused,true))return;
+       !single_header(request->authorization)||!single_header(request->browser_token)||!single_header(request->cookie))return false;
+    bool unused=false;if(!atomic_compare_exchange_strong(&request->consumed,&unused,true))return false;
     vr_error error;vr_error_clear(&error);
     if(!vr_auth_request_authorized(db,config,request->authorization.bytes,request->browser_token.bytes,request->cookie.bytes,&error)){
-        rejected(out,401,false);return;
+        rejected(out,401,false);return false;
     }
+    return true;
+}
+#if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+static bool model_ready(const vr_subtitle_browser_request *r){
+    struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return false;
+    int64_t now=(int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
+    return r->model_marker==&model_authority&&secondary(WRITE|IO|DESTRUCTIVE)&&
+        now>=0&&now<r->model_deadline&&!stopped(r);
+}
+static bool writes_enabled(void){
+    const char *v=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    return v&&(!strcmp(v,"1")||!strcmp(v,"true"));
+}
+#endif
+#endif
+void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
+    vr_subtitle_browser_request *request,vr_subtitle_browser_result *out){
+    if(!fresh(out))return;held(out);
+#if !defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) || VR_WITH_SUBTITLE_BROWSER_BRIDGE != 1
+    (void)db;(void)config;(void)request;
+#else
+    if(!authorize_request(db,config,request,out))return;
+    vr_error error;
     const vr_subtitle_gateway_proof proof={.trusted_complete_raw_target=true,.browser_authenticated=true};
     vr_subtitle_gateway_plan plan=vr_subtitle_gateway_classify(&proof,request->method.bytes,
         request->method.length,request->raw_target.bytes,request->raw_target.length);
@@ -316,6 +372,8 @@ void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
     if(stopped(request)){if(locked)(void)pthread_mutex_unlock(lane);rejected(out,503,false);return;}
     const char *id=op->param==VR_SUBTITLE_PARAM_NONE?NULL:plan.parameter;
     char *payload=NULL;const char *detail=NULL;bool plain=false;int status=501;
+    void *retained_model=NULL;unsigned retained_kind=0;
+    bool ownership_uncertain=false,effect_confirmed=false;
     vr_error_clear(&error);
     /* Existing route service functions, no duplicate writer. SELF routes
      * own their supplied lane and do not run under DIRECT lock. No source
@@ -553,7 +611,42 @@ void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
             status=vr_subtitle_model_proxy_test_preflight(body,n,request->cancel,&payload,&plain);
             break;
         case WHISPER_DOWNLOAD:
-            status=vr_subtitle_model_download_preflight(body,n,request->cancel,&payload,&plain);
+        case EMBED_DOWNLOAD:
+#if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+            if(model_ready(request)&&lane&&(!plan.query_present||!plan.query_length)&&request->download_owner&&
+               request->download_owner->settings_db==db&&request->download_owner->settings_lane==lane&&
+               request->download_owner->embedding_root==(op->op==EMBED_DOWNLOAD)){
+                vr_snapshot_operator_input owner=*request->download_owner;
+                owner.authenticated=true;owner.canonical_raw=true; /* actual private B140 auth/raw proof */
+                vr_model_download_route_result result={0};
+                (void)vr_model_download_route_execute(op->op==EMBED_DOWNLOAD,body,n,&owner,
+                    request->model_deadline,request->cancel,&result);
+                status=(int)result.status;plain=result.plain;payload=result.body;
+                retained_model=result.staging.retained_tx;ownership_uncertain=result.staging.ownership_uncertain;
+                if(ownership_uncertain||retained_model){ownership_uncertain=true;retained_kind=1U;status=501;}
+                effect_confirmed=result.staging.promoted; /* preserve promotion even if cleanup uncertain */
+            }
+#else
+            if(op->op==WHISPER_DOWNLOAD)
+                status=vr_subtitle_model_download_preflight(body,n,request->cancel,&payload,&plain);
+#endif
+            break;
+        case WHISPER_DELETE:
+        case EMBED_DELETE:
+#if defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+            if(model_ready(request)&&request->delete_owner){
+                vr_model_delete_retained *retained=NULL;const char *response=NULL;
+                status=(int)vr_subtitle_model_delete_owned(op->op==EMBED_DELETE,true,true,writes_enabled(),
+                    id,plan.parameter_length,request->delete_owner,request->model_deadline,request->cancel,&retained,&response);
+                if(retained){retained_model=retained;retained_kind=2U;ownership_uncertain=true;status=501;}
+                else if(status==200){
+                    effect_confirmed=true; /* confirmed idempotent missing is also success */
+                    payload=response?strdup(response):NULL;if(!payload)status=500;
+                }
+            }
+#endif
+            break;
+        case WHISPER_UPLOAD: /* separate streaming worker only, never generic JSON dispatch */
             break;
     }
     if(locked)(void)pthread_mutex_unlock(lane);
@@ -561,5 +654,178 @@ void vr_subtitle_browser_dispatch(vr_db_pool *db,const vr_config *config,
      * owner must never interpret transport disconnect as execution rollback. */
     (void)detail;
     finish(out,status,plain,payload);
+    out->retained_model=retained_model;out->retained_kind=retained_kind;
+    out->model_ownership_uncertain=ownership_uncertain;out->model_effect_confirmed=effect_confirmed;
+#endif
+}
+
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+#define UPLOAD_CHUNK_MAX (256U*1024U)
+struct vr_subtitle_browser_upload {
+    const unsigned char *marker;
+    vr_model_upload_draft *ticket;
+    const atomic_bool *cancel,*stopping;
+    uint64_t next_sequence;
+    bool retained;
+};
+struct vr_subtitle_browser_upload_event {
+    const unsigned char *marker;
+    vr_subtitle_browser_upload *owner;
+    uint64_t sequence;
+    span bytes;
+    bool terminal,first_field_complete;
+    atomic_bool consumed;
+};
+static const route upload_route={"upload_whisper_model","POST","/api/v1/subtitle/models/upload","","",
+    VR_SUBTITLE_PARAM_NONE,WHISPER_UPLOAD,WRITE|IO|DESTRUCTIVE,NO_LANE};
+static bool multipart_media(span h){
+    static const char prefix[]="multipart/form-data;",parameter[]="boundary=";
+    if(!single_header(h)||h.length<=sizeof(prefix)-1U||strncasecmp(h.bytes,prefix,sizeof(prefix)-1U))return false;
+    const char *p=h.bytes+sizeof(prefix)-1U,*end=h.bytes+h.length;
+    while(p<end&&*p==' ')++p;
+    if((size_t)(end-p)<=sizeof(parameter)-1U||strncasecmp(p,parameter,sizeof(parameter)-1U))return false;
+    p+=sizeof(parameter)-1U;size_t n=(size_t)(end-p);
+    if(!n||n>70U)return false;
+    for(size_t i=0;i<n;++i){
+        unsigned char c=(unsigned char)p[i];
+        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'))return false;
+    }
+    return true;
+}
+static bool upload_query(const vr_subtitle_browser_request *r,const vr_subtitle_gateway_plan *p,vr_model_upload_text *name){
+    *name=(vr_model_upload_text){0};
+    if(!p->query_present||p->query_length<6U||p->query_length>69U)return false;
+    const char *query=r->raw_target.bytes+p->query_offset;
+    if(memcmp(query,"name=",5U))return false;
+    size_t n=p->query_length-5U;const char *s=query+5U;
+    for(size_t i=0;i<n;++i){
+        unsigned char c=(unsigned char)s[i];
+        bool alnum=(c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9');
+        if(!alnum&&(!i||(c!='-'&&c!='_'&&c!='.')))return false;
+    }
+    *name=(vr_model_upload_text){s,n};return true;
+}
+static bool upload_stopped(const vr_subtitle_browser_upload *s){
+    return !s->cancel||!s->stopping||atomic_load(s->cancel)||atomic_load(s->stopping);
+}
+static void retain_upload(vr_subtitle_browser_upload *s,vr_subtitle_browser_result *r){
+    s->retained=true;s->cancel=NULL;s->stopping=NULL;
+    vr_model_upload_draft_retain_uncertain(s->ticket);
+    held(r);r->retained_kind=3U;r->model_ownership_uncertain=true;
+    /* Caller retains exact stream via **owned. No second owner pointer. */
+}
+static bool consume_event(vr_subtitle_browser_upload *s,vr_subtitle_browser_upload_event *e,bool terminal){
+    if(!s||s->marker!=&upload_stream_authority||s->retained||!s->ticket||
+       !e||e->marker!=&upload_event_authority||e->owner!=s||e->terminal!=terminal||
+       e->sequence!=s->next_sequence||s->next_sequence==UINT64_MAX||
+       (terminal?e->bytes.length!=0U:(!e->bytes.bytes||!e->bytes.length||e->bytes.length>UPLOAD_CHUNK_MAX)))return false;
+    bool unused=false;
+    if(!atomic_compare_exchange_strong(&e->consumed,&unused,true))return false;
+    ++s->next_sequence;return true;
+}
+#endif
+
+void vr_subtitle_browser_upload_begin(vr_db_pool *db,const vr_config *config,vr_subtitle_browser_request *request,
+    vr_subtitle_browser_upload **owned,vr_subtitle_browser_result *out){
+    if(!fresh(out)||!owned||*owned)return;
+    held(out);
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+    if(!authorize_request(db,config,request,out)||!model_ready(request)||
+       request->upload_parser_marker!=&upload_parser_authority||!request->upload_owner)return;
+    const vr_subtitle_gateway_proof proof={.trusted_complete_raw_target=true,.browser_authenticated=true};
+    vr_subtitle_gateway_plan plan=vr_subtitle_gateway_classify(&proof,request->method.bytes,
+        request->method.length,request->raw_target.bytes,request->raw_target.length);
+    if(plan.decision!=VR_SUBTITLE_GATEWAY_HANDLER_PLAN||!plan.handler||
+       strcmp(plan.handler,upload_route.handler)||!literal_route(request,&plan,&upload_route))return;
+    vr_model_upload_text name={0};
+    if(!upload_query(request,&plan,&name)||request->body.length||
+       !multipart_media(request->content_type))return;
+    if(request->upload_field.length>4096U||request->upload_filename.length>4096U||
+       (request->upload_first_field_present&&(!request->upload_field.bytes||!request->upload_filename.bytes)))return;
+    vr_subtitle_browser_upload *s=calloc(1,sizeof(*s));
+    if(!s){rejected(out,500,false);return;}
+    s->marker=&upload_stream_authority;s->cancel=request->cancel;s->stopping=request->stopping;
+    vr_model_upload_admission admission={.authenticated=true,.canonical_raw_route=true,
+        .query_extracted=true,.multipart_extracted=true,.writes_enabled=writes_enabled(),
+        .first_field_present=request->upload_first_field_present,.name=name,
+        .field={request->upload_field.bytes,request->upload_field.length},
+        .filename={request->upload_filename.bytes,request->upload_filename.length}};
+    const char *detail=NULL;
+    unsigned status=vr_model_upload_draft_begin_qualified(&admission,request->upload_owner,
+        request->model_deadline,request->cancel,&s->ticket,&detail);
+    (void)detail;
+    if(status==100U&&s->ticket&&!vr_model_upload_draft_retained(s->ticket)){
+        *owned=s;literal(out,100U,"application/json",NULL);return;
+    }
+    if(s->ticket||status==100U){
+        *owned=s;retain_upload(s,out);return;
+    }
+    free(s);rejected(out,(int)status,false);
+#else
+    (void)db;(void)config;(void)request;
+#endif
+}
+void vr_subtitle_browser_upload_feed(vr_subtitle_browser_upload **owned,vr_subtitle_browser_upload_event *event,
+    vr_subtitle_browser_result *out){
+    if(!fresh(out)||!owned||!*owned)return;
+    held(out);
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+    vr_subtitle_browser_upload *s=*owned;
+    if(!consume_event(s,event,false))return;
+    if(upload_stopped(s)){
+        if(!vr_subtitle_browser_upload_abort(owned)){retain_upload(s,out);return;}
+        rejected(out,503,false);return;
+    }
+    const char *detail=NULL;
+    unsigned status=vr_model_upload_draft_feed(&s->ticket,(const unsigned char*)event->bytes.bytes,event->bytes.length,&detail);
+    (void)detail;
+    if(status==100U&&s->ticket&&!vr_model_upload_draft_retained(s->ticket)){literal(out,100U,"application/json",NULL);return;}
+    if(s->ticket||status==100U){retain_upload(s,out);return;}
+    *owned=NULL;free(s);rejected(out,(int)status,false);
+#else
+    (void)event;
+#endif
+}
+void vr_subtitle_browser_upload_finish(vr_subtitle_browser_upload **owned,vr_subtitle_browser_upload_event *event,
+    vr_subtitle_browser_result *out){
+    if(!fresh(out)||!owned||!*owned)return;
+    held(out);
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+    vr_subtitle_browser_upload *s=*owned;
+    if(!consume_event(s,event,true))return;
+    if(upload_stopped(s)){
+        if(!vr_subtitle_browser_upload_abort(owned)){retain_upload(s,out);return;}
+        rejected(out,503,false);return;
+    }
+    char *payload=NULL;const char *detail=NULL;
+    bool committed=false;
+    unsigned status=vr_model_upload_draft_finish_evidence(&s->ticket,event->first_field_complete,&payload,&detail,&committed);
+    (void)detail;
+    if(s->ticket||(status==200U&&!committed)||status==100U){
+        free(payload);retain_upload(s,out);out->model_effect_confirmed=committed;return;
+    }
+    *owned=NULL;free(s);finish(out,(int)status,false,payload);
+    /* Confirmed B159 success only after release; preserve confirmation
+     * even if the outer JSON receipt allocation/validation failed. */
+    out->model_effect_confirmed=committed;
+#else
+    (void)event;
+#endif
+}
+bool vr_subtitle_browser_upload_abort(vr_subtitle_browser_upload **owned){
+#if defined(VR_WITH_SUBTITLE_BROWSER_BRIDGE) && VR_WITH_SUBTITLE_BROWSER_BRIDGE == 1 && \
+    defined(VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS) && VR_WITH_SUBTITLE_BROWSER_MODEL_EFFECTS == 1
+    if(!owned||!*owned)return false;
+    vr_subtitle_browser_upload *s=*owned;
+    if(s->marker!=&upload_stream_authority||s->retained)return false;
+    vr_model_upload_draft_abort(&s->ticket);
+    if(s->ticket){s->retained=true;s->cancel=NULL;s->stopping=NULL;vr_model_upload_draft_retain_uncertain(s->ticket);return false;}
+    *owned=NULL;free(s);return true;
+#else
+    (void)owned;return false;
 #endif
 }

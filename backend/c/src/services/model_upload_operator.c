@@ -213,11 +213,11 @@ vr_upload_op_result vr_upload_operator_extract(vr_model_upload_operator *o,vr_up
         .install=install,.inspect_installed=inspect,.abort=abort_owned,.release=release};
     void *tx=o;vr_zip_owned_extract_result r={0};
     bool ok=vr_zip_owned_extract(true,true,&tx,o->wire,&ops,o->deadline,o->cancel,&r);
+    out->committed=r.installed; /* confirmed install even if later cleanup uncertain */
     if(r.ownership_uncertain||(ok&&(tx||!o->released||!r.installed))||(!tx&&!o->released)){
         vr_upload_operator_retain(o);return VR_UPLOAD_OP_UNCERTAIN;
     }
     if(!ok){
-        out->committed=r.installed; /* known install, no rollback on later failure */
         if(r.status==400U)return VR_UPLOAD_OP_INVALID;
         if(r.status==413U)return VR_UPLOAD_OP_LIMIT;
         if(r.status==503U&&o->cancel&&atomic_load(o->cancel))return VR_UPLOAD_OP_CANCELLED;

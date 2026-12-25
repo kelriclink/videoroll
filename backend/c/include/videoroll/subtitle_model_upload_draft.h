@@ -33,9 +33,15 @@ unsigned int vr_model_upload_draft_begin_qualified(const vr_model_upload_admissi
     const vr_upload_operator_input *,int64_t monotonic_deadline,const atomic_bool *,
     vr_model_upload_draft **ticket,const char **detail);
 bool vr_model_upload_draft_retained(const vr_model_upload_draft *);
+/* No syscall: terminal uncertain handoff, detach borrowed cancel. */
+void vr_model_upload_draft_retain_uncertain(vr_model_upload_draft *);
 unsigned int vr_model_upload_draft_feed(vr_model_upload_draft **ticket,
     const unsigned char *chunk,size_t length,const char **detail);
 unsigned int vr_model_upload_draft_finish(vr_model_upload_draft **ticket,
     bool first_field_complete,char **response,const char **detail);
+/* Confirmed install evidence survives receipt/cleanup failure. Caller
+ * initializes committed=false; never overwrite prior true evidence. */
+unsigned int vr_model_upload_draft_finish_evidence(vr_model_upload_draft **ticket,
+    bool first_field_complete,char **response,const char **detail,bool *committed);
 void vr_model_upload_draft_abort(vr_model_upload_draft **ticket);
 #endif

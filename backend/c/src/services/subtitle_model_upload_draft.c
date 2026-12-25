@@ -80,6 +80,9 @@ static bool dispose(vr_model_upload_draft **ticket,bool retain){
     *ticket=NULL;free(t);return true;
 }
 bool vr_model_upload_draft_retained(const vr_model_upload_draft *ticket){return ticket&&ticket->retained;}
+void vr_model_upload_draft_retain_uncertain(vr_model_upload_draft *t){
+    if(t){t->retained=true;t->cancel=NULL;vr_upload_operator_retain(t->reservation);}
+}
 void vr_model_upload_draft_abort(vr_model_upload_draft **ticket){(void)dispose(ticket,false);}
 
 unsigned int vr_model_upload_draft_begin(const vr_model_upload_admission *a,
@@ -149,9 +152,10 @@ static bool receipt_ok(const zip_receipt *r,const char *name){
     size_t n=strlen(name);return r->path_len>n&&r->path[r->path_len-n-1U]=='/'&&
       !memcmp(r->path+r->path_len-n,name,n);
 }
-unsigned int vr_model_upload_draft_finish(vr_model_upload_draft **ticket,
-    bool first_field_complete,char **response,const char **detail){
-    if(!response||!detail)return 500U;
+unsigned int vr_model_upload_draft_finish_evidence(vr_model_upload_draft **ticket,
+    bool first_field_complete,char **response,const char **detail,bool *committed){
+    if(!response||!detail||!committed)return 500U;
+    if(*committed){*detail="model upload install evidence already owned";return 409U;}
     if(*response){*detail="model upload response already owned";return 409U;}
     *detail="model upload ticket unavailable";
     if(!ticket||!*ticket)return 409U;
@@ -167,6 +171,7 @@ unsigned int vr_model_upload_draft_finish(vr_model_upload_draft **ticket,
         if(canceled(t->cancel))step=ZIP_STEP_CANCELLED;
         else step=vr_upload_operator_extract(t->reservation,&result);
     }
+    *committed=result.committed;
     if(step!=ZIP_STEP_OK||!receipt_ok(&result,t->name)){
         if(step==ZIP_STEP_OK)step=ZIP_STEP_COMMIT_UNKNOWN;
         if(!dispose(ticket,step==ZIP_STEP_COMMIT_UNKNOWN))step=ZIP_STEP_COMMIT_UNKNOWN;
@@ -184,4 +189,10 @@ unsigned int vr_model_upload_draft_finish(vr_model_upload_draft **ticket,
         free(*response);*response=NULL;return status(ZIP_STEP_COMMIT_UNKNOWN,detail);
     }
     *detail=ok?NULL:"internal server error";return ok?200U:500U;
+}
+
+unsigned int vr_model_upload_draft_finish(vr_model_upload_draft **ticket,
+    bool first_field_complete,char **response,const char **detail){
+    bool committed=false;
+    return vr_model_upload_draft_finish_evidence(ticket,first_field_complete,response,detail,&committed);
 }
