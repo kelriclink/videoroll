@@ -166,6 +166,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_model_proxy_test.c
         src/services/subtitle_knowledge_rebuild_preflight.c
         src/services/subtitle_intel_hardware.c
+        src/services/local_inference_devices.c
         src/services/subtitle_queue.c
         src/services/subtitle_embedding_runtime.c
         src/services/subtitle_embedding_test.c

@@ -2354,7 +2354,7 @@
       "handler": "get_intel_hardware_view",
       "operation_id": null,
       "response_model": "IntelHardwareProbeRead",
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },

@@ -2,6 +2,7 @@
 #include "videoroll/subtitle_intel_hardware.h"
 #include "videoroll/management.h"
 #include "videoroll/json.h"
+#include "videoroll/local_inference_devices.h"
 #include <stdbool.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +15,7 @@
 #include <unicode/utf8.h>
 
 #define DRM_ATTR_MAX 4096U
+#define DEVICE_BODY_MAX ((12U*1024U*1024U)+65536U)
 static bool cancelled_now(const atomic_bool *flag) {
     return flag && atomic_load(flag);
 }
@@ -103,6 +105,13 @@ static bool ascii_intel(const char *value,size_t bytes) {
 static int fixed_error(char **response,int code,const char *json) {
     *response=strdup(json);return *response?code:500;
 }
+static bool gpu_device(const vr_json_document *doc,vr_json_value item,size_t index,void *arg) {
+    (void)index;
+    const char *text=NULL;size_t bytes=0;
+    if(vr_json_value_is_string(doc,item,&text,&bytes)&&bytes>=3U&&!memcmp(text,"GPU",3U))
+        *(bool*)arg=true;
+    return true;
+}
 int vr_subtitle_intel_hardware_read(const atomic_bool *cancel,char **response,vr_error *e) {
     const char *render=getenv("SUBTITLE_INTEL_GPU_RENDER_DEVICE");
     if(!render || !*render || !valid_utf8(render,strlen(render)))render="/dev/dri/renderD128";
@@ -114,17 +123,11 @@ int vr_subtitle_intel_hardware_read(const atomic_bool *cancel,char **response,vr
     free(base);
     if(!sys)return fixed_error(response,500,"{\"detail\":\"internal server error\"}");
     bool found=exists(render)&&exists(sys);
-    if(found && getenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE")!=NULL) {
-        /* Cannot report a successful or failed runtime probe without the
-         * original child ownership, gate, IPC, and timeout implementation.
-         * Explicitly not implemented; do not spawn any executable. */
-        free(sys);
-        return fixed_error(response,501,"{\"detail\":\"native OpenVINO device query not migrated\"}");
-    }
     char *vendor_path=NULL,*device_path=NULL,*driver_path=NULL,*canonical=NULL,*driver_real=NULL,*missing=NULL;
     char vendor[DRM_ATTR_MAX+1],device[DRM_ATTR_MAX+1];size_t vendor_n=0,device_n=0;
     const char *pci_slot=NULL,*driver=NULL,*pci_id=NULL;
-    bool intel=false;
+    bool intel=false,has_gpu=false,native_success=false;
+    vr_json_document *native=NULL;vr_json_value devices=NULL;
     const char *detail=NULL,*runtime_error=NULL;
     if(found) {
         vendor_path=join_path(sys,"vendor");device_path=join_path(sys,"device");driver_path=join_path(sys,"driver");
@@ -139,6 +142,12 @@ int vr_subtitle_intel_hardware_read(const atomic_bool *cancel,char **response,vr
         if(driver && !valid_utf8(driver,strlen(driver)))driver=NULL;
         detail=intel?"检测到 Intel DRM 渲染设备":"渲染设备不是 Intel PCI 设备";
         runtime_error="local inference runtime not configured";
+        if(getenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE")) {
+            native_success=vr_local_inference_devices(cancel,&native,&devices,e);
+            runtime_error=native_success?NULL:"OpenVINO runtime device query failed";
+            if(native_success&&vr_json_value_is_array(native,devices))
+                (void)vr_json_array_visit(native,devices,gpu_device,&has_gpu);
+        }
     } else {
         static const char prefix[]="未找到渲染设备：";
         size_t n=strlen(render);
@@ -159,12 +168,13 @@ int vr_subtitle_intel_hardware_read(const atomic_bool *cancel,char **response,vr
         put_optional(doc,"pci_slot",pci_slot,pci_slot?strlen(pci_slot):0U,e) &&
         put_optional(doc,"pci_id",pci_id,device_n,e) &&
         vr_json_object_set_string(doc,"detail",detail,strlen(detail),e) &&
-        vr_json_object_set_bool(doc,"openvino_gpu_available",false,e) &&
-        vr_json_object_set_string(doc,"openvino_error",runtime_error,strlen(runtime_error),e);
+        vr_json_object_set_bool(doc,"openvino_gpu_available",has_gpu,e) &&
+        put_optional(doc,"openvino_error",runtime_error,runtime_error?strlen(runtime_error):0U,e);
+    if(ok&&native_success)ok=vr_json_object_copy_value_last(doc,"openvino_devices",native,devices,e);
     size_t bytes=0;
     if(ok)ok=vr_json_write(doc,response,&bytes,e);
-    vr_json_document_free(doc);
+    vr_json_document_free(doc);vr_json_document_free(native);
     free(vendor_path);free(device_path);free(driver_path);free(canonical);free(driver_real);free(missing);free(sys);
-    if(!ok || bytes>65536U){free(*response);return fixed_error(response,500,"{\"detail\":\"internal server error\"}");}
+    if(!ok || bytes>DEVICE_BODY_MAX){free(*response);return fixed_error(response,500,"{\"detail\":\"internal server error\"}");}
     return 200;
 }

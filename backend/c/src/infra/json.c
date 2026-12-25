@@ -942,6 +942,21 @@ bool vr_json_object_copy_value(vr_json_document *document, const char *key,
     return true;
 }
 
+bool vr_json_object_copy_value_last(vr_json_document *document,const char *key,
+    const vr_json_document *source,vr_json_value value,vr_error *error) {
+    const yyjson_val *node=immutable_value(source,value);
+    yyjson_mut_val *root=mutable_root(document,error);
+    if(!source||!key||(value&&!node)||!yyjson_mut_is_obj(root)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid bounded JSON Value to copy");return false;
+    }
+    yyjson_mut_val *name=yyjson_mut_strcpy(document->mutable_document,key);
+    yyjson_mut_val *copy=vr_json_copy_last(document->mutable_document,node,0U);
+    if(!name||!copy||!yyjson_mut_obj_put(root,name,copy)) {
+        vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to copy bounded JSON Value");return false;
+    }
+    vr_error_clear(error);return true;
+}
+
 bool vr_json_object_set_string_array(vr_json_document *document, const char *key,
                                      const char *const values[],
                                      const size_t value_lengths[], size_t count,

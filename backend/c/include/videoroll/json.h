@@ -113,6 +113,10 @@ bool vr_json_object_set_null(vr_json_document *document, const char *key,
 bool vr_json_object_copy_value(vr_json_document *document, const char *key,
                                const vr_json_document *source, vr_json_value value,
                                vr_error *error);
+/* Copy a serde_json::Value projection, recursively last decoded key wins;
+ * missing source Value is JSON null. Caller admits bounded whole frame. */
+bool vr_json_object_copy_value_last(vr_json_document *document,const char *key,
+    const vr_json_document *source,vr_json_value value,vr_error *error);
 bool vr_json_values_equal(const vr_json_document *document, vr_json_value left,
                           vr_json_value right);
 bool vr_json_object_set_string_array(vr_json_document *document, const char *key,
