@@ -514,12 +514,18 @@ done:
 }
 #if defined(VR_WITH_YD_RESIDENT_OBSERVE_SOURCE) && VR_WITH_YD_RESIDENT_OBSERVE_SOURCE == 1
 #include "dubbing_resident_observe.inc"
+#if defined(VR_WITH_YD_RESIDENT_STOP_SOURCE) && VR_WITH_YD_RESIDENT_STOP_SOURCE == 1
+#include "dubbing_resident_stop.inc"
+#endif
 #endif
 static const yd_operator *qualified_youdub_operator(void){
 #if defined(VR_WITH_YD_RESIDENT_OBSERVE_SOURCE) && VR_WITH_YD_RESIDENT_OBSERVE_SOURCE == 1
     /* Concrete observe source exists, but no producer authority, complete
      * operator or callback binding exists. Never install a partial operator. */
     (void)yd_observe_owned;
+#if defined(VR_WITH_YD_RESIDENT_STOP_SOURCE) && VR_WITH_YD_RESIDENT_STOP_SOURCE == 1
+    (void)yd_stop_owned;
+#endif
 #endif
     return NULL;
 }
