@@ -190,6 +190,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_context_delta.c
         src/services/agent_verification.c
         src/services/desktop_grants_policy.c
+        src/services/desktop_grants.c
         src/services/subtitle_request.c
         src/services/subtitle_resume.c
         src/services/subtitle_retranslate.c
@@ -465,6 +466,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_desktop_grants_transaction_driver tests/desktop_grants_transaction_driver.c)
     target_link_libraries(vr_desktop_grants_transaction_driver PRIVATE vr_services)
     target_compile_options(vr_desktop_grants_transaction_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Dormant service adapter only; no listener or installation.
+    add_executable(vr_desktop_grants_service_driver EXCLUDE_FROM_ALL tests/desktop_grants_service_driver.c)
+    target_link_libraries(vr_desktop_grants_service_driver PRIVATE vr_services)
+    target_compile_options(vr_desktop_grants_service_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Debug-only explicit target; validation of fixture HTTP headers only.
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         # Dormant synthetic native subtitle track selection and CID projection.
