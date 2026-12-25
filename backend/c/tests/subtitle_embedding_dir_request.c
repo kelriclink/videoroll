@@ -20,7 +20,15 @@ static void check(const char *input,int expected,const char *value,size_t length
     }
     free(dir);free(body);
 }
-int main(void){
+int main(int argc,char **argv){
+    if(argc==2){
+        char *dir=NULL,*body=NULL;size_t n=0U;
+        int status=vr_subtitle_embedding_dir_request(argv[1],strlen(argv[1]),&dir,&n,&body);
+        printf("%d\t%s",status,body?body:"");
+        free(dir);free(body);
+        return 0;
+    }
+    assert(argc==1);
     check("{}",200,NULL,0,NULL);
     check("[null]",200,NULL,0,NULL);
     check("{\"unknown\":1e1000,\"model_dir\":\"a\\u0000b\"}",200,"a\0b",3,NULL);

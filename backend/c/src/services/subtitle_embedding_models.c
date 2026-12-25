@@ -314,6 +314,102 @@ static char *literal_root_error(const char *body,size_t length){
     }
     return detail?typed_location_error(prefix,detail,body,last):NULL;
 }
+/* Position-only walk of already yyjson-validated syntax. No recursion,
+ * new acceptance path, number interpretation, or caller data in errors. */
+static void dir_skip_ws(const char *body,size_t n,size_t *p){
+    while(*p<n&&json_space(body[*p]))++*p;
+}
+static bool dir_skip_string(const char *body,size_t n,size_t *p){
+    if(*p>=n||body[*p]!='"')return false;
+    ++*p;
+    while(*p<n){
+        char c=body[(*p)++];
+        if(c=='"')return true;
+        if(c=='\\'){
+            if(*p>=n)return false;
+            ++*p;
+        }
+    }
+    return false;
+}
+static bool dir_skip_value(const char *body,size_t n,size_t *p){
+    if(*p>=n)return false;
+    if(body[*p]=='"')return dir_skip_string(body,n,p);
+    if(body[*p]!='{'&&body[*p]!='['){
+        size_t start=*p;
+        while(*p<n&&!json_space(body[*p])&&body[*p]!=','&&body[*p]!=']'&&body[*p]!='}')++*p;
+        return *p>start;
+    }
+    size_t depth=0U;
+    while(*p<n){
+        char c=body[*p];
+        if(c=='"'){
+            if(!dir_skip_string(body,n,p))return false;
+            continue;
+        }
+        ++*p;
+        if(c=='{'||c=='[')++depth;
+        else if(c=='}'||c==']'){
+            if(!depth)return false;
+            if(--depth==0U)return true;
+        }
+    }
+    return false;
+}
+static char *dir_field_type_error(const char *body,size_t n,size_t p,
+                                  yyjson_val *v,bool array){
+    const char *type=NULL;
+    size_t offset=p;
+    if(yyjson_is_bool(v)){
+        bool yes=yyjson_get_bool(v);
+        size_t width=yes?4U:5U;
+        if(width>n-p)return NULL;
+        offset+=width;
+        type=yes?"boolean `true`":"boolean `false`";
+    }else if(yyjson_is_obj(v))type="map";
+    else if(yyjson_is_arr(v))type="sequence";
+    else return NULL; /* Numeric and other unqualified errors unchanged. */
+    char detail[112];
+    int len=snprintf(detail,sizeof(detail),"%s: invalid type: %s, expected a string",
+                     array?"[0]":"model_dir",type);
+    if(len<0||(size_t)len>=sizeof(detail))return NULL;
+    return typed_location_error("Failed to deserialize the JSON body into the target type",
+                                detail,body,offset);
+}
+static char *qualified_dir_error(const char *body,size_t n,size_t p,yyjson_val *root){
+    if(p>=n)return NULL;
+    if(yyjson_is_arr(root)){
+        if(body[p++]!='[')return NULL;
+        dir_skip_ws(body,n,&p);
+        return dir_field_type_error(body,n,p,yyjson_arr_get_first(root),true);
+    }
+    if(!yyjson_is_obj(root)||body[p++]!='{')return NULL;
+    bool seen=false;
+    size_t i,count;
+    yyjson_val *key,*value;
+    yyjson_obj_foreach(root,i,count,key,value){
+        dir_skip_ws(body,n,&p);
+        if(!dir_skip_string(body,n,&p))return NULL;
+        bool known=yyjson_get_len(key)==9U&&!memcmp(yyjson_get_str(key),"model_dir",9U);
+        if(known&&seen){
+            dir_skip_ws(body,n,&p); /* serde end_map peeks colon before fixing duplicate position */
+            return typed_location_error("Failed to deserialize the JSON body into the target type",
+                                        "duplicate field `model_dir`",body,p);
+        }
+        dir_skip_ws(body,n,&p);
+        if(p>=n||body[p++]!=':')return NULL;
+        dir_skip_ws(body,n,&p);
+        if(known){
+            seen=true;
+            if(!yyjson_is_null(value)&&!yyjson_is_str(value))
+                return dir_field_type_error(body,n,p,value,false);
+        }
+        if(!dir_skip_value(body,n,&p))return NULL;
+        dir_skip_ws(body,n,&p);
+        if(i+1U<count&&(p>=n||body[p++]!=','))return NULL;
+    }
+    return NULL;
+}
 /* Pure parser, returns owned optional model_dir (including embedded NUL
  * bytes) and plain error text. Only a qualified valid body reaches storage. */
 int vr_subtitle_embedding_dir_request(const char *body,size_t length,
@@ -402,6 +498,7 @@ int vr_subtitle_embedding_dir_request(const char *body,size_t length,
         yyjson_doc_free(typed_number);
     }else{
         *response=literal_root_error(body,length);
+        if(!*response)*response=qualified_dir_error(body,length,first,root);
         if(!*response)*response=strdup("Failed to deserialize the JSON body into the target type");
         status=*response?422:500;
     }
