@@ -2305,29 +2305,176 @@ done:
 
 int vr_subtitle_resume_action(vr_db_pool *database, const char *root,
                               const char *task_id, char **response, vr_error *error) {
-    static const char request_sql[] =
-        "SELECT jsonb_build_object('task_id',$1::uuid,'runtime_profile',false,'resume',true,"
-        "'input',jsonb_build_object('type','storage','key',COALESCE((SELECT storage_key FROM assets"
-        " WHERE task_id=$1::uuid AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1),"
-        "'v2/raw/'||$1::text||'/resume-action.mp4')))::text";
-    vr_db_result *row = NULL;
-    char *request_body = NULL;
-    int status = 500;
-    *response = NULL;
-    if (!vr_db_query_params(database, request_sql, 1,
-            (const char *const[]){task_id}, &row, error)) goto done;
-    size_t request_length;
-    const char *serialized = vr_db_result_value(row, 0U, 0U, &request_length);
-    if (serialized == NULL || (request_body = malloc(request_length + 1U)) == NULL) {
-        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to serialize subtitle resume action");
-        goto done;
+    /* task_manual::resume_subtitle is a bodyless scheduler admission,
+     * not a synthetic standalone subtitle job request. Read visibility
+     * and historical checkpoint first, then acquire the scheduler locks. */
+    static const char visible_sql[] =
+        "SELECT CASE WHEN t.created_at IS NULL OR t.updated_at IS NULL"
+        " OR NOT isfinite(t.created_at) OR NOT isfinite(t.updated_at)"
+        " OR extract(year FROM t.created_at AT TIME ZONE 'UTC')>262142"
+        " OR extract(year FROM t.updated_at AT TIME ZONE 'UTC')>262142 THEN 'invalid'"
+        " ELSE 'ok' END FROM tasks t WHERE t.id=$1::uuid"
+        " AND (t.runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows v WHERE v.task_id=t.id))";
+    static const char raw_sql[] =
+        "SELECT storage_key FROM assets WHERE task_id=$1::uuid AND kind='video_raw'::asset_kind"
+        " ORDER BY created_at DESC,id DESC LIMIT 1";
+    static const char overrides_sql[] =
+        "SELECT (jsonb_build_object('auto_publish',false,'auto_publish_platforms','[]'::jsonb)"
+        " || CASE WHEN $1::jsonb IS NOT NULL THEN jsonb_build_object('subtitle_resume_plan',$1::jsonb,"
+        " 'auto_dub_p2',false,'standalone_subtitle_runtime_profile',false) ELSE '{}'::jsonb END)::text";
+    static const char insert_sql[] =
+        "WITH prev AS (SELECT generation,configuration FROM vr2_workflows WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1),base AS (SELECT COALESCE((SELECT generation FROM prev),0)+1 generation,"
+        " COALESCE((SELECT configuration FROM prev),'{}'::jsonb) config),"
+        " workflow AS (INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+        " SELECT gen_random_uuid(),$1::uuid,generation,'running','subtitle',"
+        " CASE WHEN jsonb_typeof(config)='object' THEN (config-"
+        " (ARRAY['source_recovery','manual_download_only','manual_download_enqueued','after_render_publish',"
+        " 'after_render_input','subtitle_resume_plan','p1_first','parallel_echo','parallel_youdub',"
+        " 'post_publish_p2','post_publish_auto_append']::text[]"
+        " || CASE WHEN $2::jsonb ? 'standalone_subtitle_runtime_profile' THEN"
+        " ARRAY['legacy_auto_runtime_profile','subtitle','render','selective_retranslate',"
+        " 'auto_publish','auto_publish_platforms','auto_dub_p2','dubbing','publish',"
+        " 'auto_publish_dubbing_job_id']::text[] ELSE ARRAY[]::text[] END))||$2::jsonb"
+        " ELSE config END FROM base RETURNING id,generation),"
+        " job AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
+        " request_json,max_attempts,runtime_engine)"
+        " SELECT gen_random_uuid(),id,$1::uuid,'subtitle',generation,'vr2:'||id::text||':subtitle:'||generation::text,"
+        " '{}'::jsonb,5,'rust-v2' FROM workflow ON CONFLICT(operation_key) DO NOTHING RETURNING id),"
+        " task AS (UPDATE tasks SET status='downloaded',error_code=NULL,error_message=NULL,updated_at=now()"
+        " WHERE id=$1::uuid),"
+        " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',"
+        " jsonb_build_object('generation',generation,'stage','subtitle') FROM workflow) SELECT id::text FROM workflow";
+    vr_db_transaction *tx=NULL;
+    vr_db_result *row=NULL,*config=NULL;
+    vr_subtitle_request request={0};
+    char *plan=NULL,*compact=NULL;
+    vr_json_document *document=NULL;
+    char workflow[37];
+    const char *value,*overrides;
+    size_t compact_length=0U;
+    bool yes=false,create=true;
+    int status=500;
+    if (!database || !root || !task_id || !response || !error) return 500;
+    *response=NULL;vr_error_clear(error);
+    if (!vr_db_query_params(database,visible_sql,1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        vr_error_set(error,VR_ERROR_NOT_FOUND,"V2 task not found");goto done;
     }
-    memcpy(request_body, serialized, request_length + 1U);
-    status = subtitle_job_create(database, root, request_body, request_length, 3,
-                                 NULL, NULL, response, error);
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value || strcmp(value,"ok")) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"resume task timestamps cannot decode as Chrono UTC");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_query_params(database,raw_sql,1,(const char *const[]){task_id},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        request.raw_key=vr_db_result_value(row,0U,0U,NULL);
+        if (!request.raw_key || !vr_subtitle_uuid(task_id,strlen(task_id),request.task_id)) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"invalid persisted resume identity");goto done;
+        }
+        request.resume=true;
+        /* The checkpoint read is separate from restart locks, as in Rust. */
+        if (!vr_db_transaction_begin(database,&tx,error) ||
+            !vr_subtitle_resume_prepare(tx,root,&request,&plan,error)) goto done;
+        if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+        tx=NULL;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_query_params(database,overrides_sql,1,(const char *const[]){plan},&config,error)) goto done;
+    overrides=vr_db_result_value(config,0U,0U,NULL);
+    if (!overrides) goto done;
+    if (!vr_json_parse(overrides,strlen(overrides),4U*1024U*1024U,&document,error) ||
+        !vr_json_write(document,&compact,&compact_length,error)) goto done;
+    if (compact_length>VR_SUBTITLE_OVERRIDES_LIMIT) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"workflow overrides exceed 64KB");goto done;
+    }
+    if (!vr_db_transaction_begin(database,&tx,error) ||
+        !vr_db_transaction_query(tx,"SELECT upper(status::text) FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",
+        1,(const char *const[]){task_id},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        vr_error_set(error,VR_ERROR_NOT_FOUND,"V2-owned task not found");goto done;
+    }
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value) goto done;
+    if (!strcmp(value,"PUBLISHED") || !strcmp(value,"CANCELED") || !strcmp(value,"PUBLISHING")) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"task status %s forbids stage restart",value);goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!handoff_bool(database,tx,stage_restart_publish_fence,1,(const char *const[]){task_id},&yes,error)) goto done;
+    if (yes) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"a queued, successful or uncertain publication blocks restart; verify external outcome first");goto done;
+    }
+    if (!vr_db_transaction_query(tx,
+        "SELECT id::text,state,current_stage,NOT EXISTS(SELECT 1 FROM jsonb_each($2::jsonb) c(k,v)"
+        " WHERE (w.configuration->c.k) IS DISTINCT FROM c.v) FROM vr2_workflows w WHERE task_id=$1::uuid"
+        " ORDER BY generation DESC LIMIT 1 FOR UPDATE OF w",
+        2,(const char *const[]){task_id,overrides},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        const char *state=vr_db_result_value(row,0U,1U,NULL);
+        const char *current=vr_db_result_value(row,0U,2U,NULL);
+        if (!state || !current) goto done;
+        if (!strcmp(state,"unknown")) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"uncertain external workflow must be reconciled first");goto done;
+        }
+        if (!strcmp(state,"running") && !strcmp(current,"subtitle")) {
+            const char *matches=vr_db_result_value(row,0U,3U,NULL);
+            if (!matches || strcmp(matches,"t")) {
+                vr_error_set(error,VR_ERROR_CONFLICT,"same stage already running with different settings; cannot mutate an active generation");goto done;
+            }
+            value=vr_db_result_value(row,0U,0U,NULL);
+            if (!value || strlen(value)!=36U) goto done;
+            memcpy(workflow,value,37U);create=false;
+        } else if (!strcmp(state,"running") || !strcmp(state,"paused")) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"another workflow is active or paused; stop or resume it before restarting");goto done;
+        }
+    }
+    vr_db_result_free(row);row=NULL;
+    if (create) {
+        if (!handoff_bool(database,tx,
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='video_raw'::asset_kind)",
+            1,(const char *const[]){task_id},&yes,error)) goto done;
+        if (!yes) {
+            vr_error_set(error,VR_ERROR_CONFLICT,"stage subtitle requires an existing V2 video_raw asset");goto done;
+        }
+        if (!vr_db_transaction_query(tx,insert_sql,2,(const char *const[]){task_id,overrides},&row,error)) goto done;
+        value=vr_db_result_value(row,0U,0U,NULL);
+        if (!value || strlen(value)!=36U) goto done;
+        memcpy(workflow,value,37U);
+        vr_db_result_free(row);row=NULL;
+    }
+    if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
+    tx=NULL;
+    /* Rust scheduler::workflow decodes the row after commit, then
+     * task_manual::response reads the actual job (including any state). */
+    if (!vr_db_query_params(database,
+        "SELECT CASE WHEN created_at IS NULL OR updated_at IS NULL OR NOT isfinite(created_at)"
+        " OR NOT isfinite(updated_at) OR extract(year FROM created_at AT TIME ZONE 'UTC')>262142"
+        " OR extract(year FROM updated_at AT TIME ZONE 'UTC')>262142 THEN 'invalid' ELSE 'ok' END"
+        " FROM vr2_workflows WHERE id=$1::uuid",1,(const char *const[]){workflow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        vr_error_set(error,VR_ERROR_NOT_FOUND,"workflow %s",workflow);goto done;
+    }
+    value=vr_db_result_value(row,0U,0U,NULL);
+    if (!value || strcmp(value,"ok")) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"resume workflow timestamps cannot decode as Chrono UTC");goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_query_params(database,
+        "SELECT jsonb_build_object('job_id',id,'status',state)::text FROM vr2_jobs"
+        " WHERE workflow_id=$1::uuid AND stage='subtitle' ORDER BY created_at DESC LIMIT 1",
+        1,(const char *const[]){workflow},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"new V2 workflow has no stage job");goto done;
+    }
+    if (reply(row,0U,response,error)) status=200;
 done:
-    vr_db_result_free(row);
-    free(request_body);
+    vr_db_result_free(row);vr_db_result_free(config);
+    if (tx) vr_db_transaction_rollback(tx);
+    vr_json_document_free(document);free(compact);free(plan);
+    if (status!=200) {
+        free(*response);*response=NULL;status=error_status(error);
+    }
     return status;
 }
 
