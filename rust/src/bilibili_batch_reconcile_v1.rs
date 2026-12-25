@@ -463,12 +463,34 @@ mod parent_settle_fixture {
             .bind(&marker).fetch_one(&mut *tx).await.unwrap();
         assert_eq!(owned,1);
         sqlx::query("SET LOCAL statement_timeout='5000ms'").execute(&mut *tx).await.unwrap();
-        sqlx::query("SELECT t.id FROM tasks t JOIN publish_batches b ON b.task_id=t.id WHERE t.id=$1 AND b.id=$2 FOR UPDATE OF t,b")
-            .bind(task).bind(batch).fetch_one(&mut *tx).await.unwrap();
-        match settle_auto_parent(&mut tx,task,batch,&request,target).await {
+        let receipt=env::var("VR_B66_RECEIPT_JOB").ok();
+        let state=env::var("VR_B66_RECEIPT_STATE").ok();
+        let result=if receipt.is_some()||state.is_some(){
+            let receipt=Uuid::parse_str(&receipt.expect("fixture receipt ID")).unwrap();
+            let state=state.expect("fixture receipt state");
+            assert!(matches!(state.as_str(),"submitted"|"published"|"failed"|"unknown"|"submitting"));
+            // Task lock before receipt update; outbox delivery is never invoked.
+            let locked=sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE").bind(task).fetch_optional(&mut *tx).await.unwrap();
+            let inert:Option<bool>=sqlx::query_scalar("SELECT COALESCE(b.request_json->>'runtime','') IN ('','legacy-fixture') AND NOT EXISTS(SELECT 1 FROM publish_jobs p WHERE p.batch_id=b.id AND p.task_id<>b.task_id) FROM publish_batches b WHERE b.task_id=$1 AND b.id=$2 FOR UPDATE OF b")
+                .bind(task).bind(batch).fetch_optional(&mut *tx).await.unwrap();
+            if locked.is_none()||inert!=Some(true){
+                Err(AppError::Unavailable("synthetic fixture refuses native event mode".into()))
+            }else{
+                let n=sqlx::query("UPDATE publish_jobs SET state=$4::text WHERE id=$1 AND task_id=$2 AND batch_id=$3")
+                    .bind(receipt).bind(task).bind(batch).bind(&state).execute(&mut *tx).await.unwrap().rows_affected();
+                if n!=1{Err(AppError::Unavailable("synthetic receipt missing".into()))}
+                else{reconcile_native_sau(&mut tx,task,batch).await}
+            }
+        }else{
+            sqlx::query("SELECT t.id FROM tasks t JOIN publish_batches b ON b.task_id=t.id WHERE t.id=$1 AND b.id=$2 FOR UPDATE OF t,b")
+                .bind(task).bind(batch).fetch_one(&mut *tx).await.unwrap();
+            settle_auto_parent(&mut tx,task,batch,&request,target).await
+        };
+        match result {
             Ok(())=>{tx.commit().await.unwrap();println!("B65_PARENT OK");}
             Err(AppError::Conflict(text))=>{tx.rollback().await.unwrap();println!("B65_PARENT CONFLICT:{text}");}
             Err(AppError::Database(_))=>{tx.rollback().await.unwrap();println!("B65_PARENT DB_ERROR");}
+            Err(AppError::Unavailable(_))=>{tx.rollback().await.unwrap();println!("B65_PARENT HOLD");}
             Err(_)=>panic!("unexpected private reducer error"),
         }
     }
