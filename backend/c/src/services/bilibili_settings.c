@@ -28,7 +28,7 @@ static bool merge(vr_json_document *out,const vr_json_document *src,vr_json_valu
         char *name=malloc(len+1U);
         if (!name) {vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"allocation failed");return false;}
         memcpy(name,key,len);name[len]=0;
-        bool ok=vr_json_object_copy_value(out,name,src,v,e);
+        bool ok=vr_json_object_copy_value_last(out,name,src,v,e);
         free(name); if(!ok)return false;
     }
     return true;
@@ -53,12 +53,12 @@ static bool normalize(const vr_json_document *src,vr_json_value raw,bool legacy,
     if(!vr_json_parse(baseline,strlen(baseline),LIMIT,&out,e)||!merge(out,src,raw,&bad_key,e))goto done;
     if(!legacy){
         vr_json_value v;
-        if(!vr_json_object_get_value(src,raw,"typeid")&&(v=vr_json_object_get_value(src,raw,"tid"))&&
-            !vr_json_object_copy_value(out,"typeid",src,v,e))goto done;
+        if(!vr_json_object_get_value(src,raw,"typeid")&&(v=vr_json_object_get_last_value(src,raw,"tid"))&&
+            !vr_json_object_copy_value_last(out,"typeid",src,v,e))goto done;
         if(!vr_json_object_get_value(src,raw,"tags")){
-            v=vr_json_object_get_value(src,raw,"tag");
-            if(!v)v=vr_json_object_get_value(src,raw,"keywords");
-            if(v&&!vr_json_object_copy_value(out,"tags",src,v,e))goto done;
+            v=vr_json_object_get_last_value(src,raw,"tag");
+            if(!v)v=vr_json_object_get_last_value(src,raw,"keywords");
+            if(v&&!vr_json_object_copy_value_last(out,"tags",src,v,e))goto done;
         }
     }
     if(!vr_json_write(out,&serialized,&length,e)||!vr_json_parse(serialized,length,LIMIT,&merged,e))goto done;
@@ -135,9 +135,17 @@ int vr_bilibili_settings(vr_db_pool *db,const char *body,size_t length,char **re
     vr_json_document *input=NULL,*stored=NULL,*meta=NULL;
     char *data=NULL;size_t n=0;int status=500;bool changed=false;
     const char *keys[]={"default_meta","upload_workers","ai_activity_enabled","subtitle_sync_enabled"};
+    *response=NULL;
     if(body){
-        if(!vr_json_parse(body,length,LIMIT,&input,e)||!vr_json_root_is_object(input)||!vr_json_object_has_only_keys(input,keys,4)){
+        if(length>LIMIT){status=413;goto done;}
+        if(!vr_json_parse(body,length,LIMIT,&input,e)){
+            status=e->code==VR_ERROR_OUT_OF_MEMORY?500:400;
+            if(status==400)vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid JSON body");
+            goto done;}
+        if(!vr_json_root_is_object(input)||!vr_json_object_has_only_keys(input,keys,4)){
             status=422;goto done;}
+        for(size_t i=0;i<4U;++i)
+            if(vr_json_object_key_count(input,keys[i])>1U){status=422;goto done;}
         int64_t workers=0;bool have_workers=false,have_meta=false;
         /* Rust deserializes the entire update before the handler, then checks
          * workers range, then normalizes the template. */

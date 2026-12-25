@@ -2013,18 +2013,29 @@ static int bilibili_settings_handler(struct lws *wsi, vr_http_session *session,
     char error_body[384];
     vr_error error;
     const bool write=strcmp(session->method,"PUT")==0;
-    if(write&&strcmp(path,"/bilibili/auth/settings")==0&&!bilibili_auth_json_content_type(wsi))
+    const bool auth_settings=strcmp(path,"/bilibili/auth/settings")==0;
+    if(write&&auth_settings&&!bilibili_auth_json_content_type(wsi))
         return queue_response(wsi,session,415U,"{\"detail\":\"Expected request with \\u0060Content-Type: application/json\\u0060\"}");
+    if(write&&!auth_settings&&!worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`",
+                                        "text/plain; charset=utf-8",NULL,NULL);
     int (*handler)(vr_db_pool *,const char *,size_t,char **,vr_error *)=
-        strcmp(path,"/bilibili/auth/settings")==0?vr_bilibili_auth_settings:vr_bilibili_settings;
+        auth_settings?vr_bilibili_auth_settings:vr_bilibili_settings;
     int status=handler(context->database,
              write?(session->request_body?session->request_body:""):NULL,
              write?session->request_body_length:0,&payload,&error);
     if(status!=200){
+        if(!auth_settings&&write&&(status==422||status==413||
+                 (status==400&&!strcmp(error.message,"invalid JSON body")))) {
+            const char *detail=status==422?"Failed to deserialize the JSON body into the target type":
+                status==413?"Failed to buffer the request body":"Failed to parse the request body";
+            return queue_response_with_type(wsi,session,(unsigned int)status,detail,
+                                            "text/plain; charset=utf-8",NULL,NULL);
+        }
         if(status==400 || status==409){
-            (void)snprintf(error_body,sizeof(error_body),"{\"detail\":\"%s%s\"}",
+            (void)snprintf(error_body,sizeof(error_body),"%s%s",
                            status==400?"invalid input: ":"conflict: ",error.message);
-            return queue_response(wsi,session,(unsigned int)status,error_body);
+            return queue_render_management_detail(wsi,session,(unsigned int)status,error_body);
         }
         return queue_response(wsi,session,(unsigned int)status,status==422?
                               "{\"detail\":\"invalid request body\"}":
