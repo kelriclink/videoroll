@@ -1,0 +1,19 @@
+{
+  "role": "social_publisher",
+  "purpose": "offline_review_only",
+  "rows": [
+    ["GET", "/health", "public", "read_candidate"],
+    ["HEAD", "/health", "public", "read_candidate"],
+    ["GET", "/accounts", "service_token", "read_candidate"],
+    ["HEAD", "/accounts", "service_token", "read_candidate"],
+    ["POST", "/accounts/{platform}", "service_token", "held"],
+    ["DELETE", "/accounts/{uuid}", "service_token", "held"],
+    ["POST", "/accounts/{uuid}/check", "service_token", "disabled"],
+    ["POST", "/sau/{platform}/publish", "service_token", "held"],
+    ["POST", "/login-sessions/{platform}", "service_token", "held"],
+    ["GET", "/login-sessions/{uuid}", "service_token", "read_candidate"],
+    ["HEAD", "/login-sessions/{uuid}", "service_token", "read_candidate"],
+    ["DELETE", "/login-sessions/{uuid}", "service_token", "held"]
+  ],
+  "platforms": ["douyin", "xiaohongshu", "kuaishou"]
+}
