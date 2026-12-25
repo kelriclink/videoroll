@@ -109,15 +109,15 @@ static char *query_url(CURL *c,const char *base,const pair *pairs,size_t n){
         curl_free(a);vr_crypto_clear(b,strlen(b));curl_free(b);if(m<0){vr_crypto_clear(out,used);free(out);return NULL;}used+=(size_t)m;
     }return out;
 }
-static CURLcode wire(const char *method,const char *base,const pair *pairs,size_t n,const secrets *s,
-    const char *auth,const void *body,size_t length,bool octets,const atomic_bool *cancel,response *r,long *status,vr_error *e){
+static CURLcode wire_content(const char *method,const char *base,const pair *pairs,size_t n,const secrets *s,
+    const char *auth,const void *body,size_t length,const char *content_type,const atomic_bool *cancel,response *r,long *status,vr_error *e){
     *status=0;r->cancel=cancel;
     if(!enabled()||!active(cancel)||!vr_curl_runtime_init(e))return CURLE_FAILED_INIT;
     CURL *c=curl_easy_init();struct curl_slist *h=NULL;char *url=NULL;CURLcode code=CURLE_FAILED_INIT;
     if(!c||(url=query_url(c,base,pairs,n))==NULL)goto done;
     if(s&&(!secret_header(&h,"Cookie: ",s->cookie)||!list_add(&h,"Referer: " MEMBER "/")||!list_add(&h,"Origin: " MEMBER)))goto done;
     if(auth&&!secret_header(&h,"x-upos-auth: ",auth))goto done;
-    if(body&&!list_add(&h,octets?"Content-Type: application/octet-stream":"Content-Type: application/json"))goto done;
+    if(body&&(!content_type||!list_add(&h,content_type)))goto done;
 #define SET(opt,val) do{code=curl_easy_setopt(c,opt,val);if(code!=CURLE_OK)goto done;}while(0)
     SET(CURLOPT_URL,url);SET(CURLOPT_PROTOCOLS_STR,"https");SET(CURLOPT_REDIR_PROTOCOLS_STR,"https");
     SET(CURLOPT_OPENSOCKETFUNCTION,open_public);SET(CURLOPT_FOLLOWLOCATION,0L);SET(CURLOPT_FRESH_CONNECT,1L);SET(CURLOPT_FORBID_REUSE,1L);SET(CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);SET(CURLOPT_PROXY,"");SET(CURLOPT_NOPROXY,"*");
@@ -131,6 +131,10 @@ static CURLcode wire(const char *method,const char *base,const pair *pairs,size_
 #undef SET
 done:
     if(c)curl_easy_cleanup(c);clear_headers(h);if(url){vr_crypto_clear(url,strlen(url));free(url);}return code;
+}
+static CURLcode wire(const char *method,const char *base,const pair *pairs,size_t n,const secrets *s,
+    const char *auth,const void *body,size_t length,bool octets,const atomic_bool *cancel,response *r,long *status,vr_error *e){
+    return wire_content(method,base,pairs,n,s,auth,body,length,octets?"Content-Type: application/octet-stream":"Content-Type: application/json",cancel,r,status,e);
 }
 static const char *str(yyjson_val *v){const char *s=yyjson_is_str(v)?yyjson_get_str(v):NULL;return s&&strlen(s)==yyjson_get_len(v)?s:NULL;}
 static bool bounded_copy(char *out,size_t cap,const char *s){if(!visible(s,cap))return false;memcpy(out,s,strlen(s)+1U);return true;}
@@ -434,5 +438,75 @@ vr_bili_wire_outcome vr_bili_wire_owner_draft(const vr_bili_wire_operator *op,in
     yyjson_mut_doc_set_root(out,root);*owner=yyjson_mut_write(out,0,NULL);if(!*owner)o=VR_BILI_WIRE_UNCERTAIN;
 done:
     if(s){vr_crypto_clear(s,sizeof(*s));free(s);}yyjson_doc_free(doc);yyjson_mut_doc_free(out);reset(&r);
+    return o==VR_BILI_WIRE_HELD?held(e):result(o,e);
+}
+
+/* Original BilibiliClient::upload_cover, only under the independently
+ * qualified existing fixed wire gate and exact owned cover operator. */
+static const char *cover_mime(const unsigned char *b,size_t n){
+    static const unsigned char jpg[]={0xff,0xd8,0xff},png[]={0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a};
+    if(n>=sizeof(jpg)&&!memcmp(b,jpg,sizeof(jpg)))return "image/jpeg";
+    if(n>=sizeof(png)&&!memcmp(b,png,sizeof(png)))return "image/png";
+    if(n>=12U&&!memcmp(b,"RIFF",4)&&!memcmp(b+8,"WEBP",4))return "image/webp";
+    return NULL;
+}
+static bool cover_host(const char *url){
+    if(!url||strncmp(url,"https://",8)||!visible(url,2048U))return false;
+    CURLU *u=curl_url();char *host=NULL,*port=NULL,*user=NULL,*password=NULL,*query=NULL,*fragment=NULL;
+    bool ok=false;
+    if(u&&curl_url_set(u,CURLUPART_URL,url,0)==CURLUE_OK&&curl_url_get(u,CURLUPART_HOST,&host,0)==CURLUE_OK&&
+       curl_url_get(u,CURLUPART_PORT,&port,CURLU_DEFAULT_PORT)==CURLUE_OK&&!strcmp(port,"443")){
+        const char *suffix="hdslb.com";size_t n=strlen(host),m=strlen(suffix);
+        bool image=official(host)||(n>=m&&!strcasecmp(host+n-m,suffix)&&(n==m||host[n-m-1]=='.'));
+        ok=image&&curl_url_get(u,CURLUPART_USER,&user,0)==CURLUE_NO_USER&&
+           curl_url_get(u,CURLUPART_PASSWORD,&password,0)==CURLUE_NO_PASSWORD&&
+           curl_url_get(u,CURLUPART_QUERY,&query,0)==CURLUE_NO_QUERY&&
+           curl_url_get(u,CURLUPART_FRAGMENT,&fragment,0)==CURLUE_NO_FRAGMENT;
+    }
+    curl_free(host);curl_free(port);curl_free(user);curl_free(password);curl_free(query);curl_free(fragment);curl_url_cleanup(u);return ok;
+}
+/* Independent registry authority absent; enabling a test macro and
+ * supplying callbacks must not grant actual cover side effects. */
+static bool qualified_cover_registry_authority(void){return false;}
+vr_bili_wire_outcome vr_bili_wire_cover_draft(const vr_bili_wire_operator *op,int fd,const struct stat *expected,
+    const atomic_bool *cancel,char **cover_url,vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_BILI_COVER_WIRE) || VR_ENABLE_QUALIFIED_BILI_COVER_WIRE != 1
+    (void)op;(void)fd;(void)expected;(void)cancel;(void)cover_url;return held(e);
+#endif
+    if(!qualified_cover_registry_authority()||!enabled()||!cover_url||*cover_url||!expected||expected->st_size<=0||(uint64_t)expected->st_size>8U*1024U*1024U||
+       !authorize(op,VR_BILI_WIRE_COVER,expected,NULL,0,cancel,e)||!same_file(fd,expected))return held(e);
+    size_t n=(size_t)expected->st_size,base64_len=4U*((n+2U)/3U);
+    unsigned char *data=malloc(n);char *encoded=NULL,*cover=NULL,*form=NULL,*escaped=NULL,*csrf=NULL;
+    CURL *encoder=NULL;secrets *s=NULL;response r={0};yyjson_doc *doc=NULL;bool attempted=false;
+    vr_bili_wire_outcome o=VR_BILI_WIRE_HELD;
+    if(!data||!pread_exact(fd,data,n,0,expected,cancel))goto done;
+    const char *mime=cover_mime(data,n);if(!mime)goto done;
+    encoded=malloc(base64_len+1U);if(!encoded||EVP_EncodeBlock((unsigned char*)encoded,data,(int)n)!=(int)base64_len)goto done;
+    size_t prefix=strlen(mime)+13U;cover=calloc(prefix+base64_len+1U,1U);if(!cover)goto done;
+    int written=snprintf(cover,prefix+base64_len+1U,"data:%s;base64,%s",mime,encoded);
+    if(written<0||(size_t)written!=prefix+base64_len)goto done;
+    s=calloc(1,sizeof(*s));
+    if(!s||!credentials(op,s,cancel,e)||!vr_curl_runtime_init(e)||(encoder=curl_easy_init())==NULL)goto done;
+    escaped=curl_easy_escape(encoder,cover,0);csrf=curl_easy_escape(encoder,s->csrf,0);
+    if(!escaped||!csrf||strlen(escaped)>36U*1024U*1024U)goto done;
+    size_t bytes=strlen(escaped)+strlen(csrf)+13U;form=calloc(bytes+1U,1U);if(!form)goto done;
+    written=snprintf(form,bytes+1U,"csrf=%s&cover=%s",csrf,escaped);
+    if(written<0||(size_t)written>bytes)goto done;
+    char time[32];if(!milliseconds(time)||!authorize(op,VR_BILI_WIRE_COVER,expected,NULL,0,cancel,e)||!same_file(fd,expected))goto done;
+    const pair pairs[]={{"ts",time}};long status;attempted=true;
+    CURLcode code=wire_content("POST",MEMBER "/x/vu/web/cover/up",pairs,1,s,NULL,form,(size_t)written,
+        "Content-Type: application/x-www-form-urlencoded",cancel,&r,&status,e);
+    o=decode(code,status,&r,false,&doc);
+    if(o==VR_BILI_WIRE_OK){
+        const char *url=str(yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(doc),"data"),"url"));
+        if(!cover_host(url)||!same_file(fd,expected)||!(*cover_url=strdup(url)))o=VR_BILI_WIRE_UNCERTAIN;
+    }
+done:
+    if(data){vr_crypto_clear(data,n);free(data);}if(encoded){vr_crypto_clear(encoded,base64_len+1U);free(encoded);}
+    if(cover){vr_crypto_clear(cover,strlen(cover));free(cover);}if(form){vr_crypto_clear(form,strlen(form));free(form);}
+    if(escaped){vr_crypto_clear(escaped,strlen(escaped));curl_free(escaped);}if(csrf){vr_crypto_clear(csrf,strlen(csrf));curl_free(csrf);}
+    if(s){vr_crypto_clear(s,sizeof(*s));free(s);}if(encoder)curl_easy_cleanup(encoder);
+    yyjson_doc_free(doc);reset(&r);
+    if(attempted&&o!=VR_BILI_WIRE_OK)o=VR_BILI_WIRE_UNCERTAIN;
     return o==VR_BILI_WIRE_HELD?held(e):result(o,e);
 }

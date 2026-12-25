@@ -9,7 +9,7 @@
 /* Internal qualified operator, not a request adapter. No implementation,
  * route or credential resolver is supplied. The compile gate is hard OFF. */
 typedef enum {VR_BILI_WIRE_PREUPLOAD,VR_BILI_WIRE_INIT,VR_BILI_WIRE_PART,
-    VR_BILI_WIRE_COMPLETE,VR_BILI_WIRE_OWNER,VR_BILI_WIRE_CREATE,VR_BILI_WIRE_EDIT} vr_bili_wire_stage;
+    VR_BILI_WIRE_COMPLETE,VR_BILI_WIRE_OWNER,VR_BILI_WIRE_CREATE,VR_BILI_WIRE_EDIT,VR_BILI_WIRE_COVER} vr_bili_wire_stage;
 typedef enum {VR_BILI_WIRE_HELD,VR_BILI_WIRE_OK,VR_BILI_WIRE_RATE_LIMITED,VR_BILI_WIRE_REJECTED,VR_BILI_WIRE_UNCERTAIN} vr_bili_wire_outcome;
 typedef struct {
     /* Read-only revalidate exact current durable ownership and operation, selected
@@ -29,6 +29,10 @@ typedef struct {char filename[201];int64_t cid;} vr_bili_wire_upload;
  * with exact owned identity; never takes local path or opens a pathname. After attempted init every non-success is UNCERTAIN (non-replay). */
 vr_bili_wire_outcome vr_bili_wire_upload_draft(const vr_bili_wire_operator *,int fd,const struct stat *expected,
     const char *basename,unsigned requested_workers,const atomic_bool *,vr_bili_wire_upload *,vr_error *);
+/* Exact qualified owned cover FD, no pathname. After attempted POST all
+ * non-success is uncertain; URL is an actual typed returned cover only. */
+vr_bili_wire_outcome vr_bili_wire_cover_draft(const vr_bili_wire_operator *,int fd,const struct stat *expected,
+    const atomic_bool *,char **cover_url,vr_error *);
 /* Caller supplies ONLY typed, canonical prepared payload from exact
  * current owner/actual upload receipts, without csrf; credential injected.
  * One application-level irreversible send attempt, never retry here; every non-success after attempt is UNCERTAIN. Caller must already have committed exact durable start marker; no raw upstream return. */
