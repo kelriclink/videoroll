@@ -117,8 +117,20 @@ static bool load_remote_hash(vr_db_pool *database, char output[512],
     size_t length = 0U;
     output[0] = '\0';
     if (!vr_db_query_params(database,
-                            "SELECT value_json->>'token_hash' FROM app_settings WHERE key='remote.api'",
+                            "SELECT CASE WHEN jsonb_typeof(value_json->'token_hash')='string' "
+                            "AND octet_length(value_json->>'token_hash')<512 THEN value_json->>'token_hash' END,"
+                            " CASE WHEN jsonb_typeof(value_json->'token_hash')='string' "
+                            "AND octet_length(value_json->>'token_hash')>=512 THEN 't' ELSE 'f' END "
+                            "FROM app_settings WHERE key='remote.api'",
                             0, NULL, &result, error)) return false;
+    if(vr_db_result_rows(result)>0U){
+        const char *over=vr_db_result_value(result,0U,1U,NULL);
+        if(!over||strcmp(over,"f")!=0){
+            vr_db_result_free(result);
+            vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"stored remote API token hash exceeds its limit");
+            return false;
+        }
+    }
     if (vr_db_result_rows(result) > 0U && !vr_db_result_is_null(result, 0U, 0U)) {
         value = vr_db_result_value(result, 0U, 0U, &length);
         if (value == NULL || length >= 512U) {
@@ -181,7 +193,7 @@ static bool authenticate(vr_db_pool *database, const char *authorization,
     if (!load_remote_hash(database, stored, error)) return false;
     if (stored[0] == '\0') {
         *status = 403;
-        vr_error_set(error, VR_ERROR_UNAVAILABLE, "remote api token is not set");
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "forbidden: remote api token is not set");
         vr_crypto_clear(stored, sizeof(stored));
         return false;
     }
@@ -193,7 +205,7 @@ static bool authenticate(vr_db_pool *database, const char *authorization,
     }
     if (!acquire_hash_slot()) {
         *status = 429;
-        vr_error_set(error, VR_ERROR_LOCK_BUSY, "too many remote authentication checks");
+        vr_error_set(error, VR_ERROR_LOCK_BUSY, "too many login attempts");
         vr_crypto_clear(stored, sizeof(stored));
         return false;
     }
@@ -239,7 +251,7 @@ static bool normalized_key(const char *raw, char output[VR_REMOTE_MAX_KEY + 1U],
         length == 0U || length > VR_REMOTE_MAX_KEY ||
         has_header_control(raw + start, length)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                     "Idempotency-Key header is required (1-255 bytes)");
+                     "invalid input: Idempotency-Key header is required (1-255 bytes)");
         return false;
     }
     memcpy(output, raw + start, length);
@@ -560,19 +572,19 @@ static vr_remote_reserve_result replay_row(vr_db_result *result,
                                        strlen(request_hash))) {
         outcome = VR_REMOTE_RESERVE_CONFLICT;
         vr_error_set(error, VR_ERROR_CONFLICT,
-                     "Idempotency-Key was already used with a different payload");
+                     "conflict: Idempotency-Key was already used with a different payload");
         goto done;
     }
     if (state != NULL && strcmp(state, "failed") == 0) {
         outcome = VR_REMOTE_RESERVE_CONFLICT;
         vr_error_set(error, VR_ERROR_CONFLICT,
-                     "remote request previously failed; use a new Idempotency-Key to retry");
+                     "conflict: remote request previously failed; use a new Idempotency-Key to retry");
         goto done;
     }
     if (state == NULL || strcmp(state, "completed") != 0) {
         outcome = VR_REMOTE_RESERVE_CONFLICT;
         vr_error_set(error, VR_ERROR_CONFLICT,
-                     "remote request is already being processed");
+                     "conflict: remote request is already being processed");
         goto done;
     }
     if (!valid_replay(stored_response, error)) {
@@ -602,7 +614,8 @@ static vr_remote_reserve_result reserve_request(vr_db_pool *database,
     static const char advisory_sql[] =
         "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
     static const char existing_sql[] =
-        "SELECT request_hash,status,response_json::text FROM remote_api_requests "
+        "SELECT request_hash,status,CASE WHEN octet_length(response_json::text)<=65536 "
+        "THEN response_json::text END FROM remote_api_requests "
         "WHERE token_hash=$1 AND idempotency_key=$2 FOR UPDATE";
     static const char count_recent_sql[] =
         "SELECT count(*) FROM remote_api_requests "
@@ -708,7 +721,7 @@ static vr_remote_reserve_result reserve_request(vr_db_pool *database,
     result = NULL;
     if (recent >= VR_REMOTE_MAX_PER_MINUTE || pending >= VR_REMOTE_MAX_ACTIVE) {
         outcome = VR_REMOTE_RESERVE_RATE_LIMITED;
-        vr_error_set(error, VR_ERROR_LOCK_BUSY, "too many remote requests");
+        vr_error_set(error, VR_ERROR_LOCK_BUSY, "too many login attempts");
         goto done;
     }
     parameters[0] = request_uuid;
@@ -1188,14 +1201,45 @@ static bool settle_request(vr_db_pool *database, const char *token_hash,
     return true;
 }
 
-int vr_remote_auto_youtube_post(vr_db_pool *database,
-                                const char *authorization_header,
-                                const char *idempotency_header,
+/* Single-owned authorization result. Never stores raw Bearer credentials.
+ * The normal wrapper uses a stack ticket; the staged fixture variant is
+ * opaque and transfers sole ownership, never enabled by normal CMake. */
+struct vr_remote_preflight {
+    vr_db_pool *database;
+    char token_hash[65];
+    char idempotency_key[VR_REMOTE_MAX_KEY + 1U];
+};
+
+static int remote_error_status(const vr_error *error) {
+    /* The actual quota/auth slot rate limits are handled explicitly. A
+     * PostgreSQL lock error is an original Database error, not rate limit. */
+    if(error&&error->code==VR_ERROR_LOCK_BUSY)return 500;
+    return error && error->code == VR_ERROR_UNAVAILABLE ? 502 : error_status(error);
+}
+
+static int preflight_authorize(vr_db_pool *database,const char *authorization_header,
+                               const char *idempotency_header,vr_remote_preflight *ticket,
+                               vr_error *error) {
+    int status = 500;
+    memset(ticket,0,sizeof(*ticket));
+    if (!database) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid remote YouTube request arguments");
+        return 500;
+    }
+    if (!authenticate(database,authorization_header,ticket->token_hash,&status,error))
+        return status != 0 ? status : 500;
+    if (!normalized_key(idempotency_header,ticket->idempotency_key,error)) return 400;
+    ticket->database=database;
+    return 200;
+}
+
+static int dispatch_authorized(const vr_remote_preflight *ticket,
                                 const char *body, size_t body_length,
                                 char **response_json, size_t *response_length,
                                 vr_error *error) {
-    char token_hash[65];
-    char idempotency_key[VR_REMOTE_MAX_KEY + 1U];
+    vr_db_pool *database = ticket->database;
+    const char *token_hash = ticket->token_hash;
+    const char *idempotency_key = ticket->idempotency_key;
     char request_hash[65];
     char source_id[12];
     char *url = NULL;
@@ -1208,7 +1252,6 @@ int vr_remote_auto_youtube_post(vr_db_pool *database,
     size_t answer_length = 0U;
     bool has_auto_publish = false;
     bool auto_publish = false;
-    int status = 500;
     int result_status = 500;
     vr_error local_error;
     vr_remote_dispatch dispatch;
@@ -1222,25 +1265,22 @@ int vr_remote_auto_youtube_post(vr_db_pool *database,
         return 500;
     }
     vr_error_clear(error);
-    if (!authenticate(database, authorization_header, token_hash, &status, error)) {
-        if (status == 0) status = 500;
-        result_status = status;
-        goto done;
-    }
-    if (!normalized_key(idempotency_header, idempotency_key, error)) {
-        result_status = 400;
-        goto done;
-    }
     if (body_length > VR_REMOTE_MAX_BODY) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
-                     "remote YouTube request body exceeds 32 KiB");
+                     "payload too large: remote YouTube request body exceeds 32 KiB");
         result_status = 413;
+        goto done;
+    }
+    if (body == NULL && body_length != 0U) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
+                     "invalid input: remote YouTube request must be valid JSON");
+        result_status = 400;
         goto done;
     }
     if (!parse_request(body, body_length, &url, &license, &proof,
                        &has_auto_publish, &auto_publish, &canonical,
                        request_hash, error)) {
-        result_status = 400;
+        result_status = error_status(error);
         goto done;
     }
     if (!vr_youtube_video_id_from_url(url, source_id, error)) {
@@ -1265,7 +1305,7 @@ int vr_remote_auto_youtube_post(vr_db_pool *database,
         goto done;
     }
     if (reserved != VR_REMOTE_RESERVE_NEW) {
-        result_status = error_status(error);
+        result_status = remote_error_status(error);
         goto done;
     }
     if (!create_auto_youtube(database, source_id, license, proof,
@@ -1273,18 +1313,16 @@ int vr_remote_auto_youtube_post(vr_db_pool *database,
         vr_error dispatch_error = *error;
         if (!settle_request(database, token_hash, idempotency_key,
                             failed_response, false, error)) {
-            vr_error_set(error, VR_ERROR_UNAVAILABLE,
-                         "remote request result could not be persisted");
-            result_status = 500;
+            result_status = remote_error_status(error);
             goto done;
         }
         *error = dispatch_error;
-        result_status = error_status(&dispatch_error);
+        result_status = remote_error_status(&dispatch_error);
         goto done;
     }
     if (!make_response(&dispatch, source_id, &answer, &answer_length, error) ||
         !settle_request(database, token_hash, idempotency_key, answer, true, error)) {
-        result_status = error_status(error);
+        result_status = remote_error_status(error);
         goto done;
     }
     *response_json = answer;
@@ -1293,7 +1331,7 @@ int vr_remote_auto_youtube_post(vr_db_pool *database,
     result_status = 200;
     vr_error_clear(error);
 done:
-    vr_crypto_clear(token_hash, sizeof(token_hash));
+    if(result_status==502)vr_error_set(error,VR_ERROR_UNAVAILABLE,"upstream temporarily unavailable");
     vr_crypto_clear(request_hash, sizeof(request_hash));
     free(url);
     free(license);
@@ -1302,4 +1340,83 @@ done:
     free(replay);
     free(answer);
     return result_status;
+}
+
+int vr_remote_auto_youtube_post(vr_db_pool *database,
+                                const char *authorization_header,
+                                const char *idempotency_header,
+                                const char *body, size_t body_length,
+                                char **response_json, size_t *response_length,
+                                vr_error *error) {
+    vr_remote_preflight ticket={0};
+    vr_error local_error;
+    if (response_json) *response_json=NULL;
+    if (response_length) *response_length=0U;
+    if (!error) error=&local_error;
+    if (!response_json||!response_length) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid remote YouTube request arguments");
+        return 500;
+    }
+    int status=preflight_authorize(database,authorization_header,idempotency_header,&ticket,error);
+    if(status==200) status=dispatch_authorized(&ticket,body,body_length,response_json,response_length,error);
+    vr_crypto_clear(&ticket,sizeof(ticket));
+    return status;
+}
+
+static bool staged_gate(const vr_remote_preflight_gate *gate) {
+#if defined(VR_REMOTE_REVIEWED_FIXTURE_ONLY) && VR_REMOTE_REVIEWED_FIXTURE_ONLY == 1
+    return gate&&gate->owned_database_validated&&gate->raw_target_validated&&gate->ordered_headers_validated;
+#else
+    (void)gate;
+    return false;
+#endif
+}
+
+static int staged_closed(vr_error *error) {
+    vr_error_set(error,VR_ERROR_UNAVAILABLE,"remote YouTube staged intake gate closed");
+    return 503;
+}
+
+int vr_remote_preflight_begin(vr_db_pool *database,const vr_remote_preflight_gate *gate,
+    const char *authorization,const char *idempotency,vr_remote_preflight **out,vr_error *error) {
+    vr_error local_error;
+    if(!error)error=&local_error;
+    if(!out||*out){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"remote preflight requires empty owned slot");
+        return 500;
+    }
+    if(!staged_gate(gate))return staged_closed(error);
+    vr_remote_preflight *ticket=calloc(1,sizeof(*ticket));
+    if(!ticket){vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"remote preflight allocation failed");return 500;}
+    int status=preflight_authorize(database,authorization,idempotency,ticket,error);
+    if(status!=200){vr_crypto_clear(ticket,sizeof(*ticket));free(ticket);return status;}
+    *out=ticket;
+    return 200;
+}
+
+void vr_remote_preflight_abort(vr_remote_preflight **owner) {
+    if(!owner||!*owner)return;
+    vr_remote_preflight *ticket=*owner;
+    *owner=NULL;
+    vr_crypto_clear(ticket,sizeof(*ticket));
+    free(ticket);
+}
+
+int vr_remote_preflight_consume(vr_remote_preflight **owner,const vr_remote_preflight_gate *gate,
+    const char *body,size_t body_length,char **response,size_t *response_length,vr_error *error) {
+    vr_error local_error;
+    if(!error)error=&local_error;
+    if(response)*response=NULL;
+    if(response_length)*response_length=0U;
+    /* Transfer ownership even on rejection; never leave a reusable ticket.
+     * The DB pool must outlive its sole owning request context. */
+    vr_remote_preflight *ticket=owner?*owner:NULL;
+    if(owner)*owner=NULL;
+    int status=503;
+    if(!staged_gate(gate)||!ticket)status=staged_closed(error);
+    else if(!response||!response_length){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid remote YouTube request arguments");status=500;
+    } else status=dispatch_authorized(ticket,body,body_length,response,response_length,error);
+    vr_remote_preflight_abort(&ticket);
+    return status;
 }

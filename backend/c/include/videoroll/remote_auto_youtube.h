@@ -24,4 +24,20 @@ int vr_auto_youtube_post(vr_db_pool *database,const char *body,size_t body_lengt
 int vr_auto_youtube_start(vr_db_pool *database,const char *task_id,
                           char **response,size_t *response_length,vr_error *error);
 
+/* Dormant staged auth-before-body interface. Normal compilation has no
+ * authority to begin/consume. The future reviewed isolated fixture must
+ * prove all facts; do not derive from request headers or JSON. */
+typedef struct vr_remote_preflight vr_remote_preflight;
+typedef struct {
+    bool owned_database_validated, raw_target_validated, ordered_headers_validated;
+} vr_remote_preflight_gate;
+/* *out must be NULL. No reservation or workflow mutation until consume.
+ * Caller owns one slot (never copies pointers), DB outlives ticket. */
+int vr_remote_preflight_begin(vr_db_pool *,const vr_remote_preflight_gate *,
+    const char *authorization,const char *idempotency,vr_remote_preflight **out,vr_error *);
+/* Always consumes/clears ticket, even rejection. Abort on transport close. */
+int vr_remote_preflight_consume(vr_remote_preflight **owner,const vr_remote_preflight_gate *,
+    const char *body,size_t body_length,char **response,size_t *response_length,vr_error *);
+void vr_remote_preflight_abort(vr_remote_preflight **owner);
+
 #endif
