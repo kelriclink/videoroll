@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/realtime.h"
 #include "videoroll/auth.h"
+#include "videoroll/desktop_grants_policy.h"
 #include "videoroll/crypto.h"
 #include "videoroll/curl_runtime.h"
 #include "videoroll/management.h"
@@ -243,9 +244,158 @@ static void *auth_main(void *arg){
     vr_crypto_clear(hash,sizeof(hash));vr_crypto_clear(canonical,sizeof(canonical));vr_crypto_clear(s->cookie,sizeof(s->cookie));atomic_store(&s->auth,ok?1:4401);
     release(s);atomic_fetch_sub(&r->auth_inflight,1U);return NULL;
 }
-/* The actual API nests the V1 router; bare /ws/events is not an API
- * path. V2 has a different, pre-upgrade authorize layer; do not offer
- * an upgraded connection without that still-unported contract. */
+
+/* B177 native V2 admission. No trusted raw listener constructor, issuer,
+ * or registration exists. Manual compile flags cannot create authority.
+ * Future worker ownership must keep r/config/db/request alive until the
+ * worker returns and all permits/sessions have been settled before destroy. */
+typedef struct {vr_desktop_span value;size_t occurrences;} raw_header;
+struct vr_realtime_v2_request {
+    vr_realtime *rt;
+    const void *connection_identity;
+    uint64_t generation;
+    vr_desktop_span method,target;
+    raw_header internal_token,authorization,origin,host;
+    const vr_desktop_span *cookies;
+    size_t cookie_count;
+    bool raw_valid,ordered_headers,upgrade_valid,worker_lease;
+    atomic_bool consumed;
+};
+struct vr_realtime_v2_permit {
+    vr_realtime *rt;
+    const vr_realtime_v2_request *request;
+    const void *connection_identity;
+    uint64_t generation;
+    int64_t deadline;
+    unsigned auth; /* 1 or the original post-upgrade close code */
+};
+static bool v2_authority(void){return false;}
+static bool raw_eq(vr_desktop_span s,const char *text){
+    size_t n=strlen(text);return s.data&&s.length==n&&!memcmp(s.data,text,n);
+}
+static bool raw_header_bound(raw_header h){
+    return h.occurrences<=1U&&(!h.occurrences?!h.value.length:
+        h.value.data&&h.value.length<4096U);
+}
+static bool raw_visible(vr_desktop_span s){
+    if(!s.data)return false;
+    for(size_t i=0;i<s.length;i++){
+        unsigned char c=(unsigned char)s.data[i];if(c<32U||c>=127U)return false;
+    }
+    return true;
+}
+static bool v2_request_bound(const vr_realtime_v2_request *q){
+    if(!q->raw_valid||!q->ordered_headers||!q->upgrade_valid||!q->worker_lease||
+       !q->connection_identity||!q->generation||q->cookie_count>128U||
+       (q->cookie_count&&!q->cookies)||!raw_header_bound(q->internal_token)||
+       !raw_header_bound(q->authorization)||!raw_header_bound(q->origin)||!raw_header_bound(q->host))return false;
+    size_t total=0;
+    for(size_t i=0;i<q->cookie_count;i++){
+        vr_desktop_span s=q->cookies[i];
+        if(!s.data||s.length>8192U||s.length>32768U-total)return false;
+        total+=s.length;
+    }
+    return true;
+}
+static bool v2_active(int64_t deadline,const atomic_bool *cancel){
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)||t.tv_sec<0||t.tv_sec>INT64_MAX/1000-1)return false;
+    return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000<deadline&&(!cancel||!atomic_load(cancel));
+}
+static bool v2_token(const vr_config *c,const vr_realtime_v2_request *q){
+    /* Outer original precedence: internal-token presence wins even when
+     * invalid/empty; then Authorization, exact case-sensitive Bearer prefix.
+     * Config empty/null/overbound deliberately held rather than empty match. */
+    if(!c||!c->internal_token)return false;
+    size_t n=strnlen(c->internal_token,4096U);if(!n||n>=4096U)return false;
+    raw_header chosen=q->internal_token.occurrences?q->internal_token:q->authorization;
+    if(!chosen.occurrences||!raw_visible(chosen.value))return false;
+    vr_desktop_span s=chosen.value;
+    if(s.length>=7U&&!memcmp(s.data,"Bearer ",7U)){s.data+=7U;s.length-=7U;}
+    return n==s.length&&vr_crypto_constant_time_equal((const unsigned char*)c->internal_token,
+        (const unsigned char*)s.data,n);
+}
+static bool v2_cookie(vr_realtime *r,const vr_realtime_v2_request *q){
+    /* Original Rust selects first eligible named cookie across ordered raw
+     * headers. Reuse B93 extraction and B77 canonical expiry/MAC validation;
+     * no fallback after first selected invalid/empty cookie. */
+    vr_desktop_span selected={0};
+    char raw[4096]={0},canonical[4096]={0},hash[512]={0};
+    static const char prefix[]="videoroll_admin_device=";
+    bool ok=false;
+    if(atomic_load(&r->stop)||!unicode_nonblank(r->config->legacy_internal_secret)||
+       !vr_desktop_cookie_extract(q->cookies,q->cookie_count,&selected)||!selected.length||
+       selected.length>=2048U||memchr(selected.data,0,selected.length))goto done;
+    memcpy(raw,prefix,sizeof(prefix)-1U);memcpy(raw+sizeof(prefix)-1U,selected.data,selected.length);
+    ok=canonical_cookie(raw,canonical)&&auth_hash(r->db,hash)&&unicode_nonblank(hash)&&
+        vr_auth_admin_cookie_valid(r->config->legacy_internal_secret,hash,canonical);
+done:
+    vr_crypto_clear(raw,sizeof(raw));vr_crypto_clear(canonical,sizeof(canonical));vr_crypto_clear(hash,sizeof(hash));
+    return ok;
+}
+static bool v2_origin(const vr_realtime_v2_request *q){
+    return q->origin.occurrences&&q->host.occurrences&&raw_visible(q->origin.value)&&raw_visible(q->host.value)&&
+        vr_realtime_origin_allowed(q->origin.value.data,q->origin.value.length,q->host.value.data,q->host.value.length);
+}
+void vr_realtime_v2_permit_discard(vr_realtime_v2_permit **owned){
+    if(owned&&*owned){vr_realtime_v2_permit *p=*owned;*owned=NULL;vr_crypto_clear(p,sizeof(*p));free(p);}
+}
+unsigned vr_realtime_v2_prepare(vr_realtime *r,vr_realtime_v2_request *q,
+    int64_t deadline,const atomic_bool *cancel,vr_realtime_v2_permit **out){
+    if(!out||*out)return 409U;
+    if(!v2_authority())return 501U;
+    if(!r||!q||q->rt!=r||!v2_request_bound(q)||!r->config||!r->db||
+       atomic_load(&r->stop)||!v2_active(deadline,cancel))return 503U;
+    bool unused=false;if(!atomic_compare_exchange_strong(&q->consumed,&unused,true))return 409U;
+    if(!raw_eq(q->method,"GET")||!raw_eq(q->target,"/api/v2/ws/events"))return 404U;
+    /* DB work only on a qualified off-loop worker; share existing B77
+     * auth pressure counter, no WSI access, no middleware on callback. */
+    if(atomic_fetch_add(&r->auth_inflight,1U)>=AUTH_LIMIT){
+        atomic_fetch_sub(&r->auth_inflight,1U);return 503U;
+    }
+    unsigned result=503U,inner=4401U;
+    if(!v2_active(deadline,cancel)||atomic_load(&r->stop))goto done;
+    bool outer=v2_token(r->config,q)||v2_cookie(r,q);
+    if(!v2_active(deadline,cancel)||atomic_load(&r->stop))goto done;
+    if(!outer){result=401U;goto done;}
+    /* The original inner handler checks origin FIRST, then authenticates
+     * cookie independently; do NOT reuse outer cookie/token result. */
+    if(!v2_origin(q))inner=4403U;
+    else if(v2_cookie(r,q))inner=1U;
+    if(!v2_active(deadline,cancel)||atomic_load(&r->stop))goto done;
+    vr_realtime_v2_permit *permit=calloc(1,sizeof(*permit));
+    if(!permit){result=500U;goto done;}
+    permit->rt=r;permit->request=q;permit->connection_identity=q->connection_identity;
+    permit->generation=q->generation;permit->deadline=deadline;permit->auth=inner;
+    *out=permit;result=101U; /* PLAN, never sends an upgrade */
+done:
+    atomic_fetch_sub(&r->auth_inflight,1U);return result;
+}
+static vr_realtime_session *session_allocate(vr_realtime *r,unsigned auth){
+    /* All session creation/close occurs on the same qualified loop owner. */
+    if(atomic_load(&r->connections)>=WS_LIMIT)return NULL;
+    vr_realtime_session *s=calloc(1,sizeof(*s));if(!s)return NULL;
+    s->rt=r;atomic_init(&s->refs,1U);atomic_init(&s->auth,(int)auth);atomic_fetch_add(&r->connections,1U);
+    return s;
+}
+bool vr_realtime_v2_claim(vr_realtime *r,vr_realtime_v2_request *q,
+    vr_realtime_v2_permit **owned,const atomic_bool *cancel,vr_realtime_session **out){
+    if(!owned||!*owned||!out||*out||!v2_authority())return false;
+    vr_realtime_v2_permit *p=*owned;
+    if(!r||!q||p->rt!=r||p->request!=q||q->rt!=r||
+       p->connection_identity!=q->connection_identity||p->generation!=q->generation||
+       !atomic_load(&q->consumed))return false; /* wrong owner cannot consume */
+    unsigned auth=p->auth;
+    bool current=v2_request_bound(q)&&!atomic_load(&r->stop)&&v2_active(p->deadline,cancel)&&
+        (auth==1U||auth==4401U||auth==4403U);
+    vr_realtime_v2_permit_discard(owned); /* one use even on allocation failure */
+    if(!current)return false;
+    *out=session_allocate(r,auth);
+    return *out!=NULL; /* no socket/session callback until qualified listener */
+}
+
+/* Existing live LWS path remains V1-only; B177 has no active raw listener
+ * or permit issuer. Bare and V2 still return HTTP404 until qualification. */
 static bool v1_path(struct lws *wsi){
     char path[128];return header_copy(wsi,WSI_TOKEN_GET_URI,path,sizeof(path))&&!strcmp(path,"/api/v1/ws/events");
 }
@@ -256,9 +406,7 @@ int vr_realtime_http_confirm(vr_realtime *r,struct lws *wsi){
 }
 int vr_realtime_filter(vr_realtime *r,struct lws *wsi,vr_realtime_session **out){
     if(!r||*out||!v1_path(wsi))return -1;
-    if(atomic_load(&r->connections)>=WS_LIMIT)return -1;
-    vr_realtime_session *s=calloc(1,sizeof(*s));if(!s)return -1;
-    s->rt=r;atomic_init(&s->refs,1U);atomic_init(&s->auth,0);atomic_fetch_add(&r->connections,1U);
+    vr_realtime_session *s=session_allocate(r,0U);if(!s)return -1;
     if(!origin_allowed(wsi))atomic_store(&s->auth,4403);
     else if(!header_copy(wsi,WSI_TOKEN_HTTP_COOKIE,s->cookie,sizeof(s->cookie)))atomic_store(&s->auth,4401);
     *out=s;return 0;
