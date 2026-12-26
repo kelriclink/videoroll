@@ -153,3 +153,19 @@ The systemd pair in deploy/sau uses loopback ports 18087 (C) and 18088
 (Rust), the existing rust.env, and /opt/videoroll/runtime/sau-check with
 both binaries, start.py, conf.py, and service-owned cookies and logs folders.
 Test with tests/sau_check_http.py against disposable PG and a synthetic CLI.
+
+### Provider diagnostics
+
+Configure the backend with `VR_WITH_ASR_PROVIDER_TESTS=ON` to run Whisper,
+Groq and Cloudflare diagnostics from both authenticated HTTP entry points.
+This requires libavformat, libavcodec and libavutil. Use
+`VR_WITH_EMBEDDING_PROVIDER_TESTS=ON` for remote embedding tests.
+Both options default off. Existing endpoint and credential destination
+checks still apply. Local OpenVINO execution remains gated. The off build
+retains the preflight-only routes and their original tests.
+
+On Linux, enable both options and build the separate `asr-offline` target.
+Set `VIDEOROLL_C_TEST_BINARY` to that binary and run
+`tests/asr_mock_http.py` with the usual Rust test binary setting.
+The target replaces both provider POST functions at link time. No provider
+traffic or real account is required. Never install this test binary.

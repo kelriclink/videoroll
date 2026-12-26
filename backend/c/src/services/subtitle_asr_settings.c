@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "videoroll/subtitle_asr_settings.h"
+#include "videoroll/subtitle_asr_execution.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "videoroll/secret_compat.h"
@@ -648,4 +649,47 @@ done:
     if (code!=200) {free(*response);*response=NULL;}
     if (!*detail) *detail="internal server error";
     return code;
+}
+
+/* Read settings once so the configured endpoint and its key cannot come
+ * from different versions. Release the DB result before provider I/O. */
+int vr_asr_diagnostic_run(vr_db_pool *db, vr_asr_test_kind kind, const char *body, size_t length,
+                          const atomic_bool *cancel, char **response, bool *plain) {
+    bool qualified=false;
+    int status=vr_subtitle_asr_test_qualify(kind,body,length,cancel,response,plain,&qualified);
+    if (status!=501 || !qualified) return status;
+    free(*response);
+    *response=NULL;
+    vr_error e={0};
+    vr_db_result *res=NULL;
+    vr_json_document *raw=NULL,*out=NULL;
+    yyjson_doc *stored=NULL,*projected=NULL;
+    char *public_json=NULL;
+    size_t n=0, bytes=0;
+    status=500;
+    if (!vr_db_query_params(db,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.asr'),'{}'::jsonb)::text",
+                            0,NULL,&res,&e)) goto done;
+    const char *s=vr_db_result_value(res,0,0,&n);
+    if (!s || n>ASR_MAX || !(stored=yyjson_read(s,n,0))) goto done;
+    if (kind==VR_ASR_TEST_EXTERNAL) {
+        if (!vr_asr_stored_json_parse(s,n,ASR_MAX,&raw,&e) || !vr_json_parse("{}",2,ASR_MAX,&out,&e) ||
+            !view(out,raw,true,&e) || !vr_json_write(out,&public_json,&bytes,&e) ||
+            !(projected=yyjson_read(public_json,bytes,0))) goto done;
+    }
+    vr_db_result_free(res);
+    res=NULL;
+    const char *key=kind==VR_ASR_TEST_EXTERNAL ? "SUBTITLE_EXTERNAL_WHISPER_API_KEY" :
+        kind==VR_ASR_TEST_GROQ ? "SUBTITLE_GROQ_WHISPER_API_KEY" : "SUBTITLE_CLOUDFLARE_API_KEY";
+    const char *override=kind==VR_ASR_TEST_EXTERNAL ? NULL :
+        getenv(kind==VR_ASR_TEST_GROQ ? "VIDEOROLL_V2_TEST_GROQ_BASE" : "VIDEOROLL_V2_TEST_CLOUDFLARE_BASE");
+    status=vr_subtitle_asr_execute_snapshot(kind,body,length,yyjson_doc_get_root(stored),
+        projected ? yyjson_doc_get_root(projected) : NULL,getenv(key),override,cancel,response,plain);
+done:
+    vr_db_result_free(res);
+    vr_json_document_free(raw);
+    vr_json_document_free(out);
+    yyjson_doc_free(stored);
+    yyjson_doc_free(projected);
+    free(public_json);
+    return status;
 }

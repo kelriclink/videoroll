@@ -157,7 +157,8 @@ static char *embedding_endpoint(const char *base,vr_error *e){
 invalid:fail(e,VR_ERROR_INVALID_ARGUMENT,"embedding URL invalid");goto done;
 oom:fail(e,VR_ERROR_OUT_OF_MEMORY,"embedding settings allocation failed");
 done:free(raw);free(url);curl_free(scheme);curl_free(host);curl_free(path);curl_free(part);
-    if(u)curl_url_cleanup(u);return out;
+    if(u)curl_url_cleanup(u);
+    return out;
 }
 static bool embedding_load(const vr_embedding_test_input *in,yyjson_val *raw,
                            const char *env_key,embedding_settings *s,vr_error *e){
@@ -445,4 +446,46 @@ bool vr_embedding_test_execute_snapshot(const vr_embedding_test_input *in,yyjson
         ok=embedding_dto(&s,vector.count,response,e);
 done:embedding_clear(&s);return ok;
 #endif
+}
+
+int vr_embedding_diagnostic_run(vr_db_pool *db, const char *body, size_t length,
+                                const atomic_bool *cancel, char **response, bool *plain) {
+    vr_embedding_test_input input={0};
+    int code=vr_embedding_test_parse(body,length,cancel,&input,response,plain);
+    if (code!=200) return code;
+    vr_db_result *res=NULL;
+    vr_error error={0};
+    yyjson_doc *snapshot=NULL;
+    yyjson_mut_doc *result=NULL;
+    size_t n=0;
+    code=500;
+    if (!vr_db_query_params(db,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.translate'),'{}'::jsonb)::text",
+                            0,NULL,&res,&error)) goto done;
+    const char *s=vr_db_result_value(res,0,0,&n);
+    if (!s || n>4U*1024U*1024U || !(snapshot=yyjson_read(s,n,0))) goto done;
+    vr_db_result_free(res);
+    res=NULL;
+    if (vr_embedding_test_execute_snapshot(&input,yyjson_doc_get_root(snapshot),
+            getenv("SUBTITLE_RAG_EMBEDDING_API_KEY"),cancel,&result,&error)) {
+        *response=yyjson_mut_write(result,0,NULL);
+        if (*response) code=200;
+    } else if (error.code==VR_ERROR_INVALID_ARGUMENT || error.code==VR_ERROR_UNAVAILABLE) {
+        char detail[320];
+        const bool invalid=error.code==VR_ERROR_INVALID_ARGUMENT;
+        snprintf(detail,sizeof(detail),"%s%s",invalid?"invalid input: ":"stage is not available: ",error.message);
+        yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *obj=doc?yyjson_mut_obj(doc):NULL;
+        if (obj && yyjson_mut_obj_add_strcpy(doc,obj,"detail",detail)) {
+            yyjson_mut_doc_set_root(doc,obj);
+            *response=yyjson_mut_write(doc,0,NULL);
+            if (*response) code=invalid?400:503;
+        }
+        yyjson_mut_doc_free(doc);
+    }
+done:
+    vr_embedding_test_input_clear(&input);
+    yyjson_doc_free(snapshot);
+    yyjson_mut_doc_free(result);
+    vr_db_result_free(res);
+    return code;
 }

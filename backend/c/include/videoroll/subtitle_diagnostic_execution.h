@@ -5,8 +5,9 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+int vr_embedding_diagnostic_run(vr_db_pool *, const char *, size_t, const atomic_bool *, char **, bool *);
 /* Off-reactor worker execution from one qualified snapshot. Caller must
- * release DB lane before invoking; no route registers these functions.
+ * release DB lane before invoking.
  * These entrypoints refuse all provider execution in normal builds.
  * Snapshot acquisition/auth/ingress/credential admission is a separate hold. */
 bool vr_translate_test_execute_snapshot(vr_db_pool *database,pthread_mutex_t *db_lane,

@@ -39,6 +39,8 @@
 #include "videoroll/subtitle_translate_settings.h"
 #include "videoroll/translate_test.h"
 #include "videoroll/subtitle_asr_test.h"
+#include "videoroll/subtitle_asr_execution.h"
+#include "videoroll/subtitle_diagnostic_execution.h"
 #include "videoroll/subtitle_embedding_test.h"
 #include "videoroll/subtitle_model_download_test.h"
 #include "videoroll/subtitle_model_delete.h"
@@ -239,7 +241,11 @@ static void *workdir_job_run(void *argument) {
         job->status=(unsigned int)vr_subtitle_model_download_preflight(job->request_body,job->request_length,
             &job->cancelled,&job->body,&job->plain_error);
     } else if(job->kind==VR_FS_EMBEDDING_TEST){
+#ifdef VR_WITH_EMBEDDING_PROVIDER_TESTS
+        job->status=(unsigned int)vr_embedding_diagnostic_run(context->database,job->request_body,job->request_length,
+#else
         job->status=(unsigned int)vr_subtitle_embedding_test_preflight(job->request_body,job->request_length,
+#endif
             &job->cancelled,&job->body,&job->plain_error);
     } else if(job->kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE){
         const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
@@ -252,7 +258,11 @@ static void *workdir_job_run(void *argument) {
     } else if(asr_test_kind(job->kind)){
         vr_asr_test_kind kind=job->kind==VR_FS_ASR_TEST_EXTERNAL?VR_ASR_TEST_EXTERNAL:
             job->kind==VR_FS_ASR_TEST_GROQ?VR_ASR_TEST_GROQ:VR_ASR_TEST_CLOUDFLARE;
+#ifdef VR_WITH_ASR_PROVIDER_TESTS
+        job->status=(unsigned int)vr_asr_diagnostic_run(context->database,kind,job->request_body,job->request_length,
+#else
         job->status=(unsigned int)vr_subtitle_asr_test_preflight(kind,job->request_body,job->request_length,
+#endif
             &job->cancelled,&job->body,&job->plain_error);
     } else if(job->kind==VR_FS_KNOWLEDGE_VALIDATE||job->kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE){
         const char *detail=NULL;
