@@ -22,6 +22,9 @@ struct vr_remote_asr_wire_owner {
      * to the same chunk identity/lease, not derived from provider JSON. */
     double source_duration,window_start;
     bool normalized_window_owned;
+    /* Original runtime environment/config presence, not provider fields.
+     * configured() is env-var presence, even an empty value. */
+    bool timing_config_owned,local_inference_configured,cuda_asr_selected;
     bool vad_filter,condition_previous;
     vr_db_pool *usage_pool;pthread_mutex_t *usage_lane;
     int fd;uint64_t dev,ino,mount,size,nlink;
@@ -33,8 +36,12 @@ struct vr_remote_asr_wire_owner {
     atomic_bool consumed;
 };
 typedef enum {VR_WIRE_OK,VR_WIRE_HTTP,VR_WIRE_CONNECT,VR_WIRE_TIMEOUT,VR_WIRE_REQUEST,VR_WIRE_BODY,VR_WIRE_OTHER,VR_WIRE_UNKNOWN} vr_wire_class;
+/* Raw syntax integer provenance; canonical Value serialization can
+ * erase '-0' versus '0' and must not silently validate that span. */
+typedef enum {VR_TIMING_LEXICAL_UNKNOWN,VR_TIMING_LEXICAL_UNSIGNED,VR_TIMING_LEXICAL_INVALID} vr_wire_timing_lexical;
 typedef struct {
     vr_model_result model;
+    vr_wire_timing_lexical timing_lexical;
     vr_wire_class classification;
     bool attempted,quiesced,uncertain;
     vr_remote_asr_wire_retained *retained;

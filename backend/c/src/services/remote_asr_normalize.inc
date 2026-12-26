@@ -1,6 +1,7 @@
 /* B218 typed source-only response. Included by admission owner TU;
  * no independent parser entry accepting arbitrary provider Values. */
 #include "videoroll/subtitle_asr_semantic.h"
+#include "videoroll/subtitle_asr_timing.h"
 #include <unicode/utf8.h>
 #include <string.h>
 #include <math.h>
@@ -30,6 +31,7 @@ typedef struct {
     norm_optional confidence;
 } norm_cue;
 typedef enum {WINDOW_NONE,WINDOW_HELD,WINDOW_READY,WINDOW_UNAVAILABLE} norm_window_state;
+typedef enum {TIMING_NONE,TIMING_HELD,TIMING_READY,TIMING_LOCAL_REQUIRED} norm_timing_state;
 struct vr_remote_asr_normalized {
     norm_state state;
     norm_segment segments[NORM_SEGMENTS];size_t segment_count;
@@ -40,12 +42,14 @@ struct vr_remote_asr_normalized {
     norm_window_state window_state;
     norm_cue *cues;size_t cue_count;
     const char *window_error; /* original static Unavailable text, only if confirmed */
+    norm_timing_state timing_state;
+    vr_asr_timing_span *vad_spans;size_t vad_span_count;
 };
 static void norm_free(vr_remote_asr_normalized *n){
     if(!n)return;
     for(size_t i=0;i<n->segment_count;++i)free(n->segments[i].text);
     for(size_t i=0;i<n->cue_count;++i)free(n->cues[i].text);
-    free(n->cues);free(n->text);free(n->language);free(n);
+    free(n->vad_spans);free(n->cues);free(n->text);free(n->language);free(n);
 }
 #if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
     defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
@@ -486,6 +490,47 @@ static norm_window_state norm_window_project(vr_remote_asr_normalized *n,
     n->cues=cues;n->cue_count=count;
     return WINDOW_READY;
 }
+/* B232 retained provider VAD only. Missing local invocation result is
+ * a held dependency, not a fabricated empty/failed VAD observation. */
+static bool norm_timing_authority(void){return false;}
+static norm_timing_state norm_timing_project(vr_remote_asr_normalized *n,
+    const vr_remote_asr_wire_owner *o,vr_wire_timing_lexical lexical){
+    if(!norm_timing_authority()||!n||n->window_state!=WINDOW_READY||!o||
+       n->timing_state!=TIMING_NONE||n->vad_spans||n->vad_span_count)return TIMING_HELD;
+    /* Exact Rust short-circuit before environment selection. */
+    if(!n->cue_count)return TIMING_READY;
+    if(!o->timing_config_owned)return TIMING_HELD;
+    if(!o->local_inference_configured||o->cuda_asr_selected)return TIMING_READY;
+    if(!yyjson_is_true(norm_get(n->timing_vad,"available")))
+        return TIMING_LOCAL_REQUIRED;
+    /* available=true selects the retained Value even if its spans are
+     * invalid. Never fall back to local VAD in this branch. */
+    if(lexical==VR_TIMING_LEXICAL_UNKNOWN)return TIMING_HELD;
+    if(lexical==VR_TIMING_LEXICAL_INVALID)return TIMING_READY;
+    if(lexical!=VR_TIMING_LEXICAL_UNSIGNED)return TIMING_HELD;
+    uint64_t offset=norm_u64(round(o->window_start*1000.0));
+    uint64_t duration=norm_u64(round(o->audio_duration*1000.0));
+    vr_asr_timing_span spans[VR_ASR_TIMING_MAX_SPANS];size_t count=0;
+    if(!vr_asr_timing_parse_value(n->timing_vad,offset,duration,spans,&count))
+        return TIMING_READY; /* Rust None: retain raw times, no fallback. */
+    if(!count)return TIMING_READY; /* Rust Some([]) */
+    vr_asr_timing_span *evidence=malloc(count*sizeof(*evidence));
+    vr_asr_timing_span *times=malloc(n->cue_count*sizeof(*times));
+    if(!evidence||!times){free(evidence);free(times);return TIMING_HELD;}
+    memcpy(evidence,spans,count*sizeof(*evidence));
+    for(size_t i=0;i<n->cue_count;++i)
+        times[i]=(vr_asr_timing_span){n->cues[i].start_ms,n->cues[i].end_ms};
+    if(!vr_asr_timing_refine(times,n->cue_count,evidence,count,norm_sat_add(offset,duration))){
+        free(times);free(evidence);return TIMING_HELD;
+    }
+    /* The existing core restores all original times on contradiction.
+     * Accepted spans remain source evidence even on that rollback. */
+    for(size_t i=0;i<n->cue_count;++i){
+        n->cues[i].start_ms=times[i].start_ms;n->cues[i].end_ms=times[i].end_ms;
+    }
+    free(times);n->vad_spans=evidence;n->vad_span_count=count;
+    return TIMING_READY;
+}
 /* One-use stack receipt. Only the actual B198 confirmed branch can mint.
  * Its scope ends before returning to any caller, so no public raw Value
  * can be replayed or used to fabricate a normalized response. */
@@ -493,6 +538,7 @@ typedef struct {
     const vr_remote_asr_admission *admission;
     const vr_remote_asr_wire_owner *owner;
     const yyjson_doc *doc;uint64_t sequence;
+    vr_wire_timing_lexical timing_lexical;
     bool consumed;
 } norm_receipt;
 static vr_remote_asr_normalized *norm_consume(norm_receipt *r){
@@ -515,6 +561,8 @@ static vr_remote_asr_normalized *norm_consume(norm_receipt *r){
     n->state=st;
     if(st==NORM_READY&&norm_window_authority())
         n->window_state=norm_window_project(n,o,0); /* exact original caller */
+    if(n->window_state==WINDOW_READY&&norm_timing_authority())
+        n->timing_state=norm_timing_project(n,o,r->timing_lexical);
     return n;
 }
 #endif

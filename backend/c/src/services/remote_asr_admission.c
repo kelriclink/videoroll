@@ -617,7 +617,8 @@ void vr_remote_asr_wire_run(vr_remote_asr_admission *a,vr_remote_asr_wire_owner 
             /* Mint exactly once only from the confirmed, quiesced, usage-
              * recorded actual response. No public Value-to-result path. */
             if(norm_authority()){
-                norm_receipt receipt={.admission=a,.owner=o,.doc=r.model.envelope,.sequence=permit.sequence};
+                norm_receipt receipt={.admission=a,.owner=o,.doc=r.model.envelope,.sequence=permit.sequence,
+                    .timing_lexical=r.timing_lexical};
                 out->normalized=norm_consume(&receipt);
             }
             out->provider_value=r.model.envelope;out->disposition=disposition;return;

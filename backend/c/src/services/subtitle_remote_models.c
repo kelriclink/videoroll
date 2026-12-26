@@ -1502,7 +1502,22 @@ static bool wire_cleanup(vr_remote_asr_wire_retained *s){
 static bool wire_append_header(vr_remote_asr_wire_retained *s,const char *value){
     struct curl_slist *next=curl_slist_append(s->headers,value);if(!next)return false;s->headers=next;return true;
 }
-static vr_wire_class wire_json(vr_remote_asr_wire_retained *s,vr_model_result *out,vr_error *e){
+/* Before B198 canonicalization, retain only integer subtype proof
+ * for the selected last-wins timing_vad rows. A negative lexical zero
+ * is signed here and can otherwise become unsigned 0 on reserialization. */
+static vr_wire_timing_lexical wire_timing_lexical(yyjson_doc *syntax){
+    yyjson_val *v=last(yyjson_doc_get_root(syntax),"timing_vad"),*rows=last(v,"spans");
+    if(!yyjson_is_true(last(v,"available"))||!yyjson_is_arr(rows)||yyjson_arr_size(rows)>2000U)
+        return VR_TIMING_LEXICAL_INVALID;
+    size_t i,max;yyjson_val *row;
+    yyjson_arr_foreach(rows,i,max,row){
+        if(!yyjson_is_uint(last(row,"start_ms"))||!yyjson_is_uint(last(row,"end_ms")))
+            return VR_TIMING_LEXICAL_INVALID;
+    }
+    return VR_TIMING_LEXICAL_UNSIGNED;
+}
+static vr_wire_class wire_json(vr_remote_asr_wire_retained *s,vr_model_result *out,
+    vr_wire_timing_lexical *timing_lexical,vr_error *e){
     if(!bounded_depth(s->raw,s->raw_n))return VR_WIRE_UNKNOWN;
     yyjson_read_err parse_error={0};yyjson_doc *syntax=yyjson_read_opts(s->raw,s->raw_n,0U,NULL,&parse_error);
     if(!syntax){
@@ -1513,12 +1528,13 @@ static vr_wire_class wire_json(vr_remote_asr_wire_retained *s,vr_model_result *o
            parse_error.code==YYJSON_READ_ERROR_LITERAL){out->outcome=VR_MODEL_INVALID_JSON;return VR_WIRE_OTHER;}
         return VR_WIRE_UNKNOWN;
     }
+    vr_wire_timing_lexical lexical=wire_timing_lexical(syntax);
     yyjson_doc_free(syntax);
     vr_json_document *doc=NULL;char *canonical=NULL;size_t n=0;
     bool ok=vr_json_parse(s->raw,s->raw_n,ASR_WIRE_MAX,&doc,e)&&vr_json_write_canonical(doc,ASR_WIRE_MAX,&canonical,&n,e);
     if(ok)out->envelope=yyjson_read(canonical,n,0U);ok=ok&&out->envelope!=NULL;
     if(canonical){vr_crypto_clear(canonical,n);free(canonical);}vr_json_document_free(doc);
-    if(ok){out->outcome=VR_MODEL_SUCCESS;return VR_WIRE_OK;}return VR_WIRE_UNKNOWN;
+    if(ok){*timing_lexical=lexical;out->outcome=VR_MODEL_SUCCESS;return VR_WIRE_OK;}return VR_WIRE_UNKNOWN;
 }
 #endif
 void vr_remote_asr_stream_attempt(vr_remote_asr_admission *a,const vr_remote_asr_wire_owner *owner,
@@ -1606,7 +1622,7 @@ void vr_remote_asr_stream_attempt(vr_remote_asr_admission *a,const vr_remote_asr
         uint64_t min_upload=owner->kind==VR_REMOTE_ASR_CLOUDFLARE?s->payload_n:owner->size;
         if((uint64_t)uploaded<min_upload||!wire_complete_media(s)||(s->has_cl&&s->declared_length!=s->raw_n)||
            (!s->has_cl&&!s->has_te&&status!=204))goto done;
-        out->classification=wire_json(s,&out->model,e);
+        out->classification=wire_json(s,&out->model,&out->timing_lexical,e);
     }else if(transfer==CURLE_COULDNT_CONNECT&&!s->peer_admitted&&!s->final&&!uploaded&&!s->socket_uncertain){
         out->model.outcome=VR_MODEL_TRANSPORT_ERROR;out->classification=VR_WIRE_CONNECT;
     }else if(s->peer_admitted&&(s->final||wire_peer(s))&&transfer==CURLE_OPERATION_TIMEDOUT){

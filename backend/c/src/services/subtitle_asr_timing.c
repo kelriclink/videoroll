@@ -7,7 +7,7 @@
 #define OUTPUT_MAX (32U*1024U*1024U)
 #define MAX_NODES 1000000U
 #define MAX_CUES 10000U
-#define MAX_SPANS 2000U
+#define MAX_SPANS VR_ASR_TIMING_MAX_SPANS
 #define MIN_MS UINT64_C(120)
 #define SHIFT UINT64_C(450)
 typedef vr_asr_timing_span timing;
@@ -135,18 +135,27 @@ static int tuple_compare(const void *aa,const void *bb){
 /* Exact Rust Option: invalid/unavailable is None, empty is Some([]).
  * Preserve the original possibility of a clipped span ending before its
  * start when both lie just beyond duration. */
-static bool parse_spans(yyjson_val *value,uint64_t offset,uint64_t duration,timing *spans,size_t *count){
-    *count=0U;yyjson_val *available=last(value,"available"),*rows=last(value,"spans");
+typedef bool (*timing_uint_reader)(yyjson_val *,uint64_t *);
+static bool parse_spans(yyjson_val *value,uint64_t offset,uint64_t duration,timing *spans,size_t *count,timing_uint_reader read_uint){
+    if(!count||!spans)return false;*count=0U;yyjson_val *available=last(value,"available"),*rows=last(value,"spans");
     if(!yyjson_is_bool(available)||!yyjson_get_bool(available)||!yyjson_is_arr(rows)||yyjson_arr_size(rows)>MAX_SPANS)return false;
     yyjson_val *row;size_t i,n;
     yyjson_arr_foreach(rows,i,n,row){
         uint64_t a,b;
-        if(!u64(last(row,"start_ms"),&a)||!u64(last(row,"end_ms"),&b)||a>=b||b>add(duration,50U))return false;
+        if(!read_uint(last(row,"start_ms"),&a)||!read_uint(last(row,"end_ms"),&b)||a>=b||b>add(duration,50U))return false;
         b=min(b,duration);
         if(offset>UINT64_MAX-a||offset>UINT64_MAX-b)return false;
         spans[i]=(timing){offset+a,offset+b};
     }
     *count=yyjson_arr_size(rows);qsort(spans,*count,sizeof(*spans),tuple_compare);return true;
+}
+static bool timing_value_uint(yyjson_val *value,uint64_t *out){
+    if(!yyjson_is_uint(value))return false;
+    *out=yyjson_get_uint(value);return true;
+}
+bool vr_asr_timing_parse_value(yyjson_val *value,uint64_t offset,uint64_t duration,
+    vr_asr_timing_span spans[VR_ASR_TIMING_MAX_SPANS],size_t *count){
+    return parse_spans(value,offset,duration,spans,count,timing_value_uint);
 }
 static yyjson_mut_val *span_array(yyjson_mut_doc *d,const timing *values,size_t n){
     yyjson_mut_val *arr=yyjson_mut_arr(d);
@@ -205,7 +214,7 @@ int vr_subtitle_asr_timing(const char *raw,size_t length,char **response,vr_erro
     if(eq(op,"parse")){
         uint64_t offset,duration;yyjson_val *value=last(root,"value");
         if(!value||!u64(last(root,"offset"),&offset)||!u64(last(root,"duration"),&duration))goto done;
-        bool found=parse_spans(value,offset,duration,spans,&ns);
+        bool found=parse_spans(value,offset,duration,spans,&ns,u64);
         out=yyjson_mut_doc_new(NULL);
         if(out)body=found?span_array(out,spans,ns):yyjson_mut_null(out);
     }else if(eq(op,"refine")){
