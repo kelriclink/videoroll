@@ -48,7 +48,8 @@ struct vr_remote_asr_normalized {
     norm_checkpoint_state checkpoint_state;
     char checkpoint_name[32],checkpoint_temp[80],checkpoint_body_sha256[65];
     uint64_t checkpoint_dev,checkpoint_ino;int checkpoint_retained_fd;
-    bool checkpoint_renamed;
+    int checkpoint_walk_failed_close_fd,checkpoint_walk_retained_fd,checkpoint_temp_failed_close_fd;
+    bool checkpoint_walk_uncertain,checkpoint_renamed,checkpoint_commit_ack;
 };
 static void norm_free(vr_remote_asr_normalized *n){
     if(!n)return;

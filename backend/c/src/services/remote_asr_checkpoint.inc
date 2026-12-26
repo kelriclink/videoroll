@@ -118,8 +118,8 @@ static bool checkpoint_dir_identity(int fd,uint64_t dev,uint64_t ino,uint64_t mo
         !statx(fd,"",AT_EMPTY_PATH|AT_STATX_SYNC_AS_STAT,STATX_MNT_ID,&x)&&
         (x.stx_mask&STATX_MNT_ID)&&x.stx_mnt_id==mount;
 }
-static bool checkpoint_workspace(const vr_remote_asr_wire_owner *o){
-    if(!o->checkpoint_workspace_owned||!o->checkpoint_writer_exclusive||!o->checkpoint_local_filesystem||!o->lease_owner||
+static bool checkpoint_workspace(vr_remote_asr_normalized *n,const vr_remote_asr_wire_owner *o){
+    if(n->checkpoint_walk_uncertain||!o->checkpoint_workspace_owned||!o->checkpoint_writer_exclusive||!o->checkpoint_local_filesystem||!o->lease_owner||
        !checkpoint_dir_identity(o->checkpoint_root_fd,o->checkpoint_root_dev,o->checkpoint_root_ino,o->checkpoint_root_mount)||
        !checkpoint_dir_identity(o->checkpoint_workspace_fd,o->checkpoint_workspace_dev,o->checkpoint_workspace_ino,o->checkpoint_workspace_mount))return false;
     const vr_native_subtitle_lease *l=&o->lease_owner->lease;
@@ -130,18 +130,25 @@ static bool checkpoint_workspace(const vr_remote_asr_wire_owner *o){
     int parent=o->checkpoint_root_fd;bool ok=true;
     for(size_t i=0;i<sizeof(parts)/sizeof(parts[0]);++i){
         int next=openat(parent,parts[i],O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-        if(parent!=o->checkpoint_root_fd&&close(parent))ok=false;
-        parent=next;if(!ok||next<0){if(next>=0)(void)close(next);return false;}
+        if(parent!=o->checkpoint_root_fd&&close(parent)){
+            n->checkpoint_walk_uncertain=true;n->checkpoint_walk_failed_close_fd=parent;
+            n->checkpoint_walk_retained_fd=next; /* do not retry or close next after ambiguity */
+            return false;
+        }
+        if(next<0)return false;parent=next;
     }
     ok=checkpoint_dir_identity(parent,o->checkpoint_workspace_dev,o->checkpoint_workspace_ino,o->checkpoint_workspace_mount);
-    if(close(parent))ok=false;return ok;
+    if(close(parent)){
+        n->checkpoint_walk_uncertain=true;n->checkpoint_walk_failed_close_fd=parent;return false;
+    }
+    return ok;
 }
 static bool checkpoint_path_missing(int dir,const char *name){
     struct stat st;return fstatat(dir,name,&st,AT_SYMLINK_NOFOLLOW)==-1&&errno==ENOENT;
 }
-static bool checkpoint_inode(const vr_remote_asr_wire_owner *o,const char *name,const struct stat *expected){
+static bool checkpoint_inode(vr_remote_asr_normalized *n,const vr_remote_asr_wire_owner *o,const char *name,const struct stat *expected){
     struct stat s;
-    return checkpoint_workspace(o)&&!fstatat(o->checkpoint_workspace_fd,name,&s,AT_SYMLINK_NOFOLLOW)&&
+    return checkpoint_workspace(n,o)&&!fstatat(o->checkpoint_workspace_fd,name,&s,AT_SYMLINK_NOFOLLOW)&&
         S_ISREG(s.st_mode)&&s.st_nlink==1&&s.st_dev==expected->st_dev&&s.st_ino==expected->st_ino&&
         s.st_size==expected->st_size&&s.st_uid==expected->st_uid&&s.st_gid==expected->st_gid&&s.st_mode==expected->st_mode&&
        s.st_mtim.tv_sec==expected->st_mtim.tv_sec&&s.st_mtim.tv_nsec==expected->st_mtim.tv_nsec;
@@ -152,15 +159,18 @@ static bool checkpoint_command(vr_remote_asr_admission *a,const char *sql,const 
     bool ok=rc==DB_OK&&r&&PQresultStatus(r)==PGRES_COMMAND_OK&&!strcmp(PQcmdStatus(r),tag);
     if(r)PQclear(r);return ok;
 }
-/* 1 exact locked row, 0 proven missing, -1 uncertain. */
+/* 1 exact locked row, 0 proven missing or explicitly allowed business
+ * mismatch; an impossible different UUID is uncertain. */
+typedef enum {CHECKPOINT_ROW_UUID,CHECKPOINT_ROW_DIGEST,CHECKPOINT_ROW_BOOL} checkpoint_row_kind;
 static int checkpoint_row(vr_remote_asr_admission *a,const char *sql,int argc,const char *const *argv,
-    const char *expected,int64_t end){
+    const char *expected,checkpoint_row_kind kind,int64_t end){
     PGresult *r=NULL;db_outcome rc=query_phase(a,sql,argc,argv,end,NULL,&r,PQTRANS_INTRANS,PQTRANS_INTRANS);
     int result=-1;
     if(rc==DB_OK&&r&&PQresultStatus(r)==PGRES_TUPLES_OK&&PQnfields(r)==1){
         if(PQntuples(r)==0)result=0;
         else if(field(r,0,expected))result=1;
-        else if(PQntuples(r)==1&&!PQgetisnull(r,0,0))result=0;
+        else if(kind==CHECKPOINT_ROW_DIGEST&&PQntuples(r)==1&&!PQgetisnull(r,0,0))result=0;
+        else if(kind==CHECKPOINT_ROW_BOOL&&field(r,0,"false"))result=0;
     }
     if(r)PQclear(r);return result;
 }
@@ -171,8 +181,13 @@ static norm_checkpoint_state checkpoint_write(vr_remote_asr_normalized *n,vr_rem
     if(!checkpoint_authority()||!n||n->timing_state!=TIMING_READY||n->checkpoint_state!=CHECKPOINT_NONE||
        !thread_owner(a)||!a->terminal||a->poisoned||a->locked||a->running||a->session||
        o->admission!=a||o->lease_owner!=a->owner||!o->checkpoint_cache_miss_owned||
-       !checkpoint_identity(o)||!checkpoint_workspace(o)||!live(a->deadline,cancel))return CHECKPOINT_HELD;
-    n->checkpoint_retained_fd=-1;
+       !checkpoint_identity(o)||!live(a->deadline,cancel))return CHECKPOINT_HELD;
+    n->checkpoint_retained_fd=-1;n->checkpoint_walk_failed_close_fd=-1;
+    n->checkpoint_walk_retained_fd=-1;n->checkpoint_temp_failed_close_fd=-1;
+    if(!checkpoint_workspace(n,o)){
+        if(n->checkpoint_walk_uncertain){a->poisoned=true;return CHECKPOINT_UNCERTAIN;}
+        return CHECKPOINT_HELD;
+    }
     const vr_native_subtitle_lease *l=&a->owner->lease;
     char work[128],generation[32];int w=snprintf(work,sizeof(work),"v2/sub/%s/%s/work",l->task_id,l->job_id);
     int g=snprintf(generation,sizeof(generation),"%d",l->generation);
@@ -196,7 +211,10 @@ static norm_checkpoint_state checkpoint_write(vr_remote_asr_normalized *n,vr_rem
     q=snprintf(n->checkpoint_temp,sizeof(n->checkpoint_temp),".checkpoint-%s.vr2-upload.partial",token);
     if(q<0||(size_t)q>=sizeof(n->checkpoint_temp)){free(body);return CHECKPOINT_HELD;}
     int dir=o->checkpoint_workspace_fd,fd=-1;struct stat inode={0};bool owned=false,transaction=false,renamed=false;
-    if(!checkpoint_workspace(o)||!live(a->deadline,cancel)){free(body);return CHECKPOINT_HELD;}
+    if(!checkpoint_workspace(n,o)||!live(a->deadline,cancel)){
+        if(n->checkpoint_walk_uncertain)goto unknown;
+        free(body);return CHECKPOINT_HELD;
+    }
     fd=openat(dir,n->checkpoint_temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if(fd<0){free(body);return CHECKPOINT_HELD;}
     if(fstat(fd,&inode)||!S_ISREG(inode.st_mode)||inode.st_nlink!=1||inode.st_size!=0||
@@ -212,44 +230,49 @@ static norm_checkpoint_state checkpoint_write(vr_remote_asr_normalized *n,vr_rem
     if(fsync(fd)||fstat(fd,&inode)||inode.st_nlink!=1||inode.st_size<0||(uint64_t)inode.st_size!=bytes||
        (uint64_t)inode.st_dev!=n->checkpoint_dev||(uint64_t)inode.st_ino!=n->checkpoint_ino)goto unknown;
     /* A failed close is never retried against a possibly reused descriptor. */
-    {int closing=fd;fd=-1;if(close(closing))goto unknown;}
+    {int closing=fd;fd=-1;if(close(closing)){n->checkpoint_temp_failed_close_fd=closing;goto unknown;}}
     free(body);body=NULL;
-    if(!checkpoint_inode(o,n->checkpoint_temp,&inode)||!checkpoint_path_missing(dir,n->checkpoint_name))goto unknown;
+    if(!checkpoint_inode(n,o,n->checkpoint_temp,&inode)||!checkpoint_path_missing(dir,n->checkpoint_name))goto unknown;
     if(!live(a->deadline,cancel))goto cleanup;
     if(!connect_session(a,a->deadline,cancel))goto cleanup;
     if(!checkpoint_command(a,"BEGIN","BEGIN",PQTRANS_IDLE,PQTRANS_INTRANS,sublimit(a->deadline,5000U)))goto unknown;
     transaction=true;int z;
     z=checkpoint_row(a,"SELECT id::text FROM public.tasks WHERE id=$1::uuid AND runtime_owner='rust' AND status::text<>'canceled' AND stopped_status IS NULL FOR UPDATE",
-        1,(const char *const[]){l->task_id},l->task_id,sublimit(a->deadline,5000U));
+        1,(const char *const[]){l->task_id},l->task_id,CHECKPOINT_ROW_UUID,sublimit(a->deadline,5000U));
     if(z<0)goto unknown;if(!z)goto rollback;
     z=checkpoint_row(a,"SELECT id::text FROM public.vr2_workflows WHERE id=$1::uuid AND task_id=$2::uuid AND generation=$3::integer AND current_stage='subtitle' AND state='running' FOR UPDATE",
-        3,(const char *const[]){l->workflow_id,l->task_id,generation},l->workflow_id,sublimit(a->deadline,5000U));
+        3,(const char *const[]){l->workflow_id,l->task_id,generation},l->workflow_id,CHECKPOINT_ROW_UUID,sublimit(a->deadline,5000U));
     if(z<0)goto unknown;if(!z)goto rollback;
     z=checkpoint_row(a,"SELECT id::text FROM public.vr2_jobs WHERE id=$1::uuid AND workflow_id=$2::uuid AND task_id=$3::uuid AND generation=$4::integer AND stage='subtitle' AND state='running' AND lease_token=$5::uuid FOR UPDATE",
-        5,(const char *const[]){l->job_id,l->workflow_id,l->task_id,generation,l->lease_token},l->job_id,sublimit(a->deadline,5000U));
+        5,(const char *const[]){l->job_id,l->workflow_id,l->task_id,generation,l->lease_token},l->job_id,CHECKPOINT_ROW_UUID,sublimit(a->deadline,5000U));
     if(z<0)goto unknown;if(!z)goto rollback;
     /* Conservative source registration check; filesystem-derived digest,
      * resumed/legacy identity and existing checkpoint cases remain held. */
     z=checkpoint_row(a,"SELECT sha256 FROM public.assets WHERE task_id=$1::uuid AND storage_key=$2 AND kind='video_raw'::public.asset_kind ORDER BY created_at DESC LIMIT 1",
-        2,(const char *const[]){l->task_id,o->source_video_key},o->source_video_sha256,sublimit(a->deadline,5000U));
+        2,(const char *const[]){l->task_id,o->source_video_key},o->source_video_sha256,CHECKPOINT_ROW_DIGEST,sublimit(a->deadline,5000U));
     if(z<0)goto unknown;if(!z)goto rollback;
     z=checkpoint_row(a,"SELECT COALESCE(lease_until>clock_timestamp(),false)::text FROM public.vr2_jobs WHERE id=$1::uuid",
-        1,(const char *const[]){l->job_id},"true",sublimit(a->deadline,5000U));
+        1,(const char *const[]){l->job_id},"true",CHECKPOINT_ROW_BOOL,sublimit(a->deadline,5000U));
     if(z<0)goto unknown;if(!z)goto rollback;
     if(!live(a->deadline,cancel))goto rollback;
-    if(!checkpoint_inode(o,n->checkpoint_temp,&inode)||!checkpoint_path_missing(dir,n->checkpoint_name))goto unknown;
+    if(!checkpoint_inode(n,o,n->checkpoint_temp,&inode)||!checkpoint_path_missing(dir,n->checkpoint_name))goto unknown;
     /* Fresh-miss subset only: the original rename replacement of an
      * existing invalid/legacy checkpoint is not yet qualified. */
     if(renameat2(dir,n->checkpoint_temp,dir,n->checkpoint_name,RENAME_NOREPLACE))goto unknown;
     renamed=true;n->checkpoint_renamed=true;
-    if(!checkpoint_inode(o,n->checkpoint_name,&inode)||!checkpoint_path_missing(dir,n->checkpoint_temp))goto unknown;
+    if(!checkpoint_inode(n,o,n->checkpoint_name,&inode)||!checkpoint_path_missing(dir,n->checkpoint_temp))goto unknown;
     if(!checkpoint_command(a,"COMMIT","COMMIT",PQTRANS_INTRANS,PQTRANS_IDLE,sublimit(a->deadline,5000U)))goto unknown;
-    transaction=false;close_no_lock(a);return CHECKPOINT_COMMITTED;
+    transaction=false;n->checkpoint_commit_ack=true;
+    if(!checkpoint_inode(n,o,n->checkpoint_name,&inode)||!checkpoint_path_missing(dir,n->checkpoint_temp))goto unknown;
+    /* Acknowledged durable install survives cancellation, but no cursor
+     * or caller success is released without the final current owner proof. */
+    bool final_live=live(a->deadline,cancel);
+    close_no_lock(a);return final_live?CHECKPOINT_COMMITTED:CHECKPOINT_HELD;
 rollback:
     if(!checkpoint_command(a,"ROLLBACK","ROLLBACK",PQTRANS_INTRANS,PQTRANS_IDLE,sublimit(a->deadline,5000U)))goto unknown;
     transaction=false;close_no_lock(a);
 cleanup:
-    if(!owned||renamed||transaction||!checkpoint_inode(o,n->checkpoint_temp,&inode)||
+    if(!owned||renamed||transaction||!checkpoint_inode(n,o,n->checkpoint_temp,&inode)||
        unlinkat(dir,n->checkpoint_temp,0)||!checkpoint_path_missing(dir,n->checkpoint_temp))goto unknown;
     return CHECKPOINT_HELD;
 unknown:
