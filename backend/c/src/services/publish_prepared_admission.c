@@ -190,7 +190,7 @@ static int targets(const char *raw,const char *want,bool allow_empty,bool *found
         if(al>JSON_MAX||memchr(a,0,al)){status=fail(e,501,"publish target identity exceeds validation budget");goto done;}
         seen[i]=malloc(pl+al+2U);if(!seen[i]){status=500;goto done;}
         memcpy(seen[i],p,pl);seen[i][pl]=':';memcpy(seen[i]+pl+1,a,al);seen[i][pl+1+al]=0;
-        if(k&&yyjson_get_len(k)&&(yyjson_get_len(k)!=pl+al+1U||memcmp(k,seen[i],pl+al+1U))){
+        if(k&&yyjson_get_len(kv)&&(yyjson_get_len(kv)!=pl+al+1U||memcmp(k,seen[i],pl+al+1U))){
             status=fail(e,409,"conflict: publish target key does not match its platform/account");goto done;
         }
         for(size_t j=0;j<i;j++)if(!strcmp(seen[j],seen[i])){status=fail(e,409,"conflict: duplicate publish target in batch");goto done;}
