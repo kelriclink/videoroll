@@ -3952,6 +3952,19 @@ static int subtitle_resume_action_handler(struct lws *wsi, vr_http_session *sess
     return queued;
 }
 
+static int youtube_source_detail_handler(struct lws *wsi,vr_http_session *session,
+                                           const vr_http_context *context){
+    char *response=NULL;size_t length=0;vr_error error={0};
+    if(!vr_youtube_sources_mutation_path_valid(session->path))
+        return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid YouTube source ID",
+            "text/plain; charset=utf-8",NULL,NULL);
+    if(!vr_youtube_sources_get_json(context->database,session->path,&response,&length,&error))
+        return queue_response(wsi,session,error.code==VR_ERROR_NOT_FOUND?404U:500U,
+            error.code==VR_ERROR_NOT_FOUND?"{\"detail\":\"resource not found: source not found\"}":
+            "{\"detail\":\"internal server error\"}");
+    int rc=queue_response(wsi,session,200U,response);free(response);return rc;
+}
+
 static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
                                    const vr_http_context *context,
                                    const char *handler) {
@@ -5979,6 +5992,14 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         .service="orchestrator_api",.method="GET",.path="/system/overview",.handler="system_overview"
     };
     const bool read_method=!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD");
+    /* Native YouTube service get_one is not a legacy browser allowlisted
+     * operation or one of the frozen 217 Python routes. Separate internal
+     * role only, still through the existing HMAC boundary below. */
+    static const vr_route_contract youtube_source_detail_route={
+        .service="youtube_ingest",.method="GET",.path="/youtube/sources/{id}",.handler="get_one"
+    };
+    if(internal_service&&read_method&&!strcmp(context->service_role,"youtube_ingest")&&path&&
+       vr_route_path_matches(youtube_source_detail_route.path,path))route=&youtube_source_detail_route;
     if(!internal_service&&path&&!strcmp(path,overview_route.path)){
         if(!read_method)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
         route=&overview_route;
@@ -6156,6 +6177,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (strcmp(route->service, "subtitle_service") == 0 &&
             (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
             return subtitle_job_handler(wsi, session, context, path);
+        if(route==&youtube_source_detail_route)return youtube_source_detail_handler(wsi,session,context);
         if (strcmp(session->method, "GET") == 0 &&
             strcmp(route->handler, "list_sources") == 0) {
             return youtube_sources_handler(wsi, session, context, route->handler);

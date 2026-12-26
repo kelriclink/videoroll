@@ -283,6 +283,19 @@ def run_pair(pg,ports,internal):
         for headers,expected in scenarios:
             assert [request(p,method,target,{**headers,"Content-Type":"application/json"},b'{}') for p in ports]==[expected]*2
             assert snapshot(pg)==before;cases+=1
+    # The standalone Rust service exposes get_one; browser wildcard does not.
+    detail_before=snapshot(pg)
+    if internal:
+        details=[request(p,"GET",target,auth) for p in ports]
+        assert details[0]==details[1] and details[0][0]==200,details
+        assert details[0][2]["id"]==t
+        for p in ports:
+            assert request(p,"GET",target,{})[0]==401
+            assert request(p,"GET",prefix+"/youtube/sources/"+str(uuid4()),auth)==SOURCE_MISSING
+    else:
+        assert [request(p,"GET",target,auth) for p in ports]==[DENIED]*2
+    assert snapshot(pg)==detail_before
+    cases+=1
     # Actual DELETE ignores body, retains every unrelated source and ingested
     # ledger row, returns exactly ok=true, then the original not-found replay.
     for port in ports:

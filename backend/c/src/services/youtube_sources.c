@@ -5566,6 +5566,18 @@ static bool source_patch_read_json(vr_db_pool *database,const char *id,char **js
 #undef VR_SOURCE_READ_UTC
 #undef VR_SOURCE_READ_US
 
+bool vr_youtube_sources_get_json(vr_db_pool *database,const char *path,char **json,
+                                 size_t *length,vr_error *error){
+    if(!json||!length){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid YouTube source output");return false;}
+    *json=NULL;*length=0U;
+    char id[37];
+    if(!source_mutation_id(path,id)){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Invalid URL: invalid YouTube source ID");return false;
+    }
+    /* Both Rust get_one and PATCH call the same load() projection. */
+    return source_patch_read_json(database,id,json,length,error);
+}
+
 bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
                                    const char *body, size_t body_length,
                                    char **json, size_t *json_length,

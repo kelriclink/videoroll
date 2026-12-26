@@ -8,6 +8,9 @@
 #include <stddef.h>
 #include <stdatomic.h>
 
+/* Native standalone Rust service detail; browser gateway intentionally denies. */
+bool vr_youtube_sources_get_json(vr_db_pool *database,const char *path,char **json,
+                                 size_t *length,vr_error *error);
 bool vr_youtube_sources_list_json(vr_db_pool *database, char **json,
                                   size_t *json_length, vr_error *error);
 /* Canonical existing POST typed extraction; 0 accepted, else HTTP status. */

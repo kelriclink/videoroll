@@ -147,3 +147,9 @@ The wildcard DELETE inventory is now partial, not contract-verified. Raw
 URI alias, braced/URN spellings, dynamic Path diagnostics and post-effect
 connection loss remain outside the verified subset. Existing and new paired
 fixture cases are source-only and not re-executed here.
+
+The native Rust `GET /youtube/sources/{id}` service detail is also wired for
+the standalone C `youtube-ingest` HMAC role using the existing typed PATCH
+read-back projection. The browser wildcard still refuses this operation;
+it is not a new legacy inventory row. Positive/missing/auth/no-write paired
+HTTP fixture source is included; no live test or deployment yet.
