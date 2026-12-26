@@ -1512,6 +1512,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_v2_render_workers_draft PRIVATE vr_db vr_app)
         target_compile_options(vr_v2_render_workers_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     endif()
+    # Dormant native V2 render enrollment; no trusted mint or route.
+    option(VR_WITH_V2_RENDER_ENROLLMENT_DRAFT "Build noninstallable native V2 render enrollment source" OFF)
+    if(VR_WITH_V2_RENDER_ENROLLMENT_DRAFT)
+        add_library(vr_v2_render_enrollment_draft STATIC EXCLUDE_FROM_ALL src/services/v2_render_enrollment_draft.c)
+        target_link_libraries(vr_v2_render_enrollment_draft PRIVATE vr_services)
+        target_compile_options(vr_v2_render_enrollment_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    endif()
     # Dormant native V2 YouTube Source reads; separate from original V1 DTO.
     add_library(vr_v2_youtube_sources_draft STATIC EXCLUDE_FROM_ALL src/services/v2_youtube_sources_draft.c)
     target_link_libraries(vr_v2_youtube_sources_draft PRIVATE vr_services)
