@@ -8,6 +8,7 @@
 #include "videoroll/ai_usage.h"
 #include "videoroll/management.h"
 #include "videoroll/contracts.h"
+#include "videoroll/subtitle_browser_gateway.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 #include "videoroll/render_management.h"
@@ -5745,6 +5746,15 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         (internal_service
              ? vr_legacy_route_find_in_service(context->service_role, session->method, path)
              : vr_legacy_route_find(session->method, path));
+    /* Refusal only: share the existing outer classifier without claiming
+     * raw URI proof or admitting the allowed named-account DELETE. This
+     * synthetic auth sentinel is not a registered legacy/business route. */
+    static const vr_route_contract bili_delete_refusal_route = {
+        .service="orchestrator_api", .method="DELETE", .path="/bilibili/{service_path:path}",
+        .handler="refuse_bilibili_delete", .c_migration_status="partial", .contract_status="inventory_only"
+    };
+    if(!internal_service&&route==NULL&&path&&!strcmp(session->method,"DELETE")&&
+       vr_bilibili_delete_normalized_refusal(path,strlen(path)))route=&bili_delete_refusal_route;
     /* Rust native extension, intentionally outside the 217 Python legacy
      * route inventory. Feed it through the same orchestrator auth boundary. */
     static const vr_route_contract sau_health_route = {
@@ -6101,6 +6111,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if(route==&bili_delete_refusal_route)
+        return queue_response(wsi,session,404U,"{\"detail\":\"bilibili browser operation not found\"}");
     if(!strcmp(route->service,"orchestrator_api")&&!strcmp(route->handler,"system_resources")&&!strcmp(session->method,"GET"))
         return start_workdir_job(wsi,session,context,VR_FS_SYSTEM_RESOURCES);
     /* Original browser gateway accepts only enumerated GET paths. This

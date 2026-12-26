@@ -53,4 +53,7 @@ typedef vr_subtitle_gateway_proof vr_browser_gateway_proof;
 typedef vr_subtitle_gateway_plan vr_browser_gateway_plan;
 vr_browser_gateway_plan vr_browser_gateway_classify(const vr_browser_gateway_proof *,
     const char *method,size_t method_len,const char *raw_target,size_t target_len);
+/* Refusal only for a normalized nested /bilibili/ path without query.
+ * False is a hold, not permission to dispatch; never supplies raw proof. */
+bool vr_bilibili_delete_normalized_refusal(const char *path,size_t len);
 #endif

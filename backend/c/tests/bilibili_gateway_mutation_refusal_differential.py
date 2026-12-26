@@ -67,14 +67,27 @@ def main():
                     a,c=pair(method,path,True,"good","application/json",b"{")
                     assert a==c==(404,{"detail":"Not Found"}),(method,path,a,c)
             if opts.baseline:assert changed;print("BASELINE C501 instead of Rust404 cases",changed,"misrouted settings C200",misrouted_read,flush=True)
-            # DELETE wildcard not in 217 catalogue: no new route admission
-            # implemented. Record the existing ordinary unknown-path gap.
-            a,c=pair("DELETE","/bilibili/private",False,"good",None,None)
-            assert a==expected and c[0]==404,(a,c)
-            unauth=pair("DELETE","/bilibili/private",False,"absent",None,None)
-            assert unauth[0]==(401,{"detail":"not authorized"}) and unauth[1][0] in (401,404),unauth
+            # Refusal-only DELETE fallback is not a business route. No
+            # allowed /accounts/{id} DELETE (including malformed UUIDs) is
+            # sent; those nonempty identities remain held in the C policy.
+            delete_count=0
+            for path in ("/bilibili/private","/bilibili/publish/settings","/bilibili/accounts/"+uid+"/check"):
+                for ctype,body in variants:
+                    a,c=pair("DELETE",path,False,"good",ctype,body)
+                    if opts.baseline:assert a==expected and c[0]==404,(path,a,c)
+                    else:assert a==c==expected,(path,a,c)
+                    delete_count+=1
+                for auth in ("absent","wrong-role"):
+                    a,c=pair("DELETE",path,False,auth,None,None)
+                    if opts.baseline:assert a==(401,{"detail":"not authorized"}) and c[0] in (401,404),(path,a,c)
+                    else:assert a==c==(401,{"detail":"not authorized"}),(path,a,c)
+                for auth,answer in (("good",(404,{"detail":"Not Found"})),
+                    ("absent",(401,{"detail":"internal service credentials required"})),
+                    ("wrong-role",(401,{"detail":"internal service credentials required"}))):
+                    a,c=pair("DELETE",path,True,auth,None,None)
+                    assert a==c==answer,(path,auth,a,c)
             assert before==snapshot()
-            print("PASS",count,"authorized refusal payload/MIME cases plus auth and standalone guards, DB unchanged; known DELETE absent wildcard/PUT CL0 blockers",flush=True)
+            print("PASS",count,"authorized POST/PUT refusal cases,",delete_count,"authorized refusal-only DELETE cases plus auth and standalone guards, DB unchanged; raw path/PUT CL0 blockers remain",flush=True)
     finally:
         for instance in reversed(instances):f.stop(instance)
         if f.created:subprocess.run(["docker","rm","-f","-v",f.CONTAINER],check=True,stdout=subprocess.DEVNULL)

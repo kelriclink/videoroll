@@ -188,6 +188,25 @@ static bool match(const route *r,const span *path,size_t count,size_t *capture,u
         part=end+1;
     }
 }
+static bool outer_admitted(const pieces *p,unsigned method){
+    for(size_t i=0;i<sizeof(table)/sizeof(table[0]);i++){
+        const route *r=&table[i];size_t cap;unsigned score;
+        if((r->outer_methods&method)&&match(r,p->decoded,p->count,&cap,&score)&&
+           outer_ok(r->outer_type,cap==SIZE_MAX?(span){NULL,0}:p->decoded[cap]))return true;
+    }
+    return false;
+}
+/* LWS normalized paths never prove raw-target identity. This helper may
+ * only establish a refusal for an otherwise unregistered DELETE. Decline
+ * ambiguous/unsupported bytes rather than decode an already decoded path. */
+bool vr_bilibili_delete_normalized_refusal(const char *path,size_t len){
+    static const char prefix[]="/bilibili/";
+    pieces p;
+    if(!path||len<=sizeof(prefix)-1U||len>=VR_SUBTITLE_GATEWAY_PATH_CAP||
+       memcmp(path,prefix,sizeof(prefix)-1U)||memchr(path,'%',len)||
+       !split(path,len,&p))return false;
+    return !outer_admitted(&p,DEL);
+}
 static const route *best(const span *path,size_t n,size_t *capture){
     const route *chosen=NULL;unsigned high=0U;*capture=SIZE_MAX;
     for(size_t i=0;i<sizeof(table)/sizeof(table[0]);i++){
@@ -262,15 +281,7 @@ vr_browser_gateway_plan vr_browser_gateway_classify(const vr_browser_gateway_pro
     static const size_t nested=sizeof("/api/v1")-1U;
     if(!split(raw+nested,path_len-nested,&p))return out;
     unsigned m=method_mask(method,method_len);
-    bool admitted=false;
-    for(size_t i=0;i<sizeof(table)/sizeof(table[0]);i++){
-        const route *r=&table[i];size_t cap;unsigned score;
-        if((r->outer_methods&m)&&match(r,p.decoded,p.count,&cap,&score)&&
-           outer_ok(r->outer_type,cap==SIZE_MAX?(span){NULL,0}:p.decoded[cap])){
-            admitted=true;break;
-        }
-    }
-    if(!admitted)return out;
+    if(!outer_admitted(&p,m))return out;
     /* Rust sends untouched URI into inner router; do not dispatch a static
      * template whose raw spelling was actually a percent-encoded alias. */
     out.detail=NULL;
