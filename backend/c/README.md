@@ -211,3 +211,13 @@ target. With that target as `VIDEOROLL_C_TEST_BINARY` and a matching
 `VIDEOROLL_RUST_TEST_BINARY`, run `tests/knowledge_mock_http.py`. It uses
 an isolated pgvector database, compares keyless responses to Rust and tests
 remote writes with the link-time mock.
+
+`VR_WITH_MODEL_PROXY_PROVIDER_TESTS=ON` opts into direct HTTPS Hugging Face
+model-proxy diagnostics for the authenticated V1 and subtitle-service routes.
+The default remains typed admission only. The opt-in verifies the stored
+proxy emptiness without materializing credentials and refuses nonempty or
+unknown proxy selection, plain HTTP, ambiguous URL spelling and unqualified
+transport. It never silently bypasses a configured proxy. A real provider
+response and complete Rust proxy-error parity still require qualification.
+The `vr_model_proxy_direct_gate_test` fixture covers only non-network
+branches.

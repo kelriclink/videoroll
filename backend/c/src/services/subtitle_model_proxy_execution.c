@@ -75,16 +75,29 @@ static bool saved_direct(vr_db_pool *db,const atomic_bool *cancel,bool *direct){
         "THEN btrim(v->>'model_download_proxy',U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680"
         "\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000')='' "
         "ELSE true END)::text FROM raw";
-    vr_db_result *rows=NULL;vr_error e={0};size_t n=0;
-    bool ok=vr_db_query_params(db,sql,0,NULL,&rows,&e)&&vr_db_result_rows(rows)==1U;
-    if(ok&&vr_db_result_columns(rows)==1U&&vr_db_result_is_null(rows,0,0)) {
+    vr_db_result *rows=NULL;vr_db_transaction *tx=NULL;vr_error e={0};size_t n=0;
+    bool ok=false;
+    /* Off-reactor is not by itself a deadline. Limit the read transaction
+     * and never issue the probe after an unacknowledged rollback. */
+    if(!vr_db_transaction_begin(db,&tx,&e)||
+       !vr_db_transaction_query(tx,"SET TRANSACTION READ ONLY",0,NULL,&rows,&e))goto done;
+    vr_db_result_free(rows);rows=NULL;
+    if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&rows,&e))goto done;
+    vr_db_result_free(rows);rows=NULL;
+    if(!vr_db_transaction_query(tx,"SET LOCAL lock_timeout='250ms'",0,NULL,&rows,&e))goto done;
+    vr_db_result_free(rows);rows=NULL;
+    if((cancel&&atomic_load(cancel))||!vr_db_transaction_query(tx,sql,0,NULL,&rows,&e)||
+       vr_db_result_rows(rows)!=1U||vr_db_result_columns(rows)!=1U)goto done;
+    if(vr_db_result_is_null(rows,0,0)){
         /* Full stored Value did not satisfy the bounded decode envelope. */
-        vr_db_result_free(rows);return !cancel||!atomic_load(cancel);
+        ok=true;goto done;
     }
-    const char *value=ok&&vr_db_result_columns(rows)==1U?vr_db_result_value(rows,0,0,&n):NULL;
+    const char *value=vr_db_result_value(rows,0,0,&n);
     ok=value&&((n==4U&&!memcmp(value,"true",4U))||(n==5U&&!memcmp(value,"false",5U)));
     if(ok)*direct=n==4U;
+done:
     vr_db_result_free(rows);
+    if(tx&&!vr_db_transaction_rollback_checked(tx))ok=false;
     return ok&&(!cancel||!atomic_load(cancel));
 }
 static int dto(const char *url,const char *proxy,bool has_status,long status,uint64_t elapsed,
