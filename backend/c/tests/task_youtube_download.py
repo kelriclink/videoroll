@@ -247,9 +247,10 @@ try:
     }, failed_state
     assert post(base, terminal)[0] == 409
     assert post(base, python_owned)[0] == 404
-    assert post(base, str(uuid.uuid4())) == (404, {
-        "detail": "resource not found: task not found"
-    })
+    status, body = post(base, str(uuid.uuid4()))
+    assert (status, body) == (404, {
+        "detail": "resource not found: V2 task not found"
+    }), (status, body)
     status, body = post(base, invalid_url)
     assert status == 400 and body["detail"].startswith("invalid input: ") \
         and len(body["detail"]) > len("invalid input: "), (status, body)
