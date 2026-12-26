@@ -31,6 +31,7 @@ struct vr_v2_manual_delivery_receipt {
      * producer. No constructor exists; no caller boolean can qualify it. */
     bool independently_retained_transfer,immutable_completion,body_owned;
     atomic_bool consumed;vr_source_provider_delivery delivery;
+    vr_youtube_source_process *process;
     unsigned char body_sha256[32];
 };
 static vr_v2_manual_controller_owner *registered_owner=NULL;
@@ -143,6 +144,32 @@ vr_v2_manual_state vr_v2_manual_controller_accept(vr_v2_manual_controller *c,con
     else return hold(c,e,accepted?"manual source phase progression held":NULL);
     c->active_receipt=NULL; /* exact phase progression proved */
     return c->state;
+}
+/* No process launch and no raw receipt construction. Only the completed
+ * B148 handle can mint this private receipt. Transfer binds exact claim,
+ * phase/sequence and cancellation before B244 consumes and decodes once. */
+vr_v2_manual_state vr_v2_manual_controller_accept_process(vr_v2_manual_controller *c,
+    vr_youtube_source_process **process,const atomic_bool *cancel,vr_source_provider_outcome *outcome,vr_error *e){
+    if(outcome)*outcome=VR_SOURCE_PROVIDER_HELD;
+    if(!c||!e||!outcome||!process||!*process||c->state!=VR_V2_MANUAL_NEEDS_FEED)return VR_V2_MANUAL_HELD;
+    vr_v2_manual_intent view;
+    if(registered_receipt||c->active_receipt||!current(c,cancel)||!vr_v2_manual_controller_view(c,&view)||
+       (view.source.phase!=VR_SUB_PRIMARY&&view.source.phase!=VR_SUB_SHORTS))
+        return hold(c,e,"manual source process owner held");
+    vr_v2_manual_delivery_receipt *r=calloc(1,sizeof(*r));if(!r)return hold(c,e,"manual source receipt allocation held");
+    if(!vr_youtube_source_process_transfer_draft(process,c->claim,view.source.phase,view.sequence,cancel,&r->process,&r->delivery,r->body_sha256,e)){
+        free(r);return hold(c,e,"manual source completed process proof held");
+    }
+    r->controller=c;r->owner=c->owner;r->cancel=cancel;r->sequence=view.sequence;r->phase=view.source.phase;
+    memcpy(r->source_uuid,view.source_uuid,37U);
+    r->independently_retained_transfer=true;r->immutable_completion=true;r->body_owned=true;atomic_init(&r->consumed,false);
+    registered_receipt=r;
+    vr_v2_manual_state state=vr_v2_manual_controller_accept(c,r,cancel,outcome,e);
+    if(state==VR_V2_MANUAL_HELD){c->active_receipt=r;return state;} /* retained process+body, no retry */
+    if(!vr_youtube_source_process_clear(&r->process,e)){
+        c->active_receipt=r;return hold(c,e,"manual source completed process release uncertain");
+    }
+    registered_receipt=NULL;free(r);return state;
 }
 vr_youtube_subscription_finish_outcome vr_v2_manual_controller_finish(vr_v2_manual_controller *c,
     const atomic_bool *cancel,char **report,size_t *length,vr_error *e){

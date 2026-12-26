@@ -2,6 +2,7 @@
 #define VR_V2_YOUTUBE_MANUAL_CONTROLLER_DRAFT_H
 #include "videoroll/v2_youtube_manual_scan_draft.h"
 #include "videoroll/youtube_source_provider_result.h"
+#include "videoroll/youtube_source_process.h"
 typedef struct vr_v2_manual_controller vr_v2_manual_controller;
 typedef struct vr_v2_manual_controller_owner vr_v2_manual_controller_owner;
 typedef struct vr_v2_manual_delivery_receipt vr_v2_manual_delivery_receipt;
@@ -20,6 +21,9 @@ bool vr_v2_manual_controller_heartbeat(vr_v2_manual_controller *,const atomic_bo
 /* Only independently retained one-use receipt; no raw flags/body constructor. */
 vr_v2_manual_state vr_v2_manual_controller_accept(vr_v2_manual_controller *,
     const vr_v2_manual_delivery_receipt *,const atomic_bool *,vr_source_provider_outcome *,vr_error *);
+/* Only accepts a previously completed exact B148 owned process. No launch. */
+vr_v2_manual_state vr_v2_manual_controller_accept_process(vr_v2_manual_controller *,
+    vr_youtube_source_process **,const atomic_bool *,vr_source_provider_outcome *,vr_error *);
 vr_youtube_subscription_finish_outcome vr_v2_manual_controller_finish(vr_v2_manual_controller *,
     const atomic_bool *,char **report,size_t *,vr_error *);
 vr_v2_manual_state vr_v2_manual_controller_state(const vr_v2_manual_controller *);

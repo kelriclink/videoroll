@@ -38,4 +38,11 @@ bool vr_youtube_source_process_apply(vr_youtube_source_process **,
     vr_youtube_subscription_due *,const atomic_bool *,vr_source_provider_outcome *,vr_error *);
 /* bounded exact child cleanup; false retains sole ownership */
 bool vr_youtube_source_process_clear(vr_youtube_source_process **,vr_error *);
+/* Source-only transfer of an exact completed/reaped owned process result.
+ * Borrowed body is valid only while retained owner exists; one-shot,
+ * mutually exclusive with apply, no execution or decoding here. */
+bool vr_youtube_source_process_transfer_draft(vr_youtube_source_process **from,
+    vr_youtube_subscription_due *,vr_youtube_subscription_phase,uint64_t sequence,
+    const atomic_bool *,vr_youtube_source_process **retained,
+    vr_source_provider_delivery *,unsigned char body_sha256[32],vr_error *);
 #endif
