@@ -282,7 +282,7 @@ static unsigned int social_request(const vr_config *config, const char *platform
         return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
 #endif
 #endif
-#ifndef VR_SAU_LOGIN_DRAFT
+#if !defined(VR_SAU_LOGIN_DRAFT) && !defined(VR_WITH_SAU_LOGIN_PROXY)
     if(kind==SAU_LOGIN_START)
         return error_response(409U,"conflict: ","SAU login start transport not qualified",body);
 #endif
@@ -400,6 +400,52 @@ done:
 unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
                                     const atomic_bool *cancelled, char **body) {
     return social_request(config, platform, NULL, SAU_ACCOUNTS_GET, NULL,cancelled, body);
+}
+
+/* Login is intentionally narrower than the read/check proxy: one literal
+ * IPv4 loopback origin, with explicit compile and runtime operator opt-in.
+ * No retry or fallback, and the actual sidecar owns its durable admission. */
+unsigned int vr_social_login_session_start(const vr_config *config,const char *platform,
+        const char *name,size_t length,const atomic_bool *cancelled,char **body){
+    if(!body)return 500U;
+    *body=NULL;
+    if(!config||!config->social_publisher_url)
+        return error_response(502U,"","upstream temporarily unavailable",body);
+#ifndef VR_WITH_SAU_LOGIN_PROXY
+    (void)platform;(void)name;(void)length;(void)cancelled;
+    return error_response(501U,"","C SAU login proxy not enabled",body);
+#else
+    const char *enabled=getenv("VIDEOROLL_C_SAU_LOGIN_PROXY");
+    if(!enabled||strcmp(enabled,"true"))
+        return error_response(501U,"","C SAU login proxy not enabled",body);
+    static const char prefix[]="http://127.0.0.1:";
+    const char *url=config->social_publisher_url;
+    if(strncmp(url,prefix,sizeof(prefix)-1U))
+        return error_response(501U,"","SAU login sidecar must be a qualified literal loopback origin",body);
+    const char *p=url+sizeof(prefix)-1U;
+    unsigned int port=0U;
+    if(*p<'1'||*p>'9')return error_response(400U,"invalid input: ","invalid SAU sidecar endpoint",body);
+    while(*p>='0'&&*p<='9'){
+        unsigned int digit=(unsigned int)(*p-'0');
+        if(port>(65535U-digit)/10U)return error_response(400U,"invalid input: ","invalid SAU sidecar endpoint",body);
+        port=port*10U+digit;++p;
+    }
+    if(*p&&strcmp(p,"/"))return error_response(400U,"invalid input: ","SAU sidecar must be an HTTPS origin or a local HTTP origin",body);
+    if(!platform||!name||!length||length>400U||memchr(name,0,length))
+        return error_response(400U,"invalid input: ","invalid SAU account name",body);
+    if(cancelled&&atomic_load(cancelled))return error_response(503U,"","service temporarily unavailable",body);
+    vr_json_document *d=NULL;vr_error e={0};char *encoded=NULL;size_t bytes=0;
+    bool ok=vr_json_parse("{}",2U,2U,&d,&e)&&vr_json_object_set_string(d,"account_name",name,length,&e)&&
+       vr_json_write(d,&encoded,&bytes,&e)&&encoded&&bytes<=4096U;
+    vr_json_document_free(d);
+    unsigned result=500U;
+    if(ok){
+        import_payload payload={NULL,(const unsigned char*)encoded,bytes,0};
+        result=social_request(config,platform,NULL,SAU_LOGIN_START,&payload,cancelled,body);
+    }else result=error_response(500U,"","internal server error",body);
+    if(encoded){vr_crypto_clear(encoded,bytes);free(encoded);}
+    return result;
+#endif
 }
 
 unsigned int vr_social_login_session_get(const vr_config *config, const char *session_id,

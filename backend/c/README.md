@@ -240,3 +240,34 @@ qualification. The isolated `dictionary_import_http_differential.py` now include
 large positive/negative gateway and HMAC cases, disconnect/re-admission, and
 header-only oversize checks. Source only: no runtime exercise in this migration
 commit.
+
+### SAU login start admission
+
+Both protected POST paths now perform bounded typed JSON extraction using
+existing API or standalone HMAC auth, with the original gateway's
+`deny_unknown_fields`, native `Start` ignored fields, positional struct
+input and backend-specific validation order. The C standalone SAU role
+returns the original 409 disabled-login response after extraction. Its
+browser consumer remains unqualified; it does not enqueue an orphaned
+`rust-sau-login` operation or falsely report a browser login.
+
+The orchestrator can opt into `VR_WITH_SAU_LOGIN_PROXY=ON` plus
+`VIDEOROLL_C_SAU_LOGIN_PROXY=true` only with canonical HTTP ingress and an
+operator-qualified separate working Rust SAU login owner. The configured
+`VIDEOROLL_V2_SOCIAL_PUBLISHER_URL` must be a literal
+`http://127.0.0.1:<port>` origin. Only exact platform enums and the validated
+name reach a single bounded HMAC POST with a pinned local socket; no
+proxy, redirect, retry, query or external network is used. A successful
+upstream reply must contain the original eight-field starting-session
+receipt matching the requested platform/name, UUID and safe browser path.
+It is forwarded as admission, not proof of a completed browser login.
+Malformed/uncertain receipts do not synthesize IDs or retry. Nonlocal
+origins, raw URI normalization without canonical ingress, dynamic typed
+error text, native C browser execution/lease recovery and actual worker
+completion remain unqualified. The opt-in is OFF by default.
+
+`tests/sau_login_proxy_http.py` is a source-only isolated Rust/C gateway
+and native-disabled differential with the existing owned Rust SAU intake
+router fixture (no browser worker). It compares real pending DB admission,
+full operation-inbox receipt, global busy conflict, MIME/auth/type/name
+rejections and native disabled gate; no production runtime is exercised.

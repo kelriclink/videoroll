@@ -82,6 +82,7 @@
 #include "videoroll/realtime.h"
 #include "videoroll/social_accounts.h"
 #include "videoroll/sau_native_read.h"
+#include "videoroll/sau_login_service.h"
 #include "videoroll/dubbing_status.h"
 #include "videoroll/dubbing_engine_control_draft.h"
 #include "videoroll/bilibili_discovery.h"
@@ -123,7 +124,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK,VR_FS_DUB_ENGINE_CONTROL,VR_FS_YOUTUBE_SOURCE_DETAIL} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK,VR_FS_DUB_ENGINE_CONTROL,VR_FS_YOUTUBE_SOURCE_DETAIL,VR_FS_SAU_LOGIN_START} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -165,6 +166,8 @@ typedef struct {
     bool worker_upload_request;
     bool task_upload_request;
     bool dictionary_request,dictionary_body_complete,dictionary_early_response,knowledge_import_request;
+    bool sau_login_request,sau_login_body_complete;
+    size_t sau_login_expected;
     atomic_bool *dictionary_busy_owner;
     size_t dictionary_expected;
     int64_t dictionary_deadline_ms;
@@ -322,6 +325,9 @@ static void *workdir_job_run(void *argument) {
             job->status=vr_social_account_delete(context->config,job->session_id,&job->cancelled,&job->body);
         else if (job->kind==VR_FS_SAU_RECHECK)
             job->status=vr_sau_native_recheck(context->database,job->session_id,&job->cancelled,&job->body);
+        else if (job->kind==VR_FS_SAU_LOGIN_START)
+            job->status=vr_sau_login_http(context->config,job->native_sau_list,job->platform,
+                job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error);
         else if (job->kind==VR_FS_SOCIAL_ACCOUNT_CHECK)
             job->status=vr_social_account_check(context->config,job->session_id,&job->cancelled,&job->body);
         else if (job->kind==VR_FS_SAU_ACCOUNT_DISABLE)
@@ -4206,7 +4212,8 @@ static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *sess
         session->response_pending = false;
         return -1;
     }
-    if(session->dictionary_request&&!session->dictionary_body_complete){
+    if((session->dictionary_request&&!session->dictionary_body_complete)||
+       (session->sau_login_request&&!session->sau_login_body_complete)){
         session->dictionary_early_response=true;
         if(lws_add_http_header_by_token(wsi,WSI_TOKEN_CONNECTION,(const unsigned char*)"close",5,&position,end)!=0){
             session->response_pending=false;return -1;
@@ -5151,7 +5158,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||kind==VR_FS_SAU_LOGIN_START) {
         job->request_body=session->request_body;job->request_length=session->request_body_length;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)memcpy(job->dictionary_boundary,session->dictionary_boundary,sizeof(job->dictionary_boundary));
     }
@@ -5167,7 +5174,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         /* Context PUT/dictionary import/embedding list/knowledge/promote/knowledge import body still belongs to session when no worker
          * starts; dictionary reservation is also still session-owned. Manual
          * dubbing/publish/P2 own a copy instead, which the job must release. */
-        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL) {
+        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||kind==VR_FS_SAU_LOGIN_START) {
             job->request_body=NULL;job->request_length=0U;
         }
         workdir_job_unref(job);workdir_job_unref(job); /* no thread was started */
@@ -5176,7 +5183,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
             queue_response(wsi,session,500U,body);
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||kind==VR_FS_SAU_LOGIN_START) {
         session->request_body=NULL;session->request_body_length=0U;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)session->dictionary_busy_owner=NULL;
     }
@@ -5713,6 +5720,61 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
     return start_deferred_job(wsi, session, context, true, platform, NULL, false, false, false, false, false, false);
 }
 
+/* Both roles share extraction after their existing authentication. Only the
+ * gateway's fixed allow-list enters the worker; invalid platform is NULL
+ * (and still waits until JSON extraction, as in Rust). Never retain a
+ * session path pointer in a detached worker. */
+static int social_login_start_handler(struct lws *wsi,vr_http_session *session,
+        vr_http_context *context,const char *path,bool native){
+    if(!session->sau_login_request)return -1;
+    if(!session->sau_login_body_complete){
+        /* Header dispatch authenticated first on both roles. Frame exactly
+         * one Content-Length, bound before allocation, and close any early
+         * refusal before unread bytes can become a new request. */
+        if(!worker_json_content_type(wsi))
+            return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`",
+                "text/plain; charset=utf-8",NULL,NULL);
+        const int cl=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH),
+                  te=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_TRANSFER_ENCODING);
+        size_t expected=0U;
+        if(te>0)return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: SAU login requires unambiguous Content-Length\"}");
+        if(cl>0){
+            char value[32],extra[32];
+            if((size_t)cl>=sizeof(value)||lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>0||
+               lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>=0||
+               lws_hdr_copy_fragment(wsi,value,(int)sizeof(value),WSI_TOKEN_HTTP_CONTENT_LENGTH,0)!=cl||
+               memchr(value,0,(size_t)cl)||value[cl])
+                return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: invalid SAU login content length\"}");
+            for(int i=0;i<cl;++i){
+                unsigned char c=(unsigned char)value[i];
+                if(c<'0'||c>'9')return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: invalid SAU login content length\"}");
+                size_t digit=(size_t)(c-'0');
+                if(expected>(VR_HTTP_BODY_LIMIT-digit)/10U)
+                    return queue_response_with_type(wsi,session,413U,"Failed to buffer the request body: length limit exceeded",
+                        "text/plain; charset=utf-8",NULL,NULL);
+                expected=expected*10U+digit;
+            }
+        }
+        if(expected){
+            session->sau_login_expected=expected;session->wait_for_body=true;
+            lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,30);
+            return 0;
+        }
+        session->sau_login_body_complete=true;
+    }
+    const char *prefix=native?"/login-sessions/":"/settings/publish/social/login-sessions/";
+    const size_t n=strlen(prefix);
+    const char *platform=NULL;
+    if(path&&!strncmp(path,prefix,n)){
+        const char *raw=path+n;
+        if(!strcmp(raw,"douyin"))platform="douyin";
+        else if(!strcmp(raw,"xiaohongshu"))platform="xiaohongshu";
+        else if(!strcmp(raw,"kuaishou"))platform="kuaishou";
+    }
+    return start_deferred_job_impl(wsi,session,context,true,platform,NULL,false,false,
+        false,false,false,native,VR_FS_SAU_LOGIN_START,NULL,NULL);
+}
+
 static int social_login_session_handler(struct lws *wsi, vr_http_session *session,
                                         vr_http_context *context, const char *path) {
     static const char prefix[] = "/settings/publish/social/login-sessions/";
@@ -5967,6 +6029,8 @@ static int sau_native_dispatch(struct lws *wsi, vr_http_session *session, vr_htt
     if(auth!=200U)return sau_native_reply(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}","application/json");
     if(accounts&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
         return sau_native_accounts_handler(wsi,session,context);
+    if(login_session&&!strcmp(session->method,"POST"))
+        return social_login_start_handler(wsi,session,context,session->path,true);
     if(login_session && (!strcmp(session->method,"GET") || !strcmp(session->method,"HEAD") ||
        (context->config->sau_login_cancel_allowed && !strcmp(session->method,"DELETE"))))
         return sau_native_session_handler(wsi,session,context);
@@ -6858,6 +6922,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service,"orchestrator_api")==0 && !strcmp(session->method,"DELETE") &&
         !strcmp(route->handler,"delete_social_publish_account") && sau_account_delete_ingress_qualified())
         return sau_account_delete_draft(wsi,session,context,path,false);
+    if(!strcmp(route->service,"orchestrator_api")&&!strcmp(session->method,"POST")&&
+       !strcmp(route->handler,"start_social_login_session"))
+        return social_login_start_handler(wsi,session,context,path,false);
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         ((strcmp(session->method, "GET") == 0 &&
           strcmp(route->handler, "get_social_login_session") == 0) ||
@@ -7275,6 +7342,19 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         (void)snprintf(session->method, sizeof(session->method), "%s", method_name);
         if (strcmp(context->service_role,"egress_gateway")==0)
             return egress_dispatch(wsi,session,context);
+        /* Social-publisher normally dispatches at headers, not body
+         * completion. The login POST is the one bounded JSON exception.
+         * Both roles authenticate with their existing dispatchers now. */
+        if(!strcmp(session->method,"POST")){
+            const bool native=!strcmp(context->service_role,"social_publisher");
+            const bool api=!strcmp(context->service_role,"orchestrator_api");
+            const char *login_path=native?session->path:api?contract_path(session->path):NULL;
+            if(login_path&&vr_route_path_matches(native?"/login-sessions/{platform}":
+                    "/settings/publish/social/login-sessions/{platform}",login_path)){
+                session->sau_login_request=true;
+                return native?sau_native_dispatch(wsi,session,context):dispatch_request(wsi,session,context);
+            }
+        }
         if (strcmp(context->service_role,"social_publisher")==0)
             return sau_native_dispatch(wsi,session,context);
         if (strcmp(session->method, "POST") == 0 &&
@@ -7308,6 +7388,13 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         return 0;
     }
     case LWS_CALLBACK_HTTP_BODY:
+        if(session&&session->sau_login_request){
+            if(session->response_pending&&session->dictionary_early_response)return 0;
+            if(!session->wait_for_body||session->response_pending||
+               session->request_body_length>session->sau_login_expected||
+               length>session->sau_login_expected-session->request_body_length)return -1;
+            return append_request_body(wsi,session,input,length);
+        }
         if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
         if(session&&session->response_pending&&session->dictionary_early_response)return 0;
         if(session&&session->dictionary_stream_terminal)return session->response_pending?0:-1;
@@ -7346,6 +7433,16 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             return append_remote_auto_body(wsi, session, input, length);
         return append_request_body(wsi, session, input, length);
     case LWS_CALLBACK_HTTP_BODY_COMPLETION:
+        if(session&&session->sau_login_request){
+            if(session->response_pending&&session->dictionary_early_response)return 0;
+            if(session->sau_login_body_complete)return 0;
+            if(!session->wait_for_body||session->response_pending||
+               session->request_body_length!=session->sau_login_expected)return -1;
+            session->wait_for_body=false;session->sau_login_body_complete=true;
+            bool native=!strcmp(context->service_role,"social_publisher");
+            return social_login_start_handler(wsi,session,context,
+                native?session->path:contract_path(session->path),native);
+        }
         if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
         if(session&&session->response_pending&&session->dictionary_early_response)return 0;
         if(session&&session->dictionary_stream_terminal)return session->response_pending?0:-1;

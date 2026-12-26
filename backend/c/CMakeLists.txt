@@ -44,6 +44,7 @@ option(VR_WITH_SAU_RECEIPT_ATTEST_DRAFT "Build noninstallable SAU operator recei
 option(VR_WITH_BILI_SUBTITLE_MANUAL_DRAFT "Build noninstallable native subtitle manual/read source" OFF)
 option(VR_WITH_V2_PARITY_METADATA_DRAFT "Build noninstallable frozen Rust parity metadata source" OFF)
 option(VR_WITH_SAU_CHECK_PROXY "Enable orchestrator SAU recheck behind canonical ingress" OFF)
+option(VR_WITH_SAU_LOGIN_PROXY "Enable orchestrator login proxy to a qualified local SAU owner" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -193,6 +194,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/sau_native_read.c
         src/services/sau_check_admission.c
         src/services/sau_login_service.c
+        src/services/sau_login_http.c
         src/services/publish_meta.c
         src/services/publish_draft.c
         src/services/model_provider.c
@@ -1639,6 +1641,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_compile_definitions(vr_http PRIVATE VR_WITH_ASR_PROVIDER_TESTS)
     endif()
     target_include_directories(vr_http PUBLIC include)
+    if(VR_WITH_SAU_LOGIN_PROXY)
+        set_property(SOURCE src/services/social_accounts.c APPEND PROPERTY COMPILE_DEFINITIONS VR_WITH_SAU_LOGIN_PROXY)
+    endif()
     if(VR_WITH_SAU_CHECK_PROXY)
         target_compile_definitions(vr_http PRIVATE VR_WITH_SAU_CHECK_PROXY)
         set_property(SOURCE src/services/social_accounts.c APPEND PROPERTY COMPILE_DEFINITIONS VR_WITH_SAU_CHECK_PROXY)

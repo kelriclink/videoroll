@@ -5,6 +5,10 @@
 /* Fixed SAU accounts GET; caller owns body. Returns HTTP status. */
 unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
                                     const atomic_bool *cancelled, char **body);
+/* Fixed authenticated POST to an explicitly qualified local login owner.
+ * The caller supplies the already validated gateway name and platform. */
+unsigned int vr_social_login_session_start(const vr_config *,const char *platform,const char *name,size_t length,
+        const atomic_bool *,char **body);
 /* Fixed SAU login-sessions GET by canonical lowercase UUID only. */
 unsigned int vr_social_login_session_get(const vr_config *config, const char *session_id,
                                          const atomic_bool *cancelled, char **body);
