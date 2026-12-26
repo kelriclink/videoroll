@@ -32,6 +32,7 @@ typedef struct {
 } norm_cue;
 typedef enum {WINDOW_NONE,WINDOW_HELD,WINDOW_READY,WINDOW_UNAVAILABLE} norm_window_state;
 typedef enum {TIMING_NONE,TIMING_HELD,TIMING_READY,TIMING_LOCAL_REQUIRED} norm_timing_state;
+typedef enum {CHECKPOINT_NONE,CHECKPOINT_HELD,CHECKPOINT_COMMITTED,CHECKPOINT_UNCERTAIN} norm_checkpoint_state;
 struct vr_remote_asr_normalized {
     norm_state state;
     norm_segment segments[NORM_SEGMENTS];size_t segment_count;
@@ -44,6 +45,10 @@ struct vr_remote_asr_normalized {
     const char *window_error; /* original static Unavailable text, only if confirmed */
     norm_timing_state timing_state;
     vr_asr_timing_span *vad_spans;size_t vad_span_count;
+    norm_checkpoint_state checkpoint_state;
+    char checkpoint_name[32],checkpoint_temp[80],checkpoint_body_sha256[65];
+    uint64_t checkpoint_dev,checkpoint_ino;int checkpoint_retained_fd;
+    bool checkpoint_renamed;
 };
 static void norm_free(vr_remote_asr_normalized *n){
     if(!n)return;
@@ -531,20 +536,22 @@ static norm_timing_state norm_timing_project(vr_remote_asr_normalized *n,
     free(times);n->vad_spans=evidence;n->vad_span_count=count;
     return TIMING_READY;
 }
+#include "remote_asr_checkpoint.inc"
 /* One-use stack receipt. Only the actual B198 confirmed branch can mint.
  * Its scope ends before returning to any caller, so no public raw Value
  * can be replayed or used to fabricate a normalized response. */
 typedef struct {
-    const vr_remote_asr_admission *admission;
+    vr_remote_asr_admission *admission;
     const vr_remote_asr_wire_owner *owner;
     const yyjson_doc *doc;uint64_t sequence;
     vr_wire_timing_lexical timing_lexical;
+    const atomic_bool *cancel;
     bool consumed;
 } norm_receipt;
 static vr_remote_asr_normalized *norm_consume(norm_receipt *r){
     if(!norm_authority()||!r||r->consumed)return NULL;
     r->consumed=true;
-    const vr_remote_asr_admission *a=r->admission;const vr_remote_asr_wire_owner *o=r->owner;
+    vr_remote_asr_admission *a=r->admission;const vr_remote_asr_wire_owner *o=r->owner;
     if(!a||!o||!r->doc||!thread_owner(a)||!a->terminal||a->poisoned||a->running||a->locked||
        a->sequence!=r->sequence||a->wire_claimed_sequence!=r->sequence||
        !r->sequence||o->admission!=a||o->lease_owner!=a->owner||o->kind!=a->owner->kind||
@@ -563,6 +570,8 @@ static vr_remote_asr_normalized *norm_consume(norm_receipt *r){
         n->window_state=norm_window_project(n,o,0); /* exact original caller */
     if(n->window_state==WINDOW_READY&&norm_timing_authority())
         n->timing_state=norm_timing_project(n,o,r->timing_lexical);
+    if(n->timing_state==TIMING_READY&&checkpoint_authority())
+        n->checkpoint_state=checkpoint_write(n,a,o,r->cancel);
     return n;
 }
 #endif

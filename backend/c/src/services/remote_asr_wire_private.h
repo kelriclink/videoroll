@@ -25,6 +25,17 @@ struct vr_remote_asr_wire_owner {
     /* Original runtime environment/config presence, not provider fields.
      * configured() is env-var presence, even an empty value. */
     bool timing_config_owned,local_inference_configured,cuda_asr_selected;
+    /* Original identity bytes and fingerprints are supplied by an independently
+     * qualified owner; no local substitute or legacy-match guess. Fresh miss only. */
+    const char *checkpoint_identity_json,*checkpoint_fingerprint,*checkpoint_legacy_fingerprint;
+    size_t checkpoint_identity_length,checkpoint_index;
+    const char *source_video_key,*source_video_sha256,*original_config_endpoint,*checkpoint_workspace_key;
+    double checkpoint_window_seconds,checkpoint_overlap_seconds;
+    int checkpoint_root_fd,checkpoint_workspace_fd;
+    uint64_t checkpoint_root_dev,checkpoint_root_ino,checkpoint_root_mount;
+    uint64_t checkpoint_workspace_dev,checkpoint_workspace_ino,checkpoint_workspace_mount;
+    bool checkpoint_identity_owned,checkpoint_workspace_owned,checkpoint_cache_miss_owned,checkpoint_writer_exclusive;
+    bool checkpoint_local_filesystem;
     bool vad_filter,condition_previous;
     vr_db_pool *usage_pool;pthread_mutex_t *usage_lane;
     int fd;uint64_t dev,ino,mount,size,nlink;

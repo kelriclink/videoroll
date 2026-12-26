@@ -137,11 +137,12 @@ static void close_no_lock(vr_remote_asr_admission *a){
     if(c)PQfinish(c); /* no lock admitted, or explicit unlock ACK */
 }
 /* Fixed single-statement extended protocol. A command is confirmed only
- * after one expected result AND PQgetResult NULL on an idle session. */
-static db_outcome query(vr_remote_asr_admission *a,const char *sql,int argc,const char *const *argv,
-    int64_t end,const atomic_bool *cancel,PGresult **out){
+ * after one expected result AND PQgetResult NULL in the exact phase.
+ * Admission's existing query wrapper remains IDLE -> IDLE. */
+static db_outcome query_phase(vr_remote_asr_admission *a,const char *sql,int argc,const char *const *argv,
+    int64_t end,const atomic_bool *cancel,PGresult **out,PGTransactionStatusType before,PGTransactionStatusType after){
     if(!out||*out||!a->session||!live(end,cancel)||PQstatus(a->session)!=CONNECTION_OK||!peer(a)||
-       PQtransactionStatus(a->session)!=PQTRANS_IDLE)return DB_UNKNOWN;
+       PQtransactionStatus(a->session)!=before)return DB_UNKNOWN;
     PGconn *c=a->session;if(PQsendQueryParams(c,sql,argc,NULL,argv,NULL,NULL,0)!=1)return DB_UNKNOWN;
     for(;;){
         if(!live(end,cancel))return DB_UNKNOWN;
@@ -158,7 +159,7 @@ static db_outcome query(vr_remote_asr_admission *a,const char *sql,int argc,cons
         }
         PGresult *r=PQgetResult(c);
         if(!r){
-            if(one&&PQstatus(c)==CONNECTION_OK&&PQtransactionStatus(c)==PQTRANS_IDLE&&peer(a)){
+            if(one&&PQstatus(c)==CONNECTION_OK&&PQtransactionStatus(c)==after&&peer(a)){
                 ExecStatusType st=PQresultStatus(one);
                 result=st==PGRES_TUPLES_OK||st==PGRES_COMMAND_OK?DB_OK:DB_REJECT;
                 if(result==DB_OK){*out=one;one=NULL;}
@@ -170,6 +171,10 @@ static db_outcome query(vr_remote_asr_admission *a,const char *sql,int argc,cons
         one=r;
     }
     if(one)PQclear(one);return result;
+}
+static db_outcome query(vr_remote_asr_admission *a,const char *sql,int argc,const char *const *argv,
+    int64_t end,const atomic_bool *cancel,PGresult **out){
+    return query_phase(a,sql,argc,argv,end,cancel,out,PQTRANS_IDLE,PQTRANS_IDLE);
 }
 static bool field(PGresult *r,int col,const char *expect){
     return r&&PQntuples(r)==1&&col>=0&&col<PQnfields(r)&&!PQgetisnull(r,0,col)&&
@@ -618,8 +623,12 @@ void vr_remote_asr_wire_run(vr_remote_asr_admission *a,vr_remote_asr_wire_owner 
              * recorded actual response. No public Value-to-result path. */
             if(norm_authority()){
                 norm_receipt receipt={.admission=a,.owner=o,.doc=r.model.envelope,.sequence=permit.sequence,
-                    .timing_lexical=r.timing_lexical};
+                    .timing_lexical=r.timing_lexical,.cancel=c};
                 out->normalized=norm_consume(&receipt);
+                if(out->normalized&&out->normalized->checkpoint_state==CHECKPOINT_UNCERTAIN){
+                    out->provider_value=r.model.envelope;out->ownership_uncertain=true;
+                    out->disposition=poison(a,e);return;
+                }
             }
             out->provider_value=r.model.envelope;out->disposition=disposition;return;
         }
