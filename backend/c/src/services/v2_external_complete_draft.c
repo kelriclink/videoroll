@@ -13,7 +13,7 @@ struct vr_v2_external_complete_owner {
     char job_id[37],system_id[32],marker[128];
     const char *ticket,*result;size_t ticket_len,result_len;
     bool private_db,sole_client,used,attempt_active,commit_acknowledged;
-    char task_id[37],flow_id[37],job_event[37],flow_event[37];
+    char task_id[37],flow_id[37],job_event[37],flow_event[37],attempted_stage[16];
     char *retained_ticket,*retained_result,*job_before,*flow_before,*task_before,*siblings_before;
 };
 static vr_v2_external_complete_owner *registered=NULL;
@@ -236,23 +236,34 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
     }
     if(strcmp(v,"awaiting")||!running||canceled){status=fail(e,409U,VR_ERROR_CONFLICT,"workflow not awaiting this external operation");goto done;}
     vr_db_result_free(r);r=NULL;
-    if(strcmp(stage,"cleanup"))goto held; /* Fresh other stages require exact existing settlement authority. */
+    /* Only the two terminal branches of Rust settle_locked. SQL NULL
+     * source_recovery means absent; JSON null is Some(Value::Null),
+     * enters Rust recovery parsing, and must NOT be treated as absence. */
+    bool manual_download=!strcmp(stage,"download");
+    if(!manual_download&&strcmp(stage,"cleanup"))goto held;
+    if(manual_download&&!predicate(tx,
+        "SELECT configuration->'source_recovery' IS NULL"
+        " AND COALESCE(configuration->'manual_download_only'='true'::jsonb,false)"
+        " FROM vr2_workflows WHERE id=$1::uuid",1,(const char *const[]){flow},e))goto held;
     if(!(incoming=typed_doc(result,result_len))||!auth(db,a,id,cancel)||!identity(tx,a,e))goto held;
     a->retained_result=canonical(incoming,&encoded_len);a->retained_ticket=copy(ticket,ticket_len);
     if(!a->retained_ticket||!a->retained_result||!encoded_len)goto held;
-    /* Rust settle_locked reads configuration before selecting next stage.
-     * Cleanup has no next stage, regardless of parallel flags. Preserve
-     * configuration Value and all other physical fields; no actual cleanup. */
+    /* Cleanup reads configuration before selecting the absent next stage;
+     * manual-only Download exits earlier without generic config decoding.
+     * Preserve all physical config fields in either case; no media/storage I/O. */
     if(!vr_db_transaction_query(tx,"SELECT CASE WHEN octet_length(w.request_json::text)<=1048576 THEN w.request_json::text END,"
         " CASE WHEN octet_length(" JOB_PRE "::text)<=4194304 THEN " JOB_PRE "::text END,"
         " CASE WHEN octet_length(" FLOW_PRE "::text)<=4194304 THEN " FLOW_PRE "::text END,"
         " CASE WHEN octet_length(to_jsonb(t)::text)<=4194304 THEN to_jsonb(t)::text END,"
         " gen_random_uuid()::text,gen_random_uuid()::text FROM operation_inbox j JOIN pipeline_runs w ON w.id=j.workflow_id"
         " JOIN tasks t ON t.id=j.task_id WHERE j.id=$1::uuid AND w.id=$2::uuid AND t.id=$3::uuid"
-        " AND j.runtime_engine='rust-v2' AND w.engine='rust-v2' AND w.task_id=t.id AND j.stage='cleanup'",
-        3,(const char *const[]){id,flow,task},&r,e)||!rows(r,1,6))goto held;
-    v=vr_db_result_value(r,0,0,&n);config=typed_doc(v,n);
-    if(!config||!uuid(vr_db_result_value(r,0,4,NULL),job_event)||!uuid(vr_db_result_value(r,0,5,NULL),flow_event))goto held;
+        " AND j.runtime_engine='rust-v2' AND w.engine='rust-v2' AND w.task_id=t.id AND j.stage=$4::text",
+        4,(const char *const[]){id,flow,task,stage},&r,e)||!rows(r,1,6))goto held;
+    if(!manual_download){
+        v=vr_db_result_value(r,0,0,&n);config=typed_doc(v,n);
+        if(!config)goto held;
+    }
+    if(!uuid(vr_db_result_value(r,0,4,NULL),job_event)||!uuid(vr_db_result_value(r,0,5,NULL),flow_event))goto held;
     a->job_before=snapshot(r,1);a->flow_before=snapshot(r,2);a->task_before=snapshot(r,3);
     if(!a->job_before||!a->flow_before||!a->task_before)goto held;
     vr_db_result_free(r);r=NULL;
@@ -263,12 +274,13 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
     vr_db_result_free(r);r=NULL;
     if(!identity(tx,a,e)||!auth(db,a,id,cancel))goto held;
     memcpy(a->task_id,task,37U);memcpy(a->flow_id,flow,37U);memcpy(a->job_event,job_event,37U);memcpy(a->flow_event,flow_event,37U);
+    memcpy(a->attempted_stage,stage,strlen(stage)+1U);
     a->attempt_active=true;*outcome=VR_V2_EXT_COMPLETE_WRITE_ROLLBACK_UNCONFIRMED;
     if(!command(tx,"UPDATE vr2_jobs SET state='succeeded',result=$2::jsonb,last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now() WHERE id=$1::uuid",
         2,(const char *const[]){id,a->retained_result},true,e)||!identity(tx,a,e)||!auth(db,a,id,cancel)||
         !command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
-        " VALUES($3::uuid,$2::uuid,$1::uuid,'job.succeeded',jsonb_build_object('stage','cleanup','result',$4::jsonb))",
-        4,(const char *const[]){id,flow,job_event,a->retained_result},true,e)||!identity(tx,a,e)||!auth(db,a,id,cancel)||
+        " VALUES($3::uuid,$2::uuid,$1::uuid,'job.succeeded',jsonb_build_object('stage',$5::text,'result',$4::jsonb))",
+        5,(const char *const[]){id,flow,job_event,a->retained_result,stage},true,e)||!identity(tx,a,e)||!auth(db,a,id,cancel)||
         !command(tx,"UPDATE vr2_workflows SET state='succeeded',updated_at=now() WHERE id=$1::uuid",1,(const char *const[]){flow},true,e)||
         !identity(tx,a,e)||!auth(db,a,id,cancel)||
         !command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES($3::uuid,$2::uuid,$1::uuid,'workflow.succeeded','{}'::jsonb)",
@@ -280,10 +292,10 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
         " AND w.state='succeeded' AND w.updated_at=now() AND " FLOW_PRE "=$5::jsonb)"
         " AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=$3::uuid AND to_jsonb(t)=$6::jsonb)"
         " AND EXISTS(SELECT 1 FROM workflow_events WHERE id=$7::uuid AND workflow_id=$2::uuid AND job_id=$1::uuid AND kind='job.succeeded'"
-        " AND details=jsonb_build_object('stage','cleanup','result',$9::jsonb))"
+        " AND details=jsonb_build_object('stage',$11::text,'result',$9::jsonb))"
         " AND EXISTS(SELECT 1 FROM workflow_events WHERE id=$8::uuid AND workflow_id=$2::uuid AND job_id=$1::uuid AND kind='workflow.succeeded' AND details='{}'::jsonb)"
         " AND (" SIBLINGS ")::jsonb=$10::jsonb",
-        10,(const char *const[]){id,flow,task,a->job_before,a->flow_before,a->task_before,job_event,flow_event,a->retained_result,a->siblings_before},e))goto held;
+        11,(const char *const[]){id,flow,task,a->job_before,a->flow_before,a->task_before,job_event,flow_event,a->retained_result,a->siblings_before,stage},e))goto held;
     /* JSONB semantic comparison above is only structural ledger proof.
      * Prove both stored result and event result retain exact typed Value. */
     if(!vr_db_transaction_query(tx,"SELECT j.result::text,e.details->'result' FROM vr2_jobs j JOIN workflow_events e"

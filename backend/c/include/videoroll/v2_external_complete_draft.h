@@ -12,7 +12,7 @@ typedef enum {
 } vr_v2_external_complete_outcome;
 
 /* Decoded native /jobs/{id}/complete receipt. Unminted one-use owner.
- * All-stage exact replay; fresh Cleanup settlement only. No storage or
+ * All-stage exact replay; fresh Cleanup or manual-only Download settlement. No storage or
  * provider work. Result Value is raw JSON with explicit length. Outputs
  * must be empty; commit uncertainty distinct from acknowledged retention. */
 unsigned int vr_v2_external_complete_draft(vr_db_pool *,vr_v2_external_complete_owner *,
