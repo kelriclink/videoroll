@@ -151,6 +151,13 @@ static const char list_sql[]=
     " FROM assets WHERE task_id=$1::uuid)"
     " SELECT CASE WHEN count(*)<=20000 AND COALESCE(bool_and(value IS NOT NULL AND octet_length(value::text)<=16384),true)"
     " AND COALESCE(sum(octet_length(value::text)),0)+count(*)*2<=4194304 THEN COALESCE(jsonb_agg(value ORDER BY created_at DESC),'[]'::jsonb)::text END FROM projected";
+/* Exact native detail projection shared with raw upload postcommit. */
+const char *vr_asset_info_detail_projection_sql(void);
+const char *vr_asset_info_detail_projection_sql(void){
+    return "SELECT CASE WHEN " ASSET_VALID " THEN jsonb_build_object('id',id,'task_id',task_id,'kind',kind::text,"
+        "'storage_key',storage_key,'sha256',sha256,'size_bytes',size_bytes,'duration_ms',duration_ms,'created_at'," TS("created_at") ")::text END"
+        " FROM public.assets WHERE id=$1::uuid";
+}
 static bool copy_row(vr_db_result *r,char **out,size_t cap){
     size_t n=0;const char *v=vr_db_result_rows(r)==1?vr_db_result_value(r,0,0,&n):NULL;
     if(!out||*out||!v||n>cap||memchr(v,0,n))return false;

@@ -741,6 +741,10 @@ bool vr_storage_install_new(const char *storage_root,const char *storage_key,
 }
 
 
+#if defined(VR_WITH_V2_RAW_ASSET_UPLOAD_DRAFT) && VR_WITH_V2_RAW_ASSET_UPLOAD_DRAFT == 1
+#include "native_raw_upload_storage.inc"
+#endif
+
 bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
                              const char *contents, size_t contents_length,
                              vr_error *error) {
