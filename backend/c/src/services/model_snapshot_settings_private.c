@@ -135,3 +135,69 @@ bool vr_snapshot_settings_generation(vr_snapshot_settings_owner *o,int64_t deadl
 held:
     if(r)PQclear(r);discard(o);*uncertain=true;out[0]=0;return false;
 }
+
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+#include "videoroll/management.h"
+/* Bounded positively selected subset: the real translate view trims an
+ * explicitly nonblank string. All default/nonstring roots and overlarge
+ * stored values held; never read unrelated raw provider credentials. */
+static const char embedding_sql[]=
+    "SELECT CASE WHEN pg_catalog.jsonb_typeof(value_json)='object' AND "
+    "pg_catalog.jsonb_typeof(value_json->'rag_embedding_model_dir')='string' AND "
+    "pg_catalog.octet_length(value_json::pg_catalog.text)<=4194304 AND "
+    "pg_catalog.octet_length(value_json->>'rag_embedding_model_dir')<=4096 AND "
+    "NOT pg_catalog.jsonb_path_exists(value_json,'lax $.**.\"$serde_json::private::RawValue\"') AND "
+    "NOT pg_catalog.jsonb_path_exists(value_json,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') AND "
+    "NOT pg_catalog.jsonb_path_exists(value_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') AND "
+    "version IS NOT NULL AND updated_at IS NOT NULL AND pg_catalog.isfinite(updated_at) AND "
+    "pg_catalog.current_setting('server_encoding')='UTF8' AND pg_catalog.current_setting('client_encoding')='UTF8' "
+    "THEN value_json->>'rag_embedding_model_dir' END, "
+    "CASE WHEN pg_catalog.octet_length(value_json::pg_catalog.text)<=4194304 "
+    "THEN pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.jsonb_build_array(version,updated_at AT TIME ZONE 'UTC',value_json)::pg_catalog.text,'UTF8')),'hex') END "
+    "FROM public.app_settings WHERE key COLLATE pg_catalog.\"C\"='subtitle.translate'";
+static bool embedding_fixture_root(const char *path){
+    static const char prefix[]="/tmp/vr-embedding-delete-fixture-";
+    if(!path||strncmp(path,prefix,sizeof(prefix)-1U))return false;
+    const char *name=path+sizeof(prefix)-1U;
+    size_t n=strcspn(name,"/");
+    if(n!=6U||strcmp(name+n,"/models"))return false;
+    for(size_t i=0;i<n;++i)if(!((name[i]>='A'&&name[i]<='Z')||(name[i]>='a'&&name[i]<='z')||
+        (name[i]>='0'&&name[i]<='9')))return false;
+    return true;
+}
+bool vr_snapshot_settings_embedding_root(vr_snapshot_settings_owner *o,int64_t deadline,
+    const atomic_bool *cancel,char **root,char digest[65],bool *uncertain){
+    if(!root||*root||!digest||!uncertain)return false;
+    *uncertain=false;digest[0]=0;
+    if(!o||!o->connection||!live(deadline,cancel))return false;
+    PGconn *c=o->connection;int fd=PQsocket(c),flags=fd<0?-1:fcntl(fd,F_GETFL);
+    int64_t now=now_ms();if(now<0)return false;
+    if(deadline>now+5000)deadline=now+5000;
+    PGresult *r=NULL;char *selected=NULL;bool have=false;
+    if(flags<0||!(flags&O_NONBLOCK)||PQstatus(c)!=CONNECTION_OK||PQtransactionStatus(c)!=PQTRANS_IDLE||
+       PQisBusy(c)||(r=PQgetResult(c)))goto held;
+    if(!command(o,"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY","BEGIN",deadline,cancel)||
+       !command(o,"SET LOCAL statement_timeout='3000ms'","SET",deadline,cancel)||
+       !command(o,"SET LOCAL search_path=pg_catalog,pg_temp","SET",deadline,cancel)||
+       PQtransactionStatus(c)!=PQTRANS_INTRANS||
+       !query(o,embedding_sql,PGRES_TUPLES_OK,NULL,deadline,cancel,&r)||
+       PQtransactionStatus(c)!=PQTRANS_INTRANS||PQntuples(r)>1||PQnfields(r)!=2)goto held;
+    if(PQntuples(r)==1&&!PQgetisnull(r,0,0)&&!PQgetisnull(r,0,1)){
+        int n=PQgetlength(r,0,0);
+        const char *value=PQgetvalue(r,0,0),*hash=PQgetvalue(r,0,1);
+        size_t at=0,trim=0;
+        if(n>0&&n<=4096&&value&&!memchr(value,0,(size_t)n)&&hash&&PQgetlength(r,0,1)==64&&
+           vr_management_trim_unicode_space(value,(size_t)n,&at,&trim)&&trim){
+            for(size_t i=0;i<64U;++i)if(!((hash[i]>='0'&&hash[i]<='9')||(hash[i]>='a'&&hash[i]<='f')))goto held;
+            selected=strndup(value+at,trim);
+            if(selected&&embedding_fixture_root(selected)){memcpy(digest,hash,64U);digest[64]=0;have=true;}
+        }
+    }
+    PQclear(r);r=NULL;
+    if(!command(o,"COMMIT","COMMIT",deadline,cancel)||PQtransactionStatus(c)!=PQTRANS_IDLE)goto held;
+    if(have&&live(deadline,cancel)){*root=selected;return true;}
+    free(selected);digest[0]=0;return false;
+held:
+    if(r)PQclear(r);free(selected);discard(o);*uncertain=true;digest[0]=0;return false;
+}
+#endif

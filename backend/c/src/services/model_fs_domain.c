@@ -483,21 +483,34 @@ vr_model_fs_result vr_model_fs_domain_whisper_root(vr_model_fs_domain *d,const c
     if(!gate||(strcmp(gate,"1")&&strcmp(gate,"true")))return VR_MODEL_FS_HELD;
     *root=d->configured;return VR_MODEL_FS_OK;
 }
-vr_model_fs_result vr_model_fs_domain_whisper_writer_acquire(vr_model_fs_domain *d,
+vr_model_fs_result vr_model_fs_domain_embedding_root(vr_model_fs_domain *d,const char *expected,const char **root){
+    if(!root||*root||!d||d->kind!=VR_MODEL_DOMAIN_EMBEDDING||!expected)return VR_MODEL_FS_HELD;
+    vr_model_fs_result g=vr_model_fs_domain_verify(d);if(g!=VR_MODEL_FS_OK)return g;
+    if(strnlen(expected,VR_MODEL_DOMAIN_ROOT_MAX+1U)>VR_MODEL_DOMAIN_ROOT_MAX||strcmp(expected,d->configured)){
+        vr_model_fs_domain_retain_uncertain(d);return VR_MODEL_FS_UNCERTAIN;
+    }
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    if(!gate||(strcmp(gate,"1")&&strcmp(gate,"true")))return VR_MODEL_FS_HELD;
+    *root=d->configured;return VR_MODEL_FS_OK;
+}
+static vr_model_fs_result selected_root(vr_model_fs_domain *d,const char *embedding,const char **root){
+    return embedding?vr_model_fs_domain_embedding_root(d,embedding,root):vr_model_fs_domain_whisper_root(d,root);
+}
+static vr_model_fs_result writer_acquire(vr_model_fs_domain *d,const char *embedding_root,
     const char *name,int64_t deadline,const atomic_bool *cancel,vr_model_fs_owner **out,const char **root){
     if(!out||*out||!root||*root||!cancel||!live(deadline,cancel))return VR_MODEL_FS_HELD;
     const char *path=NULL;
-    vr_model_fs_result g=vr_model_fs_domain_whisper_root(d,&path);if(g!=VR_MODEL_FS_OK)return g;
+    vr_model_fs_result g=selected_root(d,embedding_root,&path);if(g!=VR_MODEL_FS_OK)return g;
     g=vr_model_fs_acquire(&d->proof,name,true,deadline,cancel,out);
     if(g==VR_MODEL_FS_OK&&*out){
         const char *after=NULL;
         /* Recheck orphan prefixes under the actual held EX owner;
          * never take a second lock, nor adopt a prior journal. */
-        if(vr_model_fs_domain_whisper_root(d,&after)!=VR_MODEL_FS_OK||!after||strcmp(path,after)||
+        if(selected_root(d,embedding_root,&after)!=VR_MODEL_FS_OK||!after||strcmp(path,after)||
            vr_model_fs_root_path_matches(*out,path,false)!=VR_MODEL_FS_OK||
            !clean_scan(d,*out,deadline,cancel))g=VR_MODEL_FS_UNCERTAIN;
         after=NULL;
-        if(g==VR_MODEL_FS_OK&&(vr_model_fs_domain_whisper_root(d,&after)!=VR_MODEL_FS_OK||!after||
+        if(g==VR_MODEL_FS_OK&&(selected_root(d,embedding_root,&after)!=VR_MODEL_FS_OK||!after||
            strcmp(path,after)||!live(deadline,cancel)))g=VR_MODEL_FS_UNCERTAIN;
     }else if(g==VR_MODEL_FS_OK||*out)g=VR_MODEL_FS_UNCERTAIN;
     if(g==VR_MODEL_FS_UNCERTAIN){
@@ -507,6 +520,15 @@ vr_model_fs_result vr_model_fs_domain_whisper_writer_acquire(vr_model_fs_domain 
     }
     if(g==VR_MODEL_FS_OK)*root=path;
     return g;
+}
+vr_model_fs_result vr_model_fs_domain_whisper_writer_acquire(vr_model_fs_domain *d,
+    const char *name,int64_t deadline,const atomic_bool *cancel,vr_model_fs_owner **out,const char **root){
+    return writer_acquire(d,NULL,name,deadline,cancel,out,root);
+}
+vr_model_fs_result vr_model_fs_domain_embedding_writer_acquire(vr_model_fs_domain *d,const char *expected,
+    const char *name,int64_t deadline,const atomic_bool *cancel,vr_model_fs_owner **out,const char **root){
+    if(!expected)return VR_MODEL_FS_HELD;
+    return writer_acquire(d,expected,name,deadline,cancel,out,root);
 }
 vr_model_fs_result vr_model_fs_domain_close(vr_model_fs_domain **owned){
     if(!owned||!*owned)return VR_MODEL_FS_HELD;
@@ -530,6 +552,11 @@ vr_model_fs_result vr_model_fs_domain_whisper_root(vr_model_fs_domain *d,const c
 vr_model_fs_result vr_model_fs_domain_whisper_writer_acquire(vr_model_fs_domain *d,const char *n,
     int64_t t,const atomic_bool *c,vr_model_fs_owner **o,const char **r){
     (void)d;(void)n;(void)t;(void)c;(void)o;(void)r;return VR_MODEL_FS_HELD;
+}
+vr_model_fs_result vr_model_fs_domain_embedding_root(vr_model_fs_domain *d,const char *e,const char **r){(void)d;(void)e;(void)r;return VR_MODEL_FS_HELD;}
+vr_model_fs_result vr_model_fs_domain_embedding_writer_acquire(vr_model_fs_domain *d,const char *e,const char *n,
+    int64_t t,const atomic_bool *c,vr_model_fs_owner **o,const char **r){
+    (void)d;(void)e;(void)n;(void)t;(void)c;(void)o;(void)r;return VR_MODEL_FS_HELD;
 }
 void vr_model_fs_domain_retain_uncertain(vr_model_fs_domain *d){(void)d;}
 #endif

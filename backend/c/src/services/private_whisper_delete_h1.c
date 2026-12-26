@@ -3,6 +3,12 @@
  * owner, without any model recommendation, SAU, DB or normal LWS caller. */
 #define _GNU_SOURCE
 #include "private_whisper_delete_h1.h"
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+#include "model_snapshot_settings_private.h"
+unsigned int vr_subtitle_embedding_delete_domain(vr_model_fs_domain *,const char *root,bool authenticated,
+    bool canonical_raw,const char *name,size_t length,int64_t deadline,
+    const atomic_bool *,vr_model_delete_retained **,const char **);
+#endif
 #include "videoroll/crypto.h"
 #include <llhttp.h>
 #include <netinet/in.h>
@@ -380,6 +386,22 @@ static char *startup_copy(const char *s,size_t minimum,size_t maximum){
     return copy;
 }
 static void clear_copy(char *s){if(s){vr_crypto_clear(s,strlen(s));free(s);}}
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+/* Private Unix PG fixture only. This is not arbitrary caller-configured
+ * DB connectivity: exact fixture directory, fixed database/port, no
+ * credentials, service names, TCP hosts or URI escaping. A real supervisor
+ * subsequently pins the same fixture's model root. */
+static bool embedding_db_root(const char *url,char expected[VR_MODEL_DOMAIN_ROOT_MAX+1U]){
+    static const char prefix[]="postgresql:///vr_embedding_delete_fixture?host=/tmp/vr-embedding-delete-fixture-";
+    if(!url||strncmp(url,prefix,sizeof(prefix)-1U))return false;
+    const char *name=url+sizeof(prefix)-1U;
+    if(strlen(name)!=sizeof("XXXXXX/pg&port=5432")-1U||strcmp(name+6U,"/pg&port=5432"))return false;
+    for(size_t i=0;i<6U;++i)if(!((name[i]>='A'&&name[i]<='Z')||(name[i]>='a'&&name[i]<='z')||
+        (name[i]>='0'&&name[i]<='9')))return false;
+    int n=snprintf(expected,VR_MODEL_DOMAIN_ROOT_MAX+1U,"/tmp/vr-embedding-delete-fixture-%.6s/models",name);
+    return n>0&&(size_t)n<=VR_MODEL_DOMAIN_ROOT_MAX;
+}
+#endif
 typedef struct {
     int listener;
     vr_model_fs_domain *domain;
@@ -387,6 +409,10 @@ typedef struct {
     const atomic_bool *stop;
     char *token,*root;
     bool retire,retain_domain;
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+    vr_snapshot_settings_owner *settings;
+    char generation[65];
+#endif
 } whisper_delete_owner;
 static bool ascii_alnum(unsigned char c){
     return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9');
@@ -394,7 +420,11 @@ static bool ascii_alnum(unsigned char c){
 /* Rust browser native static /models/download, /models/upload are POST
  * only and take precedence over dynamic DELETE. Never delete those names. */
 static int whisper_path(const frame *f,char name[65]){
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+    static const char prefix[]="/api/v1/subtitle/embedding/models/";
+#else
     static const char prefix[]="/api/v1/subtitle/models/";
+#endif
     if(!exact(f,f->method,"DELETE")||f->target.n<=sizeof(prefix)-1U||
        memcmp(f->raw+f->target.off,prefix,sizeof(prefix)-1U))return 404;
     const char *leaf=f->raw+f->target.off+sizeof(prefix)-1U;
@@ -407,7 +437,13 @@ static int whisper_path(const frame *f,char name[65]){
     /* The browser decode_path rejects dot segments before the native
      * remove_model validator. Nonliteral encodings remain held above. */
     if((n==1U&&leaf[0]=='.')||(n==2U&&!memcmp(leaf,"..",2U)))return 404;
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+    if((n==8U&&!memcmp(leaf,"download",8U))||(n==4U&&!memcmp(leaf,"list",4U)))return 405;
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    if(!gate||(strcmp(gate,"1")&&strcmp(gate,"true")))return 409;
+#else
     if((n==8U&&!memcmp(leaf,"download",8U))||(n==6U&&!memcmp(leaf,"upload",6U)))return 405;
+#endif
     if(n>64U||!ascii_alnum((unsigned char)leaf[0]))return 400;
     for(size_t i=0;i<n;++i){
         unsigned char c=(unsigned char)leaf[i];
@@ -437,8 +473,26 @@ static int whisper_delete_operation(whisper_delete_owner *owner,frame *f,int fd,
         const char *wire=NULL;
         /* Auth/canonical booleans are local consequences of the actual
          * accepted frame above, not input arguments or FS ownership. */
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+        unsigned int rc=501U;
+        char *selected=NULL,generation[65]={0};bool uncertain=false;
+        /* Rust selects translate configuration once for this operation.
+         * Compare the actual transaction to the startup generation and
+         * exact supervisor root before entering the journal. The isolated
+         * supervisor exclusively owns all model users for the operation. */
+        if(vr_snapshot_settings_embedding_root(owner->settings,deadline,&w.canceled,&selected,generation,&uncertain)&&
+           selected&&!strcmp(selected,owner->root)&&!strcmp(generation,owner->generation)&&
+           live(owner->stop,deadline)&&!atomic_load(&w.canceled)){
+            rc=vr_subtitle_embedding_delete_domain(owner->domain,selected,f->auth,true,name,
+                strlen(name),deadline,&w.canceled,&owner->retained,&wire);
+        }
+        clear_copy(selected);vr_crypto_clear(generation,sizeof(generation));
+        if(uncertain)owner->retire=true;
+        if(!wire)wire="{\"detail\":\"embedding settings generation not qualified\"}";
+#else
         unsigned int rc=vr_subtitle_model_delete_domain(owner->domain,f->auth,true,name,
             strlen(name),deadline,&w.canceled,&owner->retained,&wire);
+#endif
         if(owner->retained||vr_model_fs_domain_verify(owner->domain)!=VR_MODEL_FS_OK)
             owner->retain_domain=true;
         else if(rc==200U&&wire&&!strcmp(wire,"{\"deleted\":true}")){
@@ -476,7 +530,12 @@ static int serve_whisper_delete(whisper_delete_owner *owner,int fd,vr_error *err
     status=read_head(f,fd,owner->stop,now+6000);
     bool invalid_name=false;
     if(!status)status=prepare_delete_frame(f,owner->token,name,&invalid_name);
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+    if(invalid_name)json="{\"detail\":\"invalid input: invalid model name (allowed: [A-Za-z0-9._-], max 64 chars)\"}";
+    if(status==409)json="{\"detail\":\"conflict: V1 embedding model deletion disabled\"}";
+#else
     if(invalid_name)json="{\"detail\":\"invalid input: invalid model name\"}";
+#endif
     if(status==404)json="{\"detail\":\"subtitle browser operation not found\"}";
     /* No body extractor in original Rust. The qualified frame must have
      * actually completed before entering the operator. */
@@ -511,15 +570,30 @@ int vr_private_whisper_delete_h1_run(int listener,int *supervisor_socket,const v
     struct sockaddr_storage addr={0};
     vr_error_clear(error);
     if(!config||!stop||atomic_load(stop)||!listener_address(listener,&addr,error))goto done;
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+    bool settings_uncertain=false;
+    char expected[VR_MODEL_DOMAIN_ROOT_MAX+1U]={0};
+    int64_t startup_now=clock_ms();
+    if(startup_now<0||!embedding_db_root(config->database_url,expected)||
+       !(owner.settings=vr_snapshot_settings_open(config->database_url,error))||
+       !vr_snapshot_settings_embedding_root(owner.settings,startup_now+15000,stop,&owner.root,owner.generation,&settings_uncertain)||
+       !owner.root||strcmp(owner.root,expected))goto done;
+#else
     const char *root=getenv("SUBTITLE_WHISPER_MODEL_DIR");
     owner.root=startup_copy(root?root:"/models/whisper",1U,VR_MODEL_DOMAIN_ROOT_MAX);
+#endif
     owner.token=startup_copy(config->internal_token,32U,TC);
     if(!owner.token||!owner.root){
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"owned Whisper startup config not qualified");goto done;
     }
     int64_t now=clock_ms();
     if(now<0||atomic_load(stop))goto done;
-    vr_model_fs_result entered=vr_model_fs_domain_receive(supervisor_socket,VR_MODEL_DOMAIN_WHISPER,
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+    const vr_model_domain_kind kind=VR_MODEL_DOMAIN_EMBEDDING;
+#else
+    const vr_model_domain_kind kind=VR_MODEL_DOMAIN_WHISPER;
+#endif
+    vr_model_fs_result entered=vr_model_fs_domain_receive(supervisor_socket,kind,
         owner.root,now+15000,stop,&owner.domain);
     if(entered!=VR_MODEL_FS_OK||!owner.domain){
         if(owner.domain)owner.retain_domain=true;
@@ -551,6 +625,9 @@ done:
         vr_error_set(error,VR_ERROR_UNAVAILABLE,"owned Whisper domain retained for uncertain operation");
         result=-1;
     }
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+    vr_snapshot_settings_close(owner.settings);
+#endif
     clear_copy(owner.token);clear_copy(owner.root);
     vr_crypto_clear(&owner,sizeof(owner));
     return result;

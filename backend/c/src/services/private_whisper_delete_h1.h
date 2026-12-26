@@ -4,6 +4,10 @@
 #include "videoroll/model_fs_domain.h"
 #include "videoroll/subtitle_model_delete_draft.h"
 #include <stdatomic.h>
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+#define vr_private_whisper_delete_h1_run vr_private_embedding_delete_h1_run
+#define vr_private_whisper_delete_frame_fixture vr_private_embedding_delete_frame_fixture
+#endif
 /* Noninstalled, dedicated loopback listener. Actual root-parent seqpacket
  * proof is required before accepting a request. This consumes the listener
  * on valid empty retention destinations and takes the supervisor socket only

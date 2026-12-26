@@ -15,5 +15,11 @@ vr_model_fs_result vr_model_fs_domain_whisper_root(vr_model_fs_domain *,const ch
 vr_model_fs_result vr_model_fs_domain_whisper_writer_acquire(vr_model_fs_domain *,
     const char *model_name,int64_t deadline,const atomic_bool *,
     vr_model_fs_owner **out,const char **root);
+/* Embedding operation has a separately acquired settings snapshot; expected
+ * is the actual approved selected root, never a request-supplied path.
+ * Internal only, explicit embedding domain kind and write gate. */
+vr_model_fs_result vr_model_fs_domain_embedding_root(vr_model_fs_domain *,const char *expected,const char **root);
+vr_model_fs_result vr_model_fs_domain_embedding_writer_acquire(vr_model_fs_domain *,const char *expected,
+    const char *model_name,int64_t deadline,const atomic_bool *,vr_model_fs_owner **out,const char **root);
 void vr_model_fs_domain_retain_uncertain(vr_model_fs_domain *);
 #endif

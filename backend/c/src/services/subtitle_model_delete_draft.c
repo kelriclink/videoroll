@@ -37,7 +37,7 @@ struct vr_model_delete_retained {
     char selected[65],qname[48];
     struct stat original,q_st;
     unsigned char before[32],after[32];
-    bool moved,removing,q_created;
+    bool moved,removing,q_created,embedding;
 };
 #define WALK_MAX 100000U
 #define DEPTH_MAX 32U
@@ -115,13 +115,13 @@ typedef struct {
     const atomic_bool *cancel;int64_t deadline;size_t entries,queued;
     EVP_MD_CTX *hash;
 } walk;
-static bool current_root(vr_model_fs_domain *d,const char *expected){
+static bool current_root(vr_model_fs_domain *d,const char *expected,bool embedding){
     const char *root=NULL;
-    return expected&&vr_model_fs_domain_whisper_root(d,&root)==VR_MODEL_FS_OK&&root&&!strcmp(root,expected);
+    return expected&&(embedding?vr_model_fs_domain_embedding_root(d,expected,&root):vr_model_fs_domain_whisper_root(d,&root))==VR_MODEL_FS_OK&&root&&!strcmp(root,expected);
 }
 static bool alive(const walk *w){
     int64_t n=now_ms();
-    return n>=0&&n<w->deadline&&!canceled(w->cancel)&&current_root(w->domain,w->approved_root)&&
+    return n>=0&&n<w->deadline&&!canceled(w->cancel)&&current_root(w->domain,w->approved_root,w->retained->embedding)&&
        vr_model_fs_verify_root_fd(w->owner,w->root)==VR_MODEL_FS_OK;
 }
 static int cmp(const void *a,const void *b){return strcmp(*(char *const*)a,*(char *const*)b);}
@@ -220,15 +220,15 @@ static bool sync_dir(vr_model_delete_retained *t,int parent,const char *leaf,int
     return close_once(t,&fd)&&ok;
 }
 static bool path_ok(vr_model_delete_retained *t,bool cleanup){
-    return current_root(t->domain,t->approved_root)&&
+    return current_root(t->domain,t->approved_root,t->embedding)&&
        vr_model_fs_root_path_matches(t->owner,t->approved_root,cleanup)==VR_MODEL_FS_OK;
 }
 static bool release_known(vr_model_delete_retained *t){
     if(!t->owner||!path_ok(t,true))return false;
     if(!close_once(t,&t->fd)||!close_once(t,&t->q)||!close_once(t,&t->root))return false;
-    return current_root(t->domain,t->approved_root)&&vr_model_fs_release(&t->owner)==VR_MODEL_FS_OK;
+    return current_root(t->domain,t->approved_root,t->embedding)&&vr_model_fs_release(&t->owner)==VR_MODEL_FS_OK;
 }
-unsigned int vr_subtitle_model_delete_domain(vr_model_fs_domain *domain,bool authenticated,bool canonical_raw_target,
+static unsigned int delete_domain(vr_model_fs_domain *domain,const char *embedding_root,bool authenticated,bool canonical_raw_target,
     const char *name,size_t length,int64_t deadline,const atomic_bool *cancel,
     vr_model_delete_retained **retained,const char **response){
     if(!response||!retained)return 500U;
@@ -238,26 +238,29 @@ unsigned int vr_subtitle_model_delete_domain(vr_model_fs_domain *domain,bool aut
     if(!authenticated){*response="{\"detail\":\"Unauthorized\"}";return 401U;}
     if(!canonical_raw_target){*response="{\"detail\":\"Not Found\"}";return 404U;}
     char selected[65];
+    bool embedding=embedding_root!=NULL;
+    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+    bool enabled=gate&&(!strcmp(gate,"1")||!strcmp(gate,"true"));
+    /* Rust embedding delete validates the writes gate before the name. */
+    if(embedding&&!enabled){*response="{\"detail\":\"conflict: V1 embedding model deletion disabled\"}";return 409U;}
     /* Rust Whisper remove_model validates name before actual writes gate. */
     if(!name_valid(name,length,selected)){
-        *response="{\"detail\":\"invalid input: invalid model name\"}";return 400U;
+        *response=embedding?"{\"detail\":\"invalid input: invalid model name (allowed: [A-Za-z0-9._-], max 64 chars)\"}":"{\"detail\":\"invalid input: invalid model name\"}";return 400U;
     }
-    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
-    if(!gate||(strcmp(gate,"1")&&strcmp(gate,"true"))){
+    if(!enabled){
         *response="{\"detail\":\"conflict: V1 model deletion disabled\"}";return 409U;
     }
     if(!cancel||canceled(cancel))return 503U;
     const char *root=NULL;
-    if(vr_model_fs_domain_whisper_root(domain,&root)!=VR_MODEL_FS_OK)return 501U;
+    if((embedding?vr_model_fs_domain_embedding_root(domain,embedding_root,&root):vr_model_fs_domain_whisper_root(domain,&root))!=VR_MODEL_FS_OK)return 501U;
     int64_t now=now_ms();if(now<0||now>=deadline)return 503U;
     vr_model_delete_retained *t=calloc(1,sizeof(*t));if(!t)return 500U;
-    t->domain=domain;t->root=t->fd=t->q=t->uncertain_fd=-1;memcpy(t->selected,selected,strlen(selected)+1U);
+    t->domain=domain;t->embedding=embedding;t->root=t->fd=t->q=t->uncertain_fd=-1;memcpy(t->selected,selected,strlen(selected)+1U);
     t->approved_root=strdup(root);if(!t->approved_root){free(t);return 500U;}
     bool retain=false,restore_allowed=false;
     unsigned status=501U;
     const char *acquired_root=NULL;
-    vr_model_fs_result entered=vr_model_fs_domain_whisper_writer_acquire(domain,selected,deadline,cancel,
-        &t->owner,&acquired_root);
+    vr_model_fs_result entered=embedding?vr_model_fs_domain_embedding_writer_acquire(domain,embedding_root,selected,deadline,cancel,&t->owner,&acquired_root):vr_model_fs_domain_whisper_writer_acquire(domain,selected,deadline,cancel,&t->owner,&acquired_root);
     if(entered!=VR_MODEL_FS_OK||!t->owner||!acquired_root||strcmp(acquired_root,t->approved_root)){
         if(entered==VR_MODEL_FS_BUSY){*response="{\"detail\":\"conflict: model is in use or ownership is busy\"}";status=409U;}
         retain=t->owner!=NULL||entered==VR_MODEL_FS_UNCERTAIN||entered==VR_MODEL_FS_OK;
@@ -270,12 +273,12 @@ unsigned int vr_subtitle_model_delete_domain(vr_model_fs_domain *domain,bool aut
     struct stat named;
     if(fstatat(t->root,selected,&named,AT_SYMLINK_NOFOLLOW)!=0){
         if(errno==ENOENT&&alive(&w)){
-            *response="{\"detail\":\"resource not found: model not found\"}";status=404U;
+            *response=embedding?"{\"deleted\":true}":"{\"detail\":\"resource not found: model not found\"}";status=embedding?200U:404U;
         }else{*response="{\"detail\":\"internal server error\"}";status=500U;retain=!alive(&w);}
         goto done;
     }
     if(!S_ISDIR(named.st_mode)){
-        *response="{\"detail\":\"invalid input: model must be a real directory\"}";status=400U;goto done;
+        *response=embedding?"{\"detail\":\"invalid input: embedding model must be a real directory\"}":"{\"detail\":\"invalid input: model must be a real directory\"}";status=400U;goto done;
     }
     t->fd=open_child(t,t->root,selected,&t->original);
     if(t->fd<0||!stamp(&t->original,&named,false)||!digest(&w,t->fd,&t->original,t->before)||!alive(&w)||
@@ -344,7 +347,7 @@ done:
      * release of EX followed by current receipt scope. If delivery loses
      * authority after a confirmed effect, do not retry or fake rollback. */
     if(status==200U||status==404U||status==400U){
-        bool current=current_root(domain,t->approved_root);
+        bool current=current_root(domain,t->approved_root,t->embedding);
         int64_t terminal=now_ms();
         if(!current||canceled(cancel)||terminal<0||terminal>=deadline){
             status=503U;*response="{\"detail\":\"model deletion acknowledgement interrupted\"}";
@@ -352,6 +355,21 @@ done:
     }
     free(t->approved_root);free(t);return status;
 }
+unsigned int vr_subtitle_model_delete_domain(vr_model_fs_domain *d,bool a,bool c,
+    const char *name,size_t length,int64_t deadline,const atomic_bool *cancel,
+    vr_model_delete_retained **retained,const char **response){
+    return delete_domain(d,NULL,a,c,name,length,deadline,cancel,retained,response);
+}
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+/* Internal, separately linked entry. Only the qualified settings owner
+ * can call it with the root returned by its real config transaction. */
+unsigned int vr_subtitle_embedding_delete_domain(vr_model_fs_domain *d,const char *root,bool a,bool c,
+    const char *name,size_t length,int64_t deadline,const atomic_bool *cancel,
+    vr_model_delete_retained **retained,const char **response){
+    if(!root)return 501U;
+    return delete_domain(d,root,a,c,name,length,deadline,cancel,retained,response);
+}
+#endif
 #else
 unsigned int vr_subtitle_model_delete_domain(vr_model_fs_domain *d,bool a,bool c,
     const char *name,size_t length,int64_t deadline,const atomic_bool *cancel,

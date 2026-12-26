@@ -35,6 +35,7 @@ option(VR_WITH_PRIVATE_WHISPER_DELETE_H1 "Build noninstallable managed Whisper m
 option(VR_WITH_H1_OWNED_RECOMMEND_DRAFT "Build noninstallable first-hop recommendation admission source" OFF)
 option(VR_WITH_H1_RECOMMEND_FIXED_CORE_DRAFT "Build independently provisioned private fixed-pin recommendation core" OFF)
 option(VR_WITH_SAU_H1_IMPORT_PRIVATE "Build non-installed one-attempt native SAU account import listener" OFF)
+option(VR_WITH_PRIVATE_EMBEDDING_DELETE_H1 "Build noninstallable supervised embedding model DELETE" OFF)
 option(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1 "Build noninstallable immutable Whisper snapshot POST" OFF)
 option(VR_WITH_SAU_PROCESS_BRIDGE_DRAFT "Build noninstallable SAU observed process bridge" OFF)
 option(VR_WITH_SAU_LOGIN_PROCESS_DRAFT "Build noninstallable SAU login process source" OFF)
@@ -65,6 +66,9 @@ if((VR_WITH_PRIVATE_SAU_DISABLE_H1 OR VR_WITH_PRIVATE_SAU_DELETE_PROXY) AND NOT 
 endif()
 if(VR_WITH_PRIVATE_WHISPER_DELETE_H1 AND NOT VR_WITH_BACKEND_LIBRARIES)
     message(FATAL_ERROR "Private Whisper DELETE requires backend libraries")
+endif()
+if(VR_WITH_PRIVATE_EMBEDDING_DELETE_H1 AND NOT VR_WITH_PRIVATE_WHISPER_DELETE_H1)
+    message(FATAL_ERROR "Private embedding DELETE requires the reviewed llhttp owner build")
 endif()
 if(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1 AND NOT VR_WITH_PRIVATE_WHISPER_DELETE_H1)
     message(FATAL_ERROR "Private immutable snapshot requires the managed Whisper DELETE owner core")
@@ -1321,6 +1325,33 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_sau_h1_import_private PRIVATE vr_services vr_yyjson
             vr_external_deps PkgConfig::LLHTTP_SAU Threads::Threads)
         target_compile_options(vr_sau_h1_import_private PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+    endif()
+    if(VR_WITH_PRIVATE_EMBEDDING_DELETE_H1)
+        # Separate owner archive, never co-linked with the Whisper core.
+        # Same journal implementation, distinct domain kind and actual
+        # translate settings snapshot. Normal LWS remains hard-off.
+        add_library(vr_private_embedding_delete_core STATIC EXCLUDE_FROM_ALL
+            src/services/model_fs_owner.c src/services/model_fs_domain.c
+            src/services/subtitle_model_delete_draft.c src/services/management.c
+            src/services/model_snapshot_settings_private.c)
+        target_include_directories(vr_private_embedding_delete_core PRIVATE include)
+        target_compile_definitions(vr_private_embedding_delete_core PRIVATE
+            VR_WITH_UNQUALIFIED_MODEL_FS_OWNER=1 VR_WITH_MANAGED_MODEL_DOMAIN=1
+            VR_WITH_UNQUALIFIED_MODEL_DELETE_OPERATOR=1 VR_PRIVATE_EMBEDDING_DELETE_OPERATOR=1)
+        target_link_libraries(vr_private_embedding_delete_core PRIVATE vr_app vr_db vr_crypto vr_json
+            PkgConfig::ICU_UC PkgConfig::LIBPQ CURL::libcurl OpenSSL::Crypto Threads::Threads)
+        target_compile_options(vr_private_embedding_delete_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+        add_library(vr_private_embedding_delete_h1 STATIC EXCLUDE_FROM_ALL src/services/private_whisper_delete_h1.c)
+        target_compile_definitions(vr_private_embedding_delete_h1 PUBLIC VR_PRIVATE_EMBEDDING_DELETE_OPERATOR=1)
+        target_link_libraries(vr_private_embedding_delete_h1 PRIVATE vr_private_embedding_delete_core vr_app vr_crypto
+            Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
+        target_compile_options(vr_private_embedding_delete_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+        add_executable(vr_private_embedding_delete_frame_test EXCLUDE_FROM_ALL
+            tests/private_embedding_delete_frame.c src/services/private_whisper_delete_h1.c)
+        target_compile_definitions(vr_private_embedding_delete_frame_test PRIVATE VR_PRIVATE_WHISPER_DELETE_FRAME_FIXTURE=1 VR_PRIVATE_EMBEDDING_DELETE_OPERATOR=1)
+        target_link_libraries(vr_private_embedding_delete_frame_test PRIVATE vr_private_embedding_delete_core vr_app vr_crypto
+            Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
+        target_compile_options(vr_private_embedding_delete_frame_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     endif()
     if(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1)
         # A separate isolated archive reuses the actual supervised domain

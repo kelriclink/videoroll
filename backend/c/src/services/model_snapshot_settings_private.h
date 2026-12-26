@@ -12,4 +12,9 @@ typedef struct vr_snapshot_settings_owner vr_snapshot_settings_owner;
 vr_snapshot_settings_owner *vr_snapshot_settings_open(const char *,vr_error *);
 void vr_snapshot_settings_close(vr_snapshot_settings_owner *);
 bool vr_snapshot_settings_generation(vr_snapshot_settings_owner *,int64_t,const atomic_bool *,char out[65],bool *uncertain);
+/* Exact embedding configuration projection, separate from ASR. Returns
+ * only the effective approved fixture root and version/value digest, no
+ * provider credentials; never returns a request-supplied or Whisper path. */
+bool vr_snapshot_settings_embedding_root(vr_snapshot_settings_owner *,int64_t,const atomic_bool *,
+    char **root,char digest[65],bool *uncertain);
 #endif
