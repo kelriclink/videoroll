@@ -1498,6 +1498,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_v2_task_info_draft PRIVATE vr_db vr_app)
         target_compile_options(vr_v2_task_info_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     endif()
+    # Dormant native V2 auto intake uses the existing gated TaskInfo/WorkflowInfo read targets.
+    option(VR_WITH_V2_AUTO_YOUTUBE_DRAFT "Build noninstallable native V2 YouTube import source" OFF)
+    if(VR_WITH_V2_AUTO_YOUTUBE_DRAFT AND VR_WITH_V2_TASK_INFO_DRAFT AND TARGET vr_v2_workflow_read)
+        add_library(vr_v2_auto_youtube_draft STATIC EXCLUDE_FROM_ALL src/services/v2_auto_youtube_draft.c)
+        target_link_libraries(vr_v2_auto_youtube_draft PRIVATE vr_v2_task_info_draft vr_v2_workflow_read vr_services)
+        target_compile_options(vr_v2_auto_youtube_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    endif()
     # Dormant native V2 worker list; no normal or installed target links it.
     option(VR_WITH_V2_RENDER_WORKERS_DRAFT "Build noninstallable native V2 render worker listing source" OFF)
     if(VR_WITH_V2_RENDER_WORKERS_DRAFT)

@@ -36,6 +36,10 @@ static const char list_sql[] =
 static const char detail_sql[] =
     "WITH selected AS MATERIALIZED (" TASK_FIELDS " WHERE id=$1::uuid)," TASK_PROJECT;
 
+/* Private shared exact detail projection; callers still need own authority. */
+const char *vr_task_info_detail_projection_sql(void);
+const char *vr_task_info_detail_projection_sql(void){return detail_sql;}
+
 struct vr_v2_task_info_owner {
     vr_db_pool *db;
     /* Exact immutable origin-form GET target from qualified ingress.

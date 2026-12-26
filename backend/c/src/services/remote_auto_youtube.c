@@ -10,6 +10,7 @@
 #include "videoroll/youtube_sources.h"
 #include "videoroll/task_publish_reconcile.h"
 #include "workflow_start_private.h"
+#include "v2_auto_youtube_private.h"
 
 #include <curl/curl.h>
 
@@ -764,8 +765,107 @@ done:
     return outcome;
 }
 
+#define V2_IMPORT_CONFIG_CAP 262144U
+#define V2_IMPORT_URL_CAP 8192U
+struct vr_v2_auto_youtube_owner {
+    vr_db_pool *db;
+    /* Future exact Rust typed request issuer must establish normalized Value,
+     * UUID-independent URL parser equivalence and auth/currentness. */
+    char url[V2_IMPORT_URL_CAP+1U],license[129];
+    size_t url_length,license_length;
+    bool has_license,has_priority,has_configuration;
+    int32_t priority;
+    char configuration[V2_IMPORT_CONFIG_CAP+1U];
+    size_t configuration_length;
+    char database[64],role[64],system_id[21],marker[65];
+    atomic_bool consumed,tainted,acknowledged,cancel_bound,attempt_bound;
+    const atomic_bool *cancel_identity;
+    /* Immutable generated identities retained even when no rollback/commit
+     * acknowledgment is available; never substitute a dedupe winner. */
+    char attempted_task[37],attempted_workflow[37],attempted_video[12];
+    char attempted_run[33],attempted_ingest[33],attempted_job[33],attempted_event[33];
+    char acknowledged_task[37],acknowledged_workflow[37];
+    bool acknowledged_duplicate;
+};
+static bool import_authority(const vr_v2_auto_youtube_owner *o){(void)o;return false;}
+static bool import_current(vr_v2_auto_youtube_owner *o,vr_db_pool *db,const atomic_bool *cancel){
+    return import_authority(o)&&o&&o->db==db&&cancel&&!atomic_load(&o->tainted)&&!atomic_load(cancel)&&
+        (!atomic_load(&o->consumed)||(atomic_load(&o->cancel_bound)&&o->cancel_identity==cancel));
+}
+static bool import_atom(const char *s,size_t n,const char *alphabet){
+    for(size_t i=0;i<n;i++)if(!s[i]||!strchr(alphabet,s[i]))return false;
+    return true;
+}
+static bool import_uuid(const char s[37]){
+    if(s[36])return false;
+    for(size_t i=0;i<36;i++){
+        bool sep=i==8||i==13||i==18||i==23;
+        if(sep?s[i]!='-':!s[i]||!strchr("0123456789abcdef",s[i]))return false;
+    }
+    return true;
+}
+static bool import_bind_attempt(vr_v2_auto_youtube_owner *o,vr_db_pool *db,const atomic_bool *cancel,
+    const char task[37],const char workflow[37],const char video[12],const char run[33],
+    const char ingest[33],const char job[33],const char event[33]){
+    if(!import_current(o,db,cancel)||atomic_load(&o->attempt_bound)||atomic_load(&o->acknowledged)||
+       !import_uuid(task)||!import_uuid(workflow)||video[11]||
+       !import_atom(video,11,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")||
+       run[32]||ingest[32]||job[32]||event[32]||
+       !import_atom(run,32,"0123456789abcdef")||!import_atom(ingest,32,"0123456789abcdef")||
+       !import_atom(job,32,"0123456789abcdef")||!import_atom(event,32,"0123456789abcdef"))return false;
+    /* Only the request owner that won consumed CAS writes these fields.
+     * Publish once after all exact IDs (and prior cancel binding) are stored. */
+    memcpy(o->attempted_task,task,37U);memcpy(o->attempted_workflow,workflow,37U);
+    memcpy(o->attempted_video,video,12U);memcpy(o->attempted_run,run,33U);
+    memcpy(o->attempted_ingest,ingest,33U);memcpy(o->attempted_job,job,33U);
+    memcpy(o->attempted_event,event,33U);atomic_store(&o->attempt_bound,true);
+    return import_current(o,db,cancel);
+}
+static bool import_name(const char s[64]){
+    const char *end=memchr(s,0,64);
+    return end&&end-s>8&&!memcmp(s,"vr_b238_",8)&&
+        import_atom(s,(size_t)(end-s),"abcdefghijklmnopqrstuvwxyz0123456789_");
+}
+static bool import_system(const char s[21]){
+    const char *end=memchr(s,0,21);
+    return end&&end!=s&&import_atom(s,(size_t)(end-s),"0123456789");
+}
+static bool import_fence(vr_db_transaction *tx,vr_v2_auto_youtube_owner *o,vr_db_pool *db,
+    const atomic_bool *cancel,vr_error *e){
+    if(!import_current(o,db,cancel))return false;
+    if(!execute_tx(tx,"SELECT pg_stat_clear_snapshot()",0,NULL,e))return false;
+    char key[96];int n=snprintf(key,sizeof(key),"fixture.v2_auto_youtube.%s",o->marker);
+    if(n<=0||(size_t)n>=sizeof(key))return false;
+    vr_db_result *r=NULL;
+    bool ok=tx_query(tx,
+        "SELECT current_database()=$1::text AND current_user=$2::text AND session_user=$2::text"
+        " AND (SELECT system_identifier::text FROM pg_control_system())=$3::text"
+        " AND inet_server_addr() IS NULL AND inet_client_addr() IS NULL AND NOT pg_is_in_recovery()"
+        " AND EXISTS(SELECT 1 FROM app_settings WHERE key=$4 AND value_json=to_jsonb($5::text))"
+        " AND (SELECT count(*) FROM pg_stat_activity WHERE backend_type='client backend')=1"
+        " AND EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=pg_backend_pid() AND backend_type='client backend'"
+        " AND datname=current_database() AND usename=current_user)",
+        5,(const char *const[]){o->database,o->role,o->system_id,key,o->marker},&r,e)&&
+        vr_db_result_type(r)==VR_DB_RESULT_ROWS&&vr_db_result_rows(r)==1&&vr_db_result_columns(r)==1;
+    const char *yes=ok?vr_db_result_value(r,0,0,NULL):NULL;
+    ok=yes&&!strcmp(yes,"t");vr_db_result_free(r);return ok;
+}
+/* Native positive effect proof; old callers use their original execute
+ * semantics exactly. Native zero/suppressed/ambiguous required changes hold. */
+static bool import_change(vr_db_transaction *tx,vr_v2_auto_youtube_owner *o,vr_db_pool *db,
+    const atomic_bool *cancel,bool *attempted,const char *sql,int count,const char *const params[],vr_error *e){
+    if(!o)return execute_tx(tx,sql,count,params,e);
+    if(!atomic_load(&o->attempt_bound)||!import_fence(tx,o,db,cancel,e))return false;
+    *attempted=true;
+    vr_db_result *r=NULL;unsigned long changed=0;
+    bool ok=tx_query(tx,sql,count,params,&r,e)&&vr_db_result_affected_rows(r,&changed)&&changed==1UL;
+    vr_db_result_free(r);
+    if(!ok&&e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"native import write not positively confirmed");
+    return ok;
+}
 static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
                                 const char *license, const char *proof, bool remote_readback,
+                                vr_v2_auto_youtube_owner *native,const atomic_bool *cancel,bool *attempted,
                                 vr_remote_dispatch *dispatch, vr_error *error) {
     static const char advisory_sql[] =
         "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
@@ -774,6 +874,9 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
     static const char task_sql[] =
         "INSERT INTO tasks(id,source_type,source_url,source_license,status,priority,origin_kind,origin_run_id,restart_generation,created_by,source_proof_url,retry_count) "
         "VALUES($1::uuid,'youtube'::source_type,$2,$3::source_license,'created'::task_status,0,'auto_youtube',$4,0,'auto_youtube',$5,0)";
+    static const char native_task_sql[] =
+        "INSERT INTO tasks(id,source_type,source_url,source_license,status,priority,origin_kind,origin_run_id,restart_generation,created_by,source_proof_url,retry_count)"
+        " VALUES($1::uuid,'youtube'::source_type,$2,$3::source_license,'created'::task_status,$4::integer,$5,$6,0,$7,NULL,0)";
     static const char ingest_sql[] =
         "INSERT INTO ingested_videos(id,platform,source_id,task_id,published_at) "
         "VALUES($1::uuid,'youtube',$2,$3::uuid,NULL) ON CONFLICT(platform,source_id) DO NOTHING";
@@ -793,7 +896,8 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
     static const char event_sql[] =
         "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) "
         "VALUES($1::uuid,$2::uuid,NULL,'workflow.started',$3::jsonb)";
-    static const char configuration[] = "{\"legacy_auto_runtime_profile\":true}";
+    static const char legacy_configuration[] = "{\"legacy_auto_runtime_profile\":true}";
+    const char *configuration=native?(native->has_configuration?native->configuration:"null"):legacy_configuration;
     vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
     char task_compact[33];
@@ -811,6 +915,7 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
     unsigned long inserted = 0UL;
     bool success = false;
     memset(dispatch, 0, sizeof(*dispatch));
+    if(native&&!import_current(native,database,cancel))goto done;
     if (!random_uuid(dispatch->task_id, task_compact, error) ||
         !random_uuid(dispatch->workflow_id, workflow_compact, error) ||
         !random_uuid(unused_uuid, run_compact, error) ||
@@ -821,11 +926,15 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
                    "https://www.youtube.com/watch?v=%s", video_id);
     (void)snprintf(advisory_key, sizeof(advisory_key), "youtube:%s", video_id);
     if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
+    if(native&&(!execute_tx(transaction,"SET LOCAL statement_timeout='3s'",0,NULL,error)||
+        !execute_tx(transaction,"SET LOCAL lock_timeout='250ms'",0,NULL,error)||
+        !import_fence(transaction,native,database,cancel,error)))goto done;
     parameters[0] = advisory_key;
     if (!execute_tx(transaction, advisory_sql, 1, parameters, error)) goto done;
     parameters[0] = video_id;
     if (!tx_query(transaction, duplicate_sql, 1, parameters, &result, error)) goto done;
     if (vr_db_result_rows(result) != 0U) {
+        if(native&&vr_db_result_rows(result)!=1U)goto done;
         char *winner = NULL;
         if (!copy_db_text(result, 0U, 0U, &winner, error) || winner == NULL ||
             strlen(winner) != 36U) {
@@ -838,12 +947,14 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
         free(winner);
         vr_db_result_free(result);
         result = NULL;
+        if(native&&!import_fence(transaction,native,database,cancel,error))goto done;
         if (!vr_db_transaction_commit(transaction, error)) {
             transaction = NULL;
             goto done;
         }
         transaction = NULL;
-        dispatch->workflow_id[0] = '\0';
+        if(native)memset(dispatch->workflow_id,0,sizeof(dispatch->workflow_id));
+        else dispatch->workflow_id[0] = '\0';
         dispatch->deduped = true;
         success = true;
         goto done;
@@ -855,17 +966,47 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
     parameters[2] = license;
     parameters[3] = run_compact;
     parameters[4] = proof;
-    if (!tx_query(transaction, task_sql, 5, parameters, &result, error)) goto done;
-    vr_db_result_free(result);
-    result = NULL;
+    if(native){
+        if(!import_fence(transaction,native,database,cancel,error)||
+           !tx_query(transaction,"SELECT COALESCE(($1::jsonb)->'origin'='\"youtube_home_scan\"'::jsonb,false)",
+              1,(const char *const[]){configuration},&result,error))goto done;
+        const char *home_value=vr_db_result_rows(result)==1?vr_db_result_value(result,0,0,NULL):NULL;
+        if(!home_value||(strcmp(home_value,"t")&&strcmp(home_value,"f")))goto done;
+        bool home=!strcmp(home_value,"t");vr_db_result_free(result);result=NULL;
+        int32_t priority=native->has_priority?native->priority:0;
+        priority=priority<-100?-100:priority>100?100:priority;
+        char priority_text[16],created_by[96];
+        (void)snprintf(priority_text,sizeof(priority_text),"%d",(int)priority);
+        const char *origin=home?"youtube_home_scan":"auto_youtube";
+        if(home)(void)snprintf(created_by,sizeof(created_by),"youtube_home_scan;auto_publish=;run_id=%s",run_compact);
+        else (void)snprintf(created_by,sizeof(created_by),"auto_youtube");
+        if(!import_bind_attempt(native,database,cancel,dispatch->task_id,dispatch->workflow_id,
+            video_id,run_compact,ingest_compact,job_compact,event_compact))goto done;
+        if(!import_change(transaction,native,database,cancel,attempted,native_task_sql,7,
+            (const char *const[]){dispatch->task_id,task_url,license,priority_text,origin,run_compact,created_by},error))goto done;
+    }else{
+        if (!tx_query(transaction, task_sql, 5, parameters, &result, error)) goto done;
+        vr_db_result_free(result);
+        result = NULL;
+    }
     parameters[0] = ingest_compact;
     parameters[1] = video_id;
     parameters[2] = dispatch->task_id;
+    if(native){
+        if(!atomic_load(&native->attempt_bound)||!import_fence(transaction,native,database,cancel,error))goto done;
+        *attempted=true;
+    }
     if (!tx_query(transaction, ingest_sql, 3, parameters, &result, error) ||
         !vr_db_result_affected_rows(result, &inserted)) goto done;
     vr_db_result_free(result);
     result = NULL;
     if (inserted != 1UL) {
+        if(native){
+            /* Original Rust awaits positive rollback before reading winner.
+             * The C void rollback is not sufficient to claim native dedupe. */
+            vr_error_set(error,VR_ERROR_UNAVAILABLE,"native import uniqueness race rollback unconfirmed");
+            goto done;
+        }
         vr_db_transaction_rollback(transaction);
         transaction = NULL;
         if (!vr_db_query_params(database, duplicate_sql, 1,
@@ -898,16 +1039,17 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
         goto done;
     }
     parameters[0] = dispatch->task_id;
-    if (!execute_tx(transaction, owner_sql, 1, parameters, error)) goto done;
+    if (!import_change(transaction,native,database,cancel,attempted,owner_sql,1,parameters,error)) goto done;
     parameters[0] = dispatch->workflow_id;
     parameters[1] = dispatch->task_id;
     parameters[2] = configuration;
-    if (!execute_tx(transaction, workflow_sql, 3, parameters, error)) goto done;
+    if (!import_change(transaction,native,database,cancel,attempted,workflow_sql,3,parameters,error)) goto done;
     const char *download_attempts = "4";
     if (remote_readback) {
         /* Rust insert_job reads this scalar from the inserted workflow even
          * when its INSERT was suppressed or changed by a DB trigger. A
          * missing row is a precommit database error, not a committed flow. */
+        if(native&&!import_fence(transaction,native,database,cancel,error))goto done;
         if (!tx_query(transaction,
             "SELECT COALESCE(configuration->'manual_download_only'='true'::jsonb,false)"
             " AND NOT COALESCE(configuration->'manual_download_enqueued'='true'::jsonb,false)"
@@ -929,14 +1071,15 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
     parameters[3] = operation_key;
     if (remote_readback) {
         parameters[4]=download_attempts;
-        if (!execute_tx(transaction, remote_inbox_sql, 5, parameters, error)) goto done;
+        if (!import_change(transaction,native,database,cancel,attempted,remote_inbox_sql,5,parameters,error)) goto done;
     } else if (!execute_tx(transaction, inbox_sql, 4, parameters, error)) goto done;
     (void)snprintf(event_details, sizeof(event_details),
                    "{\"generation\":1,\"video_id\":\"%s\"}", video_id);
     parameters[0] = event_compact;
     parameters[1] = dispatch->workflow_id;
     parameters[2] = event_details;
-    if (!execute_tx(transaction, event_sql, 3, parameters, error)) goto done;
+    if (!import_change(transaction,native,database,cancel,attempted,event_sql,3,parameters,error)) goto done;
+    if(native&&!import_fence(transaction,native,database,cancel,error))goto done;
     if (!vr_db_transaction_commit(transaction, error)) {
         transaction = NULL;
         goto done;
@@ -955,6 +1098,87 @@ done:
     vr_crypto_clear(event_compact, sizeof(event_compact));
     vr_crypto_clear(unused_uuid, sizeof(unused_uuid));
     return success;
+}
+
+bool vr_v2_import_admit(vr_v2_auto_youtube_owner *o,vr_db_pool *db,const atomic_bool *cancel,
+    vr_v2_import_result *out,vr_error *e){
+    if(!import_authority(o)){if(e)vr_error_set(e,VR_ERROR_UNAVAILABLE,"native YouTube import not qualified");return false;}
+    if(!o||!db||db!=o->db||!e||!out||out->state!=VR_V2_IMPORT_HELD||out->status||
+       out->task_id[0]||out->workflow_id[0]||out->deduped||out->body||out->length||
+       !import_current(o,db,cancel)||atomic_load(&o->acknowledged)||
+       atomic_load(&o->cancel_bound)||atomic_load(&o->attempt_bound)||
+       !import_name(o->database)||!import_name(o->role)||!import_system(o->system_id)||
+       o->marker[64]||!import_atom(o->marker,64,"0123456789abcdef")||
+       !o->url_length||o->url_length>V2_IMPORT_URL_CAP||
+       o->url[o->url_length]||memchr(o->url,0,o->url_length)||
+       (o->has_license&&(o->license_length>=sizeof(o->license)||o->license[o->license_length]||
+          memchr(o->license,0,o->license_length)))||(!o->has_license&&o->license_length)||
+       (!o->has_configuration&&o->configuration_length)||
+       (o->has_configuration&&(!o->configuration_length||o->configuration_length>V2_IMPORT_CONFIG_CAP||
+          o->configuration[o->configuration_length]||memchr(o->configuration,0,o->configuration_length)))){
+        if(e)vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid native YouTube import owner");
+        return false;
+    }
+    bool expected=false;
+    if(!atomic_compare_exchange_strong(&o->consumed,&expected,true)){
+        vr_error_set(e,VR_ERROR_CONFLICT,"native YouTube import already consumed");return false;
+    }
+    o->cancel_identity=cancel;atomic_store(&o->cancel_bound,true);
+    vr_error_clear(e);
+    const char *configuration=o->has_configuration?o->configuration:"null";
+    vr_json_document *doc=NULL;
+    if(!vr_json_parse(configuration,o->has_configuration?o->configuration_length:4U,
+        V2_IMPORT_CONFIG_CAP,&doc,e))return false;
+    vr_json_document_free(doc);
+    /* Pure URL parser only: no fetch, DNS, media or provider. Original
+     * validate_youtube_url/youtube_video_id equivalence must be attested
+     * by the future normalized request issuer (CURLU differences held). */
+    char video_id[12]={0};
+    if(!vr_youtube_video_id_from_url(o->url,video_id,e)){
+        if(e->code==VR_ERROR_INVALID_ARGUMENT&&import_current(o,db,cancel)){
+            out->state=VR_V2_IMPORT_REJECTED;out->status=400;return true;
+        }
+        return false;
+    }
+    const char *license=o->has_license?o->license:"unknown";
+    if(strcmp(license,"own")&&strcmp(license,"authorized")&&strcmp(license,"cc")&&strcmp(license,"unknown")){
+        if(!import_current(o,db,cancel))return false;
+        vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"unsupported source license");
+        out->state=VR_V2_IMPORT_REJECTED;out->status=400;return true;
+    }
+    vr_remote_dispatch dispatch={0};bool attempted=false;
+    if(!create_auto_youtube(db,video_id,license,NULL,true,o,cancel,&attempted,&dispatch,e)){
+        if(attempted)out->state=VR_V2_IMPORT_UNKNOWN;
+        atomic_store(&o->tainted,true);
+        if(e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"native YouTube import held");
+        return false;
+    }
+    /* For native mode the shared core succeeds only after positive COMMIT,
+     * not after its legacy unconfirmed-rollback winner branch. */
+    out->state=VR_V2_IMPORT_ACK_HELD;
+    if(!import_uuid(dispatch.task_id)||
+       (dispatch.deduped?(dispatch.workflow_id[0]!=0||atomic_load(&o->attempt_bound)):
+        (!import_uuid(dispatch.workflow_id)||!atomic_load(&o->attempt_bound)||
+         memcmp(dispatch.task_id,o->attempted_task,37U)||memcmp(dispatch.workflow_id,o->attempted_workflow,37U)))){
+        atomic_store(&o->tainted,true);return false;
+    }
+    memcpy(o->acknowledged_task,dispatch.task_id,37U);
+    memcpy(o->acknowledged_workflow,dispatch.workflow_id,37U);
+    o->acknowledged_duplicate=dispatch.deduped;atomic_store(&o->acknowledged,true);
+    memcpy(out->task_id,dispatch.task_id,37U);memcpy(out->workflow_id,dispatch.workflow_id,37U);
+    out->deduped=dispatch.deduped;
+    return import_current(o,db,cancel);
+}
+bool vr_v2_import_read_permitted(vr_v2_auto_youtube_owner *o,vr_db_pool *db,const atomic_bool *cancel,
+    const vr_v2_import_result *out){
+    return import_current(o,db,cancel)&&atomic_load(&o->consumed)&&atomic_load(&o->acknowledged)&&out&&
+        out->state==VR_V2_IMPORT_ACK_HELD&&!out->status&&!out->body&&!out->length&&
+        !memcmp(out->task_id,o->acknowledged_task,37U)&&!memcmp(out->workflow_id,o->acknowledged_workflow,37U)&&
+        out->deduped==o->acknowledged_duplicate;
+}
+bool vr_v2_import_read_fence(vr_v2_auto_youtube_owner *o,vr_db_pool *db,const atomic_bool *cancel,
+    const vr_v2_import_result *out,vr_db_transaction *tx,vr_error *e){
+    return vr_v2_import_read_permitted(o,db,cancel,out)&&import_fence(tx,o,db,cancel,e);
 }
 
 typedef enum {
@@ -1105,7 +1329,7 @@ int vr_auto_youtube_post(vr_db_pool *database,const char *body,size_t body_lengt
     if (!vr_youtube_video_id_from_url(url_copy,video_id,error)) {
         status=error_status(error);goto done;
     }
-    if (!create_auto_youtube(database,video_id,license_copy,proof,false,&dispatch,error)) goto done;
+    if (!create_auto_youtube(database,video_id,license_copy,proof,false,NULL,NULL,NULL,&dispatch,error)) goto done;
     if (dispatch.deduped) {
         if (!vr_db_query_params(database,
             "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=$1::uuid AND"
@@ -1592,7 +1816,7 @@ static int dispatch_authorized(const vr_remote_preflight *ticket,
         result_status = remote_error_status(error);
         goto done;
     }
-    const bool created=create_auto_youtube(database,source_id,license,proof,true,&dispatch,error);
+    const bool created=create_auto_youtube(database,source_id,license,proof,true,NULL,NULL,NULL,&dispatch,error);
     const vr_remote_receipt_outcome receipt=created?remote_receipt_readback(database,&dispatch,error):VR_REMOTE_RECEIPT_FAILED;
     if (receipt==VR_REMOTE_RECEIPT_HELD) {
         /* Rust may panic on unrepresentable Chrono timestamps; a conservative
