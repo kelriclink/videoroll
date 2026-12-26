@@ -146,7 +146,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "DELETE", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "not_started", "inventory_only", false},
     {"orchestrator_api", "GET", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "PATCH", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "partial", "inventory_only", false},
-    {"orchestrator_api", "POST", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "not_started", "inventory_only", false},
+    {"orchestrator_api", "POST", "/youtube/{service_path:path}", "proxy_youtube_browser_operation", NULL, "partial", "inventory_only", false},
     {"social_publisher", "GET", "/accounts", "list_accounts", "list[SocialAccountRead]", "implemented", "inventory_only", false},
     {"social_publisher", "DELETE", "/accounts/{account_id}", "delete_account", NULL, "not_started", "inventory_only", false},
     {"social_publisher", "POST", "/accounts/{account_id}/check", "recheck_account", "SocialAccountImportResponse", "implemented", "inventory_only", false},

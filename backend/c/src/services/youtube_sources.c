@@ -3847,8 +3847,10 @@ bool vr_youtube_ingest_create_task(vr_db_pool *database,
                                    const char *license, int priority,
                                    char task_uuid[37], bool *deduped,
                                    vr_error *error) {
+    /* The scheduler and all YouTube intake peers lock youtube:<video_id>.
+     * The subsequent dedupe lookup still takes the unprefixed platform ID. */
     static const char advisory_sql[] =
-        "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
+        "SELECT pg_advisory_xact_lock(hashtextextended('youtube:'||$1::text,0))";
     static const char existing_sql[] =
         "SELECT task_id FROM ingested_videos "
         "WHERE platform='youtube' AND source_id=$1";
@@ -4006,8 +4008,10 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
                              char task_uuid[37], char workflow_uuid[37],
                              bool *workflow_started, char **start_error,
                              bool strict_due,vr_error *error) {
+    /* The scheduler and all YouTube intake peers lock youtube:<video_id>.
+     * The subsequent dedupe lookup still takes the unprefixed platform ID. */
     static const char advisory_sql[] =
-        "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
+        "SELECT pg_advisory_xact_lock(hashtextextended('youtube:'||$1::text,0))";
     static const char lease_sql[] =
         "SELECT id FROM youtube_sources WHERE id=$1::uuid AND scan_lock_owner=$2 "
         "AND scan_lock_until>clock_timestamp() FOR UPDATE";
@@ -4048,7 +4052,7 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
     char run_uuid[37];
     char run_compact[33];
     char created_by[96];
-    char source_url[96],advisory_key[32];
+    char source_url[96];
     char operation_key[96];
     char event_json[96];
     char published_text[32];
@@ -4076,10 +4080,9 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
     }
     if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
     if(strict_due&&!subscription_timeout(transaction,error))goto done;
-    /* Original scheduler serializes all YouTube intake on youtube:<id>.
-     * Preserve historical manual branch; strict scheduled path uses exact key. */
-    (void)snprintf(advisory_key,sizeof(advisory_key),"youtube:%s",video_id);
-    parameters[0] = strict_due?advisory_key:video_id;
+    /* Lock the same identity for both manually and periodically claimed
+     * sources before checking the lease and dedupe ledger. */
+    parameters[0] = video_id;
     if (!source_tx_query(transaction, advisory_sql, 1, parameters, &result, error)) goto done;
     vr_db_result_free(result);
     result = NULL;

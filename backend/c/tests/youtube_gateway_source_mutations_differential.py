@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Canonical YouTube source PATCH/DELETE gateway+adapter differential only."""
+"""Canonical YouTube source mutation and manual ingest differential only."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
@@ -57,7 +58,7 @@ def lit(v):return "'"+str(v).replace("'","''")+"'"
 def js(v):return json.dumps(v,ensure_ascii=False,separators=(",",":")).encode()
 
 def request(port,method,path,headers,body=None):
-    assert method in ("GET","PATCH","DELETE")
+    assert method in ("GET","POST","PATCH","DELETE")
     assert path.startswith(("/api/v1/youtube/","/youtube/"))
     assert "%" not in path and "\\" not in path and "//" not in path
     c=http.client.HTTPConnection("127.0.0.1",port,timeout=15)
@@ -305,6 +306,87 @@ def run_pair(pg,ports,internal):
     print("PASS",("standalone" if internal else "browser"),cases,"exact canonical PATCH/DELETE/wildcard/auth/ledger families;",
           qualified_holds,"typed or UUID status/MIME/no-write diagnostic-text holds",flush=True)
 
+def manual_ingest_lock(pg,ports,internal):
+    """No downloader, metadata fetch or provider: ingest creates task ledger only.
+    Check the actual lock held by the current task-insertion backend rather
+    than inferring locking from successful unique-index dedupe.
+    """
+    prefix="" if internal else "/api/v1"
+    auth={SERVICE:pg.hmac} if internal else {BROWSER:pg.token}
+    headers={**auth,"Content-Type":"application/json"}
+    path=prefix+"/youtube/ingest"
+    pg.sql("""CREATE FUNCTION b88_assert_yt_intake_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE k bigint;
+      BEGIN
+        IF NEW.source_type::text <> 'youtube' THEN RETURN NEW; END IF;
+        IF NEW.source_url !~ '^https://www.youtube.com/watch[?]v=[a-zA-Z0-9_-]{11}$' THEN
+          RAISE EXCEPTION 'fixture requires canonical URL';
+        END IF;
+        k := hashtextextended('youtube:' || right(NEW.source_url,11),0);
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid()
+            AND locktype='advisory' AND granted AND mode='ExclusiveLock'
+            AND classid::bigint=((k >> 32) & 4294967295::bigint)
+            AND objid::bigint=(k & 4294967295::bigint) AND objsubid=1
+            AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+        ) THEN RAISE EXCEPTION 'fixture expected namespaced YouTube advisory lock'; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER b88_assert_yt_intake_lock BEFORE INSERT ON tasks
+        FOR EACH ROW EXECUTE FUNCTION b88_assert_yt_intake_lock()""")
+    proof="https://example.invalid/fixture"
+    def payload(video):
+        return {"url":"https://youtu.be/"+video,"license":"cc","proof_url":proof,
+                "auto_publish":True}
+    def verify_new(before,video,receipt):
+        task_id=receipt["task_id"]
+        assert receipt=={"task_id":task_id,"deduped":False,"source_id":video}
+        after=snapshot(pg)
+        for key in before:
+            if key not in ("tasks","ingested"):assert before[key]==after[key],key
+        task=next(t for t in after["tasks"] if t["id"]==task_id)
+        ingest=next(v for v in after["ingested"] if v["task_id"]==task_id)
+        assert [t for t in after["tasks"] if t["id"]!=task_id]==before["tasks"]
+        assert [v for v in after["ingested"] if v["id"]!=ingest["id"]]==before["ingested"]
+        expected={"source_type":"youtube","source_url":"https://www.youtube.com/watch?v="+video,
+                  "source_license":"cc","source_proof_url":proof,"runtime_owner":"rust",
+                  "runtime_origin":"youtube_manual","status":"created","priority":0,
+                  "origin_kind":"source_scan","created_by":"source_scan","retry_count":0,
+                  "restart_generation":0}
+        assert {k:task[k] for k in expected}==expected,task
+        assert re.fullmatch(r"[a-f0-9]{32}",task["origin_run_id"])
+        assert ingest["source_id"]==video and ingest["platform"]=="youtube"
+        assert ingest["published_at"] is None
+        assert pg.sql("SELECT count(*) FROM vr2_workflows WHERE task_id="+lit(task_id))=="0"
+        return after
+    try:
+        for port in ports:
+            video=uuid4().hex[:11];data=payload(video)
+            before=snapshot(pg)
+            status,mime,receipt=request(port,"POST",path,headers,js(data))
+            assert (status,mime)==(201,JSON),(status,receipt)
+            after=verify_new(before,video,receipt)
+            replay={**receipt,"deduped":True}
+            assert request(port,"POST",path,headers,js({**data,"proof_url":"https://example.invalid/other"}))==(200,JSON,replay)
+            assert snapshot(pg)==after
+            assert request(port,"POST",path,{},js(data))[0]==401
+            assert snapshot(pg)==after
+        # Both runtimes contend on the same source. The trigger separately
+        # proves the correct lock at insertion, even if the unique index
+        # alone would have made these receipts appear correct.
+        video=uuid4().hex[:11];data=payload(video);before=snapshot(pg)
+        with ThreadPoolExecutor(2) as pool:
+            answers=list(pool.map(lambda port:request(port,"POST",path,headers,js(data)),ports))
+        answers.sort(key=lambda x:x[0])
+        assert [r[:2] for r in answers]==[(200,JSON),(201,JSON)],answers
+        winner=answers[1][2]
+        assert answers[0][2]=={**winner,"deduped":True}
+        verify_new(before,video,winner)
+    finally:
+        pg.sql("DROP TRIGGER b88_assert_yt_intake_lock ON tasks; DROP FUNCTION b88_assert_yt_intake_lock()")
+    print("PASS",("standalone" if internal else "browser"),
+          "manual ingest namespaced intake lock, replay, cross-runtime dedupe and ledger",flush=True)
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument("--fixture-netns",action="store_true",required=True);parser.add_argument("--parent-netns",required=True)
     for engine in ("rust","c"):
@@ -357,7 +439,9 @@ def main():
                     uncertain=True
                     api=RoleApi(binary,path,pg,internal,env);instances.append(api)
                     uncertain=False;api.wait_ready()
-                run_pair(pg,[api.instance[2] for api in instances],internal)
+                ports=[api.instance[2] for api in instances]
+                run_pair(pg,ports,internal)
+                manual_ingest_lock(pg,ports,internal)
                 stop_all(pg)
             assert pg.sql("SELECT count(*) FROM workflow_events WHERE kind='job.claimed'")=="0"
         finally:
