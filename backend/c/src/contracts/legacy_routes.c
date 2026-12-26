@@ -72,7 +72,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "GET", "/settings/dubbing", "settings", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/settings/dubbing/jobs/summary", "recent_native_jobs", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/settings/dubbing/native", "engine_state", NULL, "implemented", "inventory_only", false},
-    {"orchestrator_api", "PUT", "/settings/dubbing/native", "engine_control", NULL, "not_started", "inventory_only", false},
+    {"orchestrator_api", "PUT", "/settings/dubbing/native", "engine_control", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "GET", "/settings/publish/platforms", "read_publish_platform_settings", "PublishPlatformSettingsRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "PUT", "/settings/publish/platforms/{platform}", "put_publish_platform_setting", "PublishPlatformSettingsRead", "implemented", "inventory_only", false},
     {"orchestrator_api", "GET", "/settings/publish/social/accounts", "list_social_publish_accounts", NULL, "implemented", "inventory_only", false},
