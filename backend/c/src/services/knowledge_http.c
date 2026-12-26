@@ -19,29 +19,59 @@ bool vr_knowledge_snapshot_owner(const vr_diagnostic_route_owner *o,vr_db_pool *
     return o && o->identity==&marker && db && db==o->pool && lane && lane==o->lane;
 }
 
-/* One statement captures only the embedding settings. Release the lease
- * and erase the snapshot buffer before the first network operation. */
+/* Rust SQLx materializes the whole stored serde_json::Value before
+ * view()/load_db. Prove its bounded decoding shape before projecting only
+ * the embedding settings; never copy unrelated nested credentials. The
+ * original load returns before provider/persistence effects. Likewise hold
+ * all effects unless the read-only connection release is acknowledged. */
+static bool snapshot_command(vr_db_transaction *tx,const char *sql,vr_error *e){
+    vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,0,NULL,&r,e);
+    vr_db_result_free(r);return ok;
+}
 int vr_knowledge_snapshot_load(const vr_diagnostic_route_owner *o,vr_db_pool *db,pthread_mutex_t *lane,
     int64_t deadline,const atomic_bool *cancel,vr_embedding_execution_snapshot **cfg,bool *uncertain,vr_error *e){
     if(!vr_knowledge_snapshot_owner(o,db,lane)||!cfg||*cfg||!uncertain||*uncertain)return 501;
     if(!vr_knowledge_term_active(cancel,deadline))return 503;
     static const char sql[]=
-        "WITH settings AS (SELECT value_json v FROM app_settings WHERE key='subtitle.translate') "
-        "SELECT CASE WHEN octet_length(v::text)<=4194304 THEN "
-        "(SELECT coalesce(jsonb_object_agg(k,v->k),'{}')::text FROM unnest(ARRAY["
-        "'rag_embedding_provider','rag_embedding_model','rag_embedding_dimensions',"
-        "'rag_embedding_timeout_seconds','rag_embedding_openai']) AS k WHERE v ? k) END "
-        "FROM (SELECT coalesce((SELECT v FROM settings),'{}'::jsonb) v) s";
-    vr_db_result *r=NULL;
-    if(!vr_db_query_params(db,sql,0,NULL,&r,e))return 500;
-    size_t n=0;
-    const char *raw=vr_db_result_value(r,0,0,&n);
-    char *buf=raw?calloc(1,n+YYJSON_PADDING_SIZE):NULL;
-    if(buf)memcpy(buf,raw,n);
+        "WITH raw AS MATERIALIZED (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.translate'),'null'::jsonb) v),"
+        "checked AS MATERIALIZED (SELECT v,CASE WHEN octet_length(v::text)>4194304 THEN 'bounded' "
+        "WHEN jsonb_path_exists(v,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') "
+        "OR jsonb_path_exists(v,'strict $.** ? (@.type() == \"number\" && (@ >= 2e308 || @ <= -2e308))') THEN 'invalid' "
+        "WHEN jsonb_path_exists(v,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') "
+        "OR jsonb_path_exists(v,'lax $.**.\"$serde_json::private::RawValue\"') THEN 'bounded' ELSE 'ok' END proof FROM raw) "
+        "SELECT proof,CASE WHEN proof='ok' THEN (CASE WHEN jsonb_typeof(v)='object' THEN "
+        "COALESCE((SELECT jsonb_object_agg(k,v->k) FROM unnest(ARRAY["
+        "'rag_embedding_provider','rag_embedding_model','rag_embedding_dimensions','rag_embedding_timeout_seconds']) AS fields(k) WHERE v ? k),'{}'::jsonb) "
+        "|| CASE WHEN jsonb_typeof(v->'rag_embedding_openai')='object' THEN jsonb_build_object('rag_embedding_openai',"
+        "COALESCE((SELECT jsonb_object_agg(k,(v->'rag_embedding_openai')->k) FROM unnest(ARRAY["
+        "'api_key_enc','base_url','timeout_seconds']) AS fields(k) WHERE (v->'rag_embedding_openai') ? k),'{}'::jsonb)) "
+        "ELSE '{}'::jsonb END ELSE '{}'::jsonb END)::text END FROM checked";
+    vr_db_result *r=NULL;vr_db_transaction *tx=NULL;
+    size_t n=0;char *buf=NULL;int rc=500;
+    if(!vr_db_transaction_begin(db,&tx,e))return 500;
+    if(!vr_knowledge_term_active(cancel,deadline)){rc=503;goto release;}
+    if(!snapshot_command(tx,"SET TRANSACTION READ ONLY",e)||
+       !snapshot_command(tx,"SET LOCAL statement_timeout='3000ms'",e))goto release;
+    if(!vr_knowledge_term_active(cancel,deadline)){rc=503;goto release;}
+    if(!vr_db_transaction_query(tx,sql,0,NULL,&r,e)||vr_db_result_rows(r)!=1U||vr_db_result_columns(r)!=2U)goto release;
+    const char *proof=vr_db_result_value(r,0,0,NULL);
+    if(!proof)goto release;
+    if(!strcmp(proof,"bounded")){rc=501;goto release;}
+    if(strcmp(proof,"ok"))goto release; /* known decode failure => original database 500 */
+    const char *raw=vr_db_result_value(r,0,1,&n);
+    if(!raw||!n||n>4194304U||memchr(raw,0,n)){rc=501;goto release;}
+    buf=calloc(1,n+YYJSON_PADDING_SIZE);
+    if(!buf)goto release;
+    memcpy(buf,raw,n);rc=200;
+release:
     vr_db_result_free(r);
-    if(!buf)return 500;
+    /* Read only: no durable effect to invent. A failed ACK quarantines the
+     * connection and interrupts the batch, even if earlier rows committed. */
+    if(!vr_db_transaction_rollback_checked(tx))rc=503;
+    if(!vr_knowledge_term_active(cancel,deadline))rc=503;
+    if(rc!=200){if(buf){vr_crypto_clear(buf,n+YYJSON_PADDING_SIZE);free(buf);}return rc;}
     yyjson_doc *doc=yyjson_read_opts(buf,n,YYJSON_READ_INSITU,NULL,NULL);
-    int rc=500;
+    rc=500;
     if(doc){
         if(vr_embedding_execution_open(yyjson_doc_get_root(doc),getenv("SUBTITLE_RAG_EMBEDDING_API_KEY"),cfg,e)){
             rc=200;
@@ -112,6 +142,7 @@ int vr_knowledge_http_run(vr_knowledge_operation op,vr_db_pool *db,pthread_mutex
     if(rc==200&&doc)*response=yyjson_mut_write(doc,0,NULL);
     yyjson_mut_doc_free(doc);
     if(!*response&&rc!=200){
+        if(rc==500&&!effects.uncertain){detail="internal server error";*plain=false;}
         if(!detail)detail=rc==501?"knowledge embedding configuration unsupported":
             rc==503?"knowledge write interrupted":"knowledge write failed";
         if(*plain)*response=strdup(detail);
