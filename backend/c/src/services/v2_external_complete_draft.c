@@ -19,6 +19,11 @@ struct vr_v2_external_complete_owner {
     char *retained_ticket,*retained_result,*job_before,*flow_before,*task_before,*siblings_before;
     char recovery_asset[37];
     char *recovery_proof,*assets_before;
+    /* Future owner binds the original environment selection, including
+     * absence vs empty value. No owner can be minted in this draft. */
+    bool backend_selection_owned,backend_present,subtitle_conflict;
+    const char *selected_backend;size_t selected_backend_len;
+    char subtitle_id[37],generation[16];char *subtitle_before;
 };
 static vr_v2_external_complete_owner *registered=NULL;
 
@@ -73,6 +78,7 @@ static void release(vr_v2_external_complete_owner *a){
     free(a->job_before);a->job_before=NULL;free(a->flow_before);a->flow_before=NULL;
     free(a->task_before);a->task_before=NULL;free(a->siblings_before);a->siblings_before=NULL;
     free(a->recovery_proof);a->recovery_proof=NULL;free(a->assets_before);a->assets_before=NULL;
+    free(a->subtitle_before);a->subtitle_before=NULL;
 }
 static bool exact(const char *a,size_t n,const char *b,size_t m){return a&&b&&n==m&&!memcmp(a,b,n);}
 static bool known_stage(const char *v){
@@ -231,20 +237,99 @@ static recovery_state recovery_qualify(vr_db_transaction *tx,vr_v2_external_comp
     memcpy(a->recovery_asset,asset,37U);return RECOVERY_MATCH;
 }
 
+/* Rust echo_selected() compares the actual environment string exactly
+ * to "index-echo". No case folding, fallback, or policy inference. */
+static bool ordinary_non_echo(const vr_v2_external_complete_owner *a){
+    if(!a->backend_selection_owned)return false;
+    const char *v=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+    if(a->backend_present){
+        return v&&a->selected_backend&&strlen(v)==a->selected_backend_len&&
+            !memcmp(v,a->selected_backend,a->selected_backend_len)&&strcmp(v,"index-echo")!=0;
+    }
+    return v==NULL&&a->selected_backend==NULL&&a->selected_backend_len==0U;
+}
+#define FLOW_ADVANCE "(to_jsonb(w)-'current_stage'-'updated_at')"
+#define SUBTITLE_KEY "('vr2:'||$2::uuid::text||':subtitle:'||$3::integer::text)"
+#define ORDINARY_SIBLINGS "SELECT COALESCE(jsonb_agg(data ORDER BY id),'[]'::jsonb)::text FROM" \
+    " (SELECT o.id,to_jsonb(o) AS data FROM operation_inbox o WHERE o.workflow_id=$2::uuid" \
+    " AND o.id<>$1::uuid AND o.operation_key<>" SUBTITLE_KEY " ORDER BY o.id LIMIT 501) AS originals"
+
+/* Rust insert_job idempotency is operation_key, not row state. Preserve
+ * even a preexisting foreign/nonpending row rather than repairing it. */
+static bool prepare_ordinary(vr_db_transaction *tx,vr_v2_external_complete_owner *a,
+    const char *id,const char *flow,const char *task,const char *generation,vr_error *e){
+    vr_db_result *r=NULL;bool ok=false;
+    if(!ordinary_non_echo(a))return false;
+    if(!vr_db_transaction_query(tx,"SELECT gen_random_uuid()::text",0,NULL,&r,e)||!rows(r,1,1)||
+        !uuid(vr_db_result_value(r,0,0,NULL),a->subtitle_id))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT CASE WHEN octet_length(to_jsonb(o)::text)<=4194304 THEN to_jsonb(o)::text END"
+        " FROM operation_inbox o WHERE o.operation_key=" SUBTITLE_KEY " AND $1::uuid IS NOT NULL",
+        3,(const char *const[]){id,flow,generation},&r,e))goto done;
+    if(rows(r,1,1)){
+        if(!(a->subtitle_before=snapshot(r,0)))goto done;
+        a->subtitle_conflict=true;
+    }else if(!rows(r,0,1))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!predicate(tx,"SELECT count(*)<=500 AND COALESCE(sum(octet_length(to_jsonb(a)::text)),0)<=4194304"
+        " FROM assets a WHERE a.task_id=$1::uuid",1,(const char *const[]){task},e)||
+        !vr_db_transaction_query(tx,ASSETS,1,(const char *const[]){task},&r,e)||!rows(r,1,1)||
+        !(a->assets_before=snapshot(r,0)))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!predicate(tx,"SELECT count(*)<=500 AND COALESCE(sum(octet_length(to_jsonb(o)::text)),0)<=4194304"
+        " FROM operation_inbox o WHERE o.workflow_id=$2::uuid AND o.id<>$1::uuid AND o.operation_key<>" SUBTITLE_KEY,
+        3,(const char *const[]){id,flow,generation},e)||
+        !vr_db_transaction_query(tx,ORDINARY_SIBLINGS,3,(const char *const[]){id,flow,generation},&r,e)||
+        !rows(r,1,1)||!(a->siblings_before=snapshot(r,0)))goto done;
+    memcpy(a->generation,generation,strlen(generation)+1U);
+    ok=ordinary_non_echo(a);
+done:vr_db_result_free(r);return ok;
+}
+
+static bool settle_ordinary(vr_db_transaction *tx,vr_db_pool *db,vr_v2_external_complete_owner *a,
+    const char *id,const char *flow,const char *task,const atomic_bool *cancel,vr_error *e){
+    vr_db_result *r=NULL;unsigned long changed=0;
+    if(!ordinary_non_echo(a)||!identity(tx,a,e)||!auth(db,a,id,cancel))return false;
+    bool ok=vr_db_transaction_query(tx,
+        "INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+        " VALUES($1::uuid,$2::uuid,$3::uuid,'subtitle',$4::integer,"
+        " 'vr2:'||$2::uuid::text||':subtitle:'||$4::integer::text,'{}'::jsonb,5,'rust-v2') ON CONFLICT(operation_key) DO NOTHING",
+        4,(const char *const[]){a->subtitle_id,flow,task,a->generation},&r,e)&&
+        vr_db_result_affected_rows(r,&changed)&&changed==(a->subtitle_conflict?0UL:1UL);
+    vr_db_result_free(r);
+    if(!ok||!ordinary_non_echo(a)||!identity(tx,a,e)||!auth(db,a,id,cancel)||
+        !command(tx,"UPDATE vr2_workflows SET current_stage='subtitle',updated_at=now() WHERE id=$1::uuid",
+        1,(const char *const[]){flow},true,e))return false;
+    if(a->subtitle_conflict){
+        if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox o WHERE o.operation_key=" SUBTITLE_KEY
+            " AND to_jsonb(o)=$4::jsonb AND $1::uuid IS NOT NULL)",
+            4,(const char *const[]){id,flow,a->generation,a->subtitle_before},e))return false;
+    }else if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox o WHERE o.id=$1::uuid AND o.operation_key=" SUBTITLE_KEY
+        " AND o.workflow_id=$2::uuid AND o.task_id=$4::uuid AND o.stage='subtitle' AND o.generation=$3::integer"
+        " AND o.runtime_engine='rust-v2' AND o.status='pending' AND o.request_json='{}'::jsonb AND o.max_attempts=5"
+        " AND o.attempt_count=0 AND o.result_json IS NULL AND o.lease_token IS NULL AND o.lease_until IS NULL"
+        " AND o.available_at=now() AND o.created_at=now() AND o.updated_at=now())",
+        4,(const char *const[]){a->subtitle_id,flow,a->generation,task},e))return false;
+    return predicate(tx,"SELECT (" ORDINARY_SIBLINGS ")::jsonb=$4::jsonb",
+        4,(const char *const[]){id,flow,a->generation,a->siblings_before},e)&&
+        predicate(tx,"SELECT (" ASSETS ")::jsonb=$2::jsonb",2,(const char *const[]){task,a->assets_before},e)&&
+        ordinary_non_echo(a);
+}
+
 unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complete_owner *a,
     const char *job_id,const char *ticket,size_t ticket_len,const char *result,size_t result_len,
     const atomic_bool *cancel,vr_v2_external_complete_outcome *outcome,char **response,size_t *response_len,vr_error *e){
-    char id[37],flow[37],task[37],stage[16],job_event[37],flow_event[37];
+    char id[37],flow[37],task[37],stage[16],job_event[37],flow_event[37],generation[16];
     const char *v;size_t n=0,encoded_len=0;
     yyjson_doc *incoming=NULL,*stored=NULL,*config=NULL,*proof=NULL;
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
-    unsigned int status=500U;bool replay=false,recovery=false;
+    unsigned int status=500U;bool replay=false,recovery=false,ordinary=false;
     if(!e)return 500U;
     if(!outcome||*outcome!=VR_V2_EXT_COMPLETE_HELD||!response||*response||!response_len||*response_len)
         return fail(e,400U,VR_ERROR_INVALID_ARGUMENT,"external complete output is not empty");
     if(!uuid(job_id,id))return fail(e,400U,VR_ERROR_INVALID_ARGUMENT,"invalid job UUID");
     if(!auth(db,a,id,cancel)||a->used||a->attempt_active||a->retained_ticket||a->retained_result||
-        a->job_before||a->flow_before||a->task_before||a->siblings_before||a->recovery_proof||a->assets_before||
+        a->job_before||a->flow_before||a->task_before||a->siblings_before||a->recovery_proof||a->assets_before||a->subtitle_before||
         !exact(ticket,ticket_len,a->ticket,a->ticket_len)||!exact(result,result_len,a->result,a->result_len))
         return fail(e,501U,VR_ERROR_UNAVAILABLE,"external complete authority held");
     a->used=true;*outcome=VR_V2_EXT_COMPLETE_PREWRITE;
@@ -261,7 +346,10 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
     if(!rows(r,1,5)||!uuid(vr_db_result_value(r,0,0,NULL),flow)||!uuid(vr_db_result_value(r,0,1,NULL),task)||
         !(v=vr_db_result_value(r,0,2,NULL))||!vr_db_result_value(r,0,3,NULL)||!vr_db_result_value(r,0,4,NULL))goto done;
     if(!known_stage(v)){status=fail(e,400U,VR_ERROR_INVALID_ARGUMENT,"bad stage");goto done;}
-    memcpy(stage,v,strlen(v)+1U);vr_db_result_free(r);r=NULL;
+    memcpy(stage,v,strlen(v)+1U);
+    v=vr_db_result_value(r,0,3,NULL);
+    if(!v||strlen(v)>=sizeof(generation))goto done;
+    memcpy(generation,v,strlen(v)+1U);vr_db_result_free(r);r=NULL;
     if(!vr_db_transaction_query(tx,"SELECT upper(status::text) FROM tasks WHERE id=$1::uuid FOR UPDATE",1,(const char *const[]){task},&r,e)||
         !rows(r,1,1)||!(v=vr_db_result_value(r,0,0,NULL)))goto done;
     bool canceled=!strcmp(v,"CANCELED");vr_db_result_free(r);r=NULL;
@@ -294,9 +382,9 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
     }
     if(strcmp(v,"awaiting")||!running||canceled){status=fail(e,409U,VR_ERROR_CONFLICT,"workflow not awaiting this external operation");goto done;}
     vr_db_result_free(r);r=NULL;
-    /* Terminal Cleanup, manual-only Download, or source recovery. SQL NULL
-     * proof absence differs from JSON null; present invalid proof is held,
-     * never routed to manual-only even if that flag is true. */
+    /* Cleanup, manual-only Download, source recovery, or ordinary
+     * non-Echo Download. SQL NULL proof absence differs from JSON null;
+     * present invalid proof cannot fall through to another branch. */
     bool download=!strcmp(stage,"download");
     if(!download&&strcmp(stage,"cleanup"))goto held;
     if(!(incoming=typed_doc(result,result_len))||!auth(db,a,id,cancel)||!identity(tx,a,e))goto held;
@@ -308,7 +396,9 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
             " FROM vr2_workflows WHERE id=$1::uuid",1,(const char *const[]){flow},&r,e)||!rows(r,1,3))goto held;
         v=vr_db_result_value(r,0,0,NULL);if(!v)goto held;
         if(!strcmp(v,"t")){
-            v=vr_db_result_value(r,0,2,NULL);if(!v||strcmp(v,"t"))goto held;
+            v=vr_db_result_value(r,0,2,NULL);if(!v||(strcmp(v,"t")&&strcmp(v,"f")))goto held;
+            ordinary=!strcmp(v,"f");
+            if(ordinary&&!ordinary_non_echo(a))goto held;
         }else if(!strcmp(v,"f")){
             recovery=true;
             v=vr_db_result_value(r,0,1,&n);proof=typed_doc(v,n);
@@ -325,19 +415,19 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
     }
     a->retained_result=canonical(incoming,&encoded_len);a->retained_ticket=copy(ticket,ticket_len);
     if(!a->retained_ticket||!a->retained_result||!encoded_len)goto held;
-    /* Cleanup reads configuration before selecting the absent next stage;
-     * both Download terminal branches exit earlier without generic config
-     * decoding. Preserve physical config without media/storage I/O. */
+    /* Cleanup and ordinary Download load typed configuration before
+     * next-stage selection; terminal Download branches return earlier. */
     if(!vr_db_transaction_query(tx,"SELECT CASE WHEN octet_length(w.request_json::text)<=1048576 THEN w.request_json::text END,"
         " CASE WHEN octet_length(" JOB_PRE "::text)<=4194304 THEN " JOB_PRE "::text END,"
-        " CASE WHEN octet_length(" FLOW_PRE "::text)<=4194304 THEN " FLOW_PRE "::text END,"
+        " CASE WHEN octet_length(to_jsonb(w)::text)<=4194304 THEN"
+        " (CASE WHEN $6::boolean THEN " FLOW_ADVANCE " ELSE " FLOW_PRE " END)::text END,"
         " CASE WHEN octet_length(to_jsonb(t)::text)<=4194304 THEN"
         " (CASE WHEN $5::boolean THEN " TASK_PRE " ELSE to_jsonb(t) END)::text END,"
         " gen_random_uuid()::text,gen_random_uuid()::text FROM operation_inbox j JOIN pipeline_runs w ON w.id=j.workflow_id"
         " JOIN tasks t ON t.id=j.task_id WHERE j.id=$1::uuid AND w.id=$2::uuid AND t.id=$3::uuid"
         " AND j.runtime_engine='rust-v2' AND w.engine='rust-v2' AND w.task_id=t.id AND j.stage=$4::text",
-        5,(const char *const[]){id,flow,task,stage,recovery?"true":"false"},&r,e)||!rows(r,1,6))goto held;
-    if(!download){
+        6,(const char *const[]){id,flow,task,stage,recovery?"true":"false",ordinary?"true":"false"},&r,e)||!rows(r,1,6))goto held;
+    if(!download||ordinary){
         v=vr_db_result_value(r,0,0,&n);config=typed_doc(v,n);
         if(!config)goto held;
     }
@@ -345,21 +435,29 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
     a->job_before=snapshot(r,1);a->flow_before=snapshot(r,2);a->task_before=snapshot(r,3);
     if(!a->job_before||!a->flow_before||!a->task_before)goto held;
     vr_db_result_free(r);r=NULL;
-    if(!predicate(tx,"SELECT count(*)<=500 AND COALESCE(sum(octet_length(to_jsonb(o)::text)),0)<=4194304"
-        " FROM operation_inbox o WHERE o.workflow_id=$2::uuid AND o.id<>$1::uuid",2,(const char *const[]){id,flow},e)||
-        !vr_db_transaction_query(tx,SIBLINGS,2,(const char *const[]){id,flow},&r,e)||!rows(r,1,1)||
-        !(a->siblings_before=snapshot(r,0)))goto held;
-    vr_db_result_free(r);r=NULL;
-    if(!identity(tx,a,e)||!auth(db,a,id,cancel))goto held;
-    memcpy(a->task_id,task,37U);memcpy(a->flow_id,flow,37U);memcpy(a->job_event,job_event,37U);memcpy(a->flow_event,flow_event,37U);
+    if(ordinary){
+        if(!prepare_ordinary(tx,a,id,flow,task,generation,e))goto held;
+    }else{
+        if(!predicate(tx,"SELECT count(*)<=500 AND COALESCE(sum(octet_length(to_jsonb(o)::text)),0)<=4194304"
+            " FROM operation_inbox o WHERE o.workflow_id=$2::uuid AND o.id<>$1::uuid",2,(const char *const[]){id,flow},e)||
+            !vr_db_transaction_query(tx,SIBLINGS,2,(const char *const[]){id,flow},&r,e)||!rows(r,1,1)||
+            !(a->siblings_before=snapshot(r,0)))goto held;
+        vr_db_result_free(r);r=NULL;
+    }
+    if(!identity(tx,a,e)||!auth(db,a,id,cancel)||(ordinary&&!ordinary_non_echo(a)))goto held;
+    memcpy(a->task_id,task,37U);memcpy(a->flow_id,flow,37U);memcpy(a->job_event,job_event,37U);
+    if(!ordinary)memcpy(a->flow_event,flow_event,37U);
     memcpy(a->attempted_stage,stage,strlen(stage)+1U);
     a->attempt_active=true;*outcome=VR_V2_EXT_COMPLETE_WRITE_ROLLBACK_UNCONFIRMED;
     if(!command(tx,"UPDATE vr2_jobs SET state='succeeded',result=$2::jsonb,last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now() WHERE id=$1::uuid",
         2,(const char *const[]){id,a->retained_result},true,e)||!identity(tx,a,e)||!auth(db,a,id,cancel)||
         !command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " VALUES($3::uuid,$2::uuid,$1::uuid,'job.succeeded',jsonb_build_object('stage',$5::text,'result',$4::jsonb))",
-        5,(const char *const[]){id,flow,job_event,a->retained_result,stage},true,e)||!identity(tx,a,e)||!auth(db,a,id,cancel)||
-        !command(tx,"UPDATE vr2_workflows SET state='succeeded',updated_at=now() WHERE id=$1::uuid",1,(const char *const[]){flow},true,e)||
+        5,(const char *const[]){id,flow,job_event,a->retained_result,stage},true,e)||!identity(tx,a,e)||!auth(db,a,id,cancel))goto held;
+    if(ordinary){
+        if(!settle_ordinary(tx,db,a,id,flow,task,cancel,e))goto held;
+    }else{
+    if(!command(tx,"UPDATE vr2_workflows SET state='succeeded',updated_at=now() WHERE id=$1::uuid",1,(const char *const[]){flow},true,e)||
         !identity(tx,a,e)||!auth(db,a,id,cancel))goto held;
     if(recovery){
         /* Original SourceRecovery branch changes only this task after
@@ -373,21 +471,23 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
                 2,(const char *const[]){task,a->assets_before},e))goto held;
     }else if(!command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES($3::uuid,$2::uuid,$1::uuid,'workflow.succeeded','{}'::jsonb)",
         3,(const char *const[]){id,flow,flow_event},true,e))goto held;
+    }
     if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox j WHERE j.id=$1::uuid AND j.workflow_id=$2::uuid AND j.task_id=$3::uuid"
         " AND j.status='succeeded' AND j.last_error IS NULL AND j.lease_token IS NULL AND j.lease_until IS NULL"
         " AND j.finished_at=now() AND j.updated_at=now() AND " JOB_PRE "=$4::jsonb)"
         " AND EXISTS(SELECT 1 FROM pipeline_runs w WHERE w.id=$2::uuid AND w.task_id=$3::uuid"
-        " AND w.state='succeeded' AND w.updated_at=now() AND " FLOW_PRE "=$5::jsonb)"
+        " AND w.updated_at=now() AND (($14::boolean AND w.state='running' AND w.current_stage='subtitle' AND " FLOW_ADVANCE "=$5::jsonb)"
+        " OR (NOT $14::boolean AND w.state='succeeded' AND " FLOW_PRE "=$5::jsonb)))"
         " AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=$3::uuid AND"
         " (($12::boolean AND t.status='downloaded'::task_status AND t.error_code IS NULL AND t.error_message IS NULL"
         " AND t.updated_at=now() AND " TASK_PRE "=$6::jsonb) OR (NOT $12::boolean AND to_jsonb(t)=$6::jsonb)))"
         " AND EXISTS(SELECT 1 FROM workflow_events WHERE id=$7::uuid AND workflow_id=$2::uuid AND job_id=$1::uuid AND kind='job.succeeded'"
         " AND details=jsonb_build_object('stage',$11::text,'result',$9::jsonb))"
-        " AND EXISTS(SELECT 1 FROM workflow_events WHERE id=$8::uuid AND workflow_id=$2::uuid AND job_id=$1::uuid"
+        " AND ($14::boolean OR EXISTS(SELECT 1 FROM workflow_events WHERE id=$8::uuid AND workflow_id=$2::uuid AND job_id=$1::uuid"
         " AND kind=CASE WHEN $12::boolean THEN 'workflow.source_recovered' ELSE 'workflow.succeeded' END"
-        " AND details=CASE WHEN $12::boolean THEN jsonb_build_object('asset_id',$13::uuid) ELSE '{}'::jsonb END)"
-        " AND (" SIBLINGS ")::jsonb=$10::jsonb",
-        13,(const char *const[]){id,flow,task,a->job_before,a->flow_before,a->task_before,job_event,flow_event,a->retained_result,a->siblings_before,stage,recovery?"true":"false",recovery?a->recovery_asset:NULL},e))goto held;
+        " AND details=CASE WHEN $12::boolean THEN jsonb_build_object('asset_id',$13::uuid) ELSE '{}'::jsonb END))"
+        " AND ($14::boolean OR (" SIBLINGS ")::jsonb=$10::jsonb)",
+        14,(const char *const[]){id,flow,task,a->job_before,a->flow_before,a->task_before,job_event,ordinary?NULL:flow_event,a->retained_result,a->siblings_before,stage,recovery?"true":"false",recovery?a->recovery_asset:NULL,ordinary?"true":"false"},e))goto held;
     /* JSONB semantic comparison above is only structural ledger proof.
      * Prove both stored result and event result retain exact typed Value. */
     if(!vr_db_transaction_query(tx,"SELECT j.result::text,e.details->'result' FROM vr2_jobs j JOIN workflow_events e"
@@ -397,12 +497,12 @@ unsigned int vr_v2_external_complete_draft(vr_db_pool *db,vr_v2_external_complet
         if(!stored||!value_equal(yyjson_doc_get_root(stored),yyjson_doc_get_root(incoming)))goto held;
     }
     vr_db_result_free(r);r=NULL;
-    if(!identity(tx,a,e)||!auth(db,a,id,cancel))goto held;
+    if(!identity(tx,a,e)||!auth(db,a,id,cancel)||(ordinary&&!ordinary_non_echo(a)))goto held;
     *outcome=VR_V2_EXT_COMPLETE_COMMIT_UNKNOWN;
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto held;}tx=NULL;
     a->commit_acknowledged=true;*outcome=VR_V2_EXT_COMPLETE_ACK_RETAINED;
 acknowledged:
-    if(!auth(db,a,id,cancel))goto held;
+    if(!auth(db,a,id,cancel)||(ordinary&&!ordinary_non_echo(a)))goto held;
     {
         const char body[]="{\"status\":\"committed\"}";
         char *prepared=copy(body,sizeof(body)-1U);if(!prepared)goto held;
