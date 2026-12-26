@@ -56,6 +56,9 @@ static const char detail_query[] =
     " SELECT severity::text,n::text,CASE WHEN severity=0 AND n=1 AND bytes<=4194304 THEN"
     " (SELECT data::text FROM projected) END FROM bounds";
 
+/* Internal exact detail projection, shared with the dormant pause controller. */
+const char *vr_workflow_detail_projection_sql(void) { return detail_query; }
+
 static bool canonical_uuid(const char *id) {
     if (id == NULL || strlen(id) != 36U) return false;
     for (size_t i = 0U; i < 36U; ++i) {

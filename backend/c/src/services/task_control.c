@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/task_control.h"
+#include "workflow_pause_sql.h"
 
 #include "videoroll/crypto.h"
 #include "videoroll/task_publish_reconcile.h"
@@ -73,30 +74,6 @@ static const char add_cancel_outbox_sql[] =
     " WHERE NOT EXISTS(SELECT 1 FROM outbox_events WHERE operation_key=$4)";
 static const char cancel_run_sql[] =
     "UPDATE pipeline_runs SET state='cancel_requested',updated_at=now() WHERE id=$1::uuid";
-static const char render_jobs_lock_sql[] =
-    "SELECT id FROM operation_inbox WHERE workflow_id=$1::uuid"
-    " AND runtime_engine='rust-v2' AND stage IN ('render','dubbing')"
-    " AND status='awaiting' ORDER BY id FOR UPDATE";
-static const char pause_render_executions_sql[] =
-    "UPDATE render_executions e SET state='paused',"
-    " lease_until=CASE WHEN e.lease_until>now() THEN e.lease_until ELSE NULL END,"
-    " error_message='workflow paused',finished_at=NULL,updated_at=now()"
-    " FROM operation_inbox j,pipeline_runs w,tasks t"
-    " WHERE e.runtime_engine='rust-v2' AND e.workflow_id=$1::uuid"
-    " AND e.state IN ('queued','running','uploading','paused')"
-    " AND j.id=e.job_id AND j.runtime_engine='rust-v2'"
-    " AND j.stage IN ('render','dubbing') AND j.status='awaiting'"
-    " AND j.task_id=e.task_id AND j.workflow_id=e.workflow_id"
-    " AND j.external_ticket=e.id::text"
-    " AND w.id=e.workflow_id AND w.engine='rust-v2' AND w.task_id=e.task_id"
-    " AND t.id=e.task_id AND t.runtime_owner='rust'";
-static const char queue_subtitle_jobs_sql[] =
-    "UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,"
-    "updated_at=now() FROM vr2_jobs j WHERE j.workflow_id=$1::uuid"
-    " AND j.stage='subtitle' AND s.id=j.id AND s.operation_key=j.operation_key"
-    " AND s.status::text='running'";
-static const char pause_workflow_sql[] =
-    "UPDATE vr2_workflows SET state='paused',updated_at=now() WHERE id=$1::uuid";
 static const char resume_workflow_sql[] =
     "UPDATE vr2_workflows SET state='running',updated_at=now() WHERE id=$1::uuid";
 static const char stop_task_sql[] =

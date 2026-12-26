@@ -907,6 +907,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_library(vr_v2_publish_unknown_draft STATIC EXCLUDE_FROM_ALL src/services/v2_publish_unknown_draft.c)
         target_link_libraries(vr_v2_publish_unknown_draft PRIVATE vr_v2_workflow_read vr_db vr_app PkgConfig::ICU_UC)
         target_compile_options(vr_v2_publish_unknown_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        # Dormant native V2 pause; shares the exact fixture-only WorkflowInfo projection.
+        add_library(vr_v2_workflow_pause_draft STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_pause_draft.c)
+        target_link_libraries(vr_v2_workflow_pause_draft PRIVATE vr_v2_workflow_read vr_services)
+        target_compile_options(vr_v2_workflow_pause_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant fixed RAG V2 settings owner, no active HTTP/installation.
         add_library(vr_rag_settings_v2_draft STATIC EXCLUDE_FROM_ALL src/services/rag_settings_v2_draft.c)
         target_link_libraries(vr_rag_settings_v2_draft PRIVATE vr_db vr_app vr_yyjson)
