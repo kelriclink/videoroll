@@ -213,6 +213,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_knowledge_import_validate.c
         src/services/subtitle_knowledge_import_rows.c
         src/services/subtitle_knowledge_term.c
+        src/services/subtitle_embedding_text.c
         src/services/subtitle_knowledge_execution.c
         src/services/subtitle_providers.c
         src/services/subtitle_remote_models.c
@@ -677,7 +678,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_rag_lexical_candidates_fixture PRIVATE vr_yyjson PkgConfig::ICU_UC)
     target_compile_options(vr_rag_lexical_candidates_fixture PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     add_executable(vr_subtitle_embedding_text_fixture EXCLUDE_FROM_ALL
-        tests/subtitle_embedding_text_fixture.c src/services/subtitle_embedding_text.c)
+        tests/subtitle_embedding_text_fixture.c)
     target_link_libraries(vr_subtitle_embedding_text_fixture PRIVATE vr_services vr_crypto)
     target_compile_options(vr_subtitle_embedding_text_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Synthetic knowledge-create vector bind tuple only, no SQL/model.
@@ -688,18 +689,18 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_knowledge_write_row_driver PRIVATE vr_yyjson PkgConfig::ICU_UC m)
     target_compile_options(vr_knowledge_write_row_driver PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     add_executable(vr_knowledge_vector_bind_test EXCLUDE_FROM_ALL
-        tests/knowledge_vector_bind.c src/services/knowledge_vector_bind.c src/services/subtitle_embedding_text.c)
+        tests/knowledge_vector_bind.c src/services/knowledge_vector_bind.c)
     target_link_libraries(vr_knowledge_vector_bind_test PRIVATE vr_services vr_crypto)
     target_compile_options(vr_knowledge_vector_bind_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # Synthetic vector-aware dictionary promotion internal row only.
     add_executable(vr_dictionary_vector_row_test EXCLUDE_FROM_ALL
         tests/dictionary_vector_row.c src/services/dictionary_vector_row.c
-        src/services/knowledge_vector_bind.c src/services/subtitle_embedding_text.c)
+        src/services/knowledge_vector_bind.c)
     target_link_libraries(vr_dictionary_vector_row_test PRIVATE vr_services vr_crypto)
     target_compile_options(vr_dictionary_vector_row_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     # Synthetic virtual knowledge rebuild batch loop only, no SQL/model.
     add_executable(vr_rebuild_virtual_batch_test EXCLUDE_FROM_ALL
-        tests/rebuild_virtual_batch.c src/services/rebuild_virtual_batch.c src/services/subtitle_embedding_text.c)
+        tests/rebuild_virtual_batch.c src/services/rebuild_virtual_batch.c)
     target_link_libraries(vr_rebuild_virtual_batch_test PRIVATE vr_services vr_crypto)
     target_compile_options(vr_rebuild_virtual_batch_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     add_executable(vr_subtitle_embedding_vector_test tests/subtitle_embedding_vector.c)
