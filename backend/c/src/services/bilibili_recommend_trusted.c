@@ -32,16 +32,31 @@ static int parse_input(const char *body,size_t n,input *in,bool *plain,vr_error 
         if(e->code==VR_ERROR_OUT_OF_MEMORY)return 500;
         *plain=true;return fail(e,400,"Failed to parse the request body as JSON");
     }
-    if(!vr_json_root_is_object(doc)||vr_json_object_key_count(doc,"task_id")>1U||
-       vr_json_object_key_count(doc,"text")>1U)goto done;
-    if(vr_json_object_has(doc,"task_id")&&!vr_json_object_is_null(doc,"task_id")){
+    /* Rust TypeRecommendRequest declares task_id: Option<Uuid>, then
+     * text: Option<String>. Serde struct sequence requires exactly those
+     * two positions; null is an explicit None. Object missing fields
+     * remain optional and duplicate known keys stay a typed rejection. */
+    vr_json_value root=vr_json_root_value(doc),task=NULL,text=NULL;
+    if(vr_json_root_is_object(doc)){
+        if(vr_json_object_key_count(doc,"task_id")>1U||
+           vr_json_object_key_count(doc,"text")>1U)goto done;
+        task=vr_json_object_get_value(doc,root,"task_id");
+        text=vr_json_object_get_value(doc,root,"text");
+    }else{
+        size_t count=0U;
+        if(!vr_json_array_size(doc,&count)||count!=2U)goto done;
+        task=vr_json_array_get_value(doc,root,0U);
+        text=vr_json_array_get_value(doc,root,1U);
+        if(!task||!text)goto done;
+    }
+    if(task&&!vr_json_value_is_null(doc,task)){
         const char *s;size_t len;
-        if(!vr_json_object_string(doc,"task_id",&s,&len))goto done;
+        if(!vr_json_value_is_string(doc,task,&s,&len))goto done;
         if(!recommendation_uuid(s,len,in->task))goto done;
     }
-    if(vr_json_object_has(doc,"text")&&!vr_json_object_is_null(doc,"text")){
+    if(text&&!vr_json_value_is_null(doc,text)){
         const char *s;size_t len;
-        if(!vr_json_object_string(doc,"text",&s,&len))goto done;
+        if(!vr_json_value_is_string(doc,text,&s,&len))goto done;
         if(memchr(s,0,len)){status=501;goto done;}
         in->text.s=malloc(len+1U);if(!in->text.s){status=500;goto done;}
         memcpy(in->text.s,s,len);in->text.s[len]=0;in->text.n=len;

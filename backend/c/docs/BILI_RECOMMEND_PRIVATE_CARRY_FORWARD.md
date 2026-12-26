@@ -80,3 +80,10 @@ unqualified; this is not production cutover.
   fixture is claimed executed. Need independent static review, normal
   C build, isolated DB testing and separately configured exact H1 builds.
   Never run the fixed public-pin provider core as a routine fixture.
+
+Independent source follow-up: typed preflight and private core now accept
+exact two-position Serde struct sequences in declaration order
+`[task_id, text]`, including explicit null values. Too few/many positions
+and wrong types remain 422; projected string NUL retains conservative
+501. Known object duplicates/missing fields unchanged. Deferred pure
+fixture expanded, not executed; default transport remains held.

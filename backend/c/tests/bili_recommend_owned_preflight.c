@@ -16,6 +16,17 @@ int main(void){
     check("{\"task_id\":null,\"text\":null}",200,false);
     check("{\"task_id\":\"764B1031-BA54-4AFE-B2D7-15929D484C4A\",\"text\":\"测试\",\"ignored\":17}",200,false);
     check("{\"task_id\":\"764b1031ba544afeb2d715929d484c4a\"}",200,false);
+    check("[null,null]",200,false);
+    check("[null,\"text\"]",200,false);
+    check("[\"764B1031-BA54-4AFE-B2D7-15929D484C4A\",null]",200,false);
+    check("[\"764b1031ba544afeb2d715929d484c4a\",\"测试\"]",200,false);
+    check("[]",422,true);
+    check("[null]",422,true);
+    check("[null,null,null]",422,true);
+    check("[1,null]",422,true);
+    check("[null,1]",422,true);
+    check("[\"text\",null]",422,true);
+    check("[null,\"a\\u0000b\"]",501,false);
     check("{",400,true);
     check("{\"text\":1}",422,true);
     check("{\"task_id\":\"invalid\"}",422,true);
@@ -27,6 +38,9 @@ int main(void){
     assert(vr_bili_recommend_trusted(NULL,"{}",2U,&cancel,&stop,&response,&plain,&e)==501);
     assert(!response&&!plain);
     assert(vr_bili_recommend_owned_deadline(NULL,"{}",2U,&cancel,&stop,INT64_MAX,&response,&plain,&e)==501);
+    assert(!response&&!plain);
+    const char seq[]="[null,\"text\"]";
+    assert(vr_bili_recommend_owned_deadline(NULL,seq,strlen(seq),&cancel,&stop,INT64_MAX,&response,&plain,&e)==501);
     assert(!response&&!plain);
     const char cookie[]="{\"cookie_enc\":null,\"sessdata_enc\":\"dbplain:v1:test-session\",\"bili_jct_enc\":\"dbplain:v1:test-xsrf\"}";
     char *header=NULL;size_t n=0U;
