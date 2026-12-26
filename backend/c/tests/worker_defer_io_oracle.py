@@ -66,7 +66,7 @@ for name, flags in (("checkpoint", "false,false"), ("tick", "true,false"), ("run
     start = guard.index("bool vr_download_recovery_" + name + "(")
     end = guard.index("\n}", start)
     wrapper = guard[start:end]
-    assert wrapper.count("download_recovery_checkpoint(") == 1
+    assert wrapper.count("return download_recovery_checkpoint(") == 1
     assert ("return download_recovery_checkpoint(database,config,task_id,workflow_id,"
             + flags + ",settled,error);") in wrapper
 
