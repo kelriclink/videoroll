@@ -431,12 +431,19 @@ static int serve(permit_context *p,vr_db_pool *db){
             else {f->auth=true;status=read_body(f,p->fd,&p->stop,p->deadline,length);}
         }
     }
+    bool attempted=false;
     if(!status){
         if(!permit(p))status=-1;
-        else if(authorize)status=(int)vr_desktop_grants_authorize_guarded(db,FIXTURE_SECRET,&gate,cookies,count,&scope.h,permit,p,p->db->marker,&grant);
-        else status=(int)vr_desktop_grants_issue_guarded(db,FIXTURE_SECRET,&gate,cookies,count,
-            (vr_desktop_span){f->body,f->body_n},permit,p,p->db->marker,&grant);
+        else {
+            attempted=true;
+            if(authorize)status=(int)vr_desktop_grants_authorize_guarded(db,FIXTURE_SECRET,&gate,cookies,count,&scope.h,permit,p,p->db->marker,&grant);
+            else status=(int)vr_desktop_grants_issue_guarded(db,FIXTURE_SECRET,&gate,cookies,count,
+                (vr_desktop_span){f->body,f->body_n},permit,p,p->db->marker,&grant);
+        }
     }
+    /* Never disclose a durable effect under a stale parent/DB epoch.
+     * Early no-effect errors still need not consume unread client body. */
+    if(attempted&&!permit(p))status=-1;
     int rc=status<0||!respond(p,(unsigned)status,&grant)?1:0;
     vr_desktop_grants_reply_clear(&grant);vr_crypto_clear(&scope,sizeof(scope));
     if(f->body){vr_crypto_clear(f->body,f->body_cap?f->body_cap:1U);free(f->body);}

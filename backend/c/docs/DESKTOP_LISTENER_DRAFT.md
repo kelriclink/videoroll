@@ -68,3 +68,10 @@ remains disabled, and GET inventory is partial/inventory-only. Real trusted
 proxy provenance, cookie epoch/config rotation, raw ingress integration,
 transport uncertainty, and hardened isolated fixture process/trace/PG
 cleanup are HOLD pending independent runtime qualification.
+
+Postcommit and final response qualification are independent fences. If the
+parent/socket/path identity or deadline changes during commit, the committed
+effect cannot be rolled back or retried. No token or successful authorization
+is disclosed after the failed guard; the private connection closes. The
+fixture is still HOLD for runtime execution until process-group/trace and
+disposable DB cleanup have been independently hardened and checked.

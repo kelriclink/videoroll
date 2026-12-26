@@ -224,6 +224,9 @@ static unsigned issue_core(vr_db_pool *db,const char *secret,
             if(!permit(permit_context)){status=503U;detail="desktop request interrupted";break;}
             bool committed=vr_db_transaction_commit(tx,&err);tx=NULL;
             if(!committed){status=500U;detail=internal;break;}
+            /* Commit is already durable; failed delivery requalification
+             * cannot imply rollback or another token attempt. */
+            if(!permit(permit_context)){status=503U;detail="desktop request interrupted";break;}
         }
         if(affected==1UL){
             memcpy(reply->token,token,sizeof(reply->token));
@@ -348,7 +351,9 @@ static unsigned authorize_core(vr_db_pool *db,const char *secret,
         status=500U;detail=internal;goto done;
     }}
     if(permit&&!permit(permit_context)){status=503U;detail="desktop request interrupted";goto done;}
-    if(!vr_db_transaction_commit(tx,&err)){status=500U;detail=internal;}tx=NULL;
+    if(!vr_db_transaction_commit(tx,&err)){status=500U;detail=internal;}
+    else if(permit&&!permit(permit_context)){status=503U;detail="desktop request interrupted";}
+    tx=NULL;
 done:
     vr_db_result_free(row);vr_db_result_free(time_row);vr_db_result_free(update);
     if(tx)vr_db_transaction_rollback(tx);
