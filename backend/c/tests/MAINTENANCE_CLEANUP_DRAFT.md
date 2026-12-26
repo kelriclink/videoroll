@@ -27,3 +27,29 @@ References: original terminal/workdir lease, scan, unsafe/reference recheck, nat
 - The same transaction holds lease row and task/reference/candidate proofs while staging. Workdir repeats exact disk classifier before staging using the existing transaction, not a borrowed pool snapshot. A root-bound scope tracks every live lease, owned transaction, staged descriptor and commit outcome. Pre-commit failure restores prior stages in reverse order before rollback; unknown commit or uncertain file effect retains ownership and holds all later mutation/release.
 - Journals use exclusive no-follow named descriptor identity, fsync prior to rename, root/parent/object inode+mount and exact key/lease/system identity, allocation and metadata-tree fingerprint (not full media-content hash), no-replace rename, directory synchronization, and durable staged/restore/commit/delete/finalized phases. A failed rename is only recorded as aborted if original name/identity and quarantine absence are re-proven. Confirmed database commit alone permits finalization. Partial final deletion or any uncertain identity/sync retains the exact journal and pinned descriptors. Scope close refuses retained evidence/active transactions or leases; a new binder refuses a nonempty quarantine. Journal recovery is not yet implemented and requires a separate read-only recovery/verified DB outcome operator. No actual root/file mutation, deletion, database, build, test or deployment has been executed.
 - Production gates, HTTP activation and route inventory remain unchanged. Original full outer terminal 20k/32-task progress, missing/pending failure semantics, YouDub cache and attached receipt retirement, cross-runtime producer cooperation and actual Rust/C differential qualification are still held. Even isolated synthetic qualification requires independently owned private DB/container/label/socket, recursively private mount/no-route net, exact root and all producer/process absence, and reviewed journal/crash/rollback/cleanup proof. No marker-only or generated-root execution.
+
+
+## Qualified workdir zero-candidate HTTP subset (source only)
+
+Rust post_cleanup is State-only, checks exact 1/true allow flag, acquires the
+shared app_settings row lease, scans and iterates only initial reclaimable
+entries, then scans again and releases (release failure takes priority).
+The C deferred authenticated POST now uses the same lease acquisition,
+initial real read-only report, an O(n) check of every initial reclaimable
+flag and aggregate count, and a second real report only if the original
+iteration would be empty. A successful response is the actual after report;
+no fake receipt, no path supplied by the client, no unlink/rename/staging.
+If the initial scan identifies any reclaimable entry, return 501 with no
+file changes and exact conditional owner release. Live existing owner is
+409; disabled gate remains the original 409. An unconfirmed release returns
+500 instead of a success, and replacing the owner cannot clear the new
+owner's lease. Changed initial non-reclaimable entries may appear in the
+after report exactly as Rust allows; they have not been deleted.
+
+The positive subset is partial/inventory_only; actual deletion, raw
+ingress breadth, worker ownership and qualified private quarantine remain
+held. The deferred source fixture extends workdir_cleanup_lock_differential
+with real Rust/C empty/recent no-op comparisons, live owner conflict and
+aged C-only canary hold. Its longstanding external process/PG wrapper
+must independently clear fixture ownership review before execution.
+No compile, test, actual DB/source cleanup or production call performed.

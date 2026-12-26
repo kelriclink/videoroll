@@ -22,4 +22,6 @@ int vr_workdir_cleanup_acquire(vr_db_pool *db,vr_workdir_cleanup_lease *lease,co
  * retained owner conditionally even after a failed renewal. */
 bool vr_workdir_cleanup_renew(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *error);
 bool vr_workdir_cleanup_release(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *error);
+/* No-op controller requires an exact observed owner release before a receipt. */
+bool vr_workdir_cleanup_release_checked(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *error);
 #endif

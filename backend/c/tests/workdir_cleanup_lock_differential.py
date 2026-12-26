@@ -1,6 +1,7 @@
 """Shared workdir cleanup lease parity only. Actual Rust endpoint uses a
-dedicated empty root; C test binary has no scan/delete function and C route
-remains disabled. Disposable PG18. No real workdir or production DB.
+dedicated empty root; C test binary has no scan/delete function.
+The separate C HTTP route qualifies only the zero-candidate receipt and
+holds candidates without deleting. Disposable PG18. No real workdir or production DB.
 """
 import datetime,json,subprocess,tempfile,pathlib,os,time,re
 from concurrent.futures import ThreadPoolExecutor
@@ -161,13 +162,36 @@ def main():
                         assert locked["status"]==500 and duration<1.5 and snapshot()==before,(locked,duration)
                     finally:holder.wait(timeout=6)
                     print("PASS single-owner cross-process contention (first/existing rows), Rust rejects live C lease, owner-only renewal/expiry/release, TTL clamps, malformed/oversized/held row fail closed",flush=True)
+                if gate=="true":
+                    seed(extra);expected_empty=request(rust[2]);assert expected_empty[0]==200
+                    assert snapshot()["v"]==extra
+                    # Rust provably has no deletion candidate here: recent invalid YouTube name.
+                    recent=empty/"youtube"/"recent-invalid";recent.mkdir(parents=True)
+                    (recent/"canary").write_bytes(b"owned workdir no-op")
+                    expected_recent=request(rust[2]);assert expected_recent[0]==200
+                    assert expected_recent[1]["scanned_dirs"]==1 and expected_recent[1]["reclaimable_dirs"]==0
+                    assert (recent/"canary").read_bytes()==b"owned workdir no-op"
+                    # C comparison will happen below, before changing mtimes.
                 f.stop(rust);instances.clear()
             if not fast:predicate_oracle(root)
-            # Original C route intentionally stays 501 (never acquire or delete).
-            seed(extra);before=snapshot()
-            c=f.start(f.C,root,db);instances.append(c)
-            assert request(c[2])[0]==501 and snapshot()==before and not list(empty.iterdir())
-            print("PASS C HTTP remains501; all actual Rust workdir roots explicitly empty")
+            # Exact zero-candidate HTTP path: retained recent entry,
+            # shared owner release, active owner conflict, and hard hold on
+            # a newly aged private candidate. Never invoke Rust on old canary.
+            seed(extra);c=f.start(f.C,root,db);instances.append(c)
+            assert request(c[2])==expected_recent and snapshot()["v"]==extra
+            assert request(c[2],False)[0]==401 and snapshot()["v"]==extra
+            future_owner=dict(extra,lock_owner="python:live",lock_until=iso(future))
+            seed(future_owner);before=snapshot()
+            assert request(c[2])==(409,{"detail":"conflict: workdir cleanup already running"})
+            assert snapshot()==before
+            seed(extra)
+            stamp=time.time()-3600
+            os.utime(recent/"canary",(stamp,stamp));os.utime(recent,(stamp,stamp))
+            assert request(c[2])==(501,{"detail":"workdir deletion ownership not qualified"})
+            assert snapshot()["v"]==extra and (recent/"canary").read_bytes()==b"owned workdir no-op"
+            (recent/"canary").unlink();recent.rmdir();recent.parent.rmdir()
+            assert request(c[2])==expected_empty and snapshot()["v"]==extra
+            print("PASS C HTTP zero-candidate receipt, active lease conflict and reclaimable canary hold")
     finally:
         for i in reversed(instances):f.stop(i)
         if f.created:subprocess.run(["docker","rm","-f","-v",f.CONTAINER],check=True,stdout=subprocess.DEVNULL)

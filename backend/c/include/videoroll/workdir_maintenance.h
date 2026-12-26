@@ -6,6 +6,9 @@
 /* Read-only legacy workdir report; caller frees response. */
 bool vr_workdir_maintenance_json(vr_db_pool *database, const atomic_bool *cancelled,
                                  char **response, vr_error *error);
+/* Original cleanup positive subset: only an initial report with zero candidates.
+ * Holds reclaimable workdirs without deletion. Returned body is caller-owned. */
+int vr_workdir_cleanup_noop(vr_db_pool *,const atomic_bool *,char **,vr_error *);
 /* Dormant snapshot proof only; never authorizes unlink. Begin retains
  * immutable root/parent/candidate descriptor identity and scan fingerprint.
  * Fresh proof rechecks both disk and DB under a still-owned lease. */
