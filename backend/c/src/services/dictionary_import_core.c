@@ -2069,6 +2069,27 @@ bool vr_dictionary_owned_release(vr_dictionary_owned_stream **owned,vr_error *er
     vr_dictionary_stream_receipt_free(s->receipt);*owned=NULL;free(s);return true;
 }
 
+int vr_dictionary_import_stream_http_result(vr_db_pool *db,pthread_mutex_t *lane,
+    const atomic_bool *cancelled,int status,const vr_dictionary_stream_receipt *receipt,
+    char **response,vr_error *error){
+    if(!response||*response||!error)return 500;
+    if(status==200){
+        if(!receipt||receipt->fd<0||!receipt->fields_json||!receipt->filename||
+           !receipt->archive_path){vr_error_set(error,VR_ERROR_INTERNAL,"dictionary receive receipt missing");status=500;}
+        else if(!vr_dictionary_import_persist_stream_fd(db,lane,cancelled,
+            receipt->fields_json,strlen(receipt->fields_json),receipt->filename,receipt->archive_path,
+            receipt->fd,receipt->size,receipt->sha256,response,error)){
+            free(*response);*response=NULL;
+            status=error->code==VR_ERROR_INVALID_ARGUMENT?400:error->code==VR_ERROR_CONFLICT?409:
+                   error->code==VR_ERROR_UNAVAILABLE?503:500;
+        }
+    }
+    /* Status 200 requires a real persisted receipt DTO. A failed allocation
+     * must not be reported as a successful import. */
+    if(status==200&&!*response){vr_error_set(error,VR_ERROR_INTERNAL,"dictionary import receipt missing");status=500;}
+    return import_detail(status,error,response);
+}
+
 int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const char *boundary,
                                    const char *body,size_t length,const atomic_bool *cancelled,char **response,vr_error *error){
     if(!response)return 500;

@@ -1488,7 +1488,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_library(vr_assets_v2_draft STATIC EXCLUDE_FROM_ALL src/services/assets_v2_draft.c)
     target_link_libraries(vr_assets_v2_draft PRIVATE vr_services)
     target_compile_options(vr_assets_v2_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    add_library(vr_http STATIC src/http/server.c src/http/realtime.c
+    add_library(vr_http STATIC src/http/server.c src/http/realtime.c src/http/dictionary_http_stream.c
         src/services/realtime_contract.c src/services/realtime_clock_contract.c src/services/realtime_login_read.c)
     option(VR_WITH_MODEL_PROXY_PROVIDER_TESTS "Enable direct-only authenticated Hugging Face diagnostic GET" OFF)
     if(VR_WITH_MODEL_PROXY_PROVIDER_TESTS)

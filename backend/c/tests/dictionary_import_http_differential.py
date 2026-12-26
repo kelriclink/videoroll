@@ -157,6 +157,17 @@ def main():
                 paired([("file","C:\\x\\term.csv",b"a,b\n"),("slug",None,b"windows")],200,True,"windows")
                 paired([("file",None,b"a,b\n"),("format_name",None,b"csv"),("slug",None,b"nofilename")],200,True,"nofilename")
                 paired([("file","limit.cedict",b"#"+b"x"*(2*1024*1024-1)),("slug",None,b"exact-file-limit")],200,True,"exact-file-limit")
+                # Exercise the actual authenticated large-body worker through
+                # both gateway and standalone listener, not just the private
+                # streaming fixture. A bounded first entry makes this test
+                # insensitive to PostgreSQL throughput while all bytes are
+                # received, archived and hashed.
+                big=b"word,translation\none,x\n"+(b"ignored,"+b"z"*150+b"\n")*24000
+                assert len(big)>3*1024*1024
+                paired([("file","stream.csv",big),("slug",None,b"large-valid"),("max_entries",None,b"1")],200,True,"large-valid")
+                paired([("file","stream.csv",big),("format_name",None,b"unknown")],400,True)
+                paired([("file","stream.csv",big),("file","duplicate.csv",b"x,y")],400)
+
                 paired([("file","a.csv",b""),("slug",None,b"empty")],200,True,"empty")
                 paired([("file","a.csv",b"a,b\n"),("unknown",None,b"x"*8192),("slug",None,b"unknown")],200,True,"unknown")
                 paired([("file","a.csv",b"x,\"line\r\n--quoted-boundarY\"\n"),("slug",None,b"prefix-bytes")],200,True,"prefix-bytes")
@@ -203,7 +214,7 @@ def main():
                 # Announced oversized body is refused at headers before
                 # allocation, even if the client sends no body.
                 with socket.create_connection(("127.0.0.1",cport),timeout=5) as sock:
-                    head=f"POST {prefix}{PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {3*1024*1024+1}\r\nContent-Type: {media}\r\nConnection: close\r\n".encode()+b"".join(k.encode()+b": "+v.encode()+b"\r\n" for k,v in headers.items())+b"\r\n"
+                    head=f"POST {prefix}{PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {513*1024*1024+1}\r\nContent-Type: {media}\r\nConnection: close\r\n".encode()+b"".join(k.encode()+b": "+v.encode()+b"\r\n" for k,v in headers.items())+b"\r\n"
                     sock.sendall(head);sock.settimeout(5);out=b""
                     try:
                         while chunk:=sock.recv(65536):out+=chunk
@@ -211,11 +222,30 @@ def main():
                     assert out.split(b"\r\n",1)[0].split()[1]==b"413",out
                 assert persist.raw_state()==before and persist.archive_count(croot)==old
                 # C-only bounded scopes; never silent partial import.
-                for parts in [[("file","a.csv",b"x"*(2*1024*1024+1))],
-                              [("file","a.csv",b"x,y")]+[(str(i),None,b"x") for i in range(129)]]:
+                for parts in [[("file","a.csv",b"x,y")]+[(str(i),None,b"x") for i in range(129)],
+                              [("file","a.csv",big)]+[(str(i),None,b"x") for i in range(129)]]:
                     body,m=form(parts);status,data=request(cport,prefix,headers,body,m)
                     assert status==413,(status,data)
                     assert persist.raw_state()==before and persist.archive_count(croot)==old
+                # Disconnect during streaming before the final boundary. A
+                # valid archive must not be installed; the worker retains
+                # its reservation until all receive cleanup has drained.
+                incomplete,large_media=form([("file","abort.csv",big),("slug",None,b"large-abort")])
+                with socket.create_connection(("127.0.0.1",cport),timeout=5) as sock:
+                    head=(f"POST {prefix}{PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {large_media}\r\nContent-Length: {len(incomplete)}\r\n".encode()
+                          +b"".join(k.encode()+b": "+v.encode()+b"\r\n" for k,v in headers.items())+b"\r\n")
+                    sock.sendall(head+incomplete[:128*1024]);time.sleep(.1)
+                    assert read.call(cport,"/health",{})[0]==200
+                    assert request(cport,prefix,headers,raw,media)[0]==503
+                # Require actual admission recovery rather than only a sleep.
+                def recovered():
+                    # An invalid but fully framed upload consumes no archive.
+                    probe,probe_media=form([("name",None,b"probe-without-file")])
+                    result=request(cport,prefix,headers,probe,probe_media)
+                    assert result[0] in (400,503),result
+                    return result[0]==400
+                wait_for(recovered,timeout=8)
+                assert persist.raw_state()==before and persist.archive_count(croot)==old
                 # Rust accepts chunked streaming; local LWS request-body
                 # completion did not. C must explicitly refuse and never
                 # reserve admission/archive raw transfer framing.

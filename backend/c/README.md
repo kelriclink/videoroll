@@ -221,3 +221,22 @@ transport. It never silently bypasses a configured proxy. A real provider
 response and complete Rust proxy-error parity still require qualification.
 The `vr_model_proxy_direct_gate_test` fixture covers only non-network
 branches.
+
+Dictionary uploads (`POST /subtitle/dictionaries/import`, API and
+subtitle-service HMAC) retain the existing write gate and now route declared
+multipart requests above 2 MiB to a worker-side bounded streaming receiver.
+The listener rejects ambiguous/duplicate Content-Length and chunked framing,
+accepts at most 513 MiB of declared body (512 MiB file), and holds one import
+reservation through receive, archive, transaction and cleanup. It queues at
+most 1 MiB of receive data, pauses/resumes ingress using high/low water marks,
+and never runs filesystem writes or SQL on the HTTP callback. Complete valid
+archives stay durable even when the later configuration/parser/transaction fails;
+malformed or interrupted multipart receive aborts its unpublished archive.
+The existing per-record/field/XML limits (64 MiB XML), 15 minute receive
+admission, 30 second core persistence guard and 40 second response wait remain
+intentional bounded divergence from Rust; they do not guarantee a complete
+512 MiB import. Raw URI/framing and large live listener behavior still require
+qualification. The isolated `dictionary_import_http_differential.py` now includes
+large positive/negative gateway and HMAC cases, disconnect/re-admission, and
+header-only oversize checks. Source only: no runtime exercise in this migration
+commit.
