@@ -11,7 +11,8 @@ typedef struct vr_remote_asr_observation vr_remote_asr_observation;
 typedef enum {
     VR_REMOTE_ASR_HELD,VR_REMOTE_ASR_READY,VR_REMOTE_ASR_ATTEMPT,VR_REMOTE_ASR_RETRY,
     VR_REMOTE_ASR_RESPONSE,VR_REMOTE_ASR_FAILED,VR_REMOTE_ASR_STALE,
-    VR_REMOTE_ASR_UNCERTAIN
+    VR_REMOTE_ASR_UNCERTAIN,
+    VR_REMOTE_ASR_CACHED_WINDOW /* separately restored checkpoint, no provider observation */
 } vr_remote_asr_disposition;
 typedef struct {
     uint64_t sequence,timeout_ms;

@@ -14,6 +14,9 @@ typedef struct {
     /* Opaque B218 typed response; separate from transport RESPONSE.
      * No caller/accessor or job completion exists. */
     vr_remote_asr_normalized *normalized;
+    /* Separate pre-provider cache result/evidence. Never a transport
+     * RESPONSE, usage attempt or newly normalized provider Value. */
+    vr_remote_asr_normalized *cached_window;
     vr_remote_asr_wire_retained *retained;
     bool ownership_uncertain;
 } vr_remote_asr_wire_result;

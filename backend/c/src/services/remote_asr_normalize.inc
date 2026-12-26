@@ -32,7 +32,8 @@ typedef struct {
 } norm_cue;
 typedef enum {WINDOW_NONE,WINDOW_HELD,WINDOW_READY,WINDOW_UNAVAILABLE} norm_window_state;
 typedef enum {TIMING_NONE,TIMING_HELD,TIMING_READY,TIMING_LOCAL_REQUIRED} norm_timing_state;
-typedef enum {CHECKPOINT_NONE,CHECKPOINT_HELD,CHECKPOINT_COMMITTED,CHECKPOINT_UNCERTAIN} norm_checkpoint_state;
+typedef enum {CHECKPOINT_NONE,CHECKPOINT_HELD,CHECKPOINT_COMMITTED,CHECKPOINT_UNCERTAIN,CHECKPOINT_RESTORED} norm_checkpoint_state;
+typedef enum {CACHE_NONE,CACHE_ABSENT,CACHE_EXISTING_MISS,CACHE_HELD,CACHE_UNCERTAIN,CACHE_RESTORED} norm_cache_state;
 struct vr_remote_asr_normalized {
     norm_state state;
     norm_segment segments[NORM_SEGMENTS];size_t segment_count;
@@ -50,12 +51,15 @@ struct vr_remote_asr_normalized {
     uint64_t checkpoint_dev,checkpoint_ino;int checkpoint_retained_fd;
     int checkpoint_walk_failed_close_fd,checkpoint_walk_retained_fd,checkpoint_temp_failed_close_fd;
     bool checkpoint_walk_uncertain,checkpoint_renamed,checkpoint_commit_ack;
+    norm_cache_state cache_state;
+    yyjson_doc *cache_doc; /* owns restored word strings */
+    int cache_failed_close_fd;
 };
 static void norm_free(vr_remote_asr_normalized *n){
     if(!n)return;
     for(size_t i=0;i<n->segment_count;++i)free(n->segments[i].text);
-    for(size_t i=0;i<n->cue_count;++i)free(n->cues[i].text);
-    free(n->vad_spans);free(n->cues);free(n->text);free(n->language);free(n);
+    for(size_t i=0;i<n->cue_count;++i){free(n->cues[i].text);free(n->cues[i].secondary_text);}
+    free(n->vad_spans);free(n->cues);free(n->text);free(n->language);yyjson_doc_free(n->cache_doc);free(n);
 }
 #if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
     defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
@@ -538,6 +542,7 @@ static norm_timing_state norm_timing_project(vr_remote_asr_normalized *n,
     return TIMING_READY;
 }
 #include "remote_asr_checkpoint.inc"
+#include "remote_asr_cache_restore.inc"
 /* One-use stack receipt. Only the actual B198 confirmed branch can mint.
  * Its scope ends before returning to any caller, so no public raw Value
  * can be replayed or used to fabricate a normalized response. */

@@ -518,7 +518,7 @@ bool vr_remote_asr_admission_close(vr_remote_asr_admission **owned,vr_error *e){
 static bool wire_join_authority(void){return false;}
 void vr_remote_asr_wire_result_clear(vr_remote_asr_wire_result *r){
     if(!r||r->retained||r->ownership_uncertain)return;
-    norm_free(r->normalized);yyjson_doc_free(r->provider_value);*r=(vr_remote_asr_wire_result){0};
+    norm_free(r->normalized);norm_free(r->cached_window);yyjson_doc_free(r->provider_value);*r=(vr_remote_asr_wire_result){0};
 }
 #if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
     defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
@@ -589,12 +589,28 @@ bool vr_remote_asr_wire_claim(vr_remote_asr_admission *a,const vr_remote_asr_wir
 }
 void vr_remote_asr_wire_run(vr_remote_asr_admission *a,vr_remote_asr_wire_owner *o,const atomic_bool *c,
     vr_remote_asr_wire_result *out,vr_error *e){
-    if(!out||out->retained||out->provider_value||out->normalized||out->ownership_uncertain||out->disposition!=VR_REMOTE_ASR_HELD)return;
+    if(!out||out->retained||out->provider_value||out->normalized||out->cached_window||out->ownership_uncertain||out->disposition!=VR_REMOTE_ASR_HELD)return;
     if(!authority()||!wire_join_authority()||!e){(void)held(e);return;}
 #if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
     defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
     if(!wire_owner_ok(a,o)){(void)held(e);return;}
     bool fresh=false;if(!atomic_compare_exchange_strong(&o->consumed,&fresh,true)){(void)held(e);return;}
+    /* Actual cache probe precedes provider admission/slot/usage. The only
+     * cache outcome permitted to continue in this slice is proven absent. */
+    if(cache_authority()){
+        o->checkpoint_cache_miss_owned=false;
+        vr_remote_asr_normalized *cache=cache_probe(a,o,c);
+        if(!cache){a->terminal=true;return;}
+        if(cache->cache_state==CACHE_ABSENT){
+            o->checkpoint_cache_miss_owned=true;norm_free(cache);
+        }else{
+            out->cached_window=cache;a->terminal=true;
+            if(cache->cache_state==CACHE_UNCERTAIN){out->ownership_uncertain=true;out->disposition=poison(a,e);}
+            else if(cache->cache_state==CACHE_RESTORED)out->disposition=VR_REMOTE_ASR_CACHED_WINDOW;
+            else out->disposition=VR_REMOTE_ASR_HELD;
+            return;
+        }
+    }
     for(;;){
         vr_remote_asr_attempt permit={0};vr_remote_asr_disposition admitted=vr_remote_asr_attempt_begin(a,c,&permit,e);
         if(admitted!=VR_REMOTE_ASR_ATTEMPT){out->disposition=admitted;out->ownership_uncertain=admitted==VR_REMOTE_ASR_UNCERTAIN;return;}
