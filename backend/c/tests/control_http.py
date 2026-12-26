@@ -31,9 +31,29 @@ def request(port, path, body=None, auth=True, method=None):
         return res.status, mime, json.loads(data) if mime == "application/json" else None
 
 
+def header_only(port, path, method, auth=True):
+    req = Request(f"http://127.0.0.1:{port}" + path, method=method, headers=API if auth else {})
+    try:
+        res = urlopen(req, timeout=10)
+    except HTTPError as err:
+        res = err
+    with res:
+        assert res.read() == b"", (path, method)
+        return res.status, set((res.headers.get("Allow") or "").split(","))
+
+
 def exercise(port):
     f.sql("DELETE FROM app_settings WHERE key IN ('workflow.global_pause','orchestrator.storage_resource_cleanup')")
     results = []
+    for path, methods in [(PROGRESS, {"GET", "HEAD", "POST"}),
+                          ("/api/v1/system/overview", {"GET", "HEAD"}),
+                          ("/api/v1/render-management/local-device-profiles", {"GET", "HEAD", "PUT"})]:
+        assert header_only(port,path,"HEAD",False)[0] == 401
+        if path != "/api/v1/system/overview":
+            assert header_only(port,path,"HEAD")[0] == 200
+        for auth in (True, False):
+            assert header_only(port,path,"DELETE",auth) == (405,methods)
+    assert header_only(port,PAUSE,"GET") == (405,{"PUT"})
     for body, expected in [(b'{', 400), (b'{}', 422), (b'{"paused":1}', 422),
                            (b'{"paused":true,"extra":1}', 422), (b'{"paused":true,"paused":false}', 422),
                            (b'{"paused":true}', 200), (b'[true]', 200), (b'{"paused":false}', 200)]:
@@ -94,6 +114,7 @@ def exercise(port):
     result = request(port,overview)
     assert result[0] == 200 and result[2]["paused"] is False, result
     assert result[2]["capacities"]["render"] == 6 and "download_limit" not in result[2]
+    assert header_only(port,overview,"HEAD")[0] == 200
     results.append(result)
     assert request(port,PAUSE,b'{"paused":true}')[0] == 200
     assert request(port,overview) == result

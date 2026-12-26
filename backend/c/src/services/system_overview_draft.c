@@ -351,7 +351,10 @@ bool vr_system_overview_read(vr_system_overview_owner *o,vr_db_pool *db,const at
     for(size_t i=0;i<ENV_COUNT;i++)obs->env[i].kind=OBS_HELD;
     for(size_t i=0;i<2;i++)obs->services[i].kind=OBS_HELD;
     if(clock_gettime(CLOCK_MONOTONIC,&start)||!current(o,db,workers,observe,context)||!observe(context,cancelled,obs)||
-       clock_gettime(CLOCK_MONOTONIC,&finish)||!within(start,finish,2)||!alive(cancelled)||
+       /* Each systemctl child has a two-second timeout. Permit bounded
+        * spawn/reap overhead so a timed-out child is an unknown observation,
+        * not a failed dashboard response. */
+       clock_gettime(CLOCK_MONOTONIC,&finish)||!within(start,finish,3)||!alive(cancelled)||
        !current(o,db,workers,observe,context)||!valid_observation(obs)||
        !project(raw,raw_len,obs,workers,&projected,&projected_len,error))goto done;
     copy=copy_body(projected,projected_len);

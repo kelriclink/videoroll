@@ -183,6 +183,7 @@ typedef struct {
     atomic_uint dubbing_status_inflight;
     atomic_uint discovery_inflight;
     atomic_uint resource_inflight;
+    atomic_uint overview_inflight;
     vr_resource_runtime *resources;
     vr_system_overview_owner *overview;
     vr_realtime *realtime;
@@ -241,7 +242,8 @@ static void *workdir_job_run(void *argument) {
     vr_http_context *context = job->context;
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
         : job->dubbing_status ? &context->dubbing_status_inflight
-        : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight : &context->workdir_inflight;
+        : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
+          job->kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
     if(job->kind==VR_FS_MODEL_DOWNLOAD_TEST){
         job->status=(unsigned int)vr_subtitle_model_download_preflight(job->request_body,job->request_length,
             &job->cancelled,&job->body,&job->plain_error);
@@ -4189,6 +4191,14 @@ static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *sess
         session->response_pending = false;
         return -1;
     }
+    /* Axum HEAD runs the GET handler (including authentication) but sends
+     * headers only. Keep Content-Length of that handler's representation. */
+    if(!strcmp(session->method,"HEAD")){
+        vr_crypto_clear(session->response,session->response_length);
+        free(session->response);session->response=NULL;
+        session->response_length=0U;session->response_offset=0U;session->response_pending=false;
+        return lws_http_transaction_completed(wsi)?-1:0;
+    }
     written = lws_callback_on_writable(wsi);
     return written < 0 ? -1 : 0;
 }
@@ -5032,15 +5042,17 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           const char *task_id,const char *job_id) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
-        : discovery ? &context->discovery_inflight : kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight : &context->workdir_inflight;
+        : discovery ? &context->discovery_inflight : kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
+          kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
     const unsigned int limit = social_accounts ? VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT
-        : dubbing_status ? 2U : discovery ? 1U : kind==VR_FS_SYSTEM_RESOURCES ? 4U : VR_WORKDIR_INFLIGHT_LIMIT;
+        : dubbing_status ? 2U : discovery ? 1U : (kind==VR_FS_SYSTEM_RESOURCES||kind==VR_FS_SYSTEM_OVERVIEW) ? 4U : VR_WORKDIR_INFLIGHT_LIMIT;
     if (atomic_fetch_add(counter, 1U) >= limit) {
         atomic_fetch_sub(counter, 1U);
         const char *body=social_accounts ? "{\"detail\":\"social account service busy\"}"
             : dubbing_status ? "{\"detail\":\"dubbing status service busy\"}"
             : discovery ? "{\"detail\":\"bilibili discovery busy\"}"
             : kind==VR_FS_SYSTEM_RESOURCES ? "{\"detail\":\"resource sampling busy\"}"
+            : kind==VR_FS_SYSTEM_OVERVIEW ? "{\"detail\":\"system overview busy\"}"
                         : "{\"detail\":\"workdir scanner busy\"}";
         return native_sau_list?sau_native_reply(wsi,session,503U,body,"application/json"):
             queue_response(wsi,session,503U,body);
@@ -5126,7 +5138,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
-    int timeout=discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:40;
+    int timeout=discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:kind==VR_FS_SYSTEM_OVERVIEW?16:40;
 #ifdef VR_WITH_KNOWLEDGE_WRITES
     if(kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_KNOWLEDGE_VALIDATE||
        kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE)timeout=225;
@@ -5881,15 +5893,19 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     static const vr_route_contract overview_route={
         .service="orchestrator_api",.method="GET",.path="/system/overview",.handler="system_overview"
     };
-    if(!internal_service&&path&&!strcmp(path,overview_route.path)&&!strcmp(session->method,"GET"))
+    const bool read_method=!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD");
+    if(!internal_service&&path&&!strcmp(path,overview_route.path)){
+        if(!read_method)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
         route=&overview_route;
+    }
     static const vr_route_contract profile_routes[]={
         {.service="orchestrator_api",.method="GET",.path="/render-management/local-device-profiles",.handler="render_profiles"},
         {.service="orchestrator_api",.method="PUT",.path="/render-management/local-device-profiles",.handler="render_profiles"}
     };
     if(!internal_service&&path&&!strcmp(path,profile_routes[0].path)){
-        if(!strcmp(session->method,"GET"))route=&profile_routes[0];
-        if(!strcmp(session->method,"PUT"))route=&profile_routes[1];
+        if(read_method)route=&profile_routes[0];
+        else if(!strcmp(session->method,"PUT"))route=&profile_routes[1];
+        else return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD,PUT");
     }
     static const vr_route_contract cleanup_progress_route = {
         .service="orchestrator_api",.method="GET",.path="/maintenance/storage/cleanup-terminal",
@@ -5899,8 +5915,14 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         .handler="queue_pause_put",.c_migration_status="implemented",.contract_status="inventory_only"
     };
     if(!internal_service&&path){
-        if(!strcmp(session->method,"GET")&&!strcmp(path,cleanup_progress_route.path))route=&cleanup_progress_route;
-        if(!strcmp(session->method,"PUT")&&!strcmp(path,queue_pause_route.path))route=&queue_pause_route;
+        if(!strcmp(path,cleanup_progress_route.path)){
+            if(read_method)route=&cleanup_progress_route;
+            else if(strcmp(session->method,"POST"))return queue_header_only(wsi,405U,0U,NULL,"POST,GET,HEAD");
+        }
+        if(!strcmp(path,queue_pause_route.path)){
+            if(strcmp(session->method,"PUT"))return queue_header_only(wsi,405U,0U,NULL,"PUT");
+            route=&queue_pause_route;
+        }
     }
     static const vr_route_contract sau_health_route = {
         .service="orchestrator_api", .method="GET", .path="/settings/publish/social/health",
@@ -7367,6 +7389,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     atomic_init(&http_context.dubbing_status_inflight, 0U);
     atomic_init(&http_context.discovery_inflight, 0U);
     atomic_init(&http_context.resource_inflight, 0U);
+    atomic_init(&http_context.overview_inflight, 0U);
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -7493,7 +7516,8 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
            atomic_load(&queue_state.inflight) != 0U ||
            atomic_load(&http_context.dubbing_status_inflight) != 0U ||
            atomic_load(&http_context.discovery_inflight) != 0U ||
-           atomic_load(&http_context.resource_inflight) != 0U) {
+           atomic_load(&http_context.resource_inflight) != 0U ||
+           atomic_load(&http_context.overview_inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }
