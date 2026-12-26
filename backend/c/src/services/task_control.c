@@ -6,6 +6,7 @@
 #include "videoroll/crypto.h"
 #include "videoroll/task_publish_reconcile.h"
 #include "videoroll/publish_cancel_reconcile.h"
+#include "workflow_cancel_private.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -588,13 +589,11 @@ rollback:
     return error_status(error);
 }
 
-/* Native dubbing control targets the exact workflow selected by the
- * original job visibility query. Do not substitute task-wide legacy stop
- * (which writes stopped_status and checks additional historical ledgers).
- * Cancel with an irreversible sibling publish requires the full native
- * receipt/batch reconciler; this scoped adapter refuses without mutation. */
-int vr_dubbing_job_control(vr_db_pool *database,const char *task_id,
-                            const char *job_id,const char *action,vr_error *error) {
+/* Transaction-scoped existing native cancel mutation. Caller holds the
+ * actual Task and Workflow rows and has checked the batch/state fence.
+ * No transaction, route, auth, or new publication operation here. */
+int vr_native_workflow_cancel_locked(vr_db_transaction *tx,const char *flow,
+    const char *flow_task,vr_workflow_cancel_observation *observed,vr_error *error) {
     static const char cancel_render_sql[]=
         "UPDATE render_executions e SET state='canceled',"
         " lease_until=CASE WHEN e.lease_until>now() THEN e.lease_until ELSE NULL END,"
@@ -608,6 +607,65 @@ int vr_dubbing_job_control(vr_db_pool *database,const char *task_id,
         " AND j.external_ticket=e.id::text"
         " AND w.id=e.workflow_id AND w.engine='rust-v2' AND w.task_id=e.task_id"
         " AND t.id=e.task_id AND t.runtime_owner='rust'";
+    vr_db_result *row=NULL;
+    int status=500;
+    if (!vr_db_transaction_query(tx,
+        "SELECT id::text FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='publish'"
+        " AND state IN ('running','awaiting') FOR UPDATE",
+        1,(const char *const[]){flow},&row,error)) goto done;
+    if (vr_db_result_rows(row)) {
+        char risky[37];
+        if (!value_copy(row,0U,0U,risky,sizeof(risky))) goto done;
+        vr_db_result_free(row);row=NULL;
+        if (observed) { observed->risky=true; memcpy(observed->risky_job,risky,strlen(risky)+1U); }
+        if (!command(tx,"UPDATE vr2_jobs SET state='unknown',lease_token=NULL,lease_until=NULL,"
+            " last_error='canceled during external publish: verify platform result',updated_at=now() WHERE id=$1::uuid",
+            1,(const char *const[]){risky},error)) goto done;
+        if (!vr_publish_cancel_mark_uncertain(tx,flow,error)) {
+            if (error->code==VR_ERROR_CONFLICT) status=409;
+            goto done;
+        }
+        if (!command(tx,"UPDATE vr2_workflows SET state='unknown',last_error='external publish outcome uncertain',updated_at=now() WHERE id=$1::uuid",
+            1,(const char *const[]){flow},error) ||
+            !command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+            " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'workflow.cancel_publish_unknown','{}'::jsonb)",
+            2,(const char *const[]){flow,risky},error)) goto done;
+        /* Uncertain publication deliberately skips ordinary remote,
+         * subtitle, task and workflow cancellation. */
+        status=200;goto done;
+    }
+    vr_db_result_free(row);row=NULL;
+    if (observed) observed->ordinary=true;
+    if (!command(tx,render_jobs_lock_sql,1,(const char *const[]){flow},error) ||
+        !command(tx,cancel_render_sql,1,(const char *const[]){flow},error)) goto done;
+    if (!command(tx,"UPDATE subtitle_jobs s SET status='failed',error_message='workflow canceled',lease_owner=NULL,"
+        " lease_until=NULL,updated_at=now() FROM vr2_jobs j WHERE j.workflow_id=$1::uuid AND j.stage='subtitle'"
+        " AND s.id=j.id AND s.operation_key=j.operation_key AND s.status::text IN ('queued','running')",
+        1,(const char *const[]){flow},error) ||
+        !command(tx,"UPDATE vr2_jobs SET state='canceled',lease_token=NULL,lease_until=NULL,updated_at=now()"
+        " WHERE workflow_id=$1::uuid AND state IN ('pending','running','awaiting')",
+        1,(const char *const[]){flow},error) ||
+        !command(tx,"UPDATE tasks SET status='canceled'::task_status,stopped_status=NULL,updated_at=now()"
+        " WHERE id=$1::uuid AND status<>'published'::task_status",
+        1,(const char *const[]){flow_task},error) ||
+        !command(tx,"UPDATE vr2_workflows SET state='canceled',updated_at=now() WHERE id=$1::uuid",
+        1,(const char *const[]){flow},error)) goto done;
+    if (!command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES(gen_random_uuid(),$1::uuid,NULL,$2,'{}'::jsonb)",
+        2,(const char *const[]){flow,"workflow.canceled"},error)) goto done;
+    status=200;
+done:
+    vr_db_result_free(row);
+    return status;
+}
+
+/* Native dubbing control targets the exact workflow selected by the
+ * original job visibility query. Do not substitute task-wide legacy stop
+ * (which writes stopped_status and checks additional historical ledgers).
+ * Cancel with a risky sibling publish delegates to the original native
+ * receipt/batch uncertainty reconciler. */
+int vr_dubbing_job_control(vr_db_pool *database,const char *task_id,
+                            const char *job_id,const char *action,vr_error *error) {
     vr_db_result *row=NULL;
     vr_db_transaction *tx=NULL;
     char flow[37],flow_task[37];
@@ -677,54 +735,17 @@ int vr_dubbing_job_control(vr_db_pool *database,const char *task_id,
     }
     vr_db_result_free(row);row=NULL;
     if (!pause) {
-        if (!vr_db_transaction_query(tx,
-            "SELECT id::text FROM vr2_jobs WHERE workflow_id=$1::uuid AND stage='publish'"
-            " AND state IN ('running','awaiting') FOR UPDATE",
-            1,(const char *const[]){flow},&row,error)) goto done;
-        if (vr_db_result_rows(row)) {
-            char risky[37];
-            if (!value_copy(row,0U,0U,risky,sizeof(risky))) goto done;
-            vr_db_result_free(row);row=NULL;
-            if (!command(tx,"UPDATE vr2_jobs SET state='unknown',lease_token=NULL,lease_until=NULL,"
-                " last_error='canceled during external publish: verify platform result',updated_at=now() WHERE id=$1::uuid",
-                1,(const char *const[]){risky},error)) goto done;
-            if (!vr_publish_cancel_mark_uncertain(tx,flow,error)) {
-                if (error->code==VR_ERROR_CONFLICT) status=409;
-                goto done;
-            }
-            if (!command(tx,"UPDATE vr2_workflows SET state='unknown',last_error='external publish outcome uncertain',updated_at=now() WHERE id=$1::uuid",
-                1,(const char *const[]){flow},error) ||
-                !command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
-                " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'workflow.cancel_publish_unknown','{}'::jsonb)",
-                2,(const char *const[]){flow,risky},error)) goto done;
-            /* Original uncertain publication returns the same canceled DTO,
-             * but it deliberately skips ordinary remote/subtitle/task cancel. */
-            goto commit_control;
-        }
-        vr_db_result_free(row);row=NULL;
+        const int applied=vr_native_workflow_cancel_locked(tx,flow,flow_task,NULL,error);
+        if (applied!=200) {status=applied;goto done;}
+        goto commit_control;
     }
     if (!command(tx,render_jobs_lock_sql,1,(const char *const[]){flow},error) ||
-        !command(tx,pause?pause_render_executions_sql:cancel_render_sql,1,(const char *const[]){flow},error)) goto done;
-    if (pause) {
-        if (!command(tx,queue_subtitle_jobs_sql,1,(const char *const[]){flow},error) ||
-            !command(tx,pause_workflow_sql,1,(const char *const[]){flow},error)) goto done;
-    } else {
-        if (!command(tx,"UPDATE subtitle_jobs s SET status='failed',error_message='workflow canceled',lease_owner=NULL,"
-            " lease_until=NULL,updated_at=now() FROM vr2_jobs j WHERE j.workflow_id=$1::uuid AND j.stage='subtitle'"
-            " AND s.id=j.id AND s.operation_key=j.operation_key AND s.status::text IN ('queued','running')",
-            1,(const char *const[]){flow},error) ||
-            !command(tx,"UPDATE vr2_jobs SET state='canceled',lease_token=NULL,lease_until=NULL,updated_at=now()"
-            " WHERE workflow_id=$1::uuid AND state IN ('pending','running','awaiting')",
-            1,(const char *const[]){flow},error) ||
-            !command(tx,"UPDATE tasks SET status='canceled'::task_status,stopped_status=NULL,updated_at=now()"
-            " WHERE id=$1::uuid AND status<>'published'::task_status",
-            1,(const char *const[]){flow_task},error) ||
-            !command(tx,"UPDATE vr2_workflows SET state='canceled',updated_at=now() WHERE id=$1::uuid",
-            1,(const char *const[]){flow},error)) goto done;
-    }
+        !command(tx,pause_render_executions_sql,1,(const char *const[]){flow},error)) goto done;
+    if (!command(tx,queue_subtitle_jobs_sql,1,(const char *const[]){flow},error) ||
+        !command(tx,pause_workflow_sql,1,(const char *const[]){flow},error)) goto done;
     if (!command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " VALUES(gen_random_uuid(),$1::uuid,NULL,$2,'{}'::jsonb)",
-        2,(const char *const[]){flow,pause?"workflow.paused":"workflow.canceled"},error)) goto done;
+        2,(const char *const[]){flow,"workflow.paused"},error)) goto done;
 commit_control:
     if (!vr_db_transaction_commit(tx,error)) {tx=NULL;goto done;}
     tx=NULL;
