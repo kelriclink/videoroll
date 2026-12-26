@@ -18,10 +18,15 @@ static const section sections[]={
 #define SECTION_COUNT (sizeof(sections)/sizeof(sections[0]))
 struct vr_v2_settings_read_owner {
     vr_db_pool *db;const atomic_bool *cancel;
-    bool list;char section[SECTION_CAP+1];size_t section_length;
+    bool list,patch;char section[SECTION_CAP+1];size_t section_length;
     /* Future exact protected Path<String> and private fixture identity. */
     char database[64],role[64],system_id[21],marker[65];
-    atomic_bool consumed,tainted;
+    /* Future typed PatchSettings owner: exact normalized serde Value JSON,
+     * not raw user framing; expected_version extracted as i32. */
+    int32_t expected_version,acknowledged_version;
+    const char *patch_value;size_t patch_length;
+    char expected_digest[65];
+    atomic_bool consumed,tainted,acknowledged;
 };
 /* Hard off, no constructor, no compile-time or caller-controlled authority. */
 static bool authority(const vr_v2_settings_read_owner *o){(void)o;return false;}
@@ -185,7 +190,8 @@ bool vr_v2_settings_read(vr_v2_settings_read_owner *o,vr_db_pool *db,
     if(!current(o,db,cancel)){
         vr_error_set(e,VR_ERROR_UNAVAILABLE,"native V2 settings owner not qualified");return false;
     }
-    if(!out||out->state!=VR_V2_SETTINGS_HELD||out->status||out->body||out->length||!e||
+    if(!out||out->state!=VR_V2_SETTINGS_HELD||out->status||out->body||out->length||!e||o->patch||
+       out->mutation_attempted||out->commit_acknowledged||atomic_load(&o->acknowledged)||
        !name(o->database)||!name(o->role)||!digits(o->system_id,sizeof(o->system_id))||!hex64(o->marker)||
        (o->list?o->section_length!=0:o->section_length>SECTION_CAP||o->section[o->section_length]!=0||memchr(o->section,0,o->section_length)))return false;
     bool unused=false;if(!atomic_compare_exchange_strong(&o->consumed,&unused,true))return false;
@@ -218,4 +224,244 @@ done:
     free(body.p);
     if(!ok&&e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"native V2 settings view held");
     return ok;
+}
+
+/* Generic versioned PUT. Exact typed request normalization is owned
+ * upstream; original Rust raw Axum/serde extraction remains unminted. */
+#define PATCH_CAP (256U*1024U)
+#define FIELD_CAP 100000U
+static bool compact_frame(const char *p,size_t n){
+    unsigned depth=0;bool quoted=false,escaped=false;
+    for(size_t i=0;i<n;i++){
+        unsigned char ch=(unsigned char)p[i];
+        if(quoted){if(escaped)escaped=false;else if(ch=='\\')escaped=true;else if(ch=='"')quoted=false;continue;}
+        if(ch=='"')quoted=true;else if(ch=='{'||ch=='['){if(++depth>127)return false;}
+        else if(ch=='}'||ch==']'){if(!depth)return false;--depth;}
+        else if(ch<=0x20)return false; /* serde_json::to_vec is compact. */
+    }
+    return !depth&&!quoted&&!escaped;
+}
+static bool lexical_less(const char *a,size_t an,const char *b,size_t bn){
+    size_t n=an<bn?an:bn;int cmp=memcmp(a,b,n);return cmp<0||(cmp==0&&an<bn);
+}
+static bool exact_key_error(vr_error *e,const char *key,size_t n){
+    /* Rust Debug double quotes, exact ordinary printable label subset.
+     * Exotic escaping / truncation stays held, not fabricated errors. */
+    if(n>180)return false;
+    for(size_t i=0;i<n;i++)if((unsigned char)key[i]<0x20||(unsigned char)key[i]>0x7e||key[i]=='"'||key[i]=='\\')return false;
+    vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"settings key \"%.*s\" cannot be edited here",(int)n,key);return true;
+}
+/* At a normalized object's next key, skip its JSON string and count the
+ * complete compact value bytes (not an alternate C serializer). The parsed
+ * object's independently checked key order is serde's sorted Value order. */
+static bool field_span(const char *p,size_t n,size_t *cursor,size_t *length){
+    size_t i=*cursor;if(i>=n||p[i++]!='"')return false;
+    bool escaped=false,closed=false;
+    while(i<n){char c=p[i++];if(escaped)escaped=false;else if(c=='\\')escaped=true;else if(c=='"'){closed=true;break;}}
+    if(!closed||i>=n||p[i++]!=':')return false;
+    size_t begin=i;unsigned depth=0;bool quoted=false;
+    for(;i<n;i++){
+        char c=p[i];if(quoted){if(escaped)escaped=false;else if(c=='\\')escaped=true;else if(c=='"')quoted=false;continue;}
+        if(c=='"')quoted=true;else if(c=='{'||c=='[')++depth;
+        else if(c=='}'||c==']'){if(!depth)break;--depth;}
+        else if(c==','&&!depth)break;
+    }
+    if(i>=n||i==begin||quoted||depth||(p[i]!=','&&p[i]!='}'))return false;
+    *length=i-begin;*cursor=i;return true;
+}
+static bool nested_safe(const vr_json_document *d,vr_json_value v,unsigned level,size_t *nodes){
+    if(!v||level>127||++*nodes>8192)return false;
+    if(vr_json_value_is_object(d,v)){
+        size_t n=vr_json_value_size(d,v);const char *previous=NULL;size_t prev_n=0;
+        if(n>1024)return false;
+        for(size_t i=0;i<n;i++){
+            const char *key=NULL;size_t len=0;vr_json_value child=NULL;
+            if(!vr_json_object_entry_at(d,v,i,&key,&len,&child)||!key||memchr(key,0,len)||
+               (previous&&!lexical_less(previous,prev_n,key,len))||secure_key(key,len)||!nested_safe(d,child,level+1,nodes))return false;
+            previous=key;prev_n=len;
+        }
+    }else if(vr_json_value_is_array(d,v)){
+        size_t n=vr_json_value_size(d,v);if(n>8192)return false;
+        for(size_t i=0;i<n;i++)if(!nested_safe(d,vr_json_array_get_value(d,v,i),level+1,nodes))return false;
+    }else{
+        const char *text=NULL;size_t len=0;
+        if(vr_json_value_is_string(d,v,&text,&len)&&memchr(text,0,len))return false;
+    }
+    return true;
+}
+static bool retired(const char *key,size_t n){
+    return (n==6&&!memcmp(key,"openai",6))||(n>=7&&!memcmp(key,"openai_",7))||(n>=9&&!memcmp(key,"cerebras_",9));
+}
+static bool auto_model(const char *key,size_t n){
+    return (n==strlen("translate_model_provider_id")&&!memcmp(key,"translate_model_provider_id",n))||
+           (n==strlen("translate_model_id")&&!memcmp(key,"translate_model_id",n));
+}
+/* Return 200 for admitted semantic input, 400 only exact Rust validation
+ * errors, 0 for nonqualified typed/secret/auto-provider branches. */
+static unsigned validate_patch(const vr_v2_settings_read_owner *o,const section *s,vr_error *e){
+    vr_json_document *d=NULL;unsigned status=0;
+    if(!o->patch_value||!o->patch_length||o->patch_length>PATCH_CAP||
+       !compact_frame(o->patch_value,o->patch_length)||
+       !vr_json_parse(o->patch_value,o->patch_length,PATCH_CAP,&d,e))goto done;
+    if(!vr_json_root_is_object(d)){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"settings payload must be a JSON object");status=400;goto done;}
+    vr_json_value root=vr_json_root_value(d);size_t count=vr_json_value_size(d,root);
+    if(count>256){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"too many settings fields");status=400;goto done;}
+    size_t cursor=1;const char *previous=NULL;size_t prev_n=0;bool retired_field=false,model_field=false;
+    for(size_t i=0;i<count;i++){
+        const char *key=NULL;size_t key_n=0,value_n=0;vr_json_value v=NULL;
+        if(!vr_json_object_entry_at(d,root,i,&key,&key_n,&v)||!key||
+           (previous&&!lexical_less(previous,prev_n,key,key_n))||
+           !field_span(o->patch_value,o->patch_length,&cursor,&value_n)||
+           (i+1<count?o->patch_value[cursor]!=',':o->patch_value[cursor]!='}'))goto done;
+        ++cursor;previous=key;prev_n=key_n;
+        if(!key_n||key_n>128||secure_key(key,key_n)){
+            if(exact_key_error(e,key,key_n))status=400;
+            goto done;
+        }
+        if(value_n>FIELD_CAP){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"settings value exceeds budget");status=400;goto done;}
+        if(retired(key,key_n))retired_field=true;
+        if(auto_model(key,key_n))model_field=true;
+    }
+    if(count?cursor!=o->patch_length:(o->patch_length!=2||memcmp(o->patch_value,"{}",2)))goto done;
+    if(!strcmp(s->section,"translate")&&retired_field){
+        vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"retired model connection settings; use model services");status=400;goto done;
+    }
+    /* Original validate_selection resolves provider metadata and may decode
+     * credentials. It is not called without an exact independent owner;
+     * this branch is held rather than changing Rust validation order. */
+    if(!strcmp(s->section,"auto")&&model_field)goto done;
+    size_t nodes=0;if(!nested_safe(d,root,0,&nodes))goto done;
+    status=200;
+done:
+    vr_json_document_free(d);return status;
+}
+/* All original unmasked values stay in PostgreSQL. Normalize non-object
+ * old Value to {} as Rust does, shallow concatenate patch, strip retired
+ * translate keys from the merged object. The same expression supplies
+ * expected digest and atomic writes; compare only private SHA and version. */
+#define CLEAN_MERGE "(CASE WHEN $1::text='subtitle.translate' THEN merged-ARRAY(" \
+    "SELECT k FROM jsonb_object_keys(merged) AS a(k) WHERE k='openai' OR left(k,7)='openai_' OR left(k,9)='cerebras_') ELSE merged END)"
+#define DIGEST(v) "encode(sha256(convert_to(" v "::text,'UTF8')),'hex')"
+static const char patch_lock_sql[]=
+    "WITH old AS MATERIALIZED (SELECT version,value_json FROM app_settings WHERE key=$1 FOR UPDATE),"
+    " qualified AS MATERIALIZED (SELECT version,CASE WHEN version IS NOT NULL AND value_json IS NOT NULL"
+    " AND octet_length(value_json::text)<=262144 THEN CASE WHEN NOT " VALUE_INVALID " AND NOT " VALUE_HELD
+    " THEN CASE WHEN jsonb_typeof(value_json)='object' THEN value_json ELSE '{}'::jsonb END END END AS obj FROM old),"
+    " candidate AS MATERIALIZED (SELECT true AS existed,version,obj||$2::jsonb merged FROM qualified"
+    " UNION ALL SELECT false,0,$2::jsonb WHERE NOT EXISTS(SELECT 1 FROM old)),"
+    " cleaned AS MATERIALIZED (SELECT existed,version," CLEAN_MERGE " AS value_json FROM candidate)"
+    " SELECT existed::text,version::text,CASE WHEN octet_length(value_json::text)<=262144"
+    " AND NOT " VALUE_INVALID " AND NOT " VALUE_HELD " THEN " DIGEST("value_json") " END FROM cleaned";
+static const char patch_update_sql[]=
+    "WITH candidate AS MATERIALIZED (SELECT (CASE WHEN jsonb_typeof(value_json)='object' THEN value_json ELSE '{}'::jsonb END)||$2::jsonb merged"
+    " FROM app_settings WHERE key=$1 AND version=$3::integer),"
+    " cleaned AS MATERIALIZED (SELECT " CLEAN_MERGE " AS value_json FROM candidate)"
+    " UPDATE app_settings a SET value_json=c.value_json,version=a.version+1,updated_at=now() FROM cleaned c"
+    " WHERE a.key=$1 AND a.version=$3::integer AND " DIGEST("c.value_json") "=$4"
+    " RETURNING a.version::text," DIGEST("a.value_json");
+static const char patch_insert_sql[]=
+    "WITH candidate AS MATERIALIZED (SELECT $2::jsonb merged),"
+    " cleaned AS MATERIALIZED (SELECT " CLEAN_MERGE " AS value_json FROM candidate)"
+    " INSERT INTO app_settings(key,value_json,version) SELECT $1,c.value_json,1 FROM cleaned c"
+    " WHERE " DIGEST("c.value_json") "=$3 ON CONFLICT(key) DO NOTHING"
+    " RETURNING version::text," DIGEST("value_json");
+static bool copy_digest(vr_db_result *r,size_t col,char out[65]){
+    size_t n=0;const char *p=vr_db_result_value(r,0,col,&n);
+    if(!p||n!=64)return false;
+    memcpy(out,p,n);out[n]=0;return hex64(out);
+}
+static bool proof(vr_db_result *r,int32_t expected,const char *digest){
+    int32_t v=0;char d[65];
+    return shape(r,1,2)&&version(vr_db_result_value(r,0,0,NULL),&v)&&v==expected&&copy_digest(r,1,d)&&!strcmp(d,digest);
+}
+static bool patch_readback(vr_v2_settings_read_owner *o,vr_db_pool *db,const atomic_bool *cancel,
+    const section *s,vr_v2_settings_read_result *out,vr_error *e){
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;buffer body={0};bool ok=false;
+    if(!current(o,db,cancel)||!atomic_load(&o->acknowledged)||!vr_db_transaction_begin(db,&tx,e)||
+       !command(tx,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",e)||
+       !command(tx,"SET LOCAL statement_timeout='3s'",e)||!command(tx,"SET LOCAL lock_timeout='250ms'",e)||
+       !fence(tx,o,db,cancel,e)||!vr_db_transaction_query(tx,
+       "SELECT version::text," DIGEST("value_json") " FROM app_settings WHERE key=$1",1,(const char *const[]){s->key},&r,e)||
+       !proof(r,o->acknowledged_version,o->expected_digest)||!current_view(tx,s,&body,e)||!fence(tx,o,db,cancel,e))goto done;
+    ok=vr_db_transaction_commit(tx,e);tx=NULL;
+    if(!ok||!current(o,db,cancel)){ok=false;goto done;}
+    out->state=VR_V2_SETTINGS_PATCHED;out->status=200;out->body=body.p;out->length=body.n;body.p=NULL;
+done:
+    vr_db_result_free(r);free(body.p);
+    if(tx){atomic_store(&o->tainted,true);vr_db_transaction_rollback(tx);}
+    return ok;
+}
+bool vr_v2_settings_patch(vr_v2_settings_read_owner *o,vr_db_pool *db,
+    const atomic_bool *cancel,vr_v2_settings_read_result *out,vr_error *e){
+    if(!current(o,db,cancel)){
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"native V2 settings patch owner not qualified");return false;
+    }
+    if(!out||out->state!=VR_V2_SETTINGS_HELD||out->status||out->length||out->body||out->mutation_attempted||out->commit_acknowledged||
+       !e||!o->patch||o->list||atomic_load(&o->acknowledged)||!name(o->database)||!name(o->role)||
+       !digits(o->system_id,sizeof(o->system_id))||!hex64(o->marker)||o->section_length>SECTION_CAP||
+       o->section[o->section_length]||memchr(o->section,0,o->section_length)||!o->patch_value||!o->patch_length||
+       o->patch_length>PATCH_CAP||o->patch_value[o->patch_length]||memchr(o->patch_value,0,o->patch_length))return false;
+    bool unused=false;if(!atomic_compare_exchange_strong(&o->consumed,&unused,true))return false;
+    const section *s=NULL;
+    for(size_t i=0;i<SECTION_COUNT;i++)if(o->section_length==strlen(sections[i].section)&&
+       !memcmp(o->section,sections[i].section,o->section_length)){s=&sections[i];break;}
+    if(!s){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"settings section is not supported by v2");
+        out->state=VR_V2_SETTINGS_INVALID;out->status=400;return true;}
+    /* B215 is the separate protected rag mutation; never duplicate its
+     * owner or semantics in this generic non-rag controller. */
+    if(!strcmp(s->section,"rag"))goto held;
+    unsigned validation=validate_patch(o,s,e);
+    if(validation==400){out->state=VR_V2_SETTINGS_INVALID;out->status=400;return true;}
+    if(validation!=200)goto held;
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false,existed=false;int32_t actual=0;
+    char lock[128];int n=snprintf(lock,sizeof(lock),"app.settings:%s",s->key);
+    if(n<=0||(size_t)n>=sizeof(lock))goto done;
+    if(!vr_db_transaction_begin(db,&tx,e)||!command(tx,"SET LOCAL statement_timeout='3s'",e)||
+       !command(tx,"SET LOCAL lock_timeout='250ms'",e)||!fence(tx,o,db,cancel,e)||
+       !vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))",
+        1,(const char *const[]){lock},&r,e))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!vr_db_transaction_query(tx,patch_lock_sql,2,(const char *const[]){s->key,o->patch_value},&r,e)||!shape(r,1,3))goto done;
+    const char *ex=vr_db_result_value(r,0,0,NULL);
+    if(!ex||(strcmp(ex,"true")&&strcmp(ex,"false"))||!version(vr_db_result_value(r,0,1,NULL),&actual)||
+       !copy_digest(r,2,o->expected_digest))goto done;
+    existed=!strcmp(ex,"true");
+    if(actual!=o->expected_version){
+        if(fence(tx,o,db,cancel,e)){
+            vr_error_set(e,VR_ERROR_CONFLICT,"settings version changed from %" PRId32 " to %" PRId32 "; reload before saving",o->expected_version,actual);
+            out->state=VR_V2_SETTINGS_CONFLICT;out->status=409;ok=true;
+        }
+        goto done;
+    }
+    if(actual==INT32_MAX||(!existed&&actual!=0)||!fence(tx,o,db,cancel,e))goto done;
+    char old_version[16];n=snprintf(old_version,sizeof(old_version),"%" PRId32,actual);if(n<=0||(size_t)n>=sizeof(old_version))goto done;
+    vr_db_result_free(r);r=NULL;
+    out->mutation_attempted=true;out->state=VR_V2_SETTINGS_PATCH_UNKNOWN;
+    bool changed=existed?vr_db_transaction_query(tx,patch_update_sql,4,
+        (const char *const[]){s->key,o->patch_value,old_version,o->expected_digest},&r,e):
+        vr_db_transaction_query(tx,patch_insert_sql,3,(const char *const[]){s->key,o->patch_value,o->expected_digest},&r,e);
+    if(!changed)goto done;
+    /* Successful command with zero returned rows proves no row changed.
+     * Rust drops the transaction and reports a concurrency conflict.
+     * A malformed result or lost acknowledgement is never this branch. */
+    if(shape(r,0,2)){
+        if(fence(tx,o,db,cancel,e)){
+            vr_error_set(e,VR_ERROR_CONFLICT,"settings changed concurrently; reload before saving");
+            out->state=VR_V2_SETTINGS_CONFLICT;out->status=409;ok=true;
+        }
+        goto done;
+    }
+    if(!proof(r,actual+1,o->expected_digest)||!fence(tx,o,db,cancel,e))goto done;
+    bool ack=vr_db_transaction_commit(tx,e);tx=NULL;
+    if(!ack){atomic_store(&o->tainted,true);goto done;}
+    o->acknowledged_version=actual+1;atomic_store(&o->acknowledged,true);
+    out->state=VR_V2_SETTINGS_PATCH_ACK_HELD;out->commit_acknowledged=true;
+    if(current(o,db,cancel))ok=patch_readback(o,db,cancel,s,out,e);
+done:
+    vr_db_result_free(r);
+    if(tx){vr_db_transaction_rollback(tx);if(!ok||out->mutation_attempted)atomic_store(&o->tainted,true);}
+    if(!ok&&e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"native V2 settings patch held");
+    return ok;
+held:
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"native V2 settings patch branch held");return false;
 }
