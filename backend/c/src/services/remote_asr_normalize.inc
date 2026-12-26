@@ -53,7 +53,7 @@ struct vr_remote_asr_normalized {
     bool checkpoint_walk_uncertain,checkpoint_renamed,checkpoint_commit_ack;
     norm_cache_state cache_state;
     yyjson_doc *cache_doc; /* owns restored word strings */
-    int cache_failed_close_fd;
+    int cache_failed_close_fd,cache_pin_failed_close_fd,cache_proc_failed_close_fd,cache_pin_retained_fd;
 };
 static void norm_free(vr_remote_asr_normalized *n){
     if(!n)return;

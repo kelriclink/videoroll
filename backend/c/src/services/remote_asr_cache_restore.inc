@@ -1,6 +1,8 @@
 /* B248 pre-provider revision-8 cached window restore. No independent
  * public DTO or mint; the existing one-use owner may probe only once. */
 static bool cache_authority(void){return false;}
+#include <sys/vfs.h>
+#include <linux/magic.h>
 /* Exact serde object fields; duplicate declared fields are invalid while
  * unknown fields are ignored. Positional struct shapes remain HELD. */
 static norm_cache_state cache_fields(yyjson_val *v,const char *const *names,size_t count,yyjson_val **fields){
@@ -128,6 +130,32 @@ static bool cache_named(vr_remote_asr_normalized *n,const vr_remote_asr_wire_own
     return checkpoint_workspace(n,o)&&
         !fstatat(o->checkpoint_workspace_fd,n->checkpoint_name,&s,AT_SYMLINK_NOFOLLOW)&&cache_same_inode(expected,&s);
 }
+static bool cache_pin_mount(const vr_remote_asr_wire_owner *o,int fd){
+    struct statx x={0};
+    return !statx(fd,"",AT_EMPTY_PATH|AT_STATX_SYNC_AS_STAT,STATX_MNT_ID,&x)&&
+        (x.stx_mask&STATX_MNT_ID)&&x.stx_mnt_id==o->checkpoint_workspace_mount;
+}
+static bool cache_pin_same(const vr_remote_asr_wire_owner *o,int fd,const struct stat *expected){
+    struct stat s;
+    return fd>=0&&!fstat(fd,&s)&&cache_same_inode(expected,&s)&&cache_pin_mount(o,fd);
+}
+/* The only allowed reopen follows the kernel procfd link for the exact
+ * O_PATH regular pin; never open the arbitrary checkpoint directory entry
+ * for reading before its type is known. Compare current procfd directory
+ * against the independently registered procfs inode/mount and process. */
+static bool cache_proc(vr_remote_asr_normalized *n,const vr_remote_asr_wire_owner *o){
+    struct statfs fs;
+    if(!o->checkpoint_proc_owned||!o->checkpoint_fd_table_exclusive||
+       o->checkpoint_proc_pid!=getpid()||o->lease_owner->original_worker_pid!=getpid()||
+       !checkpoint_dir_identity(o->checkpoint_proc_fd,o->checkpoint_proc_dev,o->checkpoint_proc_ino,o->checkpoint_proc_mount)||
+       fstatfs(o->checkpoint_proc_fd,&fs)||fs.f_type!=PROC_SUPER_MAGIC)return false;
+    int probe=open("/proc/self/fd",O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(probe<0)return false;
+    bool ok=checkpoint_dir_identity(probe,o->checkpoint_proc_dev,o->checkpoint_proc_ino,o->checkpoint_proc_mount)&&
+        !fstatfs(probe,&fs)&&fs.f_type==PROC_SUPER_MAGIC;
+    if(close(probe)){n->cache_proc_failed_close_fd=probe;return false;}
+    return ok;
+}
 /* Existing typed invalid/stale file is a known MISS, but B237 only supports
  * fresh absent write: do not rerun provider until replacement is qualified. */
 static vr_remote_asr_normalized *cache_probe(vr_remote_asr_admission *a,const vr_remote_asr_wire_owner *o,
@@ -145,6 +173,7 @@ static vr_remote_asr_normalized *cache_probe(vr_remote_asr_admission *a,const vr
     vr_remote_asr_normalized *n=calloc(1,sizeof(*n));if(!n)return NULL;
     n->cache_state=CACHE_HELD;n->checkpoint_retained_fd=-1;n->checkpoint_walk_failed_close_fd=-1;
     n->checkpoint_walk_retained_fd=-1;n->checkpoint_temp_failed_close_fd=-1;n->cache_failed_close_fd=-1;
+    n->cache_pin_failed_close_fd=-1;n->cache_proc_failed_close_fd=-1;n->cache_pin_retained_fd=-1;
     char work[128];const vr_native_subtitle_lease *l=&a->owner->lease;
     int w=snprintf(work,sizeof(work),"v2/sub/%s/%s/work",l->task_id,l->job_id);
     int q=snprintf(n->checkpoint_name,sizeof(n->checkpoint_name),"asr-%05zu.json",o->checkpoint_index);
@@ -155,8 +184,8 @@ static vr_remote_asr_normalized *cache_probe(vr_remote_asr_admission *a,const vr
         if(n->checkpoint_walk_uncertain)n->cache_state=CACHE_UNCERTAIN;
         return n;
     }
-    int dir=o->checkpoint_workspace_fd,fd=openat(dir,n->checkpoint_name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
-    if(fd<0){
+    int dir=o->checkpoint_workspace_fd,pin=openat(dir,n->checkpoint_name,O_PATH|O_NOFOLLOW|O_CLOEXEC),fd=-1;
+    if(pin<0){
         if(errno==ENOENT){
             if(!checkpoint_workspace(n,o)){if(n->checkpoint_walk_uncertain)n->cache_state=CACHE_UNCERTAIN;return n;}
             if(checkpoint_path_missing(dir,n->checkpoint_name)&&live(a->deadline,cancel))n->cache_state=CACHE_ABSENT;
@@ -164,9 +193,22 @@ static vr_remote_asr_normalized *cache_probe(vr_remote_asr_admission *a,const vr
         return n;
     }
     struct stat before,after;char *body=NULL;size_t bytes=0;bool complete=false;
-    if(fstat(fd,&before)||!S_ISREG(before.st_mode)||before.st_nlink!=1||before.st_size<0||
-       (uint64_t)before.st_size>CHECKPOINT_BODY_MAX)goto finish;
+    if(fstat(pin,&before)||!S_ISREG(before.st_mode)||before.st_nlink!=1||before.st_size<0||
+       (uint64_t)before.st_size>CHECKPOINT_BODY_MAX||!cache_pin_mount(o,pin))goto finish;
     n->checkpoint_dev=(uint64_t)before.st_dev;n->checkpoint_ino=(uint64_t)before.st_ino;
+    if(!cache_named(n,o,&before)){if(n->checkpoint_walk_uncertain)goto unknown;goto finish;}
+    if(!cache_proc(n,o)){
+        if(n->cache_proc_failed_close_fd>=0)goto unknown;
+        goto finish;
+    }
+    if(!cache_pin_same(o,pin,&before)||!live(a->deadline,cancel))goto finish;
+    char pin_name[32];int pin_len=snprintf(pin_name,sizeof(pin_name),"%d",pin);
+    if(pin_len<0||(size_t)pin_len>=sizeof(pin_name))goto finish;
+    fd=openat(o->checkpoint_proc_fd,pin_name,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    if(fd<0)goto finish;
+    int flags=fcntl(fd,F_GETFL);
+    if(flags<0||(flags&O_PATH)||(flags&O_ACCMODE)!=O_RDONLY||
+       !cache_pin_same(o,fd,&before)||!cache_pin_same(o,pin,&before))goto finish;
     bytes=(size_t)before.st_size;body=malloc(bytes+1U);if(!body)goto finish;
     size_t used=0;
     while(used<bytes){
@@ -177,20 +219,23 @@ static vr_remote_asr_normalized *cache_probe(vr_remote_asr_admission *a,const vr
     }
     unsigned char extra;ssize_t tail;
     do{if(!live(a->deadline,cancel))goto finish;tail=read(fd,&extra,1);}while(tail<0&&errno==EINTR);
-    if(tail!=0||fstat(fd,&after)||!cache_same_inode(&before,&after)||
-       !cache_named(n,o,&before)){
+    if(tail!=0||fstat(fd,&after)||!cache_same_inode(&before,&after)||!cache_pin_same(o,fd,&before)||
+       !cache_pin_same(o,pin,&before)||!cache_named(n,o,&before)){
         if(n->checkpoint_walk_uncertain)goto unknown;
         goto finish;
     }
     body[bytes]=0;complete=true;
 finish:
-    {int closing=fd;fd=-1;if(close(closing)){n->cache_failed_close_fd=closing;goto unknown;}}
+    if(fd>=0){int closing=fd;fd=-1;if(close(closing)){n->cache_failed_close_fd=closing;goto unknown;}}
     if(complete){
-        /* Recheck named identity after close and before handing off result. */
-        if(!cache_named(n,o,&before)){
-            if(n->checkpoint_walk_uncertain)goto unknown;
-            complete=false;
+        /* Keep the original O_PATH inode pinned until after read close. */
+        if(!cache_pin_same(o,pin,&before)||!cache_named(n,o,&before)){
+            if(n->checkpoint_walk_uncertain)goto unknown;complete=false;
         }
+    }
+    {int closing=pin;pin=-1;if(close(closing)){n->cache_pin_failed_close_fd=closing;goto unknown;}}
+    if(complete&&!cache_named(n,o,&before)){
+        if(n->checkpoint_walk_uncertain)goto unknown;complete=false;
     }
     if(complete&&live(a->deadline,cancel)){
         unsigned char digest[32];
@@ -226,6 +271,6 @@ finish:
     n->window_state=WINDOW_READY;n->timing_state=TIMING_READY;n->checkpoint_state=CHECKPOINT_RESTORED;
     return n;
 unknown:
-    free(body);n->checkpoint_retained_fd=fd;n->cache_state=CACHE_UNCERTAIN;
+    free(body);n->checkpoint_retained_fd=fd;n->cache_pin_retained_fd=pin;n->cache_state=CACHE_UNCERTAIN;
     cache_payload_clear(n);return n;
 }

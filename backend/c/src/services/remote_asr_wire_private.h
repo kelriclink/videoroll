@@ -36,6 +36,11 @@ struct vr_remote_asr_wire_owner {
     uint64_t checkpoint_workspace_dev,checkpoint_workspace_ino,checkpoint_workspace_mount;
     bool checkpoint_identity_owned,checkpoint_workspace_owned,checkpoint_cache_miss_owned,checkpoint_writer_exclusive;
     bool checkpoint_local_filesystem;
+    /* Cache reader additionally requires independently pinned current-process
+     * procfs fd directory and exclusive descriptor table ownership. */
+    int checkpoint_proc_fd;uint64_t checkpoint_proc_dev,checkpoint_proc_ino,checkpoint_proc_mount;
+    pid_t checkpoint_proc_pid;
+    bool checkpoint_proc_owned,checkpoint_fd_table_exclusive;
     bool vad_filter,condition_previous;
     vr_db_pool *usage_pool;pthread_mutex_t *usage_lane;
     int fd;uint64_t dev,ino,mount,size,nlink;
