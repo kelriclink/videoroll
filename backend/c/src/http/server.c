@@ -436,10 +436,11 @@ static void *workdir_job_run(void *argument) {
         }
     } else if (job->kind == VR_FS_MANUAL_PUBLISH) {
         vr_error error;
-        int status=vr_manual_publish_guard(context->database,context->config,job->task_id,
-            job->request_body,job->request_length,&job->cancelled,&job->plain_error,&error);
+        int status=vr_manual_publish_action(context->database,context->config,job->task_id,
+            job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error,&error);
         job->status=(unsigned int)status;
-        if(job->plain_error)job->body=strdup(error.message);
+        if(status==200&&job->body){/* Exact durable receipt; no external publish. */}
+        else if(job->plain_error)job->body=strdup(error.message);
         else{
             vr_json_document *doc=NULL;size_t length=0U;
             if(!vr_json_parse("{}",2U,128U,&doc,NULL)||

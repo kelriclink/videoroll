@@ -1,6 +1,7 @@
 #include "videoroll/manual_publish_guard.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/publish_meta.h"
+#include "videoroll/publish_all_guard.h"
 #include "videoroll/bilibili_direct.h"
 #include "videoroll/storage.h"
 #include "videoroll/json.h"
@@ -35,8 +36,11 @@ static bool fields(yyjson_val *root,yyjson_val *out[FIELDS]){
                 out[j]=v;break;
             }
         }
-    }else if(yyjson_is_arr(root)&&yyjson_arr_size(root)==FIELDS){
-        for(size_t i=0;i<FIELDS;i++)out[i]=yyjson_arr_get(root,i);
+    }else if(yyjson_is_arr(root)&&yyjson_arr_size(root)>=7U){
+        /* Rust PublishPayload declares through typeid_mode first; only
+         * platform_options/skip_review/force_retry have trailing defaults. */
+        size_t count=yyjson_arr_size(root);
+        for(size_t i=0;i<count&&i<FIELDS;i++)out[i]=yyjson_arr_get(root,i);
     }else return false;
     if(out[PLATFORM]&&!yyjson_is_str(out[PLATFORM]))return false;
     for(size_t i=ACCOUNT;i<=MODE;i++){
@@ -72,7 +76,63 @@ static bool bounded_object(yyjson_val *v,size_t max,bool nonempty){
     if(!yyjson_is_obj(v)||(nonempty&&!yyjson_obj_size(v)))return false;
     size_t n=0;char *raw=yyjson_val_write(v,0,&n);bool ok=raw&&n<=max;free(raw);return ok;
 }
-static int social(vr_db_pool *db,const vr_config *cfg,yyjson_val *const v[FIELDS],bool bad_source,vr_error *err){
+/* Rust social_publish::manual builds a one-target PublishAllRequest with
+ * canonical account UUID and explicit metadata/options, then extracts the
+ * target job and batch ID. Reuse the already-qualified durable receipt,
+ * never fabricate new intent or invoke media/account/review/provider. */
+static int single_mixed_replay(vr_db_pool *db,const vr_config *cfg,const char *task,
+    yyjson_val *const v[FIELDS],const char *platform,const char *account,
+    const char *original,size_t original_n,const atomic_bool *cancel,
+    char **response,vr_error *err){
+    if(!response)return fail(err,501,"native social publication admission is not migrated");
+    if(!vr_publish_mixed_value_qualified(original,original_n))
+        return fail(err,501,"mixed receipt numeric fingerprint is not qualified");
+    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL),*out=NULL;yyjson_doc *batch_doc=NULL;
+    char *body=NULL,*batch=NULL;int status=500;bool plain=false;
+    if(!d)goto done;
+    yyjson_mut_val *root=yyjson_mut_obj(d),*ps=yyjson_mut_arr(d),*a=yyjson_mut_obj(d),
+        *m=yyjson_mut_obj(d),*o=yyjson_mut_obj(d);
+    if(!root||!ps||!a||!m||!o||!yyjson_mut_arr_add_str(d,ps,platform)||
+       !yyjson_mut_obj_add_str(d,a,platform,account)||
+       !yyjson_mut_obj_add_val(d,m,platform,yyjson_val_mut_copy(d,v[META]))||
+       !yyjson_mut_obj_add_val(d,o,platform,present(v[OPTIONS])?yyjson_val_mut_copy(d,v[OPTIONS]):yyjson_mut_obj(d))||
+       !yyjson_mut_obj_add_val(d,root,"platforms",ps)||!yyjson_mut_obj_add_val(d,root,"account_ids",a)||
+       !yyjson_mut_obj_add_val(d,root,"platform_meta",m)||!yyjson_mut_obj_add_val(d,root,"platform_options",o)||
+       !yyjson_mut_obj_add_val(d,root,"video_key",present(v[VIDEO])?yyjson_val_mut_copy(d,v[VIDEO]):yyjson_mut_null(d))||
+       !yyjson_mut_obj_add_val(d,root,"cover_key",present(v[COVER])?yyjson_val_mut_copy(d,v[COVER]):yyjson_mut_null(d)))goto done;
+    yyjson_mut_doc_set_root(d,root);size_t n=0;
+    body=yyjson_mut_write(d,0,&n);if(!body||n>BODY_LIMIT)goto done;
+    status=vr_publish_all_guard(db,cfg,task,body,n,cancel,&batch,&plain,err);
+    if(status!=200)goto done;
+    status=500;if(!batch||(cancel&&atomic_load(cancel)))goto done;
+    batch_doc=yyjson_read(batch,strlen(batch),0);if(!batch_doc)goto done;
+    yyjson_val *batch_root=yyjson_doc_get_root(batch_doc),*results=yyjson_obj_get(batch_root,"results"),
+        *job=yyjson_obj_get(results,platform),*id=yyjson_obj_get(batch_root,"batch_id");
+    /* Only actual single-target durable row. The shared receipt validates
+     * identity; hold inconsistent legacy shape instead of synthesizing it. */
+    if(!yyjson_is_obj(results)||yyjson_obj_size(results)!=1U||!yyjson_is_obj(job)||!yyjson_is_str(id)){
+        status=fail(err,501,"mixed one-target receipt outside qualified shape");goto done;}
+    /* A corrupted expected_targets row could agree with its own job but
+     * no longer with the actual canonical one-target manual request. Do
+     * not return one account's receipt as another account's admission. */
+    char batch_id[37],job_id[37];
+    if(!uuid(id,batch_id)||!uuid(yyjson_obj_get(job,"job_id"),job_id)||
+       !yyjson_equals_str(yyjson_obj_get(job,"platform"),platform)||
+       !yyjson_equals_str(yyjson_obj_get(job,"account_id"),account)){
+        status=fail(err,409,"conflict: mixed batch receipt identity mismatch");goto done;}
+    out=yyjson_mut_doc_new(NULL);if(!out)goto done;
+    yyjson_mut_val *visible=yyjson_val_mut_copy(out,job);
+    if(!visible||!yyjson_mut_obj_add_val(out,visible,"batch_id",yyjson_val_mut_copy(out,id)))goto done;
+    yyjson_mut_doc_set_root(out,visible);*response=yyjson_mut_write(out,0,&n);
+    if(!*response||n>BODY_LIMIT||(cancel&&atomic_load(cancel)))goto done;
+    status=200;
+done:
+    if(status!=200){free(*response);*response=NULL;}
+    free(body);free(batch);yyjson_doc_free(batch_doc);yyjson_mut_doc_free(d);yyjson_mut_doc_free(out);
+    return status;
+}
+static int social(vr_db_pool *db,const vr_config *cfg,const char *task,yyjson_val *const v[FIELDS],bool bad_source,
+    const char *original,size_t original_n,const atomic_bool *cancel,char **response,bool *prefixed,vr_error *err){
     char id[37];const char *platform=NULL;
     if(!present(v[ACCOUNT]))return fail(err,400,"invalid SAU manual publish fields");
     if(yyjson_equals_str(v[PLATFORM],"douyin"))platform="douyin";
@@ -85,8 +145,9 @@ static int social(vr_db_pool *db,const vr_config *cfg,yyjson_val *const v[FIELDS
     if(!present(v[META]))return fail(err,400,"SAU publication requires explicit platform metadata");
     if(!bounded_object(v[META],META_LIMIT,true))return fail(err,400,"SAU metadata must be a nonempty JSON object <=64 KiB");
     if(present(v[OPTIONS])&&!bounded_object(v[OPTIONS],16U*1024U,false))return fail(err,400,"SAU platform options must be JSON object <=16 KiB");
-    if(env_true("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY")&&env_true("VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH")&&env_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH"))
-        return fail(err,501,"native social publication admission is not migrated");
+    if(env_true("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY")&&env_true("VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH")&&env_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")){
+        *prefixed=true;return single_mixed_replay(db,cfg,task,v,platform,id,original,original_n,cancel,response,err);
+    }
     if(bad_source)return fail(err,409,"SAU publication requires authorized and active source");
     if(!cfg->social_publish_allowed||!cfg->social_publisher_url||!cfg->legacy_internal_secret||
         strlen(cfg->legacy_internal_secret)<16U||!cfg->social_storage_root)
@@ -151,8 +212,9 @@ static int media_plan(yyjson_val *const v[FIELDS],const char *key,size_t key_len
 done:
     free(raw);free(plan);free(canonical);vr_json_document_free(doc);yyjson_mut_doc_free(d);return status;
 }
-int vr_manual_publish_guard(vr_db_pool *db,const vr_config *cfg,const char *id,
-    const char *body,size_t length,const atomic_bool *cancel,bool *plain_error,vr_error *err){
+int vr_manual_publish_action(vr_db_pool *db,const vr_config *cfg,const char *id,
+    const char *body,size_t length,const atomic_bool *cancel,char **response,bool *plain_error,vr_error *err){
+    if(response)*response=NULL;
     *plain_error=false;vr_error_clear(err);
     yyjson_doc *request=NULL,*saved_doc=NULL,*normalized_doc=NULL;
     char *raw_meta=NULL,*normalized=NULL,*asset=NULL;size_t asset_len=0;
@@ -165,13 +227,19 @@ int vr_manual_publish_guard(vr_db_pool *db,const vr_config *cfg,const char *id,
     if(!fields(yyjson_doc_get_root(request),v)){
         *plain_error=true;status=fail(err,422,"Failed to deserialize the JSON body into the target type");goto done;
     }
+    if(yyjson_is_arr(yyjson_doc_get_root(request))&&yyjson_arr_size(yyjson_doc_get_root(request))>FIELDS){
+        *plain_error=true;status=fail(err,400,"Failed to parse the request body as JSON");goto done;
+    }
     if(cancel&&atomic_load(cancel))goto done;
     if(!query(db,"SELECT source_license::text,status::text FROM tasks t WHERE t.id=$1::uuid AND "
         "(t.runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",1,&id,&r,err))goto done;
     if(!vr_db_result_rows(r)){status=fail(err,404,"resource not found: V2 task not found");goto done;}
     bool bad_source=col_eq(r,0,"unknown")||col_eq(r,1,"canceled");
     vr_db_result_free(r);r=NULL;
-    if(v[PLATFORM]&&!yyjson_equals_str(v[PLATFORM],"bilibili")){status=social(db,cfg,v,bad_source,err);goto prefix;}
+    if(v[PLATFORM]&&!yyjson_equals_str(v[PLATFORM],"bilibili")){
+        bool prefixed=false;status=social(db,cfg,id,v,bad_source,body,length,cancel,response,&prefixed,err);
+        if(prefixed)goto done;goto prefix;
+    }
     if(yyjson_get_bool(v[SKIP])||yyjson_get_bool(v[FORCE])){
         status=fail(err,400,"review bypass and forced Bilibili retry are not supported; reconcile first");goto prefix;
     }
@@ -254,4 +322,11 @@ done:
     vr_db_result_free(r);yyjson_doc_free(request);yyjson_doc_free(saved_doc);yyjson_doc_free(normalized_doc);
     free(raw_meta);free(normalized);free(asset);
     return status;
+}
+
+/* Existing errors-only batch path remains incapable of returning a
+ * fabricated success. The public single action owns its response buffer. */
+int vr_manual_publish_guard(vr_db_pool *db,const vr_config *cfg,const char *id,
+    const char *body,size_t length,const atomic_bool *cancel,bool *plain_error,vr_error *err){
+    return vr_manual_publish_action(db,cfg,id,body,length,cancel,NULL,plain_error,err);
 }
