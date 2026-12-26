@@ -1505,6 +1505,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_library(vr_v2_youtube_sources_draft STATIC EXCLUDE_FROM_ALL src/services/v2_youtube_sources_draft.c)
     target_link_libraries(vr_v2_youtube_sources_draft PRIVATE vr_services)
     target_compile_options(vr_v2_youtube_sources_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Dormant native V2 source mutations; exact native projection dependency.
+    add_library(vr_v2_youtube_source_mutation_draft STATIC EXCLUDE_FROM_ALL src/services/v2_youtube_source_mutation_draft.c)
+    target_link_libraries(vr_v2_youtube_source_mutation_draft PRIVATE vr_v2_youtube_sources_draft vr_services vr_yyjson)
+    target_compile_options(vr_v2_youtube_source_mutation_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Dormant protected V2 RAG catalog; independent from V1 knowledge.
     add_library(vr_v2_rag_catalog_draft STATIC EXCLUDE_FROM_ALL src/services/v2_rag_catalog_draft.c
         src/services/rag_lexical_score.c src/services/rag_synthetic_rank.c)

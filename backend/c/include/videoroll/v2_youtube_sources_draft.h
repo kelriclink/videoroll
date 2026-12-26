@@ -9,4 +9,6 @@ typedef struct vr_v2_youtube_read_owner vr_v2_youtube_read_owner;
 int vr_v2_youtube_sources_read_draft(vr_db_pool *,const vr_v2_youtube_read_owner *,
     bool detail,const char *decoded_id,const unsigned char *query,size_t query_len,
     const atomic_bool *,char **response,size_t *response_len,vr_error *);
+/* Exact native detail SQL, no read or authority granted. */
+const char *vr_v2_youtube_source_detail_projection_sql(void);
 #endif

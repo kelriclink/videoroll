@@ -103,6 +103,7 @@ static const char list_sql[]="WITH selected AS MATERIALIZED (SELECT " FIELDS " F
 static const char detail_sql[]="WITH selected AS MATERIALIZED (SELECT " FIELDS " FROM youtube_sources WHERE id=$1::uuid)," PROJECT
     " SELECT count(*)::text,COALESCE(bool_and(value IS NOT NULL),true),CASE WHEN count(*)=1 AND COALESCE(bool_and(value IS NOT NULL AND octet_length(value::text)<=65536),true)"
     " THEN (SELECT value::text FROM projected) END FROM projected";
+const char *vr_v2_youtube_source_detail_projection_sql(void){return detail_sql;}
 static bool command(vr_db_transaction *tx,const char *sql,int n,const char *const *p,vr_error *e){
     vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,n,p,&r,e)&&vr_db_result_type(r)==VR_DB_RESULT_COMMAND;vr_db_result_free(r);return ok;
 }
