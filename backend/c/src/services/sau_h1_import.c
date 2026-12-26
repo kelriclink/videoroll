@@ -531,7 +531,7 @@ static bool sau_token(const vr_config *cfg,char token[68],vr_error *error){
     }
     return vr_auth_internal_service_token(cfg,token,68U,error)&&strlen(token)==67U;
 }
-int vr_h1_owned_sau_import_run(int listener,const vr_config *config,bool allow_import,const atomic_bool *stop,vr_error *error){
+int vr_h1_owned_sau_import_run(int listener,const vr_config *config,bool allow_import,const char *fixture_root,const char *fixture_marker,const atomic_bool *stop,vr_error *error){
     int result=-1;
     sau_owner owner={.listener=listener,.stop=stop};
     struct sockaddr_storage addr={0};
@@ -543,7 +543,7 @@ int vr_h1_owned_sau_import_run(int listener,const vr_config *config,bool allow_i
     owner.enabled=config->sau_external_checker&&allow_import;
     if(allow_import&&!config->sau_external_checker){vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU import requires the external checker");goto done;}
     if(owner.enabled){
-        if(atomic_load(stop)||(owner.db=vr_sau_owned_db_open(owner.database_url,error))==NULL)goto done;
+        if(atomic_load(stop)||(owner.db=vr_sau_owned_db_open(owner.database_url,fixture_root,fixture_marker,error))==NULL)goto done;
     }
     while(!atomic_load(stop)&&!owner.retire){
         if(!ready(owner.listener,POLLIN,stop,INT64_MAX)){
@@ -557,7 +557,7 @@ int vr_h1_owned_sau_import_run(int listener,const vr_config *config,bool allow_i
     result=0;
 done:
     if(listener>=0&&close(listener))result=-1;
-    vr_sau_owned_db_close(owner.db);
+    if(!vr_sau_owned_db_close(owner.db))result=-1;
     clear_copy(owner.database_url);
     vr_crypto_clear(&owner,sizeof(owner));
     return result;

@@ -24,5 +24,7 @@ int main(int argc,char **argv){
     vr_config cfg;vr_error error={0};
     if(!vr_config_load_sau_readonly(&cfg,&error)){(void)close((int)fd);return 2;}
     const char *gate=getenv("VIDEOROLL_C_SAU_EXTERNAL_IMPORT");
-    return vr_h1_owned_sau_import_run((int)fd,&cfg,gate&&!strcmp(gate,"true"),&stopping,&error)==0?0:1;
+    const char *root=getenv("VR_SAU_IMPORT_FIXTURE_ROOT"),*marker=getenv("VR_SAU_IMPORT_FIXTURE_MARKER");
+    if(!root||!marker){(void)close((int)fd);return 2;}
+    return vr_h1_owned_sau_import_run((int)fd,&cfg,gate&&!strcmp(gate,"true"),root,marker,&stopping,&error)==0?0:1;
 }

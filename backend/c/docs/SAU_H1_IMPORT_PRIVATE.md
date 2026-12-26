@@ -9,8 +9,10 @@ DB-pool changes. It builds an **optional, non-installed, one-attempt**
 `VR_SAU_LLHTTP_VERSION`, backend libraries, Linux. No build or execution
 has taken place in this source wave.
 
-The launcher must provide a pre-opened nonblocking exact loopback TCP listener
-via `--listener-fd`. This does not extend the normalized LWS production
+The noninstalled fixture launcher must provide a pre-opened nonblocking exact loopback TCP listener
+via `--listener-fd`, an exact disposable root and synthetic marker through
+`VR_SAU_IMPORT_FIXTURE_ROOT` and `VR_SAU_IMPORT_FIXTURE_MARKER`. This is
+not a production owner mint. This does not extend the normalized LWS production
 listener or expose an unqualified credential mutation. The gate requires
 `VIDEOROLL_C_SAU_EXTERNAL_CHECKER=true` and
 `VIDEOROLL_C_SAU_EXTERNAL_IMPORT=true`; the latter is scoped to the
@@ -38,7 +40,13 @@ path encodings, BOM/name decoding aliases and more general MIME are held
 rather than admitting a potentially non-equivalent credential mutation.
 
 The dedicated libpq connection is opened only at startup, never borrowed
-from a generic shared pool. Fixed schema-qualified queries use the original
+from a generic shared pool. The only currently minted owner is a synthetic
+fixture, with exact canonical socket-only URI, no PG* overrides, loopback-only
+network namespace, pinned root/PG directory/socket dev/inode/mode/owner and
+actual connected Unix peer. Before any account or inbox SQL, a random marker
+is read and locked FOR SHARE on this exact mutation transaction. Every wire
+operation rechecks current fixture/peer identity; no prior pool marker proof
+or externally provided DB is sufficient. Fixed schema-qualified queries use the original
 name lock, row lock, login and publish busy checks, duplicate queued
 credential check, supersede pending, rotate and enqueue. No application
 relation is found through caller search_path; C-collation equality for the
@@ -58,4 +66,11 @@ to this role, and continuous service ownership/checker integration plus
 Rust/C fixture validation remain incomplete. The ordinary legacy route
 inventory is unchanged. Added private fixture source covers auth, strict
 multipart, exact queued receipt, duplicate/replay, credential rotation,
-busy and rollback against a fresh isolated Postgres; it has **not** run.
+busy and rollback against a fresh isolated Postgres; it has **not** run. The fixture checks the exact C binary SHA-256, creates a
+fresh uniquely labelled network-none private PG container, pins its exact ID,
+bind, root and socket inode, isolates the launcher in a new process group,
+checks exact tracer PID/start/argv/namespace, joins/reaps and verifies group
+and traced TID absence, and accepts only the pinned executable and private
+PG Unix-socket connections (disabled branch must not connect). Positive PG
+absence precedes root removal. Any uncertain setup/cleanup retains the
+fixture. The fixture does not require a Rust test binary.

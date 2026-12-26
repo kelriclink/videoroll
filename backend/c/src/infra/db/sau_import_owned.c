@@ -6,34 +6,134 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <ifaddrs.h>
+#include <stddef.h>
+#include "videoroll/crypto.h"
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
 #define RESPONSE_MAX (256U*1024U)
-struct vr_sau_owned_db { PGconn *connection; bool attempted; };
+extern char **environ;
+typedef struct {
+    int root_fd,pg_fd;
+    const char *root;
+    char marker[33],pg_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    struct stat root_stat,pg_stat,socket_stat;
+} fixture;
+static bool same_inode(const struct stat *a,const struct stat *b){
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_mode==b->st_mode&&
+       a->st_uid==b->st_uid&&a->st_gid==b->st_gid;
+}
+static bool fixture_current(const fixture *f){
+    struct stat a,b,c,d,e;
+    return f->root_fd>=0&&f->pg_fd>=0&&!lstat(f->root,&a)&&!fstat(f->root_fd,&b)&&
+       !fstatat(f->root_fd,"pg",&c,AT_SYMLINK_NOFOLLOW)&&!fstat(f->pg_fd,&d)&&
+       !fstatat(f->pg_fd,".s.PGSQL.5432",&e,AT_SYMLINK_NOFOLLOW)&&
+       same_inode(&a,&f->root_stat)&&same_inode(&b,&f->root_stat)&&
+       same_inode(&c,&f->pg_stat)&&same_inode(&d,&f->pg_stat)&&
+       same_inode(&e,&f->socket_stat);
+}
+static bool lowercase_hex32(const char *p){
+    if(!p)return false;
+    for(size_t i=0;i<32U;i++)if(!p[i]||!strchr("0123456789abcdef",p[i]))return false;
+    return true;
+}
+static bool fixture_net(void){
+    struct ifaddrs *head=NULL;
+    if(getifaddrs(&head))return false;
+    bool ok=head!=NULL;
+    for(struct ifaddrs *i=head;i;i=i->ifa_next)
+        if(!i->ifa_name||strcmp(i->ifa_name,"lo")){ok=false;break;}
+    freeifaddrs(head);return ok;
+}
+static bool fixture_url(const char *url,const char *root){
+    static const char prefix[]="postgresql://postgres:",suffix[]="@localhost/postgres?host=";
+    if(!url||strncmp(url,prefix,sizeof(prefix)-1U))return false;
+    const char *p=url+sizeof(prefix)-1U;
+    if(!lowercase_hex32(p)||strncmp(p+32,suffix,sizeof(suffix)-1U))return false;
+    p+=32+sizeof(suffix)-1U;
+    char path[256];size_t n=0;
+    for(size_t i=0;root[i];i++){
+        if(root[i]=='/'){if(n+3U>=sizeof(path))return false;memcpy(path+n,"%2F",3);n+=3U;}
+        else{if(n+1U>=sizeof(path))return false;path[n++]=root[i];}
+    }
+    if(n+6U>=sizeof(path))return false;
+    memcpy(path+n,"%2Fpg",6U);return !strcmp(p,path);
+}
+static bool fixture_open(fixture *f,const char *root,const char *marker,const char *url){
+    static const char prefix[]="/tmp/vr-sau-intake-";
+    if(!root||strncmp(root,prefix,sizeof(prefix)-1U)||!marker||strlen(marker)!=32U||
+       !lowercase_hex32(marker))return false;
+    const char *p=root+sizeof(prefix)-1U;size_t n=strlen(p);
+    if(n<8U||n>32U)return false;
+    for(size_t i=0;i<n;i++)if(!strchr("abcdefghijklmnopqrstuvwxyz0123456789_",p[i]))return false;
+    for(char **e=environ;e&&*e;e++)if(!strncmp(*e,"PG",2))return false;
+    if(!fixture_url(url,root)||!fixture_net())return false;
+    f->root=root;memcpy(f->marker,marker,33U);
+    int k=snprintf(f->pg_path,sizeof(f->pg_path),"%s/pg",root);
+    int l=snprintf(f->socket_path,sizeof(f->socket_path),"%s/pg/.s.PGSQL.5432",root);
+    if(k<0||(size_t)k>=sizeof(f->pg_path)||l<0||(size_t)l>=sizeof(f->socket_path))return false;
+    f->root_fd=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(f->root_fd<0||fstat(f->root_fd,&f->root_stat)||!S_ISDIR(f->root_stat.st_mode)||
+       f->root_stat.st_uid!=geteuid()||(f->root_stat.st_mode&077U))return false;
+    f->pg_fd=openat(f->root_fd,"pg",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    return f->pg_fd>=0&&!fstat(f->pg_fd,&f->pg_stat)&&S_ISDIR(f->pg_stat.st_mode)&&
+       !fstatat(f->pg_fd,".s.PGSQL.5432",&f->socket_stat,AT_SYMLINK_NOFOLLOW)&&
+       S_ISSOCK(f->socket_stat.st_mode)&&fixture_current(f);
+}
+static bool fixture_connection(const fixture *f,PGconn *db){
+    struct sockaddr_un addr={0};
+    socklen_t len=sizeof(addr);
+    int fd=PQsocket(db);
+    if(!fixture_current(f)||fd<0||!PQhost(db)||strcmp(PQhost(db),f->pg_path)||
+       !PQport(db)||strcmp(PQport(db),"5432")||!PQdb(db)||strcmp(PQdb(db),"postgres")||
+       !PQuser(db)||strcmp(PQuser(db),"postgres")||getpeername(fd,(struct sockaddr *)&addr,&len)||
+       addr.sun_family!=AF_UNIX||len<=offsetof(struct sockaddr_un,sun_path)||len>sizeof(addr))return false;
+    size_t n=(size_t)len-offsetof(struct sockaddr_un,sun_path);
+    /* Linux can report the bound server-side name across the fixture's
+     * single bind mount rather than the client's path. Both are fixed
+     * spellings of the pinned synthetic socket; the marker is still
+     * validated in this connected session before any account SQL. */
+    return memchr(addr.sun_path,0,n)&&(!strcmp(addr.sun_path,f->socket_path)||
+       !strcmp(addr.sun_path,"/var/run/postgresql/.s.PGSQL.5432"));
+}
+
+struct vr_sau_owned_db { PGconn *connection; bool attempted; fixture owner; };
 typedef struct {
     vr_sau_owned_db *db; int64_t deadline;
     const atomic_bool *cancel,*stopping;
 } vr_sau_wire;
 static void drop_notice(void *arg,const char *m){(void)arg;(void)m;}
-vr_sau_owned_db *vr_sau_owned_db_open(const char *url,vr_error *e){
+vr_sau_owned_db *vr_sau_owned_db_open(const char *url,const char *root,const char *marker,vr_error *e){
     if(!url||!*url)return NULL;
     const char *keys[]={"dbname","connect_timeout","application_name",NULL};
     const char *vals[]={url,"10","videoroll-c-sau-owned-import",NULL};
     vr_sau_owned_db *db=calloc(1,sizeof(*db));
-    if(db)db->connection=PQconnectdbParams(keys,vals,1);
-    if(!db||!db->connection||PQstatus(db->connection)!=CONNECTION_OK||
+    if(db){
+        db->owner.root_fd=db->owner.pg_fd=-1;
+        if(fixture_open(&db->owner,root,marker,url))
+            db->connection=PQconnectdbParams(keys,vals,1);
+    }
+    if(!db||!db->connection||PQstatus(db->connection)!=CONNECTION_OK||!fixture_connection(&db->owner,db->connection)||
        PQtransactionStatus(db->connection)!=PQTRANS_IDLE||PQsetnonblocking(db->connection,1)!=0){
         vr_sau_owned_db_close(db);vr_error_set(e,VR_ERROR_UNAVAILABLE,"SAU database startup unavailable");return NULL;
     }
     (void)PQsetNoticeProcessor(db->connection,drop_notice,NULL);
     return db;
 }
-void vr_sau_owned_db_close(vr_sau_owned_db *db){
-    if(!db)return;
+bool vr_sau_owned_db_close(vr_sau_owned_db *db){
+    if(!db)return true;
     if(db->connection){int fd=PQsocket(db->connection);if(fd>=0)(void)shutdown(fd,SHUT_RDWR);PQfinish(db->connection);}
-    free(db);
+    bool ok=true;
+    if(db->owner.pg_fd>=0&&close(db->owner.pg_fd))ok=false;
+    if(db->owner.root_fd>=0&&close(db->owner.root_fd))ok=false;
+    vr_crypto_clear(db->owner.marker,sizeof(db->owner.marker));free(db);
+    return ok;
 }
 static int64_t rec_now(void){
     struct timespec ts;
@@ -76,7 +176,7 @@ static bool rec_wire(vr_sau_wire *r,const char *sql,int n,const char *const valu
     PGresult *reply=NULL;
     if(!r->db||!rec_live(r))goto failure;
     PGconn *c=r->db->connection;
-    if(!c||PQstatus(c)!=CONNECTION_OK||PQisnonblocking(c)!=1||
+    if(!c||PQstatus(c)!=CONNECTION_OK||!fixture_connection(&r->db->owner,c)||PQisnonblocking(c)!=1||
        !PQsendQueryParams(c,sql,n,NULL,values,NULL,NULL,0))goto failure;
     for(;;){
         if(!rec_live(r))goto failure;
@@ -102,7 +202,7 @@ static bool rec_wire(vr_sau_wire *r,const char *sql,int n,const char *const valu
         }
         reply=next;
     }
-    if(!reply||!rec_live(r)||PQstatus(c)!=CONNECTION_OK)goto failure;
+    if(!reply||!rec_live(r)||PQstatus(c)!=CONNECTION_OK||!fixture_connection(&r->db->owner,c))goto failure;
     *out=reply;
     return true;
 failure:
@@ -223,6 +323,16 @@ vr_sau_db_outcome vr_sau_db_import_owned(vr_sau_owned_db *db,const char *p,const
     if(PQtransactionStatus(c)!=PQTRANS_INTRANS||
        strcmp(PQparameterStatus(c,"server_encoding")?PQparameterStatus(c,"server_encoding"):"","UTF8")||
        strcmp(PQparameterStatus(c,"client_encoding")?PQparameterStatus(c,"client_encoding"):"","UTF8"))goto done;
+    /* The marker belongs to this exact connected session and transaction.
+     * Lock it before any account or queue SQL; an unrelated prior pool
+     * check cannot authorize a credential mutation. */
+    const char *marker=db->owner.marker;
+    if(!rec_wire(&s,"SELECT 1::text FROM public.sau_import_fixture_marker"
+       " WHERE marker COLLATE pg_catalog.\"C\"=$1::text COLLATE pg_catalog.\"C\" FOR SHARE",
+       1,&marker,PGRES_TUPLES_OK,NULL,&r,e)||
+       !rec_shape(r,1,false)||!rec_cell(r,0,"1")||
+       PQtransactionStatus(c)!=PQTRANS_INTRANS||!fixture_connection(&db->owner,c))goto done;
+    PQclear(r);r=NULL;
     int k=snprintf(key,sizeof(key),"videoroll:sau-account:%s:%s",p,name);
     if(k<0||(size_t)k>=sizeof(key)||!sau_sql(&s,SI_LOCK,(const char *const[]){key},&r,e)||
        !sau_sql(&s,SI_LOGGING_IN,(const char *const[]){p,name},&r,e))goto done;
