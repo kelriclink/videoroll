@@ -287,6 +287,10 @@ static void *workdir_job_run(void *argument) {
             job->status=vr_social_account_check(context->config,job->session_id,&job->cancelled,&job->body);
         else if (job->kind==VR_FS_SAU_ACCOUNT_DISABLE)
             job->status=vr_sau_native_account_disable(context->database,job->session_id,&job->cancelled,&job->body);
+        else if (job->native_sau_list && job->cancel_session && job->session_id[0] &&
+                 context->config->sau_login_cancel_allowed)
+            job->status = vr_sau_native_session_cancel(context->database, job->session_id,
+                                                        &job->cancelled, &job->body);
         else if (job->native_sau_list && job->session_id[0])
             job->status = vr_sau_native_session(context->database, job->session_id, &job->cancelled, &job->body);
         else if (job->native_sau_list)
@@ -5719,7 +5723,8 @@ static int sau_native_dispatch(struct lws *wsi, vr_http_session *session, vr_htt
     if(auth!=200U)return sau_native_reply(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}","application/json");
     if(accounts&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
         return sau_native_accounts_handler(wsi,session,context);
-    if(login_session&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
+    if(login_session && (!strcmp(session->method,"GET") || !strcmp(session->method,"HEAD") ||
+       (context->config->sau_login_cancel_allowed && !strcmp(session->method,"DELETE"))))
         return sau_native_session_handler(wsi,session,context);
     /* Rust recheck first extracts Path<Uuid>, then rejects unless its check
      * runtime was enabled. C startup forbids that runtime unconditionally:

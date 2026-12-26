@@ -50,6 +50,7 @@ typedef struct {
     bool legacy_publish_allowed;
     bool native_bilibili_allowed;
     bool social_publish_allowed;
+    bool sau_login_cancel_allowed;
     bool native_bilibili_subtitles;
     bool source_scanner_enabled;
     bool remote_renderer_enabled;

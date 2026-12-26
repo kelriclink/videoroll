@@ -37,7 +37,7 @@ Task list/detail now also recover a missing display title from the newest `metad
 
 The cached YouTube metadata and download-progress compatibility routes now read through C. Metadata uses the newest `metadata_json` asset and preserves Rust's URL validation, Unicode title trimming, description limit and optional fields. Progress combines the durable V2 download job and telemetry view with the original `app_settings` and `operation_inbox` fallback, including the completed-file size fallback.
 
-The separate `videoroll-c service social-publisher` role implements only read-only standalone Rust SAU readiness, public-metadata account listing and read-only login session status. Set `DATABASE_URL`, `INTERNAL_API_SECRET`, and optional `VIDEOROLL_V2_SAU_BIND` (default 127.0.0.1:18087). Non-loopback requires exact `VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND=true`; configuring native check/login/publish or browser outbox true is rejected until those runtimes migrate. HMAC protects account listing and durable session status; no account credential column is read, and unsupported operations return 501. Test only on a disposable PG instance via `backend/c/tests/sau_native_read_differential.py`. A dormant typed account soft-disable core is differential-tested by `backend/c/tests/sau_account_disable_differential.py` against the original Rust standalone with synthetic rows only; no DELETE route is registered. Dormant typed login admission also reserves only a synthetic database session in `sau_login_start_differential.py`; no browser runtime or POST route is enabled.
+The separate `videoroll-c service social-publisher` role defaults to read-only standalone Rust SAU readiness, public-metadata account listing and read-only login session status. Set `DATABASE_URL`, `INTERNAL_API_SECRET`, and optional `VIDEOROLL_V2_SAU_BIND` (default 127.0.0.1:18087). Non-loopback requires exact `VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND=true`; configuring native check/login/publish or browser outbox true is rejected until those runtimes migrate. HMAC protects account listing and durable session status; no account credential column is read, and unsupported operations return 501. Test only on a disposable PG instance via `backend/c/tests/sau_native_read_differential.py`. A dormant typed account soft-disable core is differential-tested by `backend/c/tests/sau_account_disable_differential.py` against the original Rust standalone with synthetic rows only; no DELETE route is registered. Dormant typed login admission also reserves only a synthetic database session in `sau_login_start_differential.py`; no browser runtime or POST route is enabled.
 
 The separate `videoroll-c service egress-gateway` role implements only standalone DB-free readiness and the original startup boundary. Set `INTERNAL_API_SECRET` and optionally `VIDEOROLL_V2_EGRESS_BIND` (default `127.0.0.1:8020`); non-loopback binding requires exact `VIDEOROLL_V2_EGRESS_ALLOW_CONTAINER_BIND=true`. GET/HEAD `/health` is public to the bound listener; POST `/fetch` enforces its internal HMAC then returns 501. No downloader, external fetch or administrator routes are enabled. Verify with `backend/c/tests/egress_health_differential.py` (no database).
 
@@ -127,3 +127,16 @@ social request pool. Run `tests/social_check_proxy_differential.py` with the
 opt-in C binary and Rust reference against a disposable PostgreSQL instance
 and mock SAU. This covers selected HTTP cases, not browser checks or raw
 ingress normalization.
+
+### Standalone SAU login cancellation
+
+Set `VIDEOROLL_C_SAU_LOGIN_CANCEL=true` only on a local SAU listener
+(loopback or Unix socket) with canonical request paths. Default off.
+Authenticated `DELETE /login-sessions/{session_id}` shares the two-slot
+SAU pool and locks the matching rust-sau-login row. Pending sessions finish
+as canceled. Processing sessions retain the lease and signal canceling to
+the existing worker. Terminal rows keep their original timestamps.
+This switch starts no browser and does not enable account deletion.
+Run `tests/sau_cancel_http.py` with the C binary and the Rust SAU executable
+beside the configured Rust test binary. It uses synthetic rows and a
+disposable socket-only database.

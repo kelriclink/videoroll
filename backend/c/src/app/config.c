@@ -198,7 +198,7 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
     if(!config->database_url){vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"DATABASE_URL is required");return false;}
     config->legacy_internal_secret=env_nonempty("INTERNAL_API_SECRET");
     if(!vr_config_validate_internal_service(config,error))return false;
-    /* C role deliberately supports only original read-only subset.
+    /* Login cancellation is a local inbox transition, independent of browser execution.
      * Do not claim a healthy browser/check/login/publish runtime when
      * the operator requested an unported mode. */
     if(env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK")||
@@ -206,9 +206,10 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
        env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")||
        env_exact_true("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX")){
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
-            "C SAU is read-only; native check/login/publish and browser outbox are not migrated");
+            "C SAU native check/login/publish and browser outbox are not migrated");
         return false;
     }
+    config->sau_login_cancel_allowed=env_exact_true("VIDEOROLL_C_SAU_LOGIN_CANCEL");
     const char *bind=getenv("VIDEOROLL_V2_SAU_BIND");
     if(!select_http_socket(config,bind,error))return false;
     if(config->http_socket_path){vr_error_clear(error);return true;}
@@ -220,6 +221,10 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
     struct in_addr v4;struct in6_addr v6;
     bool loopback=(inet_pton(AF_INET,config->bind_host,&v4)==1&&(ntohl(v4.s_addr)>>24U)==127U)||
         (inet_pton(AF_INET6,config->bind_host,&v6)==1&&IN6_IS_ADDR_LOOPBACK(&v6));
+    if(!loopback && config->sau_login_cancel_allowed){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU login cancellation requires a local listener");
+        return false;
+    }
     if(!loopback&&!env_exact_true("VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND")){
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU must bind loopback unless container binding explicitly enabled");
         return false;
