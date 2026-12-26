@@ -19,7 +19,7 @@ function(_vr_catalog_extract start end digest output)
 endfunction()
 _vr_catalog_extract("static int reply(" "static bool present("
     "05a1e9e681e47dbc526a38f96b4598dbddb8fc6dcb7e8e11931ba7c0cfee0abf" _catalog_reply)
-_vr_catalog_extract("static bool bounded_depth(" "static int fetch_mock("
+_vr_catalog_extract("static bool bounded_depth(" "static bool pinned_address("
     "21ac0539e83142cbafe2014cdf0e3999eb8319263cfcad83982185bb9a107b8e" _catalog_parser)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/vr_catalog_payload_fixture.inc"
     CONTENT "${_catalog_reply}${_catalog_parser}" @ONLY)
