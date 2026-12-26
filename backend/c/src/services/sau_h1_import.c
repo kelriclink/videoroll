@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "sau_h1_import.h"
+#ifdef VR_PRIVATE_SAU_IMPORT_PROXY
+#include "sau_delete_proxy_private.h"
+#endif
 #include "videoroll/auth.h"
 #include "videoroll/dictionary_import_core.h"
 #include "videoroll/sau_config_policy.h"
@@ -197,10 +200,13 @@ static bool decimal(const frame *f,span s,size_t *n){
     }
     *n=q;return true;
 }
-typedef struct {span type,service_token;size_t length;} selected;
+typedef struct {span type,service_token;size_t length;bool cookie;} selected;
 static int qualify(frame *f,selected *out){
     if(!wire(f))return 400;
     unsigned host=0,cl=0,ct=0,conn=0,service=0;
+#ifdef VR_PRIVATE_SAU_IMPORT_PROXY
+    unsigned auth=0,cookie=0;span fallback={0};
+#endif
     for(size_t i=0;i<f->count;++i){
         occurrence h=f->h[i];
         if(iequal(f,h.key,"host")){
@@ -214,7 +220,18 @@ static int qualify(frame *f,selected *out){
                  iequal(f,h.key,"x-original-url")||iequal(f,h.key,"x-rewrite-url"))return 400;
         else if(iequal(f,h.key,"connection")){
             if(++conn!=1U||(!iequal(f,h.semantic,"close")&&!iequal(f,h.semantic,"keep-alive")))return 400;
-        }else if(iequal(f,h.key,"x-videoroll-internal-token")){
+        }
+#ifdef VR_PRIVATE_SAU_IMPORT_PROXY
+        else if(iequal(f,h.key,"authorization")){
+            if(++auth!=1U)return 400;
+            fallback=h.semantic;
+        }else if(iequal(f,h.key,"cookie")){
+            if(++cookie!=1U)return 400;
+            out->cookie=true;
+        }else if(iequal(f,h.key,"x-videoroll-v2-internal-token")){
+#else
+        else if(iequal(f,h.key,"x-videoroll-internal-token")){
+#endif
             if(++service!=1U)return 400;
             out->service_token=h.semantic;
         }
@@ -223,6 +240,9 @@ static int qualify(frame *f,selected *out){
             out->type=h.semantic;
         }
     }
+    #ifdef VR_PRIVATE_SAU_IMPORT_PROXY
+    if(!service)out->service_token=fallback;
+#endif
     if(host!=1U||cl!=1U||llhttp_message_needs_eof(&f->parser))return 400;
     if(out->length>BC)return 413;
     if(f->parser.content_length!=out->length)return 400;
@@ -384,6 +404,7 @@ static char *startup_copy(const char *s,size_t minimum,size_t maximum){
 static void clear_copy(char *s){if(s){vr_crypto_clear(s,strlen(s));free(s);}}
 /* SAU is a distinct private standalone role: never receives Bilibili owner,
  * v2/Bearer token, callback or normalized request. Only literal raw paths. */
+#ifndef VR_PRIVATE_SAU_IMPORT_PROXY
 typedef struct {
     int listener;
     vr_sau_owned_db *db;
@@ -399,6 +420,7 @@ static const char *sau_platform(const frame *f){
     if(exact(f,f->target,"/accounts/kuaishou"))return "kuaishou";
     return NULL;
 }
+#endif
 typedef struct {
     const char *name,*file,*detail;
     size_t name_n,file_n;
@@ -419,14 +441,27 @@ static int sau_field(void *opaque,const char *name,const char *filename,bool fil
         char normalized[65];
         bool valid=vr_sau_account_name(bytes,n,normalized);
         vr_crypto_clear(normalized,sizeof(normalized));
+#ifdef VR_PRIVATE_SAU_IMPORT_PROXY
+        if(!valid)return 501; /* gateway accepts broader Unicode names; hold */
+#else
         if(!valid){f->detail="{\"detail\":\"invalid input: invalid account name\"}";return 400;}
+#endif
         f->name=bytes;f->name_n=n;
     }else if(!strcmp(name,"file")&&!f->file){
-        if(n>1024U*1024U){f->detail="{\"detail\":\"invalid input: storage_state exceeds 1 MiB\"}";return 400;}
+        if(n>1024U*1024U){
+#ifdef VR_PRIVATE_SAU_IMPORT_PROXY
+            f->detail="{\"detail\":\"invalid input: SAU storage_state exceeds 1 MiB\"}";
+#else
+            f->detail="{\"detail\":\"invalid input: storage_state exceeds 1 MiB\"}";
+#endif
+            return 400;}
         char *secret=NULL;size_t length=0;const char *invalid=NULL;
         vr_sau_canonical_result cr=vr_sau_import_secret_checked((const unsigned char *)bytes,n,&secret,&length,&invalid);
         if(secret){vr_crypto_clear(secret,length+1U);free(secret);}
         if(cr!=VR_SAU_CANONICAL_OK){
+#ifdef VR_PRIVATE_SAU_IMPORT_PROXY
+            return 501; /* native storage-state canonical subset only */
+#else
             if(cr==VR_SAU_CANONICAL_REJECTED&&invalid){
                 if(!strcmp(invalid,"storage_state must be valid UTF-8 JSON"))f->detail="{\"detail\":\"invalid input: storage_state must be valid UTF-8 JSON\"}";
                 else if(!strcmp(invalid,"storage_state root must be an object"))f->detail="{\"detail\":\"invalid input: storage_state root must be an object\"}";
@@ -436,13 +471,21 @@ static int sau_field(void *opaque,const char *name,const char *filename,bool fil
                 return 400;
             }
             return 501;
+#endif
         }
         f->file=bytes;f->file_n=n;
-    }else{f->detail="{\"detail\":\"invalid input: unexpected or duplicate multipart field\"}";return 400;}
+    }else{
+#ifdef VR_PRIVATE_SAU_IMPORT_PROXY
+        f->detail="{\"detail\":\"invalid input: unexpected SAU multipart field\"}";
+#else
+        f->detail="{\"detail\":\"invalid input: unexpected or duplicate multipart field\"}";
+#endif
+        return 400;}
     return live(f->stop,f->deadline)&&!atomic_load(f->cancel)?200:503;
 }
 /* Same parser and accepted-frame lifetime, separate typed operation owner.
  * No reuse after attempting mutation. No raw secret/DB error reaches response. */
+#ifndef VR_PRIVATE_SAU_IMPORT_PROXY
 static int sau_operation(sau_owner *owner,frame *f,int fd,const char *platform,
         const char *boundary,int64_t deadline,char **answer,const char **json){
     if(!owner->db||owner->retire||!f->auth||!f->complete||f->used||
@@ -562,3 +605,90 @@ done:
     vr_crypto_clear(&owner,sizeof(owner));
     return result;
 }
+
+#else
+/* Distinct orchestrator owner. No standalone DB symbol is linked here. */
+static const char *proxy_platform(const frame *f){
+    if(!exact(f,f->method,"POST"))return NULL;
+    if(exact(f,f->target,"/api/v1/settings/publish/social/accounts/douyin"))return "douyin";
+    if(exact(f,f->target,"/api/v1/settings/publish/social/accounts/xiaohongshu"))return "xiaohongshu";
+    if(exact(f,f->target,"/api/v1/settings/publish/social/accounts/kuaishou"))return "kuaishou";
+    return NULL;
+}
+static bool proxy_auth(const frame *f,span token,const char *expected){
+    size_t n=strlen(expected);
+    if(token.n>=7U&&!memcmp(f->raw+token.off,"Bearer ",7U)){token.off+=7U;token.n-=7U;}
+    return token.n==n&&vr_crypto_constant_time_equal((const unsigned char*)f->raw+token.off,(const unsigned char*)expected,n);
+}
+static int serve_import_proxy(int fd,const vr_config *cfg,const atomic_bool *stop,bool *attempted){
+    frame *f=calloc(1,sizeof(*f));
+    char *answer=NULL,boundary[71]={0},name[65]={0};const char *json=NULL;
+    int result=-1,status=-1;int64_t now=clock_ms();
+    if(!f||now<0)goto done;
+    int64_t deadline=now+40000;
+    init(f);status=read_head(f,fd,stop,now+6000);
+    selected req={0};if(!status)status=qualify(f,&req);
+    if(!status&&req.cookie)status=501;
+    if(!status&&!proxy_auth(f,req.service_token,cfg->internal_token))status=401;
+    const char *platform=NULL;
+    if(!status){platform=proxy_platform(f);if(!platform)status=404;}
+    if(!status&&!vr_multipart_boundary_strict(f->raw+req.type.off,req.type.n,boundary))status=501;
+    if(!status){f->auth=true;status=read_body(f,fd,stop,deadline,req.length);}
+    if(!status&&(!live(stop,deadline)||!peer_idle(fd)))status=-1;
+    if(!status){
+        peer_watch w={.fd=fd,.stop=stop,.deadline=deadline};
+        atomic_init(&w.canceled,false);atomic_init(&w.done,false);atomic_init(&w.exited,false);
+        pthread_t thread;if(pthread_create(&thread,NULL,watch_peer,&w))status=503;
+        else{
+            sau_fields fields={.cancel=&w.canceled,.stop=stop,.deadline=deadline};
+            status=vr_multipart_visit_fields_strict(boundary,f->body,f->body_n,BC,&w.canceled,sau_field,&fields);
+            if(status==200&&!fields.name){status=400;fields.detail="{\"detail\":\"invalid input: SAU account_name missing\"}";}
+            if(status==200&&!fields.file){status=400;fields.detail="{\"detail\":\"invalid input: SAU storage_state file missing\"}";}
+            if(status==400&&fields.detail)json=fields.detail;
+            else if(status!=200&&status!=503)status=501;
+            if(status==200){
+                if(!vr_sau_account_name(fields.name,fields.name_n,name))status=501;
+                else if(!live(stop,deadline)||!peer_idle(fd)||atomic_load(&w.canceled))status=-1;
+                else{
+                    *attempted=true;
+                    status=(int)vr_sau_import_proxy_call(cfg,platform,name,fields.file,fields.file_n,
+                        deadline,&w.canceled,&answer,&json);
+                }
+            }
+            vr_crypto_clear(&fields,sizeof(fields));
+            if(!finish_watch(thread,&w)||atomic_load(&w.canceled)||!live(stop,deadline)||!peer_idle(fd))status=-1;
+        }
+    }
+    if(status>0&&live(stop,deadline))result=respond(fd,status,NULL,json,stop,deadline);
+done:
+    if(answer){vr_crypto_clear(answer,strlen(answer));free(answer);}
+    vr_crypto_clear(boundary,sizeof(boundary));vr_crypto_clear(name,sizeof(name));
+    if(f){if(f->body){vr_crypto_clear(f->body,f->body_cap?f->body_cap:1U);free(f->body);}
+        vr_crypto_clear(f,sizeof(*f));free(f);}
+    if(close(fd))result=-1;
+    return result;
+}
+int vr_sau_import_proxy_h1_run(int listener,const vr_config *cfg,const atomic_bool *stop,vr_error *error){
+    int result=-1;bool attempted=false;struct sockaddr_storage addr={0};
+    char *url=NULL,*secret=NULL,*token=NULL;
+    if(!error||!cfg||!stop||atomic_load(stop)||!listener_address(listener,&addr,error))goto done;
+    url=startup_copy(cfg->social_publisher_url,1U,256U);
+    secret=startup_copy(cfg->legacy_internal_secret,16U,512U);
+    token=startup_copy(cfg->internal_token,32U,4096U);
+    vr_config frozen={.social_publisher_url=url,.legacy_internal_secret=secret,.internal_token=token};
+    uint16_t port=0;
+    if(!url||!secret||!token||!vr_sau_delete_proxy_origin(&frozen,&port)||port==ntohs(bound_port(&addr))||
+       !vr_config_validate_internal_service(&frozen,error))goto done;
+    while(!atomic_load(stop)&&!attempted){
+        if(!ready(listener,POLLIN,stop,INT64_MAX)){if(atomic_load(stop))break;goto done;}
+        int fd,got=take_loopback(listener,&fd,error);
+        if(got<0)goto done;
+        if(got==1&&serve_import_proxy(fd,&frozen,stop,&attempted)<0)goto done;
+    }
+    result=0;
+done:
+    if(listener>=0&&close(listener))result=-1;
+    clear_copy(url);clear_copy(secret);clear_copy(token);
+    return result;
+}
+#endif
