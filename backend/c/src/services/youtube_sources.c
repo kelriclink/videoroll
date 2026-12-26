@@ -5533,8 +5533,8 @@ static bool source_patch_depth_ok(const char *body,size_t length) {
 
 /* Postcommit SourceRead projection uses the same five UTC fields as list.
  * Other create/scan receipt callers deliberately keep their existing loader. */
-static bool source_patch_read_json(vr_db_pool *database,const char *id,char **json,
-                                   size_t *length,vr_error *error) {
+static bool source_patch_read_json(vr_db_pool *database,const char *id,const atomic_bool *cancel,
+                                   char **json,size_t *length,vr_error *error) {
     static const char front[]=
         "SELECT CASE WHEN source_row.created_at IS NULL OR source_row.updated_at IS NULL"
         " OR source_row.scan_running IS NULL OR NOT isfinite(source_row.created_at) OR NOT isfinite(source_row.updated_at)"
@@ -5551,23 +5551,43 @@ static bool source_patch_read_json(vr_db_pool *database,const char *id,char **js
     static const char tail[]=" WHERE id=$1::uuid) source_row";
     char statement[sizeof(front)+sizeof(source_fields_sql)+sizeof(tail)];
     int n=snprintf(statement,sizeof(statement),"%s%s%s",front,source_fields_sql,tail);
-    vr_db_result *row=NULL;bool okay=false;
+    vr_db_result *row=NULL;vr_db_transaction *tx=NULL;bool okay=false;
     if (n<0 || (size_t)n>=sizeof(statement)) {
         vr_error_set(error,VR_ERROR_INTERNAL,"unable to serialize YouTube source receipt");return false;
     }
-    if (!query(database,statement,1,(const char *const[]){id},&row,error)) return false;
+    if(cancel){
+        if(atomic_load(cancel)){vr_error_set(error,VR_ERROR_UNAVAILABLE,"source read interrupted");return false;}
+        if(!vr_db_transaction_begin(database,&tx,error)||
+           !vr_db_transaction_query(tx,"SET TRANSACTION READ ONLY",0,NULL,&row,error))goto done;
+        vr_db_result_free(row);row=NULL;
+        if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&row,error))goto done;
+        vr_db_result_free(row);row=NULL;
+        if(!vr_db_transaction_query(tx,"SET LOCAL lock_timeout='250ms'",0,NULL,&row,error))goto done;
+        vr_db_result_free(row);row=NULL;
+        if(atomic_load(cancel)){vr_error_set(error,VR_ERROR_UNAVAILABLE,"source read interrupted");goto done;}
+        if(!vr_db_transaction_query(tx,statement,1,(const char *const[]){id},&row,error))goto done;
+    }else if(!query(database,statement,1,(const char *const[]){id},&row,error))goto done;
     if (!vr_db_result_rows(row)) vr_error_set(error,VR_ERROR_NOT_FOUND,"source not found");
     else if (vr_db_result_is_null(row,0U,0U))
         vr_error_set(error,VR_ERROR_INTERNAL,"source receipt cannot decode as Chrono UTC");
     else okay=copy_json_column(row,json,length,error);
-    vr_db_result_free(row);return okay;
+done:
+    vr_db_result_free(row);
+    if(tx&&!vr_db_transaction_rollback_checked(tx)&&okay){
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"source read release uncertain");okay=false;
+    }
+    if(cancel&&atomic_load(cancel)){
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"source read interrupted");okay=false;
+    }
+    if(!okay){free(*json);*json=NULL;*length=0U;}
+    return okay;
 }
 
 #undef VR_SOURCE_READ_UTC
 #undef VR_SOURCE_READ_US
 
-bool vr_youtube_sources_get_json(vr_db_pool *database,const char *path,char **json,
-                                 size_t *length,vr_error *error){
+bool vr_youtube_sources_get_json(vr_db_pool *database,const char *path,const atomic_bool *cancel,
+                                 char **json,size_t *length,vr_error *error){
     if(!json||!length){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid YouTube source output");return false;}
     *json=NULL;*length=0U;
     char id[37];
@@ -5575,7 +5595,8 @@ bool vr_youtube_sources_get_json(vr_db_pool *database,const char *path,char **js
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Invalid URL: invalid YouTube source ID");return false;
     }
     /* Both Rust get_one and PATCH call the same load() projection. */
-    return source_patch_read_json(database,id,json,length,error);
+    if(!cancel){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"source read cancellation owner required");return false;}
+    return source_patch_read_json(database,id,cancel,json,length,error);
 }
 
 bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
@@ -5693,7 +5714,7 @@ bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
         goto done;
     }
     transaction = NULL;
-    succeeded = source_patch_read_json(database,id,json,json_length,error);
+    succeeded = source_patch_read_json(database,id,NULL,json,json_length,error);
 done:
     if (!succeeded && !*plain_error)
         *rejection_status=error->code==VR_ERROR_INVALID_ARGUMENT?400U:

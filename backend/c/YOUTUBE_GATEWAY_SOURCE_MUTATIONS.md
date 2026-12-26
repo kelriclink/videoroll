@@ -153,3 +153,8 @@ the standalone C `youtube-ingest` HMAC role using the existing typed PATCH
 read-back projection. The browser wildcard still refuses this operation;
 it is not a new legacy inventory row. Positive/missing/auth/no-write paired
 HTTP fixture source is included; no live test or deployment yet.
+
+Source detail uses a bounded deferred read-only transaction: 3s statement,
+250ms lock budget, checked rollback and cancellation before returning the
+projection. No DB work on the HTTP reactor. A local lock/qualification
+refusal may be 503 rather than waiting indefinitely as the Rust service can.

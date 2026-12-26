@@ -122,7 +122,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK,VR_FS_DUB_ENGINE_CONTROL} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK,VR_FS_DUB_ENGINE_CONTROL,VR_FS_YOUTUBE_SOURCE_DETAIL} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -360,6 +360,14 @@ static void *workdir_job_run(void *argument) {
                 vr_json_document_free(doc);
             }
         }
+    } else if (job->kind == VR_FS_YOUTUBE_SOURCE_DETAIL) {
+        char path[64];size_t length=0;vr_error error={0};
+        int n=snprintf(path,sizeof(path),"/youtube/sources/%s",job->task_id);
+        if(n>0&&(size_t)n<sizeof(path)&&vr_youtube_sources_get_json(context->database,path,&job->cancelled,&job->body,&length,&error))job->status=200U;
+        else job->status=error.code==VR_ERROR_NOT_FOUND?404U:
+            (error.code==VR_ERROR_UNAVAILABLE||error.code==VR_ERROR_LOCK_BUSY)?503U:500U;
+        if(!job->body)job->body=strdup(job->status==404U?"{\"detail\":\"resource not found: source not found\"}":
+            job->status==503U?"{\"detail\":\"source read temporarily unavailable\"}":"{\"detail\":\"internal server error\"}");
     } else if (job->kind == VR_FS_SYSTEM_OVERVIEW) {
         size_t len=0;
         vr_error error={0};
@@ -3952,17 +3960,14 @@ static int subtitle_resume_action_handler(struct lws *wsi, vr_http_session *sess
     return queued;
 }
 
-static int youtube_source_detail_handler(struct lws *wsi,vr_http_session *session,
-                                           const vr_http_context *context){
-    char *response=NULL;size_t length=0;vr_error error={0};
-    if(!vr_youtube_sources_mutation_path_valid(session->path))
+static int start_workdir_job_with_task(struct lws *,vr_http_session *,vr_http_context *,vr_http_fs_kind,const char *);
+static int youtube_source_detail_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context){
+    char id[37],reason[VR_HTTP_PATH_CAPACITY+256U];
+    if(!vr_youtube_sources_mutation_path_valid(session->path)||
+       !read_uuid_from_path(session->path,"/youtube/sources/","id",NULL,id,reason))
         return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid YouTube source ID",
             "text/plain; charset=utf-8",NULL,NULL);
-    if(!vr_youtube_sources_get_json(context->database,session->path,&response,&length,&error))
-        return queue_response(wsi,session,error.code==VR_ERROR_NOT_FOUND?404U:500U,
-            error.code==VR_ERROR_NOT_FOUND?"{\"detail\":\"resource not found: source not found\"}":
-            "{\"detail\":\"internal server error\"}");
-    int rc=queue_response(wsi,session,200U,response);free(response);return rc;
+    return start_workdir_job_with_task(wsi,session,context,VR_FS_YOUTUBE_SOURCE_DETAIL,id);
 }
 
 static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
