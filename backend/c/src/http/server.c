@@ -46,6 +46,7 @@
 #include "videoroll/subtitle_model_download_test.h"
 #include "videoroll/subtitle_model_delete.h"
 #include "videoroll/subtitle_model_proxy_test.h"
+#include "videoroll/subtitle_model_proxy_execution.h"
 #include "videoroll/subtitle_knowledge_rebuild_preflight.h"
 #include "videoroll/subtitle_auto_profile.h"
 #include "videoroll/subtitle_asr_settings.h"
@@ -267,7 +268,7 @@ static void *workdir_job_run(void *argument) {
             job->request_length,enabled,&job->cancelled,&job->body,&job->plain_error);
 #endif
     } else if(job->kind==VR_FS_MODEL_PROXY_TEST){
-        job->status=(unsigned int)vr_subtitle_model_proxy_test_preflight(job->request_body,
+        job->status=(unsigned int)vr_subtitle_model_proxy_diagnostic_run(context->database,job->request_body,
             job->request_length,&job->cancelled,&job->body,&job->plain_error);
     } else if(asr_test_kind(job->kind)){
         vr_asr_test_kind kind=job->kind==VR_FS_ASR_TEST_EXTERNAL?VR_ASR_TEST_EXTERNAL:

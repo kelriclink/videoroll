@@ -1490,6 +1490,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_assets_v2_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_library(vr_http STATIC src/http/server.c src/http/realtime.c
         src/services/realtime_contract.c src/services/realtime_clock_contract.c src/services/realtime_login_read.c)
+    option(VR_WITH_MODEL_PROXY_PROVIDER_TESTS "Enable direct-only authenticated Hugging Face diagnostic GET" OFF)
+    if(VR_WITH_MODEL_PROXY_PROVIDER_TESTS)
+        set_property(SOURCE src/services/subtitle_model_proxy_execution.c src/services/subtitle_remote_models.c
+            APPEND PROPERTY COMPILE_DEFINITIONS VR_WITH_MODEL_PROXY_PROVIDER_TESTS)
+    endif()
     option(VR_WITH_TRANSLATE_PROVIDER_TESTS "Enable authenticated translation diagnostics" OFF)
     if(VR_WITH_TRANSLATE_PROVIDER_TESTS)
         target_compile_definitions(vr_http PRIVATE VR_WITH_TRANSLATE_PROVIDER_TESTS)

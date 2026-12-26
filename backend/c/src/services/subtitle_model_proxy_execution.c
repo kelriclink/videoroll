@@ -8,8 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#if defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
-    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+#if defined(VR_WITH_MODEL_PROXY_PROVIDER_TESTS) || (defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1)
+#define VR_MODEL_PROXY_CORE 1
+#endif
+#ifdef VR_MODEL_PROXY_CORE
 #include <curl/curl.h>
 static bool safe_echo(const char *s){
     /* Never reflect credential-bearing URI, query/fragment or controls.
@@ -18,7 +21,7 @@ static bool safe_echo(const char *s){
     const char *authority=strstr(s,"://");
     if(authority){authority+=3;if(memchr(authority,'%',strcspn(authority,"/")))return false;}
     for(const unsigned char *p=(const unsigned char *)s;*p;++p)
-        if(*p<0x20U||*p>=0x7fU||*p=='\\')return false;
+        if(*p<=0x20U||*p>=0x7fU||*p=='\\')return false;
     return true;
 }
 static char *trim(yyjson_val *v,const char *fallback){
@@ -27,17 +30,62 @@ static char *trim(yyjson_val *v,const char *fallback){
     if(memchr(s,0,n)||!vr_management_trim_unicode_space(s,n,&off,&len))return NULL;
     return strndup(s+off,len);
 }
-static bool host_allowed(const char *url){
+static bool host_allowed(const char *url,bool *classified){
+    *classified=false;
     CURLU *u=curl_url();char *scheme=NULL,*host=NULL;bool ok=false;
     if(!u||curl_url_set(u,CURLUPART_URL,url,CURLU_DISALLOW_USER)!=CURLUE_OK||
        curl_url_get(u,CURLUPART_SCHEME,&scheme,0)!=CURLUE_OK||
        curl_url_get(u,CURLUPART_HOST,&host,0)!=CURLUE_OK)goto done;
     if(strcmp(scheme,"http")&&strcmp(scheme,"https"))goto done;
+    /* CURLU and Rust Url differ on unusual URI spellings. Only report a
+     * negative host verdict for an ordinary HTTP(S) DNS spelling. */
+    const char *authority=strstr(url,"://");
+    if(!authority||!host[0])goto done;
+    authority+=3;
+    size_t host_n=strlen(host),authority_n=strcspn(authority,"/");
+    if(authority_n<host_n||strncasecmp(authority,host,host_n)||
+       (authority_n>host_n&&authority[host_n]!=':'))goto done;
+    for(size_t i=0;i<host_n;++i) {
+        unsigned char c=(unsigned char)host[i];
+        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='.'||c=='-'))goto done;
+    }
+    *classified=true;
     size_t n=strlen(host);while(n&&host[n-1U]=='.')--n;
     size_t suffix=strlen("huggingface.co");
     ok=n>=suffix&&!strncasecmp(host+n-suffix,"huggingface.co",suffix)&&
         (n==suffix||host[n-suffix-1U]=='.');
 done:curl_free(scheme);curl_free(host);if(u)curl_url_cleanup(u);return ok;
+}
+/* Rust view() trims Unicode whitespace, then truncates to 2048 chars.
+ * A nonempty trimmed string remains nonempty after truncation. Project
+ * only the boolean (missing/nonstring defaults to empty), not the proxy
+ * string which can itself contain credentials. No provider/env key reads. */
+static bool saved_direct(vr_db_pool *db,const atomic_bool *cancel,bool *direct){
+    *direct=false;
+    if(!db||(cancel&&atomic_load(cancel)))return false;
+    static const char sql[]=
+        "WITH raw AS MATERIALIZED (SELECT COALESCE((SELECT value_json FROM public.app_settings "
+        "WHERE key='subtitle.asr'),'null'::jsonb) AS v) "
+        "SELECT (CASE WHEN octet_length(v::text)>4194304 THEN NULL "
+        "WHEN jsonb_path_exists(v,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') "
+        "OR jsonb_path_exists(v,'strict $.** ? (@.type() == \"number\" && (@ >= 1e309 || @ <= -1e309))') "
+        "OR jsonb_path_exists(v,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') "
+        "OR jsonb_path_exists(v,'lax $.**.\"$serde_json::private::RawValue\"') THEN NULL "
+        "WHEN jsonb_typeof(v->'model_download_proxy')='string' "
+        "THEN btrim(v->>'model_download_proxy',U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680"
+        "\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000')='' "
+        "ELSE true END)::text FROM raw";
+    vr_db_result *rows=NULL;vr_error e={0};size_t n=0;
+    bool ok=vr_db_query_params(db,sql,0,NULL,&rows,&e)&&vr_db_result_rows(rows)==1U;
+    if(ok&&vr_db_result_columns(rows)==1U&&vr_db_result_is_null(rows,0,0)) {
+        /* Full stored Value did not satisfy the bounded decode envelope. */
+        vr_db_result_free(rows);return !cancel||!atomic_load(cancel);
+    }
+    const char *value=ok&&vr_db_result_columns(rows)==1U?vr_db_result_value(rows,0,0,&n):NULL;
+    ok=value&&((n==4U&&!memcmp(value,"true",4U))||(n==5U&&!memcmp(value,"false",5U)));
+    if(ok)*direct=n==4U;
+    vr_db_result_free(rows);
+    return ok&&(!cancel||!atomic_load(cancel));
 }
 static int dto(const char *url,const char *proxy,bool has_status,long status,uint64_t elapsed,
                const char *error,char **response){
@@ -54,13 +102,12 @@ static int dto(const char *url,const char *proxy,bool has_status,long status,uin
 }
 #endif
 
-int vr_subtitle_model_proxy_execute_snapshot(const char *body,size_t length,
-    const char *saved_proxy,const atomic_bool *cancel,char **response,bool *plain){
+static int execute(const char *body,size_t length,
+    const char *saved_proxy,vr_db_pool *db,const atomic_bool *cancel,char **response,bool *plain){
     if(!response||!plain)return 500;
     *response=NULL;*plain=false;
-#if !defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) || VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD != 1 || \
-    !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
-    (void)body;(void)length;(void)saved_proxy;(void)cancel;
+#ifndef VR_MODEL_PROXY_CORE
+    (void)body;(void)length;(void)saved_proxy;(void)db;(void)cancel;
     *response=strdup("{\"detail\":\"model proxy transport is not qualified\"}");return *response?501:500;
 #else
     bool qualified=false;
@@ -79,13 +126,23 @@ int vr_subtitle_model_proxy_execute_snapshot(const char *body,size_t length,
     if(!url||!proxy)goto done;
     if(!*url){free(url);url=strdup("https://huggingface.co/robots.txt");if(!url)goto done;}
     if(!safe_echo(url)||!safe_echo(proxy))goto done;
-    if(!host_allowed(url)){
+    bool classified=false;
+    bool allowed=host_allowed(url,&classified);
+    if(!classified)goto done;
+    if(!allowed){
         /* Rust evaluates URL host before reading persisted proxy. */
+        if(*proxy)goto done; /* never echo arbitrary proxy credential text */
         rc=dto(url,proxy,false,0,0,"model proxy test URL must be an HTTP(S) huggingface.co URL",response);goto done;
     }
     if(!yyjson_is_str(proxy_value)){
-        if(!saved_proxy)goto done; /* snapshot acquisition not yet qualified */
-        free(proxy);proxy=trim(NULL,saved_proxy);if(!proxy||!safe_echo(proxy))goto done;
+        if(db){
+            bool direct=false;
+            if(!saved_direct(db,cancel,&direct)){rc=500;goto done;}
+            if(!direct)goto done;
+        }else{
+            if(!saved_proxy)goto done;
+            free(proxy);proxy=trim(NULL,saved_proxy);if(!proxy||!safe_echo(proxy))goto done;
+        }
     }
     /* A proxy can resolve a permitted HF name to private targets and may
      * receive credentials. Direct socket pinning proves only direct egress.
@@ -108,5 +165,18 @@ done:
         rc==500?"{\"detail\":\"internal server error\"}":"{\"detail\":\"model proxy destination or transport is not qualified\"}");
         if(!*response)rc=500;}
     return rc;
+#endif
+}
+
+int vr_subtitle_model_proxy_execute_snapshot(const char *body,size_t length,
+    const char *saved_proxy,const atomic_bool *cancel,char **response,bool *plain){
+    return execute(body,length,saved_proxy,NULL,cancel,response,plain);
+}
+int vr_subtitle_model_proxy_diagnostic_run(vr_db_pool *db,const char *body,size_t length,
+    const atomic_bool *cancel,char **response,bool *plain){
+#ifdef VR_WITH_MODEL_PROXY_PROVIDER_TESTS
+    return execute(body,length,NULL,db,cancel,response,plain);
+#else
+    (void)db;return vr_subtitle_model_proxy_test_preflight(body,length,cancel,response,plain);
 #endif
 }
