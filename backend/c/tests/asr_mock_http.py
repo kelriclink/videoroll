@@ -18,10 +18,12 @@ def main():
             instance = start(f.C, root, db)
             stack.callback(f.stop, instance)
             endpoint = prefix + "/subtitle/embedding/test"
-            for dims, expected in [(2, 200), (3, 503), (0, 400)]:
+            for dims, expected in [(2, 200), (3, 502), (0, 400)]:
                 status, _, result = post(instance[2], endpoint, auth,
                     encode(dict(api_key="fixture", text="sample", dimensions=dims)))
                 assert status == expected, (dims, status, result)
+                if status == 502:
+                    assert result == {"detail": "upstream temporarily unavailable"}, result
                 if status == 200:
                     assert result["ok"] and result["dimensions"] == result["expected_dimensions"] == dims
             print("PASS", endpoint, flush=True)

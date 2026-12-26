@@ -472,13 +472,14 @@ int vr_embedding_diagnostic_run(vr_db_pool *db, const char *body, size_t length,
     } else if (error.code==VR_ERROR_INVALID_ARGUMENT || error.code==VR_ERROR_UNAVAILABLE) {
         char detail[320];
         const bool invalid=error.code==VR_ERROR_INVALID_ARGUMENT;
-        snprintf(detail,sizeof(detail),"%s%s",invalid?"invalid input: ":"stage is not available: ",error.message);
+        if (invalid) snprintf(detail,sizeof(detail),"invalid input: %s",error.message);
+        else snprintf(detail,sizeof(detail),"upstream temporarily unavailable");
         yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);
         yyjson_mut_val *obj=doc?yyjson_mut_obj(doc):NULL;
         if (obj && yyjson_mut_obj_add_strcpy(doc,obj,"detail",detail)) {
             yyjson_mut_doc_set_root(doc,obj);
             *response=yyjson_mut_write(doc,0,NULL);
-            if (*response) code=invalid?400:503;
+            if (*response) code=invalid?400:502;
         }
         yyjson_mut_doc_free(doc);
     }
