@@ -1,5 +1,7 @@
 #include "videoroll/v2_settings_read_draft.h"
 #include "videoroll/json.h"
+#include "videoroll/model_provider.h"
+#include <yyjson.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -298,7 +300,7 @@ static bool auto_model(const char *key,size_t n){
 }
 /* Return 200 for admitted semantic input, 400 only exact Rust validation
  * errors, 0 for nonqualified typed/secret/auto-provider branches. */
-static unsigned validate_patch(const vr_v2_settings_read_owner *o,const section *s,vr_error *e){
+static unsigned validate_patch(const vr_v2_settings_read_owner *o,const section *s,bool *needs_model,vr_error *e){
     vr_json_document *d=NULL;unsigned status=0;
     if(!o->patch_value||!o->patch_length||o->patch_length>PATCH_CAP||
        !compact_frame(o->patch_value,o->patch_length)||
@@ -326,11 +328,10 @@ static unsigned validate_patch(const vr_v2_settings_read_owner *o,const section 
     if(!strcmp(s->section,"translate")&&retired_field){
         vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"retired model connection settings; use model services");status=400;goto done;
     }
-    /* Original validate_selection resolves provider metadata and may decode
-     * credentials. It is not called without an exact independent owner;
-     * this branch is held rather than changing Rust validation order. */
-    if(!strcmp(s->section,"auto")&&model_field)goto done;
     size_t nodes=0;if(!nested_safe(d,root,0,&nodes))goto done;
+    /* Validate merged auto selection only after version comparison, under
+     * the original advisory lock. No credential-bearing branch is admitted. */
+    *needs_model=!strcmp(s->section,"auto")&&model_field;
     status=200;
 done:
     vr_json_document_free(d);return status;
@@ -374,6 +375,150 @@ static bool proof(vr_db_result *r,int32_t expected,const char *digest){
     int32_t v=0;char d[65];
     return shape(r,1,2)&&version(vr_db_result_value(r,0,0,NULL),&v)&&v==expected&&copy_digest(r,1,d)&&!strcmp(d,digest);
 }
+/* B247: only the selected noncredential fields of the merged auto
+ * profile cross PostgreSQL. The old profile has already passed B241's
+ * locked typed Value/digest qualification. No raw row or catalog read. */
+static const char selection_profile_sql[]=
+    "WITH candidate AS MATERIALIZED (SELECT COALESCE((SELECT CASE WHEN jsonb_typeof(value_json)='object'"
+    " THEN value_json ELSE '{}'::jsonb END FROM app_settings WHERE key='subtitle.auto_profile'),'{}'::jsonb)||$1::jsonb AS p)"
+    " SELECT CASE WHEN COALESCE(octet_length(p->>'translate_model_provider_id'),0)<=4096"
+    " AND COALESCE(octet_length(p->>'translate_model_id'),0)<=4096 THEN jsonb_build_object("
+    " 'translate_model_provider_id',CASE WHEN jsonb_typeof(p->'translate_model_provider_id')='string' THEN p->'translate_model_provider_id' END,"
+    " 'translate_model_id',CASE WHEN jsonb_typeof(p->'translate_model_id')='string' THEN p->'translate_model_id' END)::text END FROM candidate";
+/* Exact ordinary origin subset before any URL bytes cross the DB layer:
+ * lowercase ASCII FQDN HTTPS or exact Rust localhost/127.0.0.1 HTTP,
+ * optional canonical port (validated range again in C), and only public
+ * standard chat endpoint paths. No userinfo/query/fragment/encoded path.
+ * A nonmatching URL is held, NOT a semantic Rust URL rejection. */
+#define SAFE_BASE "((base COLLATE \"C\" ~ '^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}(:[1-9][0-9]{0,4})?(/|/v1/?|/chat/completions|/v1/chat/completions)?$' AND strpos(base,'xn--')=0)" \
+    " OR base COLLATE \"C\" ~ '^http://(127[.]0[.]0[.]1|localhost)(:[1-9][0-9]{0,4})?(/|/v1/?|/chat/completions|/v1/chat/completions)?$')"
+#define TOKEN_VALUE(field,digits) "(CASE jsonb_typeof(" field ") WHEN 'number' THEN CASE WHEN octet_length(" field "::text)<=16 THEN " field " END" \
+    " WHEN 'string' THEN CASE WHEN (" field "#>>'{}') COLLATE \"C\" ~ '^[+]?[0-9]+$' AND length(" digits ") BETWEEN 1 AND 16 THEN to_jsonb(" digits ") END END)"
+static const char selection_catalog_sql[]=
+    "WITH original AS MATERIALIZED (SELECT value_json FROM app_settings WHERE key='subtitle.model_providers'),"
+    " raw AS MATERIALIZED (SELECT value_json FROM original UNION ALL SELECT '{}'::jsonb WHERE NOT EXISTS(SELECT 1 FROM original)),"
+    " qualified AS MATERIALIZED (SELECT CASE WHEN value_json IS NOT NULL AND octet_length(value_json::text)<=262144"
+    " THEN CASE WHEN NOT " VALUE_INVALID " AND NOT " VALUE_HELD " THEN value_json END END AS q FROM raw),"
+    " rows AS MATERIALIZED (SELECT q IS NOT NULL AS ok,CASE WHEN jsonb_typeof(q->'providers')='array' THEN q->'providers' ELSE '[]'::jsonb END AS items FROM qualified),"
+    " p AS MATERIALIZED (SELECT a.item FROM rows CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN ok AND jsonb_array_length(items)<=200"
+    " THEN items ELSE '[]'::jsonb END) WITH ORDINALITY a(item,ord) WHERE jsonb_typeof(a.item->'id')='string'"
+    " AND (a.item->>'id') COLLATE \"C\"=$1::text COLLATE \"C\" ORDER BY a.ord LIMIT 1),"
+    " m AS MATERIALIZED (SELECT a.item FROM p CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(p.item->'models')='array'"
+    " THEN p.item->'models' ELSE '[]'::jsonb END) WITH ORDINALITY a(item,ord) WHERE jsonb_typeof(a.item->'id')='string'"
+    " AND (a.item->>'id') COLLATE \"C\"=$2::text COLLATE \"C\" ORDER BY a.ord LIMIT 1),"
+    " metadata AS MATERIALIZED (SELECT CASE WHEN jsonb_typeof(item->'base_url')='string' THEN item->>'base_url' END AS base,"
+    " CASE WHEN jsonb_typeof(item->'api_type')='string' THEN item->>'api_type' ELSE 'openai' END AS api,"
+    /* Exact no-secret Rust decode inputs only. Unknown/nonempty strings
+     * NEVER leave PostgreSQL, and are not replaced by a fake empty key. */
+    " CASE WHEN jsonb_typeof(item->'api_key_enc')='string' THEN (item->>'api_key_enc') COLLATE \"C\" IN ('','dbplain:v1:')"
+    " ELSE true END AS credentialless FROM p),"
+    " token_fields AS MATERIALIZED (SELECT item->'context_window' ctx,item->'max_output_tokens' output FROM m),"
+    " token_text AS MATERIALIZED (SELECT ctx,output,ltrim(ltrim(ctx#>>'{}','+'),'0') ctx_digits,"
+    " ltrim(ltrim(output#>>'{}','+'),'0') output_digits FROM token_fields),"
+    " tokens AS MATERIALIZED (SELECT " TOKEN_VALUE("ctx","ctx_digits") " ctx,"
+    TOKEN_VALUE("output","output_digits") " output FROM token_text),"
+    " safe AS MATERIALIZED (SELECT base,api,credentialless FROM metadata WHERE credentialless"
+    " AND api COLLATE \"C\" IN ('openai','cerebras') AND octet_length(base)<=2048 AND " SAFE_BASE ")"
+    " SELECT jsonb_build_object('qualified',rows.ok,'count',jsonb_array_length(items),"
+    " 'provider_found',EXISTS(SELECT 1 FROM p),'model_found',EXISTS(SELECT 1 FROM m),"
+    " 'base_present',COALESCE((SELECT base IS NOT NULL FROM metadata),false),"
+    " 'api_ok',COALESCE((SELECT api COLLATE \"C\" IN ('openai','cerebras') FROM metadata),false),"
+    " 'credentialless',COALESCE((SELECT credentialless FROM metadata),false),"
+    " 'context_window',(SELECT ctx FROM tokens),'max_output_tokens',(SELECT output FROM tokens),"
+    " 'catalog',(SELECT jsonb_build_object('providers',jsonb_build_array(jsonb_build_object("
+    " 'id',$1::text,'base_url',base,'api_type',api,'models',jsonb_build_array(jsonb_build_object('id',$2::text,"
+    " 'context_window',tokens.ctx,'max_output_tokens',tokens.output))))) FROM safe CROSS JOIN tokens))::text FROM rows";
+static bool flag(yyjson_val *root,const char *key,bool *value){
+    yyjson_val *v=yyjson_obj_get(root,key);if(!yyjson_is_bool(v))return false;*value=yyjson_get_bool(v);return true;
+}
+static bool alpha(char ch){return ch>='a'&&ch<='z';}
+static bool digit(char ch){return ch>='0'&&ch<='9';}
+static bool host_label(const char *p,size_t n){
+    if(!n||n>63||p[0]=='-'||p[n-1]=='-'||(n>=4&&!memcmp(p,"xn--",4)))return false;
+    for(size_t i=0;i<n;i++)if(!alpha(p[i])&&!digit(p[i])&&p[i]!='-')return false;
+    return true;
+}
+static bool strict_base(const char *base,size_t n){
+    if(!base||!n||n>2048||memchr(base,0,n))return false;
+    bool https=n>=8&&!memcmp(base,"https://",8),http=n>=7&&!memcmp(base,"http://",7);
+    if(!https&&!http)return false;
+    size_t begin=https?8:7,end=begin,last=begin;
+    while(end<n&&base[end]!=':'&&base[end]!='/')++end;
+    if(http){if(!((end-begin==9&&!memcmp(base+begin,"127.0.0.1",9))||
+        (end-begin==9&&!memcmp(base+begin,"localhost",9))))return false;}
+    else{
+        if(end-begin>253)return false;
+        for(size_t i=begin;i<end;i++)if(base[i]=='.'){
+            if(!host_label(base+last,i-last))return false;
+            last=i+1;
+        }
+        if(last==begin||end-last<2||!host_label(base+last,end-last))return false;
+        for(size_t i=last;i<end;i++)if(!alpha(base[i]))return false;
+    }
+    if(end<n&&base[end]==':'){
+        size_t start=++end;unsigned port=0;
+        while(end<n&&digit(base[end])){if(end-start>=5)return false;port=port*10U+(unsigned)(base[end++]-'0');}
+        if(end==start||!port||port>65535U||base[start]=='0')return false;
+    }
+    static const char *const allowed[]={"","/","/v1","/v1/","/chat/completions","/v1/chat/completions"};
+    for(size_t i=0;i<sizeof(allowed)/sizeof(*allowed);i++)if(n-end==strlen(allowed[i])&&!memcmp(base+end,allowed[i],n-end))return true;
+    return false;
+}
+static unsigned selection_error(vr_error *e,unsigned status,const char *detail){
+    vr_error_set(e,status==404?VR_ERROR_NOT_FOUND:VR_ERROR_INVALID_ARGUMENT,"%s",detail);return status;
+}
+/* Called after original expected_version comparison and before any UPDATE.
+ * Existing model_provider core is reused, but only on an exact no-credential
+ * snapshot. It cannot read Fernet keys through this branch; an unknown key
+ * causes a hold. No transport, provider test or network call. */
+static unsigned check_selection(vr_db_transaction *tx,vr_v2_settings_read_owner *o,vr_db_pool *db,
+    const atomic_bool *cancel,vr_error *e){
+    vr_db_result *r=NULL;yyjson_doc *profile=NULL,*meta=NULL;char *provider=NULL,*model=NULL;
+    vr_model_provider resolved={0};unsigned status=0;
+    size_t n=0;const char *raw=NULL;
+    if(!fence(tx,o,db,cancel,e)||!vr_db_transaction_query(tx,selection_profile_sql,1,
+       (const char *const[]){o->patch_value},&r,e)||!shape(r,1,1))goto done;
+    raw=vr_db_result_value(r,0,0,&n);if(!raw||!n||n>32768)goto done;
+    profile=yyjson_read(raw,n,0);if(!profile)goto done;
+    if(!vr_model_provider_select(yyjson_doc_get_root(profile),"","",&provider,&model,e)){
+        if(e->code==VR_ERROR_INVALID_ARGUMENT&&!strcmp(e->message,"select a model in the global model service settings"))status=400;
+        goto done;
+    }
+    if(!strcmp(provider,"index_translate")){
+        status=!strcmp(model,"Index-Translate-35B-A3B")?200:selection_error(e,400,"invalid Index-Translate model");goto done;
+    }
+    vr_db_result_free(r);r=NULL;
+    if(!fence(tx,o,db,cancel,e)||!vr_db_transaction_query(tx,selection_catalog_sql,2,
+       (const char *const[]){provider,model},&r,e)||!shape(r,1,1))goto done;
+    raw=vr_db_result_value(r,0,0,&n);if(!raw||!n||n>32768)goto done;
+    meta=yyjson_read(raw,n,0);if(!meta)goto done;
+    yyjson_val *root=yyjson_doc_get_root(meta),*count=yyjson_obj_get(root,"count");
+    bool qualified=false,p=false,m=false,base_present=false,api_ok=false,credentialless=false;
+    if(!flag(root,"qualified",&qualified)||!qualified||!yyjson_is_uint(count)||
+       !flag(root,"provider_found",&p)||!flag(root,"model_found",&m)||!flag(root,"base_present",&base_present)||
+       !flag(root,"api_ok",&api_ok)||!flag(root,"credentialless",&credentialless))goto done;
+    if(yyjson_get_uint(count)>200){status=selection_error(e,400,"provider catalog exceeds configured limit");goto done;}
+    if(!p){status=selection_error(e,404,"selected translation provider was removed");goto done;}
+    if(!m){status=selection_error(e,404,"selected translation model was removed");goto done;}
+    if(!base_present){status=selection_error(e,400,"translation provider base_url absent");goto done;}
+    if(!api_ok){status=selection_error(e,400,"unsupported translation provider API type");goto done;}
+    uint64_t ctx=vr_model_provider_positive_token(yyjson_obj_get(root,"context_window"));
+    uint64_t output=vr_model_provider_positive_token(yyjson_obj_get(root,"max_output_tokens"));
+    if(ctx&&output>=ctx){status=selection_error(e,400,"model maximum output must fit into context");goto done;}
+    if(!credentialless)goto done;
+    yyjson_val *catalog=yyjson_obj_get(root,"catalog"),*providers=yyjson_obj_get(catalog,"providers"),*entry=yyjson_arr_get(providers,0);
+    yyjson_val *base=yyjson_obj_get(entry,"base_url");
+    if(!yyjson_is_obj(catalog)||!yyjson_is_arr(providers)||yyjson_arr_size(providers)!=1||
+       yyjson_obj_get(entry,"api_key_enc")||!strict_base(yyjson_get_str(base),yyjson_get_len(base)))goto done;
+    if(!vr_model_provider_resolve(yyjson_doc_get_root(profile),catalog,provider,model,&resolved,e)||
+       resolved.api_key||resolved.api_key_length)goto done;
+    status=200;
+done:
+    if(!current(o,db,cancel))status=0;
+    vr_model_provider_clear(&resolved);yyjson_doc_free(meta);yyjson_doc_free(profile);
+    free(provider);free(model);vr_db_result_free(r);return status;
+}
+
 static bool patch_readback(vr_v2_settings_read_owner *o,vr_db_pool *db,const atomic_bool *cancel,
     const section *s,vr_v2_settings_read_result *out,vr_error *e){
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;buffer body={0};bool ok=false;
@@ -410,7 +555,7 @@ bool vr_v2_settings_patch(vr_v2_settings_read_owner *o,vr_db_pool *db,
     /* B215 is the separate protected rag mutation; never duplicate its
      * owner or semantics in this generic non-rag controller. */
     if(!strcmp(s->section,"rag"))goto held;
-    unsigned validation=validate_patch(o,s,e);
+    bool needs_model=false;unsigned validation=validate_patch(o,s,&needs_model,e);
     if(validation==400){out->state=VR_V2_SETTINGS_INVALID;out->status=400;return true;}
     if(validation!=200)goto held;
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false,existed=false;int32_t actual=0;
@@ -434,6 +579,14 @@ bool vr_v2_settings_patch(vr_v2_settings_read_owner *o,vr_db_pool *db,
         goto done;
     }
     if(actual==INT32_MAX||(!existed&&actual!=0)||!fence(tx,o,db,cancel,e))goto done;
+    if(needs_model){
+        unsigned selected_status=check_selection(tx,o,db,cancel,e);
+        if(selected_status==400||selected_status==404){
+            out->state=selected_status==400?VR_V2_SETTINGS_INVALID:VR_V2_SETTINGS_NOT_FOUND;
+            out->status=selected_status;ok=true;goto done;
+        }
+        if(selected_status!=200||!fence(tx,o,db,cancel,e))goto done;
+    }
     char old_version[16];n=snprintf(old_version,sizeof(old_version),"%" PRId32,actual);if(n<=0||(size_t)n>=sizeof(old_version))goto done;
     vr_db_result_free(r);r=NULL;
     out->mutation_attempted=true;out->state=VR_V2_SETTINGS_PATCH_UNKNOWN;
