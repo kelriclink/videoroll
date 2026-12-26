@@ -1475,9 +1475,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_compile_options(vr_v2_render_workers_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     endif()
     # Dormant protected V2 RAG catalog; independent from V1 knowledge.
-    add_library(vr_v2_rag_catalog_draft STATIC EXCLUDE_FROM_ALL src/services/v2_rag_catalog_draft.c)
+    add_library(vr_v2_rag_catalog_draft STATIC EXCLUDE_FROM_ALL src/services/v2_rag_catalog_draft.c
+        src/services/rag_lexical_score.c src/services/rag_synthetic_rank.c)
     target_link_libraries(vr_v2_rag_catalog_draft PRIVATE vr_services)
-    target_compile_options(vr_v2_rag_catalog_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    target_compile_options(vr_v2_rag_catalog_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-ffp-contract=off>)
     # Same HTTP/auth/DB dispatch, private fixture providers replace only the
     # live runtime object at link time. Not built or installed by default.
     add_executable(vr_system_resource_http_fixture EXCLUDE_FROM_ALL src/main.c src/services/system_resource_runtime.c)

@@ -2,6 +2,9 @@
 #include "videoroll/v2_rag_catalog_draft.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
+#include "videoroll/rag_lexical_score.h"
+#include "videoroll/rag_synthetic_rank.h"
+#include "yyjson.h"
 #include <curl/curl.h>
 #include <float.h>
 #include <math.h>
@@ -49,7 +52,7 @@
     " OR " VALUE_HELD("keywords") " OR (" VALUE_HELD("embedding") " AND NOT " EMBEDDING_GENERATED("embedding") ")" \
     " OR octet_length(title)>262144 OR octet_length(content)>524288 OR octet_length(source_ref)>262144" \
     " OR current_setting('extra_float_digits')::int<1 THEN 1 ELSE 0 END AS severity FROM selected)," \
-    " projected AS MATERIALIZED (SELECT created_at,severity,CASE WHEN severity=0 THEN json_build_object(" \
+    " projected AS MATERIALIZED (SELECT created_at,updated_at,severity,CASE WHEN severity=0 THEN json_build_object(" \
     " 'id',id,'collection',collection,'scope',scope,'task_id',task_id,'kind',kind,'source_ref',source_ref,'title',title,'content',content," \
     " 'language',language,'keywords',keywords,'embedding',embedding,'embedding_model',embedding_model," \
     " 'confidence',CASE WHEN confidence::text IN ('NaN','Infinity','-Infinity') THEN 'null'::json" \
@@ -85,7 +88,7 @@ static const char agents_sql[]=
     " SELECT n::text,severity::text,CASE WHEN n<=512 AND severity=0 AND bytes<=8388608 THEN"
     " (SELECT COALESCE(json_agg(data ORDER BY created_at),'[]'::json)::text FROM projected) END FROM bounds";
 
-typedef enum {RAG_LIST,RAG_GET,RAG_AGENTS,RAG_DELETE,RAG_CREATE} catalog_operation;
+typedef enum {RAG_LIST,RAG_GET,RAG_AGENTS,RAG_DELETE,RAG_CREATE,RAG_SEARCH} catalog_operation;
 struct vr_v2_rag_catalog_owner {
     vr_db_pool *db;
     catalog_operation operation;
@@ -98,6 +101,7 @@ struct vr_v2_rag_catalog_owner {
     /* Private synthetic DB attestation; no native owner/marker mint exists. */
     char database[64],role[64],system_id[21],marker[65];
     const char *create_frame;size_t create_length;
+    const char *search_frame;size_t search_length;
     /* Created UUID retained for unknown/acknowledged-held reconciliation;
      * acknowledged body retained privately if handoff cannot complete. */
     char created_id[37];char *created_body;size_t created_body_len;
@@ -116,7 +120,7 @@ static bool uuid(const char s[37]){
     return true;
 }
 static bool valid_operation(catalog_operation op){
-    switch(op){case RAG_LIST:case RAG_GET:case RAG_AGENTS:case RAG_DELETE:case RAG_CREATE:return true;default:return false;}
+    switch(op){case RAG_LIST:case RAG_GET:case RAG_AGENTS:case RAG_DELETE:case RAG_CREATE:case RAG_SEARCH:return true;default:return false;}
 }
 static bool empty(const vr_v2_rag_result *r){return r&&r->state==VR_V2_RAG_HELD&&!r->status&&!r->body&&!r->length;}
 static bool shape(vr_db_result *r,size_t rows,size_t cols){
@@ -565,6 +569,192 @@ done:
     free(body);free(embedding);free(keywords);vr_json_document_free(doc);
     return ok;
 }
+/* B222 exact native candidate selection from the Rust compatibility view.
+ * Fetch one additional row solely to detect ambiguous updated_at boundaries.
+ * Neither a second corpus nor lexical/vector prefilter is allowed. */
+static const char search_sql[]=
+    "WITH candidates AS MATERIALIZED (SELECT * FROM vr2_knowledge_items WHERE collection=$1"
+    " AND (scope='global' OR (scope='task' AND task_id=$2::uuid)) AND (retain_until IS NULL OR retain_until>now())"
+    " ORDER BY updated_at DESC LIMIT 1501),"
+    " selected AS MATERIALIZED (SELECT * FROM candidates ORDER BY updated_at DESC LIMIT 1500),"
+    KNOWLEDGE_QUALIFIED
+    " SELECT n::text,severity::text,CASE WHEN severity=0 AND bytes<=8388608"
+    " AND (SELECT count(*)=count(DISTINCT updated_at) FROM candidates) THEN"
+    " (SELECT COALESCE(json_agg(data ORDER BY updated_at DESC),'[]'::json)::text FROM projected) END FROM bounds";
+typedef struct {
+    text query,collection,task,model;
+    vr_rag_rank_query rank;
+    float vector[VECTOR_MAX];
+    bool vector_invalid,vector_zero;
+} knowledge_search;
+typedef struct {
+    text id,kind,title,source,content,scope;
+    vr_rag_rank_row rank;
+    double *embedding;
+} search_row;
+static bool request_scalar(const vr_json_document *d,vr_json_value v,float *out){
+    double n=0;
+    if(!vr_json_value_number(d,v,&n))return false;
+    float f=to_f32(n);
+    /* Hold raw-decimal extraction where binary32 can change even under
+     * one adjacent binary64 rounding. Full serde raw number parity is
+     * still unqualified at the ingress; do not claim it via this bound. */
+    if(isfinite(f)&&(to_f32(nextafter(n,-INFINITY))!=f||to_f32(nextafter(n,INFINITY))!=f))return false;
+    *out=f;return true;
+}
+static bool search_vector_visit(const vr_json_document *d,vr_json_value v,size_t i,void *ctx){
+    knowledge_search *q=ctx;float f=0;
+    if(!request_scalar(d,v,&f))return false;
+    if(i<VECTOR_MAX)q->vector[i]=f;
+    if(!isfinite(f)||fabsf(f)>1000.0f)q->vector_invalid=true;
+    if(fabsf(f)>FLT_EPSILON)q->vector_zero=false;
+    return true;
+}
+static bool parse_search(vr_json_document *d,knowledge_search *q){
+    static const char *const fields[]={"query","collection","task_id","limit","embedding","embedding_model"};
+    for(size_t i=0;i<sizeof(fields)/sizeof(*fields);++i)if(vr_json_object_key_count(d,fields[i])>1)return false;
+    if(!string_field(d,"query",NULL,false,&q->query)||!string_field(d,"collection","translation",false,&q->collection)||
+       !string_field(d,"task_id",NULL,true,&q->task)||!string_field(d,"embedding_model",NULL,true,&q->model))return false;
+    if(q->task.p&&(q->task.n!=36||!uuid(q->task.p)))return false;
+    vr_json_value root=vr_json_root_value(d),v=vr_json_object_get_value(d,root,"limit");
+    if(v&&!vr_json_value_is_null(d,v)){
+        uint64_t limit=0;if(!vr_json_value_u64(d,v,&limit)||limit>SIZE_MAX)return false;
+        q->rank.has_limit=true;q->rank.limit=(size_t)limit;
+    }
+    q->rank.model=(vr_rag_rank_model){q->model.p,q->model.n};
+    v=vr_json_object_get_value(d,root,"embedding");
+    if(v&&!vr_json_value_is_null(d,v)){
+        if(!vr_json_value_is_array(d,v))return false;
+        q->rank.has_vector=true;q->rank.vector=q->vector;q->rank.count=vr_json_value_size(d,v);q->vector_zero=true;
+        if(q->rank.count>65536||!vr_json_array_visit(d,v,search_vector_visit,q))return false;
+    }
+    return true;
+}
+static bool row_string(const vr_json_document *d,vr_json_value row,const char *key,bool optional,text *t){
+    vr_json_value v=vr_json_object_get_value(d,row,key);
+    return v&&((optional&&vr_json_value_is_null(d,v))||vr_json_value_is_string(d,v,&t->p,&t->n));
+}
+typedef struct {vr_rag_score_span *spans;} search_keyword_ctx;
+static bool search_keyword_visit(const vr_json_document *d,vr_json_value v,size_t i,void *ctx){
+    search_keyword_ctx *k=ctx;const char *s=NULL;size_t n=0;
+    if(vr_json_value_is_string(d,v,&s,&n))k->spans[i]=(vr_rag_score_span){s,n};
+    return true; /* Rust ignores any non-string keyword Value. */
+}
+typedef struct {double *data;bool valid;} stored_vector_ctx;
+static bool stored_vector_visit(const vr_json_document *d,vr_json_value v,size_t i,void *ctx){
+    stored_vector_ctx *s=ctx;double n=0;
+    if(!vr_json_value_number(d,v,&n)||!isfinite(n)||fabs(n)>1000.0){s->valid=false;return true;}
+    /* Narrow matching-vector qualification: native f32->f64 values only.
+     * A historical f64 decimal can round differently at the Rust cast
+     * boundary; never silently turn that uncertainty into lexical fallback. */
+    if((double)to_f32(n)!=n)return false;
+    s->data[i]=n;return true;
+}
+static bool decode_search_row(const vr_json_document *d,vr_json_value v,const knowledge_search *q,search_row *row){
+    text model={0};double confidence=0;bool ok=false;
+    vr_rag_score_span *keywords=NULL;char *document=NULL;
+    if(!vr_json_value_is_object(d,v)||!row_string(d,v,"id",false,&row->id)||row->id.n!=36||!uuid(row->id.p)||
+       !row_string(d,v,"kind",false,&row->kind)||!row_string(d,v,"title",false,&row->title)||
+       !row_string(d,v,"source_ref",true,&row->source)||!row_string(d,v,"content",false,&row->content)||
+       !row_string(d,v,"scope",false,&row->scope)||!row_string(d,v,"embedding_model",true,&model)||
+       !vr_json_value_number(d,vr_json_object_get_value(d,v,"confidence"),&confidence)||!isfinite(confidence)||
+       confidence<0.0||confidence>1.0||model.n>VR_RAG_RANK_MAX_MODEL_BYTES)goto done;
+    row->rank.confidence=to_f32(confidence);row->rank.term=equal_text(row->kind,"term");
+    row->rank.model=(vr_rag_rank_model){model.p,model.n};
+    if(row->title.n>=VR_RAG_SCORE_MAX_INPUT||row->content.n>VR_RAG_SCORE_MAX_INPUT-row->title.n-1)goto done;
+    size_t length=row->title.n+1+row->content.n;document=malloc(length+1);if(!document)goto done;
+    memcpy(document,row->title.p,row->title.n);document[row->title.n]='\n';
+    memcpy(document+row->title.n+1,row->content.p,row->content.n);document[length]=0;
+    vr_json_value values=vr_json_object_get_value(d,v,"keywords");size_t count=0;
+    if(!values)goto done;
+    if(vr_json_value_is_array(d,values)){
+        count=vr_json_value_size(d,values);if(count>VR_RAG_SCORE_MAX_KEYWORDS)goto done;
+        if(count){keywords=calloc(count,sizeof(*keywords));if(!keywords)goto done;}
+        search_keyword_ctx ctx={keywords};if(!vr_json_array_visit(d,values,search_keyword_visit,&ctx))goto done;
+    }
+    vr_rag_lexical_score_result lexical={0};
+    if(!vr_rag_lexical_score((vr_rag_score_span){q->query.p,q->query.n},
+        (vr_rag_score_span){document,length},keywords,count,&lexical))goto done;
+    row->rank.lexical=lexical.score;
+    values=vr_json_object_get_value(d,v,"embedding");if(!values)goto done;
+    if(q->rank.has_vector&&vr_json_value_is_array(d,values)){
+        count=vr_json_value_size(d,values);
+        if(count>=16&&count<=VECTOR_MAX){
+            row->embedding=calloc(count,sizeof(*row->embedding));if(!row->embedding)goto done;
+            stored_vector_ctx ctx={row->embedding,true};
+            if(!vr_json_array_visit(d,values,stored_vector_visit,&ctx))goto done;
+            if(ctx.valid){row->rank.vector=row->embedding;row->rank.count=count;}
+        }
+    }
+    ok=true;
+done:
+    free(document);free(keywords);return ok;
+}
+static bool hit_string(yyjson_mut_doc *doc,yyjson_mut_val *hit,const char *field,text value){
+    return value.p?yyjson_mut_obj_add_strncpy(doc,hit,field,value.p,value.n):yyjson_mut_obj_add_null(doc,hit,field);
+}
+static bool search_body(const search_row *rows,const vr_rag_rank_result *rank,char **body,size_t *length){
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);bool ok=false;
+    yyjson_mut_val *array=doc?yyjson_mut_arr(doc):NULL;if(!array)goto done;
+    yyjson_mut_doc_set_root(doc,array);
+    for(size_t i=0;i<rank->count;i++){
+        const search_row *row=&rows[rank->items[i].index];yyjson_mut_val *hit=yyjson_mut_obj(doc);
+        if(!hit||!hit_string(doc,hit,"id",row->id)||!hit_string(doc,hit,"kind",row->kind)||
+           !hit_string(doc,hit,"title",row->title)||!hit_string(doc,hit,"source_ref",row->source)||
+           !hit_string(doc,hit,"content",row->content)||!yyjson_mut_obj_add_real(doc,hit,"score",rank->items[i].score)||
+           !hit_string(doc,hit,"scope",row->scope)||!yyjson_mut_arr_append(array,hit))goto done;
+    }
+    /* Exact SearchHit field order and numeric score shape. Last-bit
+     * libm/ICU version and serde_json Ryu vs yyjson wire parity remain
+     * unqualified pending centralized isolated differential evidence. */
+    *body=yyjson_mut_write(doc,0,length);ok=*body&&*length&&*length<=RESPONSE_CAP;
+done:
+    yyjson_mut_doc_free(doc);return ok;
+}
+static bool search_catalog(vr_v2_rag_catalog_owner *o,vr_db_pool *db,const atomic_bool *cancelled,
+    vr_v2_rag_result *out,vr_error *e){
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;vr_json_document *req=NULL,*data=NULL;
+    knowledge_search q={0};search_row *rows=NULL;vr_rag_rank_row *rank_rows=NULL;size_t count=0,length=0;char *body=NULL;bool ok=false;
+    if(fegetround()!=FE_TONEAREST||!frame_depth(o->search_frame,o->search_length)||
+       !vr_json_parse(o->search_frame,o->search_length,CREATE_CAP,&req,e)||!vr_json_root_is_object(req)||!parse_search(req,&q))goto done;
+    size_t start=0,trimmed=0;
+    if(!vr_management_trim_unicode_space(q.query.p,q.query.n,&start,&trimmed))goto done;
+    if(!trimmed||q.query.n>6000||!q.collection.n||q.collection.n>96){
+        invalid_create(out,e,"RAG query length/collection invalid");ok=true;goto done;
+    }
+    if(q.rank.has_vector){
+        if(q.rank.count<16||q.rank.count>VECTOR_MAX||q.vector_invalid){
+            invalid_create(out,e,"embedding dimension or values invalid");ok=true;goto done;
+        }
+        if(q.vector_zero){invalid_create(out,e,"embedding cannot be a zero vector");ok=true;goto done;}
+    }
+    if(!no_nul(q.collection)||q.model.n>VR_RAG_RANK_MAX_MODEL_BYTES||!alive(cancelled)||
+       !begin(db,&tx,true,e)||!fence(tx,o,db,e))goto done;
+    if(!vr_db_transaction_query(tx,search_sql,2,(const char *const[]){q.collection.p,q.task.p},&r,e)||!shape(r,1,3))goto done;
+    const char *n=vr_db_result_value(r,0,0,NULL),*severity=vr_db_result_value(r,0,1,NULL);
+    size_t bytes=0;const char *raw=vr_db_result_value(r,0,2,&bytes);
+    if(!n||!severity||strcmp(severity,"0")||!raw||!bytes||bytes>RESPONSE_CAP||!frame_depth(raw,bytes)||
+       !vr_json_parse(raw,bytes,RESPONSE_CAP,&data,e))goto done;
+    vr_json_value root=vr_json_root_value(data);if(!vr_json_value_is_array(data,root))goto done;
+    count=vr_json_value_size(data,root);if(count>VR_RAG_RANK_MAX_ROWS)goto done;
+    char count_text[16];int written=snprintf(count_text,sizeof(count_text),"%zu",count);
+    if(written<=0||(size_t)written>=sizeof(count_text)||strcmp(n,count_text))goto done;
+    if(count){rows=calloc(count,sizeof(*rows));rank_rows=calloc(count,sizeof(*rank_rows));if(!rows||!rank_rows)goto done;}
+    for(size_t i=0;i<count;i++){
+        if(!alive(cancelled)||!decode_search_row(data,vr_json_array_get_value(data,root,i),&q,&rows[i]))goto done;
+        rank_rows[i]=rows[i].rank;
+    }
+    vr_rag_rank_result rank={0};
+    if(vr_rag_synthetic_rank(&q.rank,rank_rows,count,&rank)!=VR_RAG_RANK_OK||!search_body(rows,&rank,&body,&length)||
+       !alive(cancelled)||!fence(tx,o,db,e)||!commit(o,&tx,e))goto done;
+    if(alive(cancelled)&&authority(o)&&o->db==db){
+        out->state=VR_V2_RAG_READ;out->status=200;out->body=body;out->length=length;body=NULL;ok=true;
+    }
+done:
+    if(rows)for(size_t i=0;i<count;i++)free(rows[i].embedding);
+    free(rows);free(rank_rows);free(body);vr_json_document_free(data);vr_json_document_free(req);
+    vr_db_result_free(r);rollback(o,tx);return ok;
+}
 bool vr_v2_rag_catalog_run(vr_v2_rag_catalog_owner *o,vr_db_pool *db,const atomic_bool *cancelled,
     vr_v2_rag_result *result,vr_error *error){
     if(!authority(o)){vr_error_set(error,VR_ERROR_UNAVAILABLE,"native RAG owner not qualified");return false;}
@@ -574,7 +764,8 @@ bool vr_v2_rag_catalog_run(vr_v2_rag_catalog_owner *o,vr_db_pool *db,const atomi
        (o->operation==RAG_LIST?
         ((o->has_collection&&(o->collection_len>4096||o->collection[o->collection_len]!=0||
             memchr(o->collection,0,o->collection_len)))||(o->has_task&&!uuid(o->task))):
-        (o->operation==RAG_CREATE?(!o->create_frame||!o->create_length||o->create_length>CREATE_CAP):!uuid(o->id)))){
+        (o->operation==RAG_CREATE?(!o->create_frame||!o->create_length||o->create_length>CREATE_CAP):
+         o->operation==RAG_SEARCH?(!o->search_frame||!o->search_length||o->search_length>CREATE_CAP):!uuid(o->id)))){
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native RAG request owner");return false;
     }
     bool unused=false;
@@ -582,7 +773,8 @@ bool vr_v2_rag_catalog_run(vr_v2_rag_catalog_owner *o,vr_db_pool *db,const atomi
         vr_error_set(error,VR_ERROR_CONFLICT,"native RAG request owner already consumed");return false;
     }
     bool ok=o->operation==RAG_DELETE?delete_catalog(o,db,cancelled,result,error):
-        o->operation==RAG_CREATE?create_catalog(o,db,cancelled,result,error):read_catalog(o,db,cancelled,result,error);
+        o->operation==RAG_CREATE?create_catalog(o,db,cancelled,result,error):
+        o->operation==RAG_SEARCH?search_catalog(o,db,cancelled,result,error):read_catalog(o,db,cancelled,result,error);
     if(!ok&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_UNAVAILABLE,"native RAG catalog held");
     return ok;
 }
