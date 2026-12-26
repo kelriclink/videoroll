@@ -297,12 +297,18 @@ static bool hex32(const char *s){
  * TCP, default socket, service file, or caller SQL. Pin the fixture directory
  * and socket identity before and after open; reject all PG* environment
  * overrides. These are private fixture proofs, not production authority. */
-typedef struct {int root,pg;struct stat sock;} db_owner;
+typedef struct {int root,pg;struct stat sock,root_st,pg_st;char path[64],marker[33];} db_owner;
 static void owner_close(db_owner *o){if(o->pg>=0)close(o->pg);if(o->root>=0)close(o->root);o->pg=o->root=-1;}
 static bool endpoint_current(const db_owner *o){
-    struct stat current;
-    return o->pg>=0&&fstatat(o->pg,".s.PGSQL.5432",&current,AT_SYMLINK_NOFOLLOW)==0&&
-        S_ISSOCK(current.st_mode)&&current.st_dev==o->sock.st_dev&&current.st_ino==o->sock.st_ino;
+    struct stat current,root,pg;
+    int r=open(o->path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),d=-1;
+    bool ok=r>=0&&fstat(r,&root)==0&&root.st_dev==o->root_st.st_dev&&root.st_ino==o->root_st.st_ino&&
+        root.st_uid==geteuid()&&(root.st_mode&0777U)==0700U;
+    if(ok)d=openat(r,"pg",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    ok=ok&&d>=0&&fstat(d,&pg)==0&&pg.st_dev==o->pg_st.st_dev&&pg.st_ino==o->pg_st.st_ino&&
+        fstatat(d,".s.PGSQL.5432",&current,AT_SYMLINK_NOFOLLOW)==0&&S_ISSOCK(current.st_mode)&&
+        current.st_dev==o->sock.st_dev&&current.st_ino==o->sock.st_ino;
+    if(d>=0)close(d);if(r>=0)close(r);return ok;
 }
 static bool pinpoint(const char *url,db_owner *o){
     o->root=o->pg=-1;
@@ -319,8 +325,9 @@ static bool pinpoint(const char *url,db_owner *o){
     o->root=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     struct stat st;
     if(o->root<0||fstat(o->root,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&0777U)!=0700U)goto bad;
+    o->root_st=st;memcpy(o->path,root,(size_t)n+1U);
     o->pg=openat(o->root,"pg",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if(o->pg<0||fstatat(o->pg,".s.PGSQL.5432",&o->sock,AT_SYMLINK_NOFOLLOW)||!S_ISSOCK(o->sock.st_mode))goto bad;
+    if(o->pg<0||fstat(o->pg,&o->pg_st)||fstatat(o->pg,".s.PGSQL.5432",&o->sock,AT_SYMLINK_NOFOLLOW)||!S_ISSOCK(o->sock.st_mode))goto bad;
     return true;
 bad:owner_close(o);return false;
 }
@@ -336,7 +343,7 @@ static bool owned_db(const char *url,const char *marker,db_owner *authority,vr_d
              "AND current_setting('statement_timeout')='3s' AND current_setting('lock_timeout')='250ms' "
              "AND EXISTS(SELECT 1 FROM public.desktop_b93_test_guard WHERE marker=$1)",
              1,(const char *const[]){marker},&row,&err)&&vr_db_result_rows(row)==1U;
-    if(ok){const char *v=vr_db_result_value(row,0,0,NULL);ok=v&&!strcmp(v,"t");}
+    if(ok){memcpy(authority->marker,marker,33U);const char *v=vr_db_result_value(row,0,0,NULL);ok=v&&!strcmp(v,"t");}
     vr_db_result_free(row);vr_crypto_clear(bounded,sizeof(bounded));
     if(!ok&&*db){vr_db_pool_close(*db);*db=NULL;}
     if(!ok)owner_close(authority);
@@ -387,7 +394,7 @@ static int serve(permit_context *p,vr_db_pool *db){
     if(!status){
         if(!permit(p))status=-1;
         else status=(int)vr_desktop_grants_issue_guarded(db,FIXTURE_SECRET,&gate,cookies,count,
-            (vr_desktop_span){f->body,f->body_n},permit,p,&grant);
+            (vr_desktop_span){f->body,f->body_n},permit,p,p->db->marker,&grant);
     }
     int rc=status<0||!respond(p,(unsigned)status,&grant)?1:0;
     vr_desktop_grants_reply_clear(&grant);

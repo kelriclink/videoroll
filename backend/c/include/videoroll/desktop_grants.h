@@ -46,7 +46,7 @@ unsigned vr_desktop_grants_issue(vr_db_pool *db, const char *legacy_secret,
  * acknowledgement after insertion is never a retry permission. */
 unsigned vr_desktop_grants_issue_guarded(vr_db_pool *,const char *,
     const vr_desktop_grants_gate *,const vr_desktop_span *,size_t,vr_desktop_span,
-    bool (*permit)(void *),void *,vr_desktop_grants_reply *);
+    bool (*permit)(void *),void *,const char *fixture_marker,vr_desktop_grants_reply *);
 unsigned vr_desktop_grants_authorize(vr_db_pool *db, const char *legacy_secret,
     const vr_desktop_grants_gate *gate, const vr_desktop_span *cookies,
     size_t cookie_count, const vr_desktop_grants_proxy_headers *headers,

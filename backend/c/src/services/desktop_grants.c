@@ -171,11 +171,11 @@ static const char *create_detail(vr_desktop_result value) {
 static unsigned issue_core(vr_db_pool *db,const char *secret,
     const vr_desktop_grants_gate *gate,const vr_desktop_listener_request *listener,
     const vr_desktop_span *cookies,size_t n,vr_desktop_span body,
-    bool (*permit)(void *),void *permit_context,vr_desktop_grants_reply *reply) {
+    bool (*permit)(void *),void *permit_context,const char *marker,vr_desktop_grants_reply *reply) {
     if(!reply)return 500U;
     vr_desktop_grants_reply_clear(reply);
     char owner[65]={0},token[44]={0},hash[65]={0},id[37]={0},expiry[40]={0};
-    vr_db_result *row=NULL;vr_error err;vr_error_clear(&err);
+    vr_db_result *row=NULL;vr_db_transaction *tx=NULL;vr_error err;vr_error_clear(&err);
     unsigned status=500U;const char *detail=internal;
     if((!gate_valid(gate,false)&&!live_listener(listener,false))||!authenticate(db,secret,cookies,n,owner)){
         status=401U;detail=disabled;goto done;
@@ -197,16 +197,34 @@ static unsigned issue_core(vr_db_pool *db,const char *secret,
         }
         const char *params[]={id,hash,owner,kind,request.resource,expiry};
         if(permit&&!permit(permit_context)){status=503U;detail="desktop request interrupted";break;}
-        if(!vr_db_query_params(db,
+        static const char insert[]=
             "INSERT INTO desktop_access_grants(id,token_hash,subject,scope_json,status,expires_at) "
             "VALUES($1::uuid,$2,$3::text,jsonb_build_object('desktop_type',$4::text,'resource_id',$5::text,"
             "'session_fingerprint',$3::text,'reconnect_limit',8,'reconnect_count',0),'active',$6::timestamptz) "
-            "ON CONFLICT(token_hash) DO NOTHING",6,params,&row,&err)){
+            "ON CONFLICT(token_hash) DO NOTHING";
+        /* The generated fixture marker is row-locked by the same DB session
+         * as the business INSERT, not merely checked by an earlier read. */
+        if(marker){
+            if(!vr_db_transaction_begin(db,&tx,&err)||
+               !vr_db_transaction_query(tx,"SELECT marker FROM public.desktop_b93_test_guard WHERE marker=$1 FOR SHARE",
+                 1,(const char *const[]){marker},&row,&err)||vr_db_result_rows(row)!=1U){
+                status=503U;detail="desktop request interrupted";break;
+            }
+            vr_db_result_free(row);row=NULL;
+            if(!permit(permit_context)){status=503U;detail="desktop request interrupted";break;}
+        }
+        if(!(tx?vr_db_transaction_query(tx,insert,6,params,&row,&err):
+                 vr_db_query_params(db,insert,6,params,&row,&err))){
             status=500U;detail=internal;break;
         }
         unsigned long affected=0;
         bool ok=vr_db_result_affected_rows(row,&affected);vr_db_result_free(row);row=NULL;
         if(!ok||affected>1UL){status=500U;detail=internal;break;}
+        if(tx){
+            if(!permit(permit_context)){status=503U;detail="desktop request interrupted";break;}
+            bool committed=vr_db_transaction_commit(tx,&err);tx=NULL;
+            if(!committed){status=500U;detail=internal;break;}
+        }
         if(affected==1UL){
             memcpy(reply->token,token,sizeof(reply->token));
             memcpy(reply->desktop_type,kind,strlen(kind)+1U);
@@ -217,7 +235,7 @@ static unsigned issue_core(vr_db_pool *db,const char *secret,
         vr_crypto_clear(token,sizeof(token));vr_crypto_clear(hash,sizeof(hash));
     }
 done:
-    vr_db_result_free(row);vr_crypto_clear(owner,sizeof(owner));vr_crypto_clear(token,sizeof(token));
+    vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);vr_crypto_clear(owner,sizeof(owner));vr_crypto_clear(token,sizeof(token));
     vr_crypto_clear(hash,sizeof(hash));vr_crypto_clear(id,sizeof(id));vr_crypto_clear(expiry,sizeof(expiry));
     if(status!=200U)vr_desktop_grants_reply_clear(reply);
     return finish(reply,status,detail);
@@ -225,16 +243,16 @@ done:
 unsigned vr_desktop_grants_issue(vr_db_pool *db,const char *secret,
     const vr_desktop_grants_gate *gate,const vr_desktop_span *cookies,size_t n,
     vr_desktop_span body,vr_desktop_grants_reply *reply) {
-    return issue_core(db,secret,gate,NULL,cookies,n,body,NULL,NULL,reply);
+    return issue_core(db,secret,gate,NULL,cookies,n,body,NULL,NULL,NULL,reply);
 }
 unsigned vr_desktop_grants_issue_guarded(vr_db_pool *db,const char *secret,
     const vr_desktop_grants_gate *gate,const vr_desktop_span *cookies,size_t n,vr_desktop_span body,
-    bool (*permit)(void *),void *context,vr_desktop_grants_reply *reply){
+    bool (*permit)(void *),void *context,const char *marker,vr_desktop_grants_reply *reply){
     if(!reply)return 500U;
-    if(!gate_valid(gate,false)||!permit||!permit(context)){
+    if(!gate_valid(gate,false)||!permit||!marker||strlen(marker)!=32U||strspn(marker,"0123456789abcdef")!=32U||!permit(context)){
         vr_desktop_grants_reply_clear(reply);return finish(reply,503U,"desktop request interrupted");
     }
-    return issue_core(db,secret,gate,NULL,cookies,n,body,permit,context,reply);
+    return issue_core(db,secret,gate,NULL,cookies,n,body,permit,context,marker,reply);
 }
 static vr_desktop_span col(vr_db_result *row,size_t index) {
     size_t n=0;const char *s=vr_db_result_value(row,0U,index,&n);return (vr_desktop_span){s,n};
@@ -468,7 +486,7 @@ unsigned vr_desktop_listener_finish(vr_desktop_listener_ticket **owned,bool comp
     *owned=NULL;
     vr_desktop_grants_reply grant={0};
     unsigned status=issue_core(t->proof.db,t->secret,NULL,&t->proof,t->cookies,t->proof.cookie_count,
-        (vr_desktop_span){(const char *)t->body,t->received},NULL,NULL,&grant);
+        (vr_desktop_span){(const char *)t->body,t->received},NULL,NULL,NULL,&grant);
     unsigned result=listener_reply(reply,status,grant.detail,&grant,true);
     vr_desktop_grants_reply_clear(&grant);vr_desktop_listener_abort(&t);
     return result;
