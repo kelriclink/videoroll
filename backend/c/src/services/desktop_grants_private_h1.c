@@ -1,5 +1,5 @@
-/* Noninstalled fixture-only raw H1 issue controller. No listener or
- * caller-supplied auth/authority bits; one inherited private socketpair. */
+/* Noninstalled fixture-only raw H1 issue/authorize controller. No listener or
+ * caller-supplied auth/authority bits; inherited fixture socketpairs only. */
 #define _GNU_SOURCE
 #include "videoroll/desktop_grants.h"
 #include "videoroll/crypto.h"
@@ -239,10 +239,13 @@ static bool send_all(int fd,const char *s,size_t n,const atomic_bool *stop,int64
 /* Literal route first; cookie fields remain in physical wire order, never
  * coalesced. The original issue endpoint consumes no proxy scope headers,
  * and internal service authorization can never substitute for a cookie. */
-static int classify(frame *f,vr_desktop_span cookies[NC],size_t *n,size_t *length){
+static int classify(frame *f,vr_desktop_span cookies[NC],size_t *n,size_t *length,bool authorize){
     *n=0;*length=0;
     if(!wire(f))return 400;
-    if(!exact(f,f->target,ROUTE)||!exact(f,f->method,"POST"))return 404;
+    if(authorize){
+        if(!exact(f,f->method,"GET")||
+           (!exact(f,f->target,"/desktop/authorize")&&!exact(f,f->target,"/api/v1/desktop/authorize")))return 404;
+    }else if(!exact(f,f->target,ROUTE)||!exact(f,f->method,"POST"))return 404;
     unsigned host=0,cl=0,conn=0;
     for(size_t i=0;i<f->count;++i){
         occurrence h=f->h[i];
@@ -262,7 +265,7 @@ static int classify(frame *f,vr_desktop_span cookies[NC],size_t *n,size_t *lengt
             cookies[(*n)++]=(vr_desktop_span){f->raw+h.semantic.off,h.semantic.n};
         }
     }
-    if(host!=1U||cl!=1U||llhttp_message_needs_eof(&f->parser)||f->parser.content_length!=*length)return 400;
+    if(host!=1U||(authorize?*length!=0U:cl!=1U)||llhttp_message_needs_eof(&f->parser)||f->parser.content_length!=*length)return 400;
     return 0;
 }
 
@@ -349,17 +352,19 @@ static bool owned_db(const char *url,const char *marker,db_owner *authority,vr_d
     if(!ok)owner_close(authority);
     return ok;
 }
-typedef struct {int fd;pid_t parent;int64_t deadline;atomic_bool stop;const db_owner *db;} permit_context;
+typedef struct {int fd,control;pid_t parent;int64_t deadline;atomic_bool stop;const db_owner *db;} permit_context;
 static bool permit(void *arg){
     const permit_context *p=arg;
-    return live(&p->stop,p->deadline)&&owned_peer(p->fd,p->parent)&&endpoint_current(p->db)&&peer_idle(p->fd);
+    return live(&p->stop,p->deadline)&&owned_peer(p->fd,p->parent)&&endpoint_current(p->db)&&peer_idle(p->fd)&&
+        (p->control<0||owned_peer(p->control,p->parent));
 }
 static bool respond(permit_context *p,unsigned status,const vr_desktop_grants_reply *reply){
     char body[768]={0},head[256]={0};int n;
-    const char *reason=status==200U?"OK":status==400U?"Bad Request":status==401U?"Unauthorized":
+    const char *reason=status==200U?"OK":status==204U?"No Content":status==403U?"Forbidden":status==400U?"Bad Request":status==401U?"Unauthorized":
         status==404U?"Not Found":status==413U?"Payload Too Large":status==431U?"Request Header Fields Too Large":
         status==501U?"Not Implemented":status==502U?"Bad Gateway":status==503U?"Service Unavailable":"Internal Server Error";
-    if(status==200U&&reply&&reply->token[0])n=snprintf(body,sizeof(body),
+    if(status==204U)n=0;
+    else if(status==200U&&reply&&reply->token[0])n=snprintf(body,sizeof(body),
         "{\"token\":\"%s\",\"desktop_type\":\"%s\",\"resource_id\":\"%s\",\"expires_at\":\"%s\",\"reconnect_limit\":%u}",
         reply->token,reply->desktop_type,reply->resource_id,reply->expires_at,reply->reconnect_limit);
     else {
@@ -369,50 +374,94 @@ static bool respond(permit_context *p,unsigned status,const vr_desktop_grants_re
             status==501U?"desktop request framing not qualified":"internal server error";
         n=snprintf(body,sizeof(body),"{\"detail\":\"%s\"}",detail);
     }
-    int h=n>0&&(size_t)n<sizeof(body)?snprintf(head,sizeof(head),"HTTP/1.1 %u %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",status,reason,n):-1;
+    int h=status==204U?snprintf(head,sizeof(head),"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"):
+        n>0&&(size_t)n<sizeof(body)?snprintf(head,sizeof(head),"HTTP/1.1 %u %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",status,reason,n):-1;
     bool ok=h>0&&(size_t)h<sizeof(head)&&send_all(p->fd,head,(size_t)h,&p->stop,p->deadline)&&send_all(p->fd,body,(size_t)n,&p->stop,p->deadline);
     vr_crypto_clear(body,sizeof(body));vr_crypto_clear(head,sizeof(head));return ok;
+}
+/* Scope is supplied out of band by the qualified disposable fixture
+ * parent, never by incoming HTTP. Three big-endian u16 lengths, each
+ * followed by exactly that many printable bytes; then EOF on control TX.
+ * Control and HTTP socket identities must be distinct. No production
+ * proxy authority is implied by this synthetic delegated scope. */
+typedef struct {char data[3][VR_DESKTOP_GRANT_URI_MAX];vr_desktop_grants_proxy_headers h;} scope_record;
+static bool control_read(permit_context *p,void *dst,size_t n){
+    unsigned char *at=dst;
+    while(n&&ready(p->control,POLLIN,&p->stop,p->deadline)){
+        ssize_t k=recv(p->control,at,n,MSG_DONTWAIT);
+        if(k<0&&(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK))continue;
+        if(k<=0)return false;
+        at+=k;n-=(size_t)k;
+    }
+    return !n&&live(&p->stop,p->deadline);
+}
+static bool control_scope(permit_context *p,scope_record *r){
+    vr_desktop_span spans[3]={{0}};
+    for(size_t i=0;i<3U;++i){
+        unsigned char len[2];
+        if(!control_read(p,len,sizeof(len)))return false;
+        size_t n=(size_t)len[0]*256U+len[1];
+        if(n>sizeof(r->data[i])||(n&&!control_read(p,r->data[i],n)))return false;
+        for(size_t j=0;j<n;++j)if((unsigned char)r->data[i][j]<32U||(unsigned char)r->data[i][j]>=127U)return false;
+        spans[i]=(vr_desktop_span){r->data[i],n};
+    }
+    char extra;
+    if(!ready(p->control,POLLIN,&p->stop,p->deadline)||recv(p->control,&extra,1U,MSG_DONTWAIT)!=0)return false;
+    r->h=(vr_desktop_grants_proxy_headers){spans[0],spans[1],spans[2],1U,spans[1].length?1U:0U,spans[2].length?1U:0U};
+    return owned_peer(p->control,p->parent);
 }
 static int serve(permit_context *p,vr_db_pool *db){
     frame *f=calloc(1,sizeof(*f));
     if(!f)return 2;
     init(f);vr_desktop_span cookies[NC];size_t count=0,length=0;vr_desktop_grants_reply grant={0};
     int status=read_head(f,p->fd,&p->stop,p->deadline);
-    if(!status)status=classify(f,cookies,&count,&length);
+    bool authorize=p->control>=0;
+    scope_record scope={0};
+    if(!status)status=classify(f,cookies,&count,&length,authorize);
     /* All request facts come from the raw frame, never JSON or headers
      * claiming an authority. db_owner was independently provisioned. */
-    const vr_desktop_grants_gate gate={VR_DESKTOP_GRANTS_ISOLATED_FIXTURE,true,true,false};
+    const vr_desktop_grants_gate gate={VR_DESKTOP_GRANTS_ISOLATED_FIXTURE,true,true,authorize};
     if(!status){
         if(!owned_peer(p->fd,p->parent)||!endpoint_current(p->db)||!live(&p->stop,p->deadline))status=-1;
         else {
             unsigned pre=vr_desktop_grants_preflight(db,FIXTURE_SECRET,&gate,cookies,count);
             if(pre!=200U)status=(int)pre;
+            else if(authorize){if(!control_scope(p,&scope))status=400;}
             else if(length>VR_DESKTOP_GRANT_BODY_MAX)status=413;
             else {f->auth=true;status=read_body(f,p->fd,&p->stop,p->deadline,length);}
         }
     }
     if(!status){
         if(!permit(p))status=-1;
+        else if(authorize)status=(int)vr_desktop_grants_authorize_guarded(db,FIXTURE_SECRET,&gate,cookies,count,&scope.h,permit,p,p->db->marker,&grant);
         else status=(int)vr_desktop_grants_issue_guarded(db,FIXTURE_SECRET,&gate,cookies,count,
             (vr_desktop_span){f->body,f->body_n},permit,p,p->db->marker,&grant);
     }
     int rc=status<0||!respond(p,(unsigned)status,&grant)?1:0;
-    vr_desktop_grants_reply_clear(&grant);
+    vr_desktop_grants_reply_clear(&grant);vr_crypto_clear(&scope,sizeof(scope));
     if(f->body){vr_crypto_clear(f->body,f->body_cap?f->body_cap:1U);free(f->body);}
     vr_crypto_clear(f,sizeof(*f));free(f);return rc;
 }
 int main(int argc,char **argv){
-    if(argc!=2||!private_net())return 2;
+    if((argc!=2&&argc!=3)||!private_net())return 2;
     char *end=NULL;long supplied=strtol(argv[1],&end,10);
     if(!end||*end||supplied<3||supplied>INT_MAX)return 2;
     int fd=(int)supplied;pid_t parent=getppid();
     if(!owned_peer(fd,parent))return 2;
+    int control=-1;
+    if(argc==3){
+        end=NULL;long other=strtol(argv[2],&end,10);
+        if(!end||*end||other<3||other>INT_MAX||other==supplied)return 2;
+        control=(int)other;struct stat a,b;
+        if(!owned_peer(control,parent)||fstat(fd,&a)||fstat(control,&b)||
+           (a.st_dev==b.st_dev&&a.st_ino==b.st_ino))return 2;
+    }
     const char *url=getenv("VR_DESKTOP_B93_FIXTURE_DATABASE_URL"),*marker=getenv("VR_DESKTOP_B93_FIXTURE_MARKER");
     db_owner authority={.root=-1,.pg=-1};vr_db_pool *db=NULL;
     if(!owned_db(url,marker,&authority,&db))return 2;
     int64_t now=clock_ms();
-    permit_context context={.fd=fd,.parent=parent,.deadline=now>=0?now+15000:-1,.db=&authority};
+    permit_context context={.fd=fd,.control=control,.parent=parent,.deadline=now>=0?now+15000:-1,.db=&authority};
     atomic_init(&context.stop,false);
     int result=now<0?2:serve(&context,db);
-    close(fd);vr_db_pool_close(db);owner_close(&authority);return result;
+    if(control>=0)close(control);close(fd);vr_db_pool_close(db);owner_close(&authority);return result;
 }

@@ -24,7 +24,7 @@ const vr_route_contract vr_legacy_routes[] = {
     {"orchestrator_api", "GET", "/bilibili/{service_path:path}", "proxy_bilibili_browser_operation", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "POST", "/bilibili/{service_path:path}", "proxy_bilibili_browser_operation", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "PUT", "/bilibili/{service_path:path}", "proxy_bilibili_browser_operation", NULL, "partial", "inventory_only", false},
-    {"orchestrator_api", "GET", "/desktop/authorize", "authorize_grant", NULL, "not_started", "inventory_only", false},
+    {"orchestrator_api", "GET", "/desktop/authorize", "authorize_grant", NULL, "partial", "inventory_only", false},
     {"orchestrator_api", "POST", "/desktop/grants", "create_grant", "DesktopGrantRead", "partial", "inventory_only", false},
     {"orchestrator_api", "GET", "/health", "health", NULL, "implemented", "inventory_only", false},
     {"orchestrator_api", "POST", "/maintenance/storage/cleanup-terminal", "cleanup_terminal_storage_resources", "StorageResourceCleanupRead", "not_started", "inventory_only", false},

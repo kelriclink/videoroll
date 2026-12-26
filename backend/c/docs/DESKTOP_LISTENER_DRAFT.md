@@ -35,7 +35,7 @@ and owned frame/response buffers are cleared. Three collision attempts
 remain the original known zero-row behavior. Lost acknowledgement may
 leave an active grant until expiry; do not retry automatically.
 
-This positive controller does **not** activate `/desktop/authorize`, the
+This positive controller does **not** activate the
 regular orchestrator route, B172 private listener authority or actual
 TLS/proxy/noVNC. It deliberately holds H2/H3, chunked/Expect, unusual
 header bytes, query/alias and incomplete/extra framing. Synchronous libpq
@@ -47,3 +47,24 @@ unqualified. Only the POST source inventory becomes `partial`, still
 rows, signed cookie order, auth-before-body, raw framing, disconnect and
 injected SQL rejection, with private owner and exact artifact hashes.
 Neither the target nor fixture was built or executed in this wave.
+
+
+### Private delegated authorization source (not runtime verified)
+
+The exact two GET authorize paths are now accepted only with a distinct
+inherited, unnamed AF_UNIX control socket from the direct same-UID/GID
+fixture parent. Its bounded three-field binary scope record is read after
+cookie preflight, separately from HTTP. All client HTTP scope headers are
+rejected, including duplicate or empty headers. The parent fixture supplies
+the synthetic proxy-authoritative original URI/grant/resource; this is not
+a deployed trusted reverse proxy or proof of real header overwrite.
+No body, alias, query on authorize endpoint, or pipelined request is accepted.
+Shared policy/row-lock authorization returns actual 204 without body, or
+403 with the corresponding committed expiry/revoke/exhaust transition.
+The generated marker is locked inside the same transaction; peer and absolute
+DB path/socket identities are checked before row lock, before mutation,
+and before commit. A lost receipt is never retried. The normal listener
+remains disabled, and GET inventory is partial/inventory-only. Real trusted
+proxy provenance, cookie epoch/config rotation, raw ingress integration,
+transport uncertainty, and hardened isolated fixture process/trace/PG
+cleanup are HOLD pending independent runtime qualification.

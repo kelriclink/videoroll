@@ -60,16 +60,22 @@ def packet(body,cookies,token,target=ROUTE,declared=None,extra=b"",send_body=Tru
     return headers+extra+b"\r\n"+(body if send_body else b"")
 
 
-def candidate(binary,root,db,marker,request,disconnect=False,expected_close=False):
+def candidate(binary,root,db,marker,request,disconnect=False,expected_close=False,scope=None):
     a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_STREAM)
+    c,d=socket.socketpair(socket.AF_UNIX,socket.SOCK_STREAM) if scope is not None else (None,None)
     proc=None
     env={"PATH":"/usr/bin:/bin","HOME":str(root),"LC_ALL":"C",
          "VR_DESKTOP_B93_FIXTURE_DATABASE_URL":db,"VR_DESKTOP_B93_FIXTURE_MARKER":marker}
     try:
-        proc=subprocess.Popen([str(binary),str(b.fileno())],env=env,pass_fds=(b.fileno(),),
+        args=[str(binary),str(b.fileno())]+([str(d.fileno())] if d else [])
+        fds=(b.fileno(),d.fileno()) if d else (b.fileno(),)
+        proc=subprocess.Popen(args,env=env,pass_fds=fds,
                               stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                               start_new_session=True)
         b.close();a.settimeout(20)
+        if c:
+            d.close();c.settimeout(20)
+            c.sendall(b"".join(len(x.encode()).to_bytes(2,"big")+x.encode() for x in scope));c.shutdown(socket.SHUT_WR)
         a.sendall(request)
         if disconnect:
             a.close();assert proc.wait(timeout=20) in (1,2);return None
@@ -87,10 +93,14 @@ def candidate(binary,root,db,marker,request,disconnect=False,expected_close=Fals
         header,raw=data.split(b"\r\n\r\n",1)
         fields=header.split(b"\r\n")
         assert b"Cache-Control: no-store" in fields and b"Connection: close" in fields
+        status=int(fields[0].split()[1])
+        if status==204:
+            assert not raw;return status,None
         assert int(next(x.split(b":",1)[1] for x in fields if x.startswith(b"Content-Length:")))==len(raw)
-        return int(fields[0].split()[1]),json.loads(raw)
+        return status,json.loads(raw)
     finally:
         a.close();b.close()
+        if c:c.close();d.close()
         if proc is not None:
             if proc.poll() is None:
                 assert os.getpgid(proc.pid)==proc.pid and os.getsid(proc.pid)==proc.pid
@@ -120,6 +130,72 @@ def check_receipt(pg,result,cookie,before):
     assert abs((dt-stored).total_seconds())<=.000001
     assert timedelta(seconds=280)<dt-datetime.now(timezone.utc)<timedelta(seconds=301)
     base.write(pg,"DELETE FROM desktop_access_grants WHERE token_hash='"+token_hash+"'")
+    assert pg.snapshot()==before
+
+
+def authorize_original(port,scope,cookies,api_token,target="/api/v1/desktop/authorize"):
+    conn=http.client.HTTPConnection("127.0.0.1",port,timeout=12)
+    try:
+        conn.putrequest("GET",target)
+        conn.putheader("x-videoroll-v2-internal-token",api_token)
+        for name,value in zip(("X-Original-URI","X-Desktop-Grant","X-Desktop-Resource"),scope):
+            if value:conn.putheader(name,value)
+        for c in cookies:conn.putheader("Cookie",c)
+        conn.endheaders()
+        r=conn.getresponse();raw=r.read(8192)
+        return r.status,json.loads(raw) if raw else None
+    finally:conn.close()
+
+
+def authorize_packet(cookies,target="/api/v1/desktop/authorize",extra=b""):
+    return (f"GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n".encode()+
+            b"".join(b"Cookie: "+c.encode()+b"\r\n" for c in cookies)+extra+b"\r\n")
+
+
+def authorize_cases(pg,port,driver,root,db,marker,api_token,cookie,header,body,before):
+    # Real Rust issue generates a fresh grant for each independent transition.
+    # Resetting only the fixture row enables comparison against identical state.
+    result=original(port,body,[header],api_token)
+    assert result[0]==200
+    token=result[1]["token"];key=sha(token)
+    def row():
+        return json.loads(pg.sql("SELECT to_jsonb(g)::text FROM desktop_access_grants g WHERE token_hash='"+key+"'"))
+    def reset(count=0,limit=8,expired=False):
+        base.write(pg,"UPDATE desktop_access_grants SET status='active',last_error=NULL,consumed_at=NULL,"
+                      f"expires_at=now()+interval '{'-5' if expired else '250'} seconds',"
+                      "scope_json=jsonb_set(jsonb_set(scope_json,'{reconnect_count}',to_jsonb("+str(count)+
+                      ")), '{reconnect_limit}',to_jsonb("+str(limit)+")) WHERE token_hash='"+key+"'")
+    def projection(r):
+        return r["status"],r["last_error"],r["scope_json"]["reconnect_count"],r["consumed_at"] is not None
+    try:
+        for path,count,limit,expired,headers,want in [
+            ("/social-login/index.html",0,8,False,[header],204),
+            ("/social-login/websockify",0,8,False,[header],204),
+            ("/social-login/websockify",7,8,False,[header],204),
+            ("/social-login/websockify",8,8,False,[header],403),
+            ("/social-login/websockify",-1,8,False,[header],403),
+            ("/social-login/index.html",0,8,True,[header],403),
+            ("/social-publish/websockify",0,8,False,[header],403),
+            ("/social-login/websockify",0,8,False,[],401),
+            ("/social-login/websockify",0,8,False,["videoroll_admin_device="+mint("wrong-owner")],403)]:
+            scope=(path,token,RESOURCE)
+            reset(count,limit,expired)
+            a=authorize_original(port,scope,headers,api_token)
+            expected=projection(row())
+            reset(count,limit,expired)
+            b=candidate(driver,root,db,marker,authorize_packet(headers),scope=scope)
+            assert a==b and a[0]==want and projection(row())==expected,(a[0],b[0],want)
+        reset();saved=row()
+        # Raw untrusted proxy headers cannot replace the independently
+        # delegated scope; missing control socket cannot authorize.
+        scope=("/social-login/websockify",token,RESOURCE)
+        assert candidate(driver,root,db,marker,authorize_packet([header],extra=b"X-Original-URI: /social-login/websockify\r\n"),scope=scope)[0]==400
+        assert candidate(driver,root,db,marker,authorize_packet([header]))[0]==404
+        assert row()==saved
+        a=candidate(driver,root,db,marker,authorize_packet([header],target="/desktop/authorize"),scope=("/social-login/index.html",token,RESOURCE))
+        assert a==(204,None) and projection(row())==projection(saved)
+    finally:
+        base.write(pg,"DELETE FROM desktop_access_grants WHERE token_hash='"+key+"'")
     assert pg.snapshot()==before
 
 
@@ -162,6 +238,7 @@ def main():
             assert candidate(driver,root,db,marker,packet(body,[header],api_token))[0]==500
             assert pg.snapshot()==before
         finally:base.write(pg,"DROP TRIGGER b93_h1_fail ON desktop_access_grants;DROP FUNCTION b93_h1_fail()")
+        authorize_cases(pg,instance[2],driver,root,db,marker,api_token,cookie,header,body,before)
         completed=True
     finally:
         failures=[]
@@ -175,7 +252,7 @@ def main():
         if completed and not failures and (current.st_dev,current.st_ino)==(identity.st_dev,identity.st_ino):shutil.rmtree(root)
         if failures:raise failures[0]
     binary_check(rust,"VIDEOROLL_B93_RUST_SHA256");binary_check(driver,"VIDEOROLL_B93_DRIVER_SHA256")
-    print("PASS private raw H1 issue receipt and database parity; auth, ordering, framing, rollback",flush=True)
+    print("PASS private raw H1 issuance and delegated authorization receipt/database parity",flush=True)
 
 
 if __name__=="__main__":main()
