@@ -1,4 +1,5 @@
 #include "videoroll/v2_workflow_jobs_read.h"
+#include "workflow_native_read_sql.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +60,12 @@ static const char query_projection[] =
     " (SELECT COALESCE(jsonb_agg(data ORDER BY created_at,id),'[]'::jsonb)::text FROM projected)"
     " END FROM gate CROSS JOIN bounds";
 
+bool vr_workflow_jobs_projection_sql(char *query,size_t cap) {
+    if(!query||!cap)return false;
+    int length=snprintf(query,cap,"%s%s",query_prefix,query_projection);
+    return length>=0&&(size_t)length<cap;
+}
+
 static bool canonical_uuid(const char *id) {
     if (id == NULL || strlen(id) != 36U) return false;
     for (size_t i = 0U; i < 36U; ++i) {
@@ -93,8 +100,7 @@ unsigned int vr_v2_workflow_jobs_read(vr_db_pool *database,
         return 400U;
     }
     char query[8192];
-    int query_length=snprintf(query,sizeof(query),"%s%s",query_prefix,query_projection);
-    if (query_length<0 || (size_t)query_length>=sizeof(query)) {
+    if (!vr_workflow_jobs_projection_sql(query,sizeof(query))) {
         vr_error_set(error,VR_ERROR_INTERNAL,"unable to format workflow jobs projection");
         return 500U;
     }

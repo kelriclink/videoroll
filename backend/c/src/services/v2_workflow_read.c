@@ -1,4 +1,5 @@
 #include "videoroll/v2_workflow_read.h"
+#include "workflow_native_read_sql.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +59,7 @@ static const char detail_query[] =
 
 /* Internal exact detail projection, shared with the dormant pause controller. */
 const char *vr_workflow_detail_projection_sql(void) { return detail_query; }
+const char *vr_workflow_list_projection_sql(void) { return list_query; }
 
 static bool canonical_uuid(const char *id) {
     if (id == NULL || strlen(id) != 36U) return false;

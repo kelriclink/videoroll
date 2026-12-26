@@ -904,6 +904,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_executable(vr_v2_workflow_read_fixture EXCLUDE_FROM_ALL tests/v2_workflow_read_fixture.c)
         target_link_libraries(vr_v2_workflow_read_fixture PRIVATE vr_v2_workflow_read)
         target_compile_options(vr_v2_workflow_read_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        # Dormant native protected four workflow GET controller; no route.
+        add_library(vr_v2_workflow_get_draft STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_get_draft.c)
+        target_link_libraries(vr_v2_workflow_get_draft PRIVATE vr_v2_workflow_read vr_v2_workflow_jobs_read vr_workflow_event_read vr_json)
+        target_compile_options(vr_v2_workflow_get_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant workflow-ID cancel reuses the existing task_control mutation only.
         add_library(vr_v2_workflow_cancel_draft STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_cancel_draft.c)
         target_link_libraries(vr_v2_workflow_cancel_draft PRIVATE vr_v2_workflow_read vr_services)

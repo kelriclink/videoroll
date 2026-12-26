@@ -1,4 +1,5 @@
 #include "videoroll/workflow_event_read.h"
+#include "workflow_native_read_sql.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,8 @@ static const char query[] =
     " SELECT severity::text,CASE WHEN severity=0 AND bytes<=4194304 THEN"
     " (SELECT COALESCE(jsonb_agg(data ORDER BY created_at ASC),'[]'::jsonb)::text FROM projected)"
     " END FROM bounds";
+
+const char *vr_workflow_event_projection_sql(void) { return query; }
 
 static bool canonical_uuid(const char *id) {
     if (id == NULL || strlen(id) != 36U) return false;
