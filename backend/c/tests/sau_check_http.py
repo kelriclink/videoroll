@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID, uuid4
+import argparse
 import tempfile
 import subprocess
 import time
@@ -14,6 +15,9 @@ f = http.f
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--via-api", action="store_true")
+    args = parser.parse_args()
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         db = init(root)
@@ -26,6 +30,14 @@ def main():
             return item[2]
 
         c = launch(f.C, VIDEOROLL_C_SAU_EXTERNAL_CHECKER="true")
+        if args.via_api:
+            original = f.env_for
+            api_root = root / "api"
+            api_root.mkdir()
+            with patch.object(f, "env_for", lambda *a: dict(original(*a),
+                    VIDEOROLL_V2_SOCIAL_PUBLISHER_URL=c, INTERNAL_API_SECRET=http.SECRET.strip())):
+                api = f.start(f.C, api_root, db)
+            stack.callback(f.stop, api)
         aid = str(uuid4())
         path = f"/accounts/{aid}/check"
 
@@ -43,6 +55,11 @@ def main():
             a, b = list(pool.map(check, [c, c]))
         assert a == b and a.status == 200, (a, b)
         assert a.body["account"]["check_state"] == "queued"
+        if args.via_api:
+            base = f"http://127.0.0.1:{api[2]}/api/v1/settings/publish/social"
+            headers = {"x-videoroll-v2-internal-token": f.TOKEN}
+            assert http.call(base, path, "POST", headers) == a
+            print("PASS C API -> native SAU: same pending receipt", flush=True)
         op = str(UUID(a.body["check_job_id"]))
         assert f.sql("SELECT count(*) FROM operation_inbox WHERE runtime_engine='rust-sau-check'") == "1"
         print("PASS admission and concurrent pending reuse", flush=True)

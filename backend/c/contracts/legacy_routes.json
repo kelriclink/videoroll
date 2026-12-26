@@ -976,7 +976,7 @@
       "handler": "check_social_publish_account",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1912,7 +1912,7 @@
       "handler": "recheck_account",
       "operation_id": null,
       "response_model": "SocialAccountImportResponse",
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1964,7 +1964,7 @@
       "handler": "cancel_login_session",
       "operation_id": null,
       "response_model": "SocialLoginSessionRead",
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
