@@ -254,7 +254,8 @@ static bool depth_ok(const char *p,size_t n){
 }
 static bool db_snapshot(vr_db_pool *db,const atomic_bool *cancelled,char **body,size_t *length,vr_error *error){
     struct timespec start,finished;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
-    if(clock_gettime(CLOCK_MONOTONIC,&start)||!alive(cancelled)||
+    bool started=clock_gettime(CLOCK_MONOTONIC,&start)==0;
+    if(!started||!alive(cancelled)||
        !vr_db_transaction_begin(db,&tx,error)||
        !vr_db_transaction_query(tx,"SET TRANSACTION READ ONLY",0,NULL,&r,error))goto done;
     vr_db_result_free(r);r=NULL;
@@ -268,8 +269,18 @@ static bool db_snapshot(vr_db_pool *db,const atomic_bool *cancelled,char **body,
     char *copy=malloc(n+1);if(!copy)goto done;
     memcpy(copy,text,n);copy[n]=0;*body=copy;*length=n;ok=true;
 done:
-    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
-    if(!ok&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview database query timed out or held");
+    /* Rust wraps the DB read in a four-second timeout (502); a received
+     * SQL/connection error before that deadline is its generic DB 500.
+     * Keep independently unqualified local projection failures as holds. */
+    bool timed_out=!ok&&started&&clock_gettime(CLOCK_MONOTONIC,&finished)==0&&!within(start,finished,4);
+    vr_db_result_free(r);
+    if(tx&&!vr_db_transaction_rollback_checked(tx)){
+        free(*body);*body=NULL;*length=0;ok=false;
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview read transaction release uncertain");
+        return false;
+    }
+    if(timed_out)vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview database query timed out");
+    else if(!ok&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview database projection held");
     return ok;
 }
 static int64_t download_limit(const vr_json_document *doc,vr_json_value value){

@@ -356,8 +356,12 @@ static void *workdir_job_run(void *argument) {
     } else if (job->kind == VR_FS_SYSTEM_OVERVIEW) {
         size_t len=0;
         vr_error error={0};
-        job->status=vr_system_overview_read(context->overview,context->database,&job->cancelled,&job->body,&len,&error)?200U:503U;
-        if(!job->body)job->body=strdup("{\"detail\":\"system overview unavailable\"}");
+        if(vr_system_overview_read(context->overview,context->database,&job->cancelled,&job->body,&len,&error))job->status=200U;
+        else if(error.code==VR_ERROR_INTERNAL)job->status=500U;
+        else if(error.code==VR_ERROR_UNAVAILABLE&&!strcmp(error.message,"overview database query timed out"))job->status=502U;
+        else job->status=503U;
+        if(!job->body)job->body=strdup(job->status==500U?"{\"detail\":\"internal server error\"}":
+            job->status==502U?"{\"detail\":\"upstream temporarily unavailable\"}":"{\"detail\":\"system overview unavailable\"}");
     } else if (job->kind == VR_FS_SYSTEM_RESOURCES) {
         job->status=(unsigned int)vr_resource_runtime_read(context->resources,context->database,&job->cancelled,&job->body);
         if(!job->body)job->body=strdup(job->status==503U?"{\"detail\":\"resource sampling unavailable\"}":"{\"detail\":\"internal server error\"}");
@@ -5919,11 +5923,16 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             if(read_method)route=&cleanup_progress_route;
             else if(strcmp(session->method,"POST"))return queue_header_only(wsi,405U,0U,NULL,"POST,GET,HEAD");
         }
-        if(!strcmp(path,queue_pause_route.path)){
-            if(strcmp(session->method,"PUT"))return queue_header_only(wsi,405U,0U,NULL,"PUT");
-            route=&queue_pause_route;
-        }
+        if(!strcmp(path,queue_pause_route.path)&&!strcmp(session->method,"PUT"))route=&queue_pause_route;
     }
+    /* Rust browser gateway uses any(dispatch) for subtitle service paths.
+     * Wrong methods are authenticated then refused by the allowlist, unlike
+     * the native core MethodRouter fallback for the three paths above. */
+    static const vr_route_contract queue_pause_refusal_route={
+        .service="orchestrator_api",.method="GET",.path="/subtitle/task_queue/pause",.handler="refuse_queue_pause_method"
+    };
+    if(!internal_service&&path&&!strcmp(path,queue_pause_route.path)&&strcmp(session->method,"PUT"))
+        route=&queue_pause_refusal_route;
     static const vr_route_contract sau_health_route = {
         .service="orchestrator_api", .method="GET", .path="/settings/publish/social/health",
         .handler="social_health", .c_migration_status="implemented", .contract_status="inventory_only"
@@ -6284,6 +6293,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if(!strcmp(route->handler,"cleanup_workdir_maintenance")&&
        !cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_WORKDIR_CLEANUP"))
         return queue_render_management_detail(wsi,session,409U,"conflict: V1 workdir cleanup disabled; enable explicitly");
+    if(route==&queue_pause_refusal_route)
+        return queue_response(wsi,session,404U,"{\"detail\":\"subtitle browser operation not found\"}");
     if(route==&overview_route)return start_workdir_job(wsi,session,context,VR_FS_SYSTEM_OVERVIEW);
     if(route==&queue_pause_route||route==&cleanup_progress_route||route==&profile_routes[0]||route==&profile_routes[1])
         return subtitle_broker_handler(wsi,session,context,route->handler);

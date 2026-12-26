@@ -53,7 +53,8 @@ def exercise(port):
             assert header_only(port,path,"HEAD")[0] == 200
         for auth in (True, False):
             assert header_only(port,path,"DELETE",auth) == (405,methods)
-    assert header_only(port,PAUSE,"GET") == (405,{"PUT"})
+    assert request(port,PAUSE,method="GET",auth=False)[0] == 401
+    assert request(port,PAUSE,method="GET")[0] == 404
     for body, expected in [(b'{', 400), (b'{}', 422), (b'{"paused":1}', 422),
                            (b'{"paused":true,"extra":1}', 422), (b'{"paused":true,"paused":false}', 422),
                            (b'{"paused":true}', 200), (b'[true]', 200), (b'{"paused":false}', 200)]:
