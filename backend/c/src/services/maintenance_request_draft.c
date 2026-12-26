@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "videoroll/maintenance_request_draft.h"
 #include "videoroll/json.h"
 #include "videoroll/workdir_maintenance.h"
