@@ -68,3 +68,30 @@ Chrono times are not claimed fully equivalent. Normal canonical business
 bodies and SourceRead are expected byte-semantic matches. Raw ingress,
 whole-route contract verification and production deployment remain
 separate. Inventory statuses are unchanged pending actual evidence.
+
+## Follow-up: positional SourcePatch (source-only)
+
+Re-read Rust `browser_gateway_v1::{decode_path,legacy_allowed,dispatch,router}`,
+the distinct legacy service HMAC boundary, and
+`youtube_sources_v1::{SourcePatch,patch,valid_interval,valid_limit,normal_opt,display_name,load}`.
+The canonical `PATCH /api/v1/youtube/sources/{id}` was already routed to the
+C native transaction through the same service handler used by standalone
+HMAC. The earlier B88 fixture explicitly held Rust's successful full seven-field
+serde struct sequence at C 422; now map and complete positional forms resolve
+the same typed field nodes (license, proof_url, enabled,
+scan_interval_minutes, scan_limit, auto_process, display_name). Duplicate
+known object keys still reject; all field types are checked before interval,
+limit and license business rules. Null preserves, present whitespace clears,
+display normalization and the existing single transaction/postcommit read are
+unchanged. No new raw path, provider, scan, auth or network behavior.
+
+The existing bounded Rust/C fixture now contains full sequence no-op,
+multi-field mutation, Unicode truncation, explicit whitespace clear, and
+typed-vs-business failure cases with only-target and unchanged-DB assertions
+for both browser and standalone role. The fixture was edited but **not
+executed** in this source-only wave. No compilation, database, producer,
+live endpoint or deployment evidence was added. The PATCH wildcard
+inventory now acknowledges partial source coverage; it remains
+`inventory_only`, not contract-verified. Noncanonical UUID/raw-target
+normalization, dynamic Axum diagnostic text, oversized/deep JSON and
+overlong sequences remain held.

@@ -207,18 +207,42 @@ def run_pair(pg,ports,internal):
         pair.append(changed_exact(pg,port,prefix+"/youtube/sources/"+i,json_auth,
           b'{"unknown":1,"unknown":2,"enabled":false}',i,external,{"enabled":False},False))
     assert pair[0]==pair[1];cases+=1
-    # Rust derived struct can decode the full positional sequence; existing
-    # C write surface deliberately stays object-only. Isolated original row
-    # proves its transaction, C proves no write on this held shape.
-    rust_id,external=seed(pg);before=snapshot(pg)
-    rust=changed_exact(pg,ports[0],prefix+"/youtube/sources/"+rust_id,json_auth,
-                       b'[null,null,null,null,null,null,null]',rust_id,external,{},False)
-    assert rust[0]["proof_url"]=="https://example.invalid/fixture"
-    c_id,_=seed(pg);before=snapshot(pg)
-    held=request(ports[1],"PATCH",prefix+"/youtube/sources/"+c_id,json_auth,
-                 b'[null,null,null,null,null,null,null]')
-    assert held[:2]==(422,PLAIN) and snapshot(pg)==before
-    qualified_holds+=1
+    # Original Rust serde positional struct order: license, proof_url,
+    # enabled, scan_interval_minutes, scan_limit, auto_process, display_name.
+    # Exercise both the API wildcard and independent service role with the
+    # same immutable row audit. Literal null is outer None (not SQL NULL).
+    for payload,changes in [
+        ([None,None,None,None,None,None,None],{}),
+        (["cc","  https://example.invalid/new  ",False,1440,1,False,"  "+("译"*260)+"  "],
+         {"license":"cc","proof_url":"https://example.invalid/new","enabled":False,
+          "scan_interval_minutes":1440,"scan_limit":1,"auto_process":False,"display_name":"译"*255}),
+        ([None,"  ",None,None,None,None,"  "],{"proof_url":None,"display_name":None}),
+        ([None,None,False,1,200,True,None],
+         {"enabled":False,"scan_interval_minutes":1,"scan_limit":200,"auto_process":True}),
+    ]:
+        pair=[]
+        for port in ports:
+            i,external=seed(pg,active=True)
+            pair.append(changed_exact(pg,port,prefix+"/youtube/sources/"+i,json_auth,
+                         js(payload),i,external,changes,True))
+        assert pair[0]==pair[1];cases+=1
+    before=snapshot(pg)
+    # Deserialization must win over later business range validation.
+    for payload in ([None,None,None,None,None,None],
+                    [None,None,1,None,None,None,None],
+                    [None,None,None,0,None,None,False],
+                    [None,None,None,2147483648,None,None,None]):
+        answers=[request(port,"PATCH",target,json_auth,js(payload)) for port in ports]
+        assert [x[:2] for x in answers]==[(422,PLAIN)]*2,answers
+        assert snapshot(pg)==before;qualified_holds+=1
+    for payload,detail in [
+        (["bad",None,None,0,0,None,None],"scan_interval_minutes must be 1..1440"),
+        (["bad",None,None,None,201,None,None],"scan_limit must be 1..200"),
+        (["bad",None,None,None,None,None,None],"unsupported source license"),
+    ]:
+        expected=(400,JSON,{"detail":"invalid input: "+detail})
+        assert [request(port,"PATCH",target,json_auth,js(payload)) for port in ports]==[expected]*2
+        assert snapshot(pg)==before;cases+=1
     # A NUL inside SQL-bound text cannot be represented in PostgreSQL.
     # C fails closed earlier without expanding accepted request shapes.
     for field in ("proof_url","display_name"):
