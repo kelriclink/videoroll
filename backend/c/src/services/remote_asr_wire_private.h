@@ -18,6 +18,10 @@ struct vr_remote_asr_wire_owner {
     /* Future owner pins exact input chunk duration and clamped options. */
     double audio_duration,max_segment_seconds;size_t max_segment_chars;
     bool normalized_options_owned;
+    /* Exact original source duration/start (seconds), independently pinned
+     * to the same chunk identity/lease, not derived from provider JSON. */
+    double source_duration,window_start;
+    bool normalized_window_owned;
     bool vad_filter,condition_previous;
     vr_db_pool *usage_pool;pthread_mutex_t *usage_lane;
     int fd;uint64_t dev,ino,mount,size,nlink;

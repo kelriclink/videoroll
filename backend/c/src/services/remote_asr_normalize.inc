@@ -23,6 +23,13 @@ typedef struct {
     size_t ordinal;
 } norm_word;
 typedef enum { NORM_HELD,NORM_READY,NORM_SCHEMA,NORM_REJECTED,NORM_UNTIMED } norm_state;
+/* Actual Rust SubtitleCue fields. Secondary text is always None here. */
+typedef struct {
+    uint64_t start_ms,end_ms;
+    char *text,*secondary_text;
+    norm_optional confidence;
+} norm_cue;
+typedef enum {WINDOW_NONE,WINDOW_HELD,WINDOW_READY,WINDOW_UNAVAILABLE} norm_window_state;
 struct vr_remote_asr_normalized {
     norm_state state;
     norm_segment segments[NORM_SEGMENTS];size_t segment_count;
@@ -30,11 +37,15 @@ struct vr_remote_asr_normalized {
     bool has_words;
     char *text,*language;
     yyjson_val *timing_vad; /* borrowed exclusively from retained B198 document */
+    norm_window_state window_state;
+    norm_cue *cues;size_t cue_count;
+    const char *window_error; /* original static Unavailable text, only if confirmed */
 };
 static void norm_free(vr_remote_asr_normalized *n){
     if(!n)return;
     for(size_t i=0;i<n->segment_count;++i)free(n->segments[i].text);
-    free(n->text);free(n->language);free(n);
+    for(size_t i=0;i<n->cue_count;++i)free(n->cues[i].text);
+    free(n->cues);free(n->text);free(n->language);free(n);
 }
 #if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
     defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
@@ -389,6 +400,92 @@ static norm_state norm_external(yyjson_val *root,double duration,double seconds,
         p[cursor]=0;free(n->text);n->text=p;
     }return NORM_READY;
 }
+/* B226: Rust normalize_asr, applied only after an accepted B218 receipt.
+ * Preserve complete overlap: original caller supplies keep_after_ms=0.
+ * The separate authority stays hard false; a future owner must bind these
+ * geometry inputs to the same media generation and original window. */
+static bool norm_window_authority(void){return false;}
+static uint64_t norm_u64(double v){
+    if(!(v>0.0))return 0;
+    /* Rust f64 -> u64 saturating cast; 2^64 is exactly representable. */
+    if(v>=0x1p64)return UINT64_MAX;
+    return (uint64_t)v;
+}
+static uint64_t norm_sat_add(uint64_t a,uint64_t b){
+    return b>UINT64_MAX-a?UINT64_MAX:a+b;
+}
+static void norm_drop_cues(norm_cue *cues,size_t count){
+    for(size_t i=0;i<count;++i)free(cues[i].text);
+    free(cues);
+}
+static norm_window_state norm_window_project(vr_remote_asr_normalized *n,
+        const vr_remote_asr_wire_owner *o,uint64_t keep_after_ms){
+    if(!norm_window_authority()||!n||n->state!=NORM_READY||!o||!o->normalized_window_owned||
+       !isfinite(o->source_duration)||!isfinite(o->window_start)||o->source_duration<=0||
+       o->window_start<0||o->window_start>=o->source_duration||
+       o->audio_duration>o->source_duration-o->window_start||
+       n->cues||n->cue_count||n->window_state!=WINDOW_NONE)return WINDOW_HELD;
+    /* Original caller: offset is rounded, whole source duration truncated.
+     * Bound total duration to avoid Rust midpoint addition overflow. */
+    uint64_t duration_ms=norm_u64(o->source_duration*1000.0);
+    uint64_t offset_ms=norm_u64(round(o->window_start*1000.0));
+    if(duration_ms>UINT64_MAX/2||keep_after_ms>duration_ms)return WINDOW_HELD;
+    size_t lo,hi,chars,nonwhite;bool ascii;
+    if(!n->segment_count){
+        if(!n->text||!norm_bounds(n->text,strlen(n->text),&lo,&hi,&chars,&nonwhite,&ascii))return WINDOW_HELD;
+        if(hi>lo){
+            n->window_error="ASR returned text without segment timestamps";
+            return WINDOW_UNAVAILABLE;
+        }
+        return WINDOW_READY;
+    }
+    norm_cue *cues=calloc(n->segment_count,sizeof(*cues));if(!cues)return WINDOW_HELD;
+    bool reject[NORM_SEGMENTS]={0};size_t count=0,accepted=0;
+    for(size_t i=0;i<n->segment_count;++i){
+        const norm_segment *s=&n->segments[i];
+        if(!isfinite(s->start)||!isfinite(s->end)||s->start<0.0||s->end<=s->start)continue;
+        uint64_t start=norm_sat_add(offset_ms,norm_u64(round(s->start*1000.0)));
+        uint64_t end=norm_sat_add(offset_ms,norm_u64(round(s->end*1000.0)));
+        if(end>duration_ms)end=duration_ms;
+        if(start>=end||(start+end)/2<keep_after_ms)continue;
+        if(!s->text||!norm_bounds(s->text,strlen(s->text),&lo,&hi,&chars,&nonwhite,&ascii)){
+            norm_drop_cues(cues,count);return WINDOW_HELD;
+        }
+        if(hi<=lo)continue;
+        /* Rust checks raw scalar count before trim, only for usable timings. */
+        if(chars>5000U){
+            norm_drop_cues(cues,count);
+            n->window_error="ASR segment exceeds safe length";
+            return WINDOW_UNAVAILABLE;
+        }
+        char *text=norm_copy(s->text+lo,hi-lo);
+        if(!text){norm_drop_cues(cues,count);return WINDOW_HELD;}
+        norm_optional confidence=s->quality.confidence;
+        if(!confidence.present&&s->quality.no_speech.present)
+            confidence=(norm_optional){true,1.0-s->quality.no_speech.value};
+        if(confidence.present){
+            if(!isfinite(confidence.value))confidence=(norm_optional){0};
+            else confidence.value=round(norm_clamp(confidence.value,0,1)*10000.0)/10000.0;
+        }
+        /* Corresponds to raw fallback first, then correlated indicators. */
+        unsigned flags=norm_class(s->quality);
+        reject[count]=(flags&2U)&&(flags&5U);
+        if(!reject[count])++accepted;
+        cues[count++]=(norm_cue){.start_ms=start,.end_ms=end,.text=text,.secondary_text=NULL,.confidence=confidence};
+    }
+    if(accepted){
+        size_t kept=0;
+        for(size_t i=0;i<count;++i){
+            if(reject[i])free(cues[i].text);
+            else cues[kept++]=cues[i];
+        }
+        count=kept;
+    }
+    /* If all valid rows were rejected, retain complete original valid
+     * timeline, without resurrecting invalid times or missing text. */
+    n->cues=cues;n->cue_count=count;
+    return WINDOW_READY;
+}
 /* One-use stack receipt. Only the actual B198 confirmed branch can mint.
  * Its scope ends before returning to any caller, so no public raw Value
  * can be replayed or used to fabricate a normalized response. */
@@ -415,6 +512,9 @@ static vr_remote_asr_normalized *norm_consume(norm_receipt *r){
     else if(o->kind==VR_REMOTE_ASR_CLOUDFLARE)st=norm_cf(root,o->audio_duration,n);
     else if(o->kind==VR_REMOTE_ASR_EXTERNAL)st=norm_external(root,o->audio_duration,o->max_segment_seconds,o->max_segment_chars,n);
     if(st!=NORM_READY){norm_free(n);n=calloc(1,sizeof(*n));if(!n)return NULL;}
-    n->state=st;return n;
+    n->state=st;
+    if(st==NORM_READY&&norm_window_authority())
+        n->window_state=norm_window_project(n,o,0); /* exact original caller */
+    return n;
 }
 #endif
