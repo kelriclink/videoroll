@@ -65,6 +65,20 @@ def main():
                 for bad in (None,"bad"):
                     a,b=[req(p,token=bad,service=service) for p in ports]
                     assert a[0]==b[0] and a[0] in (401,403),(a,b)
+                # Equal errors or two no-op writes must not pass as migration evidence.
+                for port in ports:
+                    seed({"upload_workers": 1})
+                    before = state()
+                    status, _ = req(port, token=token, service=service)
+                    assert status == 200 and state() == before, (service, status)
+                    status, _ = req(port, method="PUT", payload={"upload_workers": 6},
+                                    token=token, service=service)
+                    assert status == 200, (service, status)
+                    updated = json.loads(state())
+                    assert updated["version"] == 8 and updated["value"]["upload_workers"] == 6, updated
+                    status, _ = req(port, method="PUT", payload={"upload_workers": 0},
+                                    token=token, service=service)
+                    assert status == 400 and json.loads(state()) == updated, (service, status)
                 cases=[
                     (None,[("GET",None),("PUT",{}),("PUT",{"upload_workers":6,"ai_activity_enabled":True}),
                           ("PUT",{"subtitle_sync_enabled":False}),("PUT",{"default_meta":{"title":"  测试  ","tid":23,"tag":"科学，猫,猫","copyright":2,"source":" https://example.test ","extra":{"a":1}}}),("GET",None)]),
