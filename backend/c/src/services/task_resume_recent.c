@@ -265,7 +265,8 @@ static bool append_text(char **buffer, size_t *length, size_t *capacity,
         *buffer = grown;
         *capacity = next;
     }
-    memcpy(*buffer + *length, text, text_length);
+    if (!*buffer || (text_length && !text)) return false;
+    if (text_length) memcpy(*buffer + *length, text, text_length);
     *length += text_length;
     (*buffer)[*length] = '\0';
     return true;

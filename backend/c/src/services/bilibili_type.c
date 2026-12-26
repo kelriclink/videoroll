@@ -27,7 +27,7 @@ struct vr_bili_type_context {
 
 typedef struct {char *data;size_t size,capacity;} buffer;
 static bool append(buffer *b,const char *p,size_t n,size_t limit,vr_error *e){
-    if(n>limit-b->size){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"type recommendation text exceeds budget");return false;}
+    if((n&&!p)||b->size>limit||n>limit-b->size){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"type recommendation text exceeds budget");return false;}
     size_t needed=b->size+n+1U;
     if(needed>b->capacity){
         size_t cap=b->capacity?b->capacity:512U;

@@ -1283,18 +1283,16 @@ typedef struct {
 static void download_diagnostic_append(vr_download_diagnostic_tail *tail,
                                        const char *bytes, size_t length) {
     const size_t capacity = sizeof(tail->tail) - 1U;
-    if (length >= capacity) {
-        memcpy(tail->tail, bytes + length - capacity, capacity);
-        tail->length = capacity;
-    } else {
-        if (tail->length + length > capacity) {
-            size_t remove = tail->length + length - capacity;
-            memmove(tail->tail, tail->tail + remove, tail->length - remove);
-            tail->length -= remove;
-        }
-        memcpy(tail->tail + tail->length, bytes, length);
-        tail->length += length;
+    /* The only caller appends one read quantum. Keep the newest bytes. */
+    _Static_assert(VR_DOWNLOAD_READ_QUANTUM < sizeof(tail->tail), "diagnostic chunk too large");
+    if (length > VR_DOWNLOAD_READ_QUANTUM) return;
+    if (tail->length > capacity - length) {
+        size_t keep = capacity - length;
+        memmove(tail->tail, tail->tail + tail->length - keep, keep);
+        tail->length = keep;
     }
+    memcpy(tail->tail + tail->length, bytes, length);
+    tail->length += length;
     tail->tail[tail->length] = '\0';
 }
 
@@ -4671,7 +4669,11 @@ static bool source_scan_execute(vr_db_pool *database, const vr_config *config,
     }
     vr_db_result_free(source);
     source = NULL;
-    if (!source_scan_id_valid(source_type, source_id, strlen(source_id))) {
+    if (!source_type || (strcmp(source_type,"channel") && strcmp(source_type,"playlist"))) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube source type must be channel or playlist");
+        goto done;
+    }
+    if (!source_id || !source_scan_id_valid(source_type, source_id, strlen(source_id))) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube source ID malformed");
         goto done;
     }

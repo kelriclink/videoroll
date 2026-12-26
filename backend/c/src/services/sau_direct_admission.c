@@ -349,7 +349,9 @@ static unsigned batch_targets(vr_db_transaction *tx,const request *q,vr_error *e
         const char *account=yyjson_is_str(av)&&yyjson_get_len(av)?yyjson_get_str(av):"default";
         size_t plen=strlen(platform),alen=strlen(account);
         if(plen+alen+1U>512U){status=501;*detail="SAU target key exceeds canonical budget";goto done;}
-        snprintf(keys[count],sizeof(keys[count]),"%s:%s",platform,account);
+        memcpy(keys[count],platform,plen);
+        keys[count][plen]=':';
+        memcpy(keys[count]+plen+1U,account,alen+1U);
         if(yyjson_is_str(kv)&&yyjson_get_len(kv)&&strcmp(yyjson_get_str(kv),keys[count])){
             status=409;*detail="conflict: publish target key does not match its platform/account";goto done;
         }

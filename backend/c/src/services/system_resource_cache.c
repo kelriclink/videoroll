@@ -14,7 +14,8 @@
 #define JSON_CAP (64U*1024U)
 typedef struct {bool present;char text[KEY_CAP+1U];} key;
 struct vr_resource_json_snapshot {atomic_uint refs;char *body;};
-static vr_resource_json_snapshot *json_new(char *body){
+static vr_resource_json_snapshot *json_new(bool okay,char *body){
+    if(!okay){free(body);return NULL;}
     if(!body)return NULL;
     size_t n=strnlen(body,JSON_CAP+1U);
     if(!n||n>JSON_CAP){free(body);return NULL;}
@@ -87,6 +88,7 @@ static void abandon(vr_resource_cache_job *job,vr_resource_cache_state why){
         atomic_store_explicit(&job->cancelled,true,memory_order_release);
 }
 static vr_resource_cache_state expire(vr_resource_cache_job *job,int64_t now){
+    if(!job)return VR_RESOURCE_FAILED;
     if(now<0||now>=job->deadline)abandon(job,VR_RESOURCE_TIMEOUT);
     return state(job);
 }
@@ -137,8 +139,7 @@ static bool prepare_nvidia_json(vr_resource_cache *c,vr_resource_cache_job *job,
     if(c->nvidia_valid&&fresh(now,c->nvidia_at,NVIDIA_TTL))return true;
     char *body=NULL;
     bool okay=c->nvidia_json(c->arg,job->deadline,&job->cancelled,&body);
-    vr_resource_json_snapshot *value=okay?json_new(body):NULL;
-    if(!okay)free(body);
+    vr_resource_json_snapshot *value=json_new(okay,body);
     now=c->clock(c->arg);
     if(expire(job,now)!=VR_RESOURCE_PENDING){vr_resource_json_snapshot_release(value);return false;}
     if(!value){failed(job);return false;}
@@ -165,8 +166,7 @@ static void process(vr_resource_cache *c,vr_resource_cache_job *job){
         }else okay=c->sampler(c->arg,device,job->deadline,&job->cancelled,&body);
         now=c->clock(c->arg);
         if(expire(job,now)!=VR_RESOURCE_PENDING){free(body);return;}
-        vr_resource_json_snapshot *value=okay?json_new(body):NULL;
-        if(!okay)free(body);
+        vr_resource_json_snapshot *value=json_new(okay,body);
         if(!value){failed(job);return;}
         if(succeed_json(job,value)){
             vr_resource_json_snapshot_release(c->full_json);

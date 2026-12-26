@@ -612,6 +612,10 @@ static bool validate_manual_action(const vr_json_document *document, vr_error *e
 }
 
 static bool check_subtitle_overrides_limit(const char *overrides, vr_error *error) {
+    if (!overrides) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "missing subtitle override configuration");
+        return false;
+    }
     size_t config_length = strlen(overrides);
     if (config_length <= VR_SUBTITLE_OVERRIDES_LIMIT) return true;
     vr_json_document *document = NULL;
