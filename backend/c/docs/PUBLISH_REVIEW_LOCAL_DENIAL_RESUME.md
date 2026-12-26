@@ -77,3 +77,12 @@ on present or unqualified candidate; synthetic invalid host only in
 C-held case. Static diff and fixture Python syntax checked; neither
 build nor actual test/DB/network/provider action performed. API inventory
 continues partial, not complete contract-verified.
+
+**Fixture execution hold:** independent source review found the existing test
+wrapper still uses weak name-only PostgreSQL startup/removal, untraced C API
+startup and an interactive lock holder without exact PID/group ownership.
+Before actually invoking the extended fixture, port it to the B83/B88
+owned-container/connection/role trace, binary SHA, bounded HTTP response and
+ordered positive-absence cleanup patterns. These are test-execution holds;
+the active reviewed source does not depend on the fixture or mint a model
+receipt.
