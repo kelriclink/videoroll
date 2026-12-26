@@ -13,13 +13,62 @@ failure = (src / "src/services/worker_failure.c").read_text()
 adapter = failure[failure.index("bool vr_download_worker_defer_io("):
                   failure.index("bool vr_download_worker_scope_defer(")]
 guard = (src / "src/services/download_reuse.c").read_text()
-# Ensure the exact existing post-guard, pause-first scope was wired, not a
-# generic HTTP/error path or the unqualified historical recovery path.
-assert guard.count("vr_download_worker_defer_io(") == 1
-assert """if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
+# The two qualified call sites belong to disjoint claim scopes, not a
+# generic HTTP/error path or an unqualified checkpoint-only recovery.
+ordinary = guard[guard.index("static bool ordinary_download("):
+                 guard.index("bool vr_download_manual_enqueued_reuse(")]
+recovery = guard[guard.index("static bool download_recovery_checkpoint("):
+                 guard.index("bool vr_download_recovery_checkpoint(")]
+recovery_proof = guard[guard.index("static const char recovery_evidence[]"):
+                       guard.index("static bool recovery_lock_proof(")]
+call = "vr_download_worker_defer_io("
+assert guard.count(call) == 2
+assert ordinary.count(call) == recovery.count(call) == 1
+assert "AND NOT (w.configuration ? 'source_recovery')" in ordinary
+assert """} else if (!selected && !vr_download_claim_ordinary(database,task_id,workflow_id,config->job_lease_seconds,
+                                   &lease,&claimed,error)) goto done;
+    if (!claimed) {okay=true;goto done;}""" in ordinary
+assert """if (claimed && !okay) {
+        vr_error original=*error;
+        if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
+        if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
         if (outside_scope) return vr_download_worker_scope_defer(database,&lease,outside_scope,error);
         if (original.system_errno==ENOSPC)
-            return vr_download_worker_defer_io(database,&lease,&original,error);""" in guard
+            return vr_download_worker_defer_io(database,&lease,&original,error);""" in ordinary
+assert "AND w.configuration->'source_recovery'=jsonb_build_object('asset_id',a.id," in recovery_proof
+assert "vr_db_query_params(database, recovery_evidence, 2, params, &row, error)" in recovery
+assert """if (worker && allow_download) {
+        if (!vr_download_claim_recovery(database,task_id,workflow_id,config->job_lease_seconds,&lease,&claimed,error)) goto done;
+        if (!claimed) { okay = true; goto done; }
+        if (!vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
+    }""" in recovery
+assert recovery.count("recovery_hash_enospc =") == 2
+assert "bool recovery_hash_enospc = false;" in recovery
+assert """if (!vr_storage_fd_sha256_controlled(fd,sha,&size,worker?verification_active:NULL,&guard,error)) {
+        /* Only the original digest read's preserved OS errno is proven here.
+         * Other I/O, transfer and metadata error paths stay in their current
+         * migration scope. No downloader diagnostic or status is classified. */
+        recovery_hash_enospc = error->system_errno == ENOSPC;
+        goto done;
+    }""" in recovery
+assert """if (worker && claimed && !okay) {
+        /* Release all file/transaction guards before durable settlement. A
+         * stale lease cannot change the task, retry budget or pause samples. */
+        vr_error original = *error;
+        if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
+        if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
+        if (allow_download && recovery_hash_enospc &&
+            vr_worker_interruptible(VR_WORKER_STAGE_DOWNLOAD,config->remote_renderer_enabled,
+                                    config->worker_gateway != NULL))
+            return vr_download_worker_defer_io(database,&lease,&original,error);""" in recovery
+# Public recovery wrappers preserve the checkpoint/tick/run distinction.
+for name, flags in (("checkpoint", "false,false"), ("tick", "true,false"), ("run", "true,true")):
+    start = guard.index("bool vr_download_recovery_" + name + "(")
+    end = guard.index("\n}", start)
+    wrapper = guard[start:end]
+    assert wrapper.count("download_recovery_checkpoint(") == 1
+    assert ("return download_recovery_checkpoint(database,config,task_id,workflow_id,"
+            + flags + ",settled,error);") in wrapper
 
 driver = r'''
 #include "videoroll/download_runtime.h"
