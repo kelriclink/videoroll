@@ -274,12 +274,16 @@ done:
      * Keep independently unqualified local projection failures as holds. */
     bool timed_out=!ok&&started&&clock_gettime(CLOCK_MONOTONIC,&finished)==0&&!within(start,finished,4);
     vr_db_result_free(r);
-    if(tx&&!vr_db_transaction_rollback_checked(tx)){
-        free(*body);*body=NULL;*length=0;ok=false;
+    bool release_ok=!tx||vr_db_transaction_rollback_checked(tx);
+    if(ok&&!release_ok){
+        free(*body);*body=NULL;*length=0;
         vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview read transaction release uncertain");
         return false;
     }
+    /* Preserve the original query failure even if its connection also had
+     * to be quarantined. The owner mutex's lock-busy hold is separate. */
     if(timed_out)vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview database query timed out");
+    else if(!ok&&error->code==VR_ERROR_LOCK_BUSY)vr_error_set(error,VR_ERROR_INTERNAL,"overview database lock error");
     else if(!ok&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview database projection held");
     return ok;
 }
