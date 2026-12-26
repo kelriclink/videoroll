@@ -33,6 +33,7 @@ option(VR_WITH_PRIVATE_WHISPER_DELETE_H1 "Build noninstallable managed Whisper m
 option(VR_WITH_H1_OWNED_RECOMMEND_DRAFT "Build noninstallable first-hop recommendation admission source" OFF)
 option(VR_WITH_H1_RECOMMEND_FIXED_CORE_DRAFT "Build independently provisioned private fixed-pin recommendation core" OFF)
 option(VR_WITH_SAU_H1_IMPORT_PRIVATE "Build non-installed one-attempt native SAU account import listener" OFF)
+option(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1 "Build noninstallable immutable Whisper snapshot POST" OFF)
 option(VR_WITH_SAU_PROCESS_BRIDGE_DRAFT "Build noninstallable SAU observed process bridge" OFF)
 option(VR_WITH_SAU_LOGIN_PROCESS_DRAFT "Build noninstallable SAU login process source" OFF)
 option(VR_WITH_SAU_CHECK_PROCESS_DRAFT "Build noninstallable SAU account check process source" OFF)
@@ -61,6 +62,9 @@ if(VR_WITH_PRIVATE_SAU_DISABLE_H1 AND NOT VR_WITH_BACKEND_LIBRARIES)
 endif()
 if(VR_WITH_PRIVATE_WHISPER_DELETE_H1 AND NOT VR_WITH_BACKEND_LIBRARIES)
     message(FATAL_ERROR "Private Whisper DELETE requires backend libraries")
+endif()
+if(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1 AND NOT VR_WITH_PRIVATE_WHISPER_DELETE_H1)
+    message(FATAL_ERROR "Private immutable snapshot requires the managed Whisper DELETE owner core")
 endif()
 
 if(VR_WITH_H1_OWNED_RECOMMEND_DRAFT AND NOT VR_WITH_BACKEND_LIBRARIES)
@@ -1229,6 +1233,37 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_sau_h1_import_private PRIVATE vr_services vr_yyjson
             vr_external_deps PkgConfig::LLHTTP_SAU Threads::Threads)
         target_compile_options(vr_sau_h1_import_private PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+    endif()
+    if(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1)
+        # A separate isolated archive reuses the actual supervised domain
+        # and journal writer. No vr_services, generic provider, embedding
+        # write, raw HF URL or normal route flags are enabled here.
+        add_library(vr_private_whisper_download_core STATIC EXCLUDE_FROM_ALL
+            src/services/model_snapshot_operator.c src/services/model_snapshot_staging.c
+            src/services/model_snapshot_settings_private.c src/services/whisper_snapshot_control.c
+            src/services/snapshot_request_tuple.c src/services/subtitle_model_download_test.c
+            src/services/embedding_manifest_fixture.c src/services/subtitle_remote_models.c
+            src/services/catalog_dns.c src/infra/net/curl_runtime.c)
+        target_include_directories(vr_private_whisper_download_core PRIVATE include)
+        target_compile_definitions(vr_private_whisper_download_core PRIVATE
+            VR_MODEL_DOMAIN_HF_ONLY=1 VR_WITH_MANAGED_MODEL_DOMAIN=1
+            VR_WITH_UNQUALIFIED_MODEL_FS_OWNER=1 VR_WITH_UNQUALIFIED_SNAPSHOT_OPERATOR=1
+            VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING=1 VR_WITH_UNQUALIFIED_HF_STREAM=1
+            VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD=1 VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS=1)
+        target_link_libraries(vr_private_whisper_download_core PRIVATE vr_private_whisper_delete_core
+            vr_app vr_db vr_crypto vr_json vr_yyjson PkgConfig::ICU_UC PkgConfig::LIBPQ
+            CURL::libcurl OpenSSL::Crypto Threads::Threads)
+        target_compile_options(vr_private_whisper_download_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+        add_library(vr_private_whisper_download_h1 STATIC EXCLUDE_FROM_ALL src/services/private_whisper_download_h1.c)
+        target_link_libraries(vr_private_whisper_download_h1 PRIVATE vr_private_whisper_download_core
+            vr_private_whisper_delete_core vr_app vr_crypto vr_json Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
+        target_compile_options(vr_private_whisper_download_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+        add_executable(vr_private_whisper_download_frame_test EXCLUDE_FROM_ALL
+            tests/private_whisper_download_frame.c src/services/private_whisper_download_h1.c)
+        target_compile_definitions(vr_private_whisper_download_frame_test PRIVATE VR_PRIVATE_WHISPER_DOWNLOAD_FRAME_FIXTURE=1)
+        target_link_libraries(vr_private_whisper_download_frame_test PRIVATE vr_private_whisper_download_core
+            vr_private_whisper_delete_core vr_app vr_crypto vr_json Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
+        target_compile_options(vr_private_whisper_download_frame_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     endif()
     if(VR_WITH_H1_BROWSER_READ_DRAFT)
         pkg_check_modules(LIBEVENT_H1 REQUIRED IMPORTED_TARGET libevent)

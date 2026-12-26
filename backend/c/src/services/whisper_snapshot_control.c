@@ -113,6 +113,7 @@ bool vr_whisper_snapshot_begin(const char *body,size_t length,const atomic_bool 
     vr_whisper_snapshot_plan **out,unsigned *status,char **detail){
     bool plain=false;return vr_whisper_snapshot_begin_typed(body,length,cancel,out,status,detail,&plain);
 }
+#if !defined(VR_MODEL_DOMAIN_HF_ONLY) || VR_MODEL_DOMAIN_HF_ONLY != 1
 static bool ordinary_root(const char *p){
     if(!p||p[0]!='/'||!p[1])return false;
     size_t len=strnlen(p,8193U);if(len>8192U||p[len-1U]=='/')return false;
@@ -148,6 +149,18 @@ bool vr_embedding_snapshot_prepare(const vr_embedding_download_request *req,
     if(!p->manifest){vr_whisper_snapshot_free(p);return embedding_error(e,503U,"embedding model URL outside qualified scope");}
     *out=p;if(e)*e=(vr_embedding_download_error){0};return true;
 }
+#else
+/* Exclude unrelated embedding settings/materialization from the private
+ * Whisper archive. No effect or success is fabricated for that API. */
+bool vr_embedding_snapshot_prepare(const vr_embedding_download_request *req,
+    const vr_embedding_download_config *cfg,const char *approved_root,const atomic_bool *cancel,
+    vr_whisper_snapshot_plan **out,vr_embedding_download_error *e){
+    (void)req;(void)cfg;(void)approved_root;(void)cancel;(void)out;
+    if(e){*e=(vr_embedding_download_error){.status=503U};
+        (void)snprintf(e->detail,sizeof(e->detail),"embedding outside private Whisper scope");}
+    return false;
+}
+#endif
 bool vr_snapshot_plan_is_embedding(const vr_whisper_snapshot_plan *p){return p&&p->embedding;}
 const char *vr_snapshot_plan_embedding_root(const vr_whisper_snapshot_plan *p){return p?p->embedding_root:NULL;}
 const vr_snapshot_request_result *vr_whisper_snapshot_tuple(const vr_whisper_snapshot_plan *p){return p?&p->tuple:NULL;}
