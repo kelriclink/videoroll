@@ -169,3 +169,19 @@ Set `VIDEOROLL_C_TEST_BINARY` to that binary and run
 `tests/asr_mock_http.py` with the usual Rust test binary setting.
 The target replaces both provider POST functions at link time. No provider
 traffic or real account is required. Never install this test binary.
+
+### Translation connectivity test
+
+Build with `VR_WITH_TRANSLATE_PROVIDER_TESTS=ON` for the authenticated
+`POST /api/v1/subtitle/translate/test` and standalone
+`POST /subtitle/translate/test` endpoints. The default remains validation
+only. The optional execution path supports the OpenAI-compatible and
+Index-Translate adapters over the existing public HTTPS transport. It
+does not enable local HTTP endpoints. Each settings document is capped at
+4 MiB. Model I/O runs outside the shared settings lock. Usage is recorded
+once per completed transport attempt, before parsing the translated text.
+
+For offline testing, enable all three provider test build options and use
+the Linux `asr-offline` target with `tests/translate_mock_http.py`. The
+fixture checks both HTTP roles, model selection, fallback, error handling
+and usage totals against isolated PostgreSQL. It never contacts a provider.

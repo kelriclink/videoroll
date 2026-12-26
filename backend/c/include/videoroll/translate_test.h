@@ -4,7 +4,7 @@
 #include "videoroll/error.h"
 #include "videoroll/db.h"
 
-/* Dormant translation diagnostic request shaping. No DB access, route,
+/* Translation diagnostic request shaping. No DB access, route,
  * transport or telemetry. Caller supplies synthetic/isolated snapshots. */
 typedef struct {
     char *source,*target,*style;
@@ -24,6 +24,8 @@ bool vr_translate_test_prepare(const vr_translate_test_input *input,yyjson_val *
 void vr_translate_test_plan_clear(vr_translate_test_plan *plan);
 bool vr_translate_test_response(const vr_translate_test_input *input,bool index_translate,yyjson_val *envelope,
                                 yyjson_mut_doc **response,vr_error *error);
+/* Only a qualified request can proceed to a provider. Other 501s are holds. */
+int vr_translate_test_admit(vr_db_pool *,const char *,size_t,const char **,bool *,vr_error *,bool *);
 /* Validation-only partial HTTP boundary. Reads only selected nonsecret
  * metadata; never resolves/decodes a key or opens an endpoint. Valid
  * diagnostic requests stop at 501. plain indicates an extractor error. */

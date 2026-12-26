@@ -223,8 +223,9 @@ done:yyjson_doc_free(doc);return ok;
 /* Deliberately read projections instead of entire app_settings/catalog JSON.
  * This partial handler must not obtain raw API key envelopes, decode legacy
  * secrets, resolve URLs, invoke transport, or write AI usage events. */
-int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
-                               const char **detail,bool *plain,vr_error *e){
+int vr_translate_test_admit(vr_db_pool *db,const char *body,size_t length,
+                            const char **detail,bool *plain,vr_error *e,bool *ready){
+    if(ready)*ready=false;
     *detail="internal server error";*plain=false;
     vr_translate_test_input input={0};
     int status=vr_translate_test_parse(body,length,&input,e);
@@ -278,7 +279,7 @@ int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
     yyjson_val *pro=yyjson_doc_get_root(profile);
     text mode=get_text(yyjson_obj_get(pro,"translate_provider"),"");
     if(!mode.n)mode=get_text(yyjson_obj_get(yyjson_doc_get_root(settings),"default_provider"),"openai");
-    if(same(mode,"index_translate")){code=501;*detail="translation test model transport is not migrated yet";goto done;}
+    if(same(mode,"index_translate")){if(ready)*ready=true;code=501;*detail="translation test model transport is not migrated yet";goto done;}
     if(!same(mode,"openai")){code=502;*detail="upstream temporarily unavailable";goto done;}
     if(yyjson_get_bool(yyjson_obj_get(pro,"selection_oversized"))){code=501;*detail="translation test model transport is not migrated yet";goto done;}
     if(!vr_model_provider_select(pro,"","",&provider,&model,e)){
@@ -330,7 +331,13 @@ int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
     uint64_t ctx=vr_model_provider_positive_token(yyjson_obj_get(r,"context_window"));
     uint64_t output=vr_model_provider_positive_token(yyjson_obj_get(r,"max_output_tokens"));
     if(ctx&&output&&output>=ctx){code=400;*detail="invalid input: model maximum output must fit into context";goto done;}
+    if(ready)*ready=true;
     code=501;*detail="translation test model transport is not migrated yet";
 done:
     vr_db_result_free(res);yyjson_doc_free(profile);yyjson_doc_free(settings);yyjson_doc_free(meta);free(provider);free(model);return code;
+}
+
+int vr_translate_test_validate(vr_db_pool *db,const char *body,size_t length,
+                               const char **detail,bool *plain,vr_error *e){
+    return vr_translate_test_admit(db,body,length,detail,plain,e,NULL);
 }

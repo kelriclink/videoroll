@@ -537,11 +537,72 @@ static void queue_job_cancel(vr_http_session *session) {
         queue_job_unref(session->queue_job);session->queue_job=NULL;
     }
 }
+#ifdef VR_WITH_TRANSLATE_PROVIDER_TESTS
+/* Keep settings work serialized. Network waits never own the DB lane. */
+static void run_translation_diagnostic(vr_http_queue_job *job) {
+    vr_http_queue_state *state=job->state;
+    vr_error error={0};
+    vr_db_result *rows=NULL;
+    yyjson_doc *docs[3]={NULL};
+    yyjson_mut_doc *result=NULL;
+    vr_translate_test_input input={0};
+    bool ready=false;
+    if (pthread_mutex_lock(&state->db_lane)!=0) return;
+    if (atomic_load(&job->cancelled) || atomic_load(&state->stopping)) goto release;
+    job->status=vr_translate_test_admit(job->database,job->request,job->length,
+        &job->detail,&job->plain_error,&error,&ready);
+    if (!ready) goto release;
+    ready=false;
+    job->status=500;
+    job->detail="internal server error";
+    if (vr_translate_test_parse(job->request,job->length,&input,&error)!=200) goto release;
+    /* A single snapshot binds provider selection and credentials together. */
+    if (!vr_db_query_params(job->database,
+        "SELECT CASE WHEN octet_length(value_json::text)<=4194304 THEN value_json::text "
+        "WHEN value_json IS NULL THEN '{}' END FROM unnest(ARRAY['subtitle.translate',"
+        "'subtitle.auto_profile','subtitle.model_providers']) WITH ORDINALITY AS k(name,pos) "
+        "LEFT JOIN app_settings ON key=k.name ORDER BY k.pos",0,NULL,&rows,&error) ||
+        vr_db_result_rows(rows)!=3U) goto release;
+    for (size_t i=0;i<3U;++i) {
+        size_t n=0;
+        const char *raw=vr_db_result_value(rows,i,0,&n);
+        if (!raw || !(docs[i]=yyjson_read(raw,n,0))) goto release;
+    }
+    ready=true;
+release:
+    vr_db_result_free(rows);
+    pthread_mutex_unlock(&state->db_lane);
+    if (ready && !atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
+        if (vr_translate_test_execute_snapshot(job->database,&state->db_lane,&input,
+                yyjson_doc_get_root(docs[0]),yyjson_doc_get_root(docs[1]),yyjson_doc_get_root(docs[2]),
+                getenv("VIDEOROLL_V2_INDEX_ENDPOINT"),&job->cancelled,&result,&error)) {
+            job->response=yyjson_mut_write(result,0,NULL);
+            if (job->response) job->status=200;
+        } else if (error.code==VR_ERROR_INVALID_ARGUMENT || error.code==VR_ERROR_NOT_FOUND) {
+            job->status=error.code==VR_ERROR_NOT_FOUND?404:400;
+            snprintf(job->owned_detail,sizeof(job->owned_detail),"%s%s",
+                     job->status==404?"resource not found: ":"invalid input: ",error.message);
+            job->detail=job->owned_detail;
+        } else if (error.code!=VR_ERROR_OUT_OF_MEMORY && error.code!=VR_ERROR_INTERNAL) {
+            job->status=502;
+            job->detail="upstream temporarily unavailable";
+        }
+    }
+    yyjson_mut_doc_free(result);
+    for (size_t i=0;i<3U;++i) yyjson_doc_free(docs[i]);
+    vr_translate_test_input_clear(&input);
+}
+#endif
+
 static void *queue_job_run(void *argument) {
     vr_http_queue_job *job=argument;
     vr_http_queue_state *state=job->state;
     job->status=503;
     job->detail="queue service unavailable";
+#ifdef VR_WITH_TRANSLATE_PROVIDER_TESTS
+    if (job->translate_test) run_translation_diagnostic(job);
+    else
+#endif
     if (pthread_mutex_lock(&state->db_lane)==0) {
         if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
             vr_error error;
