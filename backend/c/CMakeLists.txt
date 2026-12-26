@@ -29,6 +29,7 @@ option(VR_WITH_BILI_SUBTITLE_WIRE_ADAPTER_DRAFT "Build noninstallable Bili subti
 option(VR_WITH_BILI_COVER_SUBTITLE_BRIDGE_DRAFT "Build noninstallable cover and subtitle Worker continuation source" OFF)
 option(VR_WITH_H1_BROWSER_READ_DRAFT "Build dormant noninstallable raw H1 read adapter" OFF)
 option(VR_WITH_PRIVATE_SAU_DISABLE_H1 "Build noninstallable standalone raw SAU account DELETE" OFF)
+option(VR_WITH_PRIVATE_WHISPER_DELETE_H1 "Build noninstallable managed Whisper model DELETE" OFF)
 option(VR_WITH_SAU_PROCESS_BRIDGE_DRAFT "Build noninstallable SAU observed process bridge" OFF)
 option(VR_WITH_SAU_LOGIN_PROCESS_DRAFT "Build noninstallable SAU login process source" OFF)
 option(VR_WITH_SAU_CHECK_PROCESS_DRAFT "Build noninstallable SAU account check process source" OFF)
@@ -53,6 +54,9 @@ option(VR_WITH_TRANSLATION_RECEIPT_FIXTURE_TEST "Build standalone synthetic tran
 
 if(VR_WITH_PRIVATE_SAU_DISABLE_H1 AND NOT VR_WITH_BACKEND_LIBRARIES)
     message(FATAL_ERROR "Private SAU DELETE requires backend libraries")
+endif()
+if(VR_WITH_PRIVATE_WHISPER_DELETE_H1 AND NOT VR_WITH_BACKEND_LIBRARIES)
+    message(FATAL_ERROR "Private Whisper DELETE requires backend libraries")
 endif()
 
 include(cmake/Dependencies.cmake)
@@ -1137,6 +1141,40 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_executable(vr_sau_disable_h1_driver EXCLUDE_FROM_ALL tests/sau_account_disable_h1_driver.c)
         target_link_libraries(vr_sau_disable_h1_driver PRIVATE vr_sau_disable_h1)
         target_compile_options(vr_sau_disable_h1_driver PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+    endif()
+    if(VR_WITH_PRIVATE_WHISPER_DELETE_H1)
+        set(VR_WHISPER_DELETE_LLHTTP_VERSION "" CACHE STRING "Exact reviewed libllhttp version for private Whisper DELETE")
+        if(NOT VR_WHISPER_DELETE_LLHTTP_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
+            message(FATAL_ERROR "Select exact reviewed VR_WHISPER_DELETE_LLHTTP_VERSION")
+        endif()
+        pkg_check_modules(WHISPER_DELETE_LLHTTP REQUIRED IMPORTED_TARGET "libllhttp=${VR_WHISPER_DELETE_LLHTTP_VERSION}")
+        # No vr_services dependency: compile the deliberately isolated owner
+        # implementation once. Target-local flags cannot activate normal LWS,
+        # the default hard-off model delete TU, or other model operations.
+        add_library(vr_private_whisper_delete_core STATIC EXCLUDE_FROM_ALL
+            src/services/model_fs_owner.c src/services/model_fs_domain.c
+            src/services/subtitle_model_delete_draft.c src/services/management.c)
+        target_include_directories(vr_private_whisper_delete_core PRIVATE include)
+        target_compile_definitions(vr_private_whisper_delete_core PRIVATE
+            VR_WITH_UNQUALIFIED_MODEL_FS_OWNER=1 VR_WITH_MANAGED_MODEL_DOMAIN=1
+            VR_WITH_UNQUALIFIED_MODEL_DELETE_OPERATOR=1)
+        target_link_libraries(vr_private_whisper_delete_core PRIVATE vr_app vr_db vr_crypto vr_json
+            PkgConfig::ICU_UC CURL::libcurl OpenSSL::Crypto Threads::Threads)
+        target_compile_options(vr_private_whisper_delete_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+        add_library(vr_private_whisper_delete_h1 STATIC EXCLUDE_FROM_ALL src/services/private_whisper_delete_h1.c)
+        target_link_libraries(vr_private_whisper_delete_h1 PRIVATE vr_private_whisper_delete_core vr_app vr_crypto
+            Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
+        target_compile_options(vr_private_whisper_delete_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+        add_executable(vr_private_whisper_delete_owner_driver EXCLUDE_FROM_ALL tests/private_whisper_delete_owner_driver.c)
+        target_link_libraries(vr_private_whisper_delete_owner_driver PRIVATE vr_private_whisper_delete_h1 vr_app)
+        target_compile_options(vr_private_whisper_delete_owner_driver PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+        # Same raw receiver and typed admission, no owner or filesystem effect.
+        add_executable(vr_private_whisper_delete_frame_test EXCLUDE_FROM_ALL
+            tests/private_whisper_delete_frame.c src/services/private_whisper_delete_h1.c)
+        target_compile_definitions(vr_private_whisper_delete_frame_test PRIVATE VR_PRIVATE_WHISPER_DELETE_FRAME_FIXTURE=1)
+        target_link_libraries(vr_private_whisper_delete_frame_test PRIVATE vr_private_whisper_delete_core vr_app vr_crypto
+            Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
+        target_compile_options(vr_private_whisper_delete_frame_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
     endif()
     if(VR_WITH_H1_BROWSER_READ_DRAFT)
         pkg_check_modules(LIBEVENT_H1 REQUIRED IMPORTED_TARGET libevent)

@@ -65,4 +65,27 @@ vr_model_fs_result vr_model_fs_abort_file(vr_model_fs_owner *);
 /* Consumes owner only after confirmed no outstanding stage/backup/file.
  * No blind retry on failed close; retained owner is poisoned. */
 vr_model_fs_result vr_model_fs_release(vr_model_fs_owner **);
+/* Managed private deployment reader. Same independently provisioned root,
+ * lock inode and all-writer/user scope as the exclusive owner, but no
+ * V1 write gate. The caller is a trusted native-process owner, not HTTP.
+ * The exact direct-child model directory is pinned after LOCK_SH. No
+ * acquisition from a request path or from an unqualified deployment. */
+typedef struct vr_model_fs_reader vr_model_fs_reader;
+vr_model_fs_result vr_model_fs_reader_acquire(const vr_model_fs_root_proof *,
+    const char *approved_root,const char *model_name,bool operator_qualified,
+    int64_t deadline_ms,const atomic_bool *,vr_model_fs_reader **);
+/* Lifetime verify is independent of the completed acquisition's timeout
+ * and cancellation. The model path must be exactly approved_root/name. */
+vr_model_fs_result vr_model_fs_reader_verify(vr_model_fs_reader *,const char *model_path);
+/* Initial *fd must be -1. Returns CLOEXEC duplicate of this exact locked
+ * open file description (fd >= 5); trusted child launch must preserve it across exec
+ * using its reserved inherited fd, with no LOCK_UN in either process.
+ * Parent closes its launch duplicate. Not a standalone capability. */
+vr_model_fs_result vr_model_fs_reader_child_lock_dup(vr_model_fs_reader *,
+    const char *model_path,int *fd);
+/* Call only after exact child reap or when no child was spawned. On
+ * uncertainty, keep the owner (and lock) quarantined, never retry close. */
+void vr_model_fs_reader_retain_uncertain(vr_model_fs_reader *);
+vr_model_fs_result vr_model_fs_reader_release(vr_model_fs_reader **);
+
 #endif

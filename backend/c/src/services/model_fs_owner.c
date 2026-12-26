@@ -1,11 +1,14 @@
 #define _GNU_SOURCE
 #include "videoroll/model_fs_owner.h"
+#include "model_fs_journal_private.h"
 #if defined(VR_WITH_UNQUALIFIED_MODEL_FS_OWNER) && VR_WITH_UNQUALIFIED_MODEL_FS_OWNER == 1
 #include "videoroll/crypto.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <linux/fs.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -15,6 +18,8 @@
 #include <time.h>
 #include <unistd.h>
 #define LOCK_LEAF ".vr-model-writer.lock"
+#define JOURNAL_LEAF ".vr-model-journal-active"
+#define JOURNAL_TMP ".vr-model-journal-tmp"
 #define PATH_CAP 4096U
 #define DEPTH_CAP 50U
 #define WALK_CAP 100000U
@@ -28,7 +33,16 @@ struct vr_model_fs_owner {
     char spool_leaf[256];bool spool_sealed;
     char root_leaf[256],name[97],file_leaf[256];
     token prior,stage,backup,installed;
-    bool probed,prior_exists,promoted,poisoned;
+    bool probed,prior_exists,promoted,poisoned,exclusive;
+    /* Journal is durable evidence, not authority to replay an orphan.
+     * One operation under this exact EX root owns both reserved leaves. */
+    bool journal_active;
+    unsigned journal_kind,journal_seq;
+    vr_model_delete_journal_phase delete_phase;
+    int journal_fd,journal_uncertain_fd,journal_errno;
+    struct stat journal_st,journal_original,journal_new,journal_quarantine_st;
+    char journal_id[33],journal_stage[256],journal_backup[256],journal_quarantine[256];
+    unsigned char journal_digest[32],journal_hash[32];
     int64_t deadline;
     const atomic_bool *cancel;
 };
@@ -130,19 +144,198 @@ static bool close_once(int *fd){
     if(*fd<0)return true;
     int n=*fd;*fd=-1;return close(n)==0; /* Linux close never retried */
 }
+/* Exact owned journal record proof, including one close acknowledgement.
+ * The common named() helper predates journal close tracking. */
+static bool journal_named(vr_model_fs_owner *o,const char *name,const struct stat *expected,const unsigned char hash[32]){
+    /* Pin metadata first; never open an unexpected device/FIFO to read
+     * journal contents. The cooperative EX lock excludes other writers. */
+    int pin=guarded(o->root,name,O_PATH|O_NOFOLLOW|O_CLOEXEC,0),fd=-1;
+    if(pin<0)return false;
+    struct stat actual,read_st;
+    bool ok=!fstat(pin,&actual)&&reg_ok(&actual)&&(actual.st_mode&0777U)==0600U&&
+        identity(&actual,expected)&&actual.st_size==expected->st_size&&
+        actual.st_mtim.tv_sec==expected->st_mtim.tv_sec&&actual.st_mtim.tv_nsec==expected->st_mtim.tv_nsec&&
+        actual.st_ctim.tv_sec==expected->st_ctim.tv_sec&&actual.st_ctim.tv_nsec==expected->st_ctim.tv_nsec&&mount_id(pin,o->mount)&&
+        actual.st_size>0&&actual.st_size<=2048;
+    if(ok){
+        fd=guarded(o->root,name,O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC,0);
+        ok=fd>=0&&!fstat(fd,&read_st)&&identity(&read_st,&actual)&&read_st.st_size==actual.st_size&&
+           read_st.st_mtim.tv_sec==actual.st_mtim.tv_sec&&read_st.st_mtim.tv_nsec==actual.st_mtim.tv_nsec&&
+           read_st.st_ctim.tv_sec==actual.st_ctim.tv_sec&&read_st.st_ctim.tv_nsec==actual.st_ctim.tv_nsec&&mount_id(fd,o->mount);
+    }
+    if(ok){
+        unsigned char bytes[2048],digest[32];size_t length=(size_t)actual.st_size,at=0;
+        while(at<length){
+            ssize_t n=pread(fd,bytes+at,length-at,(off_t)at);
+            if(n<0&&errno==EINTR)continue;
+            if(n<=0){ok=false;break;}at+=(size_t)n;
+        }
+        struct stat after;
+        ok=ok&&vr_crypto_sha256(bytes,length,digest)&&!memcmp(digest,hash,32U)&&
+            !fstat(fd,&after)&&identity(&after,&actual)&&after.st_size==actual.st_size&&
+            after.st_mtim.tv_sec==actual.st_mtim.tv_sec&&after.st_mtim.tv_nsec==actual.st_mtim.tv_nsec&&
+            after.st_ctim.tv_sec==actual.st_ctim.tv_sec&&after.st_ctim.tv_nsec==actual.st_ctim.tv_nsec;
+    }
+    int owned=fd;
+    if(!close_once(&fd)){if(o->journal_uncertain_fd<0){o->journal_uncertain_fd=owned;o->journal_errno=errno;}ok=false;}
+    owned=pin;
+    if(!close_once(&pin)){if(o->journal_uncertain_fd<0){o->journal_uncertain_fd=owned;o->journal_errno=errno;}ok=false;}
+    return ok;
+}
+static bool journal_begin(vr_model_fs_owner *o,unsigned kind){
+    if(!o->exclusive||o->journal_kind||o->journal_active||o->journal_fd>=0||
+       !owner_check(o,false)||!absent(o->root,JOURNAL_LEAF)||!absent(o->root,JOURNAL_TMP))return false;
+    char id[256];if(!random_leaf("",id))return false;
+    memcpy(o->journal_id,id,33U);o->journal_kind=kind;return true;
+}
+static bool journal_write(vr_model_fs_owner *o,const char *phase,bool cleanup){
+    if(!o->exclusive||!o->journal_kind||o->journal_seq==UINT32_MAX||o->journal_fd>=0||
+       !owner_check(o,cleanup)||!absent(o->root,JOURNAL_TMP)||
+       (o->journal_active?!journal_named(o,JOURNAL_LEAF,&o->journal_st,o->journal_hash):!absent(o->root,JOURNAL_LEAF)))return false;
+    static const char hex[]="0123456789abcdef";char fingerprint[65];
+    for(size_t i=0;i<32U;++i){fingerprint[2*i]=hex[o->journal_digest[i]>>4];fingerprint[2*i+1]=hex[o->journal_digest[i]&15U];}
+    fingerprint[64]=0;
+    char body[2048];unsigned seq=o->journal_seq+1U;
+    int n=snprintf(body,sizeof(body),"version=1\noperation=%s\nsequence=%u\nkind=%s\nphase=%s\n"
+        "anchor_dev=%" PRIu64 "\nanchor_ino=%" PRIu64 "\nroot_dev=%" PRIu64 "\nroot_ino=%" PRIu64 "\nmount=%" PRIu64 "\n"
+        "lock_dev=%" PRIu64 "\nlock_ino=%" PRIu64 "\nmodel=%s\nstage=%s\nbackup=%s\nquarantine=%s\n"
+        "original_dev=%" PRIu64 "\noriginal_ino=%" PRIu64 "\nnew_dev=%" PRIu64 "\nnew_ino=%" PRIu64 "\n"
+        "quarantine_dev=%" PRIu64 "\nquarantine_ino=%" PRIu64 "\nfingerprint=%s\n",
+        o->journal_id,seq,o->journal_kind==1U?"staged":"delete",phase,
+        (uint64_t)o->parent_st.st_dev,(uint64_t)o->parent_st.st_ino,(uint64_t)o->root_st.st_dev,(uint64_t)o->root_st.st_ino,o->mount,
+        (uint64_t)o->lock_st.st_dev,(uint64_t)o->lock_st.st_ino,o->name,
+        o->journal_stage,o->journal_backup,o->journal_quarantine,
+        (uint64_t)o->journal_original.st_dev,(uint64_t)o->journal_original.st_ino,(uint64_t)o->journal_new.st_dev,(uint64_t)o->journal_new.st_ino,
+        (uint64_t)o->journal_quarantine_st.st_dev,(uint64_t)o->journal_quarantine_st.st_ino,fingerprint);
+    unsigned char hash[32];
+    if(n<=0||(size_t)n>=sizeof(body)||!vr_crypto_sha256((const unsigned char*)body,(size_t)n,hash))return false;
+    o->journal_fd=guarded(o->root,JOURNAL_TMP,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(o->journal_fd<0)return false;
+    size_t at=0;
+    while(at<(size_t)n){
+        ssize_t wrote=write(o->journal_fd,body+at,(size_t)n-at);
+        if(wrote<0&&errno==EINTR)continue;
+        if(wrote<=0)return false;
+        at+=(size_t)wrote;
+    }
+    struct stat temp;
+    if(fsync(o->journal_fd)||fstat(o->journal_fd,&temp)||!reg_ok(&temp)||(temp.st_mode&0777U)!=0600U||
+       temp.st_size!=n||!journal_named(o,JOURNAL_TMP,&temp,hash)||!owner_check(o,cleanup))return false;
+    /* The exclusive cooperative writer domain is required: only replace
+     * our exact previous journal inode. First installation never replaces. */
+    if(o->journal_active){
+        if(!journal_named(o,JOURNAL_LEAF,&o->journal_st,o->journal_hash)||renameat(o->root,JOURNAL_TMP,o->root,JOURNAL_LEAF))return false;
+    }else{
+#ifdef SYS_renameat2
+        if(syscall(SYS_renameat2,o->root,JOURNAL_TMP,o->root,JOURNAL_LEAF,RENAME_NOREPLACE))return false;
+#else
+        return false;
+#endif
+    }
+    struct stat installed;
+    if(fstat(o->journal_fd,&installed)||!identity(&temp,&installed)||installed.st_size!=temp.st_size||
+       !journal_named(o,JOURNAL_LEAF,&installed,hash)||!absent(o->root,JOURNAL_TMP)||fsync(o->root)||
+       !owner_check(o,cleanup))return false;
+    int fd=o->journal_fd;
+    if(!close_once(&o->journal_fd)){o->journal_uncertain_fd=fd;o->journal_errno=errno;return false;}
+    o->journal_st=installed;memcpy(o->journal_hash,hash,sizeof(hash));o->journal_active=true;o->journal_seq=seq;
+    return true;
+}
+static bool journal_destination(vr_model_fs_owner *o,const struct stat *expected){
+    if(!expected)return absent(o->root,o->name);
+    int fd=guarded(o->root,o->name,O_PATH|O_NOFOLLOW|O_CLOEXEC,0);
+    if(fd<0)return false;
+    struct stat st;
+    bool ok=!fstat(fd,&st)&&dir_ok(&st)&&identity(&st,expected)&&mount_id(fd,o->mount);
+    int owned=fd;
+    if(!close_once(&fd)){if(o->journal_uncertain_fd<0){o->journal_uncertain_fd=owned;o->journal_errno=errno;}ok=false;}
+    return ok;
+}
+static bool journal_terminal_namespace(vr_model_fs_owner *o){
+    if(o->journal_kind==1U){
+        if(!o->journal_stage[0]||!absent(o->root,o->journal_stage)||
+           (o->journal_backup[0]&&!absent(o->root,o->journal_backup)))return false;
+        return journal_destination(o,o->promoted?&o->journal_new:o->prior_exists?&o->journal_original:NULL);
+    }
+    if(o->journal_kind==2U){
+        if(!o->journal_quarantine[0]||!absent(o->root,o->journal_quarantine))return false;
+        if(o->delete_phase==VR_MODEL_DEL_REMOVED)return journal_destination(o,NULL);
+        if(o->delete_phase==VR_MODEL_DEL_RESTORED)return journal_destination(o,&o->journal_original);
+    }
+    return false;
+}
+static bool journal_finish(vr_model_fs_owner *o){
+    if(!o->journal_kind)return true;
+    if(!o->journal_active||o->journal_fd>=0||!owner_check(o,true)||!journal_terminal_namespace(o))return false;
+    if(!journal_write(o,"finished",true)||!journal_named(o,JOURNAL_LEAF,&o->journal_st,o->journal_hash)||
+       !owner_check(o,true)||!journal_terminal_namespace(o)||unlinkat(o->root,JOURNAL_LEAF,0)||fsync(o->root)||
+       !absent(o->root,JOURNAL_LEAF)||!absent(o->root,JOURNAL_TMP)||!owner_check(o,true))return false;
+    o->journal_active=false;o->journal_kind=0;
+    return true;
+}
+/* Only delete's already held exclusive owner may publish its phases.
+ * The actual pinned original/quarantine are verified against phase names;
+ * never adopt a preexisting journal or operate on an arbitrary path. */
+vr_model_fs_result vr_model_fs_delete_journal(vr_model_fs_owner *o,
+    vr_model_delete_journal_phase phase,const char *q,int original,int quarantine,const unsigned char digest[32]){
+    const bool restore=phase==VR_MODEL_DEL_RESTORE_INTENT||phase==VR_MODEL_DEL_RESTORED;
+    vr_model_fs_result g=pre(o,restore);if(g!=VR_MODEL_FS_OK)return g;
+    if(!o->exclusive||!q||strlen(q)!=40U||strncmp(q,".vr-del-",8U)||
+       strspn(q+8,"0123456789abcdef")!=32U||original<0||!digest)return VR_MODEL_FS_HELD;
+    struct stat src,qs;
+    if(fstat(original,&src)||!S_ISDIR(src.st_mode)||!mount_id(original,o->mount))return unknown(o);
+    const char *label=NULL;
+    if(phase==VR_MODEL_DEL_INTENT){
+        if(!dir_ok(&src)||!named(o->root,o->name,original,&src,o->mount)||!absent(o->root,q)||
+           !journal_begin(o,2U))return unknown(o);
+        memcpy(o->journal_quarantine,q,41U);o->journal_original=src;memcpy(o->journal_digest,digest,32U);
+        label="delete-quarantine-intent";
+    }else{
+        if(o->journal_kind!=2U||!o->journal_active||strcmp(o->journal_quarantine,q)||
+           !identity(&src,&o->journal_original)||memcmp(o->journal_digest,digest,32U)||quarantine<0||
+           fstat(quarantine,&qs)||!S_ISDIR(qs.st_mode)||!mount_id(quarantine,o->mount))return unknown(o);
+        if(phase==VR_MODEL_DEL_QUARANTINE){
+            if(o->delete_phase!=VR_MODEL_DEL_INTENT||!dir_ok(&qs)||
+               !named(o->root,q,quarantine,&qs,o->mount)||!named(o->root,o->name,original,&src,o->mount))return unknown(o);
+            o->journal_quarantine_st=qs;label="delete-quarantine";
+        }else{
+            if(!identity(&qs,&o->journal_quarantine_st))return unknown(o);
+            if(phase==VR_MODEL_DEL_MOVE_INTENT){
+                if(o->delete_phase!=VR_MODEL_DEL_QUARANTINE||!named(o->root,o->name,original,&src,o->mount)||
+                   !named(o->root,q,quarantine,&qs,o->mount)||!absent(quarantine,"model"))return unknown(o);
+                label="delete-move-intent";
+            }else if(phase==VR_MODEL_DEL_MOVED||phase==VR_MODEL_DEL_ERASE_INTENT||phase==VR_MODEL_DEL_RESTORE_INTENT){
+                if(!named(o->root,q,quarantine,&qs,o->mount)||!named(quarantine,"model",original,&src,o->mount)||
+                   !absent(o->root,o->name))return unknown(o);
+                if(phase==VR_MODEL_DEL_MOVED&&o->delete_phase==VR_MODEL_DEL_MOVE_INTENT)label="delete-moved";
+                if(phase==VR_MODEL_DEL_ERASE_INTENT&&o->delete_phase==VR_MODEL_DEL_MOVED)label="delete-erase-intent";
+                if(phase==VR_MODEL_DEL_RESTORE_INTENT&&o->delete_phase==VR_MODEL_DEL_MOVED)label="delete-restore-intent";
+            }else if(phase==VR_MODEL_DEL_REMOVED&&o->delete_phase==VR_MODEL_DEL_ERASE_INTENT){
+                if(!absent(o->root,q)||!absent(o->root,o->name))return unknown(o);
+                label="delete-removed";
+            }else if(phase==VR_MODEL_DEL_RESTORED&&o->delete_phase==VR_MODEL_DEL_RESTORE_INTENT){
+                if(!absent(o->root,q)||!named(o->root,o->name,original,&src,o->mount))return unknown(o);
+                label="delete-restored";
+            }
+        }
+    }
+    if(!label||!journal_write(o,label,restore))return unknown(o);
+    o->delete_phase=phase;return VR_MODEL_FS_OK;
+}
 static void free_unlocked(vr_model_fs_owner *o){
     if(!o)return;
     (void)close_once(&o->lock);(void)close_once(&o->root);(void)close_once(&o->parent);free(o);
 }
-vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *p,const char *name,bool owner,
-    int64_t deadline,const atomic_bool *cancel,vr_model_fs_owner **out){
-    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
+static vr_model_fs_result acquire_lock(const vr_model_fs_root_proof *p,const char *name,bool owner,
+    bool shared,int64_t deadline,const atomic_bool *cancel,vr_model_fs_owner **out){
+    const char *gate=shared?NULL:getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
     int64_t n=now_ms();
     if(!out||*out||!p||!owner||!p->exclusive_all_writers_and_active_model_users||
-       !gate||(strcmp(gate,"1")&&strcmp(gate,"true"))||!model_name(name)||!leaf(p->root_leaf,255U)||
+       (!shared&&(!gate||(strcmp(gate,"1")&&strcmp(gate,"true"))))||!model_name(name)||!leaf(p->root_leaf,255U)||
        n<0||n>=deadline||(cancel&&atomic_load(cancel)))return VR_MODEL_FS_HELD;
     vr_model_fs_owner *o=calloc(1,sizeof(*o));if(!o)return VR_MODEL_FS_NO_EFFECT;
     o->parent=o->root=o->lock=o->file=o->file_parent=o->spool_write=o->spool_read=-1;
+    o->journal_fd=o->journal_uncertain_fd=-1;o->exclusive=!shared;
     init_token(&o->prior);init_token(&o->stage);init_token(&o->backup);init_token(&o->installed);
     o->mount=p->root_mount;o->deadline=deadline;o->cancel=cancel;
     memcpy(o->root_leaf,p->root_leaf,strlen(p->root_leaf)+1U);memcpy(o->name,name,strlen(name)+1U);
@@ -163,16 +356,25 @@ vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *p,const cha
         if(lock_pin>=0)close(lock_pin);
         free_unlocked(o);return VR_MODEL_FS_HELD;
     }
-    o->lock=guarded(o->root,LOCK_LEAF,O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0);
+    o->lock=guarded(o->root,LOCK_LEAF,(shared?O_RDONLY:O_RDWR)|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0);
     bool lock_match=o->lock>=0&&named(o->root,LOCK_LEAF,o->lock,&o->lock_st,o->mount);
     close(lock_pin);
     if(!lock_match){free_unlocked(o);return VR_MODEL_FS_HELD;}
-    if(flock(o->lock,LOCK_EX|LOCK_NB)){
+    if(flock(o->lock,(shared?LOCK_SH:LOCK_EX)|LOCK_NB)){
         int e=errno;free_unlocked(o);
         return e==EWOULDBLOCK||e==EAGAIN?VR_MODEL_FS_BUSY:VR_MODEL_FS_HELD;
     }
     *out=o;
-    return owner_check(o,false)?VR_MODEL_FS_OK:unknown(o);
+    /* The exact SH/EX lock is now owned. No new lifecycle (including
+     * a read-only model child) may enter while crash journal evidence
+     * remains or cannot be proven absent. Only this owner's subsequent
+     * journal phases may touch its own record; never adopt or sweep. */
+    if(!owner_check(o,false)||!absent(o->root,JOURNAL_LEAF)||!absent(o->root,JOURNAL_TMP))return unknown(o);
+    return VR_MODEL_FS_OK;
+}
+vr_model_fs_result vr_model_fs_acquire(const vr_model_fs_root_proof *p,const char *name,bool owner,
+    int64_t deadline,const atomic_bool *cancel,vr_model_fs_owner **out){
+    return acquire_lock(p,name,owner,false,deadline,cancel,out);
 }
 vr_model_fs_result vr_model_fs_verify(vr_model_fs_owner *o){return pre(o,false);}
 void vr_model_fs_retain_uncertain(vr_model_fs_owner *o){if(o){o->poisoned=true;o->cancel=NULL;}}
@@ -317,10 +519,16 @@ vr_model_fs_result vr_model_fs_stage(vr_model_fs_owner *o){
     vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
     if(!o->probed||o->stage.fd>=0||o->promoted)return VR_MODEL_FS_HELD;
     char name[256];if(!random_leaf(".vr-model-stage-",name))return VR_MODEL_FS_NO_EFFECT;
-    if(mkdirat(o->root,name,0700))return errno==EEXIST?VR_MODEL_FS_NO_EFFECT:unknown(o);
+    if(!journal_begin(o,1U)||
+       (o->prior_exists?!token_ok(o,&o->prior):!absent(o->root,o->name)))return unknown(o);
+    if(o->prior_exists)o->journal_original=o->prior.st;
+    memcpy(o->journal_stage,name,strlen(name)+1U);
+    if(!absent(o->root,name)||!journal_write(o,"stage-intent",false))return unknown(o);
+    if(mkdirat(o->root,name,0700))return unknown(o);
     memcpy(o->stage.leaf,name,strlen(name)+1U); /* retain even if open fails */
     if(!init_named_token(o,&o->stage,name)||fsync(o->root))return unknown(o);
-    return VR_MODEL_FS_OK;
+    o->journal_new=o->stage.st;
+    return journal_write(o,"staged",false)?VR_MODEL_FS_OK:unknown(o);
 }
 static bool normalize(const char *path,size_t n,char out[PATH_CAP+1U]){
     if(!path||!n||n>PATH_CAP||memchr(path,0,n)||path[0]=='/'||path[n-1U]=='/')return false;
@@ -436,19 +644,26 @@ vr_model_fs_result vr_model_fs_backup(vr_model_fs_owner *o){
     if(!o->prior_exists||o->file>=0||o->backup.fd>=0||o->promoted||o->stage.fd<0)return VR_MODEL_FS_HELD;
     if(!run_walk(o,&o->stage,false,false,NULL))return unknown(o);
     char name[256];if(!random_leaf(".vr-model-old-",name))return VR_MODEL_FS_NO_EFFECT;
-    return move(o,&o->prior,&o->backup,name)?VR_MODEL_FS_OK:unknown(o);
+    memcpy(o->journal_backup,name,strlen(name)+1U);
+    if(o->journal_kind!=1U||!o->journal_active||!absent(o->root,name)||
+       !journal_write(o,"backup-intent",false)||!move(o,&o->prior,&o->backup,name))return unknown(o);
+    return journal_write(o,"backed-up",false)?VR_MODEL_FS_OK:unknown(o);
 }
 vr_model_fs_result vr_model_fs_promote(vr_model_fs_owner *o){
     vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
     if(o->promoted||o->file>=0||o->stage.fd<0||(o->prior_exists&&o->backup.fd<0))return VR_MODEL_FS_HELD;
     if(!run_walk(o,&o->stage,false,false,NULL)||fsync(o->stage.fd))return unknown(o);
-    if(!move(o,&o->stage,&o->installed,o->name))return unknown(o);
-    o->promoted=true;return VR_MODEL_FS_OK;
+    if(o->journal_kind!=1U||!o->journal_active||!journal_write(o,"promote-intent",false)||
+       !move(o,&o->stage,&o->installed,o->name))return unknown(o);
+    o->promoted=true;
+    return journal_write(o,"promoted",false)?VR_MODEL_FS_OK:unknown(o);
 }
 vr_model_fs_result vr_model_fs_restore(vr_model_fs_owner *o){
     vr_model_fs_result g=pre(o,true);if(g!=VR_MODEL_FS_OK)return g;
     if(o->promoted||o->installed.fd>=0||o->backup.fd<0)return VR_MODEL_FS_HELD;
-    return move(o,&o->backup,&o->prior,o->name)?VR_MODEL_FS_OK:unknown(o);
+    if(o->journal_kind!=1U||!o->journal_active||!journal_write(o,"restore-intent",true)||
+       !move(o,&o->backup,&o->prior,o->name))return unknown(o);
+    return journal_write(o,"restored",true)?VR_MODEL_FS_OK:unknown(o);
 }
 /* All recursive operations on exact owned stage/backup/installed token.
  * Preflight full walk before any deletion; bounded second walk and exact
@@ -507,9 +722,13 @@ vr_model_fs_result vr_model_fs_inspect(vr_model_fs_owner *o,uint64_t *size){
 static vr_model_fs_result remove_token(vr_model_fs_owner *o,token *t){
     vr_model_fs_result g=pre(o,true);if(g!=VR_MODEL_FS_OK)return g;
     if(o->file>=0||t->fd<0)return VR_MODEL_FS_HELD;
-    if(!run_walk(o,t,false,true,NULL)||!run_walk(o,t,true,true,NULL)||!token_ok(o,t)||
+    const bool stage=t==&o->stage;
+    if(o->journal_kind!=1U||!o->journal_active||!run_walk(o,t,false,true,NULL)||
+       !journal_write(o,stage?"stage-remove-intent":"backup-remove-intent",true)||
+       !run_walk(o,t,true,true,NULL)||!token_ok(o,t)||
        unlinkat(o->root,t->leaf,AT_REMOVEDIR)||fsync(o->root)||!close_once(&t->fd))return unknown(o);
-    init_token(t);return VR_MODEL_FS_OK;
+    init_token(t);
+    return journal_write(o,stage?"stage-removed":"backup-removed",true)?VR_MODEL_FS_OK:unknown(o);
 }
 vr_model_fs_result vr_model_fs_remove_stage(vr_model_fs_owner *o){return o?remove_token(o,&o->stage):VR_MODEL_FS_HELD;}
 vr_model_fs_result vr_model_fs_remove_backup(vr_model_fs_owner *o){
@@ -531,11 +750,86 @@ vr_model_fs_result vr_model_fs_release(vr_model_fs_owner **owned){
     if((o->prior.fd>=0&&!token_ok(o,&o->prior))||
        (o->installed.fd>=0&&!token_ok(o,&o->installed)))return unknown(o);
     if(!close_once(&o->prior.fd)||!close_once(&o->installed.fd))return unknown(o);
+    if(!journal_finish(o))return unknown(o);
     if(!close_once(&o->root)||!close_once(&o->parent))return unknown(o);
     /* Last close releases exact flock; on Linux close failure never
      * retry stale descriptor, report poison/uncertainty to owner domain. */
     if(!close_once(&o->lock))return unknown(o);
     free(o);*owned=NULL;return VR_MODEL_FS_OK;
+}
+/* No mutation entrypoint accepts this opaque reader. It uses the same
+ * independent OFD acquisition and pinned identities as the writer. */
+struct vr_model_fs_reader {
+    vr_model_fs_owner *owned;
+    char root[PATH_CAP+1U],path[PATH_CAP+1U];
+    /* Failed close evidence only, never a live descriptor to retry on Linux. */
+    int uncertain_dup_fd,uncertain_dup_errno;
+};
+vr_model_fs_result vr_model_fs_reader_verify(vr_model_fs_reader *r,const char *path){
+    if(!r||!r->owned||!path||strnlen(path,PATH_CAP+1U)>PATH_CAP||strcmp(r->path,path))
+        return VR_MODEL_FS_HELD;
+    vr_model_fs_owner *o=r->owned;
+    vr_model_fs_result g=vr_model_fs_root_path_matches(o,r->root,true);
+    if(g!=VR_MODEL_FS_OK)return g;
+    return token_ok(o,&o->prior)&&owner_check(o,true)?VR_MODEL_FS_OK:unknown(o);
+}
+vr_model_fs_result vr_model_fs_reader_acquire(const vr_model_fs_root_proof *p,
+    const char *root,const char *name,bool qualified,int64_t deadline,
+    const atomic_bool *cancel,vr_model_fs_reader **out){
+    if(!out||*out||!qualified||!root||root[0]!='/'||!model_name(name))
+        return VR_MODEL_FS_HELD;
+    size_t a=strnlen(root,PATH_CAP+1U),b=strlen(name);
+    if(a<2U||a>PATH_CAP||root[a-1U]=='/'||b+1U>PATH_CAP-a)
+        return VR_MODEL_FS_HELD;
+    vr_model_fs_reader *r=calloc(1,sizeof(*r));if(!r)return VR_MODEL_FS_NO_EFFECT;
+    memcpy(r->root,root,a+1U);memcpy(r->path,root,a);
+    r->path[a]='/';memcpy(r->path+a+1U,name,b+1U);
+    vr_model_fs_result g=acquire_lock(p,name,qualified,true,deadline,cancel,&r->owned);
+    if(!r->owned){free(r);return g;}
+    /* Even a failed acquired proof retains the exact lock; never keep a
+     * request-owned cancellation pointer beyond acquisition. */
+    vr_model_fs_owner *o=r->owned;
+    if(g==VR_MODEL_FS_OK){
+        g=vr_model_fs_root_path_matches(o,r->root,false);
+        if(g==VR_MODEL_FS_OK&&init_named_token(o,&o->prior,name)&&
+           run_walk(o,&o->prior,false,false,NULL)&&owner_check(o,false))
+            g=VR_MODEL_FS_OK;
+        else if(g==VR_MODEL_FS_OK)g=unknown(o);
+    }
+    o->cancel=NULL;
+    if(g!=VR_MODEL_FS_OK){vr_model_fs_retain_uncertain(o);*out=r;return VR_MODEL_FS_UNCERTAIN;}
+    *out=r;
+    g=vr_model_fs_reader_verify(r,r->path);
+    if(g!=VR_MODEL_FS_OK){vr_model_fs_retain_uncertain(o);return VR_MODEL_FS_UNCERTAIN;}
+    return VR_MODEL_FS_OK;
+}
+vr_model_fs_result vr_model_fs_reader_child_lock_dup(vr_model_fs_reader *r,
+    const char *path,int *out){
+    if(!out||*out!=-1)return VR_MODEL_FS_HELD;
+    vr_model_fs_result g=vr_model_fs_reader_verify(r,path);
+    if(g!=VR_MODEL_FS_OK)return g;
+    vr_model_fs_owner *o=r->owned;
+    int fd=fcntl(o->lock,F_DUPFD_CLOEXEC,5);if(fd<0)return VR_MODEL_FS_NO_EFFECT;
+    if(!named(o->root,LOCK_LEAF,fd,&o->lock_st,o->mount)||
+       vr_model_fs_reader_verify(r,path)!=VR_MODEL_FS_OK){
+        /* Parent original description still holds the lock; do not
+         * overwrite the caller's descriptor destination on failure. */
+        if(close(fd)!=0){r->uncertain_dup_fd=fd;r->uncertain_dup_errno=errno;}
+        return unknown(o);
+    }
+    *out=fd;return VR_MODEL_FS_OK;
+}
+void vr_model_fs_reader_retain_uncertain(vr_model_fs_reader *r){
+    if(r)vr_model_fs_retain_uncertain(r->owned);
+}
+vr_model_fs_result vr_model_fs_reader_release(vr_model_fs_reader **owned){
+    if(!owned||!*owned)return VR_MODEL_FS_HELD;
+    vr_model_fs_reader *r=*owned;
+    vr_model_fs_result g=vr_model_fs_reader_verify(r,r->path);
+    if(g!=VR_MODEL_FS_OK)return g;
+    g=vr_model_fs_release(&r->owned);
+    if(g==VR_MODEL_FS_OK){free(r);*owned=NULL;}
+    return g;
 }
 #else
 /* Normal build never calls a syscall or uses an operator credential. */
@@ -556,6 +850,8 @@ vr_model_fs_result vr_model_fs_destination_probe(vr_model_fs_owner *o,bool *p){(
 vr_model_fs_result vr_model_fs_root_dup(vr_model_fs_owner *o,int *fd){(void)o;(void)fd;return VR_MODEL_FS_HELD;}
 vr_model_fs_result vr_model_fs_verify_root_fd(vr_model_fs_owner *o,int fd){(void)o;(void)fd;return VR_MODEL_FS_HELD;}
 vr_model_fs_result vr_model_fs_root_path_matches(vr_model_fs_owner *o,const char *p,bool c){(void)o;(void)p;(void)c;return VR_MODEL_FS_HELD;}
+vr_model_fs_result vr_model_fs_delete_journal(vr_model_fs_owner *o,vr_model_delete_journal_phase p,
+    const char *q,int f,int d,const unsigned char h[32]){(void)o;(void)p;(void)q;(void)f;(void)d;(void)h;return VR_MODEL_FS_HELD;}
 STUB1(vr_model_fs_stage)
 STUB1(vr_model_fs_sync_close)
 STUB1(vr_model_fs_backup)
@@ -570,4 +866,16 @@ vr_model_fs_result vr_model_fs_file(vr_model_fs_owner *o,const char *p,size_t n,
 vr_model_fs_result vr_model_fs_write(vr_model_fs_owner *o,const unsigned char *b,size_t n){(void)o;(void)b;(void)n;return VR_MODEL_FS_HELD;}
 vr_model_fs_result vr_model_fs_inspect(vr_model_fs_owner *o,uint64_t *s){(void)o;if(s)*s=0;return VR_MODEL_FS_HELD;}
 vr_model_fs_result vr_model_fs_release(vr_model_fs_owner **o){(void)o;return VR_MODEL_FS_HELD;}
+vr_model_fs_result vr_model_fs_reader_acquire(const vr_model_fs_root_proof *p,const char *r,const char *n,
+    bool q,int64_t d,const atomic_bool *c,vr_model_fs_reader **o){
+    (void)p;(void)r;(void)n;(void)q;(void)d;(void)c;(void)o;return VR_MODEL_FS_HELD;
+}
+vr_model_fs_result vr_model_fs_reader_verify(vr_model_fs_reader *r,const char *p){
+    (void)r;(void)p;return VR_MODEL_FS_HELD;
+}
+vr_model_fs_result vr_model_fs_reader_child_lock_dup(vr_model_fs_reader *r,const char *p,int *fd){
+    (void)r;(void)p;(void)fd;return VR_MODEL_FS_HELD;
+}
+void vr_model_fs_reader_retain_uncertain(vr_model_fs_reader *r){(void)r;}
+vr_model_fs_result vr_model_fs_reader_release(vr_model_fs_reader **r){(void)r;return VR_MODEL_FS_HELD;}
 #endif
