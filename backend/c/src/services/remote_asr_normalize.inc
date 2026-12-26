@@ -2,6 +2,7 @@
  * no independent parser entry accepting arbitrary provider Values. */
 #include "videoroll/subtitle_asr_semantic.h"
 #include "videoroll/subtitle_asr_timing.h"
+#include "videoroll/subtitle_asr_overlap.h"
 #include <unicode/utf8.h>
 #include <string.h>
 #include <math.h>
@@ -34,6 +35,7 @@ typedef enum {WINDOW_NONE,WINDOW_HELD,WINDOW_READY,WINDOW_UNAVAILABLE} norm_wind
 typedef enum {TIMING_NONE,TIMING_HELD,TIMING_READY,TIMING_LOCAL_REQUIRED} norm_timing_state;
 typedef enum {CHECKPOINT_NONE,CHECKPOINT_HELD,CHECKPOINT_COMMITTED,CHECKPOINT_UNCERTAIN,CHECKPOINT_RESTORED} norm_checkpoint_state;
 typedef enum {CACHE_NONE,CACHE_ABSENT,CACHE_EXISTING_MISS,CACHE_HELD,CACHE_UNCERTAIN,CACHE_RESTORED} norm_cache_state;
+typedef enum {GLOBAL_NONE,GLOBAL_HELD,GLOBAL_ACCEPTED,GLOBAL_FINAL} norm_global_state;
 struct vr_remote_asr_normalized {
     norm_state state;
     norm_segment segments[NORM_SEGMENTS];size_t segment_count;
@@ -54,6 +56,8 @@ struct vr_remote_asr_normalized {
     norm_cache_state cache_state;
     yyjson_doc *cache_doc; /* owns restored word strings */
     int cache_failed_close_fd,cache_pin_failed_close_fd,cache_proc_failed_close_fd,cache_pin_retained_fd;
+    norm_global_state global_state;
+    bool global_consumed;
 };
 static void norm_free(vr_remote_asr_normalized *n){
     if(!n)return;
@@ -543,6 +547,7 @@ static norm_timing_state norm_timing_project(vr_remote_asr_normalized *n,
 }
 #include "remote_asr_checkpoint.inc"
 #include "remote_asr_cache_restore.inc"
+#include "remote_asr_global.inc"
 /* One-use stack receipt. Only the actual B198 confirmed branch can mint.
  * Its scope ends before returning to any caller, so no public raw Value
  * can be replayed or used to fabricate a normalized response. */

@@ -606,7 +606,10 @@ void vr_remote_asr_wire_run(vr_remote_asr_admission *a,vr_remote_asr_wire_owner 
         }else{
             out->cached_window=cache;a->terminal=true;
             if(cache->cache_state==CACHE_UNCERTAIN){out->ownership_uncertain=true;out->disposition=poison(a,e);}
-            else if(cache->cache_state==CACHE_RESTORED)out->disposition=VR_REMOTE_ASR_CACHED_WINDOW;
+            else if(cache->cache_state==CACHE_RESTORED){
+                if(global_authority())cache->global_state=global_consume(a,o,cache,c);
+                out->disposition=VR_REMOTE_ASR_CACHED_WINDOW;
+            }
             else out->disposition=VR_REMOTE_ASR_HELD;
             return;
         }
@@ -645,6 +648,8 @@ void vr_remote_asr_wire_run(vr_remote_asr_admission *a,vr_remote_asr_wire_owner 
                     out->provider_value=r.model.envelope;out->ownership_uncertain=true;
                     out->disposition=poison(a,e);return;
                 }
+                if(out->normalized&&global_authority()&&out->normalized->checkpoint_state==CHECKPOINT_COMMITTED)
+                    out->normalized->global_state=global_consume(a,o,out->normalized,c);
             }
             out->provider_value=r.model.envelope;out->disposition=disposition;return;
         }

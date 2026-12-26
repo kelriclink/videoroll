@@ -225,6 +225,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/remote_asr_admission.c
         src/services/subtitle_asr_semantic.c
         src/services/subtitle_asr_timing.c
+        src/services/subtitle_asr_overlap.c
         src/services/asr_diagnostic_media.c
         src/services/subtitle_model_proxy_test.c
         src/services/subtitle_model_proxy_execution.c

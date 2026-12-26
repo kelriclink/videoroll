@@ -13,7 +13,7 @@
 #define INPUT_MAX (8U*1024U*1024U)
 #define OUTPUT_MAX (32U*1024U*1024U)
 #define MAX_NODES 1000000U
-#define MAX_CUES 10000U
+#define MAX_CUES VR_ASR_OVERLAP_MAX_CUES
 #define MAX_TEXT 65536U
 #define MAX_TOKENS 2048U
 #define WORK_MAX 50000000U
@@ -352,38 +352,81 @@ static yyjson_mut_val *project_cue(yyjson_mut_doc *d,const cue *c){
     if(c->has_confidence&&!yyjson_mut_obj_add_real(d,v,"confidence",c->confidence))return NULL;
     return v;
 }
-static int reconcile(yyjson_val *rows,yyjson_mut_doc *doc,yyjson_mut_val **body,vr_error *error){
-    if(!yyjson_is_arr(rows)||yyjson_arr_size(rows)>MAX_CUES)return fail(error,503,"synthetic overlap cues outside qualified bounds");
-    size_t n=yyjson_arr_size(rows),no=0U;cue *cues=calloc(n?n:1U,sizeof(*cues));cue **out=malloc((n?n:1U)*sizeof(*out));
-    int status=503;work w={WORK_MAX,200};
-    if(!cues||!out){status=500;goto done;}
-    yyjson_val *row;size_t i,count;
-    yyjson_arr_foreach(rows,i,count,row){
-        if(!typed_cue(row,&cues[i])||!qualify_text(cues[i].text))goto done;
-        cues[i].ordinal=i;
-    }
-    /* Rust sort_by stable raw (before whitespace collapse). */
+/* One reconciliation algorithm shared by original synthetic oracle and
+ * actual typed durable-window caller. Output aliases internal cue storage. */
+static int reconcile_core(cue *cues,size_t n,cue **out,size_t *count){
+    size_t no=0;work w={WORK_MAX,200};*count=0;
     qsort(cues,n,sizeof(*cues),cue_cmp);
-    for(i=0;i<n;++i){
+    for(size_t i=0;i<n;++i){
         cue *c=&cues[i];buffer clean={0};
-        if(!collapse(c->text,&clean,&w)){free(clean.s);status=w.status;goto done;}
+        if(!collapse(c->text,&clean,&w)){free(clean.s);return w.status;}
         c->owned=clean.s;c->text=(span){clean.s,clean.n};
         if(!c->text.n||c->end<=c->start)continue;
         if(!no||c->start>=out[no-1U]->end){out[no++]=c;continue;}
         cue *prev=out[no-1U];
         uint64_t overlap=sub(min(prev->end,c->end),c->start),shorter=min(prev->end-prev->start,c->end-c->start);
         bool substantial=overlap>=max(240U,min(500U,shorter/2U))||mul(overlap,5U)>=mul(shorter,4U);
-        if(substantial){if(!merge(prev,c,true,&w)){status=w.status;goto done;}}
+        if(substantial){if(!merge(prev,c,true,&w))return w.status;}
         else if(sub(c->start,prev->start)>=120U){prev->end=c->start;out[no++]=c;}
         else if(sub(c->end,prev->end)>=120U){c->start=prev->end;out[no++]=c;}
-        else if(!merge(prev,c,false,&w)){status=w.status;goto done;}
+        else if(!merge(prev,c,false,&w))return w.status;
     }
     size_t budget=2U;
-    for(i=0;i<no;++i){
+    for(size_t i=0;i<no;++i){
         cue *c=out[i];
-        if(budget>OUTPUT_MAX-160U||c->text.n>(OUTPUT_MAX-budget-160U)/6U)goto done;
-        budget+=160U+c->text.n*6U;if(c->secondary.n>(OUTPUT_MAX-budget)/6U)goto done;budget+=c->secondary.n*6U;
+        if(budget>OUTPUT_MAX-160U||c->text.n>(OUTPUT_MAX-budget-160U)/6U)return 503;
+        budget+=160U+c->text.n*6U;if(c->secondary.n>(OUTPUT_MAX-budget)/6U)return 503;budget+=c->secondary.n*6U;
     }
+    *count=no;return 200;
+}
+static size_t overlap_text_len(const char *s){size_t n=0;while(n<=MAX_TEXT&&s[n])++n;return n;}
+static char *overlap_owned(span v){
+    if(!v.s)return NULL;
+    char *p=malloc(v.n+1U);if(p){if(v.n)memcpy(p,v.s,v.n);p[v.n]=0;}return p;
+}
+void vr_asr_overlap_typed_free(vr_asr_overlap_cue *rows,size_t count){
+    if(rows){for(size_t i=0;i<count;++i){free(rows[i].text);free(rows[i].secondary_text);}free(rows);}
+}
+bool vr_asr_overlap_reconcile_typed(const vr_asr_overlap_cue *rows,size_t n,
+    vr_asr_overlap_cue **result,size_t *count){
+    if(!result||*result||!count||(!rows&&n)||n>MAX_CUES||!icu_version())return false;
+    *count=0;cue *cues=calloc(n?n:1U,sizeof(*cues));cue **out=malloc((n?n:1U)*sizeof(*out));
+    bool ok=false;size_t no=0,owned=0;vr_asr_overlap_cue *finished=NULL;
+    if(!cues||!out)goto done;
+    for(size_t i=0;i<n;++i){
+        const vr_asr_overlap_cue *r=&rows[i];
+        if(!r->text||(r->has_confidence&&!isfinite(r->confidence)))goto done;
+        size_t bytes=overlap_text_len(r->text),secondary=r->secondary_text?overlap_text_len(r->secondary_text):0;
+        if(bytes>MAX_TEXT||secondary>MAX_TEXT)goto done;
+        cues[i]=(cue){.start=r->start_ms,.end=r->end_ms,.text={r->text,bytes},
+            .secondary={r->secondary_text,secondary},.ordinal=i,.has_confidence=r->has_confidence,.confidence=r->confidence};
+        if(!qualify_text(cues[i].text))goto done;
+    }
+    if(reconcile_core(cues,n,out,&no)!=200)goto done;
+    if(no){finished=calloc(no,sizeof(*finished));if(!finished)goto done;}
+    for(size_t i=0;i<no;++i){
+        cue *c=out[i];owned=i+1;
+        finished[i]=(vr_asr_overlap_cue){.start_ms=c->start,.end_ms=c->end,.text=overlap_owned(c->text),
+            .secondary_text=overlap_owned(c->secondary),.has_confidence=c->has_confidence,.confidence=c->confidence};
+        if(!finished[i].text||(c->secondary.s&&!finished[i].secondary_text))goto done;
+    }
+    *result=finished;*count=no;finished=NULL;ok=true;
+done:
+    vr_asr_overlap_typed_free(finished,owned);
+    if(cues){for(size_t j=0;j<n;++j)free(cues[j].owned);}
+    free(cues);free(out);return ok;
+}
+static int reconcile(yyjson_val *rows,yyjson_mut_doc *doc,yyjson_mut_val **body,vr_error *error){
+    if(!yyjson_is_arr(rows)||yyjson_arr_size(rows)>MAX_CUES)return fail(error,503,"synthetic overlap cues outside qualified bounds");
+    size_t n=yyjson_arr_size(rows),no=0U;cue *cues=calloc(n?n:1U,sizeof(*cues));cue **out=malloc((n?n:1U)*sizeof(*out));
+    int status=503;
+    if(!cues||!out){status=500;goto done;}
+    yyjson_val *row;size_t i,count;
+    yyjson_arr_foreach(rows,i,count,row){
+        if(!typed_cue(row,&cues[i])||!qualify_text(cues[i].text))goto done;
+        cues[i].ordinal=i;
+    }
+    status=reconcile_core(cues,n,out,&no);if(status!=200)goto done;
     *body=yyjson_mut_arr(doc);if(!*body){status=500;goto done;}
     for(i=0;i<no;++i){
         yyjson_mut_val *v=project_cue(doc,out[i]);

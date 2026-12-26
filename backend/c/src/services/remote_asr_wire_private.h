@@ -6,6 +6,7 @@
 /* The only future owner must prove original selected immutable config,
  * credential scope/destination, registered media generation+read-only FD,
  * exclusive writer domain and usage pool exact identity. No constructor. */
+typedef struct vr_remote_asr_global vr_remote_asr_global;
 struct vr_remote_asr_wire_owner {
     const unsigned char *marker;
     vr_remote_asr_admission *admission;
@@ -41,6 +42,8 @@ struct vr_remote_asr_wire_owner {
     int checkpoint_proc_fd;uint64_t checkpoint_proc_dev,checkpoint_proc_ino,checkpoint_proc_mount;
     pid_t checkpoint_proc_pid;
     bool checkpoint_proc_owned,checkpoint_fd_table_exclusive;
+    /* Private job-scoped global owner; never a public checkpoint mint. */
+    vr_remote_asr_global *global;
     bool vad_filter,condition_previous;
     vr_db_pool *usage_pool;pthread_mutex_t *usage_lane;
     int fd;uint64_t dev,ino,mount,size,nlink;
