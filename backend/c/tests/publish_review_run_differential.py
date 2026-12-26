@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic blocked/disabled review only; private PG, no model/network."""
+"""Deterministic blocked/disabled/config-missing review only; private PG, no model/network."""
 import argparse,json,pathlib,tempfile,subprocess,time
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
@@ -23,7 +23,8 @@ def call(port,t,payload,auth=True,mime="application/json",raw=False,method="POST
         return r.status,v,r.headers.get("Content-Type")
 def snapshot(t):
     return json.loads(f.sql(f"""SELECT jsonb_build_object('task',(SELECT to_jsonb(t) FROM tasks t WHERE id='{t}'),
-     'pub',(SELECT count(*) FROM publish_jobs WHERE task_id='{t}'),'ops',(SELECT count(*) FROM operation_inbox WHERE task_id='{t}'))"""))
+     'pub',(SELECT count(*) FROM publish_jobs WHERE task_id='{t}'),'ops',(SELECT count(*) FROM operation_inbox WHERE task_id='{t}'),
+     'usage',(SELECT count(*) FROM ai_usage_events WHERE task_id='{t}'))"""))
 def normalized(x):
     if x[0]!=200:return x
     v=dict(x[1])
@@ -63,7 +64,7 @@ def main():
                         assert mid["task"]["publish_review_approved"] is False and z["task"]["publish_review_approved"] is False
                         assert mid["task"]["publish_review_fingerprint"]==z["task"]["publish_review_fingerprint"]
                         assert z["task"]["publish_review_result"]==y[1]
-                        assert b["pub"]==z["pub"] and b["ops"]==z["ops"]
+                        assert b["pub"]==z["pub"] and b["ops"]==z["ops"] and b["usage"]==mid["usage"]==z["usage"]
                     elif b:assert b==z,(name,b,z)
                 return x,y
             rules(words=["Bad","危险","ÉCOLE"])
@@ -94,10 +95,49 @@ def main():
                     rows=list(pool.map(lambda port:call(port,t,body),(c[2],rust[2])))
                 assert all(normalized(v)==normalized(y) for v in rows),rows
                 assert snapshot(t)["task"]["publish_review_fingerprint"]==after["task"]["publish_review_fingerprint"]
-                # No provider lookup or model is allowed; leave existing deny intact.
-                before=snapshot(t)
-                held=call(c[2],t,{"meta":{**meta,"title":"safe title"}})
-                assert held[0]==501 and snapshot(t)==before,held
+                # Every paired local configuration error must fail before
+                # provider transport, persisting the original safe denial
+                # with exact fingerprint and no usage/publish/workflow effect.
+                safe_body={"meta":{**meta,"title":"safe title"}}
+                selected={"translate_model_provider_id":"fixture","translate_model_id":"fixture-model"}
+                fixture_provider={"id":"fixture","base_url":"https://fixture.invalid/v1",
+                                  "models":[{"id":"fixture-model"}]}
+                def config(profile,providers):
+                    f.sql("DELETE FROM app_settings WHERE key IN ('subtitle.auto_profile','subtitle.model_providers')")
+                    if profile is not None:
+                        f.sql("INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.auto_profile',"+js(profile)+",1)")
+                    if providers is not None:
+                        f.sql("INSERT INTO app_settings(key,value_json,version) VALUES('subtitle.model_providers',"+js({"providers":providers})+",1)")
+                def denial(name,profile,providers):
+                    config(profile,providers)
+                    prior_usage=f.sql("SELECT count(*) FROM ai_usage_events")
+                    x,y=pair(name,t,safe_body)
+                    assert x[0]==y[0]==200 and y[1]["review_mode"]=="config_missing" and y[1]["ok"] is False
+                    assert y[1]["risk_tags"]==["review_unavailable"] and snapshot(t)["task"]["publish_review_result"]==y[1]
+                    assert f.sql("SELECT count(*) FROM ai_usage_events")==prior_usage
+                denial("missing model selection",None,None)
+                denial("legacy global selection",{"translate_model_provider_id":"legacy","translate_model_id":"fixture-model"},None)
+                denial("Index-Translate adapter",{"translate_model_provider_id":"index_translate","translate_model_id":"Index-Translate-35B-A3B"},None)
+                denial("missing provider",selected,[{"id":"other"}])
+                denial("missing model",selected,[{**fixture_provider,"models":[{"id":"other"}]}])
+                denial("first duplicate provider missing model",selected,[{**fixture_provider,"models":[]},fixture_provider])
+                denial("catalog provider cap",selected,[{"id":"other"}]*201)
+                denial("missing provider base",selected,[{"id":"fixture","models":[{"id":"fixture-model"}]}])
+                denial("nonstring provider base",selected,[{**fixture_provider,"base_url":1}])
+                denial("unsupported exact API type",selected,[{**fixture_provider,"api_type":"OpenAI"}])
+                denial("output equals context",selected,[{**fixture_provider,"models":[{"id":"fixture-model","context_window":8192,"max_output_tokens":"8192"}]}])
+                denial("proven insufficient review context",selected,[{**fixture_provider,"models":[{"id":"fixture-model","context_window":4096}]}])
+                denial("first duplicate model insufficient context",selected,[{**fixture_provider,"models":[{"id":"fixture-model","context_window":"2048"},{"id":"fixture-model","context_window":32768}]}])
+                # A locally present usable selection or unqualified token
+                # spelling remains held. Never invoke Rust provider for these.
+                for candidate in (fixture_provider,
+                     {**fixture_provider,"models":[{"id":"fixture-model","context_window":"0008192","max_output_tokens":"8192"}]}):
+                    config(selected,[candidate])
+                    before=snapshot(t);prior_usage=f.sql("SELECT count(*) FROM ai_usage_events")
+                    held=call(c[2],t,safe_body)
+                    assert held[0]==501 and snapshot(t)==before,held
+                    assert f.sql("SELECT count(*) FROM ai_usage_events")==prior_usage
+                config(None,None)
                 # Fixed saved metadata is eagerly read, even explicit meta supplied.
                 t=task();key=root/"meta"/t/"publish_meta.json";key.parent.mkdir(parents=True);key.write_text("{")
                 pair("corrupt saved eager",t,{"meta":meta})
@@ -155,8 +195,8 @@ def main():
                         time.sleep(.15);start=time.monotonic()
                         with urlopen(f"http://127.0.0.1:{c[2]}/health",timeout=1.5) as r:assert r.status==200
                         assert time.monotonic()-start<1.5
-                        held=fut.result();assert held[0]==501,held
-                    assert snapshot(t)["task"]["publish_review_fingerprint"] is None
+                        held=fut.result();assert held[0]==200 and held[1]["review_mode"]=="config_missing" and held[1]["ok"] is False,held
+                    assert snapshot(t)["task"]["publish_review_result"]["review_mode"]=="config_missing"
                 finally:
                     assert proc.wait(timeout=10)==0
                 rules(words=["Bad","危险","ÉCOLE"])

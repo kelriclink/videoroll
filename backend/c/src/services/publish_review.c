@@ -515,6 +515,103 @@ static bool run_trim(const vr_json_document *doc,const char *field,const char **
     if(!vr_management_trim_unicode_space(*s,*n,&start,&trim))return false;
     *s+=start;*n=trim;return true;
 }
+/* Rust settings::effective -> providers::selected_model -> resolve.
+ * Prove only a deterministic local selection/catalog rejection. Never export
+ * provider credentials, URL or secret values; never call a model. A valid
+ * selection remains held without the independently qualified transport. */
+#define REVIEW_LOCAL_VALUE_SAFE(v) "current_setting('server_encoding')='UTF8' AND current_setting('client_encoding')='UTF8' AND " v " IS NOT NULL" \
+    " AND octet_length(" v "::text)<=2097152" \
+    " AND NOT jsonb_path_exists(" v ",'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')" \
+    " AND NOT jsonb_path_exists(" v ",'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')" \
+    " AND NOT jsonb_path_exists(" v ",'lax $.**.\"$serde_json::private::RawValue\"')"
+/* Rust parse_positive accepts canonical integer JSON numbers and strings
+ * plus additional lexical spellings. Qualify only 1..2^53-1 canonical
+ * positive decimal syntax; return SQL NULL for all other spellings.
+ * The selected model only; never select a provider key or URL. */
+#define REVIEW_LOCAL_POSITIVE(v,k) "CASE WHEN jsonb_typeof(" v "->'" k "') IN ('number','string')" \
+    " AND (" v "->>'" k "') COLLATE \"C\" ~ '^[1-9][0-9]{0,15}$'" \
+    " AND (length(" v "->>'" k "')<16 OR (" v "->>'" k "') COLLATE \"C\"<='9007199254740991')" \
+    " THEN (" v "->>'" k "')::bigint END"
+static int review_local_provider_failure(vr_db_transaction *tx,bool *missing,vr_error *err){
+    vr_db_result *r=NULL;vr_json_document *d=NULL,*global=NULL;char *provider=NULL,*model=NULL;
+    const char *p="",*m="";size_t pn=0,mn=0,n=0;
+    int status=500;*missing=false;
+    static const char profile_sql[]=
+        "WITH raw AS MATERIALIZED (SELECT CASE WHEN EXISTS(SELECT 1 FROM app_settings WHERE key='subtitle.auto_profile')"
+        " THEN (SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile') ELSE '{}'::jsonb END j),"
+        " v AS MATERIALIZED (SELECT CASE WHEN " REVIEW_LOCAL_VALUE_SAFE("j") " THEN j ELSE NULL END j FROM raw)"
+        " SELECT CASE WHEN j IS NOT NULL AND COALESCE(octet_length(j->>'translate_model_provider_id'),0)<=4096"
+        " AND COALESCE(octet_length(j->>'translate_model_id'),0)<=4096 THEN jsonb_build_object("
+        " 'translate_model_provider_id',CASE WHEN jsonb_typeof(j->'translate_model_provider_id')='string' THEN j->'translate_model_provider_id' END,"
+        " 'translate_model_id',CASE WHEN jsonb_typeof(j->'translate_model_id')='string' THEN j->'translate_model_id' END)::text END FROM v";
+    if(!vr_db_transaction_query(tx,profile_sql,0,NULL,&r,err)||vr_db_result_rows(r)!=1U)goto done;
+    const char *raw=vr_db_result_value(r,0,0,&n);
+    if(!raw||n>16384U){status=run_fail(err,501,"publication review model selection outside qualified bounds");goto done;}
+    if(!vr_json_parse(raw,n,16384U,&d,err)||!run_trim(d,"translate_model_provider_id",&p,&pn)||
+       !run_trim(d,"translate_model_id",&m,&mn)||memchr(p,0,pn)||memchr(m,0,mn))goto done;
+    /* from_model reads the first explicit arguments; providers::resolve
+     * independently calls settings::effective a second time. Under the
+     * ordinary read-committed transaction, do not collapse or assume equal
+     * snapshots when concurrent profile edits change inheritance. */
+    vr_db_result_free(r);r=NULL;
+    if(!vr_db_transaction_query(tx,profile_sql,0,NULL,&r,err)||vr_db_result_rows(r)!=1U)goto done;
+    raw=vr_db_result_value(r,0,0,&n);
+    if(!raw||n>16384U){status=run_fail(err,501,"publication review global model selection outside qualified bounds");goto done;}
+    const char *gp="",*gm="";size_t gpn=0,gmn=0;
+    if(!vr_json_parse(raw,n,16384U,&global,err)||
+       !run_trim(global,"translate_model_provider_id",&gp,&gpn)||
+       !run_trim(global,"translate_model_id",&gm,&gmn)||memchr(gp,0,gpn)||memchr(gm,0,gmn))goto done;
+    bool inherited=!pn||(pn==6U&&!memcmp(p,"legacy",6));
+    if(inherited){p=gp;pn=gpn;}
+    if(inherited||(!mn&&pn==gpn&&!memcmp(p,gp,pn))){m=gm;mn=gmn;}
+    if(!pn||!mn||(pn==6U&&!memcmp(p,"legacy",6))||(pn==15U&&!memcmp(p,"index_translate",15))){
+        *missing=true;status=200;goto done;
+    }
+    provider=strndup(p,pn);model=strndup(m,mn);if(!provider||!model)goto done;
+    vr_db_result_free(r);r=NULL;
+    /* Preserve Rust's first matching provider, not any later duplicate.
+     * Non-array catalogs/models are the original empty/missing selection.
+     * No returned catalog value contains sensitive data. */
+    static const char catalog_sql[]=
+        "WITH raw AS MATERIALIZED (SELECT CASE WHEN EXISTS(SELECT 1 FROM app_settings WHERE key='subtitle.model_providers')"
+        " THEN (SELECT value_json FROM app_settings WHERE key='subtitle.model_providers') ELSE '{}'::jsonb END j),"
+        " safe AS MATERIALIZED (SELECT CASE WHEN " REVIEW_LOCAL_VALUE_SAFE("j") " THEN j ELSE NULL END j FROM raw),"
+        " cat AS MATERIALIZED (SELECT CASE WHEN j IS NULL THEN NULL WHEN jsonb_typeof(j->'providers')='array'"
+        " THEN j->'providers' ELSE '[]'::jsonb END a FROM safe),"
+        " first_provider AS MATERIALIZED (SELECT p.j FROM cat CROSS JOIN LATERAL jsonb_array_elements("
+        " CASE WHEN jsonb_array_length(cat.a)<=200 THEN cat.a ELSE '[]'::jsonb END) WITH ORDINALITY p(j,n)"
+        " WHERE jsonb_typeof(p.j->'id')='string' AND (p.j->>'id') COLLATE \"C\"=$1::text COLLATE \"C\" ORDER BY p.n LIMIT 1),"
+        " models AS MATERIALIZED (SELECT CASE WHEN jsonb_typeof(j->'models')='array' THEN j->'models' ELSE '[]'::jsonb END a FROM first_provider),"
+        " first_model AS MATERIALIZED (SELECT v.j FROM models CROSS JOIN LATERAL jsonb_array_elements("
+        " CASE WHEN jsonb_array_length(models.a)<=10000 THEN models.a ELSE '[]'::jsonb END) WITH ORDINALITY v(j,n)"
+        " WHERE jsonb_typeof(v.j->'id')='string' AND (v.j->>'id') COLLATE \"C\"=$2::text COLLATE \"C\" ORDER BY v.n LIMIT 1),"
+        " token_bounds AS MATERIALIZED (SELECT " REVIEW_LOCAL_POSITIVE("j","context_window") " ctx,"
+        REVIEW_LOCAL_POSITIVE("j","max_output_tokens") " output FROM first_model)"
+        " SELECT CASE WHEN cat.a IS NULL THEN NULL WHEN jsonb_array_length(cat.a)>200 THEN true WHEN NOT EXISTS(SELECT 1 FROM first_provider) THEN true"
+        " WHEN EXISTS(SELECT 1 FROM models WHERE jsonb_array_length(a)>10000) THEN NULL"
+        " WHEN NOT EXISTS(SELECT 1 FROM first_model) THEN true"
+        /* Original resolve rejects missing/nonstring base URL and unsupported
+         * string API type before credential decode. Missing/nonstring API type
+         * inherits openai. Never export the base URL or any key. */
+        " WHEN EXISTS(SELECT 1 FROM first_provider WHERE jsonb_typeof(j->'base_url') IS DISTINCT FROM 'string'"
+        " OR (jsonb_typeof(j->'api_type')='string' AND (j->>'api_type') COLLATE \"C\" NOT IN ('openai','cerebras'))) THEN true"
+        /* Original max_output>=context rejects in resolve. Even if earlier
+         * credential resolution fails, a proven ctx<6144 can never satisfy
+         * from_model's minimum 4096+1024+1024 budget, irrespective of titles,
+         * rules or subtitles. All uncertain token shapes remain held. */
+        " WHEN EXISTS(SELECT 1 FROM token_bounds WHERE ctx IS NOT NULL AND"
+        " (ctx<6144 OR (output IS NOT NULL AND output>=ctx))) THEN true ELSE false END FROM cat";
+    if(!vr_db_transaction_query(tx,catalog_sql,2,(const char *const[]){provider,model},&r,err)||vr_db_result_rows(r)!=1U)goto done;
+    const char *flag=vr_db_result_value(r,0,0,NULL);
+    if(!flag){status=run_fail(err,501,"publication review provider catalog outside qualified bounds");goto done;}
+    if(strcmp(flag,"t")&&strcmp(flag,"f"))goto done;
+    *missing=!strcmp(flag,"t");status=200;
+done:
+    vr_db_result_free(r);vr_json_document_free(d);vr_json_document_free(global);free(provider);free(model);
+    return status;
+}
+#undef REVIEW_LOCAL_POSITIVE
+#undef REVIEW_LOCAL_VALUE_SAFE
 static bool run_chars(const char *s,size_t n,size_t *count){
     int32_t i=0;*count=0;
     while(i<(int32_t)n){UChar32 cp;U8_NEXT((const uint8_t*)s,i,(int32_t)n,cp);if(cp<0)return false;++*count;}
@@ -745,12 +842,20 @@ static int review_impl(vr_db_pool *db,const char *root,const char *task,const ch
             for(size_t i=0;i<matched;i++){if(i){memcpy(reason+pos,", ",2);pos+=2;}memcpy(reason+pos,matches[i],match_n[i]);pos+=match_n[i];}
             reason[pos]=0;
         }else{
-            /* Preserve current public HTTP gate until a vetted actual adapter
-             * is integrated. No client input can supply that adapter. */
-            if(!transport&&trust==REVIEW_TRUST_NONE){status=run_fail(err,501,"AI publication review is not migrated");goto done;}
             missing=!*title&&!*summary&&sub_n==0;
+            bool local_failure=false;
+            if(!missing&&!transport&&trust==REVIEW_TRUST_NONE){
+                status=review_local_provider_failure(tx,&local_failure,err);
+                if(status!=200)goto done;
+                status=500;
+                if(!local_failure){status=run_fail(err,501,"AI publication review is not migrated");goto done;}
+            }
             if(missing){
                 mode="input_missing";risk="input_missing";reason=strdup("缺少可供审核的标题、简介或字幕");
+                if(!reason)goto done;
+            }else if(local_failure){
+                mode="config_missing";risk="review_unavailable";
+                reason=strdup("AI 审核无法完成，请检查模型配置与服务并重试");
                 if(!reason)goto done;
             }else{
                 const char *rules="";size_t rules_n=0;
