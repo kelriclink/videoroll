@@ -258,10 +258,12 @@ operator-qualified separate working Rust SAU login owner. The configured
 `http://127.0.0.1:<port>` origin. Only exact platform enums and the validated
 name reach a single bounded HMAC POST with a pinned local socket; no
 proxy, redirect, retry, query or external network is used. A successful
-upstream reply must contain the original eight-field starting-session
-receipt matching the requested platform/name, UUID and safe browser path.
-It is forwarded as admission, not proof of a completed browser login.
-Malformed/uncertain receipts do not synthesize IDs or retry. Nonlocal
+upstream reply must be exact HTTP 200 and contain the original eight-field
+starting-session receipt matching the requested platform/name, UUID, safe
+browser path and bounded Chrono UTC timestamp (calendar validation via the
+shared RFC3339 parser and AutoSi precision). Any other success-class status
+or malformed receipt is uncertain 502, with no replay. The receipt is
+forwarded as admission, not proof of a completed browser login. Nonlocal
 origins, raw URI normalization without canonical ingress, dynamic typed
 error text, native C browser execution/lease recovery and actual worker
 completion remain unqualified. The opt-in is OFF by default.
@@ -270,4 +272,11 @@ completion remain unqualified. The opt-in is OFF by default.
 and native-disabled differential with the existing owned Rust SAU intake
 router fixture (no browser worker). It compares real pending DB admission,
 full operation-inbox receipt, global busy conflict, MIME/auth/type/name
-rejections and native disabled gate; no production runtime is exercised.
+rejections and native disabled gate. Separate synthetic local malformed
+HTTP acknowledgements must fail closed at 502 with one POST per request
+and unchanged ledger, not fake a durable positive result. The future
+fixture uses exact owned B83/B88 private PG, role argv/PID/net/mnt,
+bounded reads and traced PG/explicit local sidecar connections, retains
+resources if cleanup is uncertain, and requires --parent-netns plus
+--rust-api-sha256, --c-sha256, --rust-sidecar-sha256. No fixture or production
+runtime was run in this source-only correction.

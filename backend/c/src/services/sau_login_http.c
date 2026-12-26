@@ -4,6 +4,7 @@
 #include "videoroll/management.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/crypto.h"
+#include "videoroll/workdir_cleanup_lock.h"
 #include <yyjson.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,21 @@ static bool name_canonical(const char *s,size_t n){
     return true;
 }
 
+/* Chrono DateTime<Utc> serde uses uppercase T/Z, four-digit ordinary
+ * years, and AutoSi 0/3/6/9 fractional digits. Use the shared tested exact
+ * RFC3339 calendar parser. Hold exotic years/leap seconds and malformed
+ * or noncanonical precision; they are not original PG timestamp receipts. */
+static bool login_created_at(const yyjson_val *value){
+    if(!yyjson_is_str(value))return false;
+    const char *s=yyjson_get_str(value);size_t n=yyjson_get_len(value);
+    if(!s||(n!=20U&&n!=24U&&n!=27U&&n!=30U)||memchr(s,0,n)||
+       s[10]!='T'||s[n-1U]!='Z'||(s[17]=='6'&&s[18]=='0'))return false;
+    if(n>20U&&s[19]!='.')return false;
+    int64_t seconds=0;uint32_t nano=0;
+    if(!vr_workdir_cleanup_parse_instant(s,n,&seconds,&nano))return false;
+    /* AutoSi omits trailing zero groups (000/000000/000000000). */
+    return n==20U||(n==24U?nano!=0U:n==27U?nano%1000000U!=0U:nano%1000U!=0U);
+}
 /* One actual Rust login admission receipt, not an arbitrary success or a
  * claim that the browser login completed. The local sidecar owns its DB. */
 static bool login_receipt(const char *raw,const char *platform,const char *name,size_t name_n){
@@ -60,8 +76,7 @@ static bool login_receipt(const char *raw,const char *platform,const char *name,
         yyjson_is_null(yyjson_obj_get(o,"message"))&&yyjson_is_null(yyjson_obj_get(o,"finished_at"))&&
         yyjson_is_str(url)&&yyjson_get_len(url)==strlen(yyjson_get_str(url))&&safe_config_string(yyjson_get_str(url))&&
         !strncmp(yyjson_get_str(url),"/social-login/",14U)&&!strchr(yyjson_get_str(url),'\\')&&
-        yyjson_is_str(created)&&yyjson_get_len(created)==strlen(yyjson_get_str(created))&&
-        yyjson_get_len(created)>=20U&&yyjson_get_len(created)<=40U&&safe_config_string(yyjson_get_str(created));
+        login_created_at(created);
     yyjson_doc_free(d);return ok;
 }
 static unsigned login_plain(char **body,bool *plain,unsigned status,const char *text){

@@ -378,8 +378,12 @@ static unsigned int social_request(const vr_config *config, const char *platform
     if (cancelled != NULL && atomic_load(cancelled)) goto done;
     long status = 0;
     if (curl_easy_perform(client) != CURLE_OK ||
-        curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
-        !vr_json_parse(reply.bytes, reply.length, SAU_BODY_LIMIT, &doc, &error)) goto done;
+        curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK) goto done;
+    /* Native Rust login starts with Json<Value> status 200 only. Another
+     * success-class response might have admitted work but cannot prove the
+     * expected receipt. Never forward it as a known admission or replay. */
+    if(kind==SAU_LOGIN_START&&status>=200L&&status<300L&&status!=200L)goto done;
+    if(!vr_json_parse(reply.bytes, reply.length, SAU_BODY_LIMIT, &doc, &error))goto done;
     result = parsed_response(status, doc, body);
 done:
     vr_json_document_free(doc);
