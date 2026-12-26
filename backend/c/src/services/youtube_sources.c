@@ -6,6 +6,7 @@
 
 #include "videoroll/crypto.h"
 #include "videoroll/agent_verification.h"
+#include "subtitle_request.h"
 #include "videoroll/curl_runtime.h"
 #include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
@@ -5459,18 +5460,22 @@ bool vr_youtube_sources_list_json(vr_db_pool *database, char **json,
     return succeeded;
 }
 
-/* The browser and internal native adapters already route these two methods
- * to the same concrete endpoint. Tighten only their path shape; do not
- * broaden the existing canonical UUID admission or affect scan callers. */
-bool vr_youtube_sources_mutation_path_valid(const char *path) {
+/* The original Path<Uuid> accepts simple and hyphenated hexadecimal
+ * spellings. Restrict this improvement to a single hex segment with no
+ * additional URI syntax; raw alias, braced and URN spelling remain held.
+ * Do not broaden the separate scan/admission parser. */
+static bool source_mutation_id(const char *path,char id[37]) {
     static const char api[]="/api/v1";
     static const char prefix[]="/youtube/sources/";
-    char id[37];vr_error error;
-    if (!path) return false;
+    if(!path)return false;
     const char *local=!strncmp(path,api,sizeof(api)-1U)?path+sizeof(api)-1U:path;
-    return !strncmp(local,prefix,sizeof(prefix)-1U) &&
-           strlen(local+sizeof(prefix)-1U)==36U &&
-           source_uuid_from_path(local,id,&error);
+    if(strncmp(local,prefix,sizeof(prefix)-1U))return false;
+    const char *part=local+sizeof(prefix)-1U;
+    size_t length=strlen(part);
+    return (length==32U||length==36U)&&vr_subtitle_uuid(part,length,id);
+}
+bool vr_youtube_sources_mutation_path_valid(const char *path) {
+    char id[37];return source_mutation_id(path,id);
 }
 
 /* Declaration order of the original Rust SourcePatch is also its serde
@@ -5601,7 +5606,7 @@ bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
     *json = NULL;
     *json_length = 0U;*rejection_status=500U;*plain_error=false;
     vr_error_clear(error);
-    if (!vr_youtube_sources_mutation_path_valid(path) || !source_uuid_from_path(path,id,error)) {
+    if (!source_mutation_id(path,id)) {
         *rejection_status=400U;*plain_error=true;
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Invalid URL: invalid YouTube source ID");return false;
     }
@@ -5700,27 +5705,27 @@ bool vr_youtube_sources_delete_json(vr_db_pool *database, const char *path,
     unsigned long affected_rows = 0UL;
     *json = NULL;
     *json_length = 0U;
-    if (!vr_youtube_sources_mutation_path_valid(path) || !source_uuid_from_path(path,id,error)) {
+    if (!source_mutation_id(path,id)) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Invalid URL: invalid YouTube source ID");return false;
     }
+    /* Provision the fixed receipt before the auto-committed DELETE; avoid
+     * introducing a post-effect allocation failure in the service layer. */
+    char *receipt=strdup("{\"ok\":true}");
+    if(!receipt){vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to allocate YouTube source response");return false;}
     parameters[0] = id;
-    if (!query(database, sql, 1, parameters, &result, error)) return false;
+    if (!query(database, sql, 1, parameters, &result, error)){free(receipt);return false;}
     if (!vr_db_result_affected_rows(result, &affected_rows)) {
-        vr_db_result_free(result);
+        vr_db_result_free(result);free(receipt);
         vr_error_set(error, VR_ERROR_INTERNAL, "database did not return affected row count");
         return false;
     }
     vr_db_result_free(result);
     if (affected_rows == 0UL) {
-        vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
+        free(receipt);vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
         return false;
     }
-    *json = strdup("{\"ok\":true}");
-    if (*json == NULL) {
-        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate YouTube source response");
-        return false;
-    }
-    *json_length = strlen(*json);
+    if(affected_rows!=1UL){free(receipt);vr_error_set(error,VR_ERROR_INTERNAL,"unexpected YouTube source delete row count");return false;}
+    *json=receipt;*json_length=strlen(receipt);
     return true;
 }
 

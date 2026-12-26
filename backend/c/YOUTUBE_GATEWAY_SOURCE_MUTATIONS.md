@@ -133,3 +133,17 @@ compilation, manual scan runtime contention, external source resolution,
 feed downloads, raw ingress and full POST wildcard compatibility remain
 unverified. POST wildcard inventory is now partial source coverage,
 `inventory_only` only, not a complete implementation claim.
+
+### Source-resume DELETE/PATCH identifier and receipt
+
+The original `youtube_sources_v1::{patch,remove}` uses `Path<Uuid>` and the
+browser gateway admits a single nonempty source segment. The C mutations now
+normalize literal 32-character simple hex alongside the original 36-character
+hyphenated form; uppercase is normalized without rewriting any other path.
+The existing scan parser is unchanged. DELETE reserves the fixed success
+receipt before its parameterized auto-commit, matches row-count/not-found
+semantics, and does not manufacture a receipt if the command is unacknowledged.
+The wildcard DELETE inventory is now partial, not contract-verified. Raw
+URI alias, braced/URN spellings, dynamic Path diagnostics and post-effect
+connection loss remain outside the verified subset. Existing and new paired
+fixture cases are source-only and not re-executed here.

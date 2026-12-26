@@ -294,6 +294,18 @@ def run_pair(pg,ports,internal):
         assert request(port,"DELETE",path,auth)==SOURCE_MISSING
         assert snapshot(pg)==after
     cases+=1
+    # Path<Uuid> also accepts literal simple hex without dashes. Exercise
+    # mutation through both spellings without any raw percent/dot alias.
+    for port in ports:
+        victim,external=seed(pg,active=True)
+        path=prefix+"/youtube/sources/"+victim.replace("-", "").upper()
+        changed_exact(pg,port,path,json_auth,b'{"enabled":false}',victim,external,{"enabled":False},True)
+        before=snapshot(pg)
+        assert request(port,"DELETE",path,auth)==(200,JSON,{"ok":True})
+        after=snapshot(pg);only_target(before,after,victim,True)
+        assert request(port,"DELETE",prefix+"/youtube/sources/"+victim,auth)==SOURCE_MISSING
+        assert snapshot(pg)==after
+    cases+=1
     # Transaction/statement failures produce stable 500 and unchanged rows.
     for verb in ("PATCH","DELETE"):
         pg.sql(f"CREATE FUNCTION b88_fail_source() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'fixture rollback'; END $$; CREATE TRIGGER b88_fail_source BEFORE {('UPDATE' if verb=='PATCH' else 'DELETE')} ON youtube_sources FOR EACH ROW EXECUTE FUNCTION b88_fail_source()")
