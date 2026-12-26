@@ -1304,6 +1304,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_compile_options(vr_h1_browser_read_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     endif()
     if(VR_WITH_EGRESS_FETCH_CONTRACT_TEST)
+        add_executable(vr_egress_fetch_private_h1 EXCLUDE_FROM_ALL
+            src/services/egress_fetch_private_h1.c src/services/egress_fetch_validate_only.c
+            src/services/egress_fetch_contract.c src/services/egress_policy.c)
+        target_include_directories(vr_egress_fetch_private_h1 PRIVATE include)
+        target_link_libraries(vr_egress_fetch_private_h1 PRIVATE
+            vr_auth vr_app vr_crypto vr_yyjson PkgConfig::ICU_UC vr_external_deps m)
+        target_compile_options(vr_egress_fetch_private_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
         add_library(vr_egress_fetch_lifecycle_draft STATIC EXCLUDE_FROM_ALL
             src/services/egress_fetch_lifecycle.c src/services/egress_fetch_contract.c
             src/services/egress_fetch_response.c src/services/egress_policy.c
