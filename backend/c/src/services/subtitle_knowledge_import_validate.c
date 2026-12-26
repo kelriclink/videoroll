@@ -242,29 +242,37 @@ int vr_knowledge_import_validate(const char *boundary,const char *body,size_t le
 void vr_knowledge_import_batch_clear(vr_knowledge_import_batch *b){
     if(b){yyjson_doc_free(b->rows);memset(b,0,sizeof(*b));}
 }
-/* Rust parses Value before typed rows. Top-level row fields are handled
- * last-wins by prepare_row; nested duplicate Values are held before any
- * write rather than pass a representation with ambiguous consumer rules. */
-static bool nested_unique(yyjson_val *v,unsigned depth,const atomic_bool *cancel){
-    if(!alive(cancel)||depth>127U)return false;
-    if(yyjson_is_arr(v)){yyjson_val *x;size_t i,n;
-        yyjson_arr_foreach(v,i,n,x)if(!nested_unique(x,depth+1U,cancel))return false;
-    }else if(yyjson_is_obj(v)){
-        if(yyjson_obj_size(v)>128U)return false;
-        yyjson_val *k,*x;size_t i,n;
-        yyjson_obj_foreach(v,i,n,k,x){
-            if(depth){
-                yyjson_val *other,*unused;size_t j,m;
-                yyjson_obj_foreach(v,j,m,other,unused){
-                    (void)unused;if(j>=i)break;
-                    if(yyjson_get_len(k)==yyjson_get_len(other)&&
-                        !memcmp(yyjson_get_str(k),yyjson_get_str(other),yyjson_get_len(k)))return false;
-                }
-            }
-            if(!nested_unique(x,depth+1U,cancel))return false;
+/* Rust materializes serde_json::Value before typed import rows. Each
+ * object is last-wins, recursively (including arbitrary source metadata),
+ * unlike direct typed Upsert duplicate-field rejection. Canonicalize on the
+ * private import path only. Keep the existing 128-member per-object bound,
+ * whole-input shape/depth proof, and cancellation checks; yyjson put uses
+ * decoded key byte lengths so e.g. "name" and "\\u006eame" replace one
+ * another without treating embedded NUL as a terminator. */
+static yyjson_mut_val *value_copy_last(yyjson_mut_doc *doc,yyjson_val *v,unsigned depth,
+    const atomic_bool *cancel,bool *held){
+    if(!alive(cancel)||depth>127U){*held=true;return NULL;}
+    if(yyjson_is_arr(v)){
+        yyjson_mut_val *arr=yyjson_mut_arr(doc);yyjson_val *x;size_t i,n;
+        if(!arr)return NULL;
+        yyjson_arr_foreach(v,i,n,x){
+            yyjson_mut_val *item=value_copy_last(doc,x,depth+1U,cancel,held);
+            if(!item||!yyjson_mut_arr_append(arr,item))return NULL;
         }
+        return arr;
     }
-    return true;
+    if(yyjson_is_obj(v)){
+        if(yyjson_obj_size(v)>128U){*held=true;return NULL;}
+        yyjson_mut_val *obj=yyjson_mut_obj(doc);yyjson_val *k,*x;size_t i,n;
+        if(!obj)return NULL;
+        yyjson_obj_foreach(v,i,n,k,x){
+            yyjson_mut_val *value=value_copy_last(doc,x,depth+1U,cancel,held);
+            yyjson_mut_val *key=yyjson_mut_strncpy(doc,yyjson_get_str(k),yyjson_get_len(k));
+            if(!value||!key||!yyjson_mut_obj_put(obj,key,value))return NULL;
+        }
+        return obj;
+    }
+    return yyjson_val_mut_copy(doc,v);
 }
 int vr_knowledge_import_parse_batch(const char *boundary,const char *body,size_t length,
     const atomic_bool *cancelled,vr_knowledge_import_batch *out,const char **detail){
@@ -298,9 +306,10 @@ int vr_knowledge_import_parse_batch(const char *boundary,const char *body,size_t
         yyjson_arr_foreach(entries,i,count,v){
             if(!yyjson_is_obj(v))continue;
             if(++rows>KNOWLEDGE_IMPORT_ROWS){*detail="invalid input: knowledge import contains more than 2000 items";status=400;goto done;}
-            if(!nested_unique(v,0U,cancelled))goto done;
-            yyjson_mut_val *copy=yyjson_val_mut_copy(filtered,v);
-            if(!copy||!yyjson_mut_arr_append(arr,copy)){status=500;goto done;}
+            bool held=false;
+            yyjson_mut_val *copy=value_copy_last(filtered,v,0U,cancelled,&held);
+            if(!copy){status=held?501:500;goto done;}
+            if(!yyjson_mut_arr_append(arr,copy)){status=500;goto done;}
         }
         size_t bytes=0;raw=yyjson_mut_write(filtered,0U,&bytes);
         if(!raw){status=500;goto done;}
