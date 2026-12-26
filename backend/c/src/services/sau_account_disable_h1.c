@@ -1,7 +1,12 @@
-/* Private standalone SAU DELETE only. Byte-preserving H1 capture adapted from
- * the existing 36a8c851 private role, never LWS-normalized routing. */
+/* Private raw SAU DELETE first hop. Standalone SQL fixture is the default
+ * TU role; the optional orchestrator proxy compiles it out. Shared parser
+ * derives from the preceding reviewed H1 capture, never LWS-normalized routing. */
 #define _GNU_SOURCE
 #include "sau_account_disable_h1.h"
+#ifdef VR_PRIVATE_SAU_DELETE_PROXY
+#include "sau_delete_proxy_private.h"
+#include <pthread.h>
+#endif
 #include "sau_account_disable_sql.h"
 #include "videoroll/auth.h"
 #include "videoroll/crypto.h"
@@ -199,6 +204,43 @@ static bool decimal(const frame *f,span s,size_t *n){
     *n=q;return true;
 }
 /* Exact bodyless request only; static path identity is never decoded. */
+#ifdef VR_PRIVATE_SAU_DELETE_PROXY
+typedef struct {span token;bool cookie;} selected;
+static int qualify(frame *f,selected *out){
+    if(!wire(f))return 400;
+    unsigned host=0,cl=0,conn=0,vt=0,auth=0,cookies=0;
+    span v={0},a={0};
+    for(size_t i=0;i<f->count;++i){
+        occurrence h=f->h[i];
+        if(iequal(f,h.key,"host")){
+            if(++host!=1U||!h.semantic.n)return 400;
+        }else if(iequal(f,h.key,"content-length")){
+            size_t length=0;
+            if(++cl!=1U||!decimal(f,h.semantic,&length)||length)return 400;
+        }else if(iequal(f,h.key,"transfer-encoding")||iequal(f,h.key,"expect")||
+                 iequal(f,h.key,"upgrade")||iequal(f,h.key,"trailer")||
+                 iequal(f,h.key,"forwarded")||iequal(f,h.key,"via")||
+                 iprefix(f,h.key,"x-forwarded-")||iprefix(f,h.key,"proxy-")||
+                 iequal(f,h.key,"x-original-url")||iequal(f,h.key,"x-rewrite-url"))return 400;
+        else if(iequal(f,h.key,"connection")){
+            if(++conn!=1U||(!iequal(f,h.semantic,"close")&&!iequal(f,h.semantic,"keep-alive")))return 400;
+        }else if(iequal(f,h.key,"x-videoroll-v2-internal-token")){
+            if(++vt!=1U)return 400;
+            v=h.semantic;
+        }else if(iequal(f,h.key,"authorization")){
+            if(++auth!=1U)return 400;
+            a=h.semantic;
+        }else if(iequal(f,h.key,"cookie")){
+            if(++cookies!=1U)return 400;
+            out->cookie=true;
+        }
+    }
+    if(host!=1U||llhttp_message_needs_eof(&f->parser)||
+       (cl&&f->parser.content_length!=0U))return 400;
+    out->token=vt?v:a; /* selected presence, not nonempty fallback */
+    return 0;
+}
+#else
 typedef struct {span service_token;} selected;
 static int qualify(frame *f,selected *out){
     if(!wire(f))return 400;
@@ -226,6 +268,7 @@ static int qualify(frame *f,selected *out){
        (cl&&f->parser.content_length!=0U))return 400;
     return 0;
 }
+#endif
 static int bodyless_complete(frame *f){
     /* No data is read here. Observe parser message completion, not simply
      * inferred CL=0. No allocated body is needed for this role. */
@@ -330,6 +373,16 @@ static int take_loopback(int listener,int *accepted_fd,vr_error *error){
     }
     *accepted_fd=fd;return 1;
 }
+static bool canonical_uuid(const char *raw,size_t len,char id[37]){
+    if(len!=36U)return false;
+    for(size_t i=0;i<36U;i++){
+        unsigned char c=(unsigned char)raw[i];
+        if(i==8U||i==13U||i==18U||i==23U){if(c!='-')return false;}
+        else if(!c||!strchr("0123456789abcdef",(int)c))return false;
+    }
+    memcpy(id,raw,36U);id[36]='\0';return true;
+}
+#ifndef VR_PRIVATE_SAU_DELETE_PROXY
 /* The only current owner is a noninstalled synthetic fixture. Qualify the
  * actual pathname and immutable root/directory/socket identities before
  * libpq setup and keep their descriptors until the dedicated session closes.
@@ -548,15 +601,6 @@ done:
     if(r)PQclear(r);
     return status;
 }
-static bool canonical_uuid(const char *raw,size_t len,char id[37]){
-    if(len!=36U)return false;
-    for(size_t i=0;i<36U;i++){
-        unsigned char c=(unsigned char)raw[i];
-        if(i==8U||i==13U||i==18U||i==23U){if(c!='-')return false;}
-        else if(!c||!strchr("0123456789abcdef",(int)c))return false;
-    }
-    memcpy(id,raw,36U);id[36]='\0';return true;
-}
 static int serve(int fd,PGconn *db,const fixture *owner,const char *token,
                  const atomic_bool *stop,bool *attempted){
     frame *f=calloc(1,sizeof(*f));
@@ -647,3 +691,109 @@ done:
     if(result<0&&error)vr_error_set(error,VR_ERROR_UNAVAILABLE,"private SAU account disable held or delivery uncertain");
     return result;
 }
+#else
+/* Independent orchestrator raw owner: no standalone SQL or credential
+ * deletion authority is linked in this target. Only the trusted local SAU
+ * sidecar receives the fixed canonical request. */
+typedef struct {int fd;int64_t deadline;const atomic_bool *stop;atomic_bool done,cancel,exited;} proxy_watch;
+static void *proxy_watch_run(void *opaque){
+    proxy_watch *w=opaque;
+    while(!atomic_load(&w->done)){
+        if(!live(w->stop,w->deadline)||!peer_idle(w->fd)){atomic_store(&w->cancel,true);break;}
+        struct pollfd p={.fd=w->fd,.events=POLLIN|POLLRDHUP};
+        int r=poll(&p,1,25);
+        if(r<0&&errno==EINTR)continue;
+        if(r<0||(r>0&&(p.revents&(POLLIN|POLLRDHUP|POLLERR|POLLHUP|POLLNVAL)))){
+            atomic_store(&w->cancel,true);break;
+        }
+    }
+    atomic_store(&w->exited,true);return NULL;
+}
+static bool proxy_watch_stop(pthread_t t,proxy_watch *w){
+    atomic_store(&w->done,true);
+    if(pthread_join(t,NULL)){
+        struct timespec pause={.tv_nsec=1000000L};
+        while(!atomic_load(&w->exited))(void)nanosleep(&pause,NULL);
+        return false;
+    }
+    return true;
+}
+static bool proxy_auth(const frame *f,span token,const char *expected){
+    size_t n=strlen(expected);
+    if(token.n>=7U&&!memcmp(f->raw+token.off,"Bearer ",7U)){token.off+=7U;token.n-=7U;}
+    return token.n==n&&vr_crypto_constant_time_equal((const unsigned char*)f->raw+token.off,(const unsigned char*)expected,n);
+}
+static int serve_proxy(int fd,const vr_config *cfg,const atomic_bool *stop,bool *attempted){
+    static const char prefix[]="/api/v1/settings/publish/social/accounts/";
+    frame *f=calloc(1,sizeof(*f));int result=-1,status=-1;
+    const char *json=NULL;char id[37]={0};
+    int64_t now=clock_ms();if(!f||now<0)goto done;
+    int64_t deadline=now+40000;
+    init(f);status=read_head(f,fd,stop,now+6000);
+    selected req={0};
+    if(!status)status=qualify(f,&req);
+    if(!status&&req.cookie)status=501; /* no cookie session/database in this owner */
+    if(!status&&!proxy_auth(f,req.token,cfg->internal_token))status=401;
+    if(!status){
+        const char *raw=f->raw+f->target.off;size_t pn=sizeof(prefix)-1U;
+        if(!exact(f,f->method,"DELETE")||f->target.n<=pn||memcmp(raw,prefix,pn)||
+           memchr(raw+pn,'/',f->target.n-pn)||memchr(raw+pn,'?',f->target.n-pn)||
+           memchr(raw+pn,'#',f->target.n-pn)||memchr(raw+pn,'%',f->target.n-pn))status=404;
+        else if(!canonical_uuid(raw+pn,f->target.n-pn,id))status=400;
+    }
+    if(!status)status=bodyless_complete(f);
+    if(!status&&(!live(stop,deadline)||!peer_idle(fd)))status=-1;
+    if(!status){
+        *attempted=true;
+        proxy_watch w={.fd=fd,.deadline=deadline,.stop=stop};
+        atomic_init(&w.done,false);atomic_init(&w.cancel,false);atomic_init(&w.exited,false);
+        pthread_t t;
+        if(pthread_create(&t,NULL,proxy_watch_run,&w))status=503;
+        else{
+            if(!atomic_load(&w.cancel)&&peer_idle(fd)&&live(stop,deadline))
+                status=(int)vr_sau_delete_proxy_call(cfg,id,deadline,&w.cancel,&json);
+            else status=-1;
+            if(!proxy_watch_stop(t,&w)||atomic_load(&w.cancel)||!live(stop,deadline)||!peer_idle(fd))status=-1;
+        }
+    }
+    if(status>0&&live(stop,deadline))result=respond(fd,status,NULL,json,stop,deadline);
+done:
+    if(f){vr_crypto_clear(f,sizeof(*f));free(f);}vr_crypto_clear(id,sizeof(id));
+    if(close(fd))result=-1;
+    return result;
+}
+static char *snapshot(const char *s,size_t min,size_t max){
+    if(!s)return NULL;
+    size_t n=strnlen(s,max+1U);
+    return n>=min&&n<=max?strdup(s):NULL;
+}
+static void destroy_snapshot(char *s){if(s){vr_crypto_clear(s,strlen(s));free(s);}}
+int vr_sau_delete_proxy_h1_run(int listener,const vr_config *cfg,const atomic_bool *stop,vr_error *error){
+    int result=-1;bool attempted=false;
+    struct sockaddr_storage addr={0};
+    char *url=NULL,*secret=NULL,*token=NULL;
+    if(!error||!cfg||!stop||atomic_load(stop)||!listener_address(listener,&addr,error))goto done;
+    url=snapshot(cfg->social_publisher_url,1U,256U);
+    secret=snapshot(cfg->legacy_internal_secret,16U,512U);
+    token=snapshot(cfg->internal_token,32U,4096U);
+    vr_config frozen={.social_publisher_url=url,.legacy_internal_secret=secret,.internal_token=token};
+    uint16_t port=0;
+    if(!url||!secret||!token||!vr_sau_delete_proxy_origin(&frozen,&port)||port==ntohs(bound_port(&addr))||
+       !vr_config_validate_internal_service(&frozen,error))goto done;
+    while(!atomic_load(stop)&&!attempted){
+        if(!ready(listener,POLLIN,stop,INT64_MAX)){
+            if(atomic_load(stop))break;
+            goto done;
+        }
+        int fd,got=take_loopback(listener,&fd,error);
+        if(got<0)goto done;
+        if(got==1&&serve_proxy(fd,&frozen,stop,&attempted)<0)goto done;
+    }
+    result=0;
+done:
+    if(listener>=0&&close(listener))result=-1;
+    destroy_snapshot(url);destroy_snapshot(secret);destroy_snapshot(token);
+    if(result<0&&error)vr_error_set(error,VR_ERROR_UNAVAILABLE,"owned SAU proxy held or delivery uncertain");
+    return result;
+}
+#endif
