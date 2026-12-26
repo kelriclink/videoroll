@@ -717,6 +717,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_desktop_grants_service_driver PRIVATE vr_services)
     target_compile_options(vr_desktop_grants_service_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Debug-only explicit target; validation of fixture HTTP headers only.
+    option(VR_WITH_V2_PLAYOUT_IMPORT_SOURCE "Compile isolated native V2 playout staging source (no route)" OFF)
+    if(VR_WITH_V2_PLAYOUT_IMPORT_SOURCE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+        target_compile_definitions(vr_services PRIVATE VR_WITH_V2_PLAYOUT_IMPORT_SOURCE=1)
+    endif()
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         # Dormant synthetic native subtitle track selection and CID projection.
         add_library(vr_bili_subtitle_plan_core STATIC EXCLUDE_FROM_ALL src/services/bili_subtitle_plan_core.c)

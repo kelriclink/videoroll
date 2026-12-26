@@ -1064,3 +1064,7 @@ done:
         status = error_status(error);
     return status;
 }
+
+#if defined(VR_WITH_V2_PLAYOUT_IMPORT_SOURCE) && VR_WITH_V2_PLAYOUT_IMPORT_SOURCE == 1
+#include "playout_v2_import_draft.inc"
+#endif
