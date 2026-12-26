@@ -301,7 +301,7 @@ done:vr_subtitle_diagnostic_result_clear(&r);vr_translate_test_plan_clear(&p);re
 #endif
 }
 #if defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
-static vr_embed_exec_outcome embedding_remote(const embedding_settings *s,const char *text,size_t length,
+static vr_embed_exec_outcome embedding_remote(const embedding_settings *s,const char *text,size_t length,int64_t deadline,
         const atomic_bool *cancel,vr_embedding_vector *vector,vr_error *e){
     memset(vector,0,sizeof(*vector));
     if(!alive(cancel)||!text||!length||length>1024U*1024U){
@@ -329,8 +329,17 @@ static vr_embed_exec_outcome embedding_remote(const embedding_settings *s,const 
     vr_embed_exec_outcome outcome=VR_EMBED_EXEC_HELD;
     for(unsigned attempt=0;attempt<3U&&alive(cancel);++attempt){
         vr_subtitle_diagnostic_result r={0};
+        uint64_t timeout=(uint64_t)ceil(s->timeout*1000.);
+        if(deadline){
+            int64_t now=now_ms();
+            if(now<0||deadline-now<1000){
+                outcome=VR_EMBED_EXEC_DEADLINE;
+                break;
+            }
+            if((uint64_t)(deadline-now)<timeout)timeout=(uint64_t)(deadline-now);
+        }
         bool finished=vr_subtitle_diagnostic_https_post(s->endpoint,s->key,s->key_n,payload,payload_n,NULL,
-            (uint64_t)ceil(s->timeout*1000.),2U*1024U*1024U,false,cancel,&r,e);
+            timeout,2U*1024U*1024U,false,cancel,&r,e);
         bool retry=false;
         if(!finished){vr_subtitle_diagnostic_result_clear(&r);outcome=VR_EMBED_EXEC_HELD;break;}
         outcome=VR_EMBED_EXEC_FAILED;
@@ -410,24 +419,15 @@ size_t vr_embedding_execution_dimensions(const vr_embedding_execution_snapshot *
     (void)p;return 0U;
 #endif
 }
-uint64_t vr_embedding_execution_budget_ms(const vr_embedding_execution_snapshot *p){
-#if defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
-    if(!p||!isfinite(p->settings.timeout)||p->settings.timeout<1.||p->settings.timeout>600.)return UINT64_MAX;
-    uint64_t ms=(uint64_t)ceil(p->settings.timeout*1000.);
-    return (!strcmp(p->settings.provider,"local")?ms:ms*3U)+5000U;
-#else
-    (void)p;return UINT64_MAX;
-#endif
-}
 vr_embed_exec_outcome vr_embedding_execution_run(const vr_embedding_execution_snapshot *p,
-    const char *text,size_t n,const atomic_bool *cancel,vr_embedding_vector *out,vr_error *e){
+    const char *text,size_t n,int64_t deadline,const atomic_bool *cancel,vr_embedding_vector *out,vr_error *e){
     if(out)memset(out,0,sizeof(*out));
 #if !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
-    (void)p;(void)text;(void)n;(void)cancel;fail(e,VR_ERROR_UNAVAILABLE,"subtitle provider execution is not qualified");
+    (void)p;(void)text;(void)n;(void)deadline;(void)cancel;fail(e,VR_ERROR_UNAVAILABLE,"subtitle provider execution is not qualified");
     return VR_EMBED_EXEC_HELD;
 #else
     if(!p||!out||!e)return VR_EMBED_EXEC_HELD;
-    return embedding_remote(&p->settings,text,n,cancel,out,e);
+    return embedding_remote(&p->settings,text,n,deadline,cancel,out,e);
 #endif
 }
 bool vr_embedding_test_execute_snapshot(const vr_embedding_test_input *in,yyjson_val *raw,
@@ -442,7 +442,7 @@ bool vr_embedding_test_execute_snapshot(const vr_embedding_test_input *in,yyjson
         return fail(e,VR_ERROR_INVALID_ARGUMENT,"embedding test input is invalid");
     embedding_settings s={0};bool ok=false;vr_embedding_vector vector={0};
     if(!embedding_load(in,raw,env_key,&s,e))goto done;
-    if(embedding_remote(&s,in->text,in->text_length,cancel,&vector,e)==VR_EMBED_EXEC_OK)
+    if(embedding_remote(&s,in->text,in->text_length,0,cancel,&vector,e)==VR_EMBED_EXEC_OK)
         ok=embedding_dto(&s,vector.count,response,e);
 done:embedding_clear(&s);return ok;
 #endif

@@ -89,6 +89,19 @@ def exercise(port, prefix, auth):
     finally:
         f.sql("ALTER TABLE translation_knowledge_items DROP CONSTRAINT reject_mock")
     print("PASS", prefix, "per-row savepoint recovery", flush=True)
+    # An oversized per-attempt timeout must be capped, not reject every row.
+    setting("subtitle.translate", dict(rag_embedding_dimensions=2, rag_embedding_model="mock",
+                                       rag_embedding_openai=dict(timeout_seconds=600)))
+    assert call(items, term)["id"] == key
+    f.sql("ALTER TABLE translation_knowledge_items ADD CONSTRAINT fail_insert CHECK (term <> 'sample reject')")
+    try:
+        batch = [dict(term="sample reject", translation="bad"), term]
+        result = call("knowledge/import", upload(encode(batch)))
+        assert result["ids"] == [key] and result["failed"] == 1, result
+        assert result["errors"][0]["row"] == "1", result
+    finally:
+        f.sql("ALTER TABLE translation_knowledge_items DROP CONSTRAINT fail_insert")
+    print("PASS", prefix, "deadline cap and confirmed rollback", flush=True)
     setting("subtitle.translate", dict(rag_embedding_provider="local"))
     call(items, dict(term="unavailable", translation="保留"), 501)
     assert f.sql("SELECT count(*) FROM translation_knowledge_items") == "6"

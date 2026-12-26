@@ -84,11 +84,11 @@ static bool installed(const char *rev) {
 }
 
 /* Fixed argv, no shell, no service start/stop. New child process group;
- * close inherited FDs. Drain stdout with monotonic 3s deadline and bounded
+ * close inherited FDs. Drain stdout with monotonic deadline and bounded
  * output, kill/reap only this child/group on timeout or disconnect. */
 extern char **environ;
-static char *service_state(const atomic_bool *flag) {
-    if (stopped(flag)) return strdup("unknown");
+static char *unit_show(char *const argv[],int64_t timeout,size_t output_limit,bool c_locale,const atomic_bool *flag) {
+    if (stopped(flag) || output_limit>128U*1024U) return strdup("unknown");
     int pipefd[2];
     if (pipe2(pipefd,O_CLOEXEC)!=0) return strdup("unknown");
     posix_spawn_file_actions_t actions;
@@ -103,8 +103,22 @@ static char *service_state(const atomic_bool *flag) {
     if (!rc) rc=posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP);
     if (!rc) rc=posix_spawnattr_setpgroup(&attr,0);
     pid_t pid=-1;
-    char *const argv[]={"/usr/bin/systemctl","show","videoroll-index-echo.service","--property=ActiveState","--value",NULL};
-    if (!rc) rc=posix_spawn(&pid,argv[0],&actions,&attr,argv,environ);
+    char **child_env=NULL;
+    if (!rc&&c_locale) {
+        size_t count=0;
+        while(environ[count])++count;
+        child_env=calloc(count+2U,sizeof(*child_env));
+        if(!child_env)rc=ENOMEM;
+        else {
+            size_t next=0;
+            for(size_t i=0;i<count;++i)
+                if(strncmp(environ[i],"LC_ALL=",7U))child_env[next++]=environ[i];
+            child_env[next++]="LC_ALL=C";
+            child_env[next]=NULL;
+        }
+    }
+    if (!rc) rc=posix_spawn(&pid,argv[0],&actions,&attr,argv,child_env?child_env:environ);
+    free(child_env);
     if (attr_ok) posix_spawnattr_destroy(&attr);
     if (actions_ok) posix_spawn_file_actions_destroy(&actions);
     close(pipefd[1]);
@@ -112,12 +126,12 @@ static char *service_state(const atomic_bool *flag) {
     int flags=fcntl(pipefd[0],F_GETFL);
     bool okay=flags>=0&&fcntl(pipefd[0],F_SETFL,flags|O_NONBLOCK)==0;
     bool eof=false,reaped=false;
-    int status=0; char buf[STATE_LIMIT+1U]; size_t n=0;
-    int64_t start=mono_ms(), deadline=start+3000LL;
+    int status=0; char buf[128U*1024U+1U]; size_t n=0;
+    int64_t start=mono_ms(), deadline=start+timeout;
     while (okay&&!stopped(flag)&&start>=0&&mono_ms()<deadline) {
         if (!eof) {
-            ssize_t got=read(pipefd[0],buf+n,sizeof(buf)-n);
-            if (got>0) { n+=(size_t)got; if (n>STATE_LIMIT) {okay=false;break;} }
+            ssize_t got=read(pipefd[0],buf+n,output_limit+1U-n);
+            if (got>0) { n+=(size_t)got; if (n>output_limit) {okay=false;break;} }
             else if (got==0)eof=true;
             else if (errno!=EAGAIN&&errno!=EINTR){okay=false;break;}
         }
@@ -143,6 +157,18 @@ static char *service_state(const atomic_bool *flag) {
     if(!okay||!eof||!reaped||!WIFEXITED(status)||WEXITSTATUS(status)!=0||!trim(buf,n))
         return strdup("unknown");
     return strdup(buf);
+}
+
+static char *service_state(const atomic_bool *flag) {
+    char *const argv[]={"/usr/bin/systemctl","show","videoroll-index-echo.service","--property=ActiveState","--value",NULL};
+    return unit_show(argv,3000,STATE_LIMIT,false,flag);
+}
+
+char *vr_worker_unit_state(bool alternate,const atomic_bool *flag) {
+    char *const argv[]={"/usr/bin/systemctl","show",
+        alternate?"videoroll-rust@worker.service":"videoroll-rust-worker.service",
+        "-p","LoadState","-p","ActiveState",NULL};
+    return unit_show(argv,2000,128U*1024U,true,flag);
 }
 
 typedef struct { char *data; size_t len; const atomic_bool *flag; } reply;

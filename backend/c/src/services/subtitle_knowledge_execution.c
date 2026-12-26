@@ -37,19 +37,18 @@ static bool uuid(const char *s){
     "WHEN jsonb_path_exists(" v ",'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') " \
     "OR jsonb_path_exists(" v ",'strict $.** ? (@.type() == \"number\" && (@ >= 2e308 || @ <= -2e308))') THEN 'invalid' " \
     "WHEN jsonb_path_exists(" v ",'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'bounded' ELSE 'ok' END"
-static bool budget(vr_embedding_execution_snapshot *cfg,const atomic_bool *cancel,int64_t deadline){
-    int64_t now=vr_knowledge_term_now_ms();
-    return now>=0&&deadline>now&&alive(cancel,deadline)&&
-        (uint64_t)(deadline-now)>=vr_embedding_execution_budget_ms(cfg);
-}
+/* Reserve one statement timeout for persistence, not three complete
+ * provider timeouts for every remaining row of a batch. */
+#define SQL_RESERVE_MS 5000
 static int persist(vr_db_pool *db,const vr_knowledge_term_row *row,vr_knowledge_term_policy policy,
                    vr_embedding_execution_snapshot *config,const char *text,size_t n,const char hash[65],
                    const atomic_bool *cancel,int64_t deadline,char id[37],vr_knowledge_effects *effects,vr_error *e){
     if(!alive(cancel,deadline)||effects->uncertain)return 503;
     vr_embedding_vector vector={0};const vr_embedding_vector *v=NULL;const char *model="",*bind_hash="";
     if(n){
-        if(!budget(config,cancel,deadline))return 503;
-        vr_embed_exec_outcome result=vr_embedding_execution_run(config,text,n,cancel,&vector,e);
+        if(!alive(cancel,deadline-SQL_RESERVE_MS))return 503;
+        vr_embed_exec_outcome result=vr_embedding_execution_run(config,text,n,deadline-SQL_RESERVE_MS,cancel,&vector,e);
+        if(result==VR_EMBED_EXEC_DEADLINE)return 503;
         if(result!=VR_EMBED_EXEC_OK&&!strcmp(vr_embedding_execution_provider(config),"local"))effects->uncertain=true;
         if(result==VR_EMBED_EXEC_HELD||effects->uncertain)return 501;
         if(result==VR_EMBED_EXEC_OK){v=&vector;model=vr_embedding_execution_model_key(config);bind_hash=hash;}
@@ -68,7 +67,7 @@ static int persist(vr_db_pool *db,const vr_knowledge_term_row *row,vr_knowledge_
     bool committed=vr_db_transaction_commit(tx,e);tx=NULL;
     if(!committed){effects->uncertain=true;rc=500;goto done;}
     ++effects->commits;return 200;
-done:if(tx){vr_db_transaction_rollback(tx);effects->uncertain=true;} /* rollback acknowledgement absent */
+done:if(tx&&!vr_db_transaction_rollback_checked(tx))effects->uncertain=true;
     id[0]=0;return rc;
 }
 static vr_embedding_text_span span(const char *s){return (vr_embedding_text_span){s,s?strlen(s):0U};}
@@ -259,10 +258,11 @@ select_end:
         yyjson_doc_free(aliases);
         if(!text_ok){free(text);rc=501;goto done;}
         if(!n){++skipped;free(text);continue;}
-        if(!budget(cfg,cancel,deadline)){free(text);rc=503;goto done;}
+        if(!alive(cancel,deadline-SQL_RESERVE_MS)){free(text);rc=503;goto done;}
         vr_embedding_vector vector={0};
-        vr_embed_exec_outcome outcome=vr_embedding_execution_run(cfg,text,n,cancel,&vector,e);
+        vr_embed_exec_outcome outcome=vr_embedding_execution_run(cfg,text,n,deadline-SQL_RESERVE_MS,cancel,&vector,e);
         free(text);
+        if(outcome==VR_EMBED_EXEC_DEADLINE){rc=503;goto done;}
         if(outcome!=VR_EMBED_EXEC_OK&&!strcmp(vr_embedding_execution_provider(cfg),"local"))effects->uncertain=true;
         if(outcome==VR_EMBED_EXEC_HELD||effects->uncertain){rc=501;goto done;}
         if(outcome==VR_EMBED_EXEC_FAILED){++failed;char message[384];
@@ -297,7 +297,8 @@ select_end:
        !yyjson_mut_obj_add_uint(d,obj,"dimensions",vr_embedding_execution_dimensions(cfg)))goto done;
     {bool committed=vr_db_transaction_commit(tx,e);tx=NULL;if(!committed){effects->uncertain=true;goto done;}++effects->commits;}
     yyjson_mut_doc_set_root(d,obj);*response=d;d=NULL;rc=200;
-done:if(tx){vr_db_transaction_rollback(tx);effects->uncertain=true;}vr_db_result_free(rows);
+done:if(tx&&!vr_db_transaction_rollback_checked(tx))effects->uncertain=true;
+    vr_db_result_free(rows);
     yyjson_mut_doc_free(d);vr_embedding_execution_close(cfg);return rc;
 #endif
 }

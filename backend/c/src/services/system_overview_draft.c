@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/system_overview_draft.h"
 #include "videoroll/json.h"
+#include "videoroll/index_echo_status.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -88,21 +89,10 @@ typedef struct {
     unit_observation services[2];
 } overview_observation;
 typedef bool (*observe_fn)(void *context,const atomic_bool *cancelled,overview_observation *out);
-/* Private, unminted observer. Future mint owns immutable exact DB, worker
- * count and observed service identities. No user values may mint this.
- * observe must bind exactly:
- * VIDEOROLL_V2_{SUBTITLE,DUBBING,RENDER,PUBLISH}_SLOTS,
- * VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL, VIDEOROLL_V2_DUBBING_CPU_EXTRA,
- * VIDEOROLL_V2_DUBBING_BACKEND; and both fixed service names in order:
- * videoroll-rust-worker.service, videoroll-rust@worker.service.
- * Rust host_command success + full UTF8 <=128KiB becomes OBS_VALUE,
- * unavailable/failed/timeout becomes OBS_MISSING, unresolved ownership or
- * observer bounds becomes OBS_HELD (not fabricated offline). No native
- * observer is installed; there is intentionally no systemctl implementation. */
 struct vr_system_overview_owner {
     vr_db_pool *db;
     uint32_t worker_count;
-    pthread_mutex_t lock; /* initialized and drained by a future sole mint */
+    pthread_mutex_t lock;
     atomic_bool poisoned; /* initialized false; retain owner/cache on unlock uncertainty */
     observe_fn observe;
     void *context;
@@ -110,7 +100,61 @@ struct vr_system_overview_owner {
     size_t cached_len;
     struct timespec cached_at;
 };
-static bool authorized(const vr_system_overview_owner *o){(void)o;return false;}
+static void *alternate_unit(void *flag){
+    return vr_worker_unit_state(true,flag);
+}
+
+static bool observe_host(void *context,const atomic_bool *cancel,overview_observation *obs){
+    (void)context;
+    static const char *const keys[ENV_COUNT]={
+        "VIDEOROLL_V2_SUBTITLE_SLOTS","VIDEOROLL_V2_DUBBING_SLOTS","VIDEOROLL_V2_RENDER_SLOTS",
+        "VIDEOROLL_V2_PUBLISH_SLOTS","VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL",
+        "VIDEOROLL_V2_DUBBING_CPU_EXTRA","VIDEOROLL_V2_DUBBING_BACKEND"
+    };
+    for(size_t i=0;i<ENV_COUNT;i++){
+        const char *s=getenv(keys[i]);
+        env_observation *v=&obs->env[i];
+        v->kind=s?OBS_VALUE:OBS_MISSING;
+        if(!s)continue;
+        v->len=strnlen(s,ENV_CAP+1);
+        if(v->len>ENV_CAP)return false;
+        memcpy(v->value,s,v->len);
+    }
+    pthread_t thread;
+    if(pthread_create(&thread,NULL,alternate_unit,(void *)cancel))return false;
+    char *primary=vr_worker_unit_state(false,cancel);
+    void *alternate=NULL;
+    pthread_join(thread,&alternate);
+    char *states[]={primary,alternate};
+    for(size_t i=0;i<2;i++){
+        unit_observation *v=&obs->services[i];
+        v->kind=OBS_MISSING;
+        if(states[i]&&strcmp(states[i],"unknown")&&strlen(states[i])<=UNIT_CAP){
+            v->kind=OBS_VALUE;
+            v->len=strlen(states[i]);
+            memcpy(v->stdout_bytes,states[i],v->len);
+        }
+        free(states[i]);
+    }
+    return true;
+}
+
+vr_system_overview_owner *vr_overview_create(vr_db_pool *db,uint32_t workers){
+    vr_system_overview_owner *o=calloc(1,sizeof(*o));
+    if(!o)return NULL;
+    if(pthread_mutex_init(&o->lock,NULL)){free(o);return NULL;}
+    o->db=db;
+    o->worker_count=workers;
+    o->observe=observe_host;
+    atomic_init(&o->poisoned,false);
+    return o;
+}
+void vr_overview_destroy(vr_system_overview_owner *o){
+    if(!o||atomic_load(&o->poisoned)||pthread_mutex_destroy(&o->lock))return;
+    free(o->cached);
+    free(o);
+}
+static bool authorized(const vr_system_overview_owner *o){return o&&o->observe==observe_host;}
 static bool alive(const atomic_bool *c){return !c||!atomic_load(c);}
 static bool current(const vr_system_overview_owner *o,vr_db_pool *db,uint32_t workers,observe_fn observe,void *context){
     return authorized(o)&&o&&o->db==db&&o->worker_count==workers&&o->observe==observe&&o->context==context&&
@@ -306,9 +350,6 @@ bool vr_system_overview_read(vr_system_overview_owner *o,vr_db_pool *db,const at
      * missing command. All nine observations require explicit classification. */
     for(size_t i=0;i<ENV_COUNT;i++)obs->env[i].kind=OBS_HELD;
     for(size_t i=0;i<2;i++)obs->services[i].kind=OBS_HELD;
-    /* No process in this draft. Future owner must supply bounded observation
-     * of both fixed service commands concurrently (Rust timeout2s each).
-     * Postcheck prevents stale/late data from entering the cache. */
     if(clock_gettime(CLOCK_MONOTONIC,&start)||!current(o,db,workers,observe,context)||!observe(context,cancelled,obs)||
        clock_gettime(CLOCK_MONOTONIC,&finish)||!within(start,finish,2)||!alive(cancelled)||
        !current(o,db,workers,observe,context)||!valid_observation(obs)||

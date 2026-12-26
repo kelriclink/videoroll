@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include <yyjson.h>
+#include "videoroll/workdir_cleanup_lock.h"
 #include "videoroll/subtitle_queue.h"
 #include "videoroll/json.h"
 #include <errno.h>
@@ -714,4 +716,79 @@ bool vr_subtitle_task_queue_read(vr_db_pool *db,uint32_t worker_count,int64_t li
     }
     free(queue);free(settings);
     return *response!=NULL;
+}
+
+/* The scheduler and every claimant serialize on this same transaction lock.
+ * Recheck cancellation after waiting for a claimant, before any mutation. */
+int vr_queue_pause_put(vr_db_pool *db,const char *body,size_t len,const atomic_bool *cancel,
+                       char **response,const char **detail,bool *plain,vr_error *e){
+    *plain=true;
+    *detail="Failed to parse the request body as JSON";
+    yyjson_doc *doc=yyjson_read(body?body:"",len,0);
+    if(!doc)return 400;
+    yyjson_val *root=yyjson_doc_get_root(doc),*value=NULL;
+    if(yyjson_is_obj(root)&&yyjson_obj_size(root)==1)
+        value=yyjson_obj_get(root,"paused");
+    else if(yyjson_is_arr(root)&&yyjson_arr_size(root)==1)
+        value=yyjson_arr_get_first(root);
+    bool valid=yyjson_is_bool(value),paused=yyjson_is_true(value);
+    yyjson_doc_free(doc);
+    if(!valid){
+        *detail="Failed to deserialize the JSON body into the target type";
+        return 422;
+    }
+    *plain=false;
+    *detail="internal server error";
+    vr_db_transaction *tx=NULL;
+    vr_db_result *r=NULL;
+    int status=500;
+    if(!vr_db_transaction_begin(db,&tx,e))return 500;
+    if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&r,e))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",0,NULL,&r,e))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(atomic_load(cancel))goto done;
+    const char *args[]={paused?"true":"false"};
+    if(!vr_db_transaction_query(tx,
+        "INSERT INTO app_settings(key,value_json,version) VALUES('workflow.global_pause',jsonb_build_object('paused',$1::boolean),1) "
+        "ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,version=app_settings.version+1,updated_at=now() "
+        "WHERE app_settings.value_json IS DISTINCT FROM EXCLUDED.value_json",1,args,&r,e))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(atomic_load(cancel))goto done;
+    if(!vr_db_transaction_commit(tx,e))return 500;
+    tx=NULL;
+    if(!queue_query(db,"SELECT jsonb_build_object('paused',coalesce((SELECT value_json->'paused'='true'::jsonb "
+        "FROM app_settings WHERE key='workflow.global_pause'),false))::text",0,NULL,false,&r,e))goto done;
+    const char *json=vr_db_result_value(r,0,0,NULL);
+    if(json&&(*response=strdup(json)))status=200;
+done:
+    vr_db_result_free(r);
+    if(tx)vr_db_transaction_rollback(tx);
+    return status;
+}
+
+/* Only expose the manual progress object. A stale owner, malformed lease or
+ * expired lease is inactive. The real writer uses a string owner. Preserve
+ * explicit JSON null/bool equality; hold malformed composite/numeric owners
+ * rather than equating different Serde number representations via jsonb. */
+bool vr_terminal_cleanup_progress(vr_db_pool *db,char **response,vr_error *e){
+    static const char sql[]=
+        "WITH setting AS (SELECT (SELECT value_json FROM app_settings WHERE key='orchestrator.storage_resource_cleanup') v),"
+        " data AS (SELECT CASE WHEN jsonb_typeof(v->'manual_progress')='object' THEN v->'manual_progress' "
+        " ELSE jsonb_build_object('phase','idle') END p,v->'lock_owner' owner,v->>'lock_until' expiry FROM setting)"
+        " SELECT (p-'owner'-'active')::text,CASE WHEN jsonb_typeof(owner) IN ('string','null','boolean') "
+        "AND p->'owner'=owner THEN expiry END FROM data";
+    vr_db_result *r=NULL;
+    if(!queue_query(db,sql,0,NULL,false,&r,e))return false;
+    size_t n=0,expiry_len=0,written=0;
+    const char *json=vr_db_result_value(r,0,0,&n);
+    const char *until=vr_db_result_value(r,0,1,&expiry_len);
+    struct timespec now;
+    vr_json_document *doc=NULL;
+    bool ok=json&&clock_gettime(CLOCK_REALTIME,&now)==0&&vr_json_parse(json,n,4U*1024U*1024U,&doc,e);
+    bool active=ok&&until&&vr_workdir_cleanup_lock_active(until,expiry_len,(int64_t)now.tv_sec,(uint32_t)now.tv_nsec);
+    ok=ok&&vr_json_object_set_bool(doc,"active",active,e)&&vr_json_write(doc,response,&written,e);
+    vr_json_document_free(doc);
+    vr_db_result_free(r);
+    return ok;
 }

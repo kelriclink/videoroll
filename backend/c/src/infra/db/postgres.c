@@ -38,11 +38,29 @@ struct vr_db_transaction {
     bool active;
 };
 
-static void release_connection(vr_db_pool *pool, size_t index) {
+static bool connection_idle(PGconn *connection) {
+    return connection != NULL && PQstatus(connection) == CONNECTION_OK &&
+           PQtransactionStatus(connection) == PQTRANS_IDLE;
+}
+
+/* Never return a failed or still-transactional connection to another request.
+ * A discarded slot stays unavailable until the pool is reopened. The old
+ * connection is closed outside the mutex, after it has been detached. */
+static void release_connection_checked(vr_db_pool *pool, size_t index, bool discard) {
+    PGconn *retired = NULL;
     (void)pthread_mutex_lock(&pool->mutex);
+    if (discard || !connection_idle(pool->connections[index].connection)) {
+        retired = pool->connections[index].connection;
+        pool->connections[index].connection = NULL;
+    }
     pool->connections[index].leased = false;
     (void)pthread_cond_broadcast(&pool->available);
     (void)pthread_mutex_unlock(&pool->mutex);
+    if (retired) PQfinish(retired);
+}
+
+static void release_connection(vr_db_pool *pool, size_t index) {
+    release_connection_checked(pool, index, false);
 }
 
 static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
@@ -63,13 +81,21 @@ static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
 
     (void)pthread_mutex_lock(&pool->mutex);
     while (!pool->closing) {
+        bool any_leased = false;
         for (position = 0U; position < pool->connection_count; ++position) {
-            if (!pool->connections[position].leased) {
+            if (!pool->connections[position].leased &&
+                connection_idle(pool->connections[position].connection)) {
                 pool->connections[position].leased = true;
                 *index = position;
                 (void)pthread_mutex_unlock(&pool->mutex);
                 return true;
             }
+            any_leased = any_leased || pool->connections[position].leased;
+        }
+        if (!any_leased) {
+            (void)pthread_mutex_unlock(&pool->mutex);
+            vr_error_set(error, VR_ERROR_INTERNAL, "no usable PostgreSQL connections remain");
+            return false;
         }
         wait_result = pthread_cond_timedwait(&pool->available, &pool->mutex, &deadline);
         if (wait_result == ETIMEDOUT) {
@@ -368,21 +394,24 @@ bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error) {
     return true;
 }
 
-void vr_db_transaction_rollback(vr_db_transaction *transaction) {
-    PGresult *result;
-    if (transaction == NULL) {
-        return;
-    }
+bool vr_db_transaction_rollback_checked(vr_db_transaction *transaction) {
+    bool confirmed = false;
+    if (!transaction) return false;
     if (transaction->active) {
-        result = PQexec(transaction->pool->connections[transaction->connection_index].connection,
-                        "ROLLBACK");
-        if (result != NULL) {
-            PQclear(result);
-        }
+        PGconn *connection = transaction->pool->connections[transaction->connection_index].connection;
+        PGresult *result = PQexec(connection, "ROLLBACK");
+        confirmed = result && PQresultStatus(result) == PGRES_COMMAND_OK &&
+                    strcmp(PQcmdStatus(result), "ROLLBACK") == 0 && connection_idle(connection);
+        if (result) PQclear(result);
         transaction->active = false;
-        release_connection(transaction->pool, transaction->connection_index);
+        release_connection_checked(transaction->pool, transaction->connection_index, !confirmed);
     }
     free(transaction);
+    return confirmed;
+}
+
+void vr_db_transaction_rollback(vr_db_transaction *transaction) {
+    (void)vr_db_transaction_rollback_checked(transaction);
 }
 
 void vr_db_result_free(vr_db_result *result) {

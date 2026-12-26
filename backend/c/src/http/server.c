@@ -51,6 +51,7 @@
 #include "videoroll/subtitle_asr_settings.h"
 #include "videoroll/subtitle_intel_hardware.h"
 #include "videoroll/subtitle_queue.h"
+#include "videoroll/render_profiles.h"
 #include "videoroll/subtitle_embedding_runtime.h"
 #include "videoroll/subtitle_embedding_models.h"
 #include "videoroll/subtitle_reports.h"
@@ -74,6 +75,7 @@
 #include "videoroll/remote_auto_youtube.h"
 #include "videoroll/workdir_maintenance.h"
 #include "videoroll/system_resource_runtime.h"
+#include "videoroll/system_overview_draft.h"
 #include "videoroll/realtime.h"
 #include "videoroll/social_accounts.h"
 #include "videoroll/sau_native_read.h"
@@ -117,7 +119,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -181,6 +183,7 @@ typedef struct {
     atomic_uint discovery_inflight;
     atomic_uint resource_inflight;
     vr_resource_runtime *resources;
+    vr_system_overview_owner *overview;
     vr_realtime *realtime;
 } vr_http_context;
 
@@ -347,6 +350,11 @@ static void *workdir_job_run(void *argument) {
                 vr_json_document_free(doc);
             }
         }
+    } else if (job->kind == VR_FS_SYSTEM_OVERVIEW) {
+        size_t len=0;
+        vr_error error={0};
+        job->status=vr_system_overview_read(context->overview,context->database,&job->cancelled,&job->body,&len,&error)?200U:503U;
+        if(!job->body)job->body=strdup("{\"detail\":\"system overview unavailable\"}");
     } else if (job->kind == VR_FS_SYSTEM_RESOURCES) {
         job->status=(unsigned int)vr_resource_runtime_read(context->resources,context->database,&job->cancelled,&job->body);
         if(!job->body)job->body=strdup(job->status==503U?"{\"detail\":\"resource sampling unavailable\"}":"{\"detail\":\"internal server error\"}");
@@ -526,7 +534,7 @@ struct vr_http_queue_job {
     uint32_t worker_count;
     bool write,embedding,task_queue,translate_settings,auto_profile,provider_catalog,translate_test,plain_error;
     int64_t task_queue_limit;
-    bool agent_videos,asr_runtime;
+    bool agent_videos,asr_runtime,queue_pause,cleanup_progress,render_profiles;
     int64_t video_limit,video_offset;
     char video_search[513];
     const char *storage_root;
@@ -619,7 +627,17 @@ static void *queue_job_run(void *argument) {
     if (pthread_mutex_lock(&state->db_lane)==0) {
         if (!atomic_load(&job->cancelled) && !atomic_load(&state->stopping)) {
             vr_error error;
-            if(job->asr_runtime){
+            if(job->render_profiles){
+                job->status=vr_render_profiles(job->database,job->write,job->request,job->length,&job->cancelled,
+                    &job->response,job->owned_detail,&job->plain_error,&error);
+                job->detail=job->owned_detail;
+            }else if(job->queue_pause){
+                job->status=vr_queue_pause_put(job->database,job->request,job->length,&job->cancelled,
+                    &job->response,&job->detail,&job->plain_error,&error);
+            }else if(job->cleanup_progress){
+                job->status=vr_terminal_cleanup_progress(job->database,&job->response,&error)?200:500;
+                job->detail="internal server error";
+            }else if(job->asr_runtime){
                 job->status=vr_subtitle_asr_runtime_read(job->database,job->storage_root,&job->cancelled,&job->response,&error)?200:500;
                 job->detail="internal server error";
             }else if(job->agent_videos){
@@ -3326,9 +3344,10 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
         while(pos<(int32_t)n){UChar32 cp;U8_NEXT((const uint8_t*)provider_id,pos,(int32_t)n,cp);
             if(cp<0)return queue_response(wsi,session,400U,"{\"detail\":\"Invalid UTF-8 in provider_id\"}");}
     }
-    if(translate_test&&!worker_json_content_type(wsi))
+    bool native_json=!strcmp(handler,"queue_pause_put")||!strcmp(handler,"render_profiles");
+    if((translate_test||(write&&native_json))&&!worker_json_content_type(wsi))
         return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
-    if (write && !translate_test && !((translation||auto_profile||provider_catalog)?worker_json_content_type(wsi):bilibili_auth_json_content_type(wsi)))
+    if (write && !translate_test && !native_json && !((translation||auto_profile||provider_catalog)?worker_json_content_type(wsi):bilibili_auth_json_content_type(wsi)))
         return queue_response(wsi,session,415,"{\"detail\":\"Expected request with Content-Type: application/json\"}");
     vr_http_queue_state *state=context->queue_state;
     if (atomic_load(&state->stopping) || session->queue_job)
@@ -3346,6 +3365,9 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
     job->state=state;job->database=context->database;job->write=write;
     job->embedding=strcmp(handler,"get_embedding_runtime_status")==0;
     job->task_queue=task_queue;job->task_queue_limit=limit;job->storage_root=context->config->storage_root;
+    job->queue_pause=!strcmp(handler,"queue_pause_put");
+    job->render_profiles=!strcmp(handler,"render_profiles");
+    job->cleanup_progress=!strcmp(handler,"cleanup_progress");
     job->asr_runtime=strcmp(handler,"asr_runtime")==0;
     job->agent_videos=agent_videos;job->video_limit=video_limit;job->video_offset=video_offset;
     if(agent_videos)memcpy(job->video_search,video_search,sizeof(job->video_search));
@@ -5855,6 +5877,30 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
        vr_bilibili_delete_normalized_refusal(path,strlen(path)))route=&bili_delete_refusal_route;
     /* Rust native extension, intentionally outside the 217 Python legacy
      * route inventory. Feed it through the same orchestrator auth boundary. */
+    static const vr_route_contract overview_route={
+        .service="orchestrator_api",.method="GET",.path="/system/overview",.handler="system_overview"
+    };
+    if(!internal_service&&path&&!strcmp(path,overview_route.path)&&!strcmp(session->method,"GET"))
+        route=&overview_route;
+    static const vr_route_contract profile_routes[]={
+        {.service="orchestrator_api",.method="GET",.path="/render-management/local-device-profiles",.handler="render_profiles"},
+        {.service="orchestrator_api",.method="PUT",.path="/render-management/local-device-profiles",.handler="render_profiles"}
+    };
+    if(!internal_service&&path&&!strcmp(path,profile_routes[0].path)){
+        if(!strcmp(session->method,"GET"))route=&profile_routes[0];
+        if(!strcmp(session->method,"PUT"))route=&profile_routes[1];
+    }
+    static const vr_route_contract cleanup_progress_route = {
+        .service="orchestrator_api",.method="GET",.path="/maintenance/storage/cleanup-terminal",
+        .handler="cleanup_progress",.c_migration_status="implemented",.contract_status="inventory_only"
+    }, queue_pause_route = {
+        .service="orchestrator_api",.method="PUT",.path="/subtitle/task_queue/pause",
+        .handler="queue_pause_put",.c_migration_status="implemented",.contract_status="inventory_only"
+    };
+    if(!internal_service&&path){
+        if(!strcmp(session->method,"GET")&&!strcmp(path,cleanup_progress_route.path))route=&cleanup_progress_route;
+        if(!strcmp(session->method,"PUT")&&!strcmp(path,queue_pause_route.path))route=&queue_pause_route;
+    }
     static const vr_route_contract sau_health_route = {
         .service="orchestrator_api", .method="GET", .path="/settings/publish/social/health",
         .handler="social_health", .c_migration_status="implemented", .contract_status="inventory_only"
@@ -6209,6 +6255,15 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if(!strcmp(route->handler,"cleanup_terminal_storage_resources")&&
+       !cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP"))
+        return queue_render_management_detail(wsi,session,409U,"conflict: terminal storage cleanup disabled; enable explicitly");
+    if(!strcmp(route->handler,"cleanup_workdir_maintenance")&&
+       !cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_WORKDIR_CLEANUP"))
+        return queue_render_management_detail(wsi,session,409U,"conflict: V1 workdir cleanup disabled; enable explicitly");
+    if(route==&overview_route)return start_workdir_job(wsi,session,context,VR_FS_SYSTEM_OVERVIEW);
+    if(route==&queue_pause_route||route==&cleanup_progress_route||route==&profile_routes[0]||route==&profile_routes[1])
+        return subtitle_broker_handler(wsi,session,context,route->handler);
     if(route==&bili_delete_refusal_route)
         return queue_response(wsi,session,404U,"{\"detail\":\"bilibili browser operation not found\"}");
     if(!strcmp(route->service,"orchestrator_api")&&!strcmp(route->handler,"system_resources")&&!strcmp(session->method,"GET"))
@@ -7407,6 +7462,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     }
 
     if(!strcmp(service_role,"orchestrator_api")){
+        http_context.overview=vr_overview_create(database,config->worker_count);
         http_context.resources=vr_resource_runtime_create(config->storage_root);
         http_context.realtime=vr_realtime_create(config,database,http_context.resources);
     }
@@ -7441,6 +7497,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         (void)nanosleep(&delay, NULL);
     }
     vr_realtime_destroy(http_context.realtime);
+    vr_overview_destroy(http_context.overview);
     vr_resource_runtime_destroy(http_context.resources);
     (void)pthread_mutex_destroy(&queue_state.db_lane);
     vr_bilibili_discovery_cleanup();

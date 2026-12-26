@@ -197,8 +197,10 @@ The build option defaults off. The remote path uses the stored
 `subtitle.translate` OpenAI-compatible settings and the existing
 `SUBTITLE_RAG_EMBEDDING_API_KEY` fallback. Local inference stays disabled.
 
-The worker has a 210 second budget including retries. It checks for enough
-time for three provider attempts plus five seconds before each embedding.
+The worker has a 210 second admission and network budget including retries.
+Each provider attempt uses the remaining network budget, reserving five
+seconds for persistence. Commit/rollback and connection recovery can finish
+after that budget; an unconfirmed rollback discards its pool connection.
 Imports commit per successful item. Check already imported rows before
 retrying an interrupted batch, especially documents. Rebuilds commit once
 and use a savepoint per update. A failed remote embedding preserves any
