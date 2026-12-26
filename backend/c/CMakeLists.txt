@@ -1467,6 +1467,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_library(vr_system_overview_draft STATIC EXCLUDE_FROM_ALL src/services/system_overview_draft.c)
     target_link_libraries(vr_system_overview_draft PRIVATE vr_services Threads::Threads)
     target_compile_options(vr_system_overview_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    # Dormant native V2 TaskInfo; no normal or installed target links it.
+    option(VR_WITH_V2_TASK_INFO_DRAFT "Build noninstallable native V2 TaskInfo source" OFF)
+    if(VR_WITH_V2_TASK_INFO_DRAFT)
+        add_library(vr_v2_task_info_draft STATIC EXCLUDE_FROM_ALL src/services/v2_task_info_draft.c)
+        target_link_libraries(vr_v2_task_info_draft PRIVATE vr_db vr_app)
+        target_compile_options(vr_v2_task_info_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    endif()
     # Dormant native V2 worker list; no normal or installed target links it.
     option(VR_WITH_V2_RENDER_WORKERS_DRAFT "Build noninstallable native V2 render worker listing source" OFF)
     if(VR_WITH_V2_RENDER_WORKERS_DRAFT)
