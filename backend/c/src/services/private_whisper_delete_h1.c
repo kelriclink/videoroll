@@ -575,7 +575,7 @@ int vr_private_whisper_delete_h1_run(int listener,int *supervisor_socket,const v
     char expected[VR_MODEL_DOMAIN_ROOT_MAX+1U]={0};
     int64_t startup_now=clock_ms();
     if(startup_now<0||!embedding_db_root(config->database_url,expected)||
-       !(owner.settings=vr_snapshot_settings_open(config->database_url,error))||
+       !(owner.settings=vr_snapshot_settings_embedding_open(config->database_url,expected,error))||
        !vr_snapshot_settings_embedding_root(owner.settings,startup_now+15000,stop,&owner.root,owner.generation,&settings_uncertain)||
        !owner.root||strcmp(owner.root,expected))goto done;
 #else

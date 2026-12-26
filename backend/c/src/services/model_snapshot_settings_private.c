@@ -1,7 +1,7 @@
 /* Private immutable snapshot settings owner. A dedicated libpq connection
  * carries only the fixed read-only generation query; never a shared pool or
  * raw proxy/credential read. Any transport/ACK uncertainty retires it. */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "model_snapshot_settings_private.h"
 #include <libpq-fe.h>
 #include <errno.h>
@@ -10,8 +10,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <stddef.h>
+#include <stdio.h>
 #include <time.h>
-struct vr_snapshot_settings_owner {PGconn *connection;};
+struct vr_snapshot_settings_owner {PGconn *connection;
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+    bool embedding_fixture;
+    char fixture_socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    struct stat socket_stamp,client_stamp;
+    int client_fd;
+    struct ucred peer;
+#endif
+};
 static int64_t now_ms(void){
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)||t.tv_sec<0||t.tv_sec>INT64_MAX/1000-16)return -1;
     return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
@@ -138,6 +151,59 @@ held:
 
 #ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
 #include "videoroll/management.h"
+extern char **environ;
+/* No libpq environment defaults (PGHOSTADDR/PGSERVICE/
+ * PGSERVICEFILE/PGPASSFILE, et al.) can select or authenticate another
+ * peer. No process-global environment edits. */
+static bool no_pg_environment(void){
+    if(!environ)return false;
+    for(char **e=environ;*e;++e)if((*e)[0]=='P'&&(*e)[1]=='G')return false;
+    return true;
+}
+static bool same_socket(const struct stat *a,const struct stat *b){
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_mode==b->st_mode&&
+        a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&S_ISSOCK(a->st_mode);
+}
+static bool fixture_peer(vr_snapshot_settings_owner *o,bool first){
+    if(!o||!o->embedding_fixture||!o->connection||!no_pg_environment())return false;
+    int fd=PQsocket(o->connection);struct sockaddr_un address={0};socklen_t n=sizeof(address);
+    struct stat named,client;struct ucred cred={0};socklen_t cn=sizeof(cred);
+    if(fd<0||getpeername(fd,(struct sockaddr *)&address,&n)||address.sun_family!=AF_UNIX||
+       n!=offsetof(struct sockaddr_un,sun_path)+strlen(o->fixture_socket)+1U||
+       strcmp(address.sun_path,o->fixture_socket)||lstat(o->fixture_socket,&named)||
+       !same_socket(&named,&o->socket_stamp)||fstat(fd,&client)||!S_ISSOCK(client.st_mode)||
+       getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&cred,&cn)||cn!=sizeof(cred)||cred.pid<=0||
+       !cred.uid||cred.uid!=named.st_uid)return false;
+    if(first){o->client_stamp=client;o->client_fd=fd;o->peer=cred;return true;}
+    return fd==o->client_fd&&same_socket(&client,&o->client_stamp)&&cred.pid==o->peer.pid&&
+        cred.uid==o->peer.uid&&cred.gid==o->peer.gid;
+}
+vr_snapshot_settings_owner *vr_snapshot_settings_embedding_open(const char *url,const char *root,vr_error *e){
+    static const char prefix[]="/tmp/vr-embedding-delete-fixture-";
+    if(!root||strncmp(root,prefix,sizeof(prefix)-1U)||!no_pg_environment())return NULL;
+    const char *name=root+sizeof(prefix)-1U;
+    if(strlen(name)!=sizeof("XXXXXX/models")-1U||strcmp(name+6U,"/models"))return NULL;
+    for(size_t i=0;i<6U;++i)if(!((name[i]>='A'&&name[i]<='Z')||(name[i]>='a'&&name[i]<='z')||
+        (name[i]>='0'&&name[i]<='9')))return NULL;
+    char host[96],canonical[192];
+    int hn=snprintf(host,sizeof(host),"%s%.6s/pg",prefix,name);
+    int un=snprintf(canonical,sizeof(canonical),"postgresql:///vr_embedding_delete_fixture?host=%s&port=5432",host);
+    if(hn<=0||(size_t)hn>=sizeof(host)||un<=0||(size_t)un>=sizeof(canonical)||!url||strcmp(url,canonical))return NULL;
+    vr_snapshot_settings_owner *o=calloc(1,sizeof(*o));if(!o)return NULL;
+    o->embedding_fixture=true;
+    int sn=snprintf(o->fixture_socket,sizeof(o->fixture_socket),"%s/.s.PGSQL.5432",host);
+    if(sn<=0||(size_t)sn>=sizeof(o->fixture_socket)||lstat(o->fixture_socket,&o->socket_stamp)||
+       !S_ISSOCK(o->socket_stamp.st_mode)||!o->socket_stamp.st_uid)goto held;
+    const char *keys[]={"host","port","dbname","connect_timeout","application_name","sslmode","gssencmode","passfile",NULL};
+    const char *values[]={host,"5432","vr_embedding_delete_fixture","10","videoroll-c-embedding-delete-fixture","disable","disable","/dev/null",NULL};
+    o->connection=PQconnectdbParams(keys,values,0);
+    if(!o->connection||PQstatus(o->connection)!=CONNECTION_OK||PQtransactionStatus(o->connection)!=PQTRANS_IDLE||
+       !fixture_peer(o,true)||PQsetnonblocking(o->connection,1))goto held;
+    (void)PQsetNoticeProcessor(o->connection,drop_notice,NULL);return o;
+held:
+    vr_snapshot_settings_close(o);vr_error_set(e,VR_ERROR_UNAVAILABLE,"embedding fixture settings peer not qualified");return NULL;
+}
+
 /* Bounded positively selected subset: the real translate view trims an
  * explicitly nonblank string. All default/nonstring roots and overlarge
  * stored values held; never read unrelated raw provider credentials. */
@@ -170,6 +236,7 @@ bool vr_snapshot_settings_embedding_root(vr_snapshot_settings_owner *o,int64_t d
     if(!root||*root||!digest||!uncertain)return false;
     *uncertain=false;digest[0]=0;
     if(!o||!o->connection||!live(deadline,cancel))return false;
+    if(!fixture_peer(o,false)){discard(o);*uncertain=true;return false;}
     PGconn *c=o->connection;int fd=PQsocket(c),flags=fd<0?-1:fcntl(fd,F_GETFL);
     int64_t now=now_ms();if(now<0)return false;
     if(deadline>now+5000)deadline=now+5000;
@@ -195,6 +262,7 @@ bool vr_snapshot_settings_embedding_root(vr_snapshot_settings_owner *o,int64_t d
     }
     PQclear(r);r=NULL;
     if(!command(o,"COMMIT","COMMIT",deadline,cancel)||PQtransactionStatus(c)!=PQTRANS_IDLE)goto held;
+    if(!fixture_peer(o,false))goto held;
     if(have&&live(deadline,cancel)){*root=selected;return true;}
     free(selected);digest[0]=0;return false;
 held:

@@ -10,6 +10,9 @@
  * transaction is nonblocking and bounded by the caller's absolute deadline. */
 typedef struct vr_snapshot_settings_owner vr_snapshot_settings_owner;
 vr_snapshot_settings_owner *vr_snapshot_settings_open(const char *,vr_error *);
+#ifdef VR_PRIVATE_EMBEDDING_DELETE_OPERATOR
+vr_snapshot_settings_owner *vr_snapshot_settings_embedding_open(const char *,const char *expected_root,vr_error *);
+#endif
 void vr_snapshot_settings_close(vr_snapshot_settings_owner *);
 bool vr_snapshot_settings_generation(vr_snapshot_settings_owner *,int64_t,const atomic_bool *,char out[65],bool *uncertain);
 /* Exact embedding configuration projection, separate from ASR. Returns

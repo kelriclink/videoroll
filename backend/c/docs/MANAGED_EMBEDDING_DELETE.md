@@ -16,6 +16,10 @@ explicit nonblank stored string which Rust trims to the exact disposable
 connection is selected by the fixed URI
 `postgresql:///vr_embedding_delete_fixture?host=/tmp/vr-embedding-delete-fixture-XXXXXX/pg&port=5432`.
 No TCP/default/ordinary production DSN or raw credentials are accepted.
+The fixture-specific connection rejects all PG environment overrides and uses
+exact structured libpq host/database/port arguments; it pins the actual Unix
+socket file before startup and verifies AF_UNIX getpeername, peer UID/PID and
+client/socket identity before and after each config transaction. No reconnect.
 The actual dedicated read-only transaction projects only root+generation
 digest; the same config generation and exact root must be selected again for
 the request before the supervised journal operation. Rust selects config once
