@@ -170,7 +170,8 @@ static const char *create_detail(vr_desktop_result value) {
 }
 static unsigned issue_core(vr_db_pool *db,const char *secret,
     const vr_desktop_grants_gate *gate,const vr_desktop_listener_request *listener,
-    const vr_desktop_span *cookies,size_t n,vr_desktop_span body,vr_desktop_grants_reply *reply) {
+    const vr_desktop_span *cookies,size_t n,vr_desktop_span body,
+    bool (*permit)(void *),void *permit_context,vr_desktop_grants_reply *reply) {
     if(!reply)return 500U;
     vr_desktop_grants_reply_clear(reply);
     char owner[65]={0},token[44]={0},hash[65]={0},id[37]={0},expiry[40]={0};
@@ -179,6 +180,7 @@ static unsigned issue_core(vr_db_pool *db,const char *secret,
     if((!gate_valid(gate,false)&&!live_listener(listener,false))||!authenticate(db,secret,cookies,n,owner)){
         status=401U;detail=disabled;goto done;
     }
+    if(permit&&!permit(permit_context)){status=503U;detail="desktop request interrupted";goto done;}
     vr_desktop_request request;
     vr_desktop_result parsed=vr_desktop_create_parse(body,&request);
     if(parsed!=VR_DESKTOP_OK){
@@ -194,6 +196,7 @@ static unsigned issue_core(vr_db_pool *db,const char *secret,
             status=500U;detail=internal;break;
         }
         const char *params[]={id,hash,owner,kind,request.resource,expiry};
+        if(permit&&!permit(permit_context)){status=503U;detail="desktop request interrupted";break;}
         if(!vr_db_query_params(db,
             "INSERT INTO desktop_access_grants(id,token_hash,subject,scope_json,status,expires_at) "
             "VALUES($1::uuid,$2,$3::text,jsonb_build_object('desktop_type',$4::text,'resource_id',$5::text,"
@@ -222,7 +225,16 @@ done:
 unsigned vr_desktop_grants_issue(vr_db_pool *db,const char *secret,
     const vr_desktop_grants_gate *gate,const vr_desktop_span *cookies,size_t n,
     vr_desktop_span body,vr_desktop_grants_reply *reply) {
-    return issue_core(db,secret,gate,NULL,cookies,n,body,reply);
+    return issue_core(db,secret,gate,NULL,cookies,n,body,NULL,NULL,reply);
+}
+unsigned vr_desktop_grants_issue_guarded(vr_db_pool *db,const char *secret,
+    const vr_desktop_grants_gate *gate,const vr_desktop_span *cookies,size_t n,vr_desktop_span body,
+    bool (*permit)(void *),void *context,vr_desktop_grants_reply *reply){
+    if(!reply)return 500U;
+    if(!gate_valid(gate,false)||!permit||!permit(context)){
+        vr_desktop_grants_reply_clear(reply);return finish(reply,503U,"desktop request interrupted");
+    }
+    return issue_core(db,secret,gate,NULL,cookies,n,body,permit,context,reply);
 }
 static vr_desktop_span col(vr_db_result *row,size_t index) {
     size_t n=0;const char *s=vr_db_result_value(row,0U,index,&n);return (vr_desktop_span){s,n};
@@ -456,7 +468,7 @@ unsigned vr_desktop_listener_finish(vr_desktop_listener_ticket **owned,bool comp
     *owned=NULL;
     vr_desktop_grants_reply grant={0};
     unsigned status=issue_core(t->proof.db,t->secret,NULL,&t->proof,t->cookies,t->proof.cookie_count,
-        (vr_desktop_span){(const char *)t->body,t->received},&grant);
+        (vr_desktop_span){(const char *)t->body,t->received},NULL,NULL,&grant);
     unsigned result=listener_reply(reply,status,grant.detail,&grant,true);
     vr_desktop_grants_reply_clear(&grant);vr_desktop_listener_abort(&t);
     return result;
