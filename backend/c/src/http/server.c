@@ -19,6 +19,7 @@
 #include "videoroll/publish_platforms.h"
 #include "videoroll/bilibili_settings.h"
 #include "videoroll/bilibili_auth.h"
+#include "videoroll/bilibili_recommend_trusted.h"
 #include "videoroll/bilibili_job.h"
 #include "videoroll/bilibili_read.h"
 #include "videoroll/publish_meta.h"
@@ -2079,6 +2080,20 @@ static bool worker_json_content_type(struct lws *wsi) {
     }
     return true;
 }
+/* Pure typed admission only: raw first-hop proof is absent on LWS. Actual
+ * model/partition operation belongs to separately owned private H1 role. */
+static int bilibili_recommend_preflight_handler(struct lws *wsi,vr_http_session *session){
+    if(!worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
+    bool plain=false;vr_error error;
+    int status=vr_bili_recommend_request_preflight(session->request_body?session->request_body:"",session->request_body_length,&plain,&error);
+    if(status!=200){
+        if(plain)return queue_response_with_type(wsi,session,(unsigned)status,error.message,"text/plain; charset=utf-8",NULL,NULL);
+        return queue_response(wsi,session,status==501?501U:500U,status==501?"{\"detail\":\"recommendation input not qualified\"}":"{\"detail\":\"internal server error\"}");
+    }
+    return queue_response(wsi,session,501U,"{\"detail\":\"Bilibili recommendation ingress not qualified\"}");
+}
+
 
 static int bilibili_metadata_handler(struct lws *wsi,vr_http_session *session,
                                      const vr_http_context *context,bool categories){
@@ -6171,6 +6186,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
         if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
+        if(!strcmp(session->method,"POST")&&!strcmp(route->service,"bilibili_publisher")&&!strcmp(route->handler,"recommend_archive_type"))
+            return bilibili_recommend_preflight_handler(wsi,session);
         if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
             return bilibili_job_handler(wsi,session,context,path);
         if(strcmp(route->service,"bilibili_publisher")==0&&
@@ -6442,6 +6459,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             (!strcmp(path,"/bilibili/auth/settings") || !strcmp(path,"/bilibili/publish/settings"));
         if (!allowed) return queue_response(wsi,session,404U,
             "{\"detail\":\"bilibili browser operation not found\"}");
+        if(!strcmp(session->method,"POST")&&!strcmp(path,"/bilibili/archive/type/recommend"))
+            return bilibili_recommend_preflight_handler(wsi,session);
     }
 
     if(route==&social_list_route||route==&social_detail_route){
@@ -7035,6 +7054,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "generate_task_publish_meta_draft") == 0) {
         return post_task_publish_meta_draft(wsi, session, context, path);
     }
+    if(!strcmp(session->method,"POST")&&!strcmp(route->service,"bilibili_publisher")&&!strcmp(route->handler,"recommend_archive_type"))
+        return bilibili_recommend_preflight_handler(wsi,session);
     if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
         return bilibili_job_handler(wsi,session,context,path);
     if(strcmp(route->service,"bilibili_publisher")==0&&

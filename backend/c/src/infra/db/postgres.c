@@ -1,11 +1,16 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/db.h"
+#include "videoroll/db_recommend_read.h"
+#include "recommend_read_queries.h"
 
 #include <libpq-fe.h>
 
 #include <errno.h>
 #include <pthread.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <sys/socket.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -194,6 +199,11 @@ bool vr_db_pool_open(const char *database_url, size_t connection_count,
     return true;
 }
 
+bool vr_db_pool_single_short_acquire(const vr_db_pool *pool,unsigned int max_seconds) {
+    return pool&&pool->connection_count==1U&&pool->acquire_timeout_seconds>0U&&
+        pool->acquire_timeout_seconds<=max_seconds;
+}
+
 void vr_db_pool_close(vr_db_pool *pool) {
     size_t index;
     if (pool == NULL) {
@@ -269,6 +279,251 @@ static vr_db_result *wrap_result(vr_db_pool *pool, size_t connection_index,
     wrapped->kind = kind;
     wrapped->release_connection = release_on_free;
     return wrapped;
+}
+
+/* Dedicated optional H1 owner. Never run arbitrary caller SQL. Holding the
+ * try-acquired single-pool mutex through this private session avoids an
+ * unbounded release path or returning a pending connection to another user.
+ * Caller must exclude legacy pool users/close and finish on this thread. */
+struct vr_db_recommend_read {
+    vr_db_pool *pool;
+    int64_t deadline;
+    const atomic_bool *cancel,*stopping;
+    vr_db_recommend_read_kind kind;
+    unsigned phase;
+    bool selected,bounds;
+    char task[64];
+    char params[4][2049];
+};
+static int64_t rec_now(void){
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC,&ts)!=0||ts.tv_sec<0||ts.tv_sec>INT64_MAX/1000-1)return -1;
+    return (int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
+}
+static bool rec_live(const vr_db_recommend_read *r){
+    int64_t now=rec_now();
+    return now>=0&&now<r->deadline&&(!r->cancel||!atomic_load(r->cancel))&&
+        (!r->stopping||!atomic_load(r->stopping));
+}
+static void rec_fail(vr_error *e){
+    vr_error_set(e,VR_ERROR_UNAVAILABLE,"bounded recommendation database read unavailable");
+}
+static void rec_release(vr_db_recommend_read *r,bool discard){
+    if(!r->pool)return;
+    vr_db_pool *p=r->pool;
+    if(discard){
+        PGconn *c=p->connections[0].connection;
+        p->connections[0].connection=NULL;
+        if(c){
+            int fd=PQsocket(c);
+            /* libpq owns fd; never close the numeric fd directly. Stop
+             * network I/O before PQfinish (including SSL termination).
+             * No PQcancel, server wait, reset, or reconnect. */
+            if(fd>=0)(void)shutdown(fd,SHUT_RDWR);
+            PQfinish(c);
+        }
+    }
+    p->connections[0].leased=false;
+    r->pool=NULL;
+    (void)pthread_cond_broadcast(&p->available);
+    (void)pthread_mutex_unlock(&p->mutex);
+}
+static bool rec_poll(vr_db_recommend_read *r,PGconn *c,short events,short *observed){
+    while(rec_live(r)){
+        int64_t now=rec_now();
+        if(now<0||now>=r->deadline)return false;
+        int64_t remain=r->deadline-now; /* both operands nonnegative */
+        int wait=remain>20?20:(int)remain;
+        struct pollfd p={.fd=PQsocket(c),.events=events};
+        if(p.fd<0)return false;
+        int n=poll(&p,1,wait);
+        if(n<0){if(errno==EINTR)continue;return false;}
+        if(!n)continue;
+        if(p.revents&(POLLERR|POLLHUP|POLLNVAL))return false;
+        if(p.revents&events){*observed=p.revents;return rec_live(r);}
+    }
+    return false;
+}
+static bool rec_wire(vr_db_recommend_read *r,const char *sql,int n,const char *const values[],
+    ExecStatusType expected,const char *tag,PGresult **out,vr_error *e){
+    PGresult *reply=NULL;
+    if(!r->pool||!rec_live(r))goto failure;
+    PGconn *c=r->pool->connections[0].connection;
+    if(!c||PQstatus(c)!=CONNECTION_OK||PQisnonblocking(c)!=1||
+       !PQsendQueryParams(c,sql,n,NULL,values,NULL,NULL,0))goto failure;
+    for(;;){
+        if(!rec_live(r))goto failure;
+        int pending=PQflush(c);
+        if(pending<0)goto failure;
+        if(!pending)break;
+        short got=0;
+        if(!rec_poll(r,c,POLLOUT|POLLIN,&got))goto failure;
+        if((got&POLLIN)&&!PQconsumeInput(c))goto failure;
+    }
+    for(;;){
+        if(!rec_live(r)||PQstatus(c)!=CONNECTION_OK)goto failure;
+        if(PQisBusy(c)){
+            short got=0;
+            if(!rec_poll(r,c,POLLIN,&got)||!PQconsumeInput(c))goto failure;
+            continue;
+        }
+        PGresult *next=PQgetResult(c);
+        if(!next)break;
+        if(reply||PQresultStatus(next)!=expected||
+           (tag&&strcmp(PQcmdStatus(next),tag)!=0)){
+            PQclear(next);goto failure;
+        }
+        reply=next;
+    }
+    if(!reply||!rec_live(r)||PQstatus(c)!=CONNECTION_OK)goto failure;
+    *out=reply;
+    return true;
+failure:
+    if(reply)PQclear(reply);
+    rec_release(r,true);rec_fail(e);return false;
+}
+static bool rec_command(vr_db_recommend_read *r,const char *sql,const char *tag,vr_error *e){
+    PGresult *reply=NULL;
+    if(!rec_wire(r,sql,0,NULL,PGRES_COMMAND_OK,tag,&reply,e))return false;
+    PQclear(reply);return true;
+}
+bool vr_db_recommend_read_begin(vr_db_pool *pool,vr_db_recommend_read_kind kind,
+    int64_t deadline,const atomic_bool *cancel,const atomic_bool *stopping,
+    vr_db_recommend_read **out,vr_error *e){
+    if(!pool||!out||*out||pool->connection_count!=1U||
+       (kind!=VR_DB_RECOMMEND_COOKIE&&kind!=VR_DB_RECOMMEND_SNAPSHOT)){
+        rec_fail(e);return false;
+    }
+    vr_db_recommend_read *r=calloc(1,sizeof(*r));
+    if(!r){rec_fail(e);return false;}
+    r->kind=kind;r->deadline=deadline;r->cancel=cancel;r->stopping=stopping;
+    if(!rec_live(r)||pthread_mutex_trylock(&pool->mutex)!=0){free(r);rec_fail(e);return false;}
+    if(pool->closing||pool->connections[0].leased||!pool->connections[0].connection||!rec_live(r)){
+        (void)pthread_mutex_unlock(&pool->mutex);free(r);rec_fail(e);return false;
+    }
+    r->pool=pool;pool->connections[0].leased=true;
+    PGconn *c=pool->connections[0].connection;
+    /* Require an already-idle, healthy connection. Neither this check nor
+     * setting libpq nonblocking mode initiates any network operation. */
+    int fd=PQsocket(c);
+    int flags=fd<0?-1:fcntl(fd,F_GETFL);
+    if(flags<0||!(flags&O_NONBLOCK)||PQstatus(c)!=CONNECTION_OK||
+       PQtransactionStatus(c)!=PQTRANS_IDLE||PQsetnonblocking(c,1)!=0||PQisBusy(c))goto discard;
+    PGresult *unexpected=PQgetResult(c);
+    if(unexpected){PQclear(unexpected);goto discard;}
+    if(!rec_command(r,"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY","BEGIN",e)||
+       !rec_command(r,"SET LOCAL search_path TO pg_catalog, public","SET",e)||
+       !rec_command(r,"SET LOCAL statement_timeout='3000ms'","SET",e)||
+       !rec_command(r,"SET LOCAL log_parameter_max_length=0","SET",e)||
+       !rec_command(r,"SET LOCAL log_parameter_max_length_on_error=0","SET",e))goto discard;
+    if(PQtransactionStatus(c)!=PQTRANS_INTRANS)goto discard;
+    *out=r;vr_error_clear(e);return true;
+discard:
+    rec_release(r,true);free(r);rec_fail(e);return false;
+}
+static bool rec_task(const char *s){
+    static const char prefix[]="bilibili.tags.";
+    if(!s)return true;
+    size_t p=sizeof(prefix)-1U;
+    if(strnlen(s,64U)!=p+36U||memcmp(s,prefix,p))return false;
+    s+=p;
+    for(size_t i=0;i<36U;i++){
+        if(i==8U||i==13U||i==18U||i==23U){if(s[i]!='-')return false;}
+        else if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;
+    }
+    return true;
+}
+static bool rec_param(const char *s){
+    if(!s)return false;
+    size_t n=strnlen(s,2049U);
+    if(!n||n>2048U)return false;
+    for(size_t i=0;i<n;i++)if((unsigned char)s[i]<32U||(unsigned char)s[i]==127U)return false;
+    return true;
+}
+static bool rec_cell(PGresult *r,int col,const char *s){
+    return PQntuples(r)==1&&col<PQnfields(r)&&!PQgetisnull(r,0,col)&&
+        (size_t)PQgetlength(r,0,col)==strlen(s)&&!memcmp(PQgetvalue(r,0,col),s,strlen(s));
+}
+static bool rec_shape(PGresult *r,int cols,bool optional){
+    if(PQnfields(r)!=cols||PQntuples(r)>1||(!optional&&PQntuples(r)!=1))return false;
+    size_t total=0;
+    for(int i=0;i<PQntuples(r);++i)for(int j=0;j<cols;++j){
+        int n=PQgetlength(r,i,j);
+        if(n<0||(size_t)n>4194304U-total)return false;
+        total+=(size_t)n;
+    }
+    return true;
+}
+static bool rec_selected(PGresult *r){
+    if(!rec_cell(r,1,"true")||!rec_cell(r,2,"true")||!rec_cell(r,3,"true")||
+       PQgetisnull(r,0,0))return false;
+    const char *s=PQgetvalue(r,0,0);
+    int n=PQgetlength(r,0,0);unsigned count=0;
+    if(n<1||n>3)return false;
+    for(int i=0;i<n;i++){if(s[i]<'0'||s[i]>'9')return false;count=count*10U+(unsigned)(s[i]-'0');}
+    return count>0U&&count<=200U;
+}
+bool vr_db_recommend_read_query(vr_db_recommend_read *r,vr_db_recommend_read_id id,
+    int n,const char *const v[],vr_db_result **out,vr_error *e){
+    const char *sql=NULL;int cols=0;bool optional=false;
+    if(!r||!r->pool||!out||*out||n<0||(n&&!v))goto rejected;
+    if(!rec_live(r)){rec_release(r,true);goto rejected;}
+    if(r->kind==VR_DB_RECOMMEND_COOKIE){
+        if(id!=VR_DB_RECOMMEND_READ_COOKIE||r->phase||n)goto rejected;
+        sql=rec_cookie_sql;cols=1;
+    }else switch(id){
+    case VR_DB_RECOMMEND_READ_BOUNDS:
+        if(r->phase||n!=1||!rec_task(v[0]))goto rejected;
+        if(v[0])memcpy(r->task,v[0],strlen(v[0])+1U);
+        sql=rec_bounds_sql;cols=1;break;
+    case VR_DB_RECOMMEND_READ_PROFILE:
+        if(r->phase!=1U||!r->bounds||n)goto rejected;
+        sql=rec_profile_sql;cols=2;break;
+    case VR_DB_RECOMMEND_READ_SELECTION:
+        if(r->phase!=2U||n!=4)goto rejected;
+        for(int i=0;i<4;i++)if(!rec_param(v[i]))goto rejected;
+        for(int i=0;i<4;i++)memcpy(r->params[i],v[i],strlen(v[i])+1U);
+        sql=rec_selection_sql;cols=4;break;
+    case VR_DB_RECOMMEND_READ_CREDENTIAL:
+        if(r->phase!=3U||!r->selected||n!=4)goto rejected;
+        for(int i=0;i<4;i++)if(!rec_param(v[i])||strcmp(r->params[i],v[i]))goto rejected;
+        sql=rec_credential_sql;cols=1;break;
+    case VR_DB_RECOMMEND_READ_SUMMARY:
+        if(r->phase!=4U||n!=1||!v[0]||!rec_task(v[0])||strcmp(r->task,v[0]))goto rejected;
+        sql=rec_summary_sql;cols=2;optional=true;break;
+    default:goto rejected;
+    }
+    PGresult *reply=NULL;
+    if(!rec_wire(r,sql,n,v,PGRES_TUPLES_OK,NULL,&reply,e))return false;
+    if(!rec_shape(reply,cols,optional)||PQtransactionStatus(r->pool->connections[0].connection)!=PQTRANS_INTRANS){
+        PQclear(reply);rec_release(r,true);goto rejected;
+    }
+    if(id==VR_DB_RECOMMEND_READ_BOUNDS)r->bounds=rec_cell(reply,0,"t");
+    if(id==VR_DB_RECOMMEND_READ_SELECTION)r->selected=rec_selected(reply);
+    *out=wrap_result(NULL,0U,reply,VR_DB_RESULT_ROWS,false,e);
+    if(!*out){rec_release(r,true);return false;}
+    ++r->phase;vr_error_clear(e);return true;
+rejected:
+    rec_fail(e);return false;
+}
+bool vr_db_recommend_read_finish(vr_db_recommend_read **owned,vr_error *e){
+    if(!owned||!*owned){rec_fail(e);return false;}
+    vr_db_recommend_read *r=*owned;*owned=NULL;bool ok=false;
+    if(r->pool){
+        if(rec_live(r)&&rec_command(r,"ROLLBACK","ROLLBACK",e)){
+            PGconn *c=r->pool->connections[0].connection;
+            ok=PQtransactionStatus(c)==PQTRANS_IDLE&&PQstatus(c)==CONNECTION_OK&&
+                PQsetnonblocking(c,0)==0&&rec_live(r);
+        }
+        rec_release(r,!ok);
+    }
+    free(r);
+    if(ok)vr_error_clear(e);else rec_fail(e);
+    return ok;
+}
+void vr_db_recommend_read_abort(vr_db_recommend_read **owned){
+    if(!owned||!*owned)return;
+    vr_error e={0};(void)vr_db_recommend_read_finish(owned,&e);
 }
 
 bool vr_db_query_params(vr_db_pool *pool, const char *sql,
