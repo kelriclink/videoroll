@@ -1522,6 +1522,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_library(vr_v2_rag_embedding_draft STATIC EXCLUDE_FROM_ALL src/services/v2_rag_embedding_draft.c)
     target_link_libraries(vr_v2_rag_embedding_draft PRIVATE vr_services)
     target_compile_options(vr_v2_rag_embedding_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-ffp-contract=off>)
+    # Dormant protected native V2 settings list and read (no mutation).
+    add_library(vr_v2_settings_read_draft STATIC EXCLUDE_FROM_ALL src/services/v2_settings_read_draft.c)
+    target_link_libraries(vr_v2_settings_read_draft PRIVATE vr_services)
+    target_compile_options(vr_v2_settings_read_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Same HTTP/auth/DB dispatch, private fixture providers replace only the
     # live runtime object at link time. Not built or installed by default.
     add_executable(vr_system_resource_http_fixture EXCLUDE_FROM_ALL src/main.c src/services/system_resource_runtime.c)
