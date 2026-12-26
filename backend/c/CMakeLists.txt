@@ -38,6 +38,7 @@ option(VR_WITH_BILI_P2_RECOVERY_DRAFT "Build noninstallable explicit P2 recovery
 option(VR_WITH_SAU_RECEIPT_ATTEST_DRAFT "Build noninstallable SAU operator receipt source" OFF)
 option(VR_WITH_BILI_SUBTITLE_MANUAL_DRAFT "Build noninstallable native subtitle manual/read source" OFF)
 option(VR_WITH_V2_PARITY_METADATA_DRAFT "Build noninstallable frozen Rust parity metadata source" OFF)
+option(VR_WITH_SAU_CHECK_PROXY "Enable orchestrator SAU recheck behind canonical ingress" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -1483,6 +1484,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_library(vr_http STATIC src/http/server.c src/http/realtime.c
         src/services/realtime_contract.c src/services/realtime_clock_contract.c src/services/realtime_login_read.c)
     target_include_directories(vr_http PUBLIC include)
+    if(VR_WITH_SAU_CHECK_PROXY)
+        target_compile_definitions(vr_http PRIVATE VR_WITH_SAU_CHECK_PROXY)
+        set_property(SOURCE src/services/social_accounts.c APPEND PROPERTY COMPILE_DEFINITIONS VR_WITH_SAU_CHECK_PROXY)
+    endif()
     target_link_libraries(vr_http PUBLIC vr_contracts vr_app vr_auth vr_db vr_json vr_services vr_external_deps)
     target_compile_options(vr_http PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>

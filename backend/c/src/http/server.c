@@ -114,7 +114,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -283,6 +283,8 @@ static void *workdir_job_run(void *argument) {
     } else if (job->social_accounts) {
         if (job->kind==VR_FS_SOCIAL_ACCOUNT_DELETE)
             job->status=vr_social_account_delete(context->config,job->session_id,&job->cancelled,&job->body);
+        else if (job->kind==VR_FS_SOCIAL_ACCOUNT_CHECK)
+            job->status=vr_social_account_check(context->config,job->session_id,&job->cancelled,&job->body);
         else if (job->kind==VR_FS_SAU_ACCOUNT_DISABLE)
             job->status=vr_sau_native_account_disable(context->database,job->session_id,&job->cancelled,&job->body);
         else if (job->native_sau_list && job->session_id[0])
@@ -6523,6 +6525,17 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "list_social_publish_accounts") == 0) {
         return social_accounts_handler(wsi, session, context);
     }
+#ifdef VR_WITH_SAU_CHECK_PROXY
+    if (!strcmp(route->service, "orchestrator_api") && !strcmp(session->method, "POST") &&
+        !strcmp(route->handler, "check_social_publish_account")) {
+        char id[37], message[VR_HTTP_PATH_CAPACITY + 256U];
+        if (!read_uuid_from_path(path, "/settings/publish/social/accounts/", "id", "/check", id, message))
+            return queue_response_with_type(wsi, session, 400U, message,
+                                            "text/plain; charset=utf-8", NULL, NULL);
+        return start_deferred_job_impl(wsi, session, context, true, NULL, id, false, false,
+                                       false, false, false, false, VR_FS_SOCIAL_ACCOUNT_CHECK, NULL, NULL);
+    }
+#endif
     if (strcmp(route->service,"orchestrator_api")==0 && !strcmp(session->method,"DELETE") &&
         !strcmp(route->handler,"delete_social_publish_account") && sau_account_delete_ingress_qualified())
         return sau_account_delete_draft(wsi,session,context,path,false);

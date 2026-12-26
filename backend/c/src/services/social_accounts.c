@@ -275,8 +275,12 @@ static unsigned int social_request(const vr_config *config, const char *platform
     vr_error error;
     *body = NULL;
 #ifndef VR_SAU_ACCOUNT_WRITE_DRAFT
-    if(kind==SAU_ACCOUNT_IMPORT||kind==SAU_ACCOUNT_CHECK)
+    if(kind==SAU_ACCOUNT_IMPORT)
         return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
+#ifndef VR_WITH_SAU_CHECK_PROXY
+    if(kind==SAU_ACCOUNT_CHECK)
+        return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
+#endif
 #endif
 #ifndef VR_SAU_LOGIN_DRAFT
     if(kind==SAU_LOGIN_START)
@@ -410,6 +414,11 @@ unsigned int vr_social_login_session_cancel(const vr_config *config, const char 
     if (session_id == NULL)
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
     return social_request(config, NULL, session_id, SAU_SESSION_DELETE, NULL,cancelled, body);
+}
+
+unsigned int vr_social_account_check(const vr_config *config, const char *account_id,
+                                     const atomic_bool *cancelled, char **body) {
+    return social_request(config, NULL, account_id, SAU_ACCOUNT_CHECK, NULL, cancelled, body);
 }
 
 unsigned int vr_social_account_delete(const vr_config *config,const char *account_id,

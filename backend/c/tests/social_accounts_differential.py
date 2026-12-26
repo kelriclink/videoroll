@@ -198,12 +198,12 @@ def session_cases(sidecar, ports):
     print("PASS GET login-session canonical UUID/path, query isolation, errors/auth and exact Rust/C results", flush=True)
 
 
-def cancel_request(port, path, auth=AUTH, body=None):
+def cancel_request(port, path, auth=AUTH, body=None, method="DELETE"):
     headers = dict(auth)
     if body is not None:
         headers["Content-Type"] = "application/json"
     try:
-        response = urlopen(Request(f"http://127.0.0.1:{port}" + path, method="DELETE",
+        response = urlopen(Request(f"http://127.0.0.1:{port}" + path, method=method,
                                    headers=headers, data=body), timeout=10)
     except HTTPError as error:
         response = error

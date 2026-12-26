@@ -113,3 +113,17 @@ The C download runtime has a scoped manual-download claim and lease heartbeat, p
 
 
 `videoroll-c recover-failed-subtitle JOB_ID` is an explicit operator-only subset of the original Rust `recover-failed-media --job ID`: only failed subtitle jobs with the exact original two eligible errors. It keeps the original task/workflow/job locks, generation, attempt reset, subtitle mirror and atomic operator-recovery event, refuses publication evidence, newer generations and active sibling jobs, and checks only the latest raw asset for a nonempty regular file (no content, hash or size validation). The existing storage FD traversal rejects unsafe path components and symlinks below the configured root; a descriptor is held through commit. It may conservatively reject unreadable files and does not prove an atomic filesystem/DB fence. Original complete workflow configuration Value decode is guarded in SQL before eligibility; known invalid numbers/depth fail, near-f64 bounds and oversized configurations are held rather than mutated. Valid bounded opaque config stays untouched. No model, worker, render, publication, network request, or media file write is performed. Dubbing recovery remains unimplemented. The guarded actual Rust/C differential uses synthetic media and a disposable PostgreSQL instance: `tests/worker_failed_subtitle_recovery_differential.py`.
+
+### Orchestrator SAU account recheck
+
+The optional CMake switch `VR_WITH_SAU_CHECK_PROXY=ON` enables
+`POST /api/v1/settings/publish/social/accounts/{id}/check` in the API.
+Keep it off (default) unless ingress supplies canonical paths. A recheck
+can enqueue work in the configured SAU service. Use a check-capable service
+with the existing internal secret and social publisher URL. The native C
+standalone service still refuses execution. No import or delete is enabled.
+The API sends only a canonical UUID and an empty POST via the bounded
+social request pool. Run `tests/social_check_proxy_differential.py` with the
+opt-in C binary and Rust reference against a disposable PostgreSQL instance
+and mock SAU. This covers selected HTTP cases, not browser checks or raw
+ingress normalization.
