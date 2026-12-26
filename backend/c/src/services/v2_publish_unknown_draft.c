@@ -17,7 +17,10 @@ struct vr_v2_publish_unknown_owner {
     size_t evidence_len, external_len;
     bool accepted, private_db, sole_client, used, attempt_active, commit_acknowledged;
     char flow_id[37], task_id[37], event_id[37];
+    char generation[16], success_event[37], cleanup_id[37];
+    bool task_canceled, cleanup_conflict;
     char *evidence, *external_id, *flow_before, *job_before, *task_before;
+    char *cleanup_before, *siblings_before;
 };
 static vr_v2_publish_unknown_owner *registered = NULL;
 
@@ -106,9 +109,136 @@ static char *snapshot(vr_db_result *r,size_t col) {
 static void clear_copies(vr_v2_publish_unknown_owner *a) {
     free(a->evidence);free(a->external_id);free(a->flow_before);free(a->job_before);free(a->task_before);
     a->evidence=NULL;a->external_id=NULL;a->flow_before=NULL;a->job_before=NULL;a->task_before=NULL;
+    free(a->cleanup_before);free(a->siblings_before);a->cleanup_before=NULL;a->siblings_before=NULL;
 }
 static unsigned int fail(vr_error *e,unsigned int status,vr_error_code code,const char *message) {
     vr_error_set(e,code,"%s",message);return status;
+}
+
+/* The existing Bili observer settlement needs a running lease and real BV
+ * receipt; it cannot consume this native operator's external_id. The
+ * exact standalone, nonparallel settle_locked branch has no provider I/O.
+ * Hold linked original jobs and parallel workflows before any mutation. */
+#define CLEANUP_KEY "('vr2:'||$2::uuid::text||':cleanup:'||$4::integer::text)"
+#define FLOW_UNCHANGED "(to_jsonb(w)-'state'-'error_message'-'current_stage'-'updated_at')"
+#define ACCEPT_JOB_UNCHANGED "(to_jsonb(j)-'status'-'result_json'-'last_error'-'lease_token'-'lease_until'-'finished_at'-'updated_at')"
+#define TASK_UNCHANGED "(to_jsonb(t)-'status'-'error_code'-'error_message'-'updated_at')"
+#define SIBLINGS_SQL "SELECT COALESCE(jsonb_agg(data ORDER BY id),'[]'::jsonb)::text FROM (SELECT o.id,to_jsonb(o) AS data" \
+    " FROM operation_inbox o WHERE o.workflow_id=$2::uuid AND o.id<>$1::uuid AND o.operation_key<>" CLEANUP_KEY " ORDER BY o.id LIMIT 501) AS sibling_rows"
+
+static bool prepare_accept(vr_db_transaction *tx,vr_v2_publish_unknown_owner *a,
+                           const char *id,const char *flow,const char *task,
+                           const char *generation,char event[37],vr_error *e) {
+    vr_db_result *r=NULL;bool ok=false;
+    const char *const p[]={id,flow,task,generation};
+    /* mark_confirmed's optional linked ID must be NULL; no guessing BVID.
+     * Rust Boolean Value comparisons are exact, not truthiness. */
+    if(!predicate(tx,
+        "SELECT COALESCE(configuration->'bilibili_direct_v1'->>'publish_job_id',configuration->>'bilibili_auto_job_id') IS NULL"
+        " AND NOT COALESCE(configuration->'parallel_echo'='true'::jsonb,false)"
+        " AND NOT COALESCE(configuration->'parallel_youdub'='true'::jsonb,false)"
+        " FROM vr2_workflows WHERE id=$1::uuid",
+        1,(const char *const[]){flow},e))goto done;
+    if(!vr_db_transaction_query(tx,
+        "SELECT CASE WHEN octet_length(" FLOW_UNCHANGED "::text)<=4194304 THEN " FLOW_UNCHANGED "::text END,"
+        " CASE WHEN octet_length(" ACCEPT_JOB_UNCHANGED "::text)<=4194304 THEN " ACCEPT_JOB_UNCHANGED "::text END,"
+        " CASE WHEN octet_length(to_jsonb(t)::text)<=4194304 THEN"
+        " (CASE WHEN t.status='canceled'::task_status THEN to_jsonb(t) ELSE " TASK_UNCHANGED " END)::text END,"
+        " gen_random_uuid()::text,gen_random_uuid()::text,gen_random_uuid()::text,(t.status='canceled'::task_status)"
+        " FROM operation_inbox j JOIN pipeline_runs w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
+        " WHERE j.id=$1::uuid AND w.id=$2::uuid AND t.id=$3::uuid AND w.task_id=t.id AND j.stage='publish'"
+        " AND j.generation=$4::integer AND j.status='unknown' AND w.state='unknown' AND j.runtime_engine='rust-v2' AND w.engine='rust-v2'",
+        4,p,&r,e)||!rows(r,1,7)||!uuid(vr_db_result_value(r,0,3,NULL),event)||
+        !uuid(vr_db_result_value(r,0,4,NULL),a->success_event)||
+        !uuid(vr_db_result_value(r,0,5,NULL),a->cleanup_id))goto done;
+    const char *v=vr_db_result_value(r,0,6,NULL);
+    if(!v||(strcmp(v,"t")&&strcmp(v,"f")))goto done;
+    a->task_canceled=!strcmp(v,"t");
+    a->flow_before=snapshot(r,0);a->job_before=snapshot(r,1);a->task_before=snapshot(r,2);
+    if(!a->flow_before||!a->job_before||!a->task_before)goto done;
+    vr_db_result_free(r);r=NULL;
+    /* Rust ON CONFLICT(operation_key) DO NOTHING may keep even a row with
+     * a different state/owner. Snapshot that exact row, never "repair" it. */
+    if(!vr_db_transaction_query(tx,"SELECT CASE WHEN octet_length(to_jsonb(o)::text)<=4194304 THEN to_jsonb(o)::text END"
+        " FROM operation_inbox o WHERE o.operation_key=" CLEANUP_KEY " AND $1::uuid IS NOT NULL AND $3::uuid IS NOT NULL",
+        4,p,&r,e))goto done;
+    if(rows(r,1,1)){
+        a->cleanup_before=snapshot(r,0);if(!a->cleanup_before)goto done;a->cleanup_conflict=true;
+    }else if(!rows(r,0,1))goto done;
+    vr_db_result_free(r);r=NULL;
+    /* Hold overly wide private sibling sets; prove unchanged physical rows.
+     * Existing cleanup conflict is separately checked even if foreign-owned. */
+    if(!predicate(tx,"SELECT count(*)<=500 AND COALESCE(sum(octet_length(to_jsonb(o)::text)),0)<=4194304"
+        " FROM operation_inbox o WHERE o.workflow_id=$2::uuid AND o.id<>$1::uuid"
+        " AND o.operation_key<>" CLEANUP_KEY " AND $3::uuid IS NOT NULL",4,p,e)||
+        !vr_db_transaction_query(tx,SIBLINGS_SQL " WHERE $3::uuid IS NOT NULL",4,p,&r,e)||!rows(r,1,1)||
+        !(a->siblings_before=snapshot(r,0)))goto done;
+    memcpy(a->generation,generation,strlen(generation)+1U);ok=true;
+done:
+    vr_db_result_free(r);return ok;
+}
+
+static bool accept_tail(vr_db_transaction *tx,vr_db_pool *db,vr_v2_publish_unknown_owner *a,
+                         const char *id,const char *flow,const char *task,const atomic_bool *cancel,
+                         vr_error *e) {
+    vr_db_result *r=NULL;unsigned long changed=0;
+    const char *const p[]={id,flow,task,a->generation,a->cleanup_id,a->external_id,a->success_event};
+    /* Scheduler::settle_locked standalone task publication. Canceled
+     * tasks deliberately match zero; Rust does not fail the settlement. */
+    bool ok=vr_db_transaction_query(tx,
+        "UPDATE tasks SET status='published'::task_status,error_code=NULL,error_message=NULL,updated_at=now()"
+        " WHERE id=$1::uuid AND status<>'canceled'::task_status",
+        1,(const char *const[]){task},&r,e)&&vr_db_result_affected_rows(r,&changed)&&
+        changed==(a->task_canceled?0UL:1UL);
+    vr_db_result_free(r);r=NULL;
+    if(!ok||!auth(db,a,id,cancel)||!identity(tx,a,e))return false;
+    if(!command(tx,"UPDATE vr2_jobs SET state='succeeded',result=jsonb_build_object('confirmed',true,'external_id',$2::text,'verification','manual'),"
+        "last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now() WHERE id=$1::uuid",
+        2,(const char *const[]){id,a->external_id},true,e)||!auth(db,a,id,cancel)||!identity(tx,a,e)||
+        !command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES($3::uuid,$1::uuid,$2::uuid,'job.succeeded',jsonb_build_object('stage','publish','result',"
+        " jsonb_build_object('confirmed',true,'external_id',$4::text,'verification','manual')))",
+        4,(const char *const[]){flow,id,a->success_event,a->external_id},true,e)||!auth(db,a,id,cancel)||!identity(tx,a,e))return false;
+    ok=vr_db_transaction_query(tx,"INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+        " VALUES($1::uuid,$2::uuid,$3::uuid,'cleanup',$4::integer,'vr2:'||$2::uuid::text||':cleanup:'||$4::integer::text,'{}'::jsonb,5,'rust-v2')"
+        " ON CONFLICT(operation_key) DO NOTHING",4,(const char *const[]){a->cleanup_id,flow,task,a->generation},&r,e);
+    ok=ok&&vr_db_result_affected_rows(r,&changed)&&changed==(a->cleanup_conflict?0UL:1UL);
+    vr_db_result_free(r);
+    if(!ok||!auth(db,a,id,cancel)||!identity(tx,a,e))return false;
+    if(!command(tx,"UPDATE vr2_workflows SET current_stage='cleanup',updated_at=now() WHERE id=$1::uuid",
+        1,(const char *const[]){flow},true,e)||!auth(db,a,id,cancel)||!identity(tx,a,e))return false;
+    /* Verify the full physical cleanup preimage for zero insert, or exact
+     * inserted scheduler operation for one. Never substitute an alternate row. */
+    if(a->cleanup_conflict){
+        if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox o WHERE o.operation_key=" CLEANUP_KEY
+            " AND to_jsonb(o)=$5::jsonb AND $1::uuid IS NOT NULL AND $3::uuid IS NOT NULL)",
+            5,(const char *const[]){id,flow,task,a->generation,a->cleanup_before},e))return false;
+    }else if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox o WHERE o.id=$5::uuid AND o.operation_key=" CLEANUP_KEY
+        " AND o.workflow_id=$2::uuid AND o.task_id=$3::uuid AND o.stage='cleanup' AND o.generation=$4::integer"
+        " AND o.runtime_engine='rust-v2' AND o.status='pending' AND o.request_json='{}'::jsonb AND o.max_attempts=5"
+        " AND o.attempt_count=0 AND o.result_json IS NULL AND o.lease_token IS NULL AND o.lease_until IS NULL"
+        " AND o.available_at=now() AND o.created_at=now() AND o.updated_at=now() AND $1::uuid IS NOT NULL)",
+        5,p,e))return false;
+    return predicate(tx,
+        "SELECT EXISTS(SELECT 1 FROM pipeline_runs w WHERE w.id=$2::uuid AND w.task_id=$3::uuid AND w.state='running'"
+        " AND w.error_message IS NULL AND w.current_stage='cleanup' AND w.updated_at=now() AND " FLOW_UNCHANGED "=$4::jsonb)"
+        " AND EXISTS(SELECT 1 FROM operation_inbox j WHERE j.id=$1::uuid AND j.workflow_id=$2::uuid AND j.task_id=$3::uuid"
+        " AND j.status='succeeded' AND j.result_json=jsonb_build_object('confirmed',true,'external_id',$9::text,'verification','manual')"
+        " AND j.last_error IS NULL AND j.lease_token IS NULL AND j.lease_until IS NULL AND j.finished_at=now()"
+        " AND j.updated_at=now() AND " ACCEPT_JOB_UNCHANGED "=$5::jsonb)"
+        " AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=$3::uuid AND (( $11::boolean AND t.status='canceled'::task_status"
+        " AND to_jsonb(t)=$6::jsonb) OR (NOT $11::boolean AND t.status='published'::task_status"
+        " AND t.error_code IS NULL AND t.error_message IS NULL AND t.updated_at=now() AND " TASK_UNCHANGED "=$6::jsonb)))"
+        " AND EXISTS(SELECT 1 FROM workflow_events WHERE id=$7::uuid AND workflow_id=$2::uuid AND job_id=$1::uuid"
+        " AND kind='publish.manually_reconciled' AND details=jsonb_build_object('accepted',true,'external_id',$9::text,'evidence',$10::text))"
+        " AND EXISTS(SELECT 1 FROM workflow_events WHERE id=$8::uuid AND workflow_id=$2::uuid AND job_id=$1::uuid"
+        " AND kind='job.succeeded' AND details=jsonb_build_object('stage','publish','result',"
+        " jsonb_build_object('confirmed',true,'external_id',$9::text,'verification','manual')))"
+        " AND (SELECT COALESCE(jsonb_agg(data ORDER BY id),'[]'::jsonb) FROM (SELECT o.id,to_jsonb(o) AS data"
+        " FROM operation_inbox o WHERE o.workflow_id=$2::uuid AND o.id<>$1::uuid"
+        " AND o.operation_key<>('vr2:'||$2::uuid::text||':cleanup:'||$12::integer::text) ORDER BY o.id LIMIT 501) AS siblings)=$13::jsonb",
+        13,(const char *const[]){id,flow,task,a->flow_before,a->job_before,a->task_before,a->event_id,a->success_event,
+         a->external_id,a->evidence,a->task_canceled?"true":"false",a->generation,a->siblings_before},e);
 }
 
 unsigned int vr_v2_publish_unknown_resolve_draft(
@@ -116,7 +246,7 @@ unsigned int vr_v2_publish_unknown_resolve_draft(
     bool accepted,const char *external_id,size_t external_len,
     const char *evidence,size_t evidence_len,const atomic_bool *cancel,
     vr_v2_publish_unknown_outcome *outcome,char **response,size_t *response_length,vr_error *e) {
-    char id[37],flow[37],task[37],event[37];
+    char id[37],flow[37],task[37],event[37],generation[16];
     char *prepared=NULL;size_t prepared_len=0,total=0,trimmed=0;
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
     const char *v,*state,*ticket;unsigned int status=500U;
@@ -125,7 +255,7 @@ unsigned int vr_v2_publish_unknown_resolve_draft(
         return fail(e,400U,VR_ERROR_INVALID_ARGUMENT,"publish unknown output is not empty");
     if(!uuid(job_id,id))return fail(e,400U,VR_ERROR_INVALID_ARGUMENT,"invalid publish job UUID");
     if(!auth(db,a,id,cancel)||a->used||a->attempt_active||a->evidence||a->external_id||
-        a->flow_before||a->job_before||a->task_before||a->accepted!=accepted||
+        a->flow_before||a->job_before||a->task_before||a->cleanup_before||a->siblings_before||a->accepted!=accepted||
         !req_equal(evidence,evidence_len,a->expected_evidence,a->evidence_len)||
         !req_equal(external_id,external_len,a->expected_external,a->external_len))
         return fail(e,501U,VR_ERROR_UNAVAILABLE,"publish unknown authority is held");
@@ -147,6 +277,9 @@ unsigned int vr_v2_publish_unknown_resolve_draft(
     if(!rows(r,1,5)||!uuid(vr_db_result_value(r,0,0,NULL),flow)||!uuid(vr_db_result_value(r,0,1,NULL),task)||
         !(v=vr_db_result_value(r,0,2,NULL))||!vr_db_result_value(r,0,3,NULL)||!vr_db_result_value(r,0,4,NULL))goto done;
     if(strcmp(v,"publish")){status=fail(e,400U,VR_ERROR_INVALID_ARGUMENT,"only an uncertain publish job can be reconciled");goto done;}
+    v=vr_db_result_value(r,0,3,NULL);
+    if(!v||strlen(v)>=sizeof(generation))goto done;
+    memcpy(generation,v,strlen(v)+1U);
     vr_db_result_free(r);r=NULL;
     if(!vr_db_transaction_query(tx,"SELECT id::text FROM tasks WHERE id=$1::uuid FOR UPDATE",1,(const char *const[]){task},&r,e)||!rows(r,1,1))goto done;
     vr_db_result_free(r);r=NULL;
@@ -164,11 +297,10 @@ unsigned int vr_v2_publish_unknown_resolve_draft(
     if(strcmp(ticket,"f"))goto done;
     if(!flow_unknown||!job_unknown){status=fail(e,409U,VR_ERROR_CONFLICT,"publish is not in UNKNOWN state");goto done;}
     vr_db_result_free(r);r=NULL;
-    /* A receipt is never synthesized. Acceptance needs full settlement,
-     * including linked original Bilibili ownership and parallel dubbing. */
-    if(accepted)goto held;
     if(!auth(db,a,id,cancel)||!identity(tx,a,e))goto held;
-
+    if(accepted){
+        if(!prepare_accept(tx,a,id,flow,task,generation,event,e))goto held;
+    }else{
     /* Private preimages verify every untouched physical field. No extra
      * mutation or locking beyond original order; one generated event ID. */
     if(!vr_db_transaction_query(tx,
@@ -183,6 +315,8 @@ unsigned int vr_v2_publish_unknown_resolve_draft(
         3,(const char *const[]){id,flow,task},&r,e)||!rows(r,1,4)||
         !uuid(vr_db_result_value(r,0,3,NULL),event))goto held;
     a->flow_before=snapshot(r,0);a->job_before=snapshot(r,1);a->task_before=snapshot(r,2);
+    vr_db_result_free(r);r=NULL;
+    }
     a->evidence=copy(evidence,evidence_len);a->external_id=copy(external_id,external_len);
     if(!a->flow_before||!a->job_before||!a->task_before||!a->evidence||(external_id&&!a->external_id))goto held;
     vr_db_result_free(r);r=NULL;
@@ -190,14 +324,17 @@ unsigned int vr_v2_publish_unknown_resolve_draft(
     memcpy(a->flow_id,flow,37U);memcpy(a->task_id,task,37U);memcpy(a->event_id,event,37U);
     a->attempt_active=true;*outcome=VR_V2_PUBLISH_UNKNOWN_ROLLBACK_UNCONFIRMED;
 
-    /* Keep exact Rust sequence: flow running, manual event, reset job,
-     * flow publish cursor. No task or provider write and no real retry. */
+    /* Both branches share exact flow running/manual event; the accepted
+     * path then settles the standalone stage, while rejection requeues. */
     if(!command(tx,"UPDATE vr2_workflows SET state='running',last_error=NULL,updated_at=now() WHERE id=$1::uuid",
         1,(const char *const[]){flow},true,e)||!auth(db,a,id,cancel)||!identity(tx,a,e)||
         !command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
-        " VALUES($3::uuid,$1::uuid,$2::uuid,'publish.manually_reconciled',jsonb_build_object('accepted',false,'external_id',$4::text,'evidence',$5::text))",
-        5,(const char *const[]){flow,id,event,a->external_id,a->evidence},true,e)||!auth(db,a,id,cancel)||!identity(tx,a,e)||
-        !command(tx,"UPDATE vr2_jobs SET state='pending',attempts=0,lease_token=NULL,lease_until=NULL,available_at=now(),last_error=NULL,updated_at=now() WHERE id=$1::uuid",
+        " VALUES($3::uuid,$1::uuid,$2::uuid,'publish.manually_reconciled',jsonb_build_object('accepted',$6::boolean,'external_id',$4::text,'evidence',$5::text))",
+        6,(const char *const[]){flow,id,event,a->external_id,a->evidence,accepted?"true":"false"},true,e)||!auth(db,a,id,cancel)||!identity(tx,a,e))goto held;
+    if(accepted){
+        if(!accept_tail(tx,db,a,id,flow,task,cancel,e))goto held;
+    }else{
+    if(!command(tx,"UPDATE vr2_jobs SET state='pending',attempts=0,lease_token=NULL,lease_until=NULL,available_at=now(),last_error=NULL,updated_at=now() WHERE id=$1::uuid",
         1,(const char *const[]){id},true,e)||!auth(db,a,id,cancel)||!identity(tx,a,e)||
         !command(tx,"UPDATE vr2_workflows SET current_stage='publish',updated_at=now() WHERE id=$1::uuid",
         1,(const char *const[]){flow},true,e))goto held;
@@ -212,8 +349,9 @@ unsigned int vr_v2_publish_unknown_resolve_draft(
         " AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=$3::uuid AND to_jsonb(t)=$6::jsonb)"
         " AND EXISTS(SELECT 1 FROM workflow_events WHERE id=$7::uuid AND workflow_id=$2::uuid AND job_id=$1::uuid"
         " AND kind='publish.manually_reconciled' AND details=jsonb_build_object('accepted',false,'external_id',$8::text,'evidence',$9::text))",
-        9,(const char *const[]){id,flow,task,a->flow_before,a->job_before,a->task_before,event,a->external_id,a->evidence},e)||
-        !identity(tx,a,e)||!auth(db,a,id,cancel))goto held;
+        9,(const char *const[]){id,flow,task,a->flow_before,a->job_before,a->task_before,event,a->external_id,a->evidence},e))goto held;
+    }
+    if(!identity(tx,a,e)||!auth(db,a,id,cancel))goto held;
 
     *outcome=VR_V2_PUBLISH_UNKNOWN_COMMIT_UNKNOWN;
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto held;}

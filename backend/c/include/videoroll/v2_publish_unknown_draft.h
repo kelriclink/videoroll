@@ -13,8 +13,8 @@ typedef enum {
     VR_V2_PUBLISH_UNKNOWN_COMMITTED
 } vr_v2_publish_unknown_outcome;
 
-/* Decoded native UnknownResolution only. accepted=true is held before
- * mutation: full settlement not migrated. No mint/route/auth integration.
+/* Decoded native UnknownResolution only. accepted=true is supported only for qualified
+ * standalone nonparallel no-linked-publish settlement; others held. No mint/route/auth integration.
  * NULL external ID means JSON null; evidence byte length excludes terminator.
  * All output storage must start empty. One-use private owner. */
 unsigned int vr_v2_publish_unknown_resolve_draft(
