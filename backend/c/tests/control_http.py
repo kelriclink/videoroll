@@ -110,6 +110,25 @@ def exercise(port):
     assert request(port,path) == replies[0], replies
     assert replies[0][2]["version"] == 1 and replies[0][2]["node_capacity"] == 6
     results.extend(replies)
+    # Serde-derived PolicyUpdate and nested DeviceProfile/LocalDeviceProfiles
+    # sequences have exact declaration order; only final bit_depth defaults.
+    device_fields=("enabled","slots","codec","quality","preset","rate_control","bitrate_kbps","bit_depth")
+    values=replies[0][2]["profiles"]
+    intel=[values["intel"][key] for key in device_fields[:-1]]
+    nvidia=[values["nvidia"][key] for key in device_fields]
+    positional=[intel,nvidia,values["allow_device_codec"],values["software_fallback"],
+                values["nvidia_uuid"],values["nvidia_min_free_mib"]]
+    accepted=request(port,path,json.dumps([1,positional]).encode())
+    assert accepted[0]==200 and accepted[2]["version"]==2 and accepted[2]["profiles"]==values,accepted
+    results.append(accepted)
+    bad=request(port,path,json.dumps([2,[intel[:-1],*positional[1:]]]).encode())
+    assert bad[0]==422 and request(port,path)==accepted,bad
+    results.append(bad)
+    # Stored serde_json::Value list representation is also accepted by Rust.
+    f.sql("UPDATE app_settings SET value_json="+f.literal(json.dumps(positional))+",version=3 WHERE key='render.local_devices'")
+    stored=request(port,path)
+    assert stored[0]==200 and stored[2]["version"]==3 and stored[2]["profiles"]==values,stored
+    results.append(stored)
     overview = "/api/v1/system/overview"
     assert request(port,overview,auth=False)[0] == 401
     result = request(port,overview)

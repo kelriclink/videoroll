@@ -122,30 +122,43 @@ static bool opt_number(yyjson_val *v,uint64_t max,opt_int *out){
     uint64_t n;if(!uint_value(v,max,&n))return false;
     *out=(opt_int){true,n};return true;
 }
-static bool parse_device(yyjson_val *v,device_profile_value *out){
+/* Serde-derived structures accept a sequence in declaration order. Only
+ * the final DeviceProfile.bit_depth has #[serde(default)] for an omitted
+ * sequence element; missing other positional fields remains a type error. */
+static yyjson_val *struct_field(yyjson_val *v,const char *name,size_t index){
+    return yyjson_is_arr(v)?yyjson_arr_get(v,index):last(v,name);
+}
+static bool struct_shape(yyjson_val *v,const char *const *keys,size_t min,size_t max,bool sequence){
+    if(yyjson_is_arr(v))return sequence&&yyjson_arr_size(v)>=min&&yyjson_arr_size(v)<=max;
+    return all_keys(v,keys,max);
+}
+static bool parse_device_shape(yyjson_val *v,device_profile_value *out,bool sequence){
     static const char *const keys[]={"enabled","slots","codec","quality","preset","rate_control","bitrate_kbps","bit_depth"};
-    if(!all_keys(v,keys,sizeof(keys)/sizeof(keys[0])))return false;
+    if(!struct_shape(v,keys,7U,8U,sequence))return false;
     device_profile_value x={0};
-    x.codec=string(last(v,"codec"));x.control=string(last(v,"rate_control"));
-    if(!x.codec.s||!x.control.s||!bool_value(last(v,"enabled"),&x.enabled)||
-       !uint_value(last(v,"slots"),UINT64_MAX,&x.slots)||
-       !opt_number(last(v,"quality"),UINT8_MAX,&x.quality)||
-       !opt_string(last(v,"preset"),&x.preset)||
-       !opt_number(last(v,"bitrate_kbps"),UINT32_MAX,&x.bitrate)||
-       !opt_number(last(v,"bit_depth"),UINT8_MAX,&x.depth))return false;
+    x.codec=string(struct_field(v,"codec",2U));x.control=string(struct_field(v,"rate_control",5U));
+    if(!x.codec.s||!x.control.s||!bool_value(struct_field(v,"enabled",0U),&x.enabled)||
+       !uint_value(struct_field(v,"slots",1U),UINT64_MAX,&x.slots)||
+       !opt_number(struct_field(v,"quality",3U),UINT8_MAX,&x.quality)||
+       !opt_string(struct_field(v,"preset",4U),&x.preset)||
+       !opt_number(struct_field(v,"bitrate_kbps",6U),UINT32_MAX,&x.bitrate)||
+       !opt_number(struct_field(v,"bit_depth",7U),UINT8_MAX,&x.depth))return false;
     *out=x;return true;
 }
-static bool parse_policy(yyjson_val *v,policy_value *out){
+static bool parse_device(yyjson_val *v,device_profile_value *out){return parse_device_shape(v,out,false);}
+static bool parse_policy_shape(yyjson_val *v,policy_value *out,bool sequence){
     static const char *const keys[]={"intel","nvidia","allow_device_codec","software_fallback","nvidia_uuid","nvidia_min_free_mib"};
-    if(!all_keys(v,keys,sizeof(keys)/sizeof(keys[0])))return false;
+    if(!struct_shape(v,keys,6U,6U,sequence))return false;
     policy_value x={0};
-    if(!parse_device(last(v,"intel"),&x.intel)||!parse_device(last(v,"nvidia"),&x.nvidia)||
-       !bool_value(last(v,"allow_device_codec"),&x.allow_device_codec)||
-       !bool_value(last(v,"software_fallback"),&x.software_fallback)||
-       !opt_string(last(v,"nvidia_uuid"),&x.uuid)||
-       !uint_value(last(v,"nvidia_min_free_mib"),UINT64_MAX,&x.min_free))return false;
+    if(!parse_device_shape(struct_field(v,"intel",0U),&x.intel,sequence)||
+       !parse_device_shape(struct_field(v,"nvidia",1U),&x.nvidia,sequence)||
+       !bool_value(struct_field(v,"allow_device_codec",2U),&x.allow_device_codec)||
+       !bool_value(struct_field(v,"software_fallback",3U),&x.software_fallback)||
+       !opt_string(struct_field(v,"nvidia_uuid",4U),&x.uuid)||
+       !uint_value(struct_field(v,"nvidia_min_free_mib",5U),UINT64_MAX,&x.min_free))return false;
     *out=x;return true;
 }
+static bool parse_policy(yyjson_val *v,policy_value *out){return parse_policy_shape(v,out,false);}
 static policy_value default_policy(void){
     return (policy_value){
       .intel={.enabled=true,.slots=2U,.codec=lit("av1"),.control=lit("auto")},
@@ -329,19 +342,18 @@ static bool unique_fields(yyjson_val *v){
         }
     }return true;
 }
-static bool policy_sequence(yyjson_val *v){
-    return yyjson_is_arr(v)||yyjson_is_arr(last(v,"intel"))||yyjson_is_arr(last(v,"nvidia"));
-}
+static bool unique_struct(yyjson_val *v){return yyjson_is_arr(v)||unique_fields(v);}
 int vr_local_render_update_decode_draft(const char *raw,size_t n,int32_t *version,char **profile,const char **semantic,vr_error *e){
     if(!version||!profile||*profile||!semantic||*semantic||!raw||n>INPUT_MAX)return fail(e,503,"render policy request outside qualified bounds");
     yyjson_doc *d=yyjson_read(raw,n,YYJSON_READ_NUMBER_AS_RAW);yyjson_mut_doc *out=NULL;
     if(!d)return fail(e,400,"render device policy JSON invalid");
-    yyjson_val *v=yyjson_doc_get_root(d),*p=last(v,"profiles");size_t count=0;int64_t expected=0;
+    yyjson_val *v=yyjson_doc_get_root(d),*p=struct_field(v,"profiles",1U);size_t count=0;int64_t expected=0;
     static const char *const keys[]={"expected_version","profiles"};policy_value data;int code=422;
-    if(!qualify(v,0,&count)||yyjson_is_arr(v)||policy_sequence(p)){code=fail(e,503,"render policy request outside qualified typed bounds");goto done;}
-    if(!all_keys(v,keys,2U)||!unique_fields(v)||!unique_fields(p)||!unique_fields(last(p,"intel"))||
-       !unique_fields(last(p,"nvidia"))||!int_value(last(v,"expected_version"),&expected)||expected<INT32_MIN||expected>INT32_MAX||
-       !parse_policy(p,&data)){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"render device policy data invalid");goto done;}
+    if(!qualify(v,0,&count)){code=fail(e,503,"render policy request outside qualified typed bounds");goto done;}
+    if(!struct_shape(v,keys,2U,2U,true)||!unique_struct(v)||!unique_struct(p)||
+       !unique_struct(struct_field(p,"intel",0U))||!unique_struct(struct_field(p,"nvidia",1U))||
+       !int_value(struct_field(v,"expected_version",0U),&expected)||expected<INT32_MIN||expected>INT32_MAX||
+       !parse_policy_shape(p,&data,true)){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"render device policy data invalid");goto done;}
     out=yyjson_mut_doc_new(NULL);yyjson_mut_val *encoded=out?encode_policy(out,data):NULL;
     if(!encoded){code=fail(e,500,"render policy encoding failed");goto done;}
     yyjson_mut_doc_set_root(out,encoded);size_t written=0;char *text=yyjson_mut_write(out,0U,&written);
@@ -356,8 +368,8 @@ int vr_local_render_policy_view_draft(const char *raw,size_t n,bool configured,i
     if(configured){
         d=yyjson_read(raw,n,YYJSON_READ_NUMBER_AS_RAW);size_t count=0;yyjson_val *root=d?yyjson_doc_get_root(d):NULL;
         if(!root){code=fail(e,400,"stored render device policy is invalid");goto done;}
-        if(!qualify(root,0,&count)||policy_sequence(root)){code=fail(e,503,"stored render device policy outside qualified bounds");goto done;}
-        if(!parse_policy(root,&p)){code=fail(e,400,"stored render device policy is invalid");goto done;}
+        if(!qualify(root,0,&count)){code=fail(e,503,"stored render device policy outside qualified bounds");goto done;}
+        if(!parse_policy_shape(root,&p,true)){code=fail(e,400,"stored render device policy is invalid");goto done;}
         const char *reason=validation_error(p);if(reason){code=fail(e,400,reason);goto done;}
     }
     out=yyjson_mut_doc_new(NULL);yyjson_mut_val *body=out?yyjson_mut_obj(out):NULL,*profiles=out?encode_policy(out,p):NULL;
