@@ -113,6 +113,13 @@ typedef int (*vr_multipart_field_visitor)(void *context,const char *name,const c
                                           bool filename_present,const char *bytes,size_t length);
 int vr_multipart_visit_fields(const char *boundary,const char *body,size_t length,size_t max_body,
                               const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context);
+/* Same ordered bounded multipart visitor, stricter canonical SAU subset:
+ * exactly one boundary parameter, explicit name, no duplicate/unknown
+ * disposition params or part headers except singleton ordinary Content-Type.
+ * Rejection of broader MIME grammar is a hold, not general parser parity. */
+bool vr_multipart_boundary_strict(const char *media,size_t length,char boundary[71]);
+int vr_multipart_visit_fields_strict(const char *boundary,const char *body,size_t length,size_t max_body,
+    const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context);
 
 /* Shared csv-core-compatible bounded memory reader, UTF-8 input already
  * validated by caller. Borrowed fields valid only during callback. */

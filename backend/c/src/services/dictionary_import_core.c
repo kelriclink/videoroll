@@ -1502,34 +1502,50 @@ typedef struct {
     piece file;char *filename,*fields;
 } multipart_upload;
 static void multipart_free(multipart_upload *u){free(u->filename);free(u->fields);}
-static bool mp_disposition(piece line,char name[MP_FIELD_MAX+1],char filename[MP_FIELD_MAX+1],bool *filename_present){
+static bool mp_disposition(piece line,char name[MP_FIELD_MAX+1],char filename[MP_FIELD_MAX+1],bool *filename_present,bool strict){
+    if(strict&&memchr(line.s,92,line.n))return false;
     mp_space(&line);piece kind=mp_next_token(&line);
     if(!form_ascii_eq(kind,"form-data"))return false;
     mp_space(&line);bool named=false;
     *filename_present=false;name[0]=0;filename[0]=0;
     while(line.n){
         char value[MP_FIELD_MAX+1];size_t n;piece key;
-        if(!mp_parameter(&line,&key,value,sizeof(value),&n,false)||!utf8((piece){value,n}))return false;
-        if(form_ascii_eq(key,"name")&&!named){memcpy(name,value,n+1U);named=true;}
-        else if(form_ascii_eq(key,"filename")&&!*filename_present){memcpy(filename,value,n+1U);*filename_present=true;}
+        bool valid=mp_parameter(&line,&key,value,sizeof(value),&n,false)&&utf8((piece){value,n});
+        /* Locked multer searches for a name substring before interpreting
+         * the parameters. A filename before the actual name can otherwise
+         * contain its own name-like text. Strict canonical field name first. */
+        if(valid&&strict&&!named&&!equal(key,literal("name")))valid=false;
+        if(valid){
+            if((strict?equal(key,literal("name")):form_ascii_eq(key,"name"))&&!named){memcpy(name,value,n+1U);named=true;}
+            else if((strict?equal(key,literal("filename")):form_ascii_eq(key,"filename"))&&!*filename_present){memcpy(filename,value,n+1U);*filename_present=true;}
+            else if(strict)valid=false;
+        }
+        if(strict)vr_crypto_clear(value,sizeof(value));
+        if(!valid)return false;
     }
-    return true;
+    return !strict||(named&&name[0]);
 }
-static bool mp_headers(piece h,char name[MP_FIELD_MAX+1],char filename[MP_FIELD_MAX+1],bool *filename_present){
-    bool disposition=false;
+static bool mp_headers(piece h,char name[MP_FIELD_MAX+1],char filename[MP_FIELD_MAX+1],bool *filename_present,bool strict){
+    bool disposition=false,media=false;
     while(h.n){
         const char *e=memmem(h.s,h.n,"\r\n",2U);
         size_t n=e?(size_t)(e-h.s):h.n;
         piece line={h.s,n};
         for(size_t i=0;i<n;++i){
             unsigned char c=(unsigned char)line.s[i];
-            if((c<32U&&c!='\t')||c==127U)return false;
+            if((c<32U&&c!='\t')||c==127U||(strict&&(c<32U||c>=127U)))return false;
         }
         piece key=mp_next_token(&line);
         if(!key.n||!mp_take(&line,':'))return false;
         if(form_ascii_eq(key,"content-disposition")){
-            if(disposition||!mp_disposition(line,name,filename,filename_present))return false;
+            if(disposition||!mp_disposition(line,name,filename,filename_present,strict))return false;
             disposition=true;
+        }else if(strict){
+            if(media||!form_ascii_eq(key,"content-type"))return false;
+            mp_space(&line);
+            while(line.n&&line.s[line.n-1U]==' ')--line.n;
+            if(!form_ascii_eq(line,"application/json")&&!form_ascii_eq(line,"text/plain"))return false;
+            media=true;
         }
         h.s+=n+(e?2U:0U);h.n-=n+(e?2U:0U);
     }
@@ -1566,7 +1582,7 @@ static int multipart_parse(const char *boundary,const char *body,size_t length,m
         if(!headers){if(remain.n>MP_HEADERS_MAX)status=413;goto done;}
         size_t header_n=(size_t)(headers-remain.s);
         char name[MP_FIELD_MAX+1],filename[MP_FIELD_MAX+1];bool filename_present;
-        if(!mp_headers((piece){remain.s,header_n},name,filename,&filename_present))goto done;
+        if(!mp_headers((piece){remain.s,header_n},name,filename,&filename_present,false))goto done;
         remain.s=headers+4;remain.n-=header_n+4U;
         const char *delimiter=memmem(remain.s,remain.n,marker,m);
         if(!delimiter)goto done;
@@ -1602,8 +1618,8 @@ done:
     return status;
 }
 
-int vr_multipart_visit_fields(const char *boundary,const char *body,size_t length,size_t max_body,
-                              const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context){
+static int multipart_visit(const char *boundary,const char *body,size_t length,size_t max_body,
+                              const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context,bool strict){
     if(!boundary||!body||!visit||!boundary[0]||strlen(boundary)>70U||length>max_body)return 400;
     char marker[75];size_t b=strlen(boundary),m=b+4U;
     memcpy(marker,"\r\n--",4);memcpy(marker+4,boundary,b);
@@ -1623,25 +1639,68 @@ int vr_multipart_visit_fields(const char *boundary,const char *body,size_t lengt
         if(!headers)return remain.n>MP_HEADERS_MAX?413:400;
         size_t header_n=(size_t)(headers-remain.s);
         char name[MP_FIELD_MAX+1],filename[MP_FIELD_MAX+1];bool filename_present;
-        if(!mp_headers((piece){remain.s,header_n},name,filename,&filename_present))return 400;
+        if(!mp_headers((piece){remain.s,header_n},name,filename,&filename_present,strict)){
+            if(strict){vr_crypto_clear(name,sizeof(name));vr_crypto_clear(filename,sizeof(filename));}
+            return 400;
+        }
         remain.s=headers+4;remain.n-=header_n+4U;
         const char *at=remain.s,*end=remain.s+remain.n,*delimiter=NULL;
         while(at<end){
-            if(cancelled&&atomic_load(cancelled))return 503;
+            if(cancelled&&atomic_load(cancelled)){
+                if(strict){vr_crypto_clear(name,sizeof(name));vr_crypto_clear(filename,sizeof(filename));}
+                return 503;
+            }
             const char *candidate=memmem(at,(size_t)(end-at),marker,m);
             if(!candidate)break;
             const char *after=candidate+m;
             if((size_t)(end-after)>=2U&&(!memcmp(after,"--",2U)||!memcmp(after,"\r\n",2U))){
                 delimiter=candidate;break;
             }
+            /* multer terminates at its first marker even when following
+             * boundary syntax is malformed. Never skip that first marker
+             * and reinterpret later bytes for the strict owned role. */
+            if(strict){
+                vr_crypto_clear(name,sizeof(name));vr_crypto_clear(filename,sizeof(filename));
+                return 400; /* strict caller holds this unqualified framing */
+            }
             at=candidate+1U;
         }
-        if(!delimiter)return 400;
+        if(!delimiter){
+            if(strict){vr_crypto_clear(name,sizeof(name));vr_crypto_clear(filename,sizeof(filename));}
+            return 400;
+        }
         size_t n=(size_t)(delimiter-remain.s);
         int status=visit(context,name,filename,filename_present,remain.s,n);
+        if(strict){vr_crypto_clear(name,sizeof(name));vr_crypto_clear(filename,sizeof(filename));}
         if(status!=200)return status;
         remain.s=delimiter+m;remain.n-=n+m;
     }
+}
+
+int vr_multipart_visit_fields(const char *boundary,const char *body,size_t length,size_t max_body,
+        const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context){
+    return multipart_visit(boundary,body,length,max_body,cancelled,visit,context,false);
+}
+int vr_multipart_visit_fields_strict(const char *boundary,const char *body,size_t length,size_t max_body,
+        const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context){
+    return multipart_visit(boundary,body,length,max_body,cancelled,visit,context,true);
+}
+bool vr_multipart_boundary_strict(const char *media,size_t length,char boundary[71]){
+    if(!media||!boundary)return false;
+    boundary[0]=0;
+    piece p={media,length};
+    if(p.n<19U||!form_ascii_eq((piece){p.s,19U},"multipart/form-data"))return false;
+    p.s+=19U;p.n-=19U;
+    char value[71];size_t n;piece name;
+    bool valid=mp_parameter(&p,&name,value,sizeof(value),&n,true)&&!p.n&&equal(name,literal("boundary"))&&
+        n&&n<=70U&&value[n-1U]!=' ';
+    for(size_t i=0;valid&&i<n;++i){
+        unsigned char c=(unsigned char)value[i];
+        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
+             strchr("'()+_,-./:=? ",(int)c)))valid=false;
+    }
+    if(valid)memcpy(boundary,value,n+1U);
+    vr_crypto_clear(value,sizeof(value));return valid;
 }
 
 static bool archive_key(const char *configured,const char *filename,char key[1025],char path[1026],const char **anchor,vr_error *error){
@@ -1804,7 +1863,7 @@ static int mp_stream_emit(vr_dictionary_upload_stream *s,const unsigned char *da
 }
 static int mp_stream_headers(vr_dictionary_upload_stream *s,vr_error *error){
     char filename[MP_FIELD_MAX+1U];bool has_filename=false;
-    if(!mp_headers((piece){s->headers,s->headers_n-4U},s->field_name,filename,&has_filename))
+    if(!mp_headers((piece){s->headers,s->headers_n-4U},s->field_name,filename,&has_filename,false))
         return mp_stream_fail(s,400,error,"malformed dictionary multipart upload");
     s->file_part=strcmp(s->field_name,"file")==0;s->field_n=0;
     if(s->file_part){
