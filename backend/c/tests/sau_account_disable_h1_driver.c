@@ -1,6 +1,6 @@
 /* Noninstalled synthetic fixture only. Guards inherited from typed account disable driver. */
 #define _GNU_SOURCE
-#include "videoroll/db.h"
+#include "videoroll/config.h"
 #include "../src/services/sau_account_disable_h1.h"
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -61,15 +61,11 @@ static bool private_net(void){
 int main(int argc,char **argv){
     (void)argv;
     const char *url=getenv("VR_SAU_INTAKE_FIXTURE_DATABASE_URL"),*root=getenv("VR_SAU_INTAKE_FIXTURE_ROOT"),*marker=getenv("VR_SAU_INTAKE_FIXTURE_MARKER");
-    struct stat st;vr_db_pool *db=NULL;vr_db_result *r=NULL;vr_error err={0};
+    struct stat st;vr_error err={0};
     if(argc!=1||!fixture_root(root)||lstat(root,&st)||!S_ISDIR(st.st_mode)||
        st.st_uid!=geteuid()||(st.st_mode&077U)||!marker||strlen(marker)!=32U||
        !hex32(marker)||!exact_fixture_url(url,root)||!clean_pg_env()||
-       !private_net()||!private_socket(root)||!vr_db_pool_open(url,1U,3U,&db,&err))return 2;
-    const char *p[]={marker};
-    bool guard=vr_db_query_params(db,"SELECT 1 FROM sau_direct_intake_fixture_marker WHERE marker=$1",1,p,&r,&err)&&vr_db_result_rows(r)==1U;
-    vr_db_result_free(r);vr_db_pool_close(db);
-    if(!guard)return 2;
+       !private_net()||!private_socket(root))return 2;
     int listener=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,IPPROTO_TCP);
     struct sockaddr_in addr={.sin_family=AF_INET,.sin_addr={.s_addr=htonl(INADDR_LOOPBACK)},.sin_port=0};
     socklen_t len=sizeof(addr);
@@ -81,5 +77,5 @@ int main(int argc,char **argv){
     printf("%u\n",(unsigned)ntohs(addr.sin_port));fflush(stdout);
     atomic_bool stop=false;
     vr_config cfg={.database_url=url,.legacy_internal_secret="synthetic-sau-intake-fixture-hmac-only"};
-    return vr_sau_account_disable_h1_run(listener,&cfg,&stop,&err)==0?0:3;
+    return vr_sau_account_disable_h1_run(listener,&cfg,root,marker,&stop,&err)==0?0:3;
 }

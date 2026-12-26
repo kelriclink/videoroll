@@ -74,3 +74,37 @@ Future isolated fixture:
   original 500), delayed extra/pipelined data, transport loss, concurrent
   login/account write ownership and default production entry remain
   unqualified. No claims of complete parity or normal runtime readiness.
+
+## Fixture ownership correction (source-only)
+
+The dedicated entry is deliberately **synthetic fixture-only**, not a
+production trusted-DB handle. Before libpq setup it requires the exact
+private /tmp fixture directory, owner-mode root, no-follow PG directory
+and socket identity, lowercase marker, exact synthetic password/Unix
+URI, no PG environment options, and loopback-only interface inventory.
+The connected libpq session must report the expected Unix directory,
+postgres database/user/port and the fixed client/server bind-mount socket
+pathname. Root/directory/socket identities are rechecked before transaction,
+before the account write, and before COMMIT.
+
+The previous marker query on a separate pool is removed. The same
+dedicated connection now executes a fixed public marker SELECT FOR SHARE
+inside the transaction before any account SQL. A missing/wrong marker
+or ownership uncertainty never reaches the account lock or UPDATE; the
+session is discarded, with no replay. A successful marker row stays
+locked through settlement. The private CMake target now explicitly links
+vr_app (config/error symbols).
+
+The differential harness now requires original Rust and private C binary
+SHA256 values and an explicit parent-network namespace, uses the B83/B88
+owned private PostgreSQL fixture rather than name-only Docker cleanup,
+retains the root on uncertain role/container cleanup, and traces/reaps
+each actual Rust/C role with the exact B88 process ownership checks.
+Raw receive and port/lock-holder line reads are bounded. The interactive
+lock holder is constrained to the checked private container ID and owned
+process group. New wrong-marker test expects private close and process
+failure with identical account/ledger bytes. No build or fixture was run;
+the revised invocation also requires --parent-netns, --rust-sha256 and
+--c-sha256. Production integration still requires independently qualified
+startup/DB ownership and a non-fixture controller; this code must not
+be pointed at production.

@@ -10,6 +10,10 @@
 #include <netinet/in.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <stddef.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -326,12 +330,102 @@ static int take_loopback(int listener,int *accepted_fd,vr_error *error){
     }
     *accepted_fd=fd;return 1;
 }
+/* The only current owner is a noninstalled synthetic fixture. Qualify the
+ * actual pathname and immutable root/directory/socket identities before
+ * libpq setup and keep their descriptors until the dedicated session closes.
+ * The marker check belongs to the mutation transaction, not a prior pool. */
+extern char **environ;
+typedef struct {
+    int root_fd,pg_fd;
+    const char *root;
+    char marker[33],pg_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    struct stat root_stat,pg_stat,socket_stat;
+} fixture;
+static bool same_inode(const struct stat *a,const struct stat *b){
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_mode==b->st_mode&&
+       a->st_uid==b->st_uid&&a->st_gid==b->st_gid;
+}
+static bool fixture_current(const fixture *f){
+    struct stat a,b,c,d,e;
+    return f->root_fd>=0&&f->pg_fd>=0&&!lstat(f->root,&a)&&!fstat(f->root_fd,&b)&&
+       !fstatat(f->root_fd,"pg",&c,AT_SYMLINK_NOFOLLOW)&&!fstat(f->pg_fd,&d)&&
+       !fstatat(f->pg_fd,".s.PGSQL.5432",&e,AT_SYMLINK_NOFOLLOW)&&
+       same_inode(&a,&f->root_stat)&&same_inode(&b,&f->root_stat)&&
+       same_inode(&c,&f->pg_stat)&&same_inode(&d,&f->pg_stat)&&
+       same_inode(&e,&f->socket_stat);
+}
+static bool lowercase_hex32(const char *p){
+    if(!p)return false;
+    for(size_t i=0;i<32U;i++)if(!p[i]||!strchr("0123456789abcdef",p[i]))return false;
+    return true;
+}
+static bool fixture_net(void){
+    struct ifaddrs *head=NULL;
+    if(getifaddrs(&head))return false;
+    bool ok=head!=NULL;
+    for(struct ifaddrs *i=head;i;i=i->ifa_next)
+        if(!i->ifa_name||strcmp(i->ifa_name,"lo")){ok=false;break;}
+    freeifaddrs(head);return ok;
+}
+static bool fixture_url(const char *url,const char *root){
+    static const char prefix[]="postgresql://postgres:",suffix[]="@localhost/postgres?host=";
+    if(!url||strncmp(url,prefix,sizeof(prefix)-1U))return false;
+    const char *p=url+sizeof(prefix)-1U;
+    if(!lowercase_hex32(p)||strncmp(p+32,suffix,sizeof(suffix)-1U))return false;
+    p+=32+sizeof(suffix)-1U;
+    char path[256];size_t n=0;
+    for(size_t i=0;root[i];i++){
+        if(root[i]=='/'){if(n+3U>=sizeof(path))return false;memcpy(path+n,"%2F",3);n+=3U;}
+        else{if(n+1U>=sizeof(path))return false;path[n++]=root[i];}
+    }
+    if(n+6U>=sizeof(path))return false;
+    memcpy(path+n,"%2Fpg",6U);return !strcmp(p,path);
+}
+static bool fixture_open(fixture *f,const char *root,const char *marker,const char *url){
+    static const char prefix[]="/tmp/vr-sau-intake-";
+    if(!root||strncmp(root,prefix,sizeof(prefix)-1U)||!marker||strlen(marker)!=32U||
+       !lowercase_hex32(marker))return false;
+    const char *p=root+sizeof(prefix)-1U;size_t n=strlen(p);
+    if(n<8U||n>32U)return false;
+    for(size_t i=0;i<n;i++)if(!strchr("abcdefghijklmnopqrstuvwxyz0123456789_",p[i]))return false;
+    for(char **e=environ;e&&*e;e++)if(!strncmp(*e,"PG",2))return false;
+    if(!fixture_url(url,root)||!fixture_net())return false;
+    f->root=root;memcpy(f->marker,marker,33U);
+    int k=snprintf(f->pg_path,sizeof(f->pg_path),"%s/pg",root);
+    int l=snprintf(f->socket_path,sizeof(f->socket_path),"%s/pg/.s.PGSQL.5432",root);
+    if(k<0||(size_t)k>=sizeof(f->pg_path)||l<0||(size_t)l>=sizeof(f->socket_path))return false;
+    f->root_fd=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(f->root_fd<0||fstat(f->root_fd,&f->root_stat)||!S_ISDIR(f->root_stat.st_mode)||
+       f->root_stat.st_uid!=geteuid()||(f->root_stat.st_mode&077U))return false;
+    f->pg_fd=openat(f->root_fd,"pg",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    return f->pg_fd>=0&&!fstat(f->pg_fd,&f->pg_stat)&&S_ISDIR(f->pg_stat.st_mode)&&
+       !fstatat(f->pg_fd,".s.PGSQL.5432",&f->socket_stat,AT_SYMLINK_NOFOLLOW)&&
+       S_ISSOCK(f->socket_stat.st_mode)&&fixture_current(f);
+}
+static bool fixture_connection(const fixture *f,PGconn *db){
+    struct sockaddr_un addr={0};
+    socklen_t len=sizeof(addr);
+    int fd=PQsocket(db);
+    if(!fixture_current(f)||fd<0||!PQhost(db)||strcmp(PQhost(db),f->pg_path)||
+       !PQport(db)||strcmp(PQport(db),"5432")||!PQdb(db)||strcmp(PQdb(db),"postgres")||
+       !PQuser(db)||strcmp(PQuser(db),"postgres")||getpeername(fd,(struct sockaddr *)&addr,&len)||
+       addr.sun_family!=AF_UNIX||len<=offsetof(struct sockaddr_un,sun_path)||len>sizeof(addr))return false;
+    size_t n=(size_t)len-offsetof(struct sockaddr_un,sun_path);
+    /* Linux can report the bound server-side name across the fixture's
+     * single bind mount rather than the client's path. Both are fixed
+     * spellings of the pinned synthetic socket; the marker is still
+     * validated in this connected session before any account SQL. */
+    return memchr(addr.sun_path,0,n)&&(!strcmp(addr.sun_path,f->socket_path)||
+       !strcmp(addr.sun_path,"/var/run/postgresql/.s.PGSQL.5432"));
+}
 /* A fixed transaction, matching the Rust disable_account -> account_busy
  * lock/order/soft-disable contract. No credential is selected or echoed.
  * Each PG call is polled against the original request deadline and socket.
  * Any protocol ambiguity destroys the dedicated connection, not a retry. */
 typedef struct {
     PGconn *db;
+    const fixture *owner;
     int peer;
     const atomic_bool *stop;
     int64_t deadline;
@@ -405,11 +499,20 @@ static int db_busy(operation *o,const char *query,int n,const char *const values
 static int disable_account(operation *o,const char *id,const char **body_json){
     PGresult *r=NULL;
     int status=-1;
-    if(PQtransactionStatus(o->db)!=PQTRANS_IDLE||
+    if(!fixture_connection(o->owner,o->db)||PQtransactionStatus(o->db)!=PQTRANS_IDLE||
        !db_command(o,"BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",NULL,"BEGIN")||
        !db_command(o,"SET LOCAL search_path TO pg_catalog, pg_temp",NULL,"SET")||
        !db_command(o,"SET LOCAL statement_timeout='3000ms'",NULL,"SET")||
        PQtransactionStatus(o->db)!=PQTRANS_INTRANS)goto done;
+    /* The private marker must exist in this exact session/transaction and
+     * remain locked against deletion/change before touching an account. */
+    const char *marker=o->owner->marker;
+    r=db_wire(o,"SELECT 1::text FROM public.sau_direct_intake_fixture_marker"
+              " WHERE marker COLLATE pg_catalog.\"C\"=$1::text COLLATE pg_catalog.\"C\" FOR SHARE",
+              1,&marker,PGRES_TUPLES_OK,NULL);
+    if(!r||PQnfields(r)!=1||!cell(r,0,"1")||
+       PQtransactionStatus(o->db)!=PQTRANS_INTRANS||!fixture_connection(o->owner,o->db))goto done;
+    PQclear(r);r=NULL;
     r=db_wire(o,VR_SAU_DISABLE_LOCK_SQL,1,&id,PGRES_TUPLES_OK,NULL);
     if(!r||PQnfields(r)!=2||PQntuples(r)>1||PQtransactionStatus(o->db)!=PQTRANS_INTRANS)goto done;
     if(!PQntuples(r)||(!cell(r,0,"douyin")&&!cell(r,0,"xiaohongshu")&&!cell(r,0,"kuaishou"))){
@@ -430,11 +533,12 @@ static int disable_account(operation *o,const char *id,const char **body_json){
     busy=db_busy(o,VR_SAU_DISABLE_PUBLISH_SQL,1,&id);
     if(busy<0)goto done;
     if(checking||busy){status=409;*body_json="{\"detail\":\"conflict: account is busy; wait for the current check or publish job\"}";goto rollback;}
-    if(!db_command(o,VR_SAU_DISABLE_UPDATE_SQL,id,"UPDATE 1")||
+    if(!fixture_connection(o->owner,o->db)||!db_command(o,VR_SAU_DISABLE_UPDATE_SQL,id,"UPDATE 1")||
        PQtransactionStatus(o->db)!=PQTRANS_INTRANS)goto done;
     /* Once COMMIT may be sent, no rollback or retry even if ACK is lost.
      * Only exact COMMIT tag and idle transaction with live peer can succeed. */
-    if(db_command(o,"COMMIT",NULL,"COMMIT")&&PQtransactionStatus(o->db)==PQTRANS_IDLE&&op_live(o)){
+    if(fixture_connection(o->owner,o->db)&&db_command(o,"COMMIT",NULL,"COMMIT")&&
+       PQtransactionStatus(o->db)==PQTRANS_IDLE&&op_live(o)){
         status=200;*body_json="{\"ok\":true}";
     }
     goto done;
@@ -453,7 +557,8 @@ static bool canonical_uuid(const char *raw,size_t len,char id[37]){
     }
     memcpy(id,raw,36U);id[36]='\0';return true;
 }
-static int serve(int fd,PGconn *db,const char *token,const atomic_bool *stop,bool *attempted){
+static int serve(int fd,PGconn *db,const fixture *owner,const char *token,
+                 const atomic_bool *stop,bool *attempted){
     frame *f=calloc(1,sizeof(*f));
     int result=-1;
     int64_t now=clock_ms();
@@ -482,7 +587,7 @@ static int serve(int fd,PGconn *db,const char *token,const atomic_bool *stop,boo
     if(!status&&(!live(stop,deadline)||!peer_idle(fd)))status=-1;
     if(!status){
         *attempted=true; /* at most one business transaction per owner */
-        operation o={.db=db,.peer=fd,.stop=stop,.deadline=deadline};
+        operation o={.db=db,.owner=owner,.peer=fd,.stop=stop,.deadline=deadline};
         status=disable_account(&o,id,&json);
     }
     if(status>0&&live(stop,deadline))result=respond(fd,status,NULL,json,stop,deadline);
@@ -493,8 +598,9 @@ done:
 }
 static void quiet_notice(void *opaque,const char *message){(void)opaque;(void)message;}
 int vr_sau_account_disable_h1_run(int listener,const vr_config *config,
-        const atomic_bool *stop,vr_error *error){
+        const char *fixture_root,const char *fixture_marker,const atomic_bool *stop,vr_error *error){
     PGconn *db=NULL;
+    fixture owner={.root_fd=-1,.pg_fd=-1};
     char token[68]={0};
     int result=-1;
     bool attempted=false;
@@ -508,12 +614,13 @@ int vr_sau_account_disable_h1_run(int listener,const vr_config *config,
     /* Qualified ASCII-only secret (original Rust Unicode trim/subcase held). */
     for(size_t i=0;i<sn;i++)if((unsigned char)secret[i]<32U||(unsigned char)secret[i]>=127U)goto done;
     if(!vr_auth_internal_service_token(config,token,sizeof(token),error)||strlen(token)!=67U)goto done;
-    /* Trusted immutable startup configuration only, no user/request endpoint.
-     * Blocking connection setup is outside request lifetime. No SQL at startup. */
+    /* Only the exact disposable socket URL and private owner root can reach
+     * libpq. Blocking setup is outside request lifetime; no SQL at startup. */
+    if(!fixture_open(&owner,fixture_root,fixture_marker,url))goto done;
     const char *keys[]={"dbname","connect_timeout","application_name",NULL};
     const char *vals[]={url,"10","videoroll-c-sau-disable-private",NULL};
     db=PQconnectdbParams(keys,vals,1);
-    if(!db||PQstatus(db)!=CONNECTION_OK||PQsetnonblocking(db,1)!=0||
+    if(!db||PQstatus(db)!=CONNECTION_OK||!fixture_connection(&owner,db)||PQsetnonblocking(db,1)!=0||
        PQtransactionStatus(db)!=PQTRANS_IDLE||PQisBusy(db)||
        !PQparameterStatus(db,"client_encoding")||strcmp(PQparameterStatus(db,"client_encoding"),"UTF8")||
        !PQparameterStatus(db,"server_encoding")||strcmp(PQparameterStatus(db,"server_encoding"),"UTF8"))goto done;
@@ -525,13 +632,16 @@ int vr_sau_account_disable_h1_run(int listener,const vr_config *config,
         }
         int fd,got=take_loopback(listener,&fd,error);
         if(got<0)goto done;
-        if(got==1&&serve(fd,db,token,stop,&attempted)<0)goto done;
+        if(got==1&&serve(fd,db,&owner,token,stop,&attempted)<0)goto done;
     }
     result=0;
 done:
     /* Discard the exact session regardless of DB/response result. A failed
      * RESULT read cannot prove whether COMMIT was received. No replay. */
     if(db)PQfinish(db);
+    if(owner.pg_fd>=0&&close(owner.pg_fd))result=-1;
+    if(owner.root_fd>=0&&close(owner.root_fd))result=-1;
+    vr_crypto_clear(owner.marker,sizeof(owner.marker));
     if(listener>=0&&close(listener))result=-1;
     vr_crypto_clear(token,sizeof(token));
     if(result<0&&error)vr_error_set(error,VR_ERROR_UNAVAILABLE,"private SAU account disable held or delivery uncertain");
