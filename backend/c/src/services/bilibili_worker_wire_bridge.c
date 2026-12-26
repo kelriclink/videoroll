@@ -340,8 +340,8 @@ done:
         vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
         if(!ok)return false;
         if(reserved)return current(b,e);
-        int64_t now=milliseconds();int64_t sleep_ms=(int64_t)(fmin(2.0,fmax(0.05,delay))*1000.0);
-        if(now<0||now+sleep_ms>=b->deadline)return false;
+        int64_t monotonic_now=milliseconds();int64_t sleep_ms=(int64_t)(fmin(2.0,fmax(0.05,delay))*1000.0);
+        if(monotonic_now<0||monotonic_now+sleep_ms>=b->deadline)return false;
         struct timespec t={sleep_ms/1000,(long)(sleep_ms%1000)*1000000L};
         if(nanosleep(&t,NULL)!=0&&errno!=EINTR)return false;
     }return false;
