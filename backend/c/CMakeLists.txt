@@ -919,6 +919,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_library(vr_v2_workflow_pause_draft STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_pause_draft.c)
         target_link_libraries(vr_v2_workflow_pause_draft PRIVATE vr_v2_workflow_read vr_services)
         target_compile_options(vr_v2_workflow_pause_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+        # Dormant native V2 external completion/replay, no route activation.
+        add_library(vr_v2_external_complete_draft STATIC EXCLUDE_FROM_ALL src/services/v2_external_complete_draft.c)
+        target_link_libraries(vr_v2_external_complete_draft PRIVATE vr_db vr_app vr_yyjson m)
+        target_compile_options(vr_v2_external_complete_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant fixed RAG V2 settings owner, no active HTTP/installation.
         add_library(vr_rag_settings_v2_draft STATIC EXCLUDE_FROM_ALL src/services/rag_settings_v2_draft.c)
         target_link_libraries(vr_rag_settings_v2_draft PRIVATE vr_db vr_app vr_yyjson)
