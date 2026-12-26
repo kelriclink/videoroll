@@ -28,6 +28,12 @@ static bool manual_scan_continuation(const vr_youtube_subscription_due *d,const 
     return !a||(manual_scan_authority(a,d->database,cancel)&&a->consumed&&a->commit_ack&&a->handed_off&&
        d->manual_cancel==cancel&&!strcmp(d->uuid,a->source_uuid)&&!strcmp(d->token,a->token));
 }
+bool vr_v2_youtube_manual_scan_handoff_matches(const vr_youtube_subscription_due *d,const vr_v2_manual_scan_owner *owner,
+    vr_db_pool *db,const atomic_bool *cancel,char source_uuid[37],int64_t *ttl){
+    if(!d||!owner||!source_uuid||!ttl||d->manual_owner!=owner||d->database!=db||
+       !manual_scan_continuation(d,cancel)||d->consumed)return false;
+    memcpy(source_uuid,d->uuid,37U);*ttl=d->ttl;return true;
+}
 static int manual_scan_fail(vr_error *e,int status,const char *msg){
     vr_error_set(e,status==400?VR_ERROR_INVALID_ARGUMENT:status==409?VR_ERROR_CONFLICT:status==503?VR_ERROR_UNAVAILABLE:VR_ERROR_INTERNAL,"%s",msg);return status;
 }

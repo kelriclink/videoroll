@@ -11,4 +11,6 @@ typedef enum {
 int vr_v2_youtube_manual_scan_claim_draft(vr_db_pool *,const vr_v2_manual_scan_owner *,
     const char *decoded_source_uuid,const atomic_bool *,vr_v2_manual_scan_outcome *,
     vr_youtube_subscription_due **continuation,vr_error *);
+bool vr_v2_youtube_manual_scan_handoff_matches(const vr_youtube_subscription_due *,const vr_v2_manual_scan_owner *,
+    vr_db_pool *,const atomic_bool *,char source_uuid[37],int64_t *ttl);
 #endif
