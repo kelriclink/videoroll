@@ -509,10 +509,11 @@ bool vr_remote_asr_admission_close(vr_remote_asr_admission **owned,vr_error *e){
  * this exact admission controller; no endpoint/media/key in public API. */
 #include "remote_asr_wire_private.h"
 #include "videoroll/model_usage.h"
+#include "remote_asr_normalize.inc"
 static bool wire_join_authority(void){return false;}
 void vr_remote_asr_wire_result_clear(vr_remote_asr_wire_result *r){
     if(!r||r->retained||r->ownership_uncertain)return;
-    yyjson_doc_free(r->provider_value);*r=(vr_remote_asr_wire_result){0};
+    norm_free(r->normalized);yyjson_doc_free(r->provider_value);*r=(vr_remote_asr_wire_result){0};
 }
 #if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
     defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
@@ -583,7 +584,7 @@ bool vr_remote_asr_wire_claim(vr_remote_asr_admission *a,const vr_remote_asr_wir
 }
 void vr_remote_asr_wire_run(vr_remote_asr_admission *a,vr_remote_asr_wire_owner *o,const atomic_bool *c,
     vr_remote_asr_wire_result *out,vr_error *e){
-    if(!out||out->retained||out->provider_value||out->ownership_uncertain||out->disposition!=VR_REMOTE_ASR_HELD)return;
+    if(!out||out->retained||out->provider_value||out->normalized||out->ownership_uncertain||out->disposition!=VR_REMOTE_ASR_HELD)return;
     if(!authority()||!wire_join_authority()||!e){(void)held(e);return;}
 #if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
     defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
@@ -613,6 +614,12 @@ void vr_remote_asr_wire_run(vr_remote_asr_admission *a,vr_remote_asr_wire_owner 
         vr_remote_asr_disposition disposition=vr_remote_asr_attempt_finish(a,&observed,c,e);
         if(disposition==VR_REMOTE_ASR_RESPONSE){
             if(r.model.outcome!=VR_MODEL_SUCCESS||!r.model.envelope){yyjson_doc_free(r.model.envelope);out->ownership_uncertain=true;out->disposition=poison(a,e);return;}
+            /* Mint exactly once only from the confirmed, quiesced, usage-
+             * recorded actual response. No public Value-to-result path. */
+            if(norm_authority()){
+                norm_receipt receipt={.admission=a,.owner=o,.doc=r.model.envelope,.sequence=permit.sequence};
+                out->normalized=norm_consume(&receipt);
+            }
             out->provider_value=r.model.envelope;out->disposition=disposition;return;
         }
         yyjson_doc_free(r.model.envelope);

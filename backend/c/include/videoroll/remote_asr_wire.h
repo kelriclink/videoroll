@@ -7,9 +7,13 @@
  * provider Value, never normalized ASR segments or job completion. */
 typedef struct vr_remote_asr_wire_owner vr_remote_asr_wire_owner;
 typedef struct vr_remote_asr_wire_retained vr_remote_asr_wire_retained;
+typedef struct vr_remote_asr_normalized vr_remote_asr_normalized;
 typedef struct {
     vr_remote_asr_disposition disposition;
     yyjson_doc *provider_value;
+    /* Opaque B218 typed response; separate from transport RESPONSE.
+     * No caller/accessor or job completion exists. */
+    vr_remote_asr_normalized *normalized;
     vr_remote_asr_wire_retained *retained;
     bool ownership_uncertain;
 } vr_remote_asr_wire_result;

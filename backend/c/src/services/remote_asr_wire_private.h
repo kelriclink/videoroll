@@ -15,6 +15,9 @@ struct vr_remote_asr_wire_owner {
     const char *selected_key;size_t key_length;
     int32_t batch_size,min_silence,speech_pad;
     double vad_threshold;
+    /* Future owner pins exact input chunk duration and clamped options. */
+    double audio_duration,max_segment_seconds;size_t max_segment_chars;
+    bool normalized_options_owned;
     bool vad_filter,condition_previous;
     vr_db_pool *usage_pool;pthread_mutex_t *usage_lane;
     int fd;uint64_t dev,ino,mount,size,nlink;
