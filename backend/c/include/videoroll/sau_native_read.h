@@ -5,6 +5,7 @@
 /* Standalone native SAU account DTO read only; never select storage secrets. */
 unsigned int vr_sau_native_accounts(vr_db_pool *,const char *platform,const atomic_bool *,char **body);
 unsigned int vr_sau_native_session(vr_db_pool *,const char *id,const atomic_bool *,char **body);
+unsigned int vr_sau_native_recheck(vr_db_pool *,const char *,const atomic_bool *,char **);
 /* Native login cancellation only. Account disable remains disconnected. */
 unsigned int vr_sau_native_session_cancel(vr_db_pool *,const char *id,const atomic_bool *,char **body);
 unsigned int vr_sau_native_account_disable(vr_db_pool *,const char *id,const atomic_bool *,char **body);

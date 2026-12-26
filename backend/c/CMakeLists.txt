@@ -167,6 +167,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/sau_direct_admission.c
         src/services/bili_p2_admission.c
         src/services/sau_native_read.c
+        src/services/sau_check_admission.c
         src/services/sau_login_service.c
         src/services/publish_meta.c
         src/services/publish_draft.c

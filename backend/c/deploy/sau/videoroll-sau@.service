@@ -1,0 +1,16 @@
+[Unit]
+Description=VideoRoll local SAU %i
+After=network.target
+
+[Service]
+User=videoroll
+Group=videoroll
+WorkingDirectory=/opt/videoroll/runtime/sau-check
+EnvironmentFile=/opt/videoroll/config/rust.env
+ExecStart=/usr/bin/python3 -I /opt/videoroll/runtime/sau-check/start.py %i
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

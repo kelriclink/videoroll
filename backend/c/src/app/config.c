@@ -209,6 +209,7 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
             "C SAU native check/login/publish and browser outbox are not migrated");
         return false;
     }
+    config->sau_external_checker=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_CHECKER");
     config->sau_login_cancel_allowed=env_exact_true("VIDEOROLL_C_SAU_LOGIN_CANCEL");
     const char *bind=getenv("VIDEOROLL_V2_SAU_BIND");
     if(!select_http_socket(config,bind,error))return false;
@@ -221,8 +222,8 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
     struct in_addr v4;struct in6_addr v6;
     bool loopback=(inet_pton(AF_INET,config->bind_host,&v4)==1&&(ntohl(v4.s_addr)>>24U)==127U)||
         (inet_pton(AF_INET6,config->bind_host,&v6)==1&&IN6_IS_ADDR_LOOPBACK(&v6));
-    if(!loopback && config->sau_login_cancel_allowed){
-        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU login cancellation requires a local listener");
+    if(!loopback && (config->sau_login_cancel_allowed || config->sau_external_checker)){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU mutations require a local listener");
         return false;
     }
     if(!loopback&&!env_exact_true("VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND")){

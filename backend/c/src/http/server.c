@@ -114,7 +114,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -283,6 +283,8 @@ static void *workdir_job_run(void *argument) {
     } else if (job->social_accounts) {
         if (job->kind==VR_FS_SOCIAL_ACCOUNT_DELETE)
             job->status=vr_social_account_delete(context->config,job->session_id,&job->cancelled,&job->body);
+        else if (job->kind==VR_FS_SAU_RECHECK)
+            job->status=vr_sau_native_recheck(context->database,job->session_id,&job->cancelled,&job->body);
         else if (job->kind==VR_FS_SOCIAL_ACCOUNT_CHECK)
             job->status=vr_social_account_check(context->config,job->session_id,&job->cancelled,&job->body);
         else if (job->kind==VR_FS_SAU_ACCOUNT_DISABLE)
@@ -5726,14 +5728,14 @@ static int sau_native_dispatch(struct lws *wsi, vr_http_session *session, vr_htt
     if(login_session && (!strcmp(session->method,"GET") || !strcmp(session->method,"HEAD") ||
        (context->config->sau_login_cancel_allowed && !strcmp(session->method,"DELETE"))))
         return sau_native_session_handler(wsi,session,context);
-    /* Rust recheck first extracts Path<Uuid>, then rejects unless its check
-     * runtime was enabled. C startup forbids that runtime unconditionally:
-     * only this disabled/no-effect branch is reachable. Never read the body,
-     * query a row or enqueue anything, even if a decoded path aliases it. */
+    /* Match Rust path extraction before checking worker availability. */
     if(recheck&&!strcmp(session->method,"POST")){
         char id[37],message[VR_HTTP_PATH_CAPACITY+256U];
         if(!read_uuid_from_path(session->path,"/accounts/","account_id","/check",id,message))
             return sau_native_reply(wsi,session,400U,message,"text/plain; charset=utf-8");
+        if (context->config->sau_external_checker)
+            return start_deferred_job_impl(wsi,session,context,true,NULL,id,false,false,false,false,false,true,
+                                           VR_FS_SAU_RECHECK,NULL,NULL);
         return sau_native_reply(wsi,session,409U,
             "{\"detail\":\"conflict: native SAU account check worker not explicitly enabled\"}","application/json");
     }

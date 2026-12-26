@@ -140,3 +140,16 @@ This switch starts no browser and does not enable account deletion.
 Run `tests/sau_cancel_http.py` with the C binary and the Rust SAU executable
 beside the configured Rust test binary. It uses synthetic rows and a
 disposable socket-only database.
+
+### C SAU recheck admission with the Rust executor
+
+The standalone local SAU service accepts authenticated POST requests to
+`/accounts/{account_id}/check` when `VIDEOROLL_C_SAU_EXTERNAL_CHECKER=true`.
+Default off. Run one Rust checker on the same database before enabling it.
+The C service locks the account, checks login and publishing conflicts and
+reuses pending jobs. The checker owns browser execution and lease recovery.
+The optional C orchestrator proxy is independent of this standalone route.
+The systemd pair in deploy/sau uses loopback ports 18087 (C) and 18088
+(Rust), the existing rust.env, and /opt/videoroll/runtime/sau-check with
+both binaries, start.py, conf.py, and service-owned cookies and logs folders.
+Test with tests/sau_check_http.py against disposable PG and a synthetic CLI.
