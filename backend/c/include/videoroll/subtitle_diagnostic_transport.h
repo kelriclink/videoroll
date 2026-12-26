@@ -25,4 +25,11 @@ bool vr_subtitle_diagnostic_https_post(const char *endpoint,const char *token,si
 bool vr_subtitle_diagnostic_asr_post(const char *endpoint,const char *token,size_t token_n,
     const char *payload,size_t payload_n,bool multipart,const atomic_bool *cancel,
     vr_subtitle_diagnostic_result *out,vr_error *error);
+/* B228 only. Hard off unminted wire owner; no other caller's limits
+ * are enlarged. Exact one attempted 90s/5MiB raw HTTPS JSON POST. */
+#define VR_RAG_EMBEDDING_RESPONSE_CAP (5U*1024U*1024U)
+typedef struct vr_rag_embedding_wire_owner vr_rag_embedding_wire_owner;
+bool vr_rag_embedding_https_post(vr_rag_embedding_wire_owner *,const char *url,
+    const char *token,size_t token_n,const char *payload,size_t payload_n,
+    const atomic_bool *cancel,vr_subtitle_diagnostic_result *out,vr_error *error);
 #endif

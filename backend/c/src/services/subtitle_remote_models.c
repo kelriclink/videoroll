@@ -462,13 +462,13 @@ void vr_subtitle_diagnostic_result_clear(vr_subtitle_diagnostic_result *out) {
 }
 static bool diagnostic_post(const char *url,const char *token,size_t token_n,
     const char *payload,size_t payload_n,const char *user_agent,uint64_t timeout_ms,
-    size_t max_bytes,bool chat,bool raw_wire,bool multipart,const atomic_bool *cancel,
+    size_t max_bytes,bool chat,bool raw_wire,bool multipart,bool rag_wire,const atomic_bool *cancel,
     vr_subtitle_diagnostic_result *out,vr_error *e) {
     if(!out)return false;
     memset(out,0,sizeof(*out));out->model.outcome=VR_MODEL_LOCAL_ERROR;
 #if !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
     (void)url;(void)token;(void)token_n;(void)payload;(void)payload_n;(void)user_agent;
-    (void)timeout_ms;(void)max_bytes;(void)chat;(void)raw_wire;(void)multipart;(void)cancel;
+    (void)timeout_ms;(void)max_bytes;(void)chat;(void)raw_wire;(void)multipart;(void)rag_wire;(void)cancel;
     vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle provider execution is not qualified");
     return false;
 #else
@@ -476,7 +476,9 @@ static bool diagnostic_post(const char *url,const char *token,size_t token_n,
      * No arbitrary caller-selected agent/header, proxies, redirects or test
      * loopback reuse. Request-derived URLs must undergo admission separately. */
     if(!url||strlen(url)>BASE_MAX||!raw_clean(url,strlen(url))||
-       !payload||!payload_n||payload_n>256U*1024U||!max_bytes||max_bytes>CATALOG_FRAME_MAX||
+       !payload||!payload_n||payload_n>256U*1024U||!max_bytes||
+       max_bytes>(rag_wire?VR_RAG_EMBEDDING_RESPONSE_CAP:CATALOG_FRAME_MAX)||
+       (rag_wire&&(!raw_wire||multipart||chat||user_agent||timeout_ms!=90000U||max_bytes!=VR_RAG_EMBEDDING_RESPONSE_CAP))||
        timeout_ms<1000U||timeout_ms>600000U||(token_n&&!token)||token_n>8192U||
        (user_agent&&strcmp(user_agent,"Index-Translate-Client/1.0"))||
        (multipart&&!raw_wire)||(raw_wire&&(chat||user_agent))) {
@@ -591,7 +593,7 @@ bool vr_subtitle_diagnostic_https_post(const char *url,const char *token,size_t 
     size_t max_bytes,bool chat,const atomic_bool *cancel,
     vr_subtitle_diagnostic_result *out,vr_error *e){
     return diagnostic_post(url,token,token_n,payload,payload_n,user_agent,timeout_ms,max_bytes,
-        chat,false,false,cancel,out,e);
+        chat,false,false,false,cancel,out,e);
 }
 bool vr_subtitle_diagnostic_asr_post(const char *url,const char *token,size_t token_n,
     const char *payload,size_t payload_n,bool multipart,const atomic_bool *cancel,
@@ -603,8 +605,45 @@ bool vr_subtitle_diagnostic_asr_post(const char *url,const char *token,size_t to
     vr_error_set(e,VR_ERROR_UNAVAILABLE,"ASR diagnostic wire execution is not qualified");return false;
 #else
     return diagnostic_post(url,token,token_n,payload,payload_n,NULL,30000U,2U*1024U*1024U,
-        false,true,multipart,cancel,out,e);
+        false,true,multipart,false,cancel,out,e);
 #endif
+}
+
+/* B228 private one-shot raw POST owner. No issuer or runtime constructor.
+ * Exact endpoint + payload + config token + cancellation identity must be
+ * retained by a future admitted owner; a caller cannot mint this proof. */
+struct vr_rag_embedding_wire_owner {
+    const char *url,*token,*payload;
+    size_t token_n,payload_n;
+    const atomic_bool *cancel;
+    atomic_bool consumed;
+};
+static bool rag_embedding_wire_authority(const vr_rag_embedding_wire_owner *o){(void)o;return false;}
+bool vr_rag_embedding_https_post(vr_rag_embedding_wire_owner *owner,const char *url,const char *token,size_t token_n,
+    const char *payload,size_t payload_n,const atomic_bool *cancel,vr_subtitle_diagnostic_result *out,vr_error *e){
+    if(!rag_embedding_wire_authority(owner)){
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"native RAG embedding wire authority held");return false;
+    }
+    if(!owner||!url||!payload||!out||!cancel||atomic_load(cancel)||owner->cancel!=cancel||
+       !owner->url||strcmp(owner->url,url)||owner->token!=token||owner->token_n!=token_n||
+       !owner->payload||owner->payload_n!=payload_n||memcmp(owner->payload,payload,payload_n)||
+       out->attempted||out->raw||out->model.envelope)return false;
+    bool unused=false;
+    if(!atomic_compare_exchange_strong(&owner->consumed,&unused,true))return false;
+    bool finished=diagnostic_post(url,token,token_n,payload,payload_n,NULL,90000U,
+        VR_RAG_EMBEDDING_RESPONSE_CAP,false,true,false,true,cancel,out,e);
+    if(!rag_embedding_wire_authority(owner)||atomic_load(cancel)){
+        /* Discard sensitive body, never erase the exact observed
+         * receipt classification/status/length on failed handoff. */
+        bool attempted=out->attempted,complete=out->raw_complete,timeout=out->timeout;
+        long status=out->model.status;size_t length=out->raw_length;
+        vr_model_outcome outcome=out->model.outcome;bool oversized=out->model.oversized_declared;
+        vr_subtitle_diagnostic_result_clear(out);
+        out->attempted=attempted;out->raw_complete=complete;out->raw_length=length;
+        out->model.status=status;out->model.outcome=outcome;out->model.oversized_declared=oversized;
+        out->timeout=timeout;return false;
+    }
+    return finished;
 }
 
 /* B112 source-only HF probe/manifest GET. Uses B85 validated direct public
