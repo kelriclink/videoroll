@@ -185,3 +185,27 @@ For offline testing, enable all three provider test build options and use
 the Linux `asr-offline` target with `tests/translate_mock_http.py`. The
 fixture checks both HTTP roles, model selection, fallback, error handling
 and usage totals against isolated PostgreSQL. It never contacts a provider.
+
+### V1 knowledge writes
+
+Build with `VR_WITH_KNOWLEDGE_WRITES=ON` and set
+`VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES=1` or `true` to allow
+authenticated POST requests to `knowledge/items`, `knowledge/import`,
+`knowledge/rebuild-embeddings` and `dictionaries/promote` under
+`/api/v1/subtitle/` or the standalone `/subtitle/` prefix.
+The build option defaults off. The remote path uses the stored
+`subtitle.translate` OpenAI-compatible settings and the existing
+`SUBTITLE_RAG_EMBEDDING_API_KEY` fallback. Local inference stays disabled.
+
+The worker has a 210 second budget including retries. It checks for enough
+time for three provider attempts plus five seconds before each embedding.
+Imports commit per successful item. Check already imported rows before
+retrying an interrupted batch, especially documents. Rebuilds commit once
+and use a savepoint per update. A failed remote embedding preserves any
+previous vector on a term update. Documents require a successful embedding.
+
+Enable the ASR and embedding test options above for the Linux `asr-offline`
+target. With that target as `VIDEOROLL_C_TEST_BINARY` and a matching
+`VIDEOROLL_RUST_TEST_BINARY`, run `tests/knowledge_mock_http.py`. It uses
+an isolated pgvector database, compares keyless responses to Rust and tests
+remote writes with the link-time mock.

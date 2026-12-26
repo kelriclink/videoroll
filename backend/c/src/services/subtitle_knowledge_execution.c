@@ -8,7 +8,7 @@
 #include <string.h>
 #include <stdio.h>
 
-static int held(vr_error *e){
+static inline int held(vr_error *e){
     vr_error_set(e,VR_ERROR_UNAVAILABLE,"knowledge embedding writes are not qualified");return 501;
 }
 #if defined(VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES) && VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES == 1 && \
@@ -169,6 +169,8 @@ int vr_knowledge_import_execute_rows(vr_db_pool *db,const char *format,yyjson_va
             ++imported;
         }else{
             char index[32];(void)snprintf(index,sizeof(index),"%zu",i+1U);++failed;
+            char message[384];
+            if(code==502)detail=embed_error(e,message);
             if(!row_error(d,errors,50U,"row",index,code==200?"knowledge upsert missing id":detail?detail:"knowledge upsert failed"))goto done;
         }
     }
@@ -219,8 +221,8 @@ int vr_knowledge_rebuild_execute(vr_db_pool *db,const char *item_type,const char
     if(!command(select_tx,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",e)||
        !command(select_tx,"SET LOCAL statement_timeout='5000ms'",e)||
        !vr_db_transaction_query(select_tx,count_sql,3,params,&proof,e)||vr_db_result_rows(proof)!=1U)goto select_end;
-    const char *budget=vr_db_result_value(proof,0,1,NULL);
-    if(!budget||(strcmp(budget,"t")&&strcmp(budget,"true"))){rc=501;goto select_end;}
+    const char *selection_budget=vr_db_result_value(proof,0,1,NULL);
+    if(!selection_budget||(strcmp(selection_budget,"t")&&strcmp(selection_budget,"true"))){rc=501;goto select_end;}
     if(!vr_db_transaction_query(select_tx,sql,3,params,&rows,e))goto select_end;
     const char *cnt=vr_db_result_value(proof,0,0,NULL);
     if(!cnt||strtoull(cnt,NULL,10)!=vr_db_result_rows(rows))goto select_end;

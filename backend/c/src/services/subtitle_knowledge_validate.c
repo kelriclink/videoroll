@@ -54,7 +54,7 @@ static bool semantic(yyjson_val *const values[],const atomic_bool *cancelled,con
     }
     return true;
 }
-int vr_knowledge_upsert_validate(const char *body,size_t length,const atomic_bool *cancelled,
+int vr_knowledge_upsert_check(const char *body,size_t length,const atomic_bool *cancelled,
                                  const char **detail,bool *plain) {
     if(!detail||!plain)return 500;
     *detail="Failed to parse the request body as JSON";*plain=true;
@@ -107,13 +107,19 @@ int vr_knowledge_upsert_validate(const char *body,size_t length,const atomic_boo
     if(!gate||(strcmp(gate,"1")&&strcmp(gate,"true"))){status=409;*detail="conflict: V1 knowledge writes disabled";goto done;}
     status=400;
     if(!semantic(values,cancelled,detail))goto done;
-    /* Do not load embedding config, decode API key, invoke provider,
-     * normalize/insert knowledge or fabricate successful vectors. */
-    status=501;*detail="knowledge write requires embedding and persistence parity";
+    status=200;*detail=NULL;
 done:
     yyjson_doc_free(doc);
     if(!alive(cancelled)){status=503;*plain=false;*detail="knowledge validation interrupted";}
     return status;
+}
+
+int vr_knowledge_upsert_validate(const char *body,size_t length,const atomic_bool *cancelled,
+                                 const char **detail,bool *plain){
+    int status=vr_knowledge_upsert_check(body,length,cancelled,detail,plain);
+    if(status!=200)return status;
+    *detail="knowledge write requires embedding and persistence parity";
+    return 501;
 }
 
 

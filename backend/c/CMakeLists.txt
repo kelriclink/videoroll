@@ -1489,7 +1489,17 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_compile_definitions(vr_http PRIVATE VR_WITH_TRANSLATE_PROVIDER_TESTS)
     endif()
     option(VR_WITH_EMBEDDING_PROVIDER_TESTS "Enable remote embedding diagnostics" OFF)
-    if(VR_WITH_EMBEDDING_PROVIDER_TESTS OR VR_WITH_TRANSLATE_PROVIDER_TESTS)
+    option(VR_WITH_KNOWLEDGE_WRITES "Enable authenticated remote knowledge writes" OFF)
+    if(VR_WITH_KNOWLEDGE_WRITES)
+        target_sources(vr_services PRIVATE src/services/knowledge_http.c)
+        target_compile_definitions(vr_http PRIVATE VR_WITH_KNOWLEDGE_WRITES)
+        set_property(SOURCE src/services/subtitle_diagnostic_route.c APPEND PROPERTY COMPILE_DEFINITIONS VR_WITH_KNOWLEDGE_WRITES)
+        set_property(SOURCE src/services/subtitle_knowledge_execution.c src/services/subtitle_knowledge_term.c
+            src/services/subtitle_dictionary.c APPEND PROPERTY COMPILE_DEFINITIONS
+            VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES=1 VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS=1
+            VR_WITH_UNQUALIFIED_DICTIONARY_PROMOTION=1)
+    endif()
+    if(VR_WITH_EMBEDDING_PROVIDER_TESTS OR VR_WITH_TRANSLATE_PROVIDER_TESTS OR VR_WITH_KNOWLEDGE_WRITES)
         set_property(SOURCE src/services/subtitle_diagnostic_execution.c src/services/subtitle_remote_models.c
             APPEND PROPERTY COMPILE_DEFINITIONS VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS=1)
     endif()

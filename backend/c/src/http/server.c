@@ -31,6 +31,7 @@
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/subtitle_dictionary.h"
 #include "videoroll/dictionary_import_core.h"
+#include "videoroll/knowledge_http.h"
 #include "videoroll/subtitle_knowledge.h"
 #include "videoroll/subtitle_knowledge_validate.h"
 #include "videoroll/subtitle_knowledge_import_validate.h"
@@ -247,11 +248,21 @@ static void *workdir_job_run(void *argument) {
         job->status=(unsigned int)vr_subtitle_embedding_test_preflight(job->request_body,job->request_length,
 #endif
             &job->cancelled,&job->body,&job->plain_error);
+#ifdef VR_WITH_KNOWLEDGE_WRITES
+    } else if(job->kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||job->kind==VR_FS_KNOWLEDGE_VALIDATE||
+              job->kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||job->kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE){
+        vr_knowledge_operation op=job->kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE?VR_KNOW_REBUILD:
+            job->kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE?VR_KNOW_IMPORT:
+            job->kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE?VR_KNOW_PROMOTE:VR_KNOW_ITEM;
+        job->status=(unsigned)vr_knowledge_http_run(op,context->database,&context->queue_state->db_lane,
+            job->request_body,job->request_length,job->dictionary_boundary,&job->cancelled,&job->body,&job->plain_error);
+#else
     } else if(job->kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE){
         const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
         bool enabled=gate&&(!strcmp(gate,"true")||!strcmp(gate,"1"));
         job->status=(unsigned int)vr_subtitle_knowledge_rebuild_preflight(job->request_body,
             job->request_length,enabled,&job->cancelled,&job->body,&job->plain_error);
+#endif
     } else if(job->kind==VR_FS_MODEL_PROXY_TEST){
         job->status=(unsigned int)vr_subtitle_model_proxy_test_preflight(job->request_body,
             job->request_length,&job->cancelled,&job->body,&job->plain_error);
@@ -264,6 +275,7 @@ static void *workdir_job_run(void *argument) {
         job->status=(unsigned int)vr_subtitle_asr_test_preflight(kind,job->request_body,job->request_length,
 #endif
             &job->cancelled,&job->body,&job->plain_error);
+#ifndef VR_WITH_KNOWLEDGE_WRITES
     } else if(job->kind==VR_FS_KNOWLEDGE_VALIDATE||job->kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE){
         const char *detail=NULL;
         job->status=(unsigned int)(job->kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE
@@ -281,6 +293,7 @@ static void *workdir_job_run(void *argument) {
         vr_error error;
         job->status=(unsigned int)vr_dictionary_promote_preflight(context->database,&context->queue_state->db_lane,
             &job->cancelled,job->request_body,job->request_length,&job->body,&error);
+#endif
     } else if (job->kind==VR_FS_DICTIONARY_IMPORT) {
         vr_error error;
         job->status=(unsigned int)vr_dictionary_import_http_core(context->database,&context->queue_state->db_lane,
@@ -5090,7 +5103,12 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
-    lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, discovery ? 70 : kind==VR_FS_SYSTEM_RESOURCES ? 12 : 40);
+    int timeout=discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:40;
+#ifdef VR_WITH_KNOWLEDGE_WRITES
+    if(kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_KNOWLEDGE_VALIDATE||
+       kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE)timeout=225;
+#endif
+    lws_set_timeout(wsi,PENDING_TIMEOUT_USER_OK,timeout);
     lws_set_timer_usecs(wsi, VR_WORKDIR_POLL_USECS);
     return 0;
 }

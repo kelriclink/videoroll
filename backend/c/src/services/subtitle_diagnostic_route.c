@@ -387,6 +387,7 @@ done:clear_key(env_key,env_n);free(view);clear_json(&input);clear_json(&meta);cl
 #endif
 
 
+#ifndef VR_WITH_KNOWLEDGE_WRITES
 /* Knowledge owner is independent of a diagnostic test owner. Both have
  * no constructor; the shared route authority is hard false. */
 bool vr_knowledge_snapshot_owner(const vr_diagnostic_route_owner *owner,vr_db_pool *db,pthread_mutex_t *lane){
@@ -422,6 +423,7 @@ int vr_knowledge_snapshot_load(const vr_diagnostic_route_owner *owner,vr_db_pool
 #endif
 }
 
+#endif
 void vr_subtitle_diagnostic_route_execute(vr_diagnostic_route_kind kind,vr_db_pool *db,pthread_mutex_t *lane,
     const vr_diagnostic_route_owner *owner,const char *body,size_t length,int64_t deadline,
     const atomic_bool *cancel,vr_diagnostic_route_result *r){

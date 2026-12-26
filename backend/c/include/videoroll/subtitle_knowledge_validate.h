@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdatomic.h>
+/* 200 means validation passed. No persistence or inference. */
+int vr_knowledge_upsert_check(const char *,size_t,const atomic_bool *,const char **,bool *);
 /* Original typed Upsert + opt-in + validate only. Accepted inputs stop at
  * explicit 501 before config, credential access, inference or persistence.
  * Detail is a static string; no input/secret echoed. */
