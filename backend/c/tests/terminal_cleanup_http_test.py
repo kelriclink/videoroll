@@ -4,15 +4,17 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from uuid import UUID, NAMESPACE_OID, uuid5
+from uuid import NAMESPACE_OID, uuid5
 import json
 import subprocess
+import sys
 import tempfile
 import time
 
 import source_recovery_differential as f
 from bilibili_p2_admission_differential import init
 from terminal_cleanup_run_test import seed,state,rust_call,T1
+from terminal_youdub_runtime_fixture import BRIDGE, seed_runtime
 
 def start(binary,base,storage,db,gate="true",extra=None):
     env=dict(f.env_for(base,db),VIDEOROLL_V2_STORAGE_ROOT=str(storage),
@@ -44,7 +46,7 @@ def main():
     with ExitStack() as stack:
         base=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="vr-terminal-http-")))
         db=init(base)
-        roots=[base/"rust",base/"c",base/"locked",base/"youdub"]
+        roots=[base/name for name in ("rust","c","locked","youdub-rust","youdub-c","youdub-rollback")]
         for root in roots:root.mkdir()
 
         keys=seed(roots[0])
@@ -95,32 +97,75 @@ def main():
             holder.wait(timeout=5)
         print("PASS Rust/C skip cleanup while reference tables are locked",flush=True)
 
-        keys=seed(roots[3])
-        task="a0000000-0000-4000-8000-000000000006"
-        flow="b0000000-0000-4000-8000-000000000006"
-        job="c0000000-0000-4000-8000-000000000006"
-        native=str(uuid5(NAMESPACE_OID,f"VideoRoll-v2-YouDub:{flow}"))
-        f.sql(f"""INSERT INTO tasks(id,source_type,source_license,status,runtime_owner)
-             VALUES('{task}','local','own','failed','rust');
-          INSERT INTO vr2_workflows(id,task_id,generation,state)
-             VALUES('{flow}','{task}',1,'succeeded');
-          INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state,result)
-             VALUES('{job}','{flow}','{task}','dubbing',1,'fixture-youdub','succeeded',
-                 jsonb_build_object('engine','youdub','native_id','{native}','video_key','v2/test/output.mp4'));
-          UPDATE operation_inbox SET dubbing_source_video_key='src.mp4',
-             dubbing_source_srt_key='src.srt',dubbing_output_video_key='v2/test/output.mp4',
-             dubbing_model_job_id='{native}',dubbing_model_status='succeeded',dubbing_run_created_at=now()
-             WHERE id='{job}' """)
-        runtime=base/"youdub-runtime";runtime.mkdir()
-        c=start(f.C,base,roots[3],db,extra={"VIDEOROLL_V2_YOUDUB_RUNTIME":str(runtime),
-             "VIDEOROLL_V2_YOUDUB_BRIDGE":"/bin/false","VIDEOROLL_V2_YOUDUB_PYTHON":"/bin/false"})
-        try:
-            before=state(roots[3],keys)
-            status,result=rust_call(c)
-            assert status==501 and "YouDub" in result["detail"],(status,result)
-            assert state(roots[3],keys)==before
-        finally:f.stop(c)
-        print("PASS YouDub guard returns 501 before modifying terminal files",flush=True)
+        rust_result=compare_youdub(f.RUST,base,roots[3],db)
+        c_result=compare_youdub(f.C,base,roots[4],db)
+        assert rust_result==c_result,(rust_result,c_result)
+        print("PASS Rust/C shared media and real YouDub cleanup, receipt, progress and repeat",flush=True)
+        compare_youdub(f.C,base,roots[5],db,fail_commit=True)
+        print("PASS C deferred receipt failure and retry without double counting",flush=True)
+
+
+def compare_youdub(binary,base,storage,db,fail_commit=False):
+    keys=seed(storage)
+    flow="b0000000-0000-4000-8000-000000000006"
+    job="c0000000-0000-4000-8000-000000000006"
+    native=str(uuid5(NAMESPACE_OID,f"VideoRoll-v2-YouDub:{flow}"))
+    f.sql(f"""INSERT INTO vr2_workflows(id,task_id,generation,state)
+         VALUES('{flow}','{T1}',1,'succeeded');
+      INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state,result)
+         VALUES('{job}','{flow}','{T1}','dubbing',1,'fixture-youdub','succeeded',
+             jsonb_build_object('engine','youdub','native_id','{native}','video_key','v2/test/output.mp4'));
+      UPDATE operation_inbox SET dubbing_source_video_key='src.mp4',
+         dubbing_source_srt_key='src.srt',dubbing_output_video_key='v2/test/output.mp4',
+         dubbing_model_job_id='{native}',dubbing_model_status='succeeded',dubbing_run_created_at=now()
+         WHERE id='{job}'""")
+    runtime=base/(storage.name+"-runtime")
+    caches,ledger,neighbor,reclaimed=seed_runtime(runtime,native,job)
+    ledger_before=ledger.read_bytes()
+    extra={"VIDEOROLL_V2_YOUDUB_RUNTIME":str(runtime),
+           "VIDEOROLL_V2_YOUDUB_BRIDGE":str(BRIDGE),"VIDEOROLL_V2_YOUDUB_PYTHON":sys.executable}
+    service=start(binary,base,storage,db,extra=extra)
+    event_filter=f"FROM workflow_events WHERE workflow_id='{flow}' AND kind='storage.youdub_cache_cleaned'"
+    settings="FROM app_settings WHERE key='orchestrator.storage_resource_cleanup'"
+    try:
+        if fail_commit:
+            f.sql("""CREATE FUNCTION fixture_youdub_receipt_fail() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'fixture deferred receipt failure'; END; $$;
+            CREATE CONSTRAINT TRIGGER fixture_youdub_receipt_fail AFTER INSERT ON workflow_events
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind = 'storage.youdub_cache_cleaned')
+            EXECUTE FUNCTION fixture_youdub_receipt_fail()""")
+            try:
+                status,result=rust_call(service)
+                assert status==500,(status,result)
+                assert f.sql("SELECT count(*) " + event_filter)=="0"
+                assert not any(p.exists() for p in caches)
+                failed=json.loads(f.sql("SELECT value_json->'manual_progress' " + settings))
+                assert failed["phase"]=="failed" and failed["youdub_cleaned_tasks"]==0,failed
+            finally:
+                f.sql("DROP TRIGGER fixture_youdub_receipt_fail ON workflow_events; DROP FUNCTION fixture_youdub_receipt_fail()")
+
+        status,result=rust_call(service)
+        assert status==200 and result["youdub_cleaned_tasks"]==1,(status,result)
+        dirs,bytes_=(0,0) if fail_commit else (len(caches),reclaimed)
+        assert result["youdub_deleted_dirs"]==dirs,result
+        assert not any(p.exists() for p in caches) and neighbor.read_bytes()==b"keep"
+        assert ledger.read_bytes()==ledger_before
+        event=json.loads(f.sql("SELECT jsonb_build_object('job_id',job_id,'details',details) " + event_filter))
+        assert event=={"job_id":job,"details":{"native_id":native,"deleted_dirs":dirs,"deleted_bytes":bytes_}},event
+        progress=json.loads(f.sql("SELECT value_json->'manual_progress' " + settings))
+        assert progress["phase"]=="done" and progress["youdub_cleaned_tasks"]==1,progress
+        assert progress["youdub_deleted_dirs"]==dirs and progress["youdub_bytes"]==bytes_,progress
+        assert result["deleted_bytes"]==progress["deleted_bytes"]+bytes_,(result,progress)
+        if not fail_commit:
+            assert result["matched_tasks"]==1 and result["deleted_objects"]==4,result
+        after=state(storage,keys)
+        status,repeat=rust_call(service)
+        assert status==200 and repeat["youdub_cleaned_tasks"]==repeat["youdub_deleted_dirs"]==0,(status,repeat)
+        assert f.sql("SELECT count(*) " + event_filter)=="1" and state(storage,keys)==after
+        return result,event,after
+    finally:
+        f.stop(service)
+
 
 if __name__=="__main__":
     try:main()

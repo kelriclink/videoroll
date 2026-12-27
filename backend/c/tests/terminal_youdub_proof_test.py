@@ -80,21 +80,28 @@ print(json.dumps({'eligible':True,'deleted_dirs':0,'deleted_bytes':0}))
         env=dict(f.env_for(base,db),VIDEOROLL_V2_STORAGE_ROOT=str(storage),
              VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP="true",VIDEOROLL_V2_YOUDUB_RUNTIME=str(runtime),
              VIDEOROLL_V2_YOUDUB_PYTHON="/usr/bin/python3",VIDEOROLL_V2_YOUDUB_BRIDGE=str(bridge))
-        with patch.object(f,"env_for",return_value=env):rust=f.start(f.RUST,base,db)
-        stack.callback(f.stop,rust)
+        with patch.object(f,"env_for",return_value=env):
+            rust=f.start(f.RUST,base,db)
+            stack.callback(f.stop,rust)
+            c=f.start(f.C,base,db)
+            stack.callback(f.stop,c)
         scenarios=("ready","wrong_identity","foreign_owner","resumable","active_workflow",
                    "active_subtitle","task_hold","workflow_hold","publish_pending","event_recorded")
         for scenario in scenarios:
-            seed(scenario)
             marker=runtime/"called"
-            marker.unlink(missing_ok=True)
-            actual=proof(db)
-            assert actual["ok"] and actual["ready"]==(scenario=="ready"),(scenario,actual)
-            status,body=rust_call(rust)
-            assert status==200,(scenario,status,body)
-            assert marker.exists()==(scenario=="ready"),(scenario,body,actual)
-            assert body["youdub_cleaned_tasks"]==(1 if scenario=="ready" else 0),(scenario,body)
-        print("PASS C YouDub proof matches Rust candidate identity, active work, holds and publication rules")
+            bodies=[]
+            for service in (rust,c):
+                seed(scenario)
+                marker.unlink(missing_ok=True)
+                actual=proof(db)
+                assert actual["ok"] and actual["ready"]==(scenario=="ready"),(scenario,actual)
+                status,body=rust_call(service)
+                assert status==200,(scenario,status,body)
+                assert marker.exists()==(scenario=="ready"),(scenario,body,actual)
+                assert body["youdub_cleaned_tasks"]==(1 if scenario=="ready" else 0),(scenario,body)
+                bodies.append(body)
+            assert bodies[0]==bodies[1],(scenario,bodies)
+        print("PASS Rust/C YouDub candidate identity, active work, holds and publication rules")
 
 if __name__=="__main__":
     try:main()

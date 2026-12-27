@@ -7,8 +7,10 @@
 #include "videoroll/terminal_cleanup_file.h"
 #include "videoroll/terminal_cleanup_stage.h"
 #include "videoroll/terminal_pending.h"
+#include "videoroll/terminal_youdub_bridge.h"
 #include <yyjson.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +21,10 @@
 typedef struct {
     uint64_t matched_tasks,matched_assets,matched_subtitles,deleted_assets,deleted_subtitles;
     uint64_t deleted_objects,pending_objects,deleted_bytes,native_deleted_objects;
+    uint64_t youdub_tasks,youdub_dirs,youdub_bytes;
 } terminal_summary;
+
+enum { MAX_CLEANUP_TASKS = 32, YOUDUB_TIMEOUT_MS = 90000 };
 
 static bool alive(const atomic_bool *c){return !c||!atomic_load(c);}
 static uint64_t plus(uint64_t a,uint64_t b){return UINT64_MAX-a<b?UINT64_MAX:a+b;}
@@ -30,31 +35,6 @@ static bool command(vr_db_transaction *tx,const char *sql,int count,const char *
     if(ok&&affected)ok=vr_db_result_affected_rows(r,affected);
     vr_db_result_free(r);
     return ok;
-}
-/* Match the original eligibility query. Until the YouDub bridge is migrated,
- * fail before deletion if an eligible cache might need its cleanup. */
-static int youdub_ready(vr_db_pool *db,const vr_config *config,vr_error *e){
-    struct stat st;
-    if(!config->youdub_runtime||!config->youdub_bridge||!config->youdub_python||
-       stat(config->youdub_runtime,&st)||!S_ISDIR(st.st_mode))return 0;
-    static const char sql[]=
-        "SELECT EXISTS(SELECT 1 FROM vr2_dubbing_runs d JOIN vr2_jobs j ON j.id=d.job_id "
-        "JOIN vr2_workflows w ON w.id=d.workflow_id JOIN tasks t ON t.id=d.task_id "
-        "WHERE j.task_id=d.task_id AND j.workflow_id=w.id AND w.task_id=t.id "
-        "AND t.runtime_owner='rust' AND j.state='succeeded' AND j.result->>'engine'='youdub' "
-        "AND j.result->>'native_id'=d.model_job_id::text AND j.result->>'video_key'=d.output_video_key "
-        "AND w.state IN ('succeeded','failed','canceled') AND t.status::text IN ('published','failed','canceled') "
-        "AND (t.status::text<>'canceled' OR t.stopped_status IS NULL) "
-        "AND NOT EXISTS(SELECT 1 FROM vr2_workflows x WHERE x.task_id=t.id AND x.state IN ('running','paused','unknown')) "
-        "AND NOT EXISTS(SELECT 1 FROM vr2_jobs x WHERE x.task_id=t.id AND x.state IN ('pending','running','awaiting','unknown')) "
-        "AND NOT EXISTS(SELECT 1 FROM workflow_events ev WHERE ev.workflow_id=w.id AND ev.kind='storage.youdub_cache_cleaned' "
-        "AND ev.details->>'native_id'=d.model_job_id::text))";
-    vr_db_result *r=NULL;
-    if(!vr_db_query_params(db,sql,0,NULL,&r,e))return -1;
-    const char *v=vr_db_result_value(r,0,0,NULL);
-    int result=v&&!strcmp(v,"t")?1:v&&!strcmp(v,"f")?0:-1;
-    vr_db_result_free(r);
-    return result;
 }
 static void progress(vr_db_pool *db,const char *owner,const char *patch){
     vr_db_result *r=NULL;vr_error ignored;vr_error_clear(&ignored);
@@ -80,10 +60,10 @@ static bool response(const terminal_summary *s,char **out){
         yyjson_mut_obj_add_uint(d,o,"deleted_subtitles",s->deleted_subtitles)&&
         yyjson_mut_obj_add_uint(d,o,"deleted_objects",s->deleted_objects)&&
         yyjson_mut_obj_add_uint(d,o,"pending_objects",s->pending_objects)&&
-        yyjson_mut_obj_add_uint(d,o,"deleted_bytes",s->deleted_bytes)&&
+        yyjson_mut_obj_add_uint(d,o,"deleted_bytes",plus(s->deleted_bytes,s->youdub_bytes))&&
         yyjson_mut_obj_add_uint(d,o,"native_deleted_objects",s->native_deleted_objects)&&
-        yyjson_mut_obj_add_uint(d,o,"youdub_cleaned_tasks",0)&&
-        yyjson_mut_obj_add_uint(d,o,"youdub_deleted_dirs",0);
+        yyjson_mut_obj_add_uint(d,o,"youdub_cleaned_tasks",s->youdub_tasks)&&
+        yyjson_mut_obj_add_uint(d,o,"youdub_deleted_dirs",s->youdub_dirs);
     if(ok){yyjson_mut_doc_set_root(d,o);*out=yyjson_mut_write(d,0,NULL);ok=*out!=NULL;}
     yyjson_mut_doc_free(d);return ok;
 }
@@ -97,6 +77,69 @@ typedef struct {vr_db_pool *db;vr_terminal_cleanup_lease *lease;} recovery_guard
 static bool renew_recovery(void *opaque,vr_error *e){
     recovery_guard *guard=opaque;
     return vr_terminal_cleanup_renew(guard->db,guard->lease,e);
+}
+
+static bool record_youdub(vr_db_transaction *tx,const vr_terminal_cleanup_lease *lease,
+                          const vr_terminal_youdub_candidate *candidate,
+                          const vr_youdub_bridge_result *result,vr_error *error){
+    char dirs[32],bytes[32];
+    snprintf(dirs,sizeof(dirs),"%" PRIu64,result->deleted_dirs);
+    snprintf(bytes,sizeof(bytes),"%" PRIu64,result->deleted_bytes);
+    const char *params[]={candidate->flow,candidate->job,candidate->native,dirs,bytes,lease->owner};
+    unsigned long affected=0;
+    /* Keep ownership locked from the receipt write through its commit. */
+    if(!command(tx,
+        "WITH owned AS MATERIALIZED (SELECT 1 FROM app_settings"
+        " WHERE key='orchestrator.storage_resource_cleanup' AND value_json->>'lock_owner'=$6"
+        " AND (value_json->>'lock_until')::timestamptz>clock_timestamp() FOR UPDATE)"
+        " INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),$1::uuid,$2::uuid,'storage.youdub_cache_cleaned',"
+        " jsonb_build_object('native_id',$3::text,'deleted_dirs',$4::numeric,'deleted_bytes',$5::numeric)"
+        " FROM owned",6,params,&affected,error))return false;
+    if(affected==1U)return true;
+    vr_error_set(error,VR_ERROR_CONFLICT,"terminal cleanup lease lost before YouDub receipt");
+    return false;
+}
+
+static bool cleanup_youdub(vr_db_pool *db,const vr_config *config,const atomic_bool *cancel,
+                           vr_terminal_cleanup_lease *lease,terminal_summary *sum,vr_error *error){
+    struct stat st;
+    if(!config->youdub_runtime||!config->youdub_python||!config->youdub_bridge||
+       stat(config->youdub_runtime,&st)!=0||!S_ISDIR(st.st_mode))return true;
+    vr_terminal_youdub_page page={0};
+    if(!vr_terminal_youdub_candidates(db,cancel,&page,error))return false;
+    recovery_guard guard={db,lease};
+    for(size_t i=0;i<page.count&&sum->youdub_tasks<MAX_CLEANUP_TASKS;i++){
+        const vr_terminal_youdub_candidate *candidate=&page.rows[i];
+        vr_db_transaction *locked=NULL;
+        if(!alive(cancel)||!vr_terminal_youdub_lock(db,candidate,cancel,&locked,error))return false;
+        if(!locked)continue;
+
+        vr_youdub_bridge_result result={0};
+        vr_youdub_bridge_status status=vr_terminal_youdub_bridge(config,candidate,cancel,
+            renew_recovery,&guard,YOUDUB_TIMEOUT_MS,&result,error);
+        if(status==VR_YOUDUB_BRIDGE_SKIPPED||(status==VR_YOUDUB_BRIDGE_OK&&!result.eligible)){
+            if(!vr_db_transaction_rollback_checked(locked))return false;
+            continue;
+        }
+        if(status!=VR_YOUDUB_BRIDGE_OK||!alive(cancel)||
+           !vr_terminal_cleanup_renew(db,lease,error)||!alive(cancel)||
+           !record_youdub(locked,lease,candidate,&result,error)||!alive(cancel)){
+            vr_db_transaction_rollback(locked);
+            return false;
+        }
+        if(!vr_db_transaction_commit(locked,error))return false;
+
+        sum->youdub_tasks++;
+        sum->youdub_dirs=plus(sum->youdub_dirs,result.deleted_dirs);
+        sum->youdub_bytes=plus(sum->youdub_bytes,result.deleted_bytes);
+        char patch[192];
+        int n=snprintf(patch,sizeof(patch),"{\"youdub_cleaned_tasks\":%" PRIu64
+            ",\"youdub_deleted_dirs\":%" PRIu64 ",\"youdub_bytes\":%" PRIu64 "}",
+            sum->youdub_tasks,sum->youdub_dirs,sum->youdub_bytes);
+        if(n>0&&(size_t)n<sizeof(patch))progress(db,lease->owner,patch);
+    }
+    return alive(cancel);
 }
 static bool settle_stages(vr_db_pool *db,vr_terminal_cleanup_lease *lease,int rootfd,
                           vr_terminal_stage *stages,size_t count,bool restore,vr_error *e){
@@ -252,17 +295,12 @@ int vr_terminal_cleanup_execute(vr_db_pool *db,const vr_config *config,const ato
         *detail="terminal cleanup recovery requires inspection";
         goto done;
     }
-    int unsupported=youdub_ready(db,config,e);
-    if(unsupported){code=unsupported>0?501:500;
-        if(unsupported>0)*detail="YouDub terminal cache cleanup is not migrated";
-        goto done;
-    }
-    while(alive(cancel)&&scanned<20000U&&sum.matched_tasks<32U){
+    while(alive(cancel)&&scanned<20000U&&sum.matched_tasks<MAX_CLEANUP_TASKS){
         vr_terminal_cleanup_page page={0};
         if(!vr_terminal_cleanup_renew(db,&lease,e)||
            !vr_terminal_cleanup_page_read(db,after_id[0]?after_time:NULL,after_id[0]?after_id:NULL,cancel,&page,e))goto done;
         if(!page.count)break;
-        for(size_t i=0;i<page.count&&scanned<20000U&&sum.matched_tasks<32U;i++){
+        for(size_t i=0;i<page.count&&scanned<20000U&&sum.matched_tasks<MAX_CLEANUP_TASKS;i++){
             if(!alive(cancel)||!vr_terminal_cleanup_renew(db,&lease,e))goto done;
             snprintf(after_time,sizeof(after_time),"%s",page.rows[i].updated);
             snprintf(after_id,sizeof(after_id),"%s",page.rows[i].id);
@@ -282,12 +320,9 @@ int vr_terminal_cleanup_execute(vr_db_pool *db,const vr_config *config,const ato
         }
     }
     if(!alive(cancel))goto done;
-    unsupported=youdub_ready(db,config,e);
-    if(unsupported){code=unsupported>0?501:500;
-        if(unsupported>0)*detail="YouDub terminal cache cleanup appeared during partial cleanup";
-        goto done;
-    }
+    progress_counts(db,lease.owner,scanned,&sum);
     progress(db,lease.owner,"{\"phase\":\"youdub\"}");
+    if(!cleanup_youdub(db,config,cancel,&lease,&sum,e))goto done;
     if(!response(&sum,body))goto done;
     complete=true;code=200;*detail=NULL;
 done:
@@ -298,5 +333,5 @@ done:
     if(!vr_terminal_cleanup_release(db,&lease,&release)){
         if(complete){free(*body);*body=NULL;*e=release;code=500;*detail="terminal cleanup lease release failed";}
     }
-    return code==200||code==501?code:500;
+    return code;
 }
