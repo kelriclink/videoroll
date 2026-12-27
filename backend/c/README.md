@@ -244,3 +244,13 @@ The tests/workdir_cleanup_http.py fixture compares the C and Rust APIs
 against an isolated database and temporary trees. The Linux-only
 workdir-cleanup-offline target injects one unlink failure for recovery
 testing. Do not install that test binary.
+
+### Terminal storage cleanup migration
+
+The shared terminal-cleanup lease, keyset task paging and read-only
+per-task resource plan are available in C. The plan checks active work,
+shared references, native holds and publication-batch retention. Native
+object lookup is limited to the task being evaluated. These components do
+not remove files or enable the terminal cleanup POST. The remaining work
+is to connect storage deletion, durable pending-delete handling and YouDub
+cache cleanup, then verify their combined behavior.

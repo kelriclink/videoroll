@@ -2,21 +2,13 @@
 #define VIDEOROLL_MAINTENANCE_CLEANUP_FIXTURE_H
 /* TEST-ONLY draft; never link into the HTTP or Worker executable. */
 #include "videoroll/db.h"
+#include "videoroll/terminal_cleanup_page.h"
+#include "videoroll/terminal_cleanup_plan.h"
 #include "videoroll/workdir_cleanup_lock.h"
 #include <stdatomic.h>
-#define VR_CLEANUP_PAGE 128U
-#define VR_CLEANUP_KEYS 1000U
-typedef struct {
-    char id[37],updated[80];bool has_rows;
-} vr_cleanup_page_row;
-typedef struct {size_t count;vr_cleanup_page_row rows[VR_CLEANUP_PAGE];} vr_cleanup_page;
-typedef enum {VR_CLEANUP_HOLD,VR_CLEANUP_LEGACY_SNAPSHOT,VR_CLEANUP_NATIVE_SNAPSHOT} vr_cleanup_key_kind;
-typedef struct {char *key;bool explicit_row;vr_cleanup_key_kind kind;} vr_cleanup_key;
-typedef struct {
-    bool parent_selected,parent_terminal,parent_busy,native_batch_safe,reference_fence_observed;
-    size_t assets,subtitles,count;
-    vr_cleanup_key keys[VR_CLEANUP_KEYS];
-} vr_cleanup_task_plan;
+#define VR_CLEANUP_PAGE VR_TERMINAL_CLEANUP_PAGE_SIZE
+typedef vr_terminal_cleanup_page_row vr_cleanup_page_row;
+typedef vr_terminal_cleanup_page vr_cleanup_page;
 /* Exact bounded DB page/rollback-only plan; no permission to mutate even
  * when reference_fence_observed=true. Return false on cap/invalid/SQL. */
 bool vr_cleanup_fixture_page(vr_db_pool *,const char *after_time,const char *after_id,

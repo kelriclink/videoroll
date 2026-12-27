@@ -3,7 +3,8 @@
 #include "videoroll/db.h"
 #include <stdint.h>
 
-/* Zero-initialize before first acquire. Shared Rust/Python terminal-cleanup\n * lease. uncertain means the server
+/* Zero-initialize before first acquire. Shared Rust/Python terminal-cleanup
+ * lease. uncertain means the server
  * may have committed acquisition without a client acknowledgement. */
 typedef struct {
     char owner[96];
