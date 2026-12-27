@@ -13,6 +13,9 @@ typedef struct {
 } vr_cleanup_task_plan;
 
 bool vr_terminal_cleanup_resource_key(const char *key,const char *task,bool *known);
+/* Rust's current publication-batch retention rule, under the caller transaction. */
+bool vr_terminal_cleanup_batch_safe(vr_db_transaction *,const char *,
+    const atomic_bool *,bool *safe,vr_error *);
 
 /* Zero-initialize output and clear it before reuse. A snapshot never
  * authorizes filesystem removal by itself. The locked

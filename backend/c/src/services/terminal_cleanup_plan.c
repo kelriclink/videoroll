@@ -132,6 +132,12 @@ done:
     vr_db_result_free(r);
     return ok;
 }
+bool vr_terminal_cleanup_batch_safe(vr_db_transaction *tx,const char *task,
+    const atomic_bool *cancel,bool *safe,vr_error *e){
+    if(!tx||!canonical_task(task)||!safe||!e)return false;
+    int64_t end=deadline();
+    return active(cancel,end)&&batch_safe(tx,task,cancel,end,safe,e);
+}
 static const char foreign_sql[]=
  "SELECT EXISTS(SELECT 1 FROM assets WHERE storage_key=$1 AND task_id<>$2::uuid)"
  " OR EXISTS(SELECT 1 FROM subtitles WHERE storage_key=$1 AND task_id<>$2::uuid)"
