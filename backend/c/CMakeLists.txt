@@ -135,6 +135,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/terminal_cleanup_lock.c
         src/services/terminal_cleanup_page.c
         src/services/terminal_cleanup_plan.c
+        src/services/terminal_cleanup_fs.c
         src/services/terminal_pending.c
         src/services/terminal_native.c
         src/services/dubbing_status.c
@@ -506,6 +507,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_workdir_candidate_core_test tests/workdir_candidate_core.c)
     target_link_libraries(vr_workdir_candidate_core_test PRIVATE vr_services)
     target_compile_options(vr_workdir_candidate_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_terminal_cleanup_fs_core_test EXCLUDE_FROM_ALL tests/terminal_cleanup_fs_core.c)
+    target_link_libraries(vr_terminal_cleanup_fs_core_test PRIVATE vr_services)
+    target_compile_options(vr_terminal_cleanup_fs_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_terminal_cleanup_plan_core_test EXCLUDE_FROM_ALL tests/terminal_cleanup_plan_core.c)
     target_link_libraries(vr_terminal_cleanup_plan_core_test PRIVATE vr_services)
     target_compile_options(vr_terminal_cleanup_plan_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
