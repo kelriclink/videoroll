@@ -21,20 +21,22 @@ static vr_terminal_file_result failed(vr_error *e,vr_terminal_file_result kind,c
     vr_error_set(e,kind==VR_TERMINAL_FILE_UNSAFE?VR_ERROR_INVALID_ARGUMENT:VR_ERROR_UNAVAILABLE,"%s",message);
     return kind;
 }
-vr_terminal_file_result vr_terminal_remove_file(const char *storage_root,const char *key,
+vr_terminal_file_result vr_terminal_remove_file_at(int rootfd,const char *key,
                                                 const atomic_bool *cancel,uint64_t *released,vr_error *e){
-    if(!released||!e)return VR_TERMINAL_FILE_FAILED;
+    if(!released||!e)return VR_TERMINAL_FILE_ERROR;
     *released=0;vr_error_clear(e);
-    if(!storage_root||!key||!vr_storage_key_valid(key,strlen(key)))
+    if(!key||!vr_storage_key_valid(key,strlen(key)))
         return failed(e,VR_TERMINAL_FILE_UNSAFE,"invalid terminal storage key");
     if(cancel&&atomic_load(cancel))return VR_TERMINAL_FILE_CANCELLED;
-    char *root=realpath(storage_root,NULL);
-    if(!root)return failed(e,VR_TERMINAL_FILE_FAILED,"terminal storage root unavailable");
-    int parent=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    free(root);
-    if(parent<0)return failed(e,VR_TERMINAL_FILE_FAILED,"terminal storage root unavailable");
+    int parent=rootfd>=0?fcntl(rootfd,F_DUPFD_CLOEXEC,3):-1;
+    struct stat root_stat;
+    if(parent<0)return failed(e,VR_TERMINAL_FILE_ERROR,"terminal storage root unavailable");
+    if(fstat(parent,&root_stat)||!S_ISDIR(root_stat.st_mode)){
+        close(parent);
+        return failed(e,VR_TERMINAL_FILE_ERROR,"terminal storage root unavailable");
+    }
     char *path=strdup(key);
-    if(!path){close(parent);return failed(e,VR_TERMINAL_FILE_FAILED,"terminal storage allocation failed");}
+    if(!path){close(parent);return failed(e,VR_TERMINAL_FILE_ERROR,"terminal storage allocation failed");}
     vr_terminal_file_result status=VR_TERMINAL_FILE_FAILED;
     char *part=path,*slash;
     while((slash=strchr(part,'/'))!=NULL){
@@ -70,4 +72,20 @@ vr_terminal_file_result vr_terminal_remove_file(const char *storage_root,const c
     close(leaf);status=VR_TERMINAL_FILE_REMOVED;
 done:
     free(path);close(parent);return status;
+}
+
+vr_terminal_file_result vr_terminal_remove_file(const char *storage_root,const char *key,
+                                                const atomic_bool *cancel,uint64_t *released,vr_error *e){
+    if(!released||!e)return VR_TERMINAL_FILE_ERROR;
+    *released=0;vr_error_clear(e);
+    if(!storage_root||!key||!vr_storage_key_valid(key,strlen(key)))
+        return failed(e,VR_TERMINAL_FILE_UNSAFE,"invalid terminal storage key");
+    if(cancel&&atomic_load(cancel))return VR_TERMINAL_FILE_CANCELLED;
+    char *root=realpath(storage_root,NULL);
+    if(!root)return failed(e,VR_TERMINAL_FILE_ERROR,"terminal storage root unavailable");
+    int fd=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    free(root);
+    if(fd<0)return failed(e,VR_TERMINAL_FILE_ERROR,"terminal storage root unavailable");
+    vr_terminal_file_result result=vr_terminal_remove_file_at(fd,key,cancel,released,e);
+    close(fd);return result;
 }

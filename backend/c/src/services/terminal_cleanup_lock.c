@@ -117,6 +117,39 @@ error:
     vr_error_set(e,VR_ERROR_INTERNAL,"terminal cleanup lease owner unavailable");
     return 500;
 }
+bool vr_terminal_cleanup_renew(vr_db_pool *db,vr_terminal_cleanup_lease *lease,vr_error *e){
+    if(!db||!lease||!e)return false;
+    if(!lease->held||!lease->owner[0]||lease->ttl_seconds<60||lease->ttl_seconds>7200){
+        lease->held=false;
+        vr_error_set(e,VR_ERROR_CONFLICT,"terminal cleanup lease lost");
+        return false;
+    }
+    lease->held=false;
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    struct timespec now;char until[48];bool ok=false;
+    if(!begin(db,&tx,&r,e)||
+       !query(tx,"SELECT value_json->>'lock_until' FROM app_settings "
+          "WHERE key=$1 AND value_json->>'lock_owner'=$2 FOR UPDATE",
+          2,(const char *const[]){key,lease->owner},&r,e)||
+       vr_db_result_rows(r)!=1U||clock_gettime(CLOCK_REALTIME,&now))goto done;
+    size_t n=0;const char *old=vr_db_result_value(r,0,0,&n);
+    if(!old||n>65536U||!vr_workdir_cleanup_lock_active(old,n,(int64_t)now.tv_sec,(uint32_t)now.tv_nsec)||
+       !expiration(&now,lease->ttl_seconds,until)){
+        vr_error_set(e,VR_ERROR_CONFLICT,"terminal cleanup lease lost");
+        goto done;
+    }
+    if(!query(tx,"UPDATE app_settings SET value_json=jsonb_set(value_json,'{lock_until}',to_jsonb($3::text)),"
+       "updated_at=now() WHERE key=$1 AND value_json->>'lock_owner'=$2 RETURNING value_json->>'lock_owner'",
+       3,(const char *const[]){key,lease->owner,until},&r,e)||vr_db_result_rows(r)!=1U)goto done;
+    vr_db_result_free(r);r=NULL;
+    ok=vr_db_transaction_commit(tx,e);tx=NULL;
+    lease->held=ok;
+    if(!ok)lease->uncertain=true;
+done:
+    vr_db_result_free(r);
+    if(tx)vr_db_transaction_rollback(tx);
+    return ok;
+}
 bool vr_terminal_cleanup_release(vr_db_pool *db,vr_terminal_cleanup_lease *lease,vr_error *e){
     if(!db||!lease||!e)return false;
     if(!lease->owner[0])return true;

@@ -19,6 +19,11 @@ int main(int argc,char **argv){
             int again=vr_terminal_cleanup_acquire(db,&lease,&detail,&e);
             status=again==409&&lease.held&&vr_terminal_cleanup_release(db,&lease,&e)?200:500;
         }
+    }else if(!strcmp(argv[1],"renew")&&argc==4&&strlen(argv[2])<sizeof(lease.owner)){
+        memcpy(lease.owner,argv[2],strlen(argv[2])+1U);
+        lease.held=true;
+        lease.ttl_seconds=strtoll(argv[3],NULL,10);
+        status=vr_terminal_cleanup_renew(db,&lease,&e)?200:409;
     }else if(!strcmp(argv[1],"release")&&argc==3&&strlen(argv[2])<sizeof(lease.owner)){
         memcpy(lease.owner,argv[2],strlen(argv[2])+1U);
         lease.held=true;

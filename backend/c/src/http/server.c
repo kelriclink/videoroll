@@ -74,6 +74,7 @@
 #include "videoroll/youtube_sources.h"
 #include "videoroll/remote_auto_youtube.h"
 #include "videoroll/workdir_maintenance.h"
+#include "videoroll/terminal_cleanup_run.h"
 #include "videoroll/system_resource_runtime.h"
 #include "videoroll/system_overview_draft.h"
 #include "videoroll/realtime.h"
@@ -119,7 +120,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_WORKDIR_CLEANUP,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_WORKDIR_CLEANUP,VR_FS_TERMINAL_CLEANUP,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -444,7 +445,7 @@ static void *workdir_job_run(void *argument) {
             }
             vr_json_document_free(doc);
         }
-    } else if (job->kind != VR_FS_WORKDIR && job->kind != VR_FS_WORKDIR_CLEANUP) {
+    } else if (job->kind != VR_FS_WORKDIR && job->kind != VR_FS_WORKDIR_CLEANUP && job->kind != VR_FS_TERMINAL_CLEANUP) {
         vr_error error;
         job->status = (unsigned int)(job->kind == VR_FS_SUBTITLE_QUALITY
             ? vr_subtitle_quality_read(context->database, &context->queue_state->db_lane,
@@ -469,10 +470,12 @@ static void *workdir_job_run(void *argument) {
                     job->request_body,job->request_length,&job->cancelled,&job->body,&error)
               : vr_subtitle_embedding_models_read(context->database, &context->queue_state->db_lane,
                                                 &job->cancelled, &job->body, &error));
-    } else if(job->kind==VR_FS_WORKDIR_CLEANUP){
+    } else if(job->kind==VR_FS_WORKDIR_CLEANUP||job->kind==VR_FS_TERMINAL_CLEANUP){
         vr_error error;vr_error_clear(&error);
         const char *detail=NULL;
-        job->status=(unsigned)vr_workdir_cleanup(context->database,&job->cancelled,&job->body,&detail,&error);
+        job->status=(unsigned)(job->kind==VR_FS_WORKDIR_CLEANUP
+            ? vr_workdir_cleanup(context->database,&job->cancelled,&job->body,&detail,&error)
+            : vr_terminal_cleanup_execute(context->database,context->config,&job->cancelled,&job->body,&detail,&error));
         if(!job->body&&detail){
             vr_json_document *doc=NULL;size_t n=0;
             if(vr_json_parse("{}",2,128,&doc,NULL)&&vr_json_object_set_string(doc,"detail",detail,strlen(detail),NULL))
@@ -5135,7 +5138,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
-    int timeout=discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:kind==VR_FS_WORKDIR_CLEANUP?3600:40;
+    int timeout=discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:(kind==VR_FS_WORKDIR_CLEANUP||kind==VR_FS_TERMINAL_CLEANUP)?3600:40;
 #ifdef VR_WITH_KNOWLEDGE_WRITES
     if(kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_KNOWLEDGE_VALIDATE||
        kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE)timeout=225;
@@ -6271,6 +6274,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if(!strcmp(route->handler,"cleanup_workdir_maintenance")&&
        !cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_WORKDIR_CLEANUP"))
         return queue_render_management_detail(wsi,session,409U,"conflict: V1 workdir cleanup disabled; enable explicitly");
+    if(!strcmp(route->handler,"cleanup_terminal_storage_resources"))
+        return start_workdir_job(wsi,session,context,VR_FS_TERMINAL_CLEANUP);
     if(!strcmp(route->handler,"cleanup_workdir_maintenance"))
         return start_workdir_job(wsi,session,context,VR_FS_WORKDIR_CLEANUP);
     if(route==&overview_route)return start_workdir_job(wsi,session,context,VR_FS_SYSTEM_OVERVIEW);

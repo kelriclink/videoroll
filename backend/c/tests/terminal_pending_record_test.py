@@ -30,24 +30,24 @@ def setting(key):
     return name,json.loads(raw) if raw else None
 
 
-def start_demoted(root,db,storage):
+def start_demoted(root,db,storage,source=None,label="rust"):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]
     env=dict(f.env_for(root,db),VIDEOROLL_V2_BIND=f"127.0.0.1:{port}",
              VIDEOROLL_V2_STORAGE_ROOT=str(storage),VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP="true")
-    log=(root/"demoted-rust.log").open("wb")
+    log=(root/("demoted-"+label+".log")).open("wb")
     def demote():
         os.setgid(65534)
         os.setuid(65534)
-    binary=root/"rust-permission-test"
-    shutil.copyfile(f.RUST,binary)
+    binary=root/(label+"-permission-test")
+    shutil.copyfile(source or f.RUST,binary)
     binary.chmod(0o755)
     proc=subprocess.Popen([str(binary),"api"],env=env,stdout=log,stderr=log,preexec_fn=demote)
     for _ in range(100):
         if proc.poll() is not None:
             log.close()
-            raise RuntimeError((root/"demoted-rust.log").read_text()[-1200:])
+            raise RuntimeError((root/("demoted-"+label+".log")).read_text()[-1200:])
         try:
             if f.request(port,"/health")[0]==200:
                 return proc,log,port
@@ -99,6 +99,27 @@ def main():
         assert f.sql("SELECT count(*) FROM app_settings WHERE key="+f.literal(name))=="1"
         assert not core(db,"commit","../unsafe")["ok"]
         assert (parent/"video.dat").read_text()=="preserve"
+        # Re-run the same physical permission failure through the C HTTP API.
+        f.stop(rust)
+        f.sql("DELETE FROM app_settings WHERE key="+f.literal(name))
+        f.sql(f"INSERT INTO assets(id,task_id,kind,storage_key) VALUES(gen_random_uuid(),'{task}','video_raw','{key}')")
+        c=start_demoted(root,db,storage,f.C,"c")
+        try:
+            c_url=f"http://127.0.0.1:{c[2]}/api/v1/maintenance/storage/cleanup-terminal"
+            try:
+                c_response=urlopen(Request(c_url,method="POST",headers={"x-videoroll-v2-internal-token":f.TOKEN}),timeout=20)
+            except HTTPError as error:
+                c_response=error
+            with c_response:
+                c_status,c_result=c_response.status,json.load(c_response)
+            assert c_status==200 and c_result==result,(c_status,c_result,result)
+            _,c_http_value=setting(key)
+            assert {k:v for k,v in c_http_value.items() if k!="requested_at"}=={
+                k:v for k,v in rust_value.items() if k!="requested_at"}
+            assert f.sql("SELECT count(*) FROM assets WHERE task_id="+f.literal(task)+"::uuid")=="0"
+            assert (parent/"video.dat").read_text()=="preserve"
+        finally:f.stop(c)
+        print("PASS actual Rust and C HTTP failed-unlink receipts match",flush=True)
         print("PASS actual Rust failed-unlink receipt matches C upsert",flush=True)
         print("PASS transaction rollback, repeated upsert and invalid key",flush=True)
         parent.chmod(0o755)

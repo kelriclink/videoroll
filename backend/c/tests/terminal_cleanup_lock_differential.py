@@ -76,6 +76,11 @@ def main():
             winner=next(item for item in choices if item["status"]==200)
             assert re.fullmatch(r"rust:\d+:[0-9a-f-]{36}",winner["owner"]),winner
             assert request(rust[2])[0]==409
+            earlier=state()["value"]["lock_until"]
+            renewed=core(db,"renew",winner["owner"],"3600")
+            assert renewed["status"]==200 and renewed["held"],renewed
+            assert state()["value"]["lock_until"]>earlier
+            assert core(db,"renew","wrong","3600")["status"]==409
             assert core(db,"release",winner["owner"])["status"]==200
             assert "lock_owner" not in state()["value"]
         seed(None)

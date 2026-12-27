@@ -96,23 +96,20 @@ void vr_terminal_orphans_clear(vr_terminal_orphans *out){
     for(size_t i=0;i<out->count;i++)free(out->keys[i]);
     memset(out,0,sizeof(*out));
 }
-bool vr_terminal_orphans_scan(const char *storage_root,const char *task,
+bool vr_terminal_orphans_scan_at(int rootfd,const char *task,
                               const atomic_bool *cancel,vr_terminal_orphans *out,vr_error *e){
     if(!out||!e)return false;
     memset(out,0,sizeof(*out));vr_error_clear(e);
     char normalized[37];
-    if(!storage_root||!task||strlen(task)!=36U||
+    if(rootfd<0||!task||strlen(task)!=36U||
        !vr_subtitle_uuid(task,36U,normalized)||strcmp(task,normalized)){
         vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid terminal cleanup scan arguments");return false;
     }
     struct timespec now;
     if(clock_gettime(CLOCK_MONOTONIC,&now))goto error;
     orphan_scan scan={.cancel=cancel,.until=(int64_t)now.tv_sec+SCAN_SECONDS,.orphans=out};
-    char *root=realpath(storage_root,NULL);
-    if(!root)goto error;
-    int rootfd=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    free(root);
-    if(rootfd<0)goto error;
+    struct stat root_stat;
+    if(fstat(rootfd,&root_stat)||!S_ISDIR(root_stat.st_mode))goto error;
     static const char *const prefixes[]={"raw","final","sub","work","log","meta","dub"};
     bool ok=active(&scan);
     for(size_t i=0;i<sizeof(prefixes)/sizeof(prefixes[0])&&ok;i++){
@@ -126,7 +123,6 @@ bool vr_terminal_orphans_scan(const char *storage_root,const char *task,
         ok=n>0&&(size_t)n<sizeof(path)&&walk(dir,path,0U,&scan);
         close(dir);
     }
-    close(rootfd);
     if(!ok||!active(&scan))goto error;
     qsort(out->keys,out->count,sizeof(out->keys[0]),compare_key);
     return true;
@@ -134,4 +130,17 @@ error:
     vr_terminal_orphans_clear(out);
     vr_error_set(e,VR_ERROR_UNAVAILABLE,"terminal cleanup storage scan failed or unsafe");
     return false;
+}
+
+bool vr_terminal_orphans_scan(const char *storage_root,const char *task,
+                              const atomic_bool *cancel,vr_terminal_orphans *out,vr_error *e){
+    if(!out||!e)return false;
+    memset(out,0,sizeof(*out));vr_error_clear(e);
+    char *root=storage_root?realpath(storage_root,NULL):NULL;
+    if(!root){vr_error_set(e,VR_ERROR_UNAVAILABLE,"terminal cleanup storage scan failed or unsafe");return false;}
+    int fd=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    free(root);
+    if(fd<0){vr_error_set(e,VR_ERROR_UNAVAILABLE,"terminal cleanup storage scan failed or unsafe");return false;}
+    bool ok=vr_terminal_orphans_scan_at(fd,task,cancel,out,e);
+    close(fd);return ok;
 }
