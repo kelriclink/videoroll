@@ -254,7 +254,8 @@ static bool depth_ok(const char *p,size_t n){
 }
 static bool db_snapshot(vr_db_pool *db,const atomic_bool *cancelled,char **body,size_t *length,vr_error *error){
     struct timespec start,finished;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
-    if(clock_gettime(CLOCK_MONOTONIC,&start)||!alive(cancelled)||
+    bool started=clock_gettime(CLOCK_MONOTONIC,&start)==0;
+    if(!started||!alive(cancelled)||
        !vr_db_transaction_begin(db,&tx,error)||
        !vr_db_transaction_query(tx,"SET TRANSACTION READ ONLY",0,NULL,&r,error))goto done;
     vr_db_result_free(r);r=NULL;
@@ -268,8 +269,22 @@ static bool db_snapshot(vr_db_pool *db,const atomic_bool *cancelled,char **body,
     char *copy=malloc(n+1);if(!copy)goto done;
     memcpy(copy,text,n);copy[n]=0;*body=copy;*length=n;ok=true;
 done:
-    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
-    if(!ok&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview database query timed out or held");
+    /* Rust wraps the DB read in a four-second timeout (502); a received
+     * SQL/connection error before that deadline is its generic DB 500.
+     * Keep independently unqualified local projection failures as holds. */
+    bool timed_out=!ok&&started&&clock_gettime(CLOCK_MONOTONIC,&finished)==0&&!within(start,finished,4);
+    vr_db_result_free(r);
+    bool release_ok=!tx||vr_db_transaction_rollback_checked(tx);
+    if(ok&&!release_ok){
+        free(*body);*body=NULL;*length=0;
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview read transaction release uncertain");
+        return false;
+    }
+    /* Preserve the original query failure even if its connection also had
+     * to be quarantined. The owner mutex's lock-busy hold is separate. */
+    if(timed_out)vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview database query timed out");
+    else if(!ok&&error->code==VR_ERROR_LOCK_BUSY)vr_error_set(error,VR_ERROR_INTERNAL,"overview database lock error");
+    else if(!ok&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_UNAVAILABLE,"overview database projection held");
     return ok;
 }
 static int64_t download_limit(const vr_json_document *doc,vr_json_value value){
@@ -351,7 +366,10 @@ bool vr_system_overview_read(vr_system_overview_owner *o,vr_db_pool *db,const at
     for(size_t i=0;i<ENV_COUNT;i++)obs->env[i].kind=OBS_HELD;
     for(size_t i=0;i<2;i++)obs->services[i].kind=OBS_HELD;
     if(clock_gettime(CLOCK_MONOTONIC,&start)||!current(o,db,workers,observe,context)||!observe(context,cancelled,obs)||
-       clock_gettime(CLOCK_MONOTONIC,&finish)||!within(start,finish,2)||!alive(cancelled)||
+       /* Each systemctl child has a two-second timeout. Permit bounded
+        * spawn/reap overhead so a timed-out child is an unknown observation,
+        * not a failed dashboard response. */
+       clock_gettime(CLOCK_MONOTONIC,&finish)||!within(start,finish,3)||!alive(cancelled)||
        !current(o,db,workers,observe,context)||!valid_observation(obs)||
        !project(raw,raw_len,obs,workers,&projected,&projected_len,error))goto done;
     copy=copy_body(projected,projected_len);

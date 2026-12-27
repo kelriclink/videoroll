@@ -82,6 +82,12 @@ int vr_dictionary_upload_stream_feed(vr_dictionary_upload_stream *stream,const v
 int vr_dictionary_upload_stream_finish(vr_dictionary_upload_stream **stream,vr_dictionary_stream_receipt **receipt,vr_error *error);
 bool vr_dictionary_upload_stream_abort(vr_dictionary_upload_stream **stream,vr_error *error);
 void vr_dictionary_stream_receipt_free(vr_dictionary_stream_receipt *receipt);
+/* Worker-only HTTP result for the existing authenticated streaming importer.
+ * A successful receive must supply its exact internally owned receipt;
+ * valid archives retained even when configuration/parser/SQL later fails. */
+int vr_dictionary_import_stream_http_result(vr_db_pool *db,pthread_mutex_t *lane,
+    const atomic_bool *cancelled,int status,const vr_dictionary_stream_receipt *receipt,
+    char **response,vr_error *error);
 
 /* B194 unminted independent archive/DB worker authority; no constructor.
  * Known archive is never rolled back on config or transaction failure.
@@ -107,6 +113,13 @@ typedef int (*vr_multipart_field_visitor)(void *context,const char *name,const c
                                           bool filename_present,const char *bytes,size_t length);
 int vr_multipart_visit_fields(const char *boundary,const char *body,size_t length,size_t max_body,
                               const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context);
+/* Same ordered bounded multipart visitor, stricter canonical SAU subset:
+ * exactly one boundary parameter, explicit name, no duplicate/unknown
+ * disposition params or part headers except singleton ordinary Content-Type.
+ * Rejection of broader MIME grammar is a hold, not general parser parity. */
+bool vr_multipart_boundary_strict(const char *media,size_t length,char boundary[71]);
+int vr_multipart_visit_fields_strict(const char *boundary,const char *body,size_t length,size_t max_body,
+    const atomic_bool *cancelled,vr_multipart_field_visitor visit,void *context);
 
 /* Shared csv-core-compatible bounded memory reader, UTF-8 input already
  * validated by caller. Borrowed fields valid only during callback. */

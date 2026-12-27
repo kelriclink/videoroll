@@ -205,6 +205,10 @@ done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
 
 bool vr_workdir_cleanup_release(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *e){return release_core(db,lease,false,e);}
+bool vr_workdir_cleanup_release_checked(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *e){
+    if(!lease||!lease->held||!lease->owner[0])return fail(e,VR_ERROR_CONFLICT,"workdir cleanup lease lost");
+    return release_core(db,lease,true,e);
+}
 bool vr_workdir_cleanup_release_owned_draft(vr_db_pool *db,vr_cleanup_fixture_fs *fs,vr_workdir_cleanup_lease *lease,vr_error *e){
 #if !defined(VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR) || VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR != 1
     return fail(e,VR_ERROR_CONFLICT,"workdir cleanup owner not qualified");

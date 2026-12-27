@@ -19,6 +19,7 @@
 #include "videoroll/publish_platforms.h"
 #include "videoroll/bilibili_settings.h"
 #include "videoroll/bilibili_auth.h"
+#include "videoroll/bilibili_recommend_trusted.h"
 #include "videoroll/bilibili_job.h"
 #include "videoroll/bilibili_read.h"
 #include "videoroll/publish_meta.h"
@@ -31,6 +32,7 @@
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/subtitle_dictionary.h"
 #include "videoroll/dictionary_import_core.h"
+#include "dictionary_http_stream.h"
 #include "videoroll/knowledge_http.h"
 #include "videoroll/subtitle_knowledge.h"
 #include "videoroll/subtitle_knowledge_validate.h"
@@ -46,6 +48,7 @@
 #include "videoroll/subtitle_model_download_test.h"
 #include "videoroll/subtitle_model_delete.h"
 #include "videoroll/subtitle_model_proxy_test.h"
+#include "videoroll/subtitle_model_proxy_execution.h"
 #include "videoroll/subtitle_knowledge_rebuild_preflight.h"
 #include "videoroll/subtitle_auto_profile.h"
 #include "videoroll/subtitle_asr_settings.h"
@@ -80,7 +83,9 @@
 #include "videoroll/realtime.h"
 #include "videoroll/social_accounts.h"
 #include "videoroll/sau_native_read.h"
+#include "videoroll/sau_login_service.h"
 #include "videoroll/dubbing_status.h"
+#include "videoroll/dubbing_engine_control_draft.h"
 #include "videoroll/bilibili_discovery.h"
 
 #include <libwebsockets.h>
@@ -120,7 +125,7 @@
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_WORKDIR_CLEANUP,VR_FS_TERMINAL_CLEANUP,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_WORKDIR_CLEANUP,VR_FS_TERMINAL_CLEANUP,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK,VR_FS_DUB_ENGINE_CONTROL,VR_FS_YOUTUBE_SOURCE_DETAIL,VR_FS_SAU_LOGIN_START} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -162,11 +167,15 @@ typedef struct {
     bool worker_upload_request;
     bool task_upload_request;
     bool dictionary_request,dictionary_body_complete,dictionary_early_response,knowledge_import_request;
+    bool sau_login_request,sau_login_body_complete;
+    size_t sau_login_expected;
     atomic_bool *dictionary_busy_owner;
     size_t dictionary_expected;
     int64_t dictionary_deadline_ms;
     char dictionary_boundary[71];
     vr_http_workdir_job *workdir_job;
+    vr_dictionary_http_stream *dictionary_stream;
+    bool dictionary_rx_paused,dictionary_stream_terminal;
     vr_http_bili_job *bili_job;
     vr_http_queue_job *queue_job;
 } vr_http_session;
@@ -183,6 +192,7 @@ typedef struct {
     atomic_uint dubbing_status_inflight;
     atomic_uint discovery_inflight;
     atomic_uint resource_inflight;
+    atomic_uint overview_inflight;
     vr_resource_runtime *resources;
     vr_system_overview_owner *overview;
     vr_realtime *realtime;
@@ -241,7 +251,8 @@ static void *workdir_job_run(void *argument) {
     vr_http_context *context = job->context;
     atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
         : job->dubbing_status ? &context->dubbing_status_inflight
-        : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight : &context->workdir_inflight;
+        : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
+          job->kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
     if(job->kind==VR_FS_MODEL_DOWNLOAD_TEST){
         job->status=(unsigned int)vr_subtitle_model_download_preflight(job->request_body,job->request_length,
             &job->cancelled,&job->body,&job->plain_error);
@@ -268,8 +279,11 @@ static void *workdir_job_run(void *argument) {
             job->request_length,enabled,&job->cancelled,&job->body,&job->plain_error);
 #endif
     } else if(job->kind==VR_FS_MODEL_PROXY_TEST){
-        job->status=(unsigned int)vr_subtitle_model_proxy_test_preflight(job->request_body,
+        job->status=(unsigned int)vr_subtitle_model_proxy_diagnostic_run(context->database,job->request_body,
             job->request_length,&job->cancelled,&job->body,&job->plain_error);
+    } else if(job->kind==VR_FS_DUB_ENGINE_CONTROL){
+        job->status=vr_dubbing_engine_control_preflight(job->request_body,job->request_length,
+            &job->cancelled,&job->body,&job->plain_error);
     } else if(asr_test_kind(job->kind)){
         vr_asr_test_kind kind=job->kind==VR_FS_ASR_TEST_EXTERNAL?VR_ASR_TEST_EXTERNAL:
             job->kind==VR_FS_ASR_TEST_GROQ?VR_ASR_TEST_GROQ:VR_ASR_TEST_CLOUDFLARE;
@@ -312,6 +326,9 @@ static void *workdir_job_run(void *argument) {
             job->status=vr_social_account_delete(context->config,job->session_id,&job->cancelled,&job->body);
         else if (job->kind==VR_FS_SAU_RECHECK)
             job->status=vr_sau_native_recheck(context->database,job->session_id,&job->cancelled,&job->body);
+        else if (job->kind==VR_FS_SAU_LOGIN_START)
+            job->status=vr_sau_login_http(context->config,job->native_sau_list,job->platform,
+                job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error);
         else if (job->kind==VR_FS_SOCIAL_ACCOUNT_CHECK)
             job->status=vr_social_account_check(context->config,job->session_id,&job->cancelled,&job->body);
         else if (job->kind==VR_FS_SAU_ACCOUNT_DISABLE)
@@ -351,11 +368,23 @@ static void *workdir_job_run(void *argument) {
                 vr_json_document_free(doc);
             }
         }
+    } else if (job->kind == VR_FS_YOUTUBE_SOURCE_DETAIL) {
+        char path[64];size_t length=0;vr_error error={0};
+        int n=snprintf(path,sizeof(path),"/youtube/sources/%s",job->task_id);
+        if(n>0&&(size_t)n<sizeof(path)&&vr_youtube_sources_get_json(context->database,path,&job->cancelled,&job->body,&length,&error))job->status=200U;
+        else job->status=error.code==VR_ERROR_NOT_FOUND?404U:
+            (error.code==VR_ERROR_UNAVAILABLE||error.code==VR_ERROR_LOCK_BUSY)?503U:500U;
+        if(!job->body)job->body=strdup(job->status==404U?"{\"detail\":\"resource not found: source not found\"}":
+            job->status==503U?"{\"detail\":\"source read temporarily unavailable\"}":"{\"detail\":\"internal server error\"}");
     } else if (job->kind == VR_FS_SYSTEM_OVERVIEW) {
         size_t len=0;
         vr_error error={0};
-        job->status=vr_system_overview_read(context->overview,context->database,&job->cancelled,&job->body,&len,&error)?200U:503U;
-        if(!job->body)job->body=strdup("{\"detail\":\"system overview unavailable\"}");
+        if(vr_system_overview_read(context->overview,context->database,&job->cancelled,&job->body,&len,&error))job->status=200U;
+        else if(error.code==VR_ERROR_INTERNAL)job->status=500U;
+        else if(error.code==VR_ERROR_UNAVAILABLE&&!strcmp(error.message,"overview database query timed out"))job->status=502U;
+        else job->status=503U;
+        if(!job->body)job->body=strdup(job->status==500U?"{\"detail\":\"internal server error\"}":
+            job->status==502U?"{\"detail\":\"upstream temporarily unavailable\"}":"{\"detail\":\"system overview unavailable\"}");
     } else if (job->kind == VR_FS_SYSTEM_RESOURCES) {
         job->status=(unsigned int)vr_resource_runtime_read(context->resources,context->database,&job->cancelled,&job->body);
         if(!job->body)job->body=strdup(job->status==503U?"{\"detail\":\"resource sampling unavailable\"}":"{\"detail\":\"internal server error\"}");
@@ -408,10 +437,11 @@ static void *workdir_job_run(void *argument) {
         }
     } else if (job->kind == VR_FS_MANUAL_PUBLISH) {
         vr_error error;
-        int status=vr_manual_publish_guard(context->database,context->config,job->task_id,
-            job->request_body,job->request_length,&job->cancelled,&job->plain_error,&error);
+        int status=vr_manual_publish_action(context->database,context->config,job->task_id,
+            job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error,&error);
         job->status=(unsigned int)status;
-        if(job->plain_error)job->body=strdup(error.message);
+        if(status==200&&job->body){/* Exact durable receipt; no external publish. */}
+        else if(job->plain_error)job->body=strdup(error.message);
         else{
             vr_json_document *doc=NULL;size_t length=0U;
             if(!vr_json_parse("{}",2U,128U,&doc,NULL)||
@@ -734,6 +764,7 @@ static const char *http_method_name(int method) {
 }
 
 static void reset_session(vr_http_session *session) {
+    vr_dictionary_http_stream_cancel(&session->dictionary_stream);
     workdir_job_cancel(session);
     if(session->dictionary_busy_owner)atomic_store(session->dictionary_busy_owner,false);
     bili_job_cancel(session);
@@ -2069,6 +2100,20 @@ static bool worker_json_content_type(struct lws *wsi) {
     }
     return true;
 }
+/* Pure typed admission only: raw first-hop proof is absent on LWS. Actual
+ * model/partition operation belongs to separately owned private H1 role. */
+static int bilibili_recommend_preflight_handler(struct lws *wsi,vr_http_session *session){
+    if(!worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
+    bool plain=false;vr_error error;
+    int status=vr_bili_recommend_request_preflight(session->request_body?session->request_body:"",session->request_body_length,&plain,&error);
+    if(status!=200){
+        if(plain)return queue_response_with_type(wsi,session,(unsigned)status,error.message,"text/plain; charset=utf-8",NULL,NULL);
+        return queue_response(wsi,session,status==501?501U:500U,status==501?"{\"detail\":\"recommendation input not qualified\"}":"{\"detail\":\"internal server error\"}");
+    }
+    return queue_response(wsi,session,501U,"{\"detail\":\"Bilibili recommendation ingress not qualified\"}");
+}
+
 
 static int bilibili_metadata_handler(struct lws *wsi,vr_http_session *session,
                                      const vr_http_context *context,bool categories){
@@ -3950,6 +3995,16 @@ static int subtitle_resume_action_handler(struct lws *wsi, vr_http_session *sess
     return queued;
 }
 
+static int start_workdir_job_with_task(struct lws *,vr_http_session *,vr_http_context *,vr_http_fs_kind,const char *);
+static int youtube_source_detail_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context){
+    char id[37],reason[VR_HTTP_PATH_CAPACITY+256U];
+    if(!vr_youtube_sources_mutation_path_valid(session->path)||
+       !read_uuid_from_path(session->path,"/youtube/sources/","id",NULL,id,reason))
+        return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid YouTube source ID",
+            "text/plain; charset=utf-8",NULL,NULL);
+    return start_workdir_job_with_task(wsi,session,context,VR_FS_YOUTUBE_SOURCE_DETAIL,id);
+}
+
 static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
                                    const vr_http_context *context,
                                    const char *handler) {
@@ -4171,7 +4226,8 @@ static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *sess
         session->response_pending = false;
         return -1;
     }
-    if(session->dictionary_request&&!session->dictionary_body_complete){
+    if((session->dictionary_request&&!session->dictionary_body_complete)||
+       (session->sau_login_request&&!session->sau_login_body_complete)){
         session->dictionary_early_response=true;
         if(lws_add_http_header_by_token(wsi,WSI_TOKEN_CONNECTION,(const unsigned char*)"close",5,&position,end)!=0){
             session->response_pending=false;return -1;
@@ -4200,6 +4256,14 @@ static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *sess
     if (lws_finalize_write_http_header(wsi, &header_buffer[LWS_PRE], &position, end) != 0) {
         session->response_pending = false;
         return -1;
+    }
+    /* Axum HEAD runs the GET handler (including authentication) but sends
+     * headers only. Keep Content-Length of that handler's representation. */
+    if(!strcmp(session->method,"HEAD")){
+        vr_crypto_clear(session->response,session->response_length);
+        free(session->response);session->response=NULL;
+        session->response_length=0U;session->response_offset=0U;session->response_pending=false;
+        return lws_http_transaction_completed(wsi)?-1:0;
     }
     written = lws_callback_on_writable(wsi);
     return written < 0 ? -1 : 0;
@@ -5044,15 +5108,17 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           const char *task_id,const char *job_id) {
     atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
-        : discovery ? &context->discovery_inflight : kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight : &context->workdir_inflight;
+        : discovery ? &context->discovery_inflight : kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
+          kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
     const unsigned int limit = social_accounts ? VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT
-        : dubbing_status ? 2U : discovery ? 1U : kind==VR_FS_SYSTEM_RESOURCES ? 4U : VR_WORKDIR_INFLIGHT_LIMIT;
+        : dubbing_status ? 2U : discovery ? 1U : (kind==VR_FS_SYSTEM_RESOURCES||kind==VR_FS_SYSTEM_OVERVIEW) ? 4U : VR_WORKDIR_INFLIGHT_LIMIT;
     if (atomic_fetch_add(counter, 1U) >= limit) {
         atomic_fetch_sub(counter, 1U);
         const char *body=social_accounts ? "{\"detail\":\"social account service busy\"}"
             : dubbing_status ? "{\"detail\":\"dubbing status service busy\"}"
             : discovery ? "{\"detail\":\"bilibili discovery busy\"}"
             : kind==VR_FS_SYSTEM_RESOURCES ? "{\"detail\":\"resource sampling busy\"}"
+            : kind==VR_FS_SYSTEM_OVERVIEW ? "{\"detail\":\"system overview busy\"}"
                         : "{\"detail\":\"workdir scanner busy\"}";
         return native_sau_list?sau_native_reply(wsi,session,503U,body,"application/json"):
             queue_response(wsi,session,503U,body);
@@ -5106,7 +5172,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||kind==VR_FS_SAU_LOGIN_START) {
         job->request_body=session->request_body;job->request_length=session->request_body_length;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)memcpy(job->dictionary_boundary,session->dictionary_boundary,sizeof(job->dictionary_boundary));
     }
@@ -5122,7 +5188,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         /* Context PUT/dictionary import/embedding list/knowledge/promote/knowledge import body still belongs to session when no worker
          * starts; dictionary reservation is also still session-owned. Manual
          * dubbing/publish/P2 own a copy instead, which the job must release. */
-        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE) {
+        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||kind==VR_FS_SAU_LOGIN_START) {
             job->request_body=NULL;job->request_length=0U;
         }
         workdir_job_unref(job);workdir_job_unref(job); /* no thread was started */
@@ -5131,14 +5197,14 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
             queue_response(wsi,session,500U,body);
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE) {
+    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||kind==VR_FS_SAU_LOGIN_START) {
         session->request_body=NULL;session->request_body_length=0U;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)session->dictionary_busy_owner=NULL;
     }
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
-    int timeout=discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:(kind==VR_FS_WORKDIR_CLEANUP||kind==VR_FS_TERMINAL_CLEANUP)?3600:40;
+    int timeout=discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:kind==VR_FS_SYSTEM_OVERVIEW?16:(kind==VR_FS_WORKDIR_CLEANUP||kind==VR_FS_TERMINAL_CLEANUP)?3600:40;
 #ifdef VR_WITH_KNOWLEDGE_WRITES
     if(kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_KNOWLEDGE_VALIDATE||
        kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE)timeout=225;
@@ -5263,6 +5329,71 @@ static int dictionary_promote_preflight_handler(struct lws *wsi,vr_http_session 
 
 /* Auth has already been checked by dispatch_request, now before any body
  * allocation. Admission reserves one bounded receive/worker per listener. */
+/* Reactor performs bounded copying and receive flow control only; stream
+ * parsing/archive and SQL run on the reserved detached worker. */
+static int dictionary_large_start(struct lws *wsi,vr_http_session *session,vr_http_context *context,int64_t now){
+    int status=vr_dictionary_http_stream_start(context->database,&context->queue_state->db_lane,
+        &context->dictionary_import_busy,&context->workdir_inflight,VR_WORKDIR_INFLIGHT_LIMIT,
+        session->dictionary_boundary,session->dictionary_expected,&session->dictionary_stream);
+    if(status!=100)return queue_response(wsi,session,(unsigned int)status,status==503?
+        "{\"detail\":\"dictionary import worker busy\"}":"{\"detail\":\"internal server error\"}");
+    session->dictionary_busy_owner=NULL; /* worker owns reservation */
+    session->dictionary_deadline_ms=now+900000;
+    session->wait_for_body=true;
+    lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,900);
+    lws_set_timer_usecs(wsi,VR_WORKDIR_POLL_USECS);
+    return 0;
+}
+static int dictionary_large_feed(struct lws *wsi,vr_http_session *session,const void *input,size_t length){
+    int64_t now=bili_http_now_ms();if(now<0||now>=session->dictionary_deadline_ms)return -1;
+    bool pause=false;
+    int status=vr_dictionary_http_stream_feed(session->dictionary_stream,input,length,&pause);
+    if(status!=100){
+        session->dictionary_stream_terminal=true;
+        vr_dictionary_http_stream_cancel(&session->dictionary_stream);
+        return queue_response(wsi,session,(unsigned int)status,status==400?
+            "{\"detail\":\"invalid input: invalid content length\"}":"{\"detail\":\"dictionary input buffer unavailable\"}");
+    }
+    if(pause&&!session->dictionary_rx_paused){
+        session->dictionary_rx_paused=true;
+        if(lws_rx_flow_control(wsi,0)<0)return -1;
+    }
+    return 0;
+}
+static int dictionary_large_finish(struct lws *wsi,vr_http_session *session){
+    int64_t now=bili_http_now_ms();if(now<0||now>=session->dictionary_deadline_ms)return -1;
+    if(vr_dictionary_http_stream_finish(session->dictionary_stream)!=100){
+        session->dictionary_stream_terminal=true;
+        vr_dictionary_http_stream_cancel(&session->dictionary_stream);
+        return queue_response(wsi,session,400,"{\"detail\":\"invalid input: malformed dictionary multipart upload\"}");
+    }
+    session->dictionary_body_complete=true;session->dictionary_deadline_ms=now+40000;
+    lws_set_timeout(wsi,PENDING_TIMEOUT_USER_OK,40);
+    lws_set_timer_usecs(wsi,VR_WORKDIR_POLL_USECS);
+    return 0;
+}
+static int dictionary_large_poll(struct lws *wsi,vr_http_session *session){
+    const char *body=NULL;unsigned int status=500;
+    if(vr_dictionary_http_stream_result(session->dictionary_stream,&status,&body)){
+        /* Detach only after a terminal fence. queue_response copies body;
+         * an early response closes the HTTP connection, never resumes RX
+         * into the generic body/dispatch path. */
+        session->dictionary_stream_terminal=true;
+        int rc=queue_response(wsi,session,body?status:500,body?body:"{\"detail\":\"internal server error\"}");
+        vr_dictionary_http_stream_cancel(&session->dictionary_stream);
+        if(!rc&&session->dictionary_rx_paused&&session->dictionary_body_complete){
+            session->dictionary_rx_paused=false;if(lws_rx_flow_control(wsi,1)<0)return -1;
+        }
+        return rc;
+    }
+    int64_t now=bili_http_now_ms();if(now<0||now>=session->dictionary_deadline_ms)return -1;
+    if(session->dictionary_rx_paused&&!session->dictionary_body_complete&&
+       vr_dictionary_http_stream_low_water(session->dictionary_stream)){
+        session->dictionary_rx_paused=false;if(lws_rx_flow_control(wsi,1)<0)return -1;
+    }
+    lws_set_timer_usecs(wsi,VR_WORKDIR_POLL_USECS);return 0;
+}
+
 static int dictionary_import_admit(struct lws *wsi,vr_http_session *session,vr_http_context *context){
     char content_type[VR_HTTP_HEADER_CAPACITY];
     if(!first_strict_content_type(wsi,content_type)||
@@ -5275,7 +5406,13 @@ static int dictionary_import_admit(struct lws *wsi,vr_http_session *session,vr_h
     int te=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_TRANSFER_ENCODING);
     if(cl>0&&te>0)return queue_response(wsi,session,400,"{\"detail\":\"invalid input: ambiguous dictionary body framing\"}");
     if(cl>0){
-        char value[32];
+        char value[32],extra[32];
+        /* Accept one literal CL fragment only; reject duplicates, even
+         * matching lengths, and parser-combined/ambiguous representations. */
+        if(lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>0||
+           lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>=0||
+           lws_hdr_copy_fragment(wsi,value,(int)sizeof(value),WSI_TOKEN_HTTP_CONTENT_LENGTH,0)!=cl)
+            return queue_response(wsi,session,400,"{\"detail\":\"invalid input: ambiguous dictionary body framing\"}");
         if((size_t)cl>=sizeof(value)||lws_hdr_copy(wsi,value,(int)sizeof(value),WSI_TOKEN_HTTP_CONTENT_LENGTH)!=cl||
            memchr(value,0,(size_t)cl)||value[cl])return queue_response(wsi,session,400,"{\"detail\":\"invalid input: invalid content length\"}");
         size_t n=0;
@@ -5283,8 +5420,8 @@ static int dictionary_import_admit(struct lws *wsi,vr_http_session *session,vr_h
             unsigned char c=(unsigned char)value[i];
             if(c<'0'||c>'9')return queue_response(wsi,session,400,"{\"detail\":\"invalid input: invalid content length\"}");
             size_t digit=(size_t)(c-'0');
-            if(n>(VR_DICTIONARY_MULTIPART_MAX-digit)/10U)
-                return queue_response(wsi,session,413,"{\"detail\":\"payload too large: dictionary request exceeds bounded 3 MiB limit\"}");
+            if(n>(VR_DICTIONARY_STREAM_MULTIPART_MAX-digit)/10U)
+                return queue_response(wsi,session,413,"{\"detail\":\"payload too large: dictionary request exceeds 513 MiB limit\"}");
             n=n*10U+digit;
         }
         if(!n)return queue_response(wsi,session,400,"{\"detail\":\"invalid input: malformed dictionary multipart upload\"}");
@@ -5299,6 +5436,8 @@ static int dictionary_import_admit(struct lws *wsi,vr_http_session *session,vr_h
     if(now<0||atomic_exchange(&context->dictionary_import_busy,true))
         return queue_response(wsi,session,503,"{\"detail\":\"dictionary import worker busy\"}");
     session->dictionary_busy_owner=&context->dictionary_import_busy;
+    if(session->dictionary_expected>VR_DICTIONARY_CORE_FILE_MAX)
+        return dictionary_large_start(wsi,session,context,now);
     session->dictionary_deadline_ms=now+30000;
     session->request_body=malloc(VR_DICTIONARY_MULTIPART_MAX);
     if(!session->request_body)
@@ -5595,6 +5734,61 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
     return start_deferred_job(wsi, session, context, true, platform, NULL, false, false, false, false, false, false);
 }
 
+/* Both roles share extraction after their existing authentication. Only the
+ * gateway's fixed allow-list enters the worker; invalid platform is NULL
+ * (and still waits until JSON extraction, as in Rust). Never retain a
+ * session path pointer in a detached worker. */
+static int social_login_start_handler(struct lws *wsi,vr_http_session *session,
+        vr_http_context *context,const char *path,bool native){
+    if(!session->sau_login_request)return -1;
+    if(!session->sau_login_body_complete){
+        /* Header dispatch authenticated first on both roles. Frame exactly
+         * one Content-Length, bound before allocation, and close any early
+         * refusal before unread bytes can become a new request. */
+        if(!worker_json_content_type(wsi))
+            return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`",
+                "text/plain; charset=utf-8",NULL,NULL);
+        const int cl=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH),
+                  te=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_TRANSFER_ENCODING);
+        size_t expected=0U;
+        if(te>0)return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: SAU login requires unambiguous Content-Length\"}");
+        if(cl>0){
+            char value[32],extra[32];
+            if((size_t)cl>=sizeof(value)||lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>0||
+               lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>=0||
+               lws_hdr_copy_fragment(wsi,value,(int)sizeof(value),WSI_TOKEN_HTTP_CONTENT_LENGTH,0)!=cl||
+               memchr(value,0,(size_t)cl)||value[cl])
+                return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: invalid SAU login content length\"}");
+            for(int i=0;i<cl;++i){
+                unsigned char c=(unsigned char)value[i];
+                if(c<'0'||c>'9')return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: invalid SAU login content length\"}");
+                size_t digit=(size_t)(c-'0');
+                if(expected>(VR_HTTP_BODY_LIMIT-digit)/10U)
+                    return queue_response_with_type(wsi,session,413U,"Failed to buffer the request body: length limit exceeded",
+                        "text/plain; charset=utf-8",NULL,NULL);
+                expected=expected*10U+digit;
+            }
+        }
+        if(expected){
+            session->sau_login_expected=expected;session->wait_for_body=true;
+            lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,30);
+            return 0;
+        }
+        session->sau_login_body_complete=true;
+    }
+    const char *prefix=native?"/login-sessions/":"/settings/publish/social/login-sessions/";
+    const size_t n=strlen(prefix);
+    const char *platform=NULL;
+    if(path&&!strncmp(path,prefix,n)){
+        const char *raw=path+n;
+        if(!strcmp(raw,"douyin"))platform="douyin";
+        else if(!strcmp(raw,"xiaohongshu"))platform="xiaohongshu";
+        else if(!strcmp(raw,"kuaishou"))platform="kuaishou";
+    }
+    return start_deferred_job_impl(wsi,session,context,true,platform,NULL,false,false,
+        false,false,false,native,VR_FS_SAU_LOGIN_START,NULL,NULL);
+}
+
 static int social_login_session_handler(struct lws *wsi, vr_http_session *session,
                                         vr_http_context *context, const char *path) {
     static const char prefix[] = "/settings/publish/social/login-sessions/";
@@ -5849,6 +6043,8 @@ static int sau_native_dispatch(struct lws *wsi, vr_http_session *session, vr_htt
     if(auth!=200U)return sau_native_reply(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}","application/json");
     if(accounts&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
         return sau_native_accounts_handler(wsi,session,context);
+    if(login_session&&!strcmp(session->method,"POST"))
+        return social_login_start_handler(wsi,session,context,session->path,true);
     if(login_session && (!strcmp(session->method,"GET") || !strcmp(session->method,"HEAD") ||
        (context->config->sau_login_cancel_allowed && !strcmp(session->method,"DELETE"))))
         return sau_native_session_handler(wsi,session,context);
@@ -5893,15 +6089,27 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     static const vr_route_contract overview_route={
         .service="orchestrator_api",.method="GET",.path="/system/overview",.handler="system_overview"
     };
-    if(!internal_service&&path&&!strcmp(path,overview_route.path)&&!strcmp(session->method,"GET"))
+    const bool read_method=!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD");
+    /* Native YouTube service get_one is not a legacy browser allowlisted
+     * operation or one of the frozen 217 Python routes. Separate internal
+     * role only, still through the existing HMAC boundary below. */
+    static const vr_route_contract youtube_source_detail_route={
+        .service="youtube_ingest",.method="GET",.path="/youtube/sources/{id}",.handler="get_one"
+    };
+    if(internal_service&&read_method&&!strcmp(context->service_role,"youtube_ingest")&&path&&
+       vr_route_path_matches(youtube_source_detail_route.path,path))route=&youtube_source_detail_route;
+    if(!internal_service&&path&&!strcmp(path,overview_route.path)){
+        if(!read_method)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
         route=&overview_route;
+    }
     static const vr_route_contract profile_routes[]={
         {.service="orchestrator_api",.method="GET",.path="/render-management/local-device-profiles",.handler="render_profiles"},
         {.service="orchestrator_api",.method="PUT",.path="/render-management/local-device-profiles",.handler="render_profiles"}
     };
     if(!internal_service&&path&&!strcmp(path,profile_routes[0].path)){
-        if(!strcmp(session->method,"GET"))route=&profile_routes[0];
-        if(!strcmp(session->method,"PUT"))route=&profile_routes[1];
+        if(read_method)route=&profile_routes[0];
+        else if(!strcmp(session->method,"PUT"))route=&profile_routes[1];
+        else return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD,PUT");
     }
     static const vr_route_contract cleanup_progress_route = {
         .service="orchestrator_api",.method="GET",.path="/maintenance/storage/cleanup-terminal",
@@ -5911,9 +6119,20 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         .handler="queue_pause_put",.c_migration_status="implemented",.contract_status="inventory_only"
     };
     if(!internal_service&&path){
-        if(!strcmp(session->method,"GET")&&!strcmp(path,cleanup_progress_route.path))route=&cleanup_progress_route;
-        if(!strcmp(session->method,"PUT")&&!strcmp(path,queue_pause_route.path))route=&queue_pause_route;
+        if(!strcmp(path,cleanup_progress_route.path)){
+            if(read_method)route=&cleanup_progress_route;
+            else if(strcmp(session->method,"POST"))return queue_header_only(wsi,405U,0U,NULL,"POST,GET,HEAD");
+        }
+        if(!strcmp(path,queue_pause_route.path)&&!strcmp(session->method,"PUT"))route=&queue_pause_route;
     }
+    /* Rust browser gateway uses any(dispatch) for subtitle service paths.
+     * Wrong methods are authenticated then refused by the allowlist, unlike
+     * the native core MethodRouter fallback for the three paths above. */
+    static const vr_route_contract queue_pause_refusal_route={
+        .service="orchestrator_api",.method="GET",.path="/subtitle/task_queue/pause",.handler="refuse_queue_pause_method"
+    };
+    if(!internal_service&&path&&!strcmp(path,queue_pause_route.path)&&strcmp(session->method,"PUT"))
+        route=&queue_pause_refusal_route;
     static const vr_route_contract sau_health_route = {
         .service="orchestrator_api", .method="GET", .path="/settings/publish/social/health",
         .handler="social_health", .c_migration_status="implemented", .contract_status="inventory_only"
@@ -6045,6 +6264,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
         if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
+        if(!strcmp(session->method,"POST")&&!strcmp(route->service,"bilibili_publisher")&&!strcmp(route->handler,"recommend_archive_type"))
+            return bilibili_recommend_preflight_handler(wsi,session);
         if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
             return bilibili_job_handler(wsi,session,context,path);
         if(strcmp(route->service,"bilibili_publisher")==0&&
@@ -6056,6 +6277,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (strcmp(route->service, "subtitle_service") == 0 &&
             (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
             return subtitle_job_handler(wsi, session, context, path);
+        if(route==&youtube_source_detail_route)return youtube_source_detail_handler(wsi,session,context);
         if (strcmp(session->method, "GET") == 0 &&
             strcmp(route->handler, "list_sources") == 0) {
             return youtube_sources_handler(wsi, session, context, route->handler);
@@ -6278,6 +6500,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return start_workdir_job(wsi,session,context,VR_FS_TERMINAL_CLEANUP);
     if(!strcmp(route->handler,"cleanup_workdir_maintenance"))
         return start_workdir_job(wsi,session,context,VR_FS_WORKDIR_CLEANUP);
+    if(route==&queue_pause_refusal_route)
+        return queue_response(wsi,session,404U,"{\"detail\":\"subtitle browser operation not found\"}");
     if(route==&overview_route)return start_workdir_job(wsi,session,context,VR_FS_SYSTEM_OVERVIEW);
     if(route==&queue_pause_route||route==&cleanup_progress_route||route==&profile_routes[0]||route==&profile_routes[1])
         return subtitle_broker_handler(wsi,session,context,route->handler);
@@ -6317,6 +6541,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             (!strcmp(path,"/bilibili/auth/settings") || !strcmp(path,"/bilibili/publish/settings"));
         if (!allowed) return queue_response(wsi,session,404U,
             "{\"detail\":\"bilibili browser operation not found\"}");
+        if(!strcmp(session->method,"POST")&&!strcmp(path,"/bilibili/archive/type/recommend"))
+            return bilibili_recommend_preflight_handler(wsi,session);
     }
 
     if(route==&social_list_route||route==&social_detail_route){
@@ -6664,6 +6890,13 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "bilibili_discovery") == 0)
         return discovery_handler(wsi,session,context);
+    if (!strcmp(route->service,"orchestrator_api")&&!strcmp(session->method,"PUT")&&
+        !strcmp(path,"/settings/dubbing/native")) {
+        if(!worker_json_content_type(wsi))
+            return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`",
+                "text/plain; charset=utf-8",NULL,NULL);
+        return start_workdir_job(wsi,session,context,VR_FS_DUB_ENGINE_CONTROL);
+    }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         strcmp(session->method, "GET") == 0 &&
         (strcmp(path, "/settings/dubbing") == 0 || strcmp(path, "/settings/dubbing/native") == 0)) {
@@ -6707,6 +6940,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(route->service,"orchestrator_api")==0 && !strcmp(session->method,"DELETE") &&
         !strcmp(route->handler,"delete_social_publish_account") && sau_account_delete_ingress_qualified())
         return sau_account_delete_draft(wsi,session,context,path,false);
+    if(!strcmp(route->service,"orchestrator_api")&&!strcmp(session->method,"POST")&&
+       !strcmp(route->handler,"start_social_login_session"))
+        return social_login_start_handler(wsi,session,context,path,false);
     if (strcmp(route->service, "orchestrator_api") == 0 &&
         ((strcmp(session->method, "GET") == 0 &&
           strcmp(route->handler, "get_social_login_session") == 0) ||
@@ -6903,6 +7139,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "generate_task_publish_meta_draft") == 0) {
         return post_task_publish_meta_draft(wsi, session, context, path);
     }
+    if(!strcmp(session->method,"POST")&&!strcmp(route->service,"bilibili_publisher")&&!strcmp(route->handler,"recommend_archive_type"))
+        return bilibili_recommend_preflight_handler(wsi,session);
     if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
         return bilibili_job_handler(wsi,session,context,path);
     if(strcmp(route->service,"bilibili_publisher")==0&&
@@ -7122,6 +7360,19 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         (void)snprintf(session->method, sizeof(session->method), "%s", method_name);
         if (strcmp(context->service_role,"egress_gateway")==0)
             return egress_dispatch(wsi,session,context);
+        /* Social-publisher normally dispatches at headers, not body
+         * completion. The login POST is the one bounded JSON exception.
+         * Both roles authenticate with their existing dispatchers now. */
+        if(!strcmp(session->method,"POST")){
+            const bool native=!strcmp(context->service_role,"social_publisher");
+            const bool api=!strcmp(context->service_role,"orchestrator_api");
+            const char *login_path=native?session->path:api?contract_path(session->path):NULL;
+            if(login_path&&vr_route_path_matches(native?"/login-sessions/{platform}":
+                    "/settings/publish/social/login-sessions/{platform}",login_path)){
+                session->sau_login_request=true;
+                return native?sau_native_dispatch(wsi,session,context):dispatch_request(wsi,session,context);
+            }
+        }
         if (strcmp(context->service_role,"social_publisher")==0)
             return sau_native_dispatch(wsi,session,context);
         if (strcmp(session->method, "POST") == 0 &&
@@ -7155,8 +7406,16 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         return 0;
     }
     case LWS_CALLBACK_HTTP_BODY:
+        if(session&&session->sau_login_request){
+            if(session->response_pending&&session->dictionary_early_response)return 0;
+            if(!session->wait_for_body||session->response_pending||
+               session->request_body_length>session->sau_login_expected||
+               length>session->sau_login_expected-session->request_body_length)return -1;
+            return append_request_body(wsi,session,input,length);
+        }
         if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
         if(session&&session->response_pending&&session->dictionary_early_response)return 0;
+        if(session&&session->dictionary_stream_terminal)return session->response_pending?0:-1;
         if (session == NULL || session->response_pending) {
             return -1;
         }
@@ -7186,13 +7445,25 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             }
             return 0;
         }
+        if(session->dictionary_stream)return dictionary_large_feed(wsi,session,input,length);
         if(session->dictionary_busy_owner)return dictionary_import_feed(wsi,session,input,length);
         if (remote_auto_post_path(session))
             return append_remote_auto_body(wsi, session, input, length);
         return append_request_body(wsi, session, input, length);
     case LWS_CALLBACK_HTTP_BODY_COMPLETION:
+        if(session&&session->sau_login_request){
+            if(session->response_pending&&session->dictionary_early_response)return 0;
+            if(session->sau_login_body_complete)return 0;
+            if(!session->wait_for_body||session->response_pending||
+               session->request_body_length!=session->sau_login_expected)return -1;
+            session->wait_for_body=false;session->sau_login_body_complete=true;
+            bool native=!strcmp(context->service_role,"social_publisher");
+            return social_login_start_handler(wsi,session,context,
+                native?session->path:contract_path(session->path),native);
+        }
         if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
         if(session&&session->response_pending&&session->dictionary_early_response)return 0;
+        if(session&&session->dictionary_stream_terminal)return session->response_pending?0:-1;
         if (session == NULL || session->response_pending) {
             return -1;
         }
@@ -7203,6 +7474,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (session->task_upload_request) {
             return finish_task_upload(wsi, session);
         }
+        if(session->dictionary_stream)return dictionary_large_finish(wsi,session);
         if(session->dictionary_busy_owner){session->dictionary_body_complete=true;return dictionary_import_finish(wsi,session,context);}
         return dispatch_request(wsi, session, context);
     case LWS_CALLBACK_HTTP_WRITEABLE:
@@ -7212,6 +7484,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if(lws_get_opaque_user_data(wsi))return vr_realtime_timer(wsi,lws_get_opaque_user_data(wsi));
         if (session->bili_job != NULL) return poll_bili_job(wsi, session);
         if (session->queue_job != NULL) return poll_queue_job(wsi, session);
+        if(session->dictionary_stream)return dictionary_large_poll(wsi,session);
         if(session->dictionary_busy_owner)return -1;
         return poll_workdir_job(wsi, session);
     case LWS_CALLBACK_HTTP_DROP_PROTOCOL:
@@ -7383,6 +7656,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     atomic_init(&http_context.dubbing_status_inflight, 0U);
     atomic_init(&http_context.discovery_inflight, 0U);
     atomic_init(&http_context.resource_inflight, 0U);
+    atomic_init(&http_context.overview_inflight, 0U);
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -7509,7 +7783,8 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
            atomic_load(&queue_state.inflight) != 0U ||
            atomic_load(&http_context.dubbing_status_inflight) != 0U ||
            atomic_load(&http_context.discovery_inflight) != 0U ||
-           atomic_load(&http_context.resource_inflight) != 0U) {
+           atomic_load(&http_context.resource_inflight) != 0U ||
+           atomic_load(&http_context.overview_inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }

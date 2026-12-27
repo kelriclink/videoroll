@@ -197,8 +197,10 @@ The build option defaults off. The remote path uses the stored
 `subtitle.translate` OpenAI-compatible settings and the existing
 `SUBTITLE_RAG_EMBEDDING_API_KEY` fallback. Local inference stays disabled.
 
-The worker has a 210 second budget including retries. Each provider attempt
-uses the remaining network budget, reserving five seconds for persistence.
+The worker has a 210 second admission and network budget including retries.
+Each provider attempt uses the remaining network budget, reserving five
+seconds for persistence. Commit/rollback and connection recovery can finish
+after that budget; an unconfirmed rollback discards its pool connection.
 Imports commit per successful item. Check already imported rows before
 retrying an interrupted batch, especially documents. Rebuilds commit once
 and use a savepoint per update. A failed remote embedding preserves any
@@ -264,3 +266,72 @@ HTTP behavior.
 Run the isolated Rust/C HTTP comparison with `VIDEOROLL_C_TEST_BINARY=/path/to/videoroll-c VIDEOROLL_RUST_TEST_BINARY=/path/to/videoroll-v2 python3 backend/c/tests/terminal_cleanup_http_test.py`. It creates its own PostgreSQL container and temporary storage and checks authorization, the opt-in gate, lock contention, protected references and the YouDub guard. `terminal_cleanup_run_test.py` compares stored state and response counters; `terminal_pending_record_test.py` also exercises a real permission-denied removal as an unprivileged user (requires root for that test's setuid setup). `terminal_cleanup_pin_test.py` verifies that replacing the storage path cannot redirect an in-progress cleanup. `terminal_cleanup_crash_http_test.py` uses a disposable database and temporary storage to exercise process termination before and after commit, transaction rollback and path collision. `terminal_cleanup_stage_test.py` tests the filesystem journal in isolation.
 
 The C terminal YouDub candidate and lock proof now follows the Rust UUIDv5 receipt, active-work checks, manual holds and current publication-batch retention. It is a database proof only and does not invoke the bridge or delete cache. `terminal_youdub_proof_test.py` compares these decisions with an isolated Rust API and a synthetic bridge.
+
+`VR_WITH_MODEL_PROXY_PROVIDER_TESTS=ON` opts into direct HTTPS Hugging Face
+model-proxy diagnostics for the authenticated V1 and subtitle-service routes.
+The default remains typed admission only. The opt-in verifies the stored
+proxy emptiness without materializing credentials and refuses nonempty or
+unknown proxy selection, plain HTTP, ambiguous URL spelling and unqualified
+transport. It never silently bypasses a configured proxy. A real provider
+response and complete Rust proxy-error parity still require qualification.
+The `vr_model_proxy_direct_gate_test` fixture covers only non-network
+branches.
+
+Dictionary uploads (`POST /subtitle/dictionaries/import`, API and
+subtitle-service HMAC) retain the existing write gate and now route declared
+multipart requests above 2 MiB to a worker-side bounded streaming receiver.
+The listener rejects ambiguous/duplicate Content-Length and chunked framing,
+accepts at most 513 MiB of declared body (512 MiB file), and holds one import
+reservation through receive, archive, transaction and cleanup. It queues at
+most 1 MiB of receive data, pauses/resumes ingress using high/low water marks,
+and never runs filesystem writes or SQL on the HTTP callback. Complete valid
+archives stay durable even when the later configuration/parser/transaction fails;
+malformed or interrupted multipart receive aborts its unpublished archive.
+The existing per-record/field/XML limits (64 MiB XML), 15 minute receive
+admission, 30 second core persistence guard and 40 second response wait remain
+intentional bounded divergence from Rust; they do not guarantee a complete
+512 MiB import. Raw URI/framing and large live listener behavior still require
+qualification. The isolated `dictionary_import_http_differential.py` now includes
+large positive/negative gateway and HMAC cases, disconnect/re-admission, and
+header-only oversize checks. Source only: no runtime exercise in this migration
+commit.
+
+### SAU login start admission
+
+Both protected POST paths now perform bounded typed JSON extraction using
+existing API or standalone HMAC auth, with the original gateway's
+`deny_unknown_fields`, native `Start` ignored fields, positional struct
+input and backend-specific validation order. The C standalone SAU role
+returns the original 409 disabled-login response after extraction. Its
+browser consumer remains unqualified; it does not enqueue an orphaned
+`rust-sau-login` operation or falsely report a browser login.
+
+The orchestrator can opt into `VR_WITH_SAU_LOGIN_PROXY=ON` plus
+`VIDEOROLL_C_SAU_LOGIN_PROXY=true` only with canonical HTTP ingress and an
+operator-qualified separate working Rust SAU login owner. The configured
+`VIDEOROLL_V2_SOCIAL_PUBLISHER_URL` must be a literal
+`http://127.0.0.1:<port>` origin. Only exact platform enums and the validated
+name reach a single bounded HMAC POST with a pinned local socket; no
+proxy, redirect, retry, query or external network is used. A successful
+upstream reply must be exact HTTP 200 and contain the original eight-field
+starting-session receipt matching the requested platform/name, UUID, safe
+browser path and bounded Chrono UTC timestamp (calendar validation via the
+shared RFC3339 parser and AutoSi precision). Any other success-class status
+or malformed receipt is uncertain 502, with no replay. The receipt is
+forwarded as admission, not proof of a completed browser login. Nonlocal
+origins, raw URI normalization without canonical ingress, dynamic typed
+error text, native C browser execution/lease recovery and actual worker
+completion remain unqualified. The opt-in is OFF by default.
+
+`tests/sau_login_proxy_http.py` is a source-only isolated Rust/C gateway
+and native-disabled differential with the existing owned Rust SAU intake
+router fixture (no browser worker). It compares real pending DB admission,
+full operation-inbox receipt, global busy conflict, MIME/auth/type/name
+rejections and native disabled gate. Separate synthetic local malformed
+HTTP acknowledgements must fail closed at 502 with one POST per request
+and unchanged ledger, not fake a durable positive result. The future
+fixture uses exact owned B83/B88 private PG, role argv/PID/net/mnt,
+bounded reads and traced PG/explicit local sidecar connections, retains
+resources if cleanup is uncertain, and requires --parent-netns plus
+--rust-api-sha256, --c-sha256, --rust-sidecar-sha256. No fixture or production
+runtime was run in this source-only correction.

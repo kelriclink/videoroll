@@ -41,10 +41,22 @@ unsigned vr_desktop_grants_preflight(vr_db_pool *db, const char *legacy_secret,
 unsigned vr_desktop_grants_issue(vr_db_pool *db, const char *legacy_secret,
     const vr_desktop_grants_gate *gate, const vr_desktop_span *cookies,
     size_t cookie_count, vr_desktop_span body, vr_desktop_grants_reply *reply);
+/* Fixture-only guarded issue uses the same core, but revalidates the
+ * private owner/liveness immediately before every actual insert. A lost
+ * acknowledgement after insertion is never a retry permission. */
+unsigned vr_desktop_grants_issue_guarded(vr_db_pool *,const char *,
+    const vr_desktop_grants_gate *,const vr_desktop_span *,size_t,vr_desktop_span,
+    bool (*permit)(void *),void *,const char *fixture_marker,vr_desktop_grants_reply *);
 unsigned vr_desktop_grants_authorize(vr_db_pool *db, const char *legacy_secret,
     const vr_desktop_grants_gate *gate, const vr_desktop_span *cookies,
     size_t cookie_count, const vr_desktop_grants_proxy_headers *headers,
     vr_desktop_grants_reply *reply);
+/* Private owner-guarded authorization: revalidate before row acquisition,
+ * mutation and commit. Uncertain commit is never a replay permission. */
+unsigned vr_desktop_grants_authorize_guarded(vr_db_pool *,const char *,
+    const vr_desktop_grants_gate *,const vr_desktop_span *,size_t,
+    const vr_desktop_grants_proxy_headers *,bool (*permit)(void *),void *,
+    const char *fixture_marker,vr_desktop_grants_reply *);
 /* Call after consuming the response, even on failure. Token is returned only
  * by successful issuance; never log or persist the plaintext token. */
 void vr_desktop_grants_reply_clear(vr_desktop_grants_reply *reply);

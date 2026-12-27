@@ -6,6 +6,7 @@
 
 #include "videoroll/crypto.h"
 #include "videoroll/agent_verification.h"
+#include "subtitle_request.h"
 #include "videoroll/curl_runtime.h"
 #include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
@@ -3415,17 +3416,15 @@ static bool trimmed_copy(const char *text, size_t length, size_t max_characters,
     return true;
 }
 
-static bool optional_text(const vr_json_document *document, const char *key,
-                          bool trim_and_limit, size_t max_characters,
-                          vr_patch_text *field, vr_error *error) {
-    vr_json_value value;
+static bool optional_text_value(const vr_json_document *document, vr_json_value value,
+                                const char *key, bool trim_and_limit,
+                                size_t max_characters, vr_patch_text *field,
+                                vr_error *error) {
     const char *text;
     size_t length;
     memset(field, 0, sizeof(*field));
-    field->present = vr_json_object_has(document, key);
-    if (!field->present) return true;
-    value = vr_json_object_get_value(document, vr_json_root_value(document), key);
-    if (value == NULL || vr_json_object_is_null(document, key)) return true;
+    field->present = value != NULL;
+    if (!value || vr_json_value_is_null(document,value)) return true;
     if (!vr_json_value_is_string(document, value, &text, &length)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "%s must be a string or null", key);
         return false;
@@ -3450,15 +3449,20 @@ static bool optional_text(const vr_json_document *document, const char *key,
     return true;
 }
 
-static bool optional_boolean(const vr_json_document *document, const char *key,
-                             char storage[6], const char **parameter,
-                             vr_error *error) {
-    vr_json_value value;
+static bool optional_text(const vr_json_document *document, const char *key,
+                          bool trim_and_limit, size_t max_characters,
+                          vr_patch_text *field, vr_error *error) {
+    return optional_text_value(document,
+        vr_json_object_get_value(document,vr_json_root_value(document),key),
+        key,trim_and_limit,max_characters,field,error);
+}
+
+static bool optional_boolean(const vr_json_document *document, vr_json_value value,
+                             const char *key, char storage[6],
+                             const char **parameter, vr_error *error) {
     bool parsed;
     *parameter = NULL;
-    if (!vr_json_object_has(document, key)) return true;
-    value = vr_json_object_get_value(document, vr_json_root_value(document), key);
-    if (value == NULL || vr_json_object_is_null(document, key)) return true;
+    if (!value || vr_json_value_is_null(document,value)) return true;
     if (!vr_json_value_is_bool(document, value, &parsed)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "%s must be a boolean or null", key);
         return false;
@@ -3468,16 +3472,13 @@ static bool optional_boolean(const vr_json_document *document, const char *key,
     return true;
 }
 
-static bool optional_integer(const vr_json_document *document, const char *key,
-                             int64_t minimum, int64_t maximum,
+static bool optional_integer(const vr_json_document *document, vr_json_value value,
+                             const char *key, int64_t minimum, int64_t maximum,
                              char storage[32], const char **parameter,
                              vr_error *error) {
-    vr_json_value value;
     int64_t parsed;
     *parameter = NULL;
-    if (!vr_json_object_has(document, key)) return true;
-    value = vr_json_object_get_value(document, vr_json_root_value(document), key);
-    if (value == NULL || vr_json_object_is_null(document, key)) return true;
+    if (!value || vr_json_value_is_null(document,value)) return true;
     if (!vr_json_value_i64(document, value, &parsed) ||
         parsed < minimum || parsed > maximum) {
         if (strcmp(key, "scan_interval_minutes") == 0) {
@@ -3847,8 +3848,10 @@ bool vr_youtube_ingest_create_task(vr_db_pool *database,
                                    const char *license, int priority,
                                    char task_uuid[37], bool *deduped,
                                    vr_error *error) {
+    /* The scheduler and all YouTube intake peers lock youtube:<video_id>.
+     * The subsequent dedupe lookup still takes the unprefixed platform ID. */
     static const char advisory_sql[] =
-        "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
+        "SELECT pg_advisory_xact_lock(hashtextextended('youtube:'||$1::text,0))";
     static const char existing_sql[] =
         "SELECT task_id FROM ingested_videos "
         "WHERE platform='youtube' AND source_id=$1";
@@ -4006,8 +4009,10 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
                              char task_uuid[37], char workflow_uuid[37],
                              bool *workflow_started, char **start_error,
                              bool strict_due,vr_error *error) {
+    /* The scheduler and all YouTube intake peers lock youtube:<video_id>.
+     * The subsequent dedupe lookup still takes the unprefixed platform ID. */
     static const char advisory_sql[] =
-        "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
+        "SELECT pg_advisory_xact_lock(hashtextextended('youtube:'||$1::text,0))";
     static const char lease_sql[] =
         "SELECT id FROM youtube_sources WHERE id=$1::uuid AND scan_lock_owner=$2 "
         "AND scan_lock_until>clock_timestamp() FOR UPDATE";
@@ -4048,7 +4053,7 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
     char run_uuid[37];
     char run_compact[33];
     char created_by[96];
-    char source_url[96],advisory_key[32];
+    char source_url[96];
     char operation_key[96];
     char event_json[96];
     char published_text[32];
@@ -4076,10 +4081,9 @@ static bool scan_create_task(vr_db_pool *database, const char *source_uuid,
     }
     if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
     if(strict_due&&!subscription_timeout(transaction,error))goto done;
-    /* Original scheduler serializes all YouTube intake on youtube:<id>.
-     * Preserve historical manual branch; strict scheduled path uses exact key. */
-    (void)snprintf(advisory_key,sizeof(advisory_key),"youtube:%s",video_id);
-    parameters[0] = strict_due?advisory_key:video_id;
+    /* Lock the same identity for both manually and periodically claimed
+     * sources before checking the lease and dedupe ledger. */
+    parameters[0] = video_id;
     if (!source_tx_query(transaction, advisory_sql, 1, parameters, &result, error)) goto done;
     vr_db_result_free(result);
     result = NULL;
@@ -5456,35 +5460,52 @@ bool vr_youtube_sources_list_json(vr_db_pool *database, char **json,
     return succeeded;
 }
 
-/* The browser and internal native adapters already route these two methods
- * to the same concrete endpoint. Tighten only their path shape; do not
- * broaden the existing canonical UUID admission or affect scan callers. */
-bool vr_youtube_sources_mutation_path_valid(const char *path) {
+/* The original Path<Uuid> accepts simple and hyphenated hexadecimal
+ * spellings. Restrict this improvement to a single hex segment with no
+ * additional URI syntax; raw alias, braced and URN spelling remain held.
+ * Do not broaden the separate scan/admission parser. */
+static bool source_mutation_id(const char *path,char id[37]) {
     static const char api[]="/api/v1";
     static const char prefix[]="/youtube/sources/";
-    char id[37];vr_error error;
-    if (!path) return false;
+    if(!path)return false;
     const char *local=!strncmp(path,api,sizeof(api)-1U)?path+sizeof(api)-1U:path;
-    return !strncmp(local,prefix,sizeof(prefix)-1U) &&
-           strlen(local+sizeof(prefix)-1U)==36U &&
-           source_uuid_from_path(local,id,&error);
+    if(strncmp(local,prefix,sizeof(prefix)-1U))return false;
+    const char *part=local+sizeof(prefix)-1U;
+    size_t length=strlen(part);
+    return (length==32U||length==36U)&&vr_subtitle_uuid(part,length,id);
+}
+bool vr_youtube_sources_mutation_path_valid(const char *path) {
+    char id[37];return source_mutation_id(path,id);
 }
 
-/* Rust derives Deserialize for SourcePatch and ignores unknown keys.
- * Known duplicate keys or wrong JSON types fail before any business check. */
-static bool source_patch_shape(const vr_json_document *doc) {
-    static const char *const names[]={"license","proof_url","enabled","scan_interval_minutes",
-                                    "scan_limit","auto_process","display_name"};
-    if (!vr_json_root_is_object(doc)) return false;
+/* Declaration order of the original Rust SourcePatch is also its serde
+ * sequence order. Map and full positional forms share typed field extraction;
+ * never reserialize user JSON or relax duplicate known-key rejection. */
+typedef enum {
+    SOURCE_PATCH_LICENSE, SOURCE_PATCH_PROOF, SOURCE_PATCH_ENABLED,
+    SOURCE_PATCH_INTERVAL, SOURCE_PATCH_LIMIT, SOURCE_PATCH_AUTO,
+    SOURCE_PATCH_DISPLAY, SOURCE_PATCH_FIELD_COUNT
+} source_patch_field;
+static const char *const source_patch_names[SOURCE_PATCH_FIELD_COUNT]={
+    "license","proof_url","enabled","scan_interval_minutes",
+    "scan_limit","auto_process","display_name"
+};
+static bool source_patch_shape(const vr_json_document *doc,
+                               vr_json_value fields[SOURCE_PATCH_FIELD_COUNT]) {
     vr_json_value root=vr_json_root_value(doc);
-    for (size_t i=0U;i<sizeof(names)/sizeof(names[0]);++i) {
-        if (vr_json_object_key_count(doc,names[i])>1U) return false;
-        vr_json_value value=vr_json_object_get_value(doc,root,names[i]);
+    const bool object=vr_json_root_is_object(doc);
+    if (!object && (!vr_json_value_is_array(doc,root) ||
+                    vr_json_value_size(doc,root)!=SOURCE_PATCH_FIELD_COUNT)) return false;
+    for (size_t i=0U;i<SOURCE_PATCH_FIELD_COUNT;++i) {
+        if (object && vr_json_object_key_count(doc,source_patch_names[i])>1U) return false;
+        vr_json_value value=object?vr_json_object_get_value(doc,root,source_patch_names[i]):
+                                   vr_json_array_get_value(doc,root,i);
+        fields[i]=value;
         if (!value || vr_json_value_is_null(doc,value)) continue;
-        if (i==2U || i==5U) {
+        if (i==SOURCE_PATCH_ENABLED || i==SOURCE_PATCH_AUTO) {
             bool parsed=false;
             if (!vr_json_value_is_bool(doc,value,&parsed)) return false;
-        } else if (i==3U || i==4U) {
+        } else if (i==SOURCE_PATCH_INTERVAL || i==SOURCE_PATCH_LIMIT) {
             int64_t parsed=0;
             if (!vr_json_value_i64(doc,value,&parsed) || parsed<INT32_MIN || parsed>INT32_MAX) return false;
         } else {
@@ -5512,8 +5533,8 @@ static bool source_patch_depth_ok(const char *body,size_t length) {
 
 /* Postcommit SourceRead projection uses the same five UTC fields as list.
  * Other create/scan receipt callers deliberately keep their existing loader. */
-static bool source_patch_read_json(vr_db_pool *database,const char *id,char **json,
-                                   size_t *length,vr_error *error) {
+static bool source_patch_read_json(vr_db_pool *database,const char *id,const atomic_bool *cancel,
+                                   char **json,size_t *length,vr_error *error) {
     static const char front[]=
         "SELECT CASE WHEN source_row.created_at IS NULL OR source_row.updated_at IS NULL"
         " OR source_row.scan_running IS NULL OR NOT isfinite(source_row.created_at) OR NOT isfinite(source_row.updated_at)"
@@ -5530,20 +5551,53 @@ static bool source_patch_read_json(vr_db_pool *database,const char *id,char **js
     static const char tail[]=" WHERE id=$1::uuid) source_row";
     char statement[sizeof(front)+sizeof(source_fields_sql)+sizeof(tail)];
     int n=snprintf(statement,sizeof(statement),"%s%s%s",front,source_fields_sql,tail);
-    vr_db_result *row=NULL;bool okay=false;
+    vr_db_result *row=NULL;vr_db_transaction *tx=NULL;bool okay=false;
     if (n<0 || (size_t)n>=sizeof(statement)) {
         vr_error_set(error,VR_ERROR_INTERNAL,"unable to serialize YouTube source receipt");return false;
     }
-    if (!query(database,statement,1,(const char *const[]){id},&row,error)) return false;
+    if(cancel){
+        if(atomic_load(cancel)){vr_error_set(error,VR_ERROR_UNAVAILABLE,"source read interrupted");return false;}
+        if(!vr_db_transaction_begin(database,&tx,error)||
+           !vr_db_transaction_query(tx,"SET TRANSACTION READ ONLY",0,NULL,&row,error))goto done;
+        vr_db_result_free(row);row=NULL;
+        if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&row,error))goto done;
+        vr_db_result_free(row);row=NULL;
+        if(!vr_db_transaction_query(tx,"SET LOCAL lock_timeout='250ms'",0,NULL,&row,error))goto done;
+        vr_db_result_free(row);row=NULL;
+        if(atomic_load(cancel)){vr_error_set(error,VR_ERROR_UNAVAILABLE,"source read interrupted");goto done;}
+        if(!vr_db_transaction_query(tx,statement,1,(const char *const[]){id},&row,error))goto done;
+    }else if(!query(database,statement,1,(const char *const[]){id},&row,error))goto done;
     if (!vr_db_result_rows(row)) vr_error_set(error,VR_ERROR_NOT_FOUND,"source not found");
     else if (vr_db_result_is_null(row,0U,0U))
         vr_error_set(error,VR_ERROR_INTERNAL,"source receipt cannot decode as Chrono UTC");
     else okay=copy_json_column(row,json,length,error);
-    vr_db_result_free(row);return okay;
+done:
+    vr_db_result_free(row);
+    if(tx&&!vr_db_transaction_rollback_checked(tx)&&okay){
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"source read release uncertain");okay=false;
+    }
+    if(cancel&&atomic_load(cancel)){
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"source read interrupted");okay=false;
+    }
+    if(!okay){free(*json);*json=NULL;*length=0U;}
+    return okay;
 }
 
 #undef VR_SOURCE_READ_UTC
 #undef VR_SOURCE_READ_US
+
+bool vr_youtube_sources_get_json(vr_db_pool *database,const char *path,const atomic_bool *cancel,
+                                 char **json,size_t *length,vr_error *error){
+    if(!json||!length){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid YouTube source output");return false;}
+    *json=NULL;*length=0U;
+    char id[37];
+    if(!source_mutation_id(path,id)){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Invalid URL: invalid YouTube source ID");return false;
+    }
+    /* Both Rust get_one and PATCH call the same load() projection. */
+    if(!cancel){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"source read cancellation owner required");return false;}
+    return source_patch_read_json(database,id,cancel,json,length,error);
+}
 
 bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
                                    const char *body, size_t body_length,
@@ -5585,7 +5639,7 @@ bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
     *json = NULL;
     *json_length = 0U;*rejection_status=500U;*plain_error=false;
     vr_error_clear(error);
-    if (!vr_youtube_sources_mutation_path_valid(path) || !source_uuid_from_path(path,id,error)) {
+    if (!source_mutation_id(path,id)) {
         *rejection_status=400U;*plain_error=true;
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Invalid URL: invalid YouTube source ID");return false;
     }
@@ -5598,17 +5652,18 @@ bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
         *rejection_status=400U;*plain_error=true;
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Failed to parse the request body as JSON");goto done;
     }
-    if (!source_patch_shape(document)) {
+    vr_json_value fields[SOURCE_PATCH_FIELD_COUNT];
+    if (!source_patch_shape(document,fields)) {
         *rejection_status=422U;*plain_error=true;
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Failed to deserialize the JSON body into the target type");goto done;
     }
     /* Typed serde extraction completes first, then original business
      * interval, limit and license validation order. */
-    if (!optional_integer(document, "scan_interval_minutes", 1, 1440,
-                          interval_storage, &interval_parameter, error) ||
-        !optional_integer(document, "scan_limit", 1, 200,
-                          limit_storage, &limit_parameter, error)) goto done;
-    if (!optional_text(document,"license",false,0U,&license,error)) goto done;
+    if (!optional_integer(document,fields[SOURCE_PATCH_INTERVAL],"scan_interval_minutes",1,1440,
+                          interval_storage,&interval_parameter,error) ||
+        !optional_integer(document,fields[SOURCE_PATCH_LIMIT],"scan_limit",1,200,
+                          limit_storage,&limit_parameter,error)) goto done;
+    if (!optional_text_value(document,fields[SOURCE_PATCH_LICENSE],"license",false,0U,&license,error)) goto done;
     if (license.value != NULL) {
         if (!valid_license(license.value)) {
             vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "unsupported source license");
@@ -5616,15 +5671,15 @@ bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
         }
         license_parameter = license.value;
     }
-    if (!optional_text(document,"proof_url",true,SIZE_MAX,&proof,error) ||
-        !optional_text(document,"display_name",true,255U,&display,error) ||
-        !optional_boolean(document,"enabled",enabled_storage,&enabled_parameter,error) ||
-        !optional_boolean(document,"auto_process",auto_storage,&auto_parameter,error)) goto done;
+    if (!optional_text_value(document,fields[SOURCE_PATCH_PROOF],"proof_url",true,SIZE_MAX,&proof,error) ||
+        !optional_text_value(document,fields[SOURCE_PATCH_DISPLAY],"display_name",true,255U,&display,error) ||
+        !optional_boolean(document,fields[SOURCE_PATCH_ENABLED],"enabled",enabled_storage,&enabled_parameter,error) ||
+        !optional_boolean(document,fields[SOURCE_PATCH_AUTO],"auto_process",auto_storage,&auto_parameter,error)) goto done;
     /* Serde's Option<Option<String>> without a custom deserializer maps
      * literal null to outer None; whitespace strings are Some(Some(...))
      * and normalize to SQL NULL, i.e. an explicit clear. */
-    if (vr_json_object_is_null(document,"proof_url")) proof.present=false;
-    if (vr_json_object_is_null(document,"display_name")) display.present=false;
+    if (vr_json_value_is_null(document,fields[SOURCE_PATCH_PROOF])) proof.present=false;
+    if (vr_json_value_is_null(document,fields[SOURCE_PATCH_DISPLAY])) display.present=false;
     (void)snprintf(proof_set_storage, sizeof(proof_set_storage), "%s",
                    proof.present ? "true" : "false");
     (void)snprintf(display_set_storage, sizeof(display_set_storage), "%s",
@@ -5659,7 +5714,7 @@ bool vr_youtube_sources_patch_json(vr_db_pool *database, const char *path,
         goto done;
     }
     transaction = NULL;
-    succeeded = source_patch_read_json(database,id,json,json_length,error);
+    succeeded = source_patch_read_json(database,id,NULL,json,json_length,error);
 done:
     if (!succeeded && !*plain_error)
         *rejection_status=error->code==VR_ERROR_INVALID_ARGUMENT?400U:
@@ -5683,27 +5738,27 @@ bool vr_youtube_sources_delete_json(vr_db_pool *database, const char *path,
     unsigned long affected_rows = 0UL;
     *json = NULL;
     *json_length = 0U;
-    if (!vr_youtube_sources_mutation_path_valid(path) || !source_uuid_from_path(path,id,error)) {
+    if (!source_mutation_id(path,id)) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"Invalid URL: invalid YouTube source ID");return false;
     }
+    /* Provision the fixed receipt before the auto-committed DELETE; avoid
+     * introducing a post-effect allocation failure in the service layer. */
+    char *receipt=strdup("{\"ok\":true}");
+    if(!receipt){vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"unable to allocate YouTube source response");return false;}
     parameters[0] = id;
-    if (!query(database, sql, 1, parameters, &result, error)) return false;
+    if (!query(database, sql, 1, parameters, &result, error)){free(receipt);return false;}
     if (!vr_db_result_affected_rows(result, &affected_rows)) {
-        vr_db_result_free(result);
+        vr_db_result_free(result);free(receipt);
         vr_error_set(error, VR_ERROR_INTERNAL, "database did not return affected row count");
         return false;
     }
     vr_db_result_free(result);
     if (affected_rows == 0UL) {
-        vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
+        free(receipt);vr_error_set(error, VR_ERROR_NOT_FOUND, "source not found");
         return false;
     }
-    *json = strdup("{\"ok\":true}");
-    if (*json == NULL) {
-        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate YouTube source response");
-        return false;
-    }
-    *json_length = strlen(*json);
+    if(affected_rows!=1UL){free(receipt);vr_error_set(error,VR_ERROR_INTERNAL,"unexpected YouTube source delete row count");return false;}
+    *json=receipt;*json_length=strlen(receipt);
     return true;
 }
 

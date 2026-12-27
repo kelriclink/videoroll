@@ -144,7 +144,7 @@
       "handler": "fetch",
       "operation_id": null,
       "response_model": "FetchResponse",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -287,7 +287,7 @@
       "handler": "authorize_grant",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -300,7 +300,7 @@
       "handler": "create_grant",
       "operation_id": null,
       "response_model": "DesktopGrantRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -911,7 +911,7 @@
       "handler": "engine_control",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -963,7 +963,7 @@
       "handler": "delete_social_publish_account",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -989,7 +989,7 @@
       "handler": "import_social_publish_account",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1002,7 +1002,7 @@
       "handler": "start_social_login_session",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1834,7 +1834,7 @@
       "handler": "proxy_youtube_browser_operation",
       "operation_id": "proxy_youtube_browser_delete",
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1860,7 +1860,7 @@
       "handler": "proxy_youtube_browser_operation",
       "operation_id": "proxy_youtube_browser_patch",
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1873,7 +1873,7 @@
       "handler": "proxy_youtube_browser_operation",
       "operation_id": "proxy_youtube_browser_post",
       "response_model": null,
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -1951,7 +1951,7 @@
       "handler": "start_login_session",
       "operation_id": null,
       "response_model": "SocialLoginSessionRead",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },

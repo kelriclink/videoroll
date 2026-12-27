@@ -383,6 +383,11 @@ static bool catalog_set(vr_db_transaction *tx,const char *sql,vr_error *e) {
     vr_db_result_free(r);return ok;
 }
 int vr_subtitle_remote_models_read(vr_db_pool *db,pthread_mutex_t *lane,const char *id,const atomic_bool *cancel,char **response,vr_error *error) {
+#if defined(VR_MODEL_DOMAIN_HF_ONLY) && VR_MODEL_DOMAIN_HF_ONLY == 1
+    (void)db;(void)lane;(void)id;(void)cancel;
+    vr_error_set(error,VR_ERROR_UNAVAILABLE,"private Whisper transport does not expose provider catalog");
+    return response?reply(response,501,"provider catalog outside private Whisper scope"):500;
+#else
     *response=NULL;
     if(!id||!*id||strlen(id)>128U)return reply(response,400,"invalid input: remote provider ID invalid");
     if(!catalog_alive(cancel))return reply(response,503,"remote model catalog interrupted or busy");
@@ -449,6 +454,7 @@ done:
     if(encoded){vr_crypto_clear(encoded,encoded_n);free(encoded);}
     free(target.url);
     return detail?reply(response,code,detail):code;
+#endif
 }
 
 /* Dormant diagnostics: share B85's exact destination parser, all-address
@@ -466,7 +472,8 @@ static bool diagnostic_post(const char *url,const char *token,size_t token_n,
     vr_subtitle_diagnostic_result *out,vr_error *e) {
     if(!out)return false;
     memset(out,0,sizeof(*out));out->model.outcome=VR_MODEL_LOCAL_ERROR;
-#if !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1
+#if !defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) || VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS != 1 || \
+    (defined(VR_MODEL_DOMAIN_HF_ONLY) && VR_MODEL_DOMAIN_HF_ONLY == 1)
     (void)url;(void)token;(void)token_n;(void)payload;(void)payload_n;(void)user_agent;
     (void)timeout_ms;(void)max_bytes;(void)chat;(void)raw_wire;(void)multipart;(void)rag_wire;(void)cancel;
     vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle provider execution is not qualified");
@@ -653,8 +660,8 @@ void vr_hf_result_clear(vr_hf_result *r){
     if(r->body){vr_crypto_clear(r->body,r->body_capacity);free(r->body);}
     memset(r,0,sizeof(*r));
 }
-#if defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
-    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+#if defined(VR_WITH_MODEL_PROXY_PROVIDER_TESTS) || (defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1)
 typedef struct {size_t bytes;long status;bool final,body_seen,bad;const atomic_bool *cancel;} hf_headers;
 static bool hf_host(const char *host,bool manifest){
     size_t n=strlen(host);while(n&&host[n-1U]=='.')--n;
@@ -783,15 +790,17 @@ held_early:
 }
 #endif
 bool vr_hf_probe_get(const char *url,const atomic_bool *cancel,vr_hf_result *out,vr_error *e){
-#if defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
-    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
+#if (!defined(VR_MODEL_DOMAIN_HF_ONLY) || VR_MODEL_DOMAIN_HF_ONLY != 1) && \
+    (defined(VR_WITH_MODEL_PROXY_PROVIDER_TESTS) || (defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1))
     return hf_get(url,NULL,0,false,cancel,out,e);
 #else
     (void)url;(void)cancel;if(out)memset(out,0,sizeof(*out));vr_error_set(e,VR_ERROR_UNAVAILABLE,"HF transport not qualified");return false;
 #endif
 }
 bool vr_hf_manifest_get(const char *url,const char *token,size_t token_n,const atomic_bool *cancel,vr_hf_result *out,vr_error *e){
-#if defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
+#if (!defined(VR_MODEL_DOMAIN_HF_ONLY) || VR_MODEL_DOMAIN_HF_ONLY != 1) && \
+    defined(VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD) && VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD == 1 && \
     defined(VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS) && VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS == 1
     return hf_get(url,token,token_n,true,cancel,out,e);
 #else
@@ -832,6 +841,16 @@ static bool hf_stream_gate(const vr_whisper_snapshot_plan *plan,bool owner,bool 
     const char *v=getenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES");
     if(!plan||!owner||!v||(strcmp(v,"true")&&strcmp(v,"1"))||token_n>8192U||
        (token_n&&(!token||!bound)))return false;
+#if defined(VR_MODEL_DOMAIN_HF_ONLY) && VR_MODEL_DOMAIN_HF_ONLY == 1
+    /* Only an immutable anonymous Whisper typed plan; no generic HF URL,
+     * provider credential, alternate registry or embedding execution. */
+    const vr_snapshot_request_result *t=vr_whisper_snapshot_tuple(plan);
+    if(!bound||token||token_n||vr_snapshot_plan_is_embedding(plan)||!t||!t->ready||
+       strlen(t->revision)!=40U||getenv("HF_TOKEN")||getenv("HUGGING_FACE_HUB_TOKEN")||
+       getenv("VIDEOROLL_V2_TEST_HF_BASE"))return false;
+    for(size_t i=0;i<40U;++i)
+        if(!((t->revision[i]>='0'&&t->revision[i]<='9')||(t->revision[i]>='a'&&t->revision[i]<='f')))return false;
+#endif
     if(vr_snapshot_plan_is_embedding(plan)){
 #if !defined(VR_WITH_UNQUALIFIED_EMBEDDING_SNAPSHOT) || VR_WITH_UNQUALIFIED_EMBEDDING_SNAPSHOT != 1
         return false;
@@ -1092,7 +1111,11 @@ bool vr_hf_manifest_get_plan(const struct vr_whisper_snapshot_plan *plan,bool ow
      * Do not enter if the caller's remaining deadline is shorter. */
     if(out&&e&&now>=0&&deadline>now&&deadline-now>=600000&&hf_stream_gate(plan,owner,bound,token,n)&&
        hf_stream_live(deadline,cancel)){
+#if defined(VR_MODEL_DOMAIN_HF_ONLY) && VR_MODEL_DOMAIN_HF_ONLY == 1
+        bool ok=hf_get(vr_whisper_snapshot_manifest_url(plan),NULL,0,true,cancel,out,e);
+#else
         bool ok=vr_hf_manifest_get(vr_whisper_snapshot_manifest_url(plan),token,n,cancel,out,e);
+#endif
         if(hf_stream_live(deadline,cancel))return ok;
         vr_hf_result_clear(out);
     }

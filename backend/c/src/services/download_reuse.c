@@ -1307,6 +1307,143 @@ done:
     return okay;
 }
 
+/* A recovery-run previously returned a no-op on all missing evidence.
+ * Rust rejects current=None as well as a changed AssetInfo identity.
+ * Require a fully typed canonical admitted proof and either no current
+ * raw row, or a separately qualified current raw identity that differs
+ * in ID, key, digest or size. Neither path reads historical media or
+ * reinterprets other unsupported proof shapes. */
+typedef struct {
+    char identity[8193];
+    char job[37];
+} recovery_id_conflict;
+
+static bool recovery_identity_replaced(vr_db_pool *database,const char *task_id,
+    const char *workflow_id,const vr_download_job_lease *lease,
+    recovery_id_conflict *proof,bool *matched,vr_error *error) {
+    static const char sql[]=
+        "SELECT jsonb_build_array(j.id,w.generation,a.id,a.storage_key,a.sha256,a.size_bytes,a.created_at,a.duration_ms,"
+        "t.source_url,w.configuration)::text,"
+        " j.id::text,p.storage_key,t.source_url,w.configuration->'source_recovery'->>'video_id',a.storage_key "
+        "FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id"
+        " JOIN vr2_jobs j ON j.workflow_id=w.id AND j.task_id=t.id AND j.generation=w.generation"
+        " LEFT JOIN LATERAL (SELECT id,storage_key,sha256,size_bytes,created_at,duration_ms FROM assets"
+        " WHERE task_id=t.id AND kind='video_raw'::asset_kind ORDER BY created_at DESC,id DESC LIMIT 1) a ON true"
+        " CROSS JOIN LATERAL (SELECT w.configuration->'source_recovery'->>'storage_key' AS storage_key,"
+        " w.configuration->'source_recovery'->>'sha256' AS sha256,"
+        " w.configuration->'source_recovery'->'size_bytes' AS size_bytes) p"
+        " WHERE t.id=$1::uuid AND w.id=$2::uuid AND w.state='running' AND w.current_stage='download'"
+        " AND j.stage='download' AND j.operation_key='vr2:'||w.id::text||':download:'||w.generation::text"
+        " AND j.payload='{}'::jsonb AND w.generation>0"
+        " AND t.runtime_owner='rust' AND t.source_type::text='youtube' AND t.source_license::text<>'unknown'"
+        " AND t.status::text NOT IN ('canceled','published','publishing') AND t.stopped_status IS NULL"
+        " AND to_jsonb(t)->>'lock_owner' IS NULL AND to_jsonb(t)->>'lock_until' IS NULL"
+        " AND isfinite(t.created_at) AND isfinite(t.updated_at)"
+        " AND EXTRACT(YEAR FROM t.created_at AT TIME ZONE 'UTC') BETWEEN 1 AND 9999"
+        " AND EXTRACT(YEAR FROM t.updated_at AT TIME ZONE 'UTC') BETWEEN 1 AND 9999"
+        " AND current_setting('server_encoding')='UTF8' AND current_setting('client_encoding')='UTF8'"
+        " AND p.sha256 COLLATE \"C\" ~ '^[0-9a-f]{64}$' AND jsonb_typeof(p.size_bytes)='number'"
+        " AND (p.size_bytes#>>'{}') COLLATE \"C\" ~ '^[1-9][0-9]{0,18}$'"
+        " AND (length(p.size_bytes#>>'{}')<19 OR (p.size_bytes#>>'{}') COLLATE \"C\"<='9223372036854775807')"
+        " AND (a.id IS NULL OR (isfinite(a.created_at)"
+        " AND EXTRACT(YEAR FROM a.created_at AT TIME ZONE 'UTC') BETWEEN 1 AND 9999"
+        " AND a.sha256 COLLATE \"C\" ~ '^[0-9A-Fa-f]{64}$' AND a.size_bytes>0"
+        " AND octet_length(a.storage_key)<=1024"
+        " AND left(a.storage_key,length('v2/raw/'||t.id::text||'/')) COLLATE \"C\"='v2/raw/'||t.id::text||'/'"
+        " AND ((w.configuration->'source_recovery'->>'asset_id') COLLATE \"C\"<>a.id::text"
+        " OR a.storage_key COLLATE \"C\"<>p.storage_key OR lower(a.sha256) COLLATE \"C\"<>p.sha256"
+        " OR to_jsonb(a.size_bytes)<>p.size_bytes)))"
+        " AND octet_length(t.source_url)<=4096 AND octet_length(p.storage_key)<=1024"
+        " AND left(p.storage_key,length('v2/raw/'||t.id::text||'/')) COLLATE \"C\"='v2/raw/'||t.id::text||'/'"
+        " AND (w.configuration->'source_recovery'->>'asset_id') COLLATE \"C\" ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'"
+        " AND (w.configuration->'source_recovery'->>'video_id') COLLATE \"C\" ~ '^[A-Za-z0-9_-]{11}$'"
+        /* Exact admitted proof shape; no alternate config/parallel/retired
+         * options, JSON raw sentinel, unknown fields or other mismatches. */
+        " AND w.configuration=jsonb_build_object('source_recovery',jsonb_build_object("
+        " 'asset_id',w.configuration->'source_recovery'->>'asset_id','storage_key',p.storage_key,"
+        " 'sha256',p.sha256,'size_bytes',p.size_bytes,"
+        " 'video_id',w.configuration->'source_recovery'->>'video_id'),"
+        " 'auto_publish',false,'auto_publish_platforms','[]'::jsonb,'auto_dub_p2',false)"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)"
+        " AND (($3::uuid IS NULL AND j.attempts>=0 AND j.attempts<j.max_attempts AND"
+        " ((j.state='pending' AND j.available_at<=now()) OR (j.state='running' AND"
+        " (j.lease_until IS NULL OR j.lease_until<=clock_timestamp()))))"
+        " OR (j.id=$3::uuid AND j.state='running' AND j.lease_token=$4::uuid"
+        " AND j.lease_until>clock_timestamp() AND j.generation=$5::integer"
+        " AND j.attempts=$6::integer AND j.max_attempts=$7::integer))";
+    vr_db_result *row=NULL;
+    char generation[16],attempts[16],maximum[16],video[12],short_url[40],watch_url[64];
+    *matched=false;
+    memset(proof,0,sizeof(*proof));
+    if(lease){
+        (void)snprintf(generation,sizeof(generation),"%d",lease->generation);
+        (void)snprintf(attempts,sizeof(attempts),"%d",lease->attempts);
+        (void)snprintf(maximum,sizeof(maximum),"%d",lease->max_attempts);
+    }
+    const char *params[]={task_id,workflow_id,lease?lease->job_id:NULL,lease?lease->lease_token:NULL,
+        lease?generation:NULL,lease?attempts:NULL,lease?maximum:NULL};
+    if(!vr_db_query_params(database,sql,7,params,&row,error))return false;
+    if(vr_db_result_rows(row)!=1U||vr_db_result_columns(row)!=6U)goto hold;
+    size_t n=0;
+    const char *identity=vr_db_result_value(row,0U,0U,&n);
+    if(!identity||n>=sizeof(proof->identity)||memchr(identity,0,n))goto hold;
+    const char *job=vr_db_result_value(row,0U,1U,NULL);
+    const char *key=vr_db_result_value(row,0U,2U,NULL);
+    const char *url=vr_db_result_value(row,0U,3U,NULL);
+    const char *expected=vr_db_result_value(row,0U,4U,NULL);
+    if(!job||!uuid_text(job)||!key||!task_raw_key(key,task_id)||!url||!expected)goto hold;
+    for(const unsigned char *c=(const unsigned char*)key;*c;++c)
+        if(*c<32U||*c>=127U)goto hold;
+    if(!vr_db_result_is_null(row,0U,5U)){
+        const char *current_key=vr_db_result_value(row,0U,5U,NULL);
+        if(!current_key||!task_raw_key(current_key,task_id))goto hold;
+        for(const unsigned char *c=(const unsigned char*)current_key;*c;++c)
+            if(*c<32U||*c>=127U)goto hold;
+    }
+    if(!vr_youtube_video_id_from_url(url,video,error)||strcmp(video,expected))goto hold;
+    /* Limit this DB-only failure to canonical URLs already shared by
+     * Rust/C. Neither a noncanonical URL nor storage proof is repaired. */
+    (void)snprintf(short_url,sizeof(short_url),"https://youtu.be/%s",video);
+    (void)snprintf(watch_url,sizeof(watch_url),"https://www.youtube.com/watch?v=%s",video);
+    if(strcmp(url,short_url)&&strcmp(url,watch_url))goto hold;
+    memcpy(proof->identity,identity,n);
+    memcpy(proof->job,job,37U);
+    *matched=true;
+hold:
+    vr_db_result_free(row);
+    vr_error_clear(error);
+    return true;
+}
+
+/* No transfer/probe/checkpoint invocation. Claim under the existing
+ * scheduler fence; read the exact same identity after claim under its
+ * live lease. Only then settle the original typed Conflict. Uncertain
+ * evidence/claim or post-claim drift is left to normal lease expiry. */
+static bool recovery_replaced_worker_fail(vr_db_pool *database,const vr_config *config,
+    const char *task_id,const char *workflow_id,vr_error *error) {
+    recovery_id_conflict before,after;
+    vr_download_job_lease lease={0};
+    bool matched=false,claimed=false,paused=false;
+    if(config->remote_renderer_enabled||config->worker_gateway)return true;
+    if(!recovery_identity_replaced(database,task_id,workflow_id,NULL,&before,&matched,error))return false;
+    if(!matched)return true;
+    if(!vr_download_claim_recovery(database,task_id,workflow_id,config->job_lease_seconds,&lease,&claimed,error))return false;
+    if(!claimed)return true;
+    if(strcmp(before.job,lease.job_id)||
+       !recovery_identity_replaced(database,task_id,workflow_id,&lease,&after,&matched,error)) {
+        if(error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_CONFLICT,"recovery identity claim drifted");
+        return false;
+    }
+    if(!matched||strcmp(before.identity,after.identity)){
+        vr_error_set(error,VR_ERROR_CONFLICT,"recovery identity changed after claim; lease expiry required");
+        return false;
+    }
+    if(!vr_download_queue_paused(database,&paused,error))return false;
+    if(paused)return vr_download_worker_defer(database,&lease,NULL,error);
+    return vr_download_worker_fail(database,&lease,
+        "conflict: historical source identity changed during recovery",error);
+}
+
 static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
                                      const char *task_id, const char *workflow_id,
                                      bool worker, bool allow_download, bool *settled, vr_error *error) {
@@ -1332,7 +1469,14 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
         return false;
     }
     if (!vr_db_query_params(database, recovery_evidence, 2, params, &row, error)) goto done;
-    if (vr_db_result_rows(row) == 0U) { okay = true; goto done; }
+    if (vr_db_result_rows(row) == 0U) {
+        vr_db_result_free(row); row=NULL;
+        /* Only the explicit Worker run can spend a retry on a qualified
+         * identity conflict. Checkpoint-only/tick keep their no-claim hold. */
+        okay=worker&&allow_download ?
+            recovery_replaced_worker_fail(database,config,task_id,workflow_id,error) : true;
+        goto done;
+    }
     for (size_t i = 0; i < N; ++i) {
         const char *cell = vr_db_result_value(row, 0, i, NULL);
         if (cell == NULL || (fields[i] = strdup(cell)) == NULL) {

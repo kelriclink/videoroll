@@ -39,7 +39,7 @@ class OwnedFixture(Fixture):
         assert mounts[0]["Source"]==str(self.sock)
         return owner
 
-def start_api(binary,label,f,instances):
+def start_api(binary,label,f,instances,extra_env=None):
     root=f.root/label;root.mkdir()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
@@ -51,6 +51,7 @@ def start_api(binary,label,f,instances):
          "VIDEOROLL_V2_ENABLE_LEGACY_PUBLISH":"false","VIDEOROLL_V2_ENABLE_SAU_PUBLISH":"false",
          "VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP":"false","VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES":"false",
          "NO_PROXY":"127.0.0.1,localhost","no_proxy":"127.0.0.1,localhost"}
+    if extra_env is not None:env.update(extra_env)
     cmd=["strace","-ff","-qq","-s","1024","-e","trace=execve,execveat,connect","-o",str(trace),*argv]
     try:p=subprocess.Popen(cmd,env=env,stdout=log,stderr=log,start_new_session=True)
     except BaseException:log.close();raise

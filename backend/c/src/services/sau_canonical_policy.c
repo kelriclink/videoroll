@@ -1,5 +1,6 @@
 #include "videoroll/sau_canonical_policy.h"
 #include "sau_process_bridge_internal.h"
+#include "sau_h1_import.h"
 #include "videoroll/crypto.h"
 #include "yyjson.h"
 #include <stdint.h>
@@ -51,7 +52,8 @@ static bool all_numbers_supported(yyjson_val *v){
     }else if(yyjson_is_obj(v)){
         yyjson_obj_iter it=yyjson_obj_iter_with(v);yyjson_val *key;
         while((key=yyjson_obj_iter_next(&it))!=NULL)
-            if(!all_numbers_supported(yyjson_obj_iter_get_val(key)))return false;
+            if(yyjson_equals_str(key,"$serde_json::private::RawValue")||
+               !all_numbers_supported(yyjson_obj_iter_get_val(key)))return false;
     }
     return true;
 }
@@ -138,23 +140,27 @@ static bool encode(output *out,yyjson_val *v,bool root){
     }
     return false;
 }
-static bool root_shape(yyjson_val *root){
-    if(!yyjson_is_obj(root))return false;
+static const char *root_shape_error(yyjson_val *root){
+    if(!yyjson_is_obj(root))return "storage_state root must be an object";
     yyjson_obj_iter it=yyjson_obj_iter_with(root);yyjson_val *key,*cookies=NULL,*origins=NULL;
     while((key=yyjson_obj_iter_next(&it))!=NULL){
         const char *s=yyjson_get_str(key);size_t n=yyjson_get_len(key);
         if(n==7U&&!memcmp(s,"cookies",7U))cookies=yyjson_obj_iter_get_val(key);
         else if(n==7U&&!memcmp(s,"origins",7U))origins=yyjson_obj_iter_get_val(key);
     }
-    return yyjson_is_arr(cookies)&&(!origins||yyjson_is_arr(origins));
+    if(!yyjson_is_arr(cookies))return "storage_state must contain a cookies array";
+    if(origins&&!yyjson_is_arr(origins))return "storage_state origins must be an array";
+    return NULL;
 }
 static void clear_output(output *out){
     if(out->data){vr_crypto_clear(out->data,OUTPUT_LIMIT);free(out->data);}
     *out=(output){0};
 }
-static vr_sau_canonical_result canonical(const unsigned char *raw,size_t n,output *out){
-    *out=(output){0};
-    if(!raw||!n||n>INPUT_LIMIT||!safe_depth(raw,n))return VR_SAU_CANONICAL_REJECTED;
+static vr_sau_canonical_result canonical_detail(const unsigned char *raw,size_t n,output *out,
+    const char **invalid){
+    *out=(output){0};if(invalid)*invalid=NULL;
+    if(n>INPUT_LIMIT){if(invalid)*invalid="storage_state exceeds 1 MiB";return VR_SAU_CANONICAL_REJECTED;}
+    if(!raw||!n||!safe_depth(raw,n)){if(invalid)*invalid="storage_state must be valid UTF-8 JSON";return VR_SAU_CANONICAL_REJECTED;}
     const yyjson_read_flag flags=YYJSON_READ_NUMBER_AS_RAW;
     size_t pool_size=yyjson_read_max_memory_usage(n,flags);
     if(!pool_size||pool_size>PARSER_LIMIT)return VR_SAU_CANONICAL_RESOURCE_LIMIT;
@@ -166,11 +172,12 @@ static vr_sau_canonical_result canonical(const unsigned char *raw,size_t n,outpu
     doc=yyjson_read_opts((char *)(void *)raw,n,flags,&alc,&error);
     if(!doc){
         if(error.code==YYJSON_READ_ERROR_MEMORY_ALLOCATION)result=VR_SAU_CANONICAL_RESOURCE_LIMIT;
+        else if(invalid)*invalid="storage_state must be valid UTF-8 JSON";
         goto done;
     }
     yyjson_val *root=yyjson_doc_get_root(doc);
     if(!all_numbers_supported(root)){result=VR_SAU_CANONICAL_UNSUPPORTED_NUMBER;goto done;}
-    if(!root_shape(root))goto done;
+    const char *shape=root_shape_error(root);if(shape){if(invalid)*invalid=shape;goto done;}
     out->data=malloc(OUTPUT_LIMIT);
     if(!out->data){result=VR_SAU_CANONICAL_RESOURCE_LIMIT;goto done;}
     if(!encode(out,root,true)){result=VR_SAU_CANONICAL_RESOURCE_LIMIT;goto done;}
@@ -180,6 +187,9 @@ done:
     vr_crypto_clear(pool,pool_size);free(pool);
     if(result!=VR_SAU_CANONICAL_OK)clear_output(out);
     return result;
+}
+static vr_sau_canonical_result canonical(const unsigned char *raw,size_t n,output *out){
+    return canonical_detail(raw,n,out,NULL);
 }
 vr_sau_canonical_result vr_sau_canonical_compare(const unsigned char *left,size_t left_len,
     const unsigned char *right,size_t right_len,bool *equal){
@@ -203,13 +213,13 @@ vr_sau_canonical_result vr_sau_canonical_test_digest(const unsigned char *raw,si
     clear_output(&out);return result;
 }
 
-#ifdef VR_SAU_ACCOUNT_WRITE_DRAFT
+#if defined(VR_SAU_ACCOUNT_WRITE_DRAFT) || defined(VR_SAU_H1_IMPORT_PRIVATE)
 /* Caller must clear full buffer including prefix and NUL. No canonical
- * bytes leave this fixture-only admission API except as DB text bind. */
-vr_sau_canonical_result vr_sau_account_write_secret(const unsigned char *raw,size_t n,char **secret,size_t *length){
+ * bytes leave the internal admission API except as DB text bind. */
+vr_sau_canonical_result vr_sau_import_secret_checked(const unsigned char *raw,size_t n,char **secret,size_t *length,const char **invalid){
     if(!secret||!length)return VR_SAU_CANONICAL_REJECTED;
     *secret=NULL;*length=0;output out={0};
-    vr_sau_canonical_result r=canonical(raw,n,&out);
+    vr_sau_canonical_result r=canonical_detail(raw,n,&out,invalid);
     if(r==VR_SAU_CANONICAL_OK){
         *secret=malloc(out.size+12U);
         if(!*secret)r=VR_SAU_CANONICAL_RESOURCE_LIMIT;
@@ -217,6 +227,11 @@ vr_sau_canonical_result vr_sau_account_write_secret(const unsigned char *raw,siz
     }
     clear_output(&out);return r;
 }
+#ifdef VR_SAU_ACCOUNT_WRITE_DRAFT
+vr_sau_canonical_result vr_sau_account_write_secret(const unsigned char *raw,size_t n,char **secret,size_t *length){
+    return vr_sau_import_secret_checked(raw,n,secret,length,NULL);
+}
+#endif
 #endif
 /* Keep existing test digest/compare untouched. A separate non-exported
  * borrowed-byte adapter uses the exact qualified canonical subset only

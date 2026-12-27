@@ -68,3 +68,93 @@ Chrono times are not claimed fully equivalent. Normal canonical business
 bodies and SourceRead are expected byte-semantic matches. Raw ingress,
 whole-route contract verification and production deployment remain
 separate. Inventory statuses are unchanged pending actual evidence.
+
+## Follow-up: positional SourcePatch (source-only)
+
+Re-read Rust `browser_gateway_v1::{decode_path,legacy_allowed,dispatch,router}`,
+the distinct legacy service HMAC boundary, and
+`youtube_sources_v1::{SourcePatch,patch,valid_interval,valid_limit,normal_opt,display_name,load}`.
+The canonical `PATCH /api/v1/youtube/sources/{id}` was already routed to the
+C native transaction through the same service handler used by standalone
+HMAC. The earlier B88 fixture explicitly held Rust's successful full seven-field
+serde struct sequence at C 422; now map and complete positional forms resolve
+the same typed field nodes (license, proof_url, enabled,
+scan_interval_minutes, scan_limit, auto_process, display_name). Duplicate
+known object keys still reject; all field types are checked before interval,
+limit and license business rules. Null preserves, present whitespace clears,
+display normalization and the existing single transaction/postcommit read are
+unchanged. No new raw path, provider, scan, auth or network behavior.
+
+The existing bounded Rust/C fixture now contains full sequence no-op,
+multi-field mutation, Unicode truncation, explicit whitespace clear, and
+typed-vs-business failure cases with only-target and unchanged-DB assertions
+for both browser and standalone role. The fixture was edited but **not
+executed** in this source-only wave. No compilation, database, producer,
+live endpoint or deployment evidence was added. The PATCH wildcard
+inventory now acknowledges partial source coverage; it remains
+`inventory_only`, not contract-verified. Noncanonical UUID/raw-target
+normalization, dynamic Axum diagnostic text, oversized/deep JSON and
+overlong sequences remain held.
+
+## Follow-up: POST manual intake transaction coordination (source-only)
+
+Rust `browser_gateway_v1::legacy_allowed/dispatch` permits the canonical
+POST `/youtube/ingest`, and the independent `legacy_service_v1::Boundary`
+permits the same concrete adapter under service HMAC. The web manual path is
+`TaskNewPage.tsx::createYouTubeTask`. The actual Rust chain is
+`legacy_contracts::youtube_ingest`, `verify_proof`, and
+`scheduler::create_youtube_source_task_inner`; the latter always takes
+`pg_advisory_xact_lock(hashtextextended("youtube:<video_id>", 0))` before
+reading the unique intake ledger. The source scan path in
+`youtube_sources_v1::scan_by_id/scan_start` claims a lease and invokes
+`sources::scan_claimed` → `scheduler::create_scanned_youtube_task` → the
+same lock and transactional source lease check. Existing C remote auto and
+home-scanned intake already use that exact namespaced key.
+
+The existing C manual intake function `vr_youtube_ingest_create_task` and
+ordinary source-scan insertion `scan_create_task` locked the *bare* ID
+instead. That bypassed Rust and C peer serialization even though the unique
+ledger fallback often concealed the divergence. Both now hash the SQL text
+`'youtube:'||$1::text` with the canonical video ID; the scheduled strict
+variant retains the same effective key it had before. The subsequent
+ledger lookup remains the raw platform ID. The existing lease check,
+unique-conflict rollback/winner behavior, task/ingested row writes, proof
+postcommit update, and scheduler/workflow policy are not rewritten.
+
+Added source for a private PG/HTTP differential in the existing B88
+harness: a task INSERT trigger checks the current backend's actual granted
+64-bit advisory lock via `pg_locks` (not an inferred lock from dedupe
+success); paired browser and standalone Rust/C requests require fresh 201,
+identical receipt fields, canonical task/proof/ingest row state, no
+workflow or unrelated ledger changes, replay 200 without proof overwrite,
+authorization denial, and mixed Rust/C duplicate contention. No network
+or worker is required for manual intake. The fixture was **not run**:
+compilation, manual scan runtime contention, external source resolution,
+feed downloads, raw ingress and full POST wildcard compatibility remain
+unverified. POST wildcard inventory is now partial source coverage,
+`inventory_only` only, not a complete implementation claim.
+
+### Source-resume DELETE/PATCH identifier and receipt
+
+The original `youtube_sources_v1::{patch,remove}` uses `Path<Uuid>` and the
+browser gateway admits a single nonempty source segment. The C mutations now
+normalize literal 32-character simple hex alongside the original 36-character
+hyphenated form; uppercase is normalized without rewriting any other path.
+The existing scan parser is unchanged. DELETE reserves the fixed success
+receipt before its parameterized auto-commit, matches row-count/not-found
+semantics, and does not manufacture a receipt if the command is unacknowledged.
+The wildcard DELETE inventory is now partial, not contract-verified. Raw
+URI alias, braced/URN spellings, dynamic Path diagnostics and post-effect
+connection loss remain outside the verified subset. Existing and new paired
+fixture cases are source-only and not re-executed here.
+
+The native Rust `GET /youtube/sources/{id}` service detail is also wired for
+the standalone C `youtube-ingest` HMAC role using the existing typed PATCH
+read-back projection. The browser wildcard still refuses this operation;
+it is not a new legacy inventory row. Positive/missing/auth/no-write paired
+HTTP fixture source is included; no live test or deployment yet.
+
+Source detail uses a bounded deferred read-only transaction: 3s statement,
+250ms lock budget, checked rollback and cancellation before returning the
+projection. No DB work on the HTTP reactor. A local lock/qualification
+refusal may be 503 rather than waiting indefinitely as the Rust service can.

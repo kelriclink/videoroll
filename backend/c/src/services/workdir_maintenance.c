@@ -434,6 +434,74 @@ done:
     return okay;
 }
 
+/* Rust cleanup_inner performs before-scan, only iterates reclaimable
+ * before entries, then a fresh after-scan. When that iteration is empty
+ * there is no filesystem effect, so no producer/delete authority is needed.
+ * Never advertise a dry-run or skip a reclaimable candidate as success.
+ * Use the same shared lease DB and release before any positive receipt. */
+static bool count_reclaimable(const vr_json_document *doc,vr_json_value entry,size_t index,void *opaque){
+    (void)index;
+    uint64_t *actual=opaque;bool value=false;
+    if(!vr_json_value_is_bool(doc,vr_json_object_get_value(doc,entry,"reclaimable"),&value))return false;
+    if(value)++*actual;
+    return true;
+}
+static bool report_no_candidates(const char *json,bool *empty,vr_error *error){
+    vr_json_document *doc=NULL;
+    if(!json||!empty||!vr_json_parse(json,strlen(json),WORKDIR_MAX_JSON,&doc,error))return false;
+    vr_json_value root=vr_json_root_value(doc);
+    vr_json_value entries=vr_json_object_get_value(doc,root,"entries");
+    uint64_t count=0,reclaimable=0;
+    bool ok=vr_json_value_is_array(doc,entries)&&
+        vr_json_value_u64(doc,vr_json_object_get_value(doc,root,"scanned_dirs"),&count)&&
+        vr_json_value_u64(doc,vr_json_object_get_value(doc,root,"reclaimable_dirs"),&reclaimable)&&
+        count==vr_json_value_size(doc,entries)&&reclaimable<=count;
+    uint64_t actual=0;
+    ok=ok&&vr_json_array_visit(doc,entries,count_reclaimable,&actual)&&actual==reclaimable;
+    if(ok)*empty=actual==0U;
+    vr_json_document_free(doc);return ok;
+}
+int vr_workdir_cleanup_noop(vr_db_pool *database,const atomic_bool *cancelled,
+                            char **response,vr_error *error){
+    if(!response)return 500;
+    *response=NULL;
+    if(!database||!error)return 500;
+    int code=500;const char *detail="internal server error";
+    vr_workdir_cleanup_lease lease={0};
+    char *before=NULL,*after=NULL;
+    bool no_candidates=false;
+    if(cancelled&&atomic_load(cancelled))goto done;
+    code=vr_workdir_cleanup_acquire(database,&lease,&detail,error);
+    if(code!=200)goto done;
+    code=500;detail="internal server error";
+    if(vr_workdir_maintenance_json(database,cancelled,&before,error)&&
+       report_no_candidates(before,&no_candidates,error)){
+        if(!no_candidates){
+            code=501;detail="workdir deletion ownership not qualified";
+        }else if(vr_workdir_maintenance_json(database,cancelled,&after,error)&&
+                 !(cancelled&&atomic_load(cancelled))){
+            code=200;detail=NULL;
+        }
+    }
+    /* Rust release failure takes precedence over cleanup's result. An owner
+     * replacement is also held rather than claiming a confirmed receipt. */
+    vr_error release;vr_error_clear(&release);
+    if(!vr_workdir_cleanup_release_checked(database,&lease,&release)){
+        code=500;detail="internal server error";*error=release;
+    }
+    if(cancelled&&atomic_load(cancelled)){code=500;detail="internal server error";}
+done:
+    free(before);
+    if(code==200){*response=after;return code;}
+    free(after);
+    vr_json_document *doc=NULL;size_t length=0U;
+    if(!detail)detail="internal server error";
+    if(!vr_json_parse("{}",2U,128U,&doc,error)||
+       !vr_json_object_set_string(doc,"detail",detail,strlen(detail),error)||
+       !vr_json_write(doc,response,&length,error))code=500;
+    vr_json_document_free(doc);return code;
+}
+
 /* Proof is deliberately read-only. A positive result is merely a snapshot,
  * not a lock on worker scheduling or permission for subsequent deletion. */
 struct vr_workdir_candidate {

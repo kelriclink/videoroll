@@ -725,8 +725,8 @@ int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_leng
     /* Original Entry/settings snapshot is retained in owned row. Release
      * PostgreSQL SHARE/read locks before embedding or the persistence
      * transaction. Never call B96 while holding the active no-key lane. */
-    vr_db_transaction_rollback(tx);tx=NULL;
-    if(!vr_knowledge_term_active(cancelled,deadline))goto interrupted;
+    bool released=vr_db_transaction_rollback_checked(tx);tx=NULL;
+    if(!released||!vr_knowledge_term_active(cancelled,deadline))goto interrupted;
     status=vr_knowledge_dictionary_execute_row(db,&row,owner,lane,effects,cancelled,deadline,item,error);
     if(status==200){
         unsigned char identity[16];

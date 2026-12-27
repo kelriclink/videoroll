@@ -768,13 +768,16 @@ done:
 }
 
 /* Only expose the manual progress object. A stale owner, malformed lease or
- * expired lease is inactive. Compare owners as JSON values, including null. */
+ * expired lease is inactive. The real writer uses a string owner. Preserve
+ * explicit JSON null/bool equality; hold malformed composite/numeric owners
+ * rather than equating different Serde number representations via jsonb. */
 bool vr_terminal_cleanup_progress(vr_db_pool *db,char **response,vr_error *e){
     static const char sql[]=
         "WITH setting AS (SELECT (SELECT value_json FROM app_settings WHERE key='orchestrator.storage_resource_cleanup') v),"
         " data AS (SELECT CASE WHEN jsonb_typeof(v->'manual_progress')='object' THEN v->'manual_progress' "
         " ELSE jsonb_build_object('phase','idle') END p,v->'lock_owner' owner,v->>'lock_until' expiry FROM setting)"
-        " SELECT (p-'owner'-'active')::text,CASE WHEN p->'owner'=owner THEN expiry END FROM data";
+        " SELECT (p-'owner'-'active')::text,CASE WHEN jsonb_typeof(owner) IN ('string','null','boolean') "
+        "AND p->'owner'=owner THEN expiry END FROM data";
     vr_db_result *r=NULL;
     if(!queue_query(db,sql,0,NULL,false,&r,e))return false;
     size_t n=0,expiry_len=0,written=0;

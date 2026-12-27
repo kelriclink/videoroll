@@ -11,4 +11,8 @@
  * remains absent and separately hard-held. */
 unsigned int vr_dubbing_engine_control_draft(const vr_config *,vr_db_pool *,
         const char *body,size_t length,const atomic_bool *cancel,char **response,bool *plain_error);
+/* Authenticated HTTP adapter may call only this pure, bounded pre-effect
+ * contract. No runtime, database, process or operator authority. */
+unsigned int vr_dubbing_engine_control_preflight(const char *body,size_t length,
+        const atomic_bool *cancel,char **response,bool *plain_error);
 #endif

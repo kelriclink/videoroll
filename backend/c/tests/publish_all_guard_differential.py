@@ -8,6 +8,7 @@ from uuid import uuid4
 import source_recovery_differential as f
 from bilibili_p2_admission_differential import init,js
 from manual_publish_admission_differential import start_trace,stop_trace,assert_trace
+from manual_publish_guard_differential import call as manual_req
 
 def req(port,t,body,auth=True,mime="application/json",raw=False):
     h={"x-videoroll-v2-internal-token":f.TOKEN} if auth else {}
@@ -33,7 +34,9 @@ def snapshot(t):
     return f.sql(f"""SELECT jsonb_build_object('task',(SELECT to_jsonb(t) FROM tasks t WHERE id='{t}'),
     'jobs',(SELECT jsonb_agg(to_jsonb(j) ORDER BY id) FROM publish_jobs j WHERE task_id='{t}'),
     'batches',(SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM publish_batches b WHERE task_id='{t}'),
-    'ops',(SELECT jsonb_agg(to_jsonb(o) ORDER BY id) FROM operation_inbox o WHERE task_id='{t}'))""")
+    'ops',(SELECT jsonb_agg(to_jsonb(o) ORDER BY id) FROM operation_inbox o WHERE task_id='{t}'),
+    'flows',(SELECT jsonb_agg(to_jsonb(w) ORDER BY id) FROM vr2_workflows w WHERE task_id='{t}'),
+    'usage',(SELECT jsonb_agg(to_jsonb(u) ORDER BY id) FROM ai_usage_events u WHERE task_id='{t}'))""")
 
 def main():
     pa=argparse.ArgumentParser();pa.add_argument("--fixture-netns",action="store_true",required=True);pa.add_argument("--baseline",action="store_true");a=pa.parse_args()
@@ -76,14 +79,99 @@ def main():
             f.stop(c);c=None;stop_trace(rust);assert_trace(rust[3]);rust=None
             mode=True;rust=start_trace(root,db);c=f.start(f.C,root,db)
             # All synthetic mixed records are created directly in original ledger.
-            def fixture(body=None):
-                t,b,p1,p2=[str(uuid4()) for _ in range(4)]
+            def fixture(body=None,task_id=None):
+                t=task_id or str(uuid4());b,p1,p2=[str(uuid4()) for _ in range(3)]
                 body=body or {"platforms":["bilibili","douyin"],"account_ids":{"douyin":account},"platform_meta":{"bilibili":{"title":"中文 demo"},"douyin":{"title":"other"}}}
                 targets=[{"platform":"bilibili","account_id":None,"key":"bilibili:default"},{"platform":"douyin","account_id":account,"key":"douyin:"+account}]
                 f.sql(f"""INSERT INTO tasks(id,source_type,source_license,status,runtime_owner) VALUES('{t}','local','own','publishing','rust');
                 INSERT INTO publish_batches(id,task_id,state,expected_targets,request_json) VALUES('{b}','{t}','active',{js(targets)},{js({'runtime':'rust-mixed-v1','fingerprint':fp(body),'platforms':body['platforms']})});
                 INSERT INTO publish_jobs(id,task_id,batch_id,platform,state,account_id,response_json) VALUES('{p1}','{t}','{b}','bilibili','submitting',NULL,'{{"native_bilibili":true}}'),('{p2}','{t}','{b}','douyin','submitting','{account}','{{"synthetic":true}}');""")
                 return t,b,p1,p2,body,targets
+            # Existing one-target social intent: original task action maps
+            # canonical account UUID + explicit metadata/options into the
+            # same batch fingerprint and returns the actual job + batch ID.
+            # No storage, network, account lookup, or model may be reached.
+            mt,mb,mj=[str(uuid4()) for _ in range(3)]
+            manual={"platform":"douyin","account_id":account.upper(),"meta":{"title":"fixture 中文"}}
+            projected={"platforms":["douyin"],"account_ids":{"douyin":account},
+                       "platform_meta":{"douyin":manual["meta"]},"platform_options":{"douyin":{}}}
+            target=[{"platform":"douyin","account_id":account,"key":"douyin:"+account}]
+            f.sql(f"""INSERT INTO tasks(id,source_type,source_license,status,runtime_owner)
+                VALUES('{mt}','local','unknown','canceled','rust');
+                INSERT INTO publish_batches(id,task_id,state,expected_targets,request_json)
+                VALUES('{mb}','{mt}','active',{js(target)},{js({'runtime':'rust-mixed-v1','fingerprint':fp(projected)})});
+                INSERT INTO publish_jobs(id,task_id,batch_id,platform,state,account_id,response_json)
+                VALUES('{mj}','{mt}','{mb}','douyin','submitting','{account}','{{"synthetic":true}}');""")
+            for state in ("submitting","unknown","published"):
+                f.sql(f"UPDATE publish_jobs SET state='{state}',external_id="+("'fixture-receipt'" if state=="published" else "NULL")+f" WHERE id='{mj}'")
+                before=snapshot(mt);x=manual_req(rust[2],mt,manual);y=manual_req(c[2],mt,manual)
+                if not a.baseline:assert x==y and x[0]==200 and x[1]["job_id"]==mj and x[1]["batch_id"]==mb and x[1]["state"]==state,(x,y)
+                assert before==snapshot(mt)
+                count+=1
+            # The same actual durable receipt can be recovered after media
+            # retention and task cancellation, using equivalent account UUID
+            # spellings, missing vs null options, and typed sequence defaults.
+            pos=[manual["platform"],manual["meta"],account.replace("-",""),None,None,None,None,None,False,False]
+            if not a.baseline:
+                before=snapshot(mt)
+                for index,body0 in enumerate(({**manual,"account_id":account.replace("-",""),"platform_options":None},
+                                              *[pos[:n] for n in range(7,11)])):
+                    rx=manual_req(rust[2],mt,body0);cy=manual_req(c[2],mt,body0)
+                    assert rx==cy and cy[0]==200 and cy[1]["job_id"]==mj and cy[1]["account_id"]==account,(index,rx,cy)
+                    count+=1
+                for short in range(7):
+                    rx=manual_req(rust[2],mt,pos[:short]);cy=manual_req(c[2],mt,pos[:short])
+                    assert rx[0]==cy[0]==422,(short,rx,cy)
+                    count+=1
+                rx=manual_req(rust[2],mt,[*pos,0]);cy=manual_req(c[2],mt,[*pos,0])
+                assert rx[0]==cy[0]==400,(rx,cy)
+                assert snapshot(mt)==before
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    replies=list(pool.map(lambda i:manual_req(c[2] if i<2 else rust[2],mt,manual),range(4)))
+                assert all(row==replies[0] and row[0]==200 for row in replies) and snapshot(mt)==before
+            before=snapshot(mt)
+            changed={**manual,"meta":{"title":"changed"}}
+            x=manual_req(rust[2],mt,changed);y=manual_req(c[2],mt,changed)
+            if not a.baseline:
+                assert x==y and x[0]==409,(x,y)
+                fresh=task();before_fresh=snapshot(fresh)
+                held=manual_req(c[2],fresh,manual);assert held[0]==501 and before_fresh==snapshot(fresh),held
+            assert before==snapshot(mt);count+=1
+            if not a.baseline:
+                # Corrupt a separately owned batch/target ledger consistently
+                # but leave the fingerprint of a different account request.
+                # Private C refuses to expose the mismatched account receipt.
+                other_account=str(uuid4())
+                changed_target=[{"platform":"douyin","account_id":other_account,"key":"douyin:"+other_account}]
+                f.sql(f"UPDATE publish_batches SET expected_targets={js(changed_target)} WHERE id='{mb}';"
+                      f"UPDATE publish_jobs SET account_id='{other_account}' WHERE id='{mj}'")
+                before=snapshot(mt);held=manual_req(c[2],mt,manual)
+                assert held[0]==409 and snapshot(mt)==before,held
+                f.sql(f"UPDATE publish_batches SET expected_targets={js(target)} WHERE id='{mb}';"
+                      f"UPDATE publish_jobs SET account_id='{account}' WHERE id='{mj}'")
+                before=snapshot(mt)
+                assert manual_req(c[2],mt,manual)[0]==200 and snapshot(mt)==before
+                # A legacy task without the rust owner cannot replay.
+                f.sql(f"UPDATE tasks SET runtime_owner='python' WHERE id='{mt}'")
+                before=snapshot(mt);rx=manual_req(rust[2],mt,manual);cy=manual_req(c[2],mt,manual)
+                assert rx==cy and rx[0]==404 and snapshot(mt)==before,(rx,cy)
+                f.sql(f"UPDATE tasks SET runtime_owner='rust' WHERE id='{mt}'")
+            # Actual already-durable mixed P1/P2 + social batch replay:
+            # inputs (including parts and partition selection) belong to
+            # the exact fingerprint even after all media has been retired.
+            pt=str(uuid4())
+            primary=f"v2/render/{pt}/p1.mp4";secondary=f"v2/dubbing/{pt}/p2.mp4"
+            p2body={"platforms":["bilibili","douyin"],"account_ids":{"douyin":account},
+                "video_key":primary,"typeid_mode":"meta",
+                "video_parts":[{"video":{"type":"storage","key":primary},"title":"P1"},
+                               {"video":{"type":"storage","key":secondary},"title":"P2"}],
+                "platform_meta":{"bilibili":{"title":"fixture P1/P2","desc":"","typeid":180,"tags":["fixture"],"copyright":1},
+                                 "douyin":{"title":"fixture social"}}}
+            tt,bb,pp,sp,bd,_=fixture(p2body,task_id=pt)
+            x=pair("mixed P1/P2 durable receipt",tt,bd)
+            assert x[0]==200 and x[1]["results"]["bilibili"]["job_id"]==pp and x[1]["results"]["douyin"]["job_id"]==sp
+            changed_parts=[dict(bd["video_parts"][0]),{"video":{"type":"storage","key":secondary+".changed"},"title":"P2"}]
+            assert pair("mixed P2 changed fingerprint",tt,{**bd,"video_parts":changed_parts})[0]==409
             t,b,p1,p2,body,targets=fixture();pair("mixed queued replay",t,body)
             # Rust serde sequence requires 8 explicit positions; defaulted
             # platform_meta/options and booleans may be omitted at the tail.
@@ -156,6 +244,14 @@ def main():
                 for token in ("0.0","-0","1e3","18446744073709551616"):
                     raw=json.dumps(nested,ensure_ascii=False).replace("18446744073709551615",token).encode()
                     held=req(c[2],tt,raw,raw=True);assert held[0]==501 and snapshot(tt)==prior,held
+                # Opaque response is output, unlike an opaque request.
+                # Unsupported floating lexical forms must hold before
+                # reserializing the actual durable receipt.
+                for value in ("1.25","18446744073709551616"):
+                    tt,bb,pj,_,bd,_=fixture()
+                    f.sql(f"UPDATE publish_jobs SET response_json=jsonb_set(response_json,'{{numeric}}',{f.literal(value)}::jsonb) WHERE id='{pj}'")
+                    prior=snapshot(tt);held=req(c[2],tt,bd)
+                    assert held[0]==501 and snapshot(tt)==prior,held
                 # Oversized response never copied; preserve original receipt.
                 tt,bb,pj,_,bd,_=fixture()
                 f.sql(f"UPDATE publish_jobs SET response_json=jsonb_build_object('fixture',repeat('x',2100000)) WHERE id='{pj}'")

@@ -56,40 +56,81 @@ static bool depth_ok(const char *data,size_t n) {
     }
     return !quoted&&!depth;
 }
+/* EngineControl has a required bool followed by three defaulted fields.
+ * Serde accepts both the named object and positional struct sequence. */
+static bool engine_field(engine_request *out,unsigned int i,yyjson_val *v){
+    if(i==0U||i==2U){
+        if(!yyjson_is_bool(v))return false;
+        if(i==0U)out->enabled=yyjson_get_bool(v);else out->restart=yyjson_get_bool(v);
+    }else if(i==1U){
+        if(yyjson_is_null(v))return true;
+        if(!yyjson_is_bool(v))return false;
+        out->resident_set=true;out->resident=yyjson_get_bool(v);
+    }else{
+        if(yyjson_is_null(v))return true;
+        if(!yyjson_is_str(v))return false;
+        out->model_set=true;
+        const char *s=yyjson_get_str(v);size_t len=yyjson_get_len(v);
+        out->model=len==2U&&!memcmp(s,"2B",2)?MODEL_2B:
+            len==2U&&!memcmp(s,"9B",2)?MODEL_9B:MODEL_INVALID;
+    }
+    return true;
+}
 static unsigned int parse_engine(const char *data,size_t n,engine_request *out) {
     memset(out,0,sizeof(*out));
     if(n>ENGINE_BODY_CAP)return 413U;
     if(!depth_ok(data,n))return 400U;
-    yyjson_doc *doc=yyjson_read(data,n,0);
+    yyjson_doc *doc=yyjson_read(data,n,YYJSON_READ_NUMBER_AS_RAW);
     if(!doc)return 400U;
     yyjson_val *root=yyjson_doc_get_root(doc);
-    yyjson_obj_iter it;yyjson_val *k;unsigned int seen=0U;bool ok=yyjson_obj_iter_init(root,&it);
-    static const char *const names[]={"enabled","resident","restart","model"};
-    while(ok&&(k=yyjson_obj_iter_next(&it))!=NULL){
-        unsigned int i=0;
-        for(;i<4U;++i)if(yyjson_get_len(k)==strlen(names[i])&&
-            !memcmp(yyjson_get_str(k),names[i],yyjson_get_len(k)))break;
-        if(i==4U)continue;
-        if(seen&(1U<<i)){ok=false;break;}seen|=1U<<i;
-        yyjson_val *v=yyjson_obj_iter_get_val(k);
-        if(i==0U||i==2U){
-            if(!yyjson_is_bool(v)){ok=false;break;}
-            if(i==0U)out->enabled=yyjson_get_bool(v);else out->restart=yyjson_get_bool(v);
-        }else if(i==1U){
-            if(yyjson_is_null(v))continue;
-            if(!yyjson_is_bool(v)){ok=false;break;}
-            out->resident_set=true;out->resident=yyjson_get_bool(v);
-        }else{
-            if(yyjson_is_null(v))continue;
-            if(!yyjson_is_str(v)){ok=false;break;}
-            out->model_set=true;
-            const char *s=yyjson_get_str(v);size_t len=yyjson_get_len(v);
-            out->model=len==2U&&!memcmp(s,"2B",2)?MODEL_2B:
-                len==2U&&!memcmp(s,"9B",2)?MODEL_9B:MODEL_INVALID;
+    bool ok=false;
+    if(yyjson_is_arr(root)){
+        size_t count=yyjson_arr_size(root);
+        ok=count>=1U&&count<=4U;
+        for(size_t i=0;ok&&i<count;++i)ok=engine_field(out,(unsigned int)i,yyjson_arr_get(root,i));
+    }else{
+        yyjson_obj_iter it;yyjson_val *k;unsigned int seen=0U;ok=yyjson_obj_iter_init(root,&it);
+        static const char *const names[]={"enabled","resident","restart","model"};
+        while(ok&&(k=yyjson_obj_iter_next(&it))!=NULL){
+            unsigned int i=0;
+            for(;i<4U;++i)if(yyjson_get_len(k)==strlen(names[i])&&
+                !memcmp(yyjson_get_str(k),names[i],yyjson_get_len(k)))break;
+            if(i==4U)continue;
+            if(seen&(1U<<i)){ok=false;break;}seen|=1U<<i;
+            ok=engine_field(out,i,yyjson_obj_iter_get_val(k));
         }
+        ok=ok&&(seen&1U);
     }
     yyjson_doc_free(doc);
-    return ok&&(seen&1U)?200U:422U;
+    return ok?200U:422U;
+}
+static unsigned int engine_parse_response(unsigned int status,char **body,bool *plain_error){
+    *plain_error=true;
+    *body=strdup(status==413U?"Failed to buffer the request body: length limit exceeded":
+       status==400U?"Failed to parse the request body as JSON":"Failed to deserialize the JSON body into the target type");
+    return *body?status:500U;
+}
+/* Actual API pre-effect logic only. Native configure_native always calls
+ * start_resident/stop_resident and Echo always invokes systemctl, so even a
+ * valid disable/nonresident body cannot be reported as locally committed
+ * without a qualified operator. This function has no path/DB/process API. */
+unsigned int vr_dubbing_engine_control_preflight(const char *data,size_t n,
+        const atomic_bool *cancel,char **body,bool *plain_error){
+    if(!body||!plain_error)return 500U;
+    *body=NULL;*plain_error=false;
+    if(cancelled(cancel))return reply(body,503U,"service temporarily unavailable");
+    engine_request req;
+    unsigned int status=parse_engine(data,n,&req);
+    if(status!=200U)return engine_parse_response(status,body,plain_error);
+    if(cancelled(cancel))return reply(body,503U,"service temporarily unavailable");
+    const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+    if(backend&&!strcmp(backend,"index-echo")){
+        if(req.resident_set||((req.restart||req.model_set)&&!req.enabled))
+            return reply(body,400U,"invalid input: invalid Index-Echo service control");
+    }else if(req.model_set){
+        return reply(body,400U,"invalid input: model selection requires Index-Echo");
+    }
+    return reply(body,501U,"C native dubbing engine control is not enabled");
 }
 static bool secure_meta(const struct stat *s,bool directory){
     return (directory?S_ISDIR(s->st_mode):S_ISREG(s->st_mode)) &&
@@ -706,12 +747,7 @@ unsigned int vr_dubbing_engine_control_draft(const vr_config *config,vr_db_pool 
         const char *data,size_t n,const atomic_bool *cancel,char **body,bool *plain_error){
     *body=NULL;*plain_error=false;engine_request req;
     unsigned int status=parse_engine(data,n,&req);
-    if(status!=200U){
-        *plain_error=true;
-        *body=strdup(status==413U?"Failed to buffer the request body: length limit exceeded":
-           status==400U?"Failed to parse the request body as JSON":"Failed to deserialize the JSON body into the target type");
-        return *body?status:500U;
-    }
+    if(status!=200U)return engine_parse_response(status,body,plain_error);
     if(!engine_control_authority())
         return reply(body,501U,"C native dubbing engine control is not enabled");
     const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");

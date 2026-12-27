@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/model_snapshot_staging.h"
+#include "model_snapshot_domain_private.h"
 #include <stdlib.h>
 #include <string.h>
 /* No private registered exclusive operator authority exists in this
@@ -50,12 +51,12 @@ static bool done(vr_snapshot_op value,bool *uncertain){
     return false;
 }
 #endif
-bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *plan,
+static bool stage_execute(const vr_whisper_snapshot_plan *plan,
     bool owner,bool writer_lock,const vr_snapshot_staging_ops *ops,int64_t deadline,
-    const atomic_bool *cancel,vr_snapshot_staging_result *r){
+    const atomic_bool *cancel,vr_snapshot_staging_result *r,bool domain_authorized){
     if(!r||r->retained_tx||r->ownership_uncertain||r->promoted)return false;
     *r=(vr_snapshot_staging_result){.status=503,.detail="snapshot staging not qualified"};
-    if(!staging_authority())return false;
+    if(!domain_authorized&&!staging_authority())return false;
 #if !defined(VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING) || VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING != 1
     (void)plan;(void)owner;(void)writer_lock;(void)ops;(void)deadline;(void)cancel;return false;
 #else
@@ -189,5 +190,26 @@ finish:
     if(uncertain){r->ownership_uncertain=true;r->retained_tx=tx;r->size=0;
         error(r,503,"snapshot ownership retained; operator recovery required");}
     return r->status==200&&!uncertain;
+#endif
+}
+
+
+bool vr_whisper_snapshot_stage_execute(const vr_whisper_snapshot_plan *plan,
+    bool owner,bool writer_lock,const vr_snapshot_staging_ops *ops,int64_t deadline,
+    const atomic_bool *cancel,vr_snapshot_staging_result *r){
+    return stage_execute(plan,owner,writer_lock,ops,deadline,cancel,r,false);
+}
+bool vr_whisper_snapshot_stage_execute_domain(vr_snapshot_domain_run *run,
+    const vr_whisper_snapshot_plan *plan,const vr_snapshot_staging_ops *ops,
+    int64_t deadline,const atomic_bool *cancel,vr_snapshot_staging_result *r){
+#if defined(VR_WITH_MANAGED_MODEL_DOMAIN) && VR_WITH_MANAGED_MODEL_DOMAIN == 1 && \
+    defined(VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING) && VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING == 1
+    bool authority=vr_snapshot_domain_run_verify(run,plan,ops,deadline,cancel);
+    return stage_execute(plan,authority,authority,ops,deadline,cancel,r,authority);
+#else
+    (void)run;(void)plan;(void)ops;(void)deadline;(void)cancel;
+    if(r&&!r->retained_tx&&!r->ownership_uncertain&&!r->promoted)
+        *r=(vr_snapshot_staging_result){.status=503,.detail="domain snapshot staging not qualified"};
+    return false;
 #endif
 }

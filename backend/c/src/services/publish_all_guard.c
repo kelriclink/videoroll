@@ -83,7 +83,7 @@ static bool integer_only(yyjson_val *v){
     if(yyjson_is_real(v))return false;
     size_t i,max;yyjson_val *k,*item;
     yyjson_arr_foreach(v,i,max,item){if(!integer_only(item))return false;}
-    yyjson_obj_foreach(v,i,max,k,item){if(!integer_only(item))return false;}
+    yyjson_obj_foreach(v,i,max,k,item){if(yyjson_equals_str(k,"$serde_json::private::RawValue")||!integer_only(item))return false;}
     return true;
 }
 static bool negative_zero(const char *s,size_t n){
@@ -94,6 +94,12 @@ static bool negative_zero(const char *s,size_t n){
         else if(c=='-'&&i+1U<n&&s[i+1U]=='0')return true;
     }
     return false;
+}
+bool vr_publish_mixed_value_qualified(const char *s,size_t n){
+    if(!s||!n||n>LIMIT||!depth_ok(s,n)||negative_zero(s,n))return false;
+    yyjson_doc *doc=yyjson_read(s,n,0);
+    if(!doc)return false;
+    bool ok=integer_only(yyjson_doc_get_root(doc));yyjson_doc_free(doc);return ok;
 }
 static bool fingerprint(const char *s,char out[65]){
     unsigned char h[32];if(!vr_crypto_sha256((const unsigned char*)s,strlen(s),h))return false;
@@ -197,16 +203,25 @@ int vr_publish_mixed_receipt_tx(vr_db_transaction *tx,const char *task,const cha
     if(missing)*missing=false;
     vr_db_result *r=NULL;yyjson_doc *expected=NULL,*jobs=NULL;yyjson_mut_doc *d=NULL;
     int status=500;size_t n=0,ok=0,published=0,bytes=0;char batch[37];target targets[TARGET_LIMIT]={0};
+    /* SQLx JSON Value decoding is UTF-8; do not qualify output through
+     * transcoded connection text. */
+    if(!q(tx,"SELECT current_setting('server_encoding')='UTF8' AND current_setting('client_encoding')='UTF8'",0,NULL,&r,e))goto done;
+    if(!col(r,0,0,"t")){status=fail(e,501,"mixed receipt encoding outside qualified UTF-8");goto done;}
+    vr_db_result_free(r);r=NULL;
     if(!q(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' FOR UPDATE",1,&task,&r,e)||!vr_db_result_rows(r))goto done;
     vr_db_result_free(r);r=NULL;
     /* Rust decodes the full request_json Value before testing fingerprint.
      * Keep opaque request data in PostgreSQL; only project validity and
      * the bounded fingerprint. Near-f64 and size holds are conservative. */
-    if(!q(tx,"SELECT id::text,CASE WHEN jsonb_typeof(request_json->'fingerprint')='string' AND octet_length(request_json->>'fingerprint')=64 THEN request_json->>'fingerprint' END,CASE WHEN octet_length(expected_targets::text)<=65536 THEN expected_targets::text END,"
+    if(!q(tx,"SELECT id::text,CASE WHEN jsonb_typeof(request_json->'fingerprint')='string' AND octet_length(request_json->>'fingerprint')=64 THEN request_json->>'fingerprint' END,CASE WHEN octet_length(expected_targets::text)<=65536"
+        " AND NOT jsonb_path_exists(expected_targets,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+        " AND NOT jsonb_path_exists(expected_targets,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')"
+        " AND NOT jsonb_path_exists(expected_targets,'lax $.**.\"$serde_json::private::RawValue\"') THEN expected_targets::text END,"
         " CASE WHEN octet_length(request_json::text)>2097152 THEN 'bounded'"
         " WHEN jsonb_path_exists(request_json,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
         " OR jsonb_path_exists(request_json,'strict $.** ? (@.type() == \"number\" && (@ >= 2e308 || @ <= -2e308))') THEN 'invalid'"
         " WHEN jsonb_path_exists(request_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'bounded'"
+        " WHEN jsonb_path_exists(request_json,'lax $.**.\"$serde_json::private::RawValue\"') THEN 'bounded'"
         " ELSE 'ok' END FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1' LIMIT 2 FOR UPDATE",1,&task,&r,e))goto done;
     if(!vr_db_result_rows(r)){if(missing)*missing=true;status=fail(e,501,"new mixed publication admission is not migrated");goto done;}
     if(vr_db_result_rows(r)!=1){status=fail(e,409,"conflict: mixed batch receipt identity mismatch");goto done;}
@@ -222,7 +237,15 @@ int vr_publish_mixed_receipt_tx(vr_db_transaction *tx,const char *task,const cha
     vr_db_result_free(r);r=NULL;
     const char *params[]={task,batch};
     /* Exact original nine-column DTO; aggregate size checked before transfer. */
-    if(!q(tx,"WITH rows AS (SELECT jsonb_build_object('platform',platform::text,'job_id',id,'state',state::text,'account_id',account_id,'aid',aid,'bvid',bvid,'external_id',external_id,'external_url',external_url,'response',response_json) AS obj FROM publish_jobs WHERE task_id=$1::uuid AND batch_id=$2::uuid LIMIT 65), total AS (SELECT count(*) AS n,sum(octet_length(obj::text)) AS bytes FROM rows) SELECT CASE WHEN n<=64 AND COALESCE(bytes,0)<=2000000 THEN (SELECT COALESCE(jsonb_agg(obj),'[]'::jsonb)::text FROM rows) END FROM total",2,params,&r,e))goto done;
+    if(!q(tx,"WITH rows AS (SELECT jsonb_build_object('platform',platform::text,'job_id',id,'state',state::text,'account_id',account_id,'aid',aid,'bvid',bvid,'external_id',external_id,'external_url',external_url,'response',response_json) AS obj,"
+        " (response_json IS NULL OR (NOT jsonb_path_exists(response_json,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
+        " AND NOT jsonb_path_exists(response_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')"
+        " AND NOT jsonb_path_exists(response_json,'lax $.**.\"$serde_json::private::RawValue\"')"
+        " AND NOT EXISTS(SELECT 1 FROM jsonb_path_query(response_json,'strict $.** ? (@.type() == \"number\")') AS number(v)"
+        " WHERE number.v::text !~ '^-?(0|[1-9][0-9]*)$' OR number.v::numeric < -9223372036854775808::numeric"
+        " OR number.v::numeric > 18446744073709551615::numeric))) AS qualified FROM publish_jobs WHERE task_id=$1::uuid AND batch_id=$2::uuid LIMIT 65),"
+        " total AS (SELECT count(*) AS n,sum(octet_length(obj::text)) AS bytes,bool_and(qualified) AS qualified FROM rows)"
+        " SELECT CASE WHEN n<=64 AND COALESCE(bytes,0)<=2000000 AND COALESCE(qualified,true) THEN (SELECT COALESCE(jsonb_agg(obj),'[]'::jsonb)::text FROM rows) END FROM total",2,params,&r,e))goto done;
     s=vr_db_result_value(r,0,0,&bytes);
     if(!s||!depth_ok(s,bytes)||!(jobs=yyjson_read(s,bytes,0))){status=fail(e,501,"mixed receipt jobs exceed validation budget");goto done;}
     d=yyjson_mut_doc_new(NULL);if(!d)goto done;
@@ -276,7 +299,14 @@ int vr_publish_all_guard(vr_db_pool *db,const vr_config *cfg,const char *task,co
     }
     serialized=canonical_request(v,e);
     if(!serialized||!fingerprint(serialized,fp)||!(canonical=yyjson_read(serialized,strlen(serialized),0))||!fields(yyjson_doc_get_root(canonical),cv))goto done;
-    if(mixed)status=vr_publish_mixed_receipt_tx(tx,task,fp,cancel,response,NULL,e);
+    if(mixed){
+        status=vr_publish_mixed_receipt_tx(tx,task,fp,cancel,response,NULL,e);
+        if(status==200){
+            if(cancel&&atomic_load(cancel)){status=500;goto done;}
+            bool committed=vr_db_transaction_commit(tx,e);tx=NULL;
+            if(!committed||(cancel&&atomic_load(cancel)))status=500;
+        }
+    }
     else{
         vr_db_transaction_rollback(tx);tx=NULL;
         status=sau_errors(db,cfg,task,cv,cancel,response,e);

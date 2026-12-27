@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_native_read.h"
+#include "sau_account_disable_sql.h"
 #include "videoroll/management.h"
 #include <unicode/utf8.h>
 #include <stdio.h>
@@ -324,7 +325,7 @@ unsigned int vr_sau_native_account_disable(vr_db_pool *db,const char *id,const a
        !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3s'",0,NULL,&r,&error))goto done;
     vr_db_result_free(r);r=NULL;
     if((cancelled&&atomic_load(cancelled))||
-       !vr_db_transaction_query(tx,"SELECT platform::text AS platform,check_state FROM accounts WHERE id=$1::uuid FOR UPDATE",1,params,&r,&error))goto done;
+       !vr_db_transaction_query(tx,VR_SAU_DISABLE_LOCK_SQL,1,params,&r,&error))goto done;
     if(vr_db_result_rows(r)==0U)goto missing;
     if(vr_db_result_rows(r)!=1U)goto done;
     platform=vr_db_result_value(r,0,0,NULL);
@@ -335,13 +336,12 @@ unsigned int vr_sau_native_account_disable(vr_db_pool *db,const char *id,const a
     checking=!strcmp(state,"checking");
     vr_db_result_free(r);r=NULL;
     if((cancelled&&atomic_load(cancelled))||
-       !vr_db_transaction_query(tx,"SELECT platform::text AS platform,name FROM accounts WHERE id=$1::uuid",1,params,&account,&error)||
+       !vr_db_transaction_query(tx,VR_SAU_DISABLE_NAME_SQL,1,params,&account,&error)||
        vr_db_result_rows(account)!=1U)goto done;
     platform=vr_db_result_value(account,0,0,NULL);
     name=vr_db_result_value(account,0,1,NULL);
     if(!platform||!name)goto done;
-    if(!vr_db_transaction_query(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE runtime_engine='rust-sau-login' "
-       "AND status IN ('pending','processing') AND request_json->>'platform'=$1 AND request_json->>'account_name'=$2)",
+    if(!vr_db_transaction_query(tx,VR_SAU_DISABLE_LOGIN_SQL,
        2,(const char *const[]){platform,name},&r,&error)||vr_db_result_rows(r)!=1U)goto done;
     value=vr_db_result_value(r,0,0,NULL);
     if(!value)goto done;
@@ -349,14 +349,14 @@ unsigned int vr_sau_native_account_disable(vr_db_pool *db,const char *id,const a
     if(strcmp(value,"f"))goto done;
     vr_db_result_free(r);r=NULL;
     if((cancelled&&atomic_load(cancelled))||
-       !vr_db_transaction_query(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE account_id=$1::uuid AND state::text='submitting')",1,params,&r,&error)||
+       !vr_db_transaction_query(tx,VR_SAU_DISABLE_PUBLISH_SQL,1,params,&r,&error)||
        vr_db_result_rows(r)!=1U)goto done;
     value=vr_db_result_value(r,0,0,NULL);
     if(!value||(strcmp(value,"t")&&strcmp(value,"f")))goto done;
     if(checking||!strcmp(value,"t")){conflict="{\"detail\":\"conflict: account is busy; wait for the current check or publish job\"}";goto busy;}
     vr_db_result_free(r);r=NULL;
     if((cancelled&&atomic_load(cancelled))||
-       !vr_db_transaction_query(tx,"UPDATE accounts SET is_active=false,secrets_encrypted='',check_state='unchecked',last_check_message=NULL WHERE id=$1::uuid",1,params,&r,&error)||
+       !vr_db_transaction_query(tx,VR_SAU_DISABLE_UPDATE_SQL,1,params,&r,&error)||
        (cancelled&&atomic_load(cancelled)))goto done;
     *body=strdup("{\"ok\":true}");
     if(!*body)goto done;

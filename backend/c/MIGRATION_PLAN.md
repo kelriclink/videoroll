@@ -1332,3 +1332,13 @@ or outside archive files.
   route contract qualification. Downstream native/historical P2 execution,
   platform traffic, actual uploads/edits, real media and deployment remain
   outside this admission result.
+
+### Private orchestrator SAU import (source only)
+
+- Original anchor: `rust/src/social_accounts.rs::import_account` → `call` → `rust/src/sau_check_native_v1.rs::import_account` / `response`, including account-name lock, login/busy fencing, queued exact-secret reuse, check supersession, commit-before-response. The orchestrator does not own or duplicate that transaction. `src/web/src/pages/SettingsPublishPage.tsx` submits multipart account_name and file.
+
+- Default-off, noninstalled `VR_WITH_PRIVATE_SAU_IMPORT_PROXY` + exact `VR_SAU_IMPORT_PROXY_LLHTTP_VERSION` target `vr_sau_import_proxy_private`, independently gate `VIDEOROLL_C_SAU_IMPORT_PROXY=true`; private inherited exact loopback listener, immutable startup credentials and distinct literal local HTTP SAU origin. This compiles a separate raw transport role, no normal libwebsockets route promotion and no DB ownership or schema mutation.
+
+- Canonical literal platform paths only; strict bounded original H1 multipart, exact service-token/Bearer precedence, cookie and noncanonical MIME/path held. Qualified native ASCII account-name subset with Rust whitespace normalization and object/cookies/origins canonical subset only. Original file bytes forwarded to the configured allowlisted account endpoint with server-rebuilt multipart (fixed file name and MIME, raw configured-secret HMAC). No arbitrary target, redirects, proxy, unbounded response, retries, or credential logging. One attempt then retire; unknown upstream result not success. Only exact 200 typed account/check receipt with matching platform/name, queued active state and known timestamp/null fields; other 2xx and unknown detail held, known conflict/auth mapped. Broader Rust Unicode names, alternate encodings, noncanonical JSON and transport forms remain held; actual browser/session auth and sidecar/supervisor binding are separate provisioning obligations.
+
+- `tests/sau_import_proxy_private.py` is unrun source fixture, synthetic loopback recorder checks token/multipart/raw bytes and typed receipt plus exact executable SHA, traced allowed dial and process-group absence. Real Rust/standalone SQL sidecar end-to-end differential remains required; inventory partial only. No compile, test or deployment performed.

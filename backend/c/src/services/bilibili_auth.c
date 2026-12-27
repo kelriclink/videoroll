@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
+#include <yyjson.h>
 #define LIMIT (16U*1024U)
 #define JSON_LIMIT (2U*1024U*1024U)
 typedef struct {const char *s;size_t n;} span;
@@ -59,22 +60,17 @@ static bool read_secret(vr_json_document *record,const char *key,char **plain,si
     }
     return true;
 }
-bool vr_bilibili_cookie_header(vr_db_pool *db,char **header,size_t *length,vr_error *e){
-    vr_db_result *row=NULL;vr_json_document *record=NULL;vr_db_transaction *tx=NULL;
-    char *cookie=NULL,*sess=NULL,*jct=NULL;size_t n=0,sn=0,jn=0,dbn=0;
+/* One cookie assembly contract for legacy storage and the fixed owned
+ * projection. The latter only permits in-memory dbplain/empty fields, never
+ * legacy Fernet key-file access under a deadline claim. */
+typedef bool (*cookie_reader)(void *,const char *,char **,size_t *,vr_error *);
+static bool cookie_assemble(cookie_reader reader,void *context,char **header,size_t *length,vr_error *e){
+    char *cookie=NULL,*sess=NULL,*jct=NULL;size_t n=0,sn=0,jn=0;
     bool ok=false;*header=NULL;*length=0;
-    if(!vr_db_transaction_begin(db,&tx,e))goto done;
-    if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&row,e))goto done;
-    vr_db_result_free(row);row=NULL;
-    if(!vr_db_transaction_query(tx,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='bilibili.auth'),'{}'::jsonb)::text",0,NULL,&row,e))goto done;
-    const char *value=vr_db_result_value(row,0,0,&dbn);
-    if(!value||!vr_json_parse(value,dbn,JSON_LIMIT,&record,e))goto done;
-    vr_db_result_free(row);row=NULL;
-    vr_db_transaction_rollback(tx);tx=NULL;
-    if(!read_secret(record,keys[0],&cookie,&n,e))goto done;
+    if(!reader(context,keys[0],&cookie,&n,e))goto done;
     if(!n){
         vr_secret_compat_free(cookie,n);cookie=NULL;
-        if(!read_secret(record,keys[1],&sess,&sn,e)||!read_secret(record,keys[2],&jct,&jn,e))goto done;
+        if(!reader(context,keys[1],&sess,&sn,e)||!reader(context,keys[2],&jct,&jn,e))goto done;
         n=(sn?9U+sn:0U)+(sn&&jn?2U:0U)+(jn?9U+jn:0U);
         cookie=malloc(n+1U);
         if(!cookie){vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"allocation failed");goto done;}
@@ -94,8 +90,63 @@ bool vr_bilibili_cookie_header(vr_db_pool *db,char **header,size_t *length,vr_er
 invalid:
     vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid Bilibili Cookie header");
 done:
-    vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);vr_json_document_free(record);
     vr_secret_compat_free(cookie,n);vr_secret_compat_free(sess,sn);vr_secret_compat_free(jct,jn);return ok;
+}
+
+static bool legacy_cookie_reader(void *context,const char *key,char **plain,size_t *n,vr_error *e){
+    return read_secret(context,key,plain,n,e);
+}
+bool vr_bilibili_cookie_header(vr_db_pool *db,char **header,size_t *length,vr_error *e){
+    vr_db_result *row=NULL;vr_json_document *record=NULL;vr_db_transaction *tx=NULL;
+    size_t dbn=0;bool ok=false;*header=NULL;*length=0;
+    if(!vr_db_transaction_begin(db,&tx,e))goto done;
+    if(!vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&row,e))goto done;
+    vr_db_result_free(row);row=NULL;
+    if(!vr_db_transaction_query(tx,"SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='bilibili.auth'),'{}'::jsonb)::text",0,NULL,&row,e))goto done;
+    const char *value=vr_db_result_value(row,0,0,&dbn);
+    if(!value||!vr_json_parse(value,dbn,JSON_LIMIT,&record,e))goto done;
+    vr_db_result_free(row);row=NULL;
+    vr_db_transaction_rollback(tx);tx=NULL;
+    ok=cookie_assemble(legacy_cookie_reader,record,header,length,e);
+done:
+    vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);vr_json_document_free(record);
+    return ok;
+}
+static bool projected_cookie_reader(void *context,const char *key,char **plain,size_t *n,vr_error *e){
+    yyjson_val *v=yyjson_obj_get(context,key);
+    const char *raw=yyjson_get_str(v);*plain=NULL;*n=0;
+    if(!raw)return true; /* original missing/nonstring field */
+    span bytes={raw,yyjson_get_len(v)};
+    static const char prefix[]="dbplain:v1:";
+    if(!trim(&bytes)||(bytes.n&&(bytes.n<sizeof(prefix)-1U||
+       memcmp(bytes.s,prefix,sizeof(prefix)-1U)))){
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"owned Bilibili credential storage not qualified");return false;
+    }
+    if(!vr_secret_compat_decode(raw,yyjson_get_len(v),plain,n,e))return false;
+    if(*n>LIMIT||(*n&&(memchr(*plain,'\r',*n)||memchr(*plain,'\n',*n)))){
+        vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid stored translation token");return false;
+    }
+    return true;
+}
+/* Only consumes the fixed DB projection; caller owns source row/lease.
+ * In-situ JSON copy is cleansed including yyjson padding on every branch.
+ * No DB, key-file, provider or credential logging here. */
+bool vr_bilibili_cookie_decode_owned_projection(const char *value,size_t n,char **header,size_t *length,vr_error *e){
+    if(!header||!length)return false;
+    *header=NULL;*length=0;
+    if(!value||!n||n>JSON_LIMIT||memchr(value,0,n)){
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"owned Bilibili credential projection not qualified");return false;
+    }
+    size_t cap=n+YYJSON_PADDING_SIZE;
+    char *raw=calloc(cap,1U);if(!raw){vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"allocation failed");return false;}
+    memcpy(raw,value,n);
+    yyjson_doc *doc=yyjson_read_opts(raw,n,YYJSON_READ_INSITU,NULL,NULL);
+    yyjson_val *root=doc?yyjson_doc_get_root(doc):NULL;
+    bool ok=false;
+    if(yyjson_is_obj(root))ok=cookie_assemble(projected_cookie_reader,root,header,length,e);
+    else vr_error_set(e,VR_ERROR_UNAVAILABLE,"owned Bilibili credential projection not qualified");
+    yyjson_doc_free(doc);vr_crypto_clear(raw,cap);free(raw);
+    return ok;
 }
 
 static bool flags(vr_json_document *record,char **response,vr_error *e){

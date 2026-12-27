@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Canonical YouTube source PATCH/DELETE gateway+adapter differential only."""
+"""Canonical YouTube source mutation and manual ingest differential only."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
@@ -57,7 +58,7 @@ def lit(v):return "'"+str(v).replace("'","''")+"'"
 def js(v):return json.dumps(v,ensure_ascii=False,separators=(",",":")).encode()
 
 def request(port,method,path,headers,body=None):
-    assert method in ("GET","PATCH","DELETE")
+    assert method in ("GET","POST","PATCH","DELETE")
     assert path.startswith(("/api/v1/youtube/","/youtube/"))
     assert "%" not in path and "\\" not in path and "//" not in path
     c=http.client.HTTPConnection("127.0.0.1",port,timeout=15)
@@ -207,18 +208,42 @@ def run_pair(pg,ports,internal):
         pair.append(changed_exact(pg,port,prefix+"/youtube/sources/"+i,json_auth,
           b'{"unknown":1,"unknown":2,"enabled":false}',i,external,{"enabled":False},False))
     assert pair[0]==pair[1];cases+=1
-    # Rust derived struct can decode the full positional sequence; existing
-    # C write surface deliberately stays object-only. Isolated original row
-    # proves its transaction, C proves no write on this held shape.
-    rust_id,external=seed(pg);before=snapshot(pg)
-    rust=changed_exact(pg,ports[0],prefix+"/youtube/sources/"+rust_id,json_auth,
-                       b'[null,null,null,null,null,null,null]',rust_id,external,{},False)
-    assert rust[0]["proof_url"]=="https://example.invalid/fixture"
-    c_id,_=seed(pg);before=snapshot(pg)
-    held=request(ports[1],"PATCH",prefix+"/youtube/sources/"+c_id,json_auth,
-                 b'[null,null,null,null,null,null,null]')
-    assert held[:2]==(422,PLAIN) and snapshot(pg)==before
-    qualified_holds+=1
+    # Original Rust serde positional struct order: license, proof_url,
+    # enabled, scan_interval_minutes, scan_limit, auto_process, display_name.
+    # Exercise both the API wildcard and independent service role with the
+    # same immutable row audit. Literal null is outer None (not SQL NULL).
+    for payload,changes in [
+        ([None,None,None,None,None,None,None],{}),
+        (["cc","  https://example.invalid/new  ",False,1440,1,False,"  "+("译"*260)+"  "],
+         {"license":"cc","proof_url":"https://example.invalid/new","enabled":False,
+          "scan_interval_minutes":1440,"scan_limit":1,"auto_process":False,"display_name":"译"*255}),
+        ([None,"  ",None,None,None,None,"  "],{"proof_url":None,"display_name":None}),
+        ([None,None,False,1,200,True,None],
+         {"enabled":False,"scan_interval_minutes":1,"scan_limit":200,"auto_process":True}),
+    ]:
+        pair=[]
+        for port in ports:
+            i,external=seed(pg,active=True)
+            pair.append(changed_exact(pg,port,prefix+"/youtube/sources/"+i,json_auth,
+                         js(payload),i,external,changes,True))
+        assert pair[0]==pair[1];cases+=1
+    before=snapshot(pg)
+    # Deserialization must win over later business range validation.
+    for payload in ([None,None,None,None,None,None],
+                    [None,None,1,None,None,None,None],
+                    [None,None,None,0,None,None,False],
+                    [None,None,None,2147483648,None,None,None]):
+        answers=[request(port,"PATCH",target,json_auth,js(payload)) for port in ports]
+        assert [x[:2] for x in answers]==[(422,PLAIN)]*2,answers
+        assert snapshot(pg)==before;qualified_holds+=1
+    for payload,detail in [
+        (["bad",None,None,0,0,None,None],"scan_interval_minutes must be 1..1440"),
+        (["bad",None,None,None,201,None,None],"scan_limit must be 1..200"),
+        (["bad",None,None,None,None,None,None],"unsupported source license"),
+    ]:
+        expected=(400,JSON,{"detail":"invalid input: "+detail})
+        assert [request(port,"PATCH",target,json_auth,js(payload)) for port in ports]==[expected]*2
+        assert snapshot(pg)==before;cases+=1
     # A NUL inside SQL-bound text cannot be represented in PostgreSQL.
     # C fails closed earlier without expanding accepted request shapes.
     for field in ("proof_url","display_name"):
@@ -258,6 +283,19 @@ def run_pair(pg,ports,internal):
         for headers,expected in scenarios:
             assert [request(p,method,target,{**headers,"Content-Type":"application/json"},b'{}') for p in ports]==[expected]*2
             assert snapshot(pg)==before;cases+=1
+    # The standalone Rust service exposes get_one; browser wildcard does not.
+    detail_before=snapshot(pg)
+    if internal:
+        details=[request(p,"GET",target,auth) for p in ports]
+        assert details[0]==details[1] and details[0][0]==200,details
+        assert details[0][2]["id"]==t
+        for p in ports:
+            assert request(p,"GET",target,{})[0]==401
+            assert request(p,"GET",prefix+"/youtube/sources/"+str(uuid4()),auth)==SOURCE_MISSING
+    else:
+        assert [request(p,"GET",target,auth) for p in ports]==[DENIED]*2
+    assert snapshot(pg)==detail_before
+    cases+=1
     # Actual DELETE ignores body, retains every unrelated source and ingested
     # ledger row, returns exactly ok=true, then the original not-found replay.
     for port in ports:
@@ -267,6 +305,18 @@ def run_pair(pg,ports,internal):
         assert request(port,"DELETE",path+"?ignored=1",auth,b"non-json body")== (200,JSON,{"ok":True})
         after=snapshot(pg);only_target(before,after,victim,True)
         assert request(port,"DELETE",path,auth)==SOURCE_MISSING
+        assert snapshot(pg)==after
+    cases+=1
+    # Path<Uuid> also accepts literal simple hex without dashes. Exercise
+    # mutation through both spellings without any raw percent/dot alias.
+    for port in ports:
+        victim,external=seed(pg,active=True)
+        path=prefix+"/youtube/sources/"+victim.replace("-", "").upper()
+        changed_exact(pg,port,path,json_auth,b'{"enabled":false}',victim,external,{"enabled":False},True)
+        before=snapshot(pg)
+        assert request(port,"DELETE",path,auth)==(200,JSON,{"ok":True})
+        after=snapshot(pg);only_target(before,after,victim,True)
+        assert request(port,"DELETE",prefix+"/youtube/sources/"+victim,auth)==SOURCE_MISSING
         assert snapshot(pg)==after
     cases+=1
     # Transaction/statement failures produce stable 500 and unchanged rows.
@@ -280,6 +330,87 @@ def run_pair(pg,ports,internal):
         cases+=1
     print("PASS",("standalone" if internal else "browser"),cases,"exact canonical PATCH/DELETE/wildcard/auth/ledger families;",
           qualified_holds,"typed or UUID status/MIME/no-write diagnostic-text holds",flush=True)
+
+def manual_ingest_lock(pg,ports,internal):
+    """No downloader, metadata fetch or provider: ingest creates task ledger only.
+    Check the actual lock held by the current task-insertion backend rather
+    than inferring locking from successful unique-index dedupe.
+    """
+    prefix="" if internal else "/api/v1"
+    auth={SERVICE:pg.hmac} if internal else {BROWSER:pg.token}
+    headers={**auth,"Content-Type":"application/json"}
+    path=prefix+"/youtube/ingest"
+    pg.sql("""CREATE FUNCTION b88_assert_yt_intake_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE k bigint;
+      BEGIN
+        IF NEW.source_type::text <> 'youtube' THEN RETURN NEW; END IF;
+        IF NEW.source_url !~ '^https://www.youtube.com/watch[?]v=[a-zA-Z0-9_-]{11}$' THEN
+          RAISE EXCEPTION 'fixture requires canonical URL';
+        END IF;
+        k := hashtextextended('youtube:' || right(NEW.source_url,11),0);
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid()
+            AND locktype='advisory' AND granted AND mode='ExclusiveLock'
+            AND classid::bigint=((k >> 32) & 4294967295::bigint)
+            AND objid::bigint=(k & 4294967295::bigint) AND objsubid=1
+            AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+        ) THEN RAISE EXCEPTION 'fixture expected namespaced YouTube advisory lock'; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER b88_assert_yt_intake_lock BEFORE INSERT ON tasks
+        FOR EACH ROW EXECUTE FUNCTION b88_assert_yt_intake_lock()""")
+    proof="https://example.invalid/fixture"
+    def payload(video):
+        return {"url":"https://youtu.be/"+video,"license":"cc","proof_url":proof,
+                "auto_publish":True}
+    def verify_new(before,video,receipt):
+        task_id=receipt["task_id"]
+        assert receipt=={"task_id":task_id,"deduped":False,"source_id":video}
+        after=snapshot(pg)
+        for key in before:
+            if key not in ("tasks","ingested"):assert before[key]==after[key],key
+        task=next(t for t in after["tasks"] if t["id"]==task_id)
+        ingest=next(v for v in after["ingested"] if v["task_id"]==task_id)
+        assert [t for t in after["tasks"] if t["id"]!=task_id]==before["tasks"]
+        assert [v for v in after["ingested"] if v["id"]!=ingest["id"]]==before["ingested"]
+        expected={"source_type":"youtube","source_url":"https://www.youtube.com/watch?v="+video,
+                  "source_license":"cc","source_proof_url":proof,"runtime_owner":"rust",
+                  "runtime_origin":"youtube_manual","status":"created","priority":0,
+                  "origin_kind":"source_scan","created_by":"source_scan","retry_count":0,
+                  "restart_generation":0}
+        assert {k:task[k] for k in expected}==expected,task
+        assert re.fullmatch(r"[a-f0-9]{32}",task["origin_run_id"])
+        assert ingest["source_id"]==video and ingest["platform"]=="youtube"
+        assert ingest["published_at"] is None
+        assert pg.sql("SELECT count(*) FROM vr2_workflows WHERE task_id="+lit(task_id))=="0"
+        return after
+    try:
+        for port in ports:
+            video=uuid4().hex[:11];data=payload(video)
+            before=snapshot(pg)
+            status,mime,receipt=request(port,"POST",path,headers,js(data))
+            assert (status,mime)==(201,JSON),(status,receipt)
+            after=verify_new(before,video,receipt)
+            replay={**receipt,"deduped":True}
+            assert request(port,"POST",path,headers,js({**data,"proof_url":"https://example.invalid/other"}))==(200,JSON,replay)
+            assert snapshot(pg)==after
+            assert request(port,"POST",path,{},js(data))[0]==401
+            assert snapshot(pg)==after
+        # Both runtimes contend on the same source. The trigger separately
+        # proves the correct lock at insertion, even if the unique index
+        # alone would have made these receipts appear correct.
+        video=uuid4().hex[:11];data=payload(video);before=snapshot(pg)
+        with ThreadPoolExecutor(2) as pool:
+            answers=list(pool.map(lambda port:request(port,"POST",path,headers,js(data)),ports))
+        answers.sort(key=lambda x:x[0])
+        assert [r[:2] for r in answers]==[(200,JSON),(201,JSON)],answers
+        winner=answers[1][2]
+        assert answers[0][2]=={**winner,"deduped":True}
+        verify_new(before,video,winner)
+    finally:
+        pg.sql("DROP TRIGGER b88_assert_yt_intake_lock ON tasks; DROP FUNCTION b88_assert_yt_intake_lock()")
+    print("PASS",("standalone" if internal else "browser"),
+          "manual ingest namespaced intake lock, replay, cross-runtime dedupe and ledger",flush=True)
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument("--fixture-netns",action="store_true",required=True);parser.add_argument("--parent-netns",required=True)
@@ -333,7 +464,9 @@ def main():
                     uncertain=True
                     api=RoleApi(binary,path,pg,internal,env);instances.append(api)
                     uncertain=False;api.wait_ready()
-                run_pair(pg,[api.instance[2] for api in instances],internal)
+                ports=[api.instance[2] for api in instances]
+                run_pair(pg,ports,internal)
+                manual_ingest_lock(pg,ports,internal)
                 stop_all(pg)
             assert pg.sql("SELECT count(*) FROM workflow_events WHERE kind='job.claimed'")=="0"
         finally:

@@ -20,6 +20,8 @@ typedef enum {
 bool vr_db_pool_open(const char *database_url, size_t connection_count,
                      unsigned int acquire_timeout_seconds,
                      vr_db_pool **pool, vr_error *error);
+/* Private startup-owned bounded-admission pool shape; immutable fields. */
+bool vr_db_pool_single_short_acquire(const vr_db_pool *,unsigned int max_seconds);
 void vr_db_pool_close(vr_db_pool *pool);
 
 /* Values are text-format parameters; a NULL value binds SQL NULL. */

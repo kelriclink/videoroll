@@ -1,0 +1,15 @@
+#ifndef VR_MODEL_SNAPSHOT_SETTINGS_PRIVATE_H
+#define VR_MODEL_SNAPSHOT_SETTINGS_PRIVATE_H
+#include "videoroll/error.h"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdatomic.h>
+/* Trusted startup exclusively owns one actual read-only settings connection.
+ * No caller-selected SQL, reconnect, generic query or shared pool. Startup
+ * connection acquisition is outside the operation deadline; each generation
+ * transaction is nonblocking and bounded by the caller's absolute deadline. */
+typedef struct vr_snapshot_settings_owner vr_snapshot_settings_owner;
+vr_snapshot_settings_owner *vr_snapshot_settings_open(const char *,vr_error *);
+void vr_snapshot_settings_close(vr_snapshot_settings_owner *);
+bool vr_snapshot_settings_generation(vr_snapshot_settings_owner *,int64_t,const atomic_bool *,char out[65],bool *uncertain);
+#endif
