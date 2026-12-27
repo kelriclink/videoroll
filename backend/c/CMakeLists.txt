@@ -1537,6 +1537,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_options(asr-offline PRIVATE
             -Wl,--wrap=vr_subtitle_diagnostic_asr_post -Wl,--wrap=vr_subtitle_diagnostic_https_post)
     endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(workdir-cleanup-offline EXCLUDE_FROM_ALL src/main.c tests/workdir_cleanup_mock_unlink.c)
+        target_compile_definitions(workdir-cleanup-offline PRIVATE VR_HAVE_BACKEND_LIBRARIES)
+        target_link_libraries(workdir-cleanup-offline PRIVATE vr_http)
+        target_link_options(workdir-cleanup-offline PRIVATE -Wl,--wrap=unlinkat)
+    endif()
     # Dormant Cleanup stage source, not part of normal service or installation.
     add_library(vr_cleanup_stage_draft STATIC EXCLUDE_FROM_ALL src/services/cleanup_stage.c src/services/gc_receipt_retire_draft.c)
     target_link_libraries(vr_cleanup_stage_draft PUBLIC vr_services)

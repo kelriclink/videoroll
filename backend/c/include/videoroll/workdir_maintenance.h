@@ -3,6 +3,8 @@
 #include "videoroll/db.h"
 #include "videoroll/workdir_cleanup_lock.h"
 #include <stdatomic.h>
+/* Caller owns response; filesystem work runs off the HTTP event loop. */
+int vr_workdir_cleanup(vr_db_pool *,const atomic_bool *,char **,const char **,vr_error *);
 /* Read-only legacy workdir report; caller frees response. */
 bool vr_workdir_maintenance_json(vr_db_pool *database, const atomic_bool *cancelled,
                                  char **response, vr_error *error);

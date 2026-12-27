@@ -1,6 +1,5 @@
-"""Shared workdir cleanup lease parity only. Actual Rust endpoint uses a
-dedicated empty root; C test binary has no scan/delete function and C route
-remains disabled. Disposable PG18. No real workdir or production DB.
+"""Shared workdir cleanup lease parity. Actual Rust and C endpoints use a
+dedicated empty root. Disposable PG18. No real workdir or production DB.
 """
 import datetime,json,subprocess,tempfile,pathlib,os,time,re
 from concurrent.futures import ThreadPoolExecutor
@@ -163,11 +162,14 @@ def main():
                     print("PASS single-owner cross-process contention (first/existing rows), Rust rejects live C lease, owner-only renewal/expiry/release, TTL clamps, malformed/oversized/held row fail closed",flush=True)
                 f.stop(rust);instances.clear()
             if not fast:predicate_oracle(root)
-            # Original C route intentionally stays 501 (never acquire or delete).
-            seed(extra);before=snapshot()
+            # An empty isolated root completes while retaining unrelated lock settings.
+            seed(extra)
             c=f.start(f.C,root,db);instances.append(c)
-            assert request(c[2])[0]==501 and snapshot()==before and not list(empty.iterdir())
-            print("PASS C HTTP remains501; all actual Rust workdir roots explicitly empty")
+            status,body=request(c[2])
+            state=snapshot()
+            assert status==200 and body["deleted_dirs"]==0 and state["v"]==extra and state["version"]==9
+            assert not list(empty.iterdir())
+            print("PASS C HTTP empty root, shared lease release and preserved settings")
     finally:
         for i in reversed(instances):f.stop(i)
         if f.created:subprocess.run(["docker","rm","-f","-v",f.CONTAINER],check=True,stdout=subprocess.DEVNULL)

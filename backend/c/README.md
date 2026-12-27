@@ -216,10 +216,29 @@ The C orchestrator serves authenticated V1 system overview (three-second
 cache), global queue pause, local render device profile reads and updates,
 and terminal cleanup progress. Render updates use the Rust control flags
 and expected_version. Queue pause shares the scheduler job-claim lock.
-Both cleanup POST routes return 409 when disabled. Keep actual cleanup
-on Rust until the C deletion paths are ready.
+Both cleanup POST routes return 409 when disabled. Terminal cleanup
+remains on Rust. The workdir cleanup POST is available when its existing
+write flag is enabled.
 
 Run `tests/control_http.py` with the C and Rust test binaries against the
 isolated PostgreSQL fixture. It compares status, JSON, profile conflicts,
 pause versions, lease visibility and cache refresh. Sample timestamps are
 checked for advancement independently on each server.
+
+
+### Workdir cleanup
+
+The C workdir cleanup uses the same settings lease, active-task checks,
+recent-file grace period and 50-directory batch limit as Rust. It rescans
+each eligible directory immediately before removal. It holds directory
+descriptors and refuses to cross mounted filesystems. A directory is moved
+to a private .videoroll-cleanup folder under the workdir before removal.
+Failed removals are restored when possible. Inspect that folder if a result
+reports that restoration failed. Each staged directory contains an origin
+file with its original relative path. A failed recursive removal can have
+already removed some files, which is noted in the response.
+
+The tests/workdir_cleanup_http.py fixture compares the C and Rust APIs
+against an isolated database and temporary trees. The Linux-only
+workdir-cleanup-offline target injects one unlink failure for recovery
+testing. Do not install that test binary.

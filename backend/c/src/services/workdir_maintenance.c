@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "videoroll/workdir_maintenance.h"
 #include "videoroll/json.h"
+#include <yyjson.h>
+#include <linux/fs.h>
 #include "videoroll/maintenance_cleanup_fixture.h"
 
 #include <dirent.h>
@@ -765,4 +767,237 @@ done:
         if(error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_CONFLICT,"workdir dry-run canceled or lease lost; retained");
     }
     return okay;
+}
+
+
+/* Rename into a private sibling before recursive removal. Directory
+ * descriptors prevent following symlinks or crossing mounted filesystems. */
+static bool removal_tree(int fd,uint64_t mount,const atomic_bool *cancel,
+                         unsigned depth,size_t *visited) {
+    if(depth>WORKDIR_MAX_DEPTH||(cancel&&atomic_load(cancel)))return false;
+    int copy=proof_open_child(fd,".",O_RDONLY|O_DIRECTORY);
+    if(copy<0)return false;
+    DIR *dir=fdopendir(copy);
+    if(!dir){close(copy);return false;}
+    bool ok=true;
+    for(;;){
+        errno=0;
+        struct dirent *entry=readdir(dir);
+        if(!entry){if(errno)ok=false;break;}
+        if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
+        if(++*visited>WORKDIR_MAX_ENTRIES||(cancel&&atomic_load(cancel))){ok=false;break;}
+        struct stat before,current;
+        int item=proof_open_child(dirfd(dir),entry->d_name,O_PATH);
+        if(item<0||fstat(item,&before)||!proof_same_mount(item,mount)){
+            if(item>=0)close(item);
+            ok=false;break;
+        }
+        if(S_ISDIR(before.st_mode)){
+            int child=proof_open_child(dirfd(dir),entry->d_name,O_RDONLY|O_DIRECTORY);
+            struct stat opened;
+            if(child<0||fstat(child,&opened)||!same_inode(&opened,&before)||
+               !proof_same_mount(child,mount)||!removal_tree(child,mount,cancel,depth+1U,visited)){
+                if(child>=0)close(child);
+                close(item);ok=false;break;
+            }
+            close(child);
+        }
+        if(fstatat(dirfd(dir),entry->d_name,&current,AT_SYMLINK_NOFOLLOW)||
+           current.st_dev!=before.st_dev||current.st_ino!=before.st_ino||
+           (current.st_mode&S_IFMT)!=(before.st_mode&S_IFMT)||
+           unlinkat(dirfd(dir),entry->d_name,S_ISDIR(before.st_mode)?AT_REMOVEDIR:0)){
+            close(item);ok=false;break;
+        }
+        close(item);
+    }
+    closedir(dir);
+    return ok;
+}
+
+static bool move_noreplace(int src,const char *name,int dst,const char *target){
+    return syscall(SYS_renameat2,src,name,dst,target,RENAME_NOREPLACE)==0;
+}
+
+/* A failed removal is restored to its original name when possible.
+ * Otherwise the private quarantine remains outside the scanned work trees. */
+typedef enum {
+    REMOVE_DONE,
+    REMOVE_RETAINED,
+    REMOVE_INCOMPLETE,
+    REMOVE_QUARANTINED
+} workdir_removal;
+
+/* The stage name is an internal lease identifier. The origin file is
+ * written before the rename so an interrupted cleanup can be reconciled. */
+static bool stage_origin(int stage,const vr_workdir_candidate *c){
+    int fd=openat(stage,"origin",O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+    if(fd<0)return false;
+    char path[267];
+    int count=snprintf(path,sizeof(path),"%s/%s",c->kind,c->owner);
+    bool ok=count>0&&(size_t)count<sizeof(path);
+    size_t offset=0,length=ok?(size_t)count:0U;
+    while(ok&&offset<length){
+        ssize_t n=write(fd,path+offset,length-offset);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0){ok=false;break;}
+        offset+=(size_t)n;
+    }
+    if(ok&&fsync(fd))ok=false;
+    if(close(fd))ok=false;
+    return ok;
+}
+
+static workdir_removal remove_candidate(vr_workdir_candidate *c,const vr_workdir_cleanup_lease *lease,
+                             unsigned index,const atomic_bool *cancel) {
+    if(!candidate_named(c)||(cancel&&atomic_load(cancel)))return REMOVE_RETAINED;
+    if(mkdirat(c->root_fd,".videoroll-cleanup",0700)&&errno!=EEXIST)return REMOVE_RETAINED;
+    int quarantine=proof_open_child(c->root_fd,".videoroll-cleanup",O_RDONLY|O_DIRECTORY);
+    if(quarantine<0||!proof_same_mount(quarantine,c->mount)){
+        if(quarantine>=0)close(quarantine);
+        return REMOVE_RETAINED;
+    }
+    char name[128];
+    int n=snprintf(name,sizeof(name),"%s-%u",lease->owner,index);
+    int stage=-1;
+    bool created=false,moved=false,exact=false,removed=false,restored=false;
+    if(n<0||(size_t)n>=sizeof(name)||strchr(name,'/')||mkdirat(quarantine,name,0700))goto done;
+    created=true;
+    stage=proof_open_child(quarantine,name,O_RDONLY|O_DIRECTORY);
+    if(stage<0||!proof_same_mount(stage,c->mount)||!stage_origin(stage,c))goto done;
+    /* Persist the mapping before the move. Filesystems that do not support
+     * directory fsync can still return the original Rust-style error. */
+    if(fsync(stage)||fsync(quarantine)||(cancel&&atomic_load(cancel)))goto done;
+    if(!move_noreplace(c->parent_fd,c->owner,stage,"content"))goto done;
+    moved=true;
+    (void)fsync(c->parent_fd);(void)fsync(stage);
+    exact=named_inode(stage,"content",&c->stat,c->mount);
+    size_t visited=0;
+    removed=exact&&removal_tree(c->fd,c->mount,cancel,0,&visited)&&
+        named_inode(stage,"content",&c->stat,c->mount)&&unlinkat(stage,"content",AT_REMOVEDIR)==0;
+    if(!removed)restored=move_noreplace(stage,"content",c->parent_fd,c->owner);
+    (void)fsync(c->parent_fd);(void)fsync(stage);
+done:
+    if(stage>=0){
+        if(!moved||removed||restored){
+            (void)unlinkat(stage,"origin",0);
+            (void)unlinkat(quarantine,name,AT_REMOVEDIR);
+        }
+        close(stage);
+    }else if(created)(void)unlinkat(quarantine,name,AT_REMOVEDIR);
+    struct stat held,named;
+    if(fstat(quarantine,&held)==0&&fstatat(c->root_fd,".videoroll-cleanup",&named,AT_SYMLINK_NOFOLLOW)==0&&
+       same_inode(&held,&named))(void)unlinkat(c->root_fd,".videoroll-cleanup",AT_REMOVEDIR);
+    close(quarantine);
+    if(removed)return REMOVE_DONE;
+    if(moved&&!restored)return REMOVE_QUARANTINED;
+    if(moved&&exact)return REMOVE_INCOMPLETE;
+    return REMOVE_RETAINED;
+}
+
+static bool append_cleanup_error(yyjson_mut_doc *d,yyjson_mut_val *errors,
+                                 const char *path,const char *message) {
+    size_t length=strlen(path)+strlen(message)+3U;
+    char *text=malloc(length);
+    if(!text)return false;
+    snprintf(text,length,"%s: %s",path,message);
+    yyjson_mut_val *value=yyjson_mut_strcpy(d,text);
+    free(text);
+    return value&&yyjson_mut_arr_append(errors,value);
+}
+
+int vr_workdir_cleanup(vr_db_pool *db,const atomic_bool *cancelled,
+                       char **response,const char **detail,vr_error *error) {
+    if(!db||!response||!detail||!error)return 500;
+    *response=NULL;
+    *detail="internal server error";
+    vr_workdir_cleanup_lease lease={0};
+    int code=vr_workdir_cleanup_acquire(db,&lease,detail,error);
+    if(code!=200)return code;
+
+    char *before_text=NULL,*after_text=NULL,*resolved=NULL;
+    vr_json_document *before=NULL;
+    yyjson_doc *after=NULL;
+    yyjson_mut_doc *out=NULL;
+    yyjson_mut_val *paths=NULL,*errors=NULL,*root=NULL;
+    uint64_t deleted_bytes=0;
+    size_t deleted=0;
+    bool ok=false;
+    const char *configured=getenv("VIDEOROLL_V2_WORK_DIR");
+    if(!configured)configured=getenv("WORK_DIR");
+    if(!configured)configured="/tmp/videoroll";
+    if(!vr_workdir_maintenance_json(db,cancelled,&before_text,error)||
+       !vr_json_parse(before_text,strlen(before_text),WORKDIR_MAX_JSON,&before,error))goto done;
+    vr_json_value entries=vr_json_object_get_value(before,vr_json_root_value(before),"entries");
+    if(!vr_json_value_is_array(before,entries)||vr_json_value_size(before,entries)>WORKDIR_MAX_DIRS)goto done;
+    out=yyjson_mut_doc_new(NULL);
+    if(!out||!(paths=yyjson_mut_arr(out))||!(errors=yyjson_mut_arr(out)))goto done;
+    size_t count=vr_json_value_size(before,entries);
+    for(size_t i=0;i<count;i++){
+        if((cancelled&&atomic_load(cancelled))||!lease.held)goto done;
+        vr_json_value entry=vr_json_array_get_value(before,entries,i);
+        bool reclaimable=false;
+        if(!vr_json_value_is_bool(before,vr_json_object_get_value(before,entry,"reclaimable"),&reclaimable))goto done;
+        if(!reclaimable)continue;
+        if(deleted>=50U){
+            if(!yyjson_mut_arr_append(errors,yyjson_mut_str(out,"cleanup batch limited to 50 directories; retry for remaining paths")))goto done;
+            break;
+        }
+        const char *path=NULL;size_t path_len=0;uint64_t size=0;
+        if(!vr_json_value_is_string(before,vr_json_object_get_value(before,entry,"rel_path"),&path,&path_len)||
+           !path_len||path_len>265U||memchr(path,0,path_len)||
+           !vr_json_value_u64(before,vr_json_object_get_value(before,entry,"size_bytes"),&size))goto done;
+        char *name=strndup(path,path_len);
+        if(!name)goto done;
+        if(!resolved)resolved=realpath(configured,NULL);
+        vr_workdir_candidate *candidate=NULL;
+        char *initial=NULL;
+        vr_error item;vr_error_clear(&item);
+        bool verified=resolved&&vr_workdir_candidate_begin(db,&lease,resolved,name,cancelled,&candidate,&initial,&item)&&
+            matches_initial(before,entry,initial)&&vr_workdir_candidate_recheck(db,&lease,candidate,cancelled,&item);
+        workdir_removal result=verified?remove_candidate(candidate,&lease,(unsigned)i,cancelled):REMOVE_RETAINED;
+        vr_workdir_candidate_free(candidate);
+        free(initial);
+        if(result==REMOVE_DONE){
+            deleted++;
+            deleted_bytes=UINT64_MAX-deleted_bytes<size?UINT64_MAX:deleted_bytes+size;
+            if(!yyjson_mut_arr_append(paths,yyjson_mut_strcpy(out,name))){free(name);goto done;}
+        }else if(!append_cleanup_error(out,errors,name,
+                    result==REMOVE_QUARANTINED?"cleanup incomplete; inspect .videoroll-cleanup":
+                    result==REMOVE_INCOMPLETE?"cleanup incomplete; some files may have been removed":
+                    verified?"directory replaced or unsafe; retained":"changed during cleanup; retained")){
+            free(name);goto done;
+        }
+        free(name);
+        if(!lease.held||(cancelled&&atomic_load(cancelled)))goto done;
+    }
+    if(!vr_workdir_cleanup_renew(db,&lease,error)||
+       !vr_workdir_maintenance_json(db,cancelled,&after_text,error)||
+       !(after=yyjson_read(after_text,strlen(after_text),0))||
+       !yyjson_is_obj(yyjson_doc_get_root(after))||
+       !(root=yyjson_val_mut_copy(out,yyjson_doc_get_root(after)))||
+       !yyjson_mut_obj_put(root,yyjson_mut_str(out,"deleted_dirs"),yyjson_mut_uint(out,deleted))||
+       !yyjson_mut_obj_put(root,yyjson_mut_str(out,"deleted_bytes"),yyjson_mut_uint(out,deleted_bytes))||
+       !yyjson_mut_obj_put(root,yyjson_mut_str(out,"deleted_paths"),paths)||
+       !yyjson_mut_obj_put(root,yyjson_mut_str(out,"errors"),errors))goto done;
+    yyjson_mut_doc_set_root(out,root);
+    *response=yyjson_mut_write(out,0,NULL);
+    if(!*response)goto done;
+    ok=true;
+done:
+    yyjson_mut_doc_free(out);
+    yyjson_doc_free(after);
+    vr_json_document_free(before);
+    free(before_text);free(after_text);free(resolved);
+    vr_error release;vr_error_clear(&release);
+    if(!vr_workdir_cleanup_release(db,&lease,&release)){
+        if(ok)*error=release;
+        ok=false;
+    }
+    if(!ok){
+        free(*response);*response=NULL;
+        *detail=(cancelled&&atomic_load(cancelled))?"workdir cleanup interrupted":"internal server error";
+        return 500;
+    }
+    *detail=NULL;
+    return 200;
 }
