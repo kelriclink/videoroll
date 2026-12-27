@@ -164,3 +164,49 @@ done:
     }
     return okay;
 }
+
+
+bool vr_terminal_pending_record(vr_db_transaction *tx,const char *key,vr_error *e){
+    if(!tx||!key||!e)return false;
+    size_t n=strlen(key);
+    if(!vr_storage_key_valid(key,n)){
+        vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid terminal pending storage key");
+        return false;
+    }
+    /* Same digest input as the original Rust pending() function. */
+    unsigned char bytes[1035],digest[32];
+    memcpy(bytes,"filesystem",10U);
+    bytes[10]=0;
+    memcpy(bytes+11,key,n);
+    if(!vr_crypto_sha256(bytes,n+11U,digest)){
+        vr_error_set(e,VR_ERROR_INTERNAL,"terminal pending digest failed");return false;
+    }
+    char setting[88]="storage.pending_delete.";
+    size_t at=strlen(setting);
+    for(size_t i=0;i<sizeof(digest);i++){
+        setting[at++]=hex[digest[i]>>4U];setting[at++]=hex[digest[i]&15U];
+    }
+    setting[at]=0;
+    struct timespec now;struct tm utc;
+    if(clock_gettime(CLOCK_REALTIME,&now)||!gmtime_r(&now.tv_sec,&utc)){
+        vr_error_set(e,VR_ERROR_INTERNAL,"terminal pending clock failed");return false;
+    }
+    char date[32],timestamp[48];
+    int written=0;
+    if(strftime(date,sizeof(date),"%Y-%m-%dT%H:%M:%S",&utc)!=19U||
+       (written=snprintf(timestamp,sizeof(timestamp),"%s.%09ld+00:00",date,now.tv_nsec))<0||
+       (size_t)written>=sizeof(timestamp)){
+        vr_error_set(e,VR_ERROR_INTERNAL,"terminal pending clock failed");return false;
+    }
+    const char *params[]={setting,key,timestamp};
+    vr_db_result *r=NULL;
+    bool ok=vr_db_transaction_query(tx,
+        "INSERT INTO app_settings(key,value_json) VALUES($1,jsonb_build_object("
+        "'storage_key',$2::text,'bucket','filesystem','reason','terminal_task_resource_cleanup','requested_at',$3::text)) "
+        "ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=now()",
+        3,params,&r,e);
+    unsigned long changed=0;
+    if(ok)ok=vr_db_result_affected_rows(r,&changed)&&changed==1U;
+    vr_db_result_free(r);
+    return ok;
+}

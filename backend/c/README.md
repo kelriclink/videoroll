@@ -254,6 +254,7 @@ The plan checks active work, shared references, native holds and
 publication-batch retention. A file removal core handles regular files,
 missing files, hard links and unsafe paths. It is not wired to HTTP. Native
 object lookup is limited to the task being evaluated. These components do
-not remove files or enable the terminal cleanup POST. The remaining work
-is to connect storage deletion, durable pending-delete handling and YouDub
-cache cleanup, then verify their combined behavior.
+not remove files or enable the terminal cleanup POST. The pending-delete receipt writer is also implemented and compared with
+Rust. Remaining work is to connect storage deletion and pending receipts
+in the task transaction, add YouDub cache cleanup, and verify the combined
+HTTP behavior.

@@ -30,4 +30,7 @@ bool vr_terminal_pending_inspect(vr_db_pool *database,int64_t limit,
 /* Shared original unsafe_to_delete DB predicate; caller holds only a
  * snapshot or appropriate original transaction, never authorization. */
 bool vr_terminal_task_busy_snapshot(vr_db_transaction *tx,const char *task,bool *busy,vr_error *error);
+/* Enqueue the original filesystem pending-delete receipt inside the
+ * caller's existing transaction after a failed unlink. */
+bool vr_terminal_pending_record(vr_db_transaction *,const char *key,vr_error *);
 #endif
