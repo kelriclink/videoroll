@@ -5,6 +5,7 @@
 #include "videoroll/terminal_cleanup_plan.h"
 #include "videoroll/terminal_cleanup_fs.h"
 #include "videoroll/terminal_cleanup_file.h"
+#include "videoroll/terminal_cleanup_stage.h"
 #include "videoroll/terminal_pending.h"
 #include <yyjson.h>
 #include <fcntl.h>
@@ -92,12 +93,49 @@ static bool delete_rows(vr_db_transaction *tx,const char *task,const char *key,
     return command(tx,"DELETE FROM subtitles WHERE task_id=$1::uuid AND storage_key=$2",2,p,subs,e)&&
            command(tx,"DELETE FROM assets WHERE task_id=$1::uuid AND storage_key=$2",2,p,assets,e);
 }
+typedef struct {vr_db_pool *db;vr_terminal_cleanup_lease *lease;} recovery_guard;
+static bool renew_recovery(void *opaque,vr_error *e){
+    recovery_guard *guard=opaque;
+    return vr_terminal_cleanup_renew(guard->db,guard->lease,e);
+}
+static bool settle_stages(vr_db_pool *db,vr_terminal_cleanup_lease *lease,int rootfd,
+                          vr_terminal_stage *stages,size_t count,bool restore,vr_error *e){
+    int64_t renew_at=0;
+    bool ok=true;
+    for(size_t i=0;i<count;i++){
+        if(!stages[i].moved)continue;
+        struct timespec now;
+        if(clock_gettime(CLOCK_MONOTONIC,&now))return false;
+        if((int64_t)now.tv_sec>=renew_at){
+            if(!vr_terminal_cleanup_renew(db,lease,e))return false;
+            renew_at=(int64_t)now.tv_sec+lease->ttl_seconds/3;
+        }
+        if(!vr_terminal_stage_settle(rootfd,&stages[i],restore,e))ok=false;
+    }
+    return ok;
+}
+static bool verify_stages(vr_db_pool *db,vr_terminal_cleanup_lease *lease,int rootfd,
+                          vr_terminal_stage *stages,size_t count,vr_error *e){
+    int64_t renew_at=0;
+    for(size_t i=0;i<count;i++){
+        if(!stages[i].moved)continue;
+        struct timespec now;
+        if(clock_gettime(CLOCK_MONOTONIC,&now))return false;
+        if((int64_t)now.tv_sec>=renew_at){
+            if(!vr_terminal_cleanup_renew(db,lease,e))return false;
+            renew_at=(int64_t)now.tv_sec+lease->ttl_seconds/3;
+        }
+        if(!vr_terminal_stage_verify(rootfd,&stages[i],e))return false;
+    }
+    return true;
+}
 /* The caller owns the task row and shared-reference table locks until commit. */
-static bool task(vr_db_pool *db,int rootfd,const char *task_id,
+static bool task(vr_db_pool *db,int rootfd,const char *task_id,unsigned long long scan,
                  const vr_terminal_orphans *orphans,const atomic_bool *cancel,
                  vr_terminal_cleanup_lease *lease,terminal_summary *total,vr_error *e){
     vr_db_transaction *tx=NULL;vr_cleanup_task_plan plan={0};
-    terminal_summary item={0};bool ok=false,changed=false;
+    vr_terminal_stage *stages=NULL;
+    terminal_summary item={0};bool ok=false,changed=false,committed=false;
     if(!alive(cancel)||!vr_db_transaction_begin(db,&tx,e)||
        !command(tx,"SET LOCAL statement_timeout='5s'",0,NULL,NULL,e)||
        !command(tx,"SET LOCAL lock_timeout='250ms'",0,NULL,NULL,e))goto done;
@@ -110,6 +148,8 @@ static bool task(vr_db_pool *db,int rootfd,const char *task_id,
         ok=true;goto done;
     }
     item.matched_assets=plan.assets;item.matched_subtitles=plan.subtitles;
+    stages=calloc(plan.count,sizeof(*stages));
+    if(!stages)goto done;
     struct timespec tick;
     if(clock_gettime(CLOCK_MONOTONIC,&tick))goto done;
     int64_t renew_at=(int64_t)tick.tv_sec+lease->ttl_seconds/3;
@@ -130,7 +170,7 @@ static bool task(vr_db_pool *db,int rootfd,const char *task_id,
                 command(tx,"DELETE FROM storage_object_refs WHERE storage_key=$1",1,key,NULL,e)&&
                 command(tx,"UPDATE storage_objects SET state='deleted',lease_until=NULL,updated_at=now() "
                            "WHERE storage_key=$1 AND state='live'",1,key,&updated,e)&&updated==1U;
-            vr_terminal_file_result file=sql?vr_terminal_remove_file_at(rootfd,entry->key,cancel,&bytes,e):VR_TERMINAL_FILE_ERROR;
+            vr_terminal_file_result file=sql?vr_terminal_stage_file(rootfd,lease->owner,scan*VR_CLEANUP_KEYS+i,entry->key,cancel,&stages[i],&bytes,e):VR_TERMINAL_FILE_ERROR;
             if(file!=VR_TERMINAL_FILE_REMOVED&&file!=VR_TERMINAL_FILE_MISSING){
                 if(!command(tx,"ROLLBACK TO SAVEPOINT terminal_native_object",0,NULL,NULL,e)||
                    !command(tx,"RELEASE SAVEPOINT terminal_native_object",0,NULL,NULL,e))goto done;
@@ -140,7 +180,7 @@ static bool task(vr_db_pool *db,int rootfd,const char *task_id,
             if(!command(tx,"RELEASE SAVEPOINT terminal_native_object",0,NULL,NULL,e))goto done;
             item.native_deleted_objects++;item.deleted_objects++;item.deleted_bytes=plus(item.deleted_bytes,bytes);
         }else{
-            vr_terminal_file_result file=vr_terminal_remove_file_at(rootfd,entry->key,cancel,&bytes,e);
+            vr_terminal_file_result file=vr_terminal_stage_file(rootfd,lease->owner,scan*VR_CLEANUP_KEYS+i,entry->key,cancel,&stages[i],&bytes,e);
             if(file==VR_TERMINAL_FILE_UNSAFE)continue;
             if(file==VR_TERMINAL_FILE_ERROR||file==VR_TERMINAL_FILE_CANCELLED)goto done;
             if(file==VR_TERMINAL_FILE_FAILED){
@@ -157,9 +197,11 @@ static bool task(vr_db_pool *db,int rootfd,const char *task_id,
         item.deleted_subtitles=plus(item.deleted_subtitles,subs);
     }
     if(!changed){ok=true;goto done;}
-    if(!alive(cancel))goto done;
-    bool committed=vr_db_transaction_commit(tx,e);tx=NULL;
+    if(!alive(cancel)||!verify_stages(db,lease,rootfd,stages,plan.count,e)||
+       !vr_terminal_cleanup_renew(db,lease,e))goto done;
+    committed=vr_db_transaction_commit(tx,e);tx=NULL;
     if(!committed)goto done;
+    if(!settle_stages(db,lease,rootfd,stages,plan.count,false,e))goto done;
     total->matched_tasks++;
     total->matched_assets=plus(total->matched_assets,item.matched_assets);
     total->matched_subtitles=plus(total->matched_subtitles,item.matched_subtitles);
@@ -171,6 +213,15 @@ static bool task(vr_db_pool *db,int rootfd,const char *task_id,
     total->deleted_bytes=plus(total->deleted_bytes,item.deleted_bytes);
     ok=true;
 done:
+    if(stages&&!committed){
+        bool any=false;
+        for(size_t i=0;i<plan.count;i++)any|=stages[i].moved;
+        if(any){
+            vr_error restore;vr_error_clear(&restore);
+            if(!lease->held||!settle_stages(db,lease,rootfd,stages,plan.count,true,&restore))ok=false;
+        }
+    }
+    free(stages);
     vr_terminal_cleanup_plan_clear(&plan);
     if(tx)vr_db_transaction_rollback(tx);
     return ok;
@@ -192,15 +243,20 @@ int vr_terminal_cleanup_execute(vr_db_pool *db,const vr_config *config,const ato
         "\"scanned_tasks\":0,\"matched_tasks\":0,\"deleted_objects\":0,\"deleted_bytes\":0,"
         "\"youdub_cleaned_tasks\":0,\"youdub_deleted_dirs\":0,\"youdub_bytes\":0}",lease.owner);
     if(initial_n>0&&(size_t)initial_n<sizeof(initial))progress(db,lease.owner,initial);
+    root=config->storage_root?realpath(config->storage_root,NULL):NULL;
+    if(!root)goto done;
+    rootfd=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(rootfd<0)goto done;
+    recovery_guard guard={db,&lease};
+    if(!vr_terminal_stage_recover(rootfd,cancel,renew_recovery,&guard,e)){
+        *detail="terminal cleanup recovery requires inspection";
+        goto done;
+    }
     int unsupported=youdub_ready(db,config,e);
     if(unsupported){code=unsupported>0?501:500;
         if(unsupported>0)*detail="YouDub terminal cache cleanup is not migrated";
         goto done;
     }
-    root=config->storage_root?realpath(config->storage_root,NULL):NULL;
-    if(!root)goto done;
-    rootfd=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if(rootfd<0)goto done;
     while(alive(cancel)&&scanned<20000U&&sum.matched_tasks<32U){
         vr_terminal_cleanup_page page={0};
         if(!vr_terminal_cleanup_renew(db,&lease,e)||
@@ -218,7 +274,7 @@ int vr_terminal_cleanup_execute(vr_db_pool *db,const vr_config *config,const ato
                 continue;
             }
             uint64_t previous=sum.matched_tasks;
-            if(!task(db,rootfd,page.rows[i].id,&orphans,cancel,&lease,&sum,e)){
+            if(!task(db,rootfd,page.rows[i].id,(unsigned long long)scanned,&orphans,cancel,&lease,&sum,e)){
                 vr_terminal_orphans_clear(&orphans);goto done;
             }
             vr_terminal_orphans_clear(&orphans);

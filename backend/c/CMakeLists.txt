@@ -137,6 +137,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/terminal_cleanup_plan.c
         src/services/terminal_cleanup_fs.c
         src/services/terminal_cleanup_file.c
+        src/services/terminal_cleanup_stage.c
         src/services/terminal_cleanup_run.c
         src/services/terminal_pending.c
         src/services/terminal_native.c
@@ -509,6 +510,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_workdir_candidate_core_test tests/workdir_candidate_core.c)
     target_link_libraries(vr_workdir_candidate_core_test PRIVATE vr_services)
     target_compile_options(vr_workdir_candidate_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_terminal_cleanup_stage_core_test EXCLUDE_FROM_ALL tests/terminal_cleanup_stage_core.c)
+    target_link_libraries(vr_terminal_cleanup_stage_core_test PRIVATE vr_services)
+    target_compile_options(vr_terminal_cleanup_stage_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_terminal_cleanup_pin_core_test EXCLUDE_FROM_ALL tests/terminal_cleanup_pin_core.c)
     target_link_libraries(vr_terminal_cleanup_pin_core_test PRIVATE vr_services)
     target_compile_options(vr_terminal_cleanup_pin_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
@@ -1571,7 +1575,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_executable(workdir-cleanup-offline EXCLUDE_FROM_ALL src/main.c tests/workdir_cleanup_mock_unlink.c)
         target_compile_definitions(workdir-cleanup-offline PRIVATE VR_HAVE_BACKEND_LIBRARIES)
         target_link_libraries(workdir-cleanup-offline PRIVATE vr_http)
-        target_link_options(workdir-cleanup-offline PRIVATE -Wl,--wrap=unlinkat)
+        target_link_options(workdir-cleanup-offline PRIVATE -Wl,--wrap=unlinkat -Wl,--wrap=fstatat -Wl,--wrap=renameat2)
     endif()
     # Dormant Cleanup stage source, not part of normal service or installation.
     add_library(vr_cleanup_stage_draft STATIC EXCLUDE_FROM_ALL src/services/cleanup_stage.c src/services/gc_receipt_retire_draft.c)
