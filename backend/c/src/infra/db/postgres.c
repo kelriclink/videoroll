@@ -368,21 +368,24 @@ bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error) {
     return true;
 }
 
-void vr_db_transaction_rollback(vr_db_transaction *transaction) {
-    PGresult *result;
-    if (transaction == NULL) {
-        return;
-    }
+bool vr_db_transaction_rollback_checked(vr_db_transaction *transaction) {
+    bool confirmed = false;
+    if (!transaction) return false;
     if (transaction->active) {
-        result = PQexec(transaction->pool->connections[transaction->connection_index].connection,
-                        "ROLLBACK");
-        if (result != NULL) {
-            PQclear(result);
-        }
+        PGresult *result = PQexec(transaction->pool->connections[transaction->connection_index].connection,
+                                 "ROLLBACK");
+        confirmed = result && PQresultStatus(result) == PGRES_COMMAND_OK &&
+                    strcmp(PQcmdStatus(result), "ROLLBACK") == 0;
+        PQclear(result);
         transaction->active = false;
         release_connection(transaction->pool, transaction->connection_index);
     }
     free(transaction);
+    return confirmed;
+}
+
+void vr_db_transaction_rollback(vr_db_transaction *transaction) {
+    (void)vr_db_transaction_rollback_checked(transaction);
 }
 
 void vr_db_result_free(vr_db_result *result) {

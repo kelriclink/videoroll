@@ -84,10 +84,10 @@ static bool installed(const char *rev) {
 }
 
 /* Fixed argv, no shell, no service start/stop. New child process group;
- * close inherited FDs. Drain stdout with monotonic 3s deadline and bounded
+ * close inherited FDs. Drain stdout with monotonic deadline and bounded
  * output, kill/reap only this child/group on timeout or disconnect. */
 extern char **environ;
-static char *service_state(const atomic_bool *flag) {
+static char *unit_show(char *const argv[],int64_t timeout,const atomic_bool *flag) {
     if (stopped(flag)) return strdup("unknown");
     int pipefd[2];
     if (pipe2(pipefd,O_CLOEXEC)!=0) return strdup("unknown");
@@ -103,7 +103,7 @@ static char *service_state(const atomic_bool *flag) {
     if (!rc) rc=posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP);
     if (!rc) rc=posix_spawnattr_setpgroup(&attr,0);
     pid_t pid=-1;
-    char *const argv[]={"/usr/bin/systemctl","show","videoroll-index-echo.service","--property=ActiveState","--value",NULL};
+
     if (!rc) rc=posix_spawn(&pid,argv[0],&actions,&attr,argv,environ);
     if (attr_ok) posix_spawnattr_destroy(&attr);
     if (actions_ok) posix_spawn_file_actions_destroy(&actions);
@@ -113,7 +113,7 @@ static char *service_state(const atomic_bool *flag) {
     bool okay=flags>=0&&fcntl(pipefd[0],F_SETFL,flags|O_NONBLOCK)==0;
     bool eof=false,reaped=false;
     int status=0; char buf[STATE_LIMIT+1U]; size_t n=0;
-    int64_t start=mono_ms(), deadline=start+3000LL;
+    int64_t start=mono_ms(), deadline=start+timeout;
     while (okay&&!stopped(flag)&&start>=0&&mono_ms()<deadline) {
         if (!eof) {
             ssize_t got=read(pipefd[0],buf+n,sizeof(buf)-n);
@@ -143,6 +143,18 @@ static char *service_state(const atomic_bool *flag) {
     if(!okay||!eof||!reaped||!WIFEXITED(status)||WEXITSTATUS(status)!=0||!trim(buf,n))
         return strdup("unknown");
     return strdup(buf);
+}
+
+static char *service_state(const atomic_bool *flag) {
+    char *const argv[]={"/usr/bin/systemctl","show","videoroll-index-echo.service","--property=ActiveState","--value",NULL};
+    return unit_show(argv,3000,flag);
+}
+
+char *vr_worker_unit_state(bool alternate,const atomic_bool *flag) {
+    char *const argv[]={"/usr/bin/systemctl","show",
+        alternate?"videoroll-rust@worker.service":"videoroll-rust-worker.service",
+        "-p","LoadState","-p","ActiveState",NULL};
+    return unit_show(argv,1800,flag);
 }
 
 typedef struct { char *data; size_t len; const atomic_bool *flag; } reply;

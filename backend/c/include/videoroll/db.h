@@ -32,6 +32,7 @@ bool vr_db_transaction_query(vr_db_transaction *transaction, const char *sql,
                              int parameter_count, const char *const values[],
                              vr_db_result **result, vr_error *error);
 bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error);
+bool vr_db_transaction_rollback_checked(vr_db_transaction *transaction);
 void vr_db_transaction_rollback(vr_db_transaction *transaction);
 void vr_db_result_free(vr_db_result *result);
 vr_db_result_kind vr_db_result_type(const vr_db_result *result);

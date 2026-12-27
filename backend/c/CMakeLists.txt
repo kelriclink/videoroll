@@ -137,7 +137,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/dubbing_status.c
         src/services/dubbing_engine_control_draft.c
         src/services/index_echo_status.c
+        src/services/system_overview_draft.c
         src/services/render_management.c
+        src/services/render_profiles.c
+        src/services/local_render_policy.c
         src/services/render_recovery.c
         src/services/historical_p2_render.c
         src/services/settings_read.c
@@ -1542,7 +1545,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_library(vr_stage_gateway_draft STATIC EXCLUDE_FROM_ALL src/services/stage_gateway_draft.c)
     target_link_libraries(vr_stage_gateway_draft PUBLIC vr_services)
     target_compile_options(vr_stage_gateway_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    # Dormant system overview aggregation; not the live resource sampler.
+    # Keep a standalone build target for the overview aggregation.
     add_library(vr_system_overview_draft STATIC EXCLUDE_FROM_ALL src/services/system_overview_draft.c)
     target_link_libraries(vr_system_overview_draft PRIVATE vr_services Threads::Threads)
     target_compile_options(vr_system_overview_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
