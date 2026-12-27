@@ -251,7 +251,8 @@ The shared terminal-cleanup lease, keyset task paging and read-only
 per-task resource plan are available in C. A read-only filesystem scan
 collects task-owned orphan files and refuses symlinks or unsafe object types.
 The plan checks active work, shared references, native holds and
-publication-batch retention. Native
+publication-batch retention. A file removal core handles regular files,
+missing files, hard links and unsafe paths. It is not wired to HTTP. Native
 object lookup is limited to the task being evaluated. These components do
 not remove files or enable the terminal cleanup POST. The remaining work
 is to connect storage deletion, durable pending-delete handling and YouDub
