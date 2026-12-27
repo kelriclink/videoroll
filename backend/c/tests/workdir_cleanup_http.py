@@ -1,5 +1,6 @@
 """Rust/C workdir cleanup against private PostgreSQL and temporary directories."""
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -17,6 +18,8 @@ ACTIVE_TASK = "a0000000-0000-4000-8000-000000000001"
 DONE_TASK = "a0000000-0000-4000-8000-000000000002"
 ACTIVE_JOB = "b0000000-0000-4000-8000-000000000001"
 DONE_JOB = "b0000000-0000-4000-8000-000000000002"
+RECOVERY_TASK = "c0000000-0000-4000-8000-000000000003"
+RECOVERY_JOB = "d0000000-0000-4000-8000-000000000003"
 OLD = 1600000000
 
 
@@ -152,7 +155,7 @@ def main():
         print("PASS replacement blocks restore and retains original path in quarantine",flush=True)
         crashtree = root / "crash"
         crashtree.mkdir()
-        crash = make_dir(crashtree,"youtube","crash",b"old")
+        crash = make_dir(crashtree,"youtube",RECOVERY_TASK,b"old")
         (crash / "nest" / "blocked").write_text("keep")
         for path in (crash / "nest" / "blocked", crash / "nest", crash):
             os.utime(path,(OLD,OLD))
@@ -169,9 +172,64 @@ def main():
             pass
         instance[0].wait(timeout=5)
         stages=list((crashtree / ".videoroll-cleanup").iterdir())
-        assert len(stages)==1 and (stages[0] / "origin").read_text()=="youtube/crash"
+        assert len(stages)==1 and (stages[0] / "origin").read_text()=="youtube/"+RECOVERY_TASK
         assert (stages[0] / "content" / "nest" / "blocked").read_text()=="keep"
         print("PASS process crash retains original path and remaining files",flush=True)
+        # After the crash, a new active task must prevent a recovered
+        # directory from being deleted on the next cleanup.
+        f.sql(f"""INSERT INTO tasks(id,source_type,source_license,status,runtime_owner)
+              VALUES('{RECOVERY_TASK}','local','own','failed','rust');
+              INSERT INTO subtitle_jobs(id,task_id,status)
+              VALUES('{RECOVERY_JOB}','{RECOVERY_TASK}','running');
+              UPDATE app_settings SET value_json=jsonb_set(value_json,'{{lock_until}}',
+                  '"2000-01-01T00:00:00Z"'::jsonb) WHERE key='orchestrator.workdir_maintenance'""")
+        env.pop("VIDEOROLL_TEST_KILL_ON_UNLINK",None)
+        env.pop("VIDEOROLL_TEST_UNLINK_FAILURE",None)
+        with patch.object(f,"env_for",return_value=env):
+            instance=f.start(f.C,root,db)
+        stack.callback(f.stop,instance)
+        status,result=request(instance[2])
+        assert status==200 and result["deleted_dirs"]==0 and not result["errors"],result
+        assert (crash / "nest" / "blocked").read_text()=="keep"
+        assert not (crashtree / ".videoroll-cleanup").exists()
+        print("PASS crash recovery restores and rechecks newly active task",flush=True)
+        slowtree=root/"slow"
+        slowtree.mkdir()
+        slow=make_dir(slowtree,"youtube","slow-delete",b"old")
+        for i in range(7):
+            file=slow/"nest"/f"delay-{i}"
+            file.write_text("x")
+            os.utime(file,(OLD,OLD))
+        os.utime(slow/"nest",(OLD,OLD))
+        os.utime(slow,(OLD,OLD))
+        env["VIDEOROLL_V2_WORK_DIR"]=str(slowtree)
+        env["VIDEOROLL_TEST_DELAY_UNLINK"]="true"
+        env["WORKDIR_MAINTENANCE_LOCK_TTL_SECONDS"]="30"
+        with patch.object(f,"env_for",return_value=env):
+            instance=f.start(f.C.parent/"workdir-cleanup-offline",root,db)
+        stack.callback(f.stop,instance)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(request,instance[2])
+            end=time.monotonic()+12
+            while time.monotonic()<end:
+                stage=slowtree/".videoroll-cleanup"
+                if stage.exists() and any((item/"content").exists() for item in stage.iterdir()):
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError("cleanup stage did not appear")
+            initial=f.sql("SELECT value_json->>'lock_until' FROM app_settings WHERE key='orchestrator.workdir_maintenance'")
+            end=time.monotonic()+13
+            renewed=False
+            while time.monotonic()<end and not future.done():
+                current=f.sql("SELECT value_json->>'lock_until' FROM app_settings WHERE key='orchestrator.workdir_maintenance'")
+                if current and current!=initial:
+                    renewed=True
+                    break
+                time.sleep(.5)
+            status,result=future.result(timeout=20)
+            assert renewed and status==200 and result["deleted_dirs"]==1,(renewed,status,result)
+        print("PASS long removal renews shared lease",flush=True)
         assert outputs[0] == outputs[1],outputs
         print("PASS Rust/C workdir cleanup parity",flush=True)
 

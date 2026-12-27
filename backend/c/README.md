@@ -235,8 +235,10 @@ descriptors and refuses to cross mounted filesystems. A directory is moved
 to a private .videoroll-cleanup folder under the workdir before removal.
 Failed removals are restored when possible. Inspect that folder if a result
 reports that restoration failed. Each staged directory contains an origin
-file with its original relative path. A failed recursive removal can have
-already removed some files, which is noted in the response.
+file with its original relative path. A later cleanup restores staged
+directories without overwriting existing paths, then rechecks task status.
+A failed recursive removal can have already removed some files, which is
+noted in the response. The active lease is renewed during recursive removal.
 
 The tests/workdir_cleanup_http.py fixture compares the C and Rust APIs
 against an isolated database and temporary trees. The Linux-only

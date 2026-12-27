@@ -4,8 +4,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <signal.h>
+#include <unistd.h>
 extern int __real_unlinkat(int, const char *, int);
 int __wrap_unlinkat(int fd, const char *path, int flags){
+    if(getenv("VIDEOROLL_TEST_DELAY_UNLINK")&&path&&!strncmp(path,"delay-",6))
+        sleep(2);
     const char *name=getenv("VIDEOROLL_TEST_UNLINK_FAILURE");
     if(name&&path&&!strcmp(name,path)){
         if(getenv("VIDEOROLL_TEST_KILL_ON_UNLINK"))raise(SIGKILL);
