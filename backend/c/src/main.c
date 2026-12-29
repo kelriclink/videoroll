@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "videoroll/contracts.h"
 #include "videoroll/config.h"
 #ifdef VR_HAVE_BACKEND_LIBRARIES
@@ -13,6 +15,12 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+#include <errno.h>
+#include <signal.h>
+#include <sys/select.h>
+#include <time.h>
+#endif
 
 #ifndef VR_VERSION
 #define VR_VERSION "dev"
@@ -34,6 +42,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-tick\n", program);
+    (void)printf("  %s worker-maintenance\n", program);
     (void)printf("  %s worker-maintenance-tick\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
@@ -293,43 +302,138 @@ static int download_ordinary_tick(void) {
 #endif
 }
 
-/* One explicit DB-only maintenance iteration, not a worker daemon.
- * Match the Rust periodic maintenance order and fail-soft stage execution;
- * return failure after all stages if any failed. */
-static int worker_maintenance_tick(void) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
-    vr_config config;
-    vr_error error;
-    vr_db_pool *database=NULL;
-    if (!vr_config_load(&config,&error) ||
-        !vr_db_pool_open(config.database_url,1U,10U,&database,&error)) {
-        (void)fprintf(stderr,"worker maintenance setup: %s\n",error.message);
-        return 1;
-    }
+static volatile sig_atomic_t maintenance_stopping;
+
+static void stop_maintenance(int signal_number) {
+    (void)signal_number;
+    maintenance_stopping = 1;
+}
+
+/* Preserve the Rust order and try independent stages even if one fails. */
+static int run_maintenance_stages(vr_db_pool *database, bool resident) {
     static const struct {
         const char *label;
-        bool (*run)(vr_db_pool *,unsigned long *,vr_error *);
+        bool (*run)(vr_db_pool *, unsigned long *, vr_error *);
     } stages[] = {
-        {"expired subtitle requeue",vr_worker_requeue_expired_subtitles},
-        {"paused media reclaim",vr_worker_reclaim_paused_media},
-        {"exhausted job reconcile",vr_worker_reconcile_exhausted},
-        {"translation trace reap",vr_worker_reap_translation_traces}
+        {"expired subtitle requeue", vr_worker_requeue_expired_subtitles},
+        {"paused media reclaim", vr_worker_reclaim_paused_media},
+        {"exhausted job reconcile", vr_worker_reconcile_exhausted},
+        {"translation trace reap", vr_worker_reap_translation_traces}
     };
-    int status=0;
-    for (size_t i=0;i<sizeof(stages)/sizeof(stages[0]);++i) {
-        unsigned long changed=0UL;
-        vr_error_clear(&error);
-        if (stages[i].run(database,&changed,&error))
-            (void)printf("%s: %lu\n",stages[i].label,changed);
-        else {
-            (void)fprintf(stderr,"%s: %s\n",stages[i].label,error.message);
-            status=1;
+    int status = 0;
+    for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+        if (resident && maintenance_stopping) break;
+        unsigned long changed = 0UL;
+        vr_error error = {0};
+        if (!stages[i].run(database, &changed, &error)) {
+            (void)fprintf(stderr, "%s: %s\n", stages[i].label, error.message);
+            status = 1;
+        } else if (!resident || changed > 0UL) {
+            (void)printf("%s: %lu\n", stages[i].label, changed);
+            if (resident) (void)fflush(stdout);
         }
     }
+    return status;
+}
+
+/* Block stop signals across the flag check; pselect unblocks them while
+ * waiting, so a signal just before the wait cannot be lost. */
+static bool wait_maintenance(struct timespec deadline, const sigset_t *stop_signals) {
+    sigset_t previous;
+    if (sigprocmask(SIG_BLOCK, stop_signals, &previous) != 0) return false;
+    bool okay = true;
+    while (!maintenance_stopping) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            okay = false;
+            break;
+        }
+        struct timespec delay = {deadline.tv_sec - now.tv_sec, deadline.tv_nsec - now.tv_nsec};
+        if (delay.tv_nsec < 0) {
+            --delay.tv_sec;
+            delay.tv_nsec += 1000000000L;
+        }
+        if (delay.tv_sec < 0 || (delay.tv_sec == 0 && delay.tv_nsec == 0)) break;
+        if (pselect(0, NULL, NULL, NULL, &delay, &previous) < 0 && errno != EINTR) {
+            okay = false;
+            break;
+        }
+    }
+    return sigprocmask(SIG_SETMASK, &previous, NULL) == 0 && okay;
+}
+
+static int run_maintenance_worker(const vr_config *config) {
+    enum { PERIOD_SECONDS = 60, CONNECT_RETRY_SECONDS = 5 };
+    struct sigaction stop = {.sa_handler = stop_maintenance};
+    sigset_t stop_signals;
+    if (sigemptyset(&stop.sa_mask) != 0 || sigemptyset(&stop_signals) != 0 ||
+        sigaddset(&stop_signals, SIGINT) != 0 || sigaddset(&stop_signals, SIGTERM) != 0 ||
+        sigaction(SIGINT, &stop, NULL) != 0 || sigaction(SIGTERM, &stop, NULL) != 0 ||
+        sigprocmask(SIG_UNBLOCK, &stop_signals, NULL) != 0) {
+        perror("worker maintenance signals");
+        return 1;
+    }
+    struct timespec next;
+    if (clock_gettime(CLOCK_MONOTONIC, &next) != 0) {
+        perror("worker maintenance clock");
+        return 1;
+    }
+    while (!maintenance_stopping) {
+        vr_error error = {0};
+        vr_db_pool *database = NULL;
+        /* A single short-lived connection: the pool discards failed sockets
+         * but does not refill them. Do not replay an attempted write here. */
+        bool connected = vr_db_pool_open(config->database_url, 1U, 10U, &database, &error);
+        if (connected) {
+            (void)run_maintenance_stages(database, true);
+            vr_db_pool_close(database);
+        } else if (!maintenance_stopping) {
+            (void)fprintf(stderr, "worker maintenance setup: %s\n", error.message);
+        }
+        if (maintenance_stopping) break;
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("worker maintenance clock");
+            return 1;
+        }
+        if (connected) {
+            /* Skip missed slots rather than running a backlog of ticks. */
+            time_t elapsed = now.tv_sec - next.tv_sec - (now.tv_nsec < next.tv_nsec ? 1 : 0);
+            next.tv_sec += (elapsed / PERIOD_SECONDS + 1) * PERIOD_SECONDS;
+        } else {
+            next = now;
+            next.tv_sec += CONNECT_RETRY_SECONDS;
+        }
+        if (!wait_maintenance(next, &stop_signals)) {
+            perror("worker maintenance wait");
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
+static int worker_maintenance(bool resident) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error = {0};
+    vr_db_pool *database = NULL;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "worker maintenance setup: %s\n", error.message);
+        return resident ? 2 : 1;
+    }
+    if (resident) return run_maintenance_worker(&config);
+    if (!vr_db_pool_open(config.database_url, 1U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "worker maintenance setup: %s\n", error.message);
+        return 1;
+    }
+    int status = run_maintenance_stages(database, false);
     vr_db_pool_close(database);
     return status;
 #else
-    (void)fprintf(stderr,"worker-maintenance-tick requires a build with backend libraries\n");
+    (void)fprintf(stderr, "%s requires a build with backend libraries\n",
+                  resident ? "worker-maintenance" : "worker-maintenance-tick");
     return 2;
 #endif
 }
@@ -439,7 +543,10 @@ int main(int argc, char **argv) {
         return worker_reboot_recovery_tick();
     }
     if (strcmp(argv[1], "worker-maintenance-tick") == 0 && argc == 2) {
-        return worker_maintenance_tick();
+        return worker_maintenance(false);
+    }
+    if (strcmp(argv[1], "worker-maintenance") == 0 && argc == 2) {
+        return worker_maintenance(true);
     }
     if (strcmp(argv[1], "download-ordinary-tick") == 0 && argc == 2) {
         return download_ordinary_tick();
