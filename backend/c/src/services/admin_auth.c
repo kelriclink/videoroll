@@ -378,6 +378,28 @@ static bool record_success(vr_db_transaction *transaction,
                        "success", "success", NULL, "{}", error);
 }
 
+bool vr_admin_collect_expired_login_limits(vr_db_pool *database, unsigned long *removed,
+                                          vr_error *error) {
+    static const char query[] =
+        "WITH due AS (SELECT source_key FROM auth_login_limits"
+        " WHERE COALESCE(blocked_until,window_started+interval '60 seconds') < now()-interval '1 hour'"
+        " ORDER BY COALESCE(blocked_until,window_started+interval '60 seconds'),source_key"
+        " LIMIT 1000 FOR UPDATE SKIP LOCKED)"
+        " DELETE FROM auth_login_limits l USING due WHERE l.source_key=due.source_key"
+        " AND COALESCE(l.blocked_until,l.window_started+interval '60 seconds') < now()-interval '1 hour'";
+    if (removed == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "missing expired login bucket count");
+        return false;
+    }
+    *removed = 0UL;
+    vr_db_result *result = NULL;
+    if (!vr_db_query_params(database, query, 0, NULL, &result, error)) return false;
+    bool counted = vr_db_result_affected_rows(result, removed);
+    vr_db_result_free(result);
+    if (!counted) vr_error_set(error, VR_ERROR_INTERNAL, "invalid expired login bucket count");
+    return counted;
+}
+
 static size_t utf8_character_count(const char *value, size_t length, bool *valid) {
     size_t index = 0U;
     size_t count = 0U;

@@ -23,5 +23,8 @@ bool vr_admin_setup(vr_db_pool *database, const vr_config *config,
                     size_t bootstrap_secret_length, const char *password,
                     size_t password_length, vr_admin_auth_reply *reply,
                     vr_error *error);
+/* One bounded page; never touches a bucket locked by a login attempt. */
+bool vr_admin_collect_expired_login_limits(vr_db_pool *database, unsigned long *removed,
+                                          vr_error *error);
 
 #endif

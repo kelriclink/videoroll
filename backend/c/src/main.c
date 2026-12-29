@@ -3,6 +3,7 @@
 #include "videoroll/contracts.h"
 #include "videoroll/config.h"
 #ifdef VR_HAVE_BACKEND_LIBRARIES
+#include "videoroll/admin_auth.h"
 #include "videoroll/db.h"
 #include "videoroll/catalog_dns.h"
 #include "videoroll/download_reuse.h"
@@ -44,6 +45,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-tick\n", program);
     (void)printf("  %s worker-maintenance\n", program);
     (void)printf("  %s worker-maintenance-tick\n", program);
+    (void)printf("  %s auth-login-limit-gc\n", program);
+    (void)printf("  %s auth-login-limit-gc-tick\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
     (void)printf("  %s recover-failed-dubbing JOB_ID\n", program);
@@ -337,6 +340,21 @@ static int run_maintenance_stages(vr_db_pool *database, bool resident) {
     return status;
 }
 
+static int run_login_limit_gc(vr_db_pool *database, bool resident) {
+    if (resident && maintenance_stopping) return 0;
+    vr_error error = {0};
+    unsigned long removed = 0UL;
+    if (!vr_admin_collect_expired_login_limits(database, &removed, &error)) {
+        (void)fprintf(stderr, "expired authentication buckets: %s\n", error.message);
+        return 1;
+    }
+    if (!resident || removed > 0UL) {
+        (void)printf("expired authentication buckets removed: %lu\n", removed);
+        if (resident) (void)fflush(stdout);
+    }
+    return 0;
+}
+
 /* Block stop signals across the flag check; pselect unblocks them while
  * waiting, so a signal just before the wait cannot be lost. */
 static bool wait_maintenance(struct timespec deadline, const sigset_t *stop_signals) {
@@ -363,8 +381,9 @@ static bool wait_maintenance(struct timespec deadline, const sigset_t *stop_sign
     return sigprocmask(SIG_SETMASK, &previous, NULL) == 0 && okay;
 }
 
-static int run_maintenance_worker(const vr_config *config) {
-    enum { PERIOD_SECONDS = 60, CONNECT_RETRY_SECONDS = 5 };
+static int run_maintenance_worker(const vr_config *config, const char *label, time_t period,
+                                  int (*run_tick)(vr_db_pool *, bool)) {
+    enum { CONNECT_RETRY_SECONDS = 5 };
     struct sigaction stop = {.sa_handler = stop_maintenance};
     sigset_t stop_signals;
     if (sigemptyset(&stop.sa_mask) != 0 || sigemptyset(&stop_signals) != 0 ||
@@ -386,10 +405,10 @@ static int run_maintenance_worker(const vr_config *config) {
          * but does not refill them. Do not replay an attempted write here. */
         bool connected = vr_db_pool_open(config->database_url, 1U, 10U, &database, &error);
         if (connected) {
-            (void)run_maintenance_stages(database, true);
+            (void)run_tick(database, true);
             vr_db_pool_close(database);
         } else if (!maintenance_stopping) {
-            (void)fprintf(stderr, "worker maintenance setup: %s\n", error.message);
+            (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
         }
         if (maintenance_stopping) break;
         struct timespec now;
@@ -400,7 +419,7 @@ static int run_maintenance_worker(const vr_config *config) {
         if (connected) {
             /* Skip missed slots rather than running a backlog of ticks. */
             time_t elapsed = now.tv_sec - next.tv_sec - (now.tv_nsec < next.tv_nsec ? 1 : 0);
-            next.tv_sec += (elapsed / PERIOD_SECONDS + 1) * PERIOD_SECONDS;
+            next.tv_sec += (elapsed / period + 1) * period;
         } else {
             next = now;
             next.tv_sec += CONNECT_RETRY_SECONDS;
@@ -414,26 +433,29 @@ static int run_maintenance_worker(const vr_config *config) {
 }
 #endif
 
-static int worker_maintenance(bool resident) {
+static int worker_maintenance(bool resident, bool login_gc) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
+    const char *label = login_gc ? "authentication bucket maintenance" : "worker maintenance";
+    int (*run_tick)(vr_db_pool *, bool) = login_gc ? run_login_limit_gc : run_maintenance_stages;
     vr_config config;
     vr_error error = {0};
     vr_db_pool *database = NULL;
     if (!vr_config_load(&config, &error)) {
-        (void)fprintf(stderr, "worker maintenance setup: %s\n", error.message);
+        (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
         return resident ? 2 : 1;
     }
-    if (resident) return run_maintenance_worker(&config);
+    if (resident) return run_maintenance_worker(&config, label, login_gc ? 300 : 60, run_tick);
     if (!vr_db_pool_open(config.database_url, 1U, 10U, &database, &error)) {
-        (void)fprintf(stderr, "worker maintenance setup: %s\n", error.message);
+        (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
         return 1;
     }
-    int status = run_maintenance_stages(database, false);
+    int status = run_tick(database, false);
     vr_db_pool_close(database);
     return status;
 #else
     (void)fprintf(stderr, "%s requires a build with backend libraries\n",
-                  resident ? "worker-maintenance" : "worker-maintenance-tick");
+                  login_gc ? (resident ? "auth-login-limit-gc" : "auth-login-limit-gc-tick")
+                           : (resident ? "worker-maintenance" : "worker-maintenance-tick"));
     return 2;
 #endif
 }
@@ -543,10 +565,16 @@ int main(int argc, char **argv) {
         return worker_reboot_recovery_tick();
     }
     if (strcmp(argv[1], "worker-maintenance-tick") == 0 && argc == 2) {
-        return worker_maintenance(false);
+        return worker_maintenance(false, false);
     }
     if (strcmp(argv[1], "worker-maintenance") == 0 && argc == 2) {
-        return worker_maintenance(true);
+        return worker_maintenance(true, false);
+    }
+    if (strcmp(argv[1], "auth-login-limit-gc-tick") == 0 && argc == 2) {
+        return worker_maintenance(false, true);
+    }
+    if (strcmp(argv[1], "auth-login-limit-gc") == 0 && argc == 2) {
+        return worker_maintenance(true, true);
     }
     if (strcmp(argv[1], "download-ordinary-tick") == 0 && argc == 2) {
         return download_ordinary_tick();
