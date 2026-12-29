@@ -37,18 +37,23 @@ static bool execute(vr_db_pool *database, const char *sql, const char *execution
     return okay;
 }
 
-static bool lock_row(vr_db_transaction *transaction, const char *sql,
-                     int count, const char *const parameters[]) {
+static bool stopped(vr_render_recovery_stop stopping) {
+    return stopping != NULL && stopping();
+}
+
+/* A changed/missing parent is benign; a failed query is not. */
+static int lock_row(vr_db_transaction *transaction, const char *sql,
+                    int count, const char *const parameters[]) {
     vr_db_result *result = NULL;
     vr_error error;
-    bool locked = vr_db_transaction_query(transaction, sql, count, parameters,
-                                          &result, &error) && vr_db_result_rows(result) == 1U;
+    int locked = vr_db_transaction_query(transaction, sql, count, parameters,
+                                         &result, &error) ? (vr_db_result_rows(result) == 1U) : -1;
     vr_db_result_free(result);
     return locked;
 }
 
 static bool recover_upload(vr_db_pool *database, const char *root,
-                           const vr_render_receipt *receipt) {
+                           const vr_render_receipt *receipt, vr_render_recovery_stop stopping) {
     static const char task_sql[] =
         "SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust'"
         " AND status::text NOT IN ('canceled','failed','publishing','published') FOR UPDATE";
@@ -73,6 +78,9 @@ static bool recover_upload(vr_db_pool *database, const char *root,
         " AND a.storage_key=$7 AND a.sha256=$8 AND a.size_bytes=$9::bigint"
         " AND o.state='live' AND o.checksum_sha256=$8 AND o.size_bytes=$9::bigint"
         " AND r.owner_type='workflow' AND r.owner_id=$3::uuid AND r.role=$10)";
+    static const char current_sql[] =
+        "SELECT (state IN ('queued','running','uploading'))::text FROM render_executions"
+        " WHERE id=$1::uuid";
     const bool p2 = strcmp(receipt->mode, "dub_burn_in") == 0;
     const char *stage = p2 ? "dubbing" : "render";
     const char *kind = p2 ? "video_dubbed" : "video_final";
@@ -95,19 +103,33 @@ static bool recover_upload(vr_db_pool *database, const char *root,
     if (file_size != asset.size ||
         !vr_storage_file_sha256(root, asset.key, file_sha, &file_size, &error) ||
         file_size != asset.size || strcmp(file_sha, asset.sha256) != 0) return false;
+    if (stopped(stopping)) return true;
     (void)snprintf(size_text, sizeof(size_text), "%" PRIu64, asset.size);
     if (!vr_db_transaction_begin(database, &transaction, &error)) return false;
-    if (!lock_row(transaction, task_sql, 1, (const char *const[]){receipt->task_id}) ||
-        !lock_row(transaction, flow_sql, 3,
-                  (const char *const[]){receipt->workflow_id, receipt->task_id, stage}) ||
-        !lock_row(transaction, job_sql, 5, (const char *const[]){receipt->job_id,
-                  receipt->task_id, receipt->workflow_id, receipt->id, stage})) goto done;
+    int locked = lock_row(transaction, task_sql, 1, (const char *const[]){receipt->task_id});
+    if (locked == 1 && !stopped(stopping))
+        locked = lock_row(transaction, flow_sql, 3,
+                          (const char *const[]){receipt->workflow_id, receipt->task_id, stage});
+    if (locked == 1 && !stopped(stopping))
+        locked = lock_row(transaction, job_sql, 5, (const char *const[]){receipt->job_id,
+                          receipt->task_id, receipt->workflow_id, receipt->id, stage});
+    if (locked != 1 || stopped(stopping)) {
+        okay = locked == 0 || stopped(stopping);
+        goto done;
+    }
 
     if (!vr_db_transaction_query(transaction, complete_sql, 10, (const char *const[]){
             receipt->id, receipt->task_id, receipt->workflow_id, receipt->job_id,
             receipt->mode, receipt->asset_id, asset.key, asset.sha256, size_text, kind
-        }, &result, &error) || !vr_db_result_affected_rows(result, &changed) || changed != 1UL)
+        }, &result, &error) || !vr_db_result_affected_rows(result, &changed))
         goto done;
+    if (changed == 0UL) {
+        vr_db_result_free(result);
+        result = NULL;
+        if (!vr_db_transaction_query(transaction, current_sql, 1, (const char *const[]){receipt->id},
+                                     &result, &error) || vr_db_result_rows(result) != 1U ||
+            strcmp(vr_db_result_value(result, 0U, 0U, NULL), "false") != 0) goto done;
+    }
     okay = vr_db_transaction_commit(transaction, &error);
     transaction = NULL;
 done:
@@ -129,8 +151,9 @@ static vr_render_receipt read_receipt(const vr_db_result *rows, size_t row) {
     };
 }
 
-bool vr_render_recovery_tick(vr_db_pool *database, const char *root,
-                             size_t *settled, vr_error *error) {
+bool vr_render_recovery_tick_interruptible(vr_db_pool *database, const char *root,
+                                           size_t *settled, vr_render_recovery_stop stopping,
+                                           vr_error *error) {
     static const char expire_slots[] =
         "WITH expired AS (SELECT id FROM render_executions WHERE runtime_engine='rust-v2'"
         " AND state IN ('canceled','paused') AND lease_until<=now()"
@@ -173,21 +196,30 @@ bool vr_render_recovery_tick(vr_db_pool *database, const char *root,
     bool okay = false;
 
     *settled = 0U;
-    if (!execute(database, expire_slots, NULL, error) ||
-        !execute(database, resume_paused, NULL, error) ||
-        !vr_db_query_params(database, find_uploads, 0, NULL, &rows, error)) goto done;
+    vr_error_clear(error);
+    if (stopped(stopping)) goto done;
+    if (!execute(database, expire_slots, NULL, error)) goto done;
+    if (stopped(stopping)) goto done;
+    if (!execute(database, resume_paused, NULL, error)) goto done;
+    if (stopped(stopping)) goto done;
+    if (!vr_db_query_params(database, find_uploads, 0, NULL, &rows, error)) goto done;
     for (size_t i = 0U; i < vr_db_result_rows(rows); ++i) {
+        if (stopped(stopping)) goto done;
         vr_render_receipt receipt = read_receipt(rows, i);
-        if (!recover_upload(database, root, &receipt)) {
+        if (!recover_upload(database, root, &receipt, stopping)) {
+            if (stopped(stopping)) goto done;
             (void)fprintf(stderr, "uploaded render recovery deferred: %s\n", receipt.id);
             if (!execute(database, defer_upload, receipt.id, error)) goto done;
         }
     }
     vr_db_result_free(rows);
     rows = NULL;
-    if (!execute(database, fail_exhausted, NULL, error) ||
-        !vr_db_query_params(database, find_terminal, 0, NULL, &rows, error)) goto done;
+    if (stopped(stopping)) goto done;
+    if (!execute(database, fail_exhausted, NULL, error)) goto done;
+    if (stopped(stopping)) goto done;
+    if (!vr_db_query_params(database, find_terminal, 0, NULL, &rows, error)) goto done;
     for (size_t i = 0U; i < vr_db_result_rows(rows); ++i) {
+        if (stopped(stopping)) goto done;
         vr_render_receipt receipt = read_receipt(rows, i);
         const char *state = vr_db_result_value(rows, i, 8U, NULL);
         int status = 500;
@@ -202,6 +234,7 @@ bool vr_render_recovery_tick(vr_db_pool *database, const char *root,
         if (status == 200) {
             ++*settled;
         } else {
+            if (stopped(stopping)) goto done;
             (void)fprintf(stderr, "render receipt recovery deferred: %s (%d)\n", receipt.id, status);
             if (!execute(database, defer_terminal, receipt.id, error)) goto done;
         }
@@ -209,5 +242,10 @@ bool vr_render_recovery_tick(vr_db_pool *database, const char *root,
     okay = true;
 done:
     vr_db_result_free(rows);
-    return okay;
+    return okay || stopped(stopping);
+}
+
+bool vr_render_recovery_tick(vr_db_pool *database, const char *root,
+                             size_t *settled, vr_error *error) {
+    return vr_render_recovery_tick_interruptible(database, root, settled, NULL, error);
 }

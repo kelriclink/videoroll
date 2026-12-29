@@ -320,6 +320,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/worker_policy.c
         src/services/worker_output_upload.c
         src/services/youtube_meta.c
+        src/app/render_receipt_worker.c
         src/app/youtube_home_worker.c
         src/services/youtube_home_feed.c
         src/services/youtube_home_scan.c
