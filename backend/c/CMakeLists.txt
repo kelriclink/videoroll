@@ -238,6 +238,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/publish_review_model_runtime.c
         src/services/publish_review_social_draft.c
         src/services/task_publish_reconcile.c
+        src/services/outbox_batch_finished.c
         src/services/task_read.c
         src/services/task_playout.c
         src/services/task_upload.c
@@ -392,6 +393,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_embedding_root_select_test tests/embedding_root_select_core.c)
     target_link_libraries(vr_embedding_root_select_test PRIVATE vr_services)
     target_compile_options(vr_embedding_root_select_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    enable_testing()
+    add_executable(vr_outbox_batch_finished_test tests/outbox_batch_finished_test.c)
+    target_link_libraries(vr_outbox_batch_finished_test PRIVATE vr_services)
+    add_test(NAME vr_outbox_batch_finished_test COMMAND vr_outbox_batch_finished_test)
+    add_executable(vr_outbox_batch_finished_fixture EXCLUDE_FROM_ALL tests/outbox_batch_finished_driver.c)
+    target_link_libraries(vr_outbox_batch_finished_fixture PRIVATE vr_services)
     add_executable(vr_knowledge_import_coordinator_test tests/knowledge_import_coordinator.c tests/knowledge_import_coordinator_test.c)
     target_link_libraries(vr_knowledge_import_coordinator_test PRIVATE vr_services)
     target_compile_options(vr_knowledge_import_coordinator_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
