@@ -26,6 +26,11 @@ bool vr_settings_youtube_runtime_input_json(const vr_config *config,
                                             bool *cookies_enabled,
                                             bool *compatibility_enabled,
                                             vr_error *error);
+/* RSS selects the same normalized proxy without opening or decrypting a
+ * cookie. An enabled cookie or ambiguous stored cookie configuration holds.
+ * Caller owns *proxy on success; the value is not a grant to dial it. */
+bool vr_settings_youtube_rss_proxy(const vr_config *, vr_db_pool *,
+                                    char **proxy, size_t *proxy_length, vr_error *);
 bool vr_settings_youtube_scan_input_json(const vr_config *config,
                                          const char *settings_json,
                                          size_t settings_json_length,

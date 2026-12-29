@@ -1800,6 +1800,50 @@ done:
     return succeeded;
 }
 
+static bool runtime_proxy(const vr_config *config, const vr_json_document *stored,
+                          char **proxy, size_t *length, vr_error *error) {
+    const char *source = "";
+    size_t source_length = 0;
+    if (vr_json_object_has(stored, "proxy")) {
+        if (!vr_json_object_string(stored, "proxy", &source, &source_length)) {
+            source = "";
+            source_length = 0;
+        }
+    } else if (config->youtube_proxy != NULL) {
+        source = config->youtube_proxy;
+        source_length = strlen(source);
+    }
+    return normalize_proxy(source, source_length, proxy, length, error);
+}
+
+bool vr_settings_youtube_rss_proxy(const vr_config *config, vr_db_pool *database,
+                                    char **proxy, size_t *proxy_length, vr_error *error) {
+    vr_json_document *stored = NULL;
+    bool enabled = false;
+    bool ok = false;
+    if (!config || !database || !proxy || !proxy_length) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube RSS settings inputs are incomplete");
+        return false;
+    }
+    *proxy = NULL;
+    *proxy_length = 0;
+    if (!read_settings_document(database, NULL, false, &stored, error)) goto done;
+    bool explicit_cookie = vr_json_object_bool(stored, "cookies_enabled", &enabled);
+    bool compatibility = false;
+    bool explicit_compat = vr_json_object_bool(stored, "compatibility_mode_enabled", &compatibility);
+    if (enabled || (!explicit_cookie && (vr_json_object_has(stored, "cookies_enabled") ||
+        vr_json_object_has(stored, VR_YOUTUBE_COOKIE_KEY))) ||
+        compatibility || (!explicit_compat && vr_json_object_has(stored, "compatibility_mode_enabled"))) {
+        vr_error_set(error, VR_ERROR_UNAVAILABLE, "YouTube RSS settings not eligible");
+        goto done;
+    }
+    ok = runtime_proxy(config, stored, proxy, proxy_length, error);
+    if (ok) vr_error_clear(error);
+done:
+    vr_json_document_free(stored);
+    return ok;
+}
+
 bool vr_settings_youtube_runtime_input_json(const vr_config *config,
                                             vr_db_pool *database,
                                             char **cookies, size_t *cookies_length,
@@ -1808,8 +1852,6 @@ bool vr_settings_youtube_runtime_input_json(const vr_config *config,
                                             bool *compatibility_enabled,
                                             vr_error *error) {
     vr_json_document *stored = NULL;
-    const char *proxy_source = "";
-    size_t proxy_source_length = 0U;
     bool stored_cookie_enabled = false;
     bool cookie_enabled_is_bool;
     bool succeeded = false;
@@ -1831,17 +1873,7 @@ bool vr_settings_youtube_runtime_input_json(const vr_config *config,
             vr_error_set(error, VR_ERROR_INTERNAL, "YouTube settings JSON is unreadable");
         goto done;
     }
-    if (vr_json_object_has(stored, "proxy")) {
-        if (!vr_json_object_string(stored, "proxy", &proxy_source,
-                                   &proxy_source_length)) {
-            proxy_source = "";
-            proxy_source_length = 0U;
-        }
-    } else if (config->youtube_proxy != NULL) {
-        proxy_source = config->youtube_proxy;
-        proxy_source_length = strlen(config->youtube_proxy);
-    }
-    if (!normalize_proxy(proxy_source, proxy_source_length, proxy, proxy_length, error))
+    if (!runtime_proxy(config, stored, proxy, proxy_length, error))
         goto done;
     cookie_enabled_is_bool = vr_json_object_bool(stored, "cookies_enabled",
                                                  &stored_cookie_enabled);
