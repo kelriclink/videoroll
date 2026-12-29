@@ -11,6 +11,7 @@
 #include "videoroll/http_server.h"
 #include "videoroll/historical_p2_render.h"
 #include "videoroll/outbox_publish_cleanup_dispatch.h"
+#include "videoroll/publish_timeout.h"
 #include "videoroll/render_recovery.h"
 #include "videoroll/youtube_sources.h"
 #include "app/youtube_home_worker.h"
@@ -56,6 +57,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s publish-cleanup-tick\n", program);
     (void)printf("  %s publish-batch-finished-worker\n", program);
     (void)printf("  %s publish-batch-finished-tick\n", program);
+    (void)printf("  %s publish-timeout-worker\n", program);
+    (void)printf("  %s publish-timeout-tick\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
     (void)printf("  %s recover-failed-dubbing JOB_ID\n", program);
@@ -420,7 +423,8 @@ static bool wait_maintenance(struct timespec deadline, const sigset_t *stop_sign
 
 static int run_resident_worker(const vr_config *config, const char *label, time_t period,
                                size_t connections, int (*maintenance_tick)(vr_db_pool *, bool),
-                               void (*resident_tick)(vr_db_pool *, const vr_config *)) {
+                               void (*resident_tick)(vr_db_pool *, const vr_config *, void *),
+                               void *context) {
     enum { CONNECT_RETRY_SECONDS = 5 };
     struct sigaction stop = {.sa_handler = stop_maintenance};
     sigset_t stop_signals;
@@ -454,7 +458,7 @@ static int run_resident_worker(const vr_config *config, const char *label, time_
         bool connected = vr_db_pool_open(config->database_url, connections, 10U, &database, &error);
         if (connected) {
             if (!maintenance_stopping) {
-                if (resident_tick != NULL) resident_tick(database, config);
+                if (resident_tick != NULL) resident_tick(database, config, context);
                 else (void)maintenance_tick(database, true);
             }
             vr_db_pool_close(database);
@@ -485,10 +489,12 @@ static int run_resident_worker(const vr_config *config, const char *label, time_
 
 static int run_maintenance_worker(const vr_config *config, const char *label, time_t period,
                                   int (*run_tick)(vr_db_pool *, bool)) {
-    return run_resident_worker(config, label, period, 1U, run_tick, NULL);
+    return run_resident_worker(config, label, period, 1U, run_tick, NULL, NULL);
 }
 
-static void run_historical_p2_resident_tick(vr_db_pool *database, const vr_config *config) {
+static void run_historical_p2_resident_tick(vr_db_pool *database, const vr_config *config,
+                                            void *context) {
+    (void)context;
     vr_error error = {0};
     bool processed = false;
     if (!vr_historical_p2_render_tick_resident(database, config->storage_root,
@@ -510,7 +516,7 @@ static int historical_p2_worker(void) {
         return 2;
     }
     return run_resident_worker(&config, "historical P2 worker", 10, 2U, NULL,
-                               run_historical_p2_resident_tick);
+                               run_historical_p2_resident_tick, NULL);
 #else
     (void)fprintf(stderr, "historical-p2-worker requires a build with backend libraries\n");
     return 2;
@@ -571,6 +577,62 @@ static int publish_outbox(bool resident, bool batch) {
     (void)fprintf(stderr, "%s requires a build with backend libraries\n",
                   batch ? (resident ? "publish-batch-finished-worker" : "publish-batch-finished-tick")
                         : (resident ? "publish-cleanup-worker" : "publish-cleanup-tick"));
+    return 2;
+#endif
+}
+
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+typedef struct {
+    int64_t hours;
+    vr_publish_timeout_cursor cursor;
+} publish_timeout_state;
+
+static int run_publish_timeout(vr_db_pool *pool, const vr_config *config,
+                               publish_timeout_state *state, bool resident) {
+    vr_publish_timeout_stats stats;
+    vr_error error = {0};
+    bool complete = vr_publish_timeout_tick(pool, config->database_url, state->hours,
+        &state->cursor, &stats, resident ? &maintenance_stopping : NULL, &error);
+    if (!resident || stats.scanned || stats.gate_busy) {
+        (void)printf("publish timeout: scanned=%zu recovered=%zu deferred=%zu errors=%zu gate_busy=%s\n",
+                     stats.scanned, stats.recovered, stats.deferred, stats.errors,
+                     stats.gate_busy ? "true" : "false");
+        if (resident) (void)fflush(stdout);
+    }
+    if (!complete) (void)fprintf(stderr, "publish timeout scan incomplete: %s\n", error.message);
+    if (stats.errors) (void)fprintf(stderr, "publish timeout task transactions unconfirmed: %zu\n",
+                                    stats.errors);
+    return complete && stats.errors == 0U ? 0 : 1;
+}
+
+static void run_publish_timeout_resident_tick(vr_db_pool *pool, const vr_config *config,
+                                              void *context) {
+    (void)run_publish_timeout(pool, config, context, true);
+}
+#endif
+
+static int publish_timeout(bool resident) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error = {0};
+    vr_db_pool *pool = NULL;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "publish timeout setup: %s\n", error.message);
+        return 2;
+    }
+    publish_timeout_state state = {.hours = vr_publish_timeout_hours()};
+    if (resident) return run_resident_worker(&config, "publish timeout", 60, 1U, NULL,
+                                             run_publish_timeout_resident_tick, &state);
+    if (!vr_db_pool_open(config.database_url, 1U, 10U, &pool, &error)) {
+        (void)fprintf(stderr, "publish timeout setup: %s\n", error.message);
+        return 1;
+    }
+    int status = run_publish_timeout(pool, &config, &state, false);
+    vr_db_pool_close(pool);
+    return status;
+#else
+    (void)fprintf(stderr, "%s requires a build with backend libraries\n",
+                  resident ? "publish-timeout-worker" : "publish-timeout-tick");
     return 2;
 #endif
 }
@@ -700,6 +762,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && (!strcmp(argv[1], "publish-batch-finished-worker") ||
                       !strcmp(argv[1], "publish-batch-finished-tick"))) {
         return publish_outbox(!strcmp(argv[1], "publish-batch-finished-worker"), true);
+    }
+    if (argc == 2 && (!strcmp(argv[1], "publish-timeout-worker") || !strcmp(argv[1], "publish-timeout-tick"))) {
+        return publish_timeout(!strcmp(argv[1], "publish-timeout-worker"));
     }
     if (argc == 2 && (!strcmp(argv[1], "youtube-home-worker") || !strcmp(argv[1], "scan-youtube-home-due"))) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
