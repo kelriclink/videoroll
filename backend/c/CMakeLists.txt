@@ -315,6 +315,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/worker_policy.c
         src/services/worker_output_upload.c
         src/services/youtube_meta.c
+        src/app/youtube_home_worker.c
         src/services/youtube_home_feed.c
         src/services/youtube_home_scan.c
         src/services/youtube_sources.c
@@ -1824,6 +1825,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
             -Wl,--wrap=vr_subtitle_diagnostic_asr_post -Wl,--wrap=vr_subtitle_diagnostic_https_post)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(youtube-home-offline EXCLUDE_FROM_ALL src/main.c tests/youtube_home_mock_feed.c)
+        target_compile_definitions(youtube-home-offline PRIVATE VR_HAVE_BACKEND_LIBRARIES)
+        target_link_libraries(youtube-home-offline PRIVATE vr_http)
+        target_link_options(youtube-home-offline PRIVATE -Wl,--wrap=vr_youtube_home_feed_fetch)
         add_executable(workdir-cleanup-offline EXCLUDE_FROM_ALL src/main.c tests/workdir_cleanup_mock_unlink.c)
         target_compile_definitions(workdir-cleanup-offline PRIVATE VR_HAVE_BACKEND_LIBRARIES)
         target_link_libraries(workdir-cleanup-offline PRIVATE vr_http)

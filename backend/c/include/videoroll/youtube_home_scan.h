@@ -12,6 +12,11 @@ bool vr_youtube_home_scan_run_json(vr_db_pool *database, const vr_config *config
                                    char **json, size_t *json_length,
                                    vr_error *error);
 
+/* Runs once only when the product setting, schedule and shared lease allow.
+ * A successful no-op sets *ran=false. A running scan owns its heartbeat. */
+bool vr_youtube_home_scan_run_due(vr_db_pool *database, const vr_config *config,
+                                  bool *ran, vr_error *error);
+
 /* Dormant scheduled tick continuation. No actual feed, credential access,
  * remote request, worker or timer registration. Sole owner of handle and DB
  * pool outlives it. Hard-off normal compilation. Synthetic owned DB only. */

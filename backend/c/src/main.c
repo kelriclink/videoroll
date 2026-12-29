@@ -12,6 +12,7 @@
 #include "videoroll/historical_p2_render.h"
 #include "videoroll/render_recovery.h"
 #include "videoroll/youtube_sources.h"
+#include "app/youtube_home_worker.h"
 #endif
 
 #include <stdio.h>
@@ -47,6 +48,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s worker-maintenance-tick\n", program);
     (void)printf("  %s auth-login-limit-gc\n", program);
     (void)printf("  %s auth-login-limit-gc-tick\n", program);
+    (void)printf("  %s youtube-home-worker\n", program);
+    (void)printf("  %s scan-youtube-home-due\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
     (void)printf("  %s recover-failed-dubbing JOB_ID\n", program);
@@ -575,6 +578,14 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "auth-login-limit-gc") == 0 && argc == 2) {
         return worker_maintenance(true, true);
+    }
+    if (argc == 2 && (!strcmp(argv[1], "youtube-home-worker") || !strcmp(argv[1], "scan-youtube-home-due"))) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_youtube_home_worker_main(!strcmp(argv[1], "scan-youtube-home-due"));
+#else
+        (void)fprintf(stderr, "%s requires a build with backend libraries\n", argv[1]);
+        return 2;
+#endif
     }
     if (strcmp(argv[1], "download-ordinary-tick") == 0 && argc == 2) {
         return download_ordinary_tick();

@@ -677,7 +677,7 @@ static bool strict_home_lease(vr_db_transaction *tx,const char *owner,bool *lost
     }
     return true;
 }
-/* The strict synthetic continuation only reports a successful new workflow
+/* The owner-fenced path only reports a successful new workflow
  * after every required insert/update proves exactly one affected row.
  * A suppressed trigger or operation_key conflict rolls the item back;
  * historical manual savepoint/receipt behavior remains unchanged. */
@@ -1032,9 +1032,12 @@ done:
     return succeeded;
 }
 
-bool vr_youtube_home_scan_run_json(vr_db_pool *database, const vr_config *config,
-                                   char **json, size_t *json_length,
-                                   vr_error *error) {
+static bool acquire_due_scan_lease(vr_db_pool *, const char *, int64_t,
+                                   char **, vr_error *);
+
+static bool home_scan_run(vr_db_pool *database, const vr_config *config,
+                          bool force, bool *ran, char **json, size_t *json_length,
+                          vr_error *error) {
     vr_youtube_home_feed feed;
     vr_home_ingest_result ingested;
     vr_home_lease lease;
@@ -1057,6 +1060,7 @@ bool vr_youtube_home_scan_run_json(vr_db_pool *database, const vr_config *config
     const char *finish_error = NULL;
     *json = NULL;
     *json_length = 0U;
+    *ran = false;
     memset(&feed, 0, sizeof(feed));
     memset(&ingested, 0, sizeof(ingested));
     memset(&lease, 0, sizeof(lease));
@@ -1064,12 +1068,23 @@ bool vr_youtube_home_scan_run_json(vr_db_pool *database, const vr_config *config
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube Home scan requires database configuration");
         return false;
     }
+    if (!force) {
+        bool paused = false;
+        if (!vr_download_queue_paused(database, &paused, error)) goto done;
+        if (paused) return true;
+    }
     if (!random_uuid(owner_uuid, owner_compact, error)) goto done;
     (void)snprintf(owner, sizeof(owner), "youtube-router:c:%ld:%s",
                    (long)getpid(), owner_compact);
-    if (!acquire_scan_lease(database, owner, lock_ttl(), &snapshot, error)) goto done;
+    const int64_t ttl = lock_ttl();
+    if (!(force ? acquire_scan_lease(database, owner, ttl, &snapshot, error) :
+                  acquire_due_scan_lease(database, owner, ttl, &snapshot, error))) goto done;
+    if (snapshot == NULL) {
+        succeeded = true;
+        goto done;
+    }
     acquired = true;
-    if (!start_heartbeat(&lease, database, owner, lock_ttl(), error)) goto execute_done;
+    if (!start_heartbeat(&lease, database, owner, ttl, error)) goto execute_done;
     lease_started = true;
     if (!vr_settings_youtube_scan_input_json(config, snapshot, strlen(snapshot),
                                              &cookies, &cookies_length,
@@ -1108,8 +1123,14 @@ bool vr_youtube_home_scan_run_json(vr_db_pool *database, const vr_config *config
                          "YouTube home scan lease lost; refusing new workflows");
             goto execute_done;
         }
+        bool lost = false;
         if (!create_home_task(database, feed.videos[index].id, &duplicate,
-                              task_id, workflow_id, &workflow_started, NULL, NULL, &item_error)) {
+                              task_id, workflow_id, &workflow_started,
+                              force ? NULL : owner, &lost, &item_error)) {
+            if (lost) {
+                if (error) *error = item_error;
+                goto execute_done;
+            }
             ++ingested.failed_count;
             continue;
         }
@@ -1146,8 +1167,12 @@ execute_done:
             finish_error = "YouTube Home scan lost exclusive lease";
         else if (!succeeded)
             finish_error = "YouTube Home scan failed";
-        if (!finish_scan(database, owner, feed_loaded ? &feed : NULL,
-                         &ingested, finish_error, false, error)) {
+        vr_home_ingest_result empty = {0};
+        bool keep_history = force || succeeded;
+        vr_error finish_result = {0};
+        if (!finish_scan(database, owner, feed_loaded && keep_history ? &feed : NULL,
+                          keep_history ? &ingested : &empty, finish_error, !force, &finish_result)) {
+            if (error) *error = finish_result;
             free(*json);
             *json = NULL;
             *json_length = 0U;
@@ -1168,7 +1193,30 @@ done:
         *json = NULL;
         *json_length = 0U;
     }
+    *ran = succeeded && acquired;
     return succeeded;
+}
+
+bool vr_youtube_home_scan_run_json(vr_db_pool *database, const vr_config *config,
+                                   char **json, size_t *json_length, vr_error *error) {
+    bool ran;
+    return home_scan_run(database, config, true, &ran, json, json_length, error);
+}
+
+bool vr_youtube_home_scan_run_due(vr_db_pool *database, const vr_config *config,
+                                  bool *ran, vr_error *error) {
+    vr_error local_error;
+    if (error == NULL) error = &local_error;
+    if (ran == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube Home tick requires an output");
+        return false;
+    }
+    vr_error_clear(error);
+    char *json = NULL;
+    size_t length = 0U;
+    bool ok = home_scan_run(database, config, false, ran, &json, &length, error);
+    free(json);
+    return ok;
 }
 
 /* B123 isolated due continuation. No cookies, proxy, raw settings, feed
@@ -1261,6 +1309,73 @@ static uint64_t due_u64(const char *s,uint64_t fallback){
 #define DUE_NUMBER(key) "CASE WHEN jsonb_typeof(value_json->'" key "')='number' AND octet_length(value_json->>'" key "')<=20 THEN value_json->>'" key "' END"
 #define DUE_TIMESTAMP(key) "CASE WHEN jsonb_typeof(value_json->'" key "')='string' AND octet_length(value_json->>'" key "')<=64 THEN value_json->>'" key "' END"
 #define DUE_LONG(key) "COALESCE(jsonb_typeof(value_json->'" key "')='string' AND octet_length(value_json->>'" key "')>64,false)"
+
+/* Claim only when due, under the same row lock as the manual and Rust paths.
+ * A skip never creates the settings row, changes its version, or reads
+ * credentials. Return an owned settings snapshot only for a successful claim. */
+static bool acquire_due_scan_lease(vr_db_pool *database, const char *owner,
+                                   int64_t ttl, char **snapshot, vr_error *error) {
+    const char *params[] = {VR_YOUTUBE_HOME_SETTINGS_KEY, owner, NULL, NULL};
+    vr_db_transaction *tx = NULL;
+    vr_db_result *row = NULL;
+    char *settings = NULL;
+    char started[40], expires[40];
+    bool ok = false, enabled = false, has_owner = false;
+    due_time now, timestamp;
+    *snapshot = NULL;
+    if (!vr_db_transaction_begin(database, &tx, error) || !due_timeout(tx, error) ||
+        !tx_query(tx, "SELECT COALESCE(value_json->'home_scan_enabled'='true'::jsonb,false),"
+            "COALESCE(jsonb_typeof(value_json->'home_scan_lock_owner')='string' AND"
+            " value_json->>'home_scan_lock_owner'<>'',false),"
+            DUE_TIMESTAMP("home_scan_lock_until") "," DUE_NUMBER("home_scan_interval_minutes") ","
+            DUE_TIMESTAMP("home_scan_last_finished_at") "," DUE_TIMESTAMP("home_scan_last_started_at")
+            " FROM app_settings WHERE key=$1 FOR UPDATE", 1, params, &row, error)) goto done;
+    if (vr_db_result_rows(row) == 0U) goto skip;
+    if (!due_bool(row, 0U, &enabled) || !due_bool(row, 1U, &has_owner)) goto done;
+    if (!enabled) goto skip;
+    if (!due_clock(&now)) goto done;
+    if (has_owner && due_parse(vr_db_result_value(row, 0U, 2U, NULL), &timestamp) &&
+        due_cmp(now, timestamp) < 0) goto skip;
+    /* Match Rust: prefer a valid finish over a valid start; ignore invalid history. */
+    if (due_parse(vr_db_result_value(row, 0U, 4U, NULL), &timestamp) ||
+        due_parse(vr_db_result_value(row, 0U, 5U, NULL), &timestamp)) {
+        int64_t minutes = due_i64(vr_db_result_value(row, 0U, 3U, NULL), 60);
+        minutes = minutes < 1 ? 1 : minutes > 1440 ? 1440 : minutes;
+        timestamp.sec += minutes * 60;
+        if (due_cmp(now, timestamp) < 0) goto skip;
+    }
+    if (now.sec > INT64_MAX - ttl || !due_text(now, started) ||
+        !due_text((due_time){now.sec + ttl, now.nano}, expires)) goto done;
+    vr_db_result_free(row);
+    row = NULL;
+    params[2] = started;
+    params[3] = expires;
+    if (!tx_query(tx, "UPDATE app_settings SET value_json=value_json||jsonb_build_object("
+            "'home_scan_lock_owner',$2::text,'home_scan_last_started_at',$3::text,"
+            "'home_scan_lock_until',$4::text),version=version+1,updated_at=now() WHERE key=$1 "
+            "RETURNING value_json::text", 4, params, &row, error) ||
+        vr_db_result_rows(row) != 1U ||
+        !copy_column(row, 0U, 0U, &settings, error) || !settings) goto done;
+    vr_db_result_free(row);
+    row = NULL;
+    ok = vr_db_transaction_commit(tx, error);
+    tx = NULL;
+    if (ok) {
+        *snapshot = settings;
+        settings = NULL;
+    }
+    goto done;
+skip:
+    ok = true;
+done:
+    vr_db_result_free(row);
+    if (tx) vr_db_transaction_rollback(tx);
+    free(settings);
+    if (!ok && (!error || error->code == VR_ERROR_NONE))
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to claim scheduled YouTube Home scan");
+    return ok;
+}
+
 static bool due_owned_tx(vr_db_transaction *tx,const char *owner,bool *held,vr_error *e){
     *held=false;vr_db_result *r=NULL;
     bool ok=tx_query(tx,"SELECT COALESCE(value_json->'home_scan_lock_owner'=to_jsonb($2::text),false),"
