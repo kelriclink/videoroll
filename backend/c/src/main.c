@@ -53,6 +53,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s scan-youtube-home-due\n", program);
     (void)printf("  %s publish-cleanup-worker\n", program);
     (void)printf("  %s publish-cleanup-tick\n", program);
+    (void)printf("  %s publish-batch-finished-worker\n", program);
+    (void)printf("  %s publish-batch-finished-tick\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
     (void)printf("  %s recover-failed-dubbing JOB_ID\n", program);
@@ -375,6 +377,20 @@ static int run_publish_cleanup(vr_db_pool *database, bool resident) {
     return okay ? 0 : 1;
 }
 
+static int run_publish_batch_finished(vr_db_pool *database, bool resident) {
+    static vr_publish_outbox_cursor cursor;
+    vr_error error = {0};
+    size_t acknowledged = 0U;
+    bool okay = vr_outbox_batch_finished_tick(database, &cursor,
+        resident ? &maintenance_stopping : NULL, &acknowledged, &error);
+    if (!resident || acknowledged) {
+        (void)printf("publish batch finished events acknowledged: %zu\n", acknowledged);
+        if (resident) (void)fflush(stdout);
+    }
+    if (!okay) (void)fprintf(stderr, "publish batch finished incomplete: %s\n", error.message);
+    return okay ? 0 : 1;
+}
+
 /* Block stop signals across the flag check; pselect unblocks them while
  * waiting, so a signal just before the wait cannot be lost. */
 static bool wait_maintenance(struct timespec deadline, const sigset_t *stop_signals) {
@@ -480,10 +496,11 @@ static int worker_maintenance(bool resident, bool login_gc) {
 #endif
 }
 
-static int publish_cleanup(bool resident) {
+static int publish_outbox(bool resident, bool batch) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
-    const char *label = "publish cleanup";
-    if (!vr_outbox_publish_cleanup_enabled()) {
+    const char *label = batch ? "publish batch finished" : "publish cleanup";
+    int (*run_tick)(vr_db_pool *, bool) = batch ? run_publish_batch_finished : run_publish_cleanup;
+    if (!vr_outbox_publish_native_only()) {
         (void)fprintf(stderr, "%s requires native-only outbox mode\n", label);
         return 2;
     }
@@ -494,17 +511,18 @@ static int publish_cleanup(bool resident) {
         (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
         return 2;
     }
-    if (resident) return run_maintenance_worker(&config, label, 5, run_publish_cleanup);
+    if (resident) return run_maintenance_worker(&config, label, 5, run_tick);
     if (!vr_db_pool_open(config.database_url, 1U, 10U, &database, &error)) {
         (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
         return 1;
     }
-    int status = run_publish_cleanup(database, false);
+    int status = run_tick(database, false);
     vr_db_pool_close(database);
     return status;
 #else
     (void)fprintf(stderr, "%s requires a build with backend libraries\n",
-                  resident ? "publish-cleanup-worker" : "publish-cleanup-tick");
+                  batch ? (resident ? "publish-batch-finished-worker" : "publish-batch-finished-tick")
+                        : (resident ? "publish-cleanup-worker" : "publish-cleanup-tick"));
     return 2;
 #endif
 }
@@ -626,7 +644,11 @@ int main(int argc, char **argv) {
         return worker_maintenance(true, true);
     }
     if (argc == 2 && (!strcmp(argv[1], "publish-cleanup-worker") || !strcmp(argv[1], "publish-cleanup-tick"))) {
-        return publish_cleanup(!strcmp(argv[1], "publish-cleanup-worker"));
+        return publish_outbox(!strcmp(argv[1], "publish-cleanup-worker"), false);
+    }
+    if (argc == 2 && (!strcmp(argv[1], "publish-batch-finished-worker") ||
+                      !strcmp(argv[1], "publish-batch-finished-tick"))) {
+        return publish_outbox(!strcmp(argv[1], "publish-batch-finished-worker"), true);
     }
     if (argc == 2 && (!strcmp(argv[1], "youtube-home-worker") || !strcmp(argv[1], "scan-youtube-home-due"))) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES

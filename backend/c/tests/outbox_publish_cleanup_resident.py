@@ -100,19 +100,19 @@ def exercise(f, binary, env):
                 process.wait(timeout=5)
 
 
-def main():
+def main(run=exercise, prefix="vr-cleanup-worker-"):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--parent-netns", required=True)
     parser.add_argument("--c", type=Path, required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="vr-cleanup-worker-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp") as tmp:
         root = Path(tmp)
         env = {"PATH": PATH, "HOME": tmp, "LC_ALL": "C", "TMPDIR": tmp}
         namespace_check(env, args.parent_netns)
         fixture = Fixture(root, env)
         try:
             fixture.init()
-            exercise(fixture, args.c.resolve(strict=True), env)
+            run(fixture, args.c.resolve(strict=True), env)
         finally:
             fixture.close()
 
