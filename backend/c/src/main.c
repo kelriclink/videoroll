@@ -52,6 +52,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-tick\n", program);
     (void)printf("  %s worker-maintenance\n", program);
+    (void)printf("  %s worker-maintenance-with-reboot-recovery\n", program);
     (void)printf("  %s worker-maintenance-tick\n", program);
     (void)printf("  %s auth-login-limit-gc\n", program);
     (void)printf("  %s auth-login-limit-gc-tick\n", program);
@@ -426,10 +427,22 @@ static bool wait_maintenance(struct timespec deadline, const sigset_t *stop_sign
     return sigprocmask(SIG_SETMASK, &previous, NULL) == 0 && okay;
 }
 
+static int run_reboot_recovery(vr_db_pool *database) {
+    vr_error error = {0};
+    unsigned long changed = 0UL;
+    if (!vr_worker_recover_after_reboot(database, &changed, &error)) {
+        (void)fprintf(stderr, "previous-boot recovery: %s\n", error.message);
+        return 1;
+    }
+    (void)printf("previous-boot recovery: %lu\n", changed);
+    (void)fflush(stdout);
+    return 0;
+}
+
 static int run_resident_worker(const vr_config *config, const char *label, time_t period,
                                size_t connections, int (*maintenance_tick)(vr_db_pool *, bool),
                                void (*resident_tick)(vr_db_pool *, const vr_config *, void *),
-                               void *context) {
+                               void *context, int (*run_startup)(vr_db_pool *)) {
     enum { CONNECT_RETRY_SECONDS = 5 };
     struct sigaction stop = {.sa_handler = stop_maintenance};
     sigset_t stop_signals;
@@ -462,6 +475,11 @@ static int run_resident_worker(const vr_config *config, const char *label, time_
          * but does not refill them. Do not replay an attempted write here. */
         bool connected = vr_db_pool_open(config->database_url, connections, 10U, &database, &error);
         if (connected) {
+            if (run_startup && !maintenance_stopping) {
+                /* First usable connection only; report failure without replay. */
+                (void)run_startup(database);
+                run_startup = NULL;
+            }
             if (!maintenance_stopping) {
                 if (resident_tick != NULL) resident_tick(database, config, context);
                 else (void)maintenance_tick(database, true);
@@ -494,7 +512,7 @@ static int run_resident_worker(const vr_config *config, const char *label, time_
 
 static int run_maintenance_worker(const vr_config *config, const char *label, time_t period,
                                   int (*run_tick)(vr_db_pool *, bool)) {
-    return run_resident_worker(config, label, period, 1U, run_tick, NULL, NULL);
+    return run_resident_worker(config, label, period, 1U, run_tick, NULL, NULL, NULL);
 }
 
 static void run_historical_p2_resident_tick(vr_db_pool *database, const vr_config *config,
@@ -521,14 +539,14 @@ static int historical_p2_worker(void) {
         return 2;
     }
     return run_resident_worker(&config, "historical P2 worker", 10, 2U, NULL,
-                               run_historical_p2_resident_tick, NULL);
+                               run_historical_p2_resident_tick, NULL, NULL);
 #else
     (void)fprintf(stderr, "historical-p2-worker requires a build with backend libraries\n");
     return 2;
 #endif
 }
 
-static int worker_maintenance(bool resident, bool login_gc) {
+static int worker_maintenance(bool resident, bool login_gc, bool reboot_recovery) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     const char *label = login_gc ? "authentication bucket maintenance" : "worker maintenance";
     int (*run_tick)(vr_db_pool *, bool) = login_gc ? run_login_limit_gc : run_maintenance_stages;
@@ -539,7 +557,19 @@ static int worker_maintenance(bool resident, bool login_gc) {
         (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
         return resident ? 2 : 1;
     }
-    if (resident) return run_maintenance_worker(&config, label, login_gc ? 300 : 60, run_tick);
+    if (resident) {
+        int (*run_startup)(vr_db_pool *) = NULL;
+        if (reboot_recovery) {
+            if (vr_worker_reboot_topology_local(config.remote_renderer_enabled, config.worker_gateway)) {
+                run_startup = run_reboot_recovery;
+            } else {
+                (void)printf("previous-boot recovery skipped: remote worker topology\n");
+                (void)fflush(stdout);
+            }
+        }
+        return run_resident_worker(&config, label, login_gc ? 300 : 60, 1U,
+                                   run_tick, NULL, NULL, run_startup);
+    }
     if (!vr_db_pool_open(config.database_url, 1U, 10U, &database, &error)) {
         (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
         return 1;
@@ -549,8 +579,9 @@ static int worker_maintenance(bool resident, bool login_gc) {
     return status;
 #else
     (void)fprintf(stderr, "%s requires a build with backend libraries\n",
-                  login_gc ? (resident ? "auth-login-limit-gc" : "auth-login-limit-gc-tick")
-                           : (resident ? "worker-maintenance" : "worker-maintenance-tick"));
+                  reboot_recovery ? "worker-maintenance-with-reboot-recovery"
+                  : login_gc ? (resident ? "auth-login-limit-gc" : "auth-login-limit-gc-tick")
+                             : (resident ? "worker-maintenance" : "worker-maintenance-tick"));
     return 2;
 #endif
 }
@@ -627,7 +658,7 @@ static int publish_timeout(bool resident) {
     }
     publish_timeout_state state = {.hours = vr_publish_timeout_hours()};
     if (resident) return run_resident_worker(&config, "publish timeout", 60, 1U, NULL,
-                                             run_publish_timeout_resident_tick, &state);
+                                             run_publish_timeout_resident_tick, &state, NULL);
     if (!vr_db_pool_open(config.database_url, 1U, 10U, &pool, &error)) {
         (void)fprintf(stderr, "publish timeout setup: %s\n", error.message);
         return 1;
@@ -642,14 +673,12 @@ static int publish_timeout(bool resident) {
 #endif
 }
 
-/* Separate explicit startup-recovery operation: never insert into periodic
- * maintenance, never run against a gateway/remote-render topology. */
+/* Explicit one-shot command, independent of the resident role lifecycle. */
 static int worker_reboot_recovery_tick(void) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     vr_config config;
     vr_error error;
     vr_db_pool *database=NULL;
-    unsigned long changed=0UL;
     if (!vr_config_load(&config,&error)) {
         (void)fprintf(stderr,"worker previous-boot recovery setup: %s\n",error.message);
         return 1;
@@ -662,14 +691,9 @@ static int worker_reboot_recovery_tick(void) {
         (void)fprintf(stderr,"worker previous-boot recovery setup: %s\n",error.message);
         return 1;
     }
-    bool okay=vr_worker_recover_after_reboot(database,&changed,&error);
+    int status=run_reboot_recovery(database);
     vr_db_pool_close(database);
-    if (!okay) {
-        (void)fprintf(stderr,"previous-boot recovery: %s\n",error.message);
-        return 1;
-    }
-    (void)printf("previous-boot recovery: %lu\n",changed);
-    return 0;
+    return status;
 #else
     (void)fprintf(stderr,"worker-reboot-recovery-tick requires a build with backend libraries\n");
     return 2;
@@ -807,16 +831,21 @@ int main(int argc, char **argv) {
         return worker_reboot_recovery_tick();
     }
     if (strcmp(argv[1], "worker-maintenance-tick") == 0 && argc == 2) {
-        return worker_maintenance(false, false);
+        return worker_maintenance(false, false, false);
     }
     if (strcmp(argv[1], "worker-maintenance") == 0 && argc == 2) {
-        return worker_maintenance(true, false);
+        return worker_maintenance(true, false, false);
+    }
+    if (strcmp(argv[1], "worker-maintenance-with-reboot-recovery") == 0 && argc == 2) {
+        /* Only a supervisor that has drained and excluded the Rust Worker
+         * and legacy maintenance may select this combined worker role. */
+        return worker_maintenance(true, false, true);
     }
     if (strcmp(argv[1], "auth-login-limit-gc-tick") == 0 && argc == 2) {
-        return worker_maintenance(false, true);
+        return worker_maintenance(false, true, false);
     }
     if (strcmp(argv[1], "auth-login-limit-gc") == 0 && argc == 2) {
-        return worker_maintenance(true, true);
+        return worker_maintenance(true, true, false);
     }
     if (argc == 2 && (!strcmp(argv[1], "publish-cleanup-worker") || !strcmp(argv[1], "publish-cleanup-tick"))) {
         return publish_outbox(!strcmp(argv[1], "publish-cleanup-worker"), false);
