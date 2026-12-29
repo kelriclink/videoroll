@@ -1,0 +1,28 @@
+#ifndef VR_PRIVATE_YOUTUBE_SUBSCRIPTION_RUNTIME_H
+#define VR_PRIVATE_YOUTUBE_SUBSCRIPTION_RUNTIME_H
+
+#include "videoroll/youtube_source_provider_result.h"
+
+/* Internal selected-worker API. The opaque owner borrows the DB pool and the
+ * stop token. The worker serializes calls on each claim; owner, pool and stop
+ * token outlive all claims. Free a claim with vr_youtube_subscription_free.
+ * No route/manual/fixture claim is accepted by these entry points. */
+typedef struct vr_subscription_worker vr_subscription_worker;
+vr_youtube_subscription_result vr_subscription_worker_list(const vr_subscription_worker *,
+    vr_youtube_subscription_ids *,vr_error *);
+vr_youtube_subscription_result vr_subscription_worker_claim(const vr_subscription_worker *,
+    const char *uuid,int64_t ttl,vr_youtube_subscription_due **,vr_error *);
+bool vr_subscription_worker_view(const vr_subscription_worker *,const vr_youtube_subscription_due *,
+    vr_youtube_subscription_intent *);
+bool vr_subscription_worker_renew(const vr_subscription_worker *,vr_youtube_subscription_due *,vr_error *);
+/* Takes decoder results from a separately qualified flat provider, not input
+ * from settings/routes. The RSS phase cannot be driven by this function. */
+bool vr_subscription_worker_flat_attempt(const vr_subscription_worker *,vr_youtube_subscription_due *,
+    vr_youtube_subscription_phase,bool,const vr_youtube_subscription_item *,size_t,vr_error *);
+/* An OK/FAILED result has been applied, even if FAILED is terminal. HELD
+ * never settles an RSS phase; a claim that started RSS cannot try it again. */
+vr_source_provider_outcome vr_subscription_worker_execute_direct_rss(const vr_subscription_worker *,
+    vr_youtube_subscription_due *,vr_error *);
+vr_youtube_subscription_finish_outcome vr_subscription_worker_finish(const vr_subscription_worker *,
+    vr_youtube_subscription_due *,char **,size_t *,vr_error *);
+#endif

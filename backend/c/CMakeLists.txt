@@ -324,6 +324,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/app/youtube_home_worker.c
         src/services/youtube_home_feed.c
         src/services/youtube_home_scan.c
+        src/services/youtube_direct_rss_transport.c
         src/services/youtube_sources.c
         src/services/youtube_browser_bridge.c
         src/services/youtube_source_provider_result.c
@@ -644,11 +645,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_bilibili_type_core_test tests/bilibili_type_core.c)
     target_link_libraries(vr_bilibili_type_core_test PRIVATE vr_services)
     target_compile_options(vr_bilibili_type_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    # Dormant pure egress policy, deliberately linked only to offline test.
-    # Do not attach it to vr_services, vr_http, or any live request path.
+    # Pure policy shared by the dormant egress drafts and private subscription RSS.
     add_library(vr_egress_policy STATIC src/services/egress_policy.c src/services/egress_resolver_stage.c)
     target_include_directories(vr_egress_policy PUBLIC include)
     target_link_libraries(vr_egress_policy PRIVATE vr_yyjson vr_external_deps Threads::Threads m)
+    target_link_libraries(vr_services PRIVATE vr_egress_policy)
     target_compile_options(vr_egress_policy PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_egress_policy_test tests/egress_policy.c)
@@ -1407,6 +1408,17 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_compile_options(vr_h1_browser_read_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     endif()
     if(VR_WITH_EGRESS_FETCH_CONTRACT_TEST)
+        add_executable(vr_youtube_direct_rss_worker_test EXCLUDE_FROM_ALL tests/youtube_direct_rss_worker.c)
+        target_include_directories(vr_youtube_direct_rss_worker_test PRIVATE src/services)
+        target_link_libraries(vr_youtube_direct_rss_worker_test PRIVATE vr_services)
+        target_link_options(vr_youtube_direct_rss_worker_test PRIVATE
+            LINKER:--wrap=vr_catalog_dns_resolve LINKER:--wrap=vr_youtube_direct_rss_transport
+            LINKER:--wrap=vr_source_provider_decode)
+        target_compile_options(vr_youtube_direct_rss_worker_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+        add_executable(vr_youtube_direct_rss_wire_test EXCLUDE_FROM_ALL tests/youtube_direct_rss_wire.c)
+        target_include_directories(vr_youtube_direct_rss_wire_test PRIVATE src/services)
+        target_link_libraries(vr_youtube_direct_rss_wire_test PRIVATE vr_egress_policy vr_external_deps)
+        target_compile_options(vr_youtube_direct_rss_wire_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
         add_executable(vr_egress_fetch_private_h1 EXCLUDE_FROM_ALL
             src/services/egress_fetch_private_h1.c src/services/egress_fetch_validate_only.c
             src/services/egress_fetch_contract.c src/services/egress_policy.c)
