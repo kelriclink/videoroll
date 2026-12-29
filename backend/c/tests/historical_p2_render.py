@@ -3,10 +3,13 @@
 Run only against the disposable videoroll-worker-test PostgreSQL database.
 """
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
+import signal
 import socket
 import subprocess
 import time
@@ -185,6 +188,197 @@ def verify(item, expected):
         ) == "0"
 
 
+def operation(item, field="status||':'||attempt_count"):
+    return sql(f"SELECT {field} FROM operation_inbox WHERE operation_key='rust-historical-p2-render:{item[1]}'")
+
+
+def eventually(condition, timeout=8):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"condition unmet after {timeout} seconds")
+        time.sleep(0.1)
+
+
+def live_process(pid):
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return False
+    return state != "Z"
+
+
+def run_resident_fixture(base, environment, video, audio, srt):
+    def enqueue():
+        item = seed(video, audio, srt)
+        assert call(base, "POST", f"/api/v1/render-management/executions/{item[3]}/requeue",
+                    {"reason": "resident historical P2 fixture"})["historical_recovery_status"] == "pending"
+        return item
+
+    @contextmanager
+    def worker(**overrides):
+        log_path = ROOT / f"p2-worker-{uuid.uuid4().hex}.log"
+        with log_path.open("wb") as log:
+            proc = subprocess.Popen([str(BINARY), "historical-p2-worker"],
+                                    env={**environment, **overrides}, stdout=log, stderr=log,
+                                    start_new_session=True)
+        try:
+            yield proc, log_path
+        except Exception:
+            print(log_path.read_text(errors="replace"), flush=True)
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=9)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+    def stop(proc, sig=signal.SIGTERM, timeout=9):
+        proc.send_signal(sig)
+        assert proc.wait(timeout=timeout) == 0
+
+    def pause(value):
+        sql(f"UPDATE app_settings SET value_json=jsonb_build_object('paused',{value}) "
+            "WHERE key='workflow.global_pause'")
+
+    def wrapper(marker, script):
+        path = ROOT / f"{marker.name}.sh"
+        path.write_text("#!/bin/sh\nset -eu\n" + "\n".join(script) + "\n")
+        path.chmod(0o700)
+        return str(path)
+
+    first = enqueue()
+    for denied in ({"VIDEOROLL_V2_NATIVE_OUTBOX_ONLY": "1"},
+                   {"VIDEOROLL_V2_RENDER_MANAGEMENT_NATIVE": "false"},
+                   {"VIDEOROLL_V2_ALLOW_V1_RENDER_CONTROL": "1"}, {}):
+        pause("false" if denied else "true")
+        with worker(**denied) as (proc, _):
+            time.sleep(0.8)
+            assert operation(first) == "pending:0" and proc.poll() is None
+            stop(proc, signal.SIGINT, timeout=3)
+    pause("false")
+
+    with worker(VIDEOROLL_V2_RENDER_MANAGEMENT_NATIVE="1") as (proc, _):
+        start = time.monotonic()
+        eventually(lambda: operation(first) == "completed:1", timeout=6)
+        second = enqueue()
+        eventually(lambda: operation(second) == "completed:1", timeout=14)
+        assert 8 < time.monotonic() - start < 16
+        stop(proc, timeout=3)
+    verify(first, "completed")
+    verify(second, "completed")
+
+    # Stop after entering the claim transaction but before its lock is granted.
+    held = enqueue()
+    holder_id = "p2-fixture-lock-" + uuid.uuid4().hex
+    with subprocess.Popen(DOCKER + ["env", f"PGAPPNAME={holder_id}", "psql", "-U", "postgres",
+                                    "-Atqc", "SELECT pg_advisory_lock(hashtext('videoroll:v2:job-claim')); "
+                                    "SELECT pg_sleep(60)"], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as holder:
+        holder_where = f"application_name={literal(holder_id)}"
+        try:
+            eventually(lambda: sql(f"SELECT wait_event FROM pg_stat_activity WHERE {holder_where}") == "PgSleep")
+            with worker() as (proc, _):
+                eventually(lambda: sql("SELECT count(*) FROM pg_stat_activity "
+                                       "WHERE application_name='videoroll-c-backend' "
+                                       "AND wait_event_type='Lock' AND wait_event='advisory' "
+                                       "AND query LIKE 'SELECT pg_advisory_xact_lock%'") != "0", timeout=2)
+                stop(proc, timeout=5)
+            assert operation(held) == "pending:0"
+        finally:
+            sql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE {holder_where}")
+            holder.wait(timeout=5)
+    with worker() as (proc, _):
+        eventually(lambda: operation(held) == "completed:1")
+        stop(proc, timeout=3)
+
+    # Use an already-running encoder invocation for the heartbeat and drain.
+    marker, release = (ROOT / f"encode-{name}-{uuid.uuid4().hex}" for name in ("ready", "release"))
+    delayed = wrapper(marker, [f"touch {shlex.quote(str(marker))}",
+                      f"while [ ! -e {shlex.quote(str(release))} ]; do sleep 0.1; done",
+                      'exec ffmpeg "$@"'])
+    draining = enqueue()
+    with worker(VIDEOROLL_V2_FFMPEG=delayed) as (proc, _):
+        eventually(marker.exists)
+        queued = enqueue()
+        task, render, dubbing, _ = draining
+        heartbeat_sql = f"""SELECT concat_ws('|', i.heartbeat_at, i.lease_until,
+            r.heartbeat_at, r.lease_until, d.heartbeat_at, d.lease_until)
+            FROM operation_inbox i, render_jobs r, dubbing_jobs d
+            WHERE i.operation_key='rust-historical-p2-render:{render}'
+              AND r.id='{render}' AND d.id='{dubbing}'"""
+        before = sql(heartbeat_sql).split("|")
+        assert len(before) == 6 and all(before), before
+        eventually(lambda: all(b > a for a, b in zip(before, sql(heartbeat_sql).split("|"), strict=True)),
+                   timeout=37)
+        proc.terminate()
+        release.touch()
+        assert proc.wait(timeout=8) == 0
+        assert operation(queued) == "pending:0"
+    assert operation(draining) == "completed:1"
+    verify(draining, "completed")
+
+    # Block media directly, and include a descendant that must stop too.
+    for binary_var in ("VIDEOROLL_V2_FFMPEG", "VIDEOROLL_V2_FFPROBE"):
+        marker = ROOT / f"{binary_var}-{uuid.uuid4().hex}.pids"
+        hanging = wrapper(marker, ['trap "" TERM INT', "sleep 120 &",
+                          f'printf "%s %s\\n" "$$" "$!" > {shlex.quote(str(marker))}', "wait"])
+        item = queued
+        with worker(**{binary_var: hanging}) as (proc, _):
+            eventually(lambda: marker.exists() and len(marker.read_text().split()) == 2)
+            pids = [int(pid) for pid in marker.read_text().split()]
+            assert all(live_process(pid) for pid in pids)
+            assert operation(item) == "running:1"
+            stop(proc)
+            eventually(lambda: not any(live_process(pid) for pid in pids), timeout=3)
+        assert operation(item) == "running:1"
+        assert operation(item, "(last_error IS NULL)::text") == "true"
+        assert not list((ROOT / f"v2/dubbing/{item[0]}").glob("historical-*.mp4"))
+        assert sql(f"SELECT count(*) FROM assets WHERE task_id='{item[0]}' AND kind='video_dubbed'") == "0"
+        queued = enqueue()
+        with worker() as (proc, _):
+            time.sleep(0.8)
+            assert operation(item) == "running:1" and operation(queued) == "pending:0"
+            stop(proc, timeout=3)
+        sql(f"UPDATE operation_inbox SET lease_until=now()-interval '1 sec' "
+            f"WHERE operation_key='rust-historical-p2-render:{item[1]}'")
+        with worker() as (proc, _):
+            eventually(lambda: operation(item) == "failed:1")
+            assert operation(item, "last_error") == "historical P2 worker lease expired"
+            assert operation(queued) == "pending:0"
+            stop(proc, timeout=3)
+        verify(item, "failed")
+    with worker() as (proc, _):
+        eventually(lambda: operation(queued) == "completed:1")
+        stop(proc, timeout=3)
+    # Fault-inject at PostgreSQL COMMIT after the output rename. A commit
+    # error must not crash, settle a failure, delete the final or re-encode.
+    uncertain = enqueue()
+    task = uncertain[0]
+    sql(f"""CREATE FUNCTION p2_fixture_reject_commit() RETURNS trigger LANGUAGE plpgsql AS $fixture$
+        BEGIN RAISE EXCEPTION 'synthetic historical P2 commit rejection'; END; $fixture$;
+        CREATE CONSTRAINT TRIGGER p2_fixture_reject_commit AFTER INSERT ON assets
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+        WHEN (NEW.task_id='{task}' AND NEW.kind='video_dubbed')
+        EXECUTE FUNCTION p2_fixture_reject_commit();""")
+    try:
+        with worker() as (proc, log_path):
+            eventually(lambda: "unable to commit PostgreSQL transaction" in log_path.read_text())
+            assert proc.poll() is None
+            assert operation(uncertain) == "running:1"
+            assert operation(uncertain, "(last_error IS NULL)::text") == "true"
+            out = list((ROOT / f"v2/dubbing/{task}").glob("historical-*.mp4"))
+            assert len(out) == 1 and not out[0].name.endswith(".partial.mp4") and out[0].stat().st_size > 0
+            assert sql(f"SELECT count(*) FROM assets WHERE task_id='{task}' AND kind='video_dubbed'") == "0"
+            stop(proc, timeout=3)
+    finally:
+        sql("DROP TRIGGER p2_fixture_reject_commit ON assets; DROP FUNCTION p2_fixture_reject_commit()")
+    print("historical P2 resident gates, cadence, renewal, signal drain, expiry and commit failure PASS", flush=True)
+
+
 def main():
     video_path = ROOT / "p2-source-fixture.mp4"
     audio_path = ROOT / "p2-audio-fixture.m4a"
@@ -283,6 +477,8 @@ def main():
             f"WHERE operation_key='rust-historical-p2-render:{bad[1]}' AND last_error IS NOT NULL"
         ) == "1"
         print("historical P2 C admission, FFmpeg settlement and corrupt-evidence failure PASS", flush=True)
+        if os.environ.get("VIDEOROLL_C_TEST_RESIDENT") == "1":
+            run_resident_fixture(base, environment, video, audio, srt)
     except Exception:
         print(api_log_path.read_text(errors="replace"), flush=True)
         raise

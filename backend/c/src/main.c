@@ -40,6 +40,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s api\n", program);
     (void)printf("  %s render-tick\n", program);
     (void)printf("  %s historical-p2-tick\n", program);
+    (void)printf("  %s historical-p2-worker\n", program);
     (void)printf("  %s download-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-manual-enqueued-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-reuse TASK_ID WORKFLOW_ID\n", program);
@@ -417,8 +418,9 @@ static bool wait_maintenance(struct timespec deadline, const sigset_t *stop_sign
     return sigprocmask(SIG_SETMASK, &previous, NULL) == 0 && okay;
 }
 
-static int run_maintenance_worker(const vr_config *config, const char *label, time_t period,
-                                  int (*run_tick)(vr_db_pool *, bool)) {
+static int run_resident_worker(const vr_config *config, const char *label, time_t period,
+                               size_t connections, int (*maintenance_tick)(vr_db_pool *, bool),
+                               void (*resident_tick)(vr_db_pool *, const vr_config *)) {
     enum { CONNECT_RETRY_SECONDS = 5 };
     struct sigaction stop = {.sa_handler = stop_maintenance};
     sigset_t stop_signals;
@@ -435,13 +437,26 @@ static int run_maintenance_worker(const vr_config *config, const char *label, ti
         return 1;
     }
     while (!maintenance_stopping) {
+        /* Tokio Skip allows one overdue tick, then resumes aligned slots. */
+        if (resident_tick != NULL) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                perror("worker clock");
+                return 1;
+            }
+            time_t elapsed = now.tv_sec - next.tv_sec - (now.tv_nsec < next.tv_nsec ? 1 : 0);
+            next.tv_sec += (elapsed / period + 1) * period;
+        }
         vr_error error = {0};
         vr_db_pool *database = NULL;
-        /* A single short-lived connection: the pool discards failed sockets
+        /* A fresh pool each tick: the pool discards failed sockets
          * but does not refill them. Do not replay an attempted write here. */
-        bool connected = vr_db_pool_open(config->database_url, 1U, 10U, &database, &error);
+        bool connected = vr_db_pool_open(config->database_url, connections, 10U, &database, &error);
         if (connected) {
-            (void)run_tick(database, true);
+            if (!maintenance_stopping) {
+                if (resident_tick != NULL) resident_tick(database, config);
+                else (void)maintenance_tick(database, true);
+            }
             vr_db_pool_close(database);
         } else if (!maintenance_stopping) {
             (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
@@ -452,11 +467,11 @@ static int run_maintenance_worker(const vr_config *config, const char *label, ti
             perror("worker maintenance clock");
             return 1;
         }
-        if (connected) {
+        if (connected && resident_tick == NULL) {
             /* Skip missed slots rather than running a backlog of ticks. */
             time_t elapsed = now.tv_sec - next.tv_sec - (now.tv_nsec < next.tv_nsec ? 1 : 0);
             next.tv_sec += (elapsed / period + 1) * period;
-        } else {
+        } else if (!connected && resident_tick == NULL) {
             next = now;
             next.tv_sec += CONNECT_RETRY_SECONDS;
         }
@@ -467,7 +482,40 @@ static int run_maintenance_worker(const vr_config *config, const char *label, ti
     }
     return 0;
 }
+
+static int run_maintenance_worker(const vr_config *config, const char *label, time_t period,
+                                  int (*run_tick)(vr_db_pool *, bool)) {
+    return run_resident_worker(config, label, period, 1U, run_tick, NULL);
+}
+
+static void run_historical_p2_resident_tick(vr_db_pool *database, const vr_config *config) {
+    vr_error error = {0};
+    bool processed = false;
+    if (!vr_historical_p2_render_tick_resident(database, config->storage_root,
+            config->ffmpeg_binary, config->ffprobe_binary, &maintenance_stopping, &processed, &error)) {
+        (void)fprintf(stderr, "historical P2 worker tick: %s\n", error.message);
+    } else if (processed) {
+        (void)puts("historical P2 operation processed: yes");
+        (void)fflush(stdout);
+    }
+}
 #endif
+
+static int historical_p2_worker(void) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error = {0};
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "historical P2 worker setup: %s\n", error.message);
+        return 2;
+    }
+    return run_resident_worker(&config, "historical P2 worker", 10, 2U, NULL,
+                               run_historical_p2_resident_tick);
+#else
+    (void)fprintf(stderr, "historical-p2-worker requires a build with backend libraries\n");
+    return 2;
+#endif
+}
 
 static int worker_maintenance(bool resident, bool login_gc) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
@@ -615,6 +663,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "historical-p2-tick") == 0 && argc == 2) {
         return historical_p2_tick();
+    }
+    if (strcmp(argv[1], "historical-p2-worker") == 0 && argc == 2) {
+        return historical_p2_worker();
     }
     if (strcmp(argv[1], "download-reuse") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], false, false, false, false);

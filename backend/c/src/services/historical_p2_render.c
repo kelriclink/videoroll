@@ -13,6 +13,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -811,7 +812,33 @@ done:
     return error == NULL || error->code == VR_ERROR_NONE;
 }
 
+/* COMMIT consumes the transaction, even on an uncertain write. */
+static bool commit_transaction(vr_db_transaction **transaction, vr_error *error) {
+    vr_db_transaction *committing = *transaction;
+    *transaction = NULL;
+    return vr_db_transaction_commit(committing, error);
+}
+
+static bool set_resident_timeout(vr_db_transaction *transaction, bool resident, vr_error *error) {
+    if (!resident) return true;
+    vr_db_result *result = NULL;
+    bool okay = query(transaction, "SET LOCAL statement_timeout = '3s'", 0, NULL, &result, error);
+    vr_db_result_free(result);
+    return okay;
+}
+
+static bool stop_requested(const volatile sig_atomic_t *stop) {
+    return stop != NULL && *stop != 0;
+}
+
+static bool commit_claim(vr_db_transaction **transaction,
+                         const volatile sig_atomic_t *stop, vr_error *error) {
+    /* After the COMMIT boundary, never assume a timeout means rollback. */
+    return !stop_requested(stop) && commit_transaction(transaction, error);
+}
+
 static bool claim_historical_p2(vr_db_pool *database, historical_claim *claim,
+                                const volatile sig_atomic_t *stop,
                                 bool *claimed, vr_error *error) {
     static const char queue_lock[] =
         "SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))";
@@ -863,7 +890,9 @@ static bool claim_historical_p2(vr_db_pool *database, historical_claim *claim,
     size_t current_evidence_length = 0U;
     *claimed = false;
     memset(claim, 0, sizeof(*claim));
+    if (stop_requested(stop)) return true;
     if (!vr_db_transaction_begin(database, &transaction, error)) return false;
+    if (!set_resident_timeout(transaction, stop != NULL, error)) goto done;
     if (!query(transaction, queue_lock, 0, NULL, &result, error)) goto done;
     vr_db_result_free(result);
     result = NULL;
@@ -871,7 +900,7 @@ static bool claim_historical_p2(vr_db_pool *database, historical_claim *claim,
         !read_boolean(result, 0U, 0U, &paused, error)) goto done;
     vr_db_result_free(result);
     result = NULL;
-    if (paused) goto no_claim;
+    if (paused || stop_requested(stop)) goto no_claim;
     if (!query(transaction, lane_lock, 0, NULL, &result, error) ||
         !read_boolean(result, 0U, 0U, &lane_open, error)) goto done;
     vr_db_result_free(result);
@@ -942,12 +971,12 @@ static bool claim_historical_p2(vr_db_pool *database, historical_claim *claim,
         !copy_cell(result, 0U, 2U, expired_text, sizeof(expired_text), false, &ignored_null, error)) goto done;
     vr_db_result_free(result);
     result = NULL;
+    if (stop_requested(stop)) goto no_claim;
     expired = strcmp(expired_text, "t") == 0 || strcmp(expired_text, "true") == 0;
     if (strcmp(operation_status, "running") == 0 && expired) {
         if (!fail_claim(transaction, claim, old_owner[0] == '\0' ? NULL : old_owner,
                         "historical P2 worker lease expired", error) ||
-            !vr_db_transaction_commit(transaction, error)) goto done;
-        transaction = NULL;
+            !commit_claim(&transaction, stop, error)) goto done;
         okay = true;
         goto done;
     }
@@ -1010,12 +1039,12 @@ static bool claim_historical_p2(vr_db_pool *database, historical_claim *claim,
     render_doc = NULL;
     vr_json_document_free(dubbing_doc);
     dubbing_doc = NULL;
+    if (stop_requested(stop)) goto no_claim;
     if (!eligible_rows) {
         vr_error_clear(error);
         if (!fail_claim(transaction, claim, NULL,
                 "historical P2 eligibility or media evidence changed", error) ||
-            !vr_db_transaction_commit(transaction, error)) goto done;
-        transaction = NULL;
+            !commit_claim(&transaction, stop, error)) goto done;
         okay = true;
         goto done;
     }
@@ -1025,7 +1054,7 @@ static bool claim_historical_p2(vr_db_pool *database, historical_claim *claim,
     if (vr_db_result_rows(result) != 1U || !read_boolean(result, 0U, 0U, &busy, error)) goto done;
     vr_db_result_free(result);
     result = NULL;
-    if (busy) goto no_claim;
+    if (busy || stop_requested(stop)) goto no_claim;
     char lease[16];
     (void)snprintf(lease, sizeof(lease), "%d", VR_HISTORICAL_P2_LEASE_SECONDS);
     if (!command_one(transaction, operation_claim, 4,
@@ -1034,8 +1063,7 @@ static bool claim_historical_p2(vr_db_pool *database, historical_claim *claim,
             (const char *const[]){claim->render, claim->owner, lease}, error) ||
         !command_one(transaction, dubbing_claim, 3,
             (const char *const[]){claim->dubbing, claim->owner, lease}, error) ||
-        !vr_db_transaction_commit(transaction, error)) goto done;
-    transaction = NULL;
+        !commit_claim(&transaction, stop, error)) goto done;
     *claimed = true;
     okay = true;
     goto done;
@@ -1058,7 +1086,7 @@ done:
         free(claim->proof_json);
         claim->proof_json = NULL;
     }
-    return okay;
+    return okay || (stop_requested(stop) && error->code == VR_ERROR_NONE);
 }
 
 typedef struct {
@@ -1262,7 +1290,48 @@ static bool rename_storage_file(const char *root, const char *source,
     return okay;
 }
 
-static bool capture_process(char *const arguments[], char **output,
+typedef struct {
+    const volatile sig_atomic_t *stop;
+    vr_db_pool *database;
+    const historical_claim *claim;
+    double next_renewal;
+    double drain_until;
+    bool abandon;
+} historical_attempt;
+
+static bool drain_progress(historical_attempt *attempt, vr_error *error);
+static bool media_progress(void *context, vr_error *error);
+
+/* Keep the group leader unreaped until the group has been signalled. */
+static void kill_media_child(pid_t child, bool resident) {
+    if (resident) (void)kill(-child, SIGKILL);
+    (void)kill(child, SIGKILL);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+static bool wait_media_child(pid_t child, historical_attempt *attempt,
+                             int *status, vr_error *error) {
+    for (;;) {
+        siginfo_t info = {0};
+        if (!media_progress(attempt, error)) return false;
+        if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (info.si_pid != 0) {
+            (void)kill(-child, SIGKILL);
+            pid_t waited;
+            do { waited = waitpid(child, status, 0); } while (waited < 0 && errno == EINTR);
+            if (waited == child) return true;
+            break;
+        }
+        (void)poll(NULL, 0, 100);
+    }
+    vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to wait for historical P2 media process");
+    return false;
+}
+
+static bool capture_process(char *const arguments[], historical_attempt *attempt, char **output,
                             size_t *output_length, vr_error *error) {
     int pipe_fds[2] = {-1, -1};
     pid_t child;
@@ -1270,6 +1339,7 @@ static bool capture_process(char *const arguments[], char **output,
     size_t used = 0U;
     size_t capacity = 4096U;
     char *buffer = NULL;
+    if (!media_progress(attempt, error)) return false;
     if (pipe(pipe_fds) != 0) {
         vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to create historical P2 probe pipe");
         return false;
@@ -1282,6 +1352,7 @@ static bool capture_process(char *const arguments[], char **output,
         return false;
     }
     if (child == 0) {
+        if (attempt != NULL && setpgid(0, 0) != 0) _exit(127);
         int sink = open("/dev/null", O_WRONLY | O_CLOEXEC);
         (void)dup2(pipe_fds[1], STDOUT_FILENO);
         if (sink >= 0) (void)dup2(sink, STDERR_FILENO);
@@ -1292,47 +1363,45 @@ static bool capture_process(char *const arguments[], char **output,
         _exit(127);
     }
     (void)close(pipe_fds[1]);
+    if (attempt != NULL) {
+        (void)setpgid(child, child);
+        if (fcntl(pipe_fds[0], F_SETFL, O_NONBLOCK) != 0) {
+            vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to configure historical P2 probe pipe");
+            goto failed;
+        }
+    }
     buffer = malloc(capacity);
     if (buffer == NULL) {
-        (void)close(pipe_fds[0]);
-        (void)kill(child, SIGKILL);
-        (void)waitpid(child, NULL, 0);
         vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to read historical P2 probe output");
-        return false;
+        goto failed;
     }
     for (;;) {
         char chunk[8192];
+        if (!media_progress(attempt, error)) goto failed;
         ssize_t count = read(pipe_fds[0], chunk, sizeof(chunk));
+        if (count < 0 && attempt != NULL && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd ready = {.fd = pipe_fds[0], .events = POLLIN};
+            (void)poll(&ready, 1, 100);
+            continue;
+        }
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) {
-            free(buffer);
-            (void)close(pipe_fds[0]);
-            (void)kill(child, SIGKILL);
-            (void)waitpid(child, NULL, 0);
             vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to read historical P2 probe output");
-            return false;
+            goto failed;
         }
         if (count == 0) break;
         size_t bytes = (size_t)count;
         if (bytes > 1024U * 1024U - used) {
-            free(buffer);
-            (void)close(pipe_fds[0]);
-            (void)kill(child, SIGKILL);
-            (void)waitpid(child, NULL, 0);
             vr_error_set(error, VR_ERROR_UNAVAILABLE, "historical P2 probe output exceeds its limit");
-            return false;
+            goto failed;
         }
         if (used + bytes + 1U > capacity) {
             size_t next_capacity = capacity;
             while (next_capacity < used + bytes + 1U) next_capacity *= 2U;
             char *next = realloc(buffer, next_capacity);
             if (next == NULL) {
-                free(buffer);
-                (void)close(pipe_fds[0]);
-                (void)kill(child, SIGKILL);
-                (void)waitpid(child, NULL, 0);
                 vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to read historical P2 probe output");
-                return false;
+                goto failed;
             }
             buffer = next;
             capacity = next_capacity;
@@ -1341,7 +1410,10 @@ static bool capture_process(char *const arguments[], char **output,
         used += bytes;
     }
     (void)close(pipe_fds[0]);
-    while (waitpid(child, &status, 0) < 0) {
+    pipe_fds[0] = -1;
+    if (attempt != NULL) {
+        if (!wait_media_child(child, attempt, &status, error)) goto failed;
+    } else while (waitpid(child, &status, 0) < 0) {
         if (errno != EINTR) {
             free(buffer);
             vr_error_set(error, VR_ERROR_UNAVAILABLE, "unable to wait for historical P2 probe");
@@ -1357,10 +1429,15 @@ static bool capture_process(char *const arguments[], char **output,
     *output = buffer;
     *output_length = used;
     return true;
+failed:
+    if (pipe_fds[0] >= 0) (void)close(pipe_fds[0]);
+    kill_media_child(child, attempt != NULL);
+    free(buffer);
+    return false;
 }
 
 static bool probe_media(const char *binary, const char *path,
-                        bool require_audio, vr_error *error) {
+                        bool require_audio, historical_attempt *attempt, vr_error *error) {
     char *arguments[] = {(char *)binary, "-v", "error", "-show_entries",
         "format=duration,format_name,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,bits_per_raw_sample,avg_frame_rate,r_frame_rate,bit_rate",
         "-of", "json", (char *)path, NULL};
@@ -1368,7 +1445,7 @@ static bool probe_media(const char *binary, const char *path,
     size_t output_length = 0U;
     vr_json_document *document = NULL;
     bool video = false, audio = false, okay = false;
-    if (!capture_process(arguments, &output, &output_length, error)) return false;
+    if (!capture_process(arguments, attempt, &output, &output_length, error)) return false;
     if (!vr_json_parse(output, output_length, 1024U * 1024U, &document, error) ||
         !vr_json_root_is_object(document)) {
         historical_conflict(error, "invalid ffprobe output for historical P2 media");
@@ -1424,7 +1501,7 @@ done:
 }
 
 static bool renew_claim(vr_db_pool *database, const historical_claim *claim,
-                        vr_error *error) {
+                        bool resident, vr_error *error) {
     static const char operation_update[] =
         "UPDATE operation_inbox SET lease_until=now()+$2::int*interval '1 second',"
         "heartbeat_at=now(),updated_at=now() WHERE id=$1::uuid";
@@ -1439,6 +1516,7 @@ static bool renew_claim(vr_db_pool *database, const historical_claim *claim,
     char lease[16];
     bool okay = false;
     if (!vr_db_transaction_begin(database, &transaction, error)) return false;
+    if (!set_resident_timeout(transaction, resident, error)) goto done;
     if (!claim_rows_lock(transaction, claim, &locked, error)) goto done;
     if (!locked) {
         historical_conflict(error, "historical P2 lease lost");
@@ -1456,8 +1534,7 @@ static bool renew_claim(vr_db_pool *database, const historical_claim *claim,
             (const char *const[]){claim->render, lease}, error) ||
         !command_one(transaction, dubbing_update, 2,
             (const char *const[]){claim->dubbing, lease}, error) ||
-        !vr_db_transaction_commit(transaction, error)) goto done;
-    transaction = NULL;
+        !commit_transaction(&transaction, error)) goto done;
     okay = true;
 done:
     if (transaction != NULL) vr_db_transaction_rollback(transaction);
@@ -1470,9 +1547,51 @@ static double monotonic_seconds(void) {
     return (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
 }
 
+static bool drain_progress(historical_attempt *attempt, vr_error *error) {
+    if (attempt == NULL) return true;
+    if (attempt->abandon) return false;
+    if (!stop_requested(attempt->stop)) return true;
+    double now = monotonic_seconds();
+    if (attempt->drain_until == 0.0) attempt->drain_until = now + 5.0;
+    if (now > 0.0 && now < attempt->drain_until) return true;
+    attempt->abandon = true;
+    vr_error_set(error, VR_ERROR_UNAVAILABLE, "historical P2 shutdown drain expired; lease retained");
+    return false;
+}
+
+static bool media_progress(void *context, vr_error *error) {
+    historical_attempt *attempt = context;
+    if (!drain_progress(attempt, error)) return false;
+    if (attempt == NULL || stop_requested(attempt->stop)) return true;
+    if (monotonic_seconds() >= attempt->next_renewal) {
+        if (!renew_claim(attempt->database, attempt->claim, true, error)) {
+            /* An unconfirmed/lost lease is not an encoding failure. */
+            attempt->abandon = true;
+            return false;
+        }
+        attempt->next_renewal = monotonic_seconds() + 30.0;
+    }
+    return drain_progress(attempt, error);
+}
+
+static bool media_sha256(const char *root, const char *key, char sha[65],
+                         uint64_t *size, historical_attempt *attempt, vr_error *error) {
+    if (attempt == NULL) return vr_storage_file_sha256(root, key, sha, size, error);
+    int fd = vr_storage_open_file(root, key, size, error);
+    if (fd < 0) return false;
+    bool okay = vr_storage_fd_sha256_controlled(fd, sha, size, media_progress, attempt, error);
+    (void)close(fd);
+    return okay;
+}
+
 static bool run_ffmpeg_leased(vr_db_pool *database, const historical_claim *claim,
                               const char *binary, char *const arguments[],
-                              vr_error *error) {
+                              historical_attempt *attempt, vr_error *error) {
+    if (attempt != NULL && stop_requested(attempt->stop)) {
+        attempt->abandon = true;
+        return false;
+    }
+    if (!media_progress(attempt, error)) return false;
     pid_t child = fork();
     int status = 0;
     double next_renewal = monotonic_seconds() + 30.0;
@@ -1481,6 +1600,7 @@ static bool run_ffmpeg_leased(vr_db_pool *database, const historical_claim *clai
         return false;
     }
     if (child == 0) {
+        if (attempt != NULL && setpgid(0, 0) != 0) _exit(127);
         int sink = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (sink >= 0) {
             (void)dup2(sink, STDIN_FILENO);
@@ -1491,7 +1611,13 @@ static bool run_ffmpeg_leased(vr_db_pool *database, const historical_claim *clai
         execvp(binary, arguments);
         _exit(127);
     }
-    for (;;) {
+    if (attempt != NULL) {
+        (void)setpgid(child, child);
+        if (!wait_media_child(child, attempt, &status, error)) {
+            kill_media_child(child, true);
+            return false;
+        }
+    } else for (;;) {
         pid_t waited = waitpid(child, &status, WNOHANG);
         if (waited == child) break;
         if (waited < 0 && errno != EINTR) {
@@ -1501,7 +1627,7 @@ static bool run_ffmpeg_leased(vr_db_pool *database, const historical_claim *clai
             return false;
         }
         if (monotonic_seconds() >= next_renewal) {
-            if (!renew_claim(database, claim, error)) {
+            if (!renew_claim(database, claim, false, error)) {
                 (void)kill(child, SIGKILL);
                 (void)waitpid(child, NULL, 0);
                 return false;
@@ -1663,7 +1789,7 @@ static bool encode_claim(vr_db_pool *database, const char *root,
                          const vr_json_document *proof, historical_file files[3],
                          const char *temporary_key, const char *temporary_path,
                          char output_sha[65], uint64_t *output_size,
-                         vr_error *error) {
+                         historical_attempt *attempt, vr_error *error) {
     char *paths[3] = {NULL, NULL, NULL};
     char *filter = NULL;
     char crf_text[8], preset_text[32] = "4";
@@ -1672,7 +1798,7 @@ static bool encode_claim(vr_db_pool *database, const char *root,
     for (size_t i = 0U; i < 3U; ++i) {
         char actual_sha[65];
         uint64_t actual_size = 0U;
-        if (!vr_storage_file_sha256(root, files[i].key, actual_sha, &actual_size, error) ||
+        if (!media_sha256(root, files[i].key, actual_sha, &actual_size, attempt, error) ||
             actual_size == 0U || strcmp(actual_sha, files[i].sha) != 0 ||
             (files[i].has_size && actual_size != files[i].size)) {
             historical_conflict(error, "historical P2 input checksum mismatch");
@@ -1681,13 +1807,13 @@ static bool encode_claim(vr_db_pool *database, const char *root,
         paths[i] = storage_path(root, files[i].key, error);
         if (paths[i] == NULL) goto done;
     }
-    if (!probe_media(ffprobe_binary, paths[0], false, error) ||
+    if (!probe_media(ffprobe_binary, paths[0], false, attempt, error) ||
         !subtitle_filter(paths[2], &filter, error)) goto done;
     if (!ffmpeg_arguments(proof, paths[0], paths[1], temporary_path,
                           filter, crf_text, preset_text, arguments, error)) goto done;
     arguments[0] = (char *)ffmpeg_binary;
-    if (!run_ffmpeg_leased(database, claim, ffmpeg_binary, arguments, error) ||
-        !probe_media(ffprobe_binary, temporary_path, true, error)) goto done;
+    if (!run_ffmpeg_leased(database, claim, ffmpeg_binary, arguments, attempt, error) ||
+        !probe_media(ffprobe_binary, temporary_path, true, attempt, error)) goto done;
     int descriptor = vr_storage_open_file(root, temporary_key, output_size, error);
     if (descriptor < 0) goto done;
     if (fsync(descriptor) != 0) {
@@ -1697,7 +1823,7 @@ static bool encode_claim(vr_db_pool *database, const char *root,
     }
     (void)close(descriptor);
     if (*output_size == 0U || *output_size > INT64_MAX ||
-        !vr_storage_file_sha256(root, temporary_key, output_sha, output_size, error)) {
+        !media_sha256(root, temporary_key, output_sha, output_size, attempt, error)) {
         historical_conflict(error, "historical P2 output is invalid");
         goto done;
     }
@@ -1712,7 +1838,7 @@ static bool settle_claim(vr_db_pool *database, const char *root,
                          const historical_claim *claim,
                          const char *temporary_key, const char *destination_key,
                          bool encoded, const char *output_sha, uint64_t output_size,
-                         vr_error *error) {
+                         historical_attempt *attempt, vr_error *error) {
     static const char asset_id_query[] = "SELECT gen_random_uuid()::text";
     static const char object_insert[] =
         "INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
@@ -1743,34 +1869,37 @@ static bool settle_claim(vr_db_pool *database, const char *root,
     bool okay = false;
     char message[256];
     char asset_id[37], size_text[32];
+    if (!drain_progress(attempt, error)) return false;
     if (!vr_db_transaction_begin(database, &transaction, error)) return false;
+    if (!set_resident_timeout(transaction, attempt != NULL, error)) goto done;
     if (!claim_rows_lock(transaction, claim, &locked, error)) goto done;
     if (!locked) {
         historical_conflict(error, "historical P2 lease lost before settlement");
         goto done;
     }
     if (!encoded) {
+        if (attempt != NULL && stop_requested(attempt->stop)) goto done;
         const char *failure = error != NULL && error->message[0] != '\0'
             ? error->message : "historical P2 FFmpeg encoding failed";
         (void)snprintf(message, sizeof(message), "%s", failure);
         vr_error_clear(error);
         if (!fail_claim(transaction, claim, claim->owner, message, error) ||
-            !vr_db_transaction_commit(transaction, error)) goto done;
-        transaction = NULL;
+            !commit_claim(&transaction, attempt == NULL ? NULL : attempt->stop, error)) goto done;
         okay = true;
         goto done;
     }
     if (!task_eligible(transaction, claim->task, &eligible, error)) goto done;
     if (!eligible) {
+        if (attempt != NULL && stop_requested(attempt->stop)) goto done;
         historical_conflict(error, "historical P2 task is no longer eligible");
         (void)snprintf(message, sizeof(message), "%s", error->message);
         vr_error_clear(error);
         if (!fail_claim(transaction, claim, claim->owner, message, error) ||
-            !vr_db_transaction_commit(transaction, error)) goto done;
-        transaction = NULL;
+            !commit_claim(&transaction, attempt == NULL ? NULL : attempt->stop, error)) goto done;
         okay = true;
         goto done;
     }
+    if (!drain_progress(attempt, error)) goto done;
     if (!rename_storage_file(root, temporary_key, destination_key, error)) goto done;
     if (!query(transaction, asset_id_query, 0, NULL, &result, error) ||
         vr_db_result_rows(result) != 1U ||
@@ -1790,8 +1919,8 @@ static bool settle_claim(vr_db_pool *database, const char *root,
             (const char *const[]){claim->dubbing, destination_key}, error) ||
         !command_one(transaction, operation_success, 6,
             (const char *const[]){claim->id, asset_id, destination_key, output_sha, size_text, claim->dubbing}, error) ||
-        !vr_db_transaction_commit(transaction, error)) goto done;
-    transaction = NULL;
+        !drain_progress(attempt, error) ||
+        !commit_transaction(&transaction, error)) goto done;
     okay = true;
 done:
     vr_db_result_free(result);
@@ -1799,13 +1928,12 @@ done:
     return okay;
 }
 
-bool vr_historical_p2_render_tick(vr_db_pool *database, const char *storage_root,
-                                  const char *ffmpeg_binary,
-                                  const char *ffprobe_binary,
-                                  bool *processed, vr_error *error) {
+static bool render_tick(vr_db_pool *database, const char *storage_root,
+                        const char *ffmpeg_binary, const char *ffprobe_binary,
+                        const volatile sig_atomic_t *stop, bool *processed, vr_error *error) {
     historical_claim claim = {0};
     bool claimed = false;
-    bool encoded = false;
+    bool own_partial = false;
     bool okay = false;
     vr_json_document *proof = NULL;
     historical_file files[3] = {0};
@@ -1821,13 +1949,20 @@ bool vr_historical_p2_render_tick(vr_db_pool *database, const char *storage_root
     }
     vr_error_clear(error);
     *processed = false;
-    if (!enabled()) return true;
-    if (!claim_historical_p2(database, &claim, &claimed, error)) goto done;
+    if (!enabled() || stop_requested(stop)) return true;
+    historical_attempt state = {.stop = stop, .database = database, .claim = &claim};
+    historical_attempt *attempt = stop == NULL ? NULL : &state;
+    if (!claim_historical_p2(database, &claim, stop, &claimed, error)) goto done;
     if (!claimed) {
         okay = true;
         goto done;
     }
-    *processed = true;
+    if (attempt == NULL) *processed = true;
+    if (stop_requested(stop)) {
+        okay = true;
+        goto done;
+    }
+    state.next_renewal = monotonic_seconds() + 30.0;
     if (!vr_json_parse(claim.proof_json, strlen(claim.proof_json),
                        VR_HISTORICAL_P2_JSON_LIMIT, &proof, error) ||
         !vr_json_root_is_object(proof) || !parse_historical_files(proof, files, error)) goto settle_failure;
@@ -1842,19 +1977,42 @@ bool vr_historical_p2_render_tick(vr_db_pool *database, const char *storage_root
     }
     temporary_path = storage_path(storage_root, temporary_key, error);
     if (temporary_path == NULL || !create_output_file(storage_root, temporary_key, error)) goto settle_failure;
-    encoded = encode_claim(database, storage_root, ffmpeg_binary, ffprobe_binary,
-        &claim, proof, files, temporary_key, temporary_path, output_sha, &output_size, error);
+    own_partial = true;
+    if (!encode_claim(database, storage_root, ffmpeg_binary, ffprobe_binary, &claim, proof, files,
+            temporary_key, temporary_path, output_sha, &output_size, attempt, error)) goto settle_failure;
     okay = settle_claim(database, storage_root, &claim, temporary_key, destination_key,
-                        encoded, output_sha, output_size, error);
+                        true, output_sha, output_size, attempt, error);
+    if (okay) *processed = true;
     goto done;
 settle_failure:
+    if (stop_requested(stop)) {
+        okay = true;
+        goto done;
+    }
+    if (state.abandon) goto done;
     okay = settle_claim(database, storage_root, &claim, temporary_key, destination_key,
-                        false, output_sha, output_size, error);
+                        false, output_sha, output_size, attempt, error);
+    if (okay) *processed = true;
+    else if (stop_requested(stop) && error->code == VR_ERROR_NONE) okay = true;
 done:
-    if (temporary_key[0] != '\0') remove_storage_file(storage_root, temporary_key);
+    if (own_partial || (attempt == NULL && temporary_key[0] != '\0'))
+        remove_storage_file(storage_root, temporary_key);
     free(temporary_path);
     free_historical_files(files);
     vr_json_document_free(proof);
     free(claim.proof_json);
     return okay;
+}
+
+bool vr_historical_p2_render_tick(vr_db_pool *database, const char *storage_root,
+                                  const char *ffmpeg_binary, const char *ffprobe_binary,
+                                  bool *processed, vr_error *error) {
+    return render_tick(database, storage_root, ffmpeg_binary, ffprobe_binary, NULL, processed, error);
+}
+
+bool vr_historical_p2_render_tick_resident(vr_db_pool *database, const char *storage_root,
+                                           const char *ffmpeg_binary, const char *ffprobe_binary,
+                                           const volatile sig_atomic_t *stop,
+                                           bool *processed, vr_error *error) {
+    return render_tick(database, storage_root, ffmpeg_binary, ffprobe_binary, stop, processed, error);
 }
