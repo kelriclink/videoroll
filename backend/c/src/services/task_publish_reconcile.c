@@ -1,4 +1,5 @@
 #include "videoroll/task_publish_reconcile.h"
+#include "publish_batch_reconcile_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -269,10 +270,9 @@ bool vr_task_publication_cleanup_blocked(vr_db_transaction *transaction,
     return true;
 }
 
-bool vr_task_ownership_blockers(vr_db_transaction *transaction,
-                                const char *task_id,
-                                char *output, size_t output_capacity,
-                                vr_error *error) {
+bool vr_task_ownership_blockers_except_batch_waiter(vr_db_transaction *transaction,
+    const char *task_id, const char *workflow, const char *job, const char *terminal,
+    char *output, size_t output_capacity, vr_error *error) {
     char sql[8192];
     const char *parameters[4];
     vr_db_result *result = NULL;
@@ -295,9 +295,9 @@ bool vr_task_ownership_blockers(vr_db_transaction *transaction,
         return false;
     }
     parameters[0] = task_id;
-    parameters[1] = NULL;
-    parameters[2] = NULL;
-    parameters[3] = NULL;
+    parameters[1] = workflow;
+    parameters[2] = job;
+    parameters[3] = terminal;
     if (!run_query(transaction, sql, 4, parameters, &result, error)) return false;
     value = vr_db_result_value(result, 0U, 0U, &value_length);
     if (value == NULL || value_length < 2U || value[0] != '{' ||
@@ -336,6 +336,12 @@ bool vr_task_ownership_blockers(vr_db_transaction *transaction,
     vr_db_result_free(result);
     vr_error_clear(error);
     return true;
+}
+
+bool vr_task_ownership_blockers(vr_db_transaction *transaction, const char *task_id,
+                                char *output, size_t output_capacity, vr_error *error) {
+    return vr_task_ownership_blockers_except_batch_waiter(transaction, task_id,
+        NULL, NULL, NULL, output, output_capacity, error);
 }
 
 bool vr_task_publish_reconcile(vr_db_pool *database,

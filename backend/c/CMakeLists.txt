@@ -239,6 +239,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/publish_review_social_draft.c
         src/services/task_publish_reconcile.c
         src/services/outbox_batch_finished.c
+        src/services/publish_timeout.c
         src/services/task_read.c
         src/services/task_playout.c
         src/services/task_upload.c
@@ -339,6 +340,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
+    add_executable(vr_publish_timeout_fixture EXCLUDE_FROM_ALL tests/publish_timeout_fixture.c)
+    target_link_libraries(vr_publish_timeout_fixture PRIVATE vr_services)
     if(VR_WITH_BILI_OBSERVED_WORKER_DRAFT)
         add_library(vr_bili_observed_worker_draft STATIC EXCLUDE_FROM_ALL src/services/bilibili_worker_observed_draft.c)
         target_link_libraries(vr_bili_observed_worker_draft PRIVATE vr_services)

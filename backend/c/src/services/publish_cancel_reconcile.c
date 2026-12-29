@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/publish_cancel_reconcile.h"
 #include "videoroll/agent_verification.h"
+#include "publish_batch_reconcile_internal.h"
 #include "sau_receipt_attest_internal.h"
 #include <yyjson.h>
 #include <stdint.h>
@@ -38,16 +39,14 @@ static yyjson_doc *doc_col(vr_db_result *r,size_t row,size_t col){
 static bool val_eq(yyjson_val *v,const char *s){
     size_t n=strlen(s);return yyjson_is_str(v)&&yyjson_get_len(v)==n&&!memcmp(yyjson_get_str(v),s,n);
 }
-static bool uuid_text(yyjson_val *v,char out[37]){
+bool vr_publish_batch_uuid_text(yyjson_val *v,char out[37]){
     unsigned char b[16];if(!yyjson_is_str(v)||!vr_agent_uuid_parse(yyjson_get_str(v),yyjson_get_len(v),b))return false;
     const char hex[]="0123456789abcdef";size_t at=0;
     for(size_t i=0;i<16;i++){if(i==4||i==6||i==8||i==10)out[at++]='-';out[at++]=hex[b[i]>>4];out[at++]=hex[b[i]&15];}
     out[at]='\0';return true;
 }
-enum { MAX_TARGETS=64 };
-typedef struct {char *key[MAX_TARGETS];size_t count;} target_list;
-static void free_targets(target_list *t){for(size_t i=0;i<t->count;i++)free(t->key[i]);*t=(target_list){0};}
-static bool target_keys(yyjson_val *v,target_list *t,vr_error *e){
+void vr_publish_batch_free_targets(target_list *t){for(size_t i=0;i<t->count;i++)free(t->key[i]);*t=(target_list){0};}
+bool vr_publish_batch_target_keys(yyjson_val *v,target_list *t,vr_error *e){
     if(!yyjson_is_arr(v))return conflict(e,"publish batch expected_targets must be a list");
     size_t n=yyjson_arr_size(v);
     if(!n||n>MAX_TARGETS)return conflict(e,"publish batch target count outside 1..64");
@@ -124,7 +123,7 @@ static bool enqueue(vr_db_transaction *tx,const char *task,const char *batch,bat
 static bool settle_parent(vr_db_transaction *tx,const char *task,const char *batch,yyjson_val *request,batch_state state,vr_error *e){
     yyjson_val *parent=yyjson_obj_get(request,"auto_parent");if(!parent||yyjson_is_null(parent))return true;
     char flow[37],job[37],generation[16],ticket[64];
-    if(!uuid_text(yyjson_obj_get(parent,"workflow_id"),flow)||!uuid_text(yyjson_obj_get(parent,"job_id"),job))
+    if(!vr_publish_batch_uuid_text(yyjson_obj_get(parent,"workflow_id"),flow)||!vr_publish_batch_uuid_text(yyjson_obj_get(parent,"job_id"),job))
         return conflict(e,"invalid automatic batch parent identity");
     yyjson_val *g=yyjson_obj_get(parent,"generation");int64_t gen=INT64_MAX;
     if(yyjson_is_sint(g))gen=yyjson_get_sint(g);
@@ -155,10 +154,10 @@ static bool reconcile(vr_db_transaction *tx,const char *task,const char *batch,b
     if(!vr_db_transaction_query(tx,"SELECT state,expected_targets::text,outcomes_json::text,finished_at IS NULL," CHRONO_VALID("finished_at") ",request_json::text FROM publish_batches WHERE task_id=$1::uuid AND id=$2::uuid FOR UPDATE",2,p,&b,e))goto done;
     if(!vr_db_result_rows(b)){conflict(e,"original publish batch missing during reconciliation");goto done;}
     expected=doc_col(b,0,1);outcomes=doc_col(b,0,2);if(!expected||!outcomes){internal(e);goto done;}
-    if(!target_keys(yyjson_doc_get_root(expected),&keys,e))goto done;
+    if(!vr_publish_batch_target_keys(yyjson_doc_get_root(expected),&keys,e))goto done;
     if(!vr_db_transaction_query(tx,"SELECT platform::text||':'||COALESCE(account_id::text,'default'),CASE WHEN state::text='submitted' AND response_json->>'runtime'='rust' AND response_json->>'receipt_verified'='false' AND NULLIF(external_id,'') IS NULL AND NULLIF(external_url,'') IS NULL THEN 'unknown' ELSE state::text END FROM publish_jobs WHERE batch_id=$1::uuid ORDER BY updated_at DESC,created_at DESC,id DESC",1,&batch,&r,e))goto done;
     batch_state target=evaluate(&keys,r,yyjson_doc_get_root(outcomes));const char *name=state_name(target);
-    vr_db_result_free(r);r=NULL;free_targets(&keys);
+    vr_db_result_free(r);r=NULL;vr_publish_batch_free_targets(&keys);
     if(!execute(tx,"UPDATE publish_batches SET state=$2::text,finished_at=CASE WHEN $2::text='succeeded' AND state<>'succeeded' THEN now() WHEN $3::boolean THEN COALESCE(finished_at,now()) ELSE NULL END,updated_at=now() WHERE id=$1::uuid",3,(const char *const[]){batch,name,target==ACTIVE?"false":"true"},e))goto done;
     if(native_events&&target!=ACTIVE){
         bool prior_same=col_eq(b,0,0,name);
@@ -174,12 +173,12 @@ static bool reconcile(vr_db_transaction *tx,const char *task,const char *batch,b
         historical=doc_col(r,i,2);if(!historical){internal(e);goto done;}
         yyjson_val *v=yyjson_doc_get_root(historical);
         if(yyjson_is_arr(v)&&!yyjson_arr_size(v)){yyjson_doc_free(historical);historical=NULL;continue;}
-        if(!target_keys(v,&keys,e))goto done;
+        if(!vr_publish_batch_target_keys(v,&keys,e))goto done;
         bool current=false;
         for(size_t j=0;j<keys.count;j++){
             bool fresh=false;if(!set_insert(&seen,&keys.key[j],&fresh,e))goto done;current|=fresh;
         }
-        free_targets(&keys);yyjson_doc_free(historical);historical=NULL;
+        vr_publish_batch_free_targets(&keys);yyjson_doc_free(historical);historical=NULL;
         if(!current)continue;
         if(!col_eq(r,i,5,"t")||!col_eq(r,i,6,"t")){internal(e);goto done;}
         batch_state state=parse_state(vr_db_result_value(r,i,1,NULL));
@@ -197,8 +196,21 @@ static bool reconcile(vr_db_transaction *tx,const char *task,const char *batch,b
     request=doc_col(b,0,5);if(!request){internal(e);goto done;}
     ok=settle_parent(tx,task,batch,yyjson_doc_get_root(request),target,e);
 done:
-    free_targets(&keys);set_free(&seen);yyjson_doc_free(historical);yyjson_doc_free(expected);yyjson_doc_free(outcomes);yyjson_doc_free(request);
+    vr_publish_batch_free_targets(&keys);set_free(&seen);yyjson_doc_free(historical);yyjson_doc_free(expected);yyjson_doc_free(outcomes);yyjson_doc_free(request);
     vr_db_result_free(b);vr_db_result_free(r);return ok;
+}
+
+bool vr_publish_batch_reconcile_native(vr_db_transaction *tx, const char *task,
+                                       const char *batch, vr_error *error) {
+    return reconcile(tx, task, batch, true, error);
+}
+
+bool vr_publish_batch_settle_parent(vr_db_transaction *tx, const char *task,
+                                    const char *batch, yyjson_val *request,
+                                    const char *terminal, vr_error *error) {
+    batch_state state = parse_state(terminal);
+    if (state == ACTIVE) return conflict(error, "expected terminal publish batch state");
+    return settle_parent(tx, task, batch, request, state, error);
 }
 /* The new SAU entry is deliberately not a normal production transaction
  * API. B106 already owns the synthetic marker, Task and native ledgers.
