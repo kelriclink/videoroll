@@ -2,10 +2,15 @@
 
 `vr_outbox_publish_cleanup()` handles exactly `rust.publish.cleanup` on
 the original PostgreSQL outbox. It is inactive unless
-`VIDEOROLL_V2_NATIVE_OUTBOX_ONLY=true`. No dispatcher or runtime startup is
-modified by this change; integrate it only into an explicitly selected
-native-only worker that dispatches the exact task name. Do not turn on
-parallel Rust and C dispatch as a rollout mechanism.
+`VIDEOROLL_V2_NATIVE_OUTBOX_ONLY=true`. `videoroll-c publish-cleanup-worker`
+starts immediately and then ticks every five seconds (skipping missed slots);
+`videoroll-c publish-cleanup-tick` reads one page and exits. Each page contains
+at most 32 due rows with canonical batch/task identity, in index order. The
+resident keeps a process-local cursor and time cutoff until the scan wraps. It
+moves past failed rows and consults the same durable events on a later pass.
+SIGINT/SIGTERM stop new work between events. Neither command dispatches other
+Outbox event kinds. Do not start the C role until the Rust owner of this event
+kind is stopped and drained; no deployment or supervisor change is included.
 
 - The task, batch and event are locked in the existing order; an existing
   completed `rust-publish-batch` receipt acknowledges a duplicate without
@@ -45,6 +50,14 @@ Run the offline regression fixture from the checkout root:
 ```sh
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C \
   python3 -Bu backend/c/tests/outbox_publish_cleanup_isolated.py
+```
+
+After a full C build, exercise the real resident entry separately:
+
+```sh
+parent=$(readlink /proc/self/ns/net)
+unshare -mn --propagation private python3 -B backend/c/tests/outbox_publish_cleanup_resident.py \
+  --parent-netns "$parent" --c /path/to/videoroll-c
 ```
 
 It runs two C consumers concurrently to check replay, inserts a second event

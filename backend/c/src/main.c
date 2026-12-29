@@ -10,6 +10,7 @@
 #include "videoroll/download_runtime.h"
 #include "videoroll/http_server.h"
 #include "videoroll/historical_p2_render.h"
+#include "videoroll/outbox_publish_cleanup_dispatch.h"
 #include "videoroll/render_recovery.h"
 #include "videoroll/youtube_sources.h"
 #include "app/youtube_home_worker.h"
@@ -50,6 +51,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s auth-login-limit-gc-tick\n", program);
     (void)printf("  %s youtube-home-worker\n", program);
     (void)printf("  %s scan-youtube-home-due\n", program);
+    (void)printf("  %s publish-cleanup-worker\n", program);
+    (void)printf("  %s publish-cleanup-tick\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
     (void)printf("  %s recover-failed-dubbing JOB_ID\n", program);
@@ -358,6 +361,20 @@ static int run_login_limit_gc(vr_db_pool *database, bool resident) {
     return 0;
 }
 
+static int run_publish_cleanup(vr_db_pool *database, bool resident) {
+    static vr_publish_cleanup_cursor cursor;
+    vr_error error = {0};
+    size_t acknowledged = 0U;
+    bool okay = vr_outbox_publish_cleanup_tick(database, &cursor,
+        resident ? &maintenance_stopping : NULL, &acknowledged, &error);
+    if (!resident || acknowledged) {
+        (void)printf("publish cleanup events acknowledged: %zu\n", acknowledged);
+        if (resident) (void)fflush(stdout);
+    }
+    if (!okay) (void)fprintf(stderr, "publish cleanup incomplete: %s\n", error.message);
+    return okay ? 0 : 1;
+}
+
 /* Block stop signals across the flag check; pselect unblocks them while
  * waiting, so a signal just before the wait cannot be lost. */
 static bool wait_maintenance(struct timespec deadline, const sigset_t *stop_signals) {
@@ -459,6 +476,35 @@ static int worker_maintenance(bool resident, bool login_gc) {
     (void)fprintf(stderr, "%s requires a build with backend libraries\n",
                   login_gc ? (resident ? "auth-login-limit-gc" : "auth-login-limit-gc-tick")
                            : (resident ? "worker-maintenance" : "worker-maintenance-tick"));
+    return 2;
+#endif
+}
+
+static int publish_cleanup(bool resident) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    const char *label = "publish cleanup";
+    if (!vr_outbox_publish_cleanup_enabled()) {
+        (void)fprintf(stderr, "%s requires native-only outbox mode\n", label);
+        return 2;
+    }
+    vr_config config;
+    vr_error error = {0};
+    vr_db_pool *database = NULL;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
+        return 2;
+    }
+    if (resident) return run_maintenance_worker(&config, label, 5, run_publish_cleanup);
+    if (!vr_db_pool_open(config.database_url, 1U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "%s setup: %s\n", label, error.message);
+        return 1;
+    }
+    int status = run_publish_cleanup(database, false);
+    vr_db_pool_close(database);
+    return status;
+#else
+    (void)fprintf(stderr, "%s requires a build with backend libraries\n",
+                  resident ? "publish-cleanup-worker" : "publish-cleanup-tick");
     return 2;
 #endif
 }
@@ -578,6 +624,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "auth-login-limit-gc") == 0 && argc == 2) {
         return worker_maintenance(true, true);
+    }
+    if (argc == 2 && (!strcmp(argv[1], "publish-cleanup-worker") || !strcmp(argv[1], "publish-cleanup-tick"))) {
+        return publish_cleanup(!strcmp(argv[1], "publish-cleanup-worker"));
     }
     if (argc == 2 && (!strcmp(argv[1], "youtube-home-worker") || !strcmp(argv[1], "scan-youtube-home-due"))) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES

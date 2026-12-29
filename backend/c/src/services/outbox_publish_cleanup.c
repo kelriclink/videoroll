@@ -2,6 +2,7 @@
 #include "videoroll/agent_verification.h"
 #include "videoroll/storage.h"
 #include "videoroll/terminal_native.h"
+#include "outbox_publish_cleanup_policy.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,14 +13,12 @@
  * not a claim; batch/task identity and due state are rechecked under locks. */
 #define DUE " e.id=$1::uuid AND e.task_name='rust.publish.cleanup'" \
             " AND e.status='native_pending' AND e.available_at<=now()"
-#define BATCH_JOIN " JOIN publish_batches b ON b.id=CASE WHEN e.aggregate_id COLLATE \"C\"" \
-    " ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN e.aggregate_id::uuid END"
 
 static const char task_sql[] =
-    "SELECT t.id::text,t.runtime_owner,t.status::text FROM outbox_events e" BATCH_JOIN
+    "SELECT t.id::text,t.runtime_owner,t.status::text FROM outbox_events e" VR_PUBLISH_CLEANUP_BATCH_JOIN
     " JOIN tasks t ON t.id=b.task_id WHERE" DUE " FOR UPDATE OF t";
 static const char batch_sql[] =
-    "SELECT b.id::text,b.state,b.cleanup_enqueued_at IS NOT NULL FROM outbox_events e" BATCH_JOIN
+    "SELECT b.id::text,b.state,b.cleanup_enqueued_at IS NOT NULL FROM outbox_events e" VR_PUBLISH_CLEANUP_BATCH_JOIN
     " WHERE" DUE " AND b.task_id=$2::uuid FOR UPDATE OF b";
 static const char event_sql[] =
     "SELECT e.operation_key,CASE"
