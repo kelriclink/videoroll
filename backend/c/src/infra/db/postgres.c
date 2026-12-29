@@ -552,8 +552,8 @@ bool vr_db_query_params(vr_db_pool *pool, const char *sql,
     return *result != NULL;
 }
 
-bool vr_db_transaction_begin(vr_db_pool *pool, vr_db_transaction **transaction,
-                             vr_error *error) {
+static bool begin_transaction(vr_db_pool *pool, vr_db_transaction **transaction,
+                              bool read_only, vr_error *error) {
     vr_db_transaction *created;
     PGresult *result;
     size_t connection_index;
@@ -566,7 +566,8 @@ bool vr_db_transaction_begin(vr_db_pool *pool, vr_db_transaction **transaction,
     if (!acquire_connection(pool, pool->acquire_timeout_seconds, &connection_index, error)) {
         return false;
     }
-    result = PQexec(pool->connections[connection_index].connection, "BEGIN");
+    result = PQexec(pool->connections[connection_index].connection,
+                    read_only ? "BEGIN READ ONLY" : "BEGIN");
     if (result == NULL || PQresultStatus(result) != PGRES_COMMAND_OK) {
         if (result != NULL) {
             PQclear(result);
@@ -591,6 +592,14 @@ bool vr_db_transaction_begin(vr_db_pool *pool, vr_db_transaction **transaction,
     created->active = true;
     *transaction = created;
     return true;
+}
+
+bool vr_db_transaction_begin(vr_db_pool *pool, vr_db_transaction **transaction, vr_error *error) {
+    return begin_transaction(pool, transaction, false, error);
+}
+
+bool vr_db_transaction_begin_read_only(vr_db_pool *pool, vr_db_transaction **transaction, vr_error *error) {
+    return begin_transaction(pool, transaction, true, error);
 }
 
 bool vr_db_transaction_query(vr_db_transaction *transaction, const char *sql,

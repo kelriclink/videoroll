@@ -10,6 +10,7 @@
 #include "videoroll/download_runtime.h"
 #include "videoroll/http_server.h"
 #include "videoroll/historical_p2_render.h"
+#include "videoroll/outbox_audit.h"
 #include "videoroll/outbox_publish_cleanup_dispatch.h"
 #include "videoroll/publish_timeout.h"
 #include "videoroll/render_recovery.h"
@@ -22,6 +23,7 @@
 #ifdef VR_HAVE_BACKEND_LIBRARIES
 #include <errno.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <sys/select.h>
 #include <time.h>
 #endif
@@ -59,6 +61,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s publish-batch-finished-tick\n", program);
     (void)printf("  %s publish-timeout-worker\n", program);
     (void)printf("  %s publish-timeout-tick\n", program);
+    (void)printf("  %s outbox-audit [--require-ready]\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
     (void)printf("  %s recover-failed-dubbing JOB_ID\n", program);
@@ -697,6 +700,45 @@ static int recover_failed_media(const char *job_id,bool dubbing) {
 #endif
 }
 
+static int outbox_audit(bool require_ready) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    const char *database_url = getenv("DATABASE_URL");
+    if (!database_url || !*database_url) {
+        (void)fprintf(stderr, "outbox audit: DATABASE_URL is required\n");
+        return 1;
+    }
+    vr_db_pool *db = NULL;
+    vr_error error;
+    if (!vr_db_pool_open(database_url, 1U, 10U, &db, &error)) {
+        (void)fprintf(stderr, "outbox audit: %s\n", error.message);
+        return 1;
+    }
+    char *report = NULL;
+    bool ready = false;
+    const bool audited = vr_outbox_audit(db, &report, &ready, &error);
+    vr_db_pool_close(db);
+    if (!audited) {
+        (void)fprintf(stderr, "outbox audit: %s\n", error.message);
+        return 1;
+    }
+    const bool printed = puts(report) != EOF && fflush(stdout) == 0;
+    free(report);
+    if (!printed) {
+        (void)fprintf(stderr, "outbox audit: unable to write report\n");
+        return 1;
+    }
+    if (require_ready && !ready) {
+        (void)fprintf(stderr, "Error: unresolved outbox delivery rows block cutover\n");
+        return 1;
+    }
+    return 0;
+#else
+    (void)require_ready;
+    (void)fprintf(stderr, "outbox-audit requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 int main(int argc, char **argv) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     /* Fixed self-exec resolver, no configuration or database initialization. */
@@ -713,6 +755,16 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "contract-audit") == 0) {
         return print_contract_audit();
+    }
+    if (strcmp(argv[1], "outbox-audit") == 0) {
+        if (argc == 2) return outbox_audit(false);
+        if (argc == 3 && strcmp(argv[2], "--require-ready") == 0) return outbox_audit(true);
+        if (argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"))) {
+            (void)printf("Usage: %s outbox-audit [--require-ready]\n", argv[0]);
+            return 0;
+        }
+        (void)fprintf(stderr, "Usage: %s outbox-audit [--require-ready]\n", argv[0]);
+        return 2;
     }
     if (strcmp(argv[1], "config-check") == 0 && argc == 2) {
         return config_check();

@@ -30,6 +30,8 @@ bool vr_db_query_params(vr_db_pool *pool, const char *sql,
                         vr_db_result **result, vr_error *error);
 bool vr_db_transaction_begin(vr_db_pool *pool, vr_db_transaction **transaction,
                              vr_error *error);
+bool vr_db_transaction_begin_read_only(vr_db_pool *pool, vr_db_transaction **transaction,
+                                       vr_error *error);
 bool vr_db_transaction_query(vr_db_transaction *transaction, const char *sql,
                              int parameter_count, const char *const values[],
                              vr_db_result **result, vr_error *error);
