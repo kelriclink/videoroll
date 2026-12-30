@@ -13,7 +13,19 @@ static yyjson_doc *parse(const char *s) {
     assert(d);
     return d;
 }
+extern char *at_page_text(const char *, size_t, bool);
 static void pure(void) {
+    char *plain = at_page_text("Fixture\nplain text", 18, false);
+    assert(plain && !strcmp(plain, "Fixture plain text"));
+    free(plain);
+    const char *html =
+        "<html><nav>NAV</nav><main><article>Technical evidence in body. This is a sufficiently long "
+        "and detailed technical description of an article to serve as a test fixture for structured "
+        "article processing. &amp; Source.<script>BAD</script></article></main></html>";
+    char *article = at_page_text(html, strlen(html), true);
+    assert(article && strstr(article, "Technical evidence") && !strstr(article, "NAV") &&
+           !strstr(article, "BAD"));
+    free(article);
     char hash[65];
     assert(vr_agent_provider_identity("search", "fixture", "key1", hash) &&
            !strcmp(hash, "516b9b580d73bb556c024a87c4eb1d931a60bb0ee5dbea741c8ba15c1859c3b7"));

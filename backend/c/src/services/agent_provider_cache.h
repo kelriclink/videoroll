@@ -20,4 +20,6 @@ bool at_reserve_http(at_session *, const char *kind, unsigned limit);
 typedef yyjson_doc *(*at_fetch)(at_session *, void *, double *);
 yyjson_doc *at_cached(at_session *, const char *provider, const char *key, unsigned ttl, unsigned slots,
                       at_fetch fetch, void *context);
+char *at_page_text(const char *, size_t, bool);
+yyjson_doc *at_page(const vr_agent_tools *, const vr_agent_job *, yyjson_val *, uint64_t, vr_error *);
 #endif

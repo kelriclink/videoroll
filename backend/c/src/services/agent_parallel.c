@@ -273,6 +273,37 @@ static yyjson_doc *specialist(at_session *s, child *c, yyjson_val *ck) {
         if (!ok)
             goto done;
     }
+    if (c->web && p->tools->page_enabled && yyjson_arr_size(ROOT(web))) {
+        yyjson_val *first = yyjson_arr_get(ROOT(web), 0), *saved = GET(ck, "page_receipt");
+        yyjson_doc *page = NULL;
+        if (!saved) {
+            int held = reserve(s, c->w->id, c->id, "page", "page_text");
+            if (held < 0)
+                goto done;
+            if (held) {
+                page = at_page(p->tools, p->job, first, s->deadline, s->error);
+                if (!page || !receipt(s, c->id, "page_text", "page_receipt", ROOT(page))) {
+                    yyjson_doc_free(page);
+                    goto done;
+                }
+                saved = ROOT(page);
+            }
+        }
+        if (saved && !yyjson_is_null(saved)) {
+            if (strcmp(at_text(saved, "url"), at_text(first, "url"))) {
+                yyjson_doc_free(page);
+                goto done;
+            }
+            yyjson_mut_doc *updated = yyjson_doc_mut_copy(web, NULL);
+            yyjson_mut_val *a = yyjson_mut_doc_get_root(updated);
+            bool ok = a && yyjson_mut_arr_replace(a, 0, yyjson_val_mut_copy(updated, saved));
+            yyjson_doc_free(web);
+            web = at_finish(updated, ok ? a : NULL);
+        }
+        yyjson_doc_free(page);
+        if (!web)
+            goto done;
+    }
     if (c->wiki) {
         wiki = retrieve(s, c, ck, "wiki_receipt", "wiki", "wiki_search", term, true);
         if (!wiki)
