@@ -8188,6 +8188,10 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (strcmp(context->service_role, "desktop_authorizer") == 0)
             return desktop_authorizer_dispatch(wsi, session, context);
 #endif
+        if (!strcmp(context->service_role, "orchestrator_api") &&
+            (!strcmp(session->path, "/desktop/authorize") ||
+             !strcmp(session->path, "/api/v1/desktop/authorize")))
+            return desktop_public_authorize(wsi, session, context);
         if (strcmp(context->service_role, "orchestrator_api") == 0 && desktop_grant_path(session))
             return desktop_grant_begin(wsi, session, context);
         if (strcmp(context->service_role,"egress_gateway")==0)
