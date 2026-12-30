@@ -14,6 +14,9 @@ typedef struct {
 
 int vr_terminal_cleanup_acquire(vr_db_pool *,vr_terminal_cleanup_lease *,
                                 const char **detail,vr_error *);
+/* Same lease, independent gate: never authorizes the physical cleanup API. */
+int vr_terminal_release_acquire(vr_db_pool *,vr_terminal_cleanup_lease *,
+                                const char **detail,vr_error *);
 bool vr_terminal_cleanup_renew(vr_db_pool *,vr_terminal_cleanup_lease *,vr_error *);
 bool vr_terminal_cleanup_release(vr_db_pool *,vr_terminal_cleanup_lease *,vr_error *);
 #endif
