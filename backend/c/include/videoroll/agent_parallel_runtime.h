@@ -19,6 +19,7 @@ static inline yyjson_doc *vr_agent_parallel_callback(void *ctx, const vr_agent_r
     vr_agent_tools tools = *(const vr_agent_tools *)ctx;
     tools.target_lang = rt->target_lang;
     tools.domain = rt->domain;
+    tools.collection = rt->collection;
     tools.max_web = rt->max_web;
     vr_agent_parallel_bridge bridge = {rt, run};
     vr_agent_parallel p = {.tools = &tools,

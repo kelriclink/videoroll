@@ -142,6 +142,18 @@ static void integration(const char *port, const char *endpoint) {
     yyjson_doc_free(d);
     yyjson_doc_free(terms);
     test_parallel(db, &t, &job);
+    sql(db,
+        "CREATE TABLE vr2_knowledge_items(id uuid,kind text,title text,content text,keywords "
+        "jsonb,confidence float,scope text,source_ref text,collection text,task_id text,retain_until "
+        "timestamptz,updated_at timestamptz);INSERT INTO vr2_knowledge_items "
+        "VALUES(gen_random_uuid(),'term','PCB','test','[]',1,'task',NULL,'test','t',NULL,now()),(gen_"
+        "random_uuid(),'term','PCB','other task','[]',1,'task',NULL,'test','other',NULL,now())");
+    t.native_enabled = true;
+    t.collection = "test";
+    d = vr_agent_retrieve(&t, &job, "search_knowledge", "PCB", 5000, &e);
+    assert(d && yyjson_arr_size(ROOT(d)) == 2 &&
+           yyjson_equals_str(yyjson_ptr_get(ROOT(d), "/1/content"), "test"));
+    yyjson_doc_free(d);
     pthread_t p[2];
     for (int i = 0; i < 2; i++)
         assert(!pthread_create(&p[i], NULL, worker, &t));

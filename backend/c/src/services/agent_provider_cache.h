@@ -22,4 +22,5 @@ yyjson_doc *at_cached(at_session *, const char *provider, const char *key, unsig
                       at_fetch fetch, void *context);
 char *at_page_text(const char *, size_t, bool);
 yyjson_doc *at_page(const vr_agent_tools *, const vr_agent_job *, yyjson_val *, uint64_t, vr_error *);
+yyjson_doc *at_native_hits(at_session *, const char *, const char *);
 #endif

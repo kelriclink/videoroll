@@ -78,11 +78,11 @@ yyjson_doc *vr_agent_reviewed(void *ctx, yyjson_val *terms, vr_error *e) {
         return at_read("[]");
     if (!t->conninfo || !*t->conninfo)
         return NULL;
-    PGconn *db =
-        PQconnectdbParams((const char *[]){"dbname", "connect_timeout", NULL},
-                          (const char *[]){t->conninfo, "5", NULL}, 1);
+    PGconn *db = PQconnectdbParams((const char *[]){"dbname", "connect_timeout", NULL},
+                                   (const char *[]){t->conninfo, "5", NULL}, 1);
     PGresult *setup = PQexec(db, "SET statement_timeout='3s'");
-    yyjson_doc *out = PQresultStatus(setup) == PGRES_COMMAND_OK ? original_hits(db, t, terms, NULL) : NULL;
+    yyjson_doc *out =
+        PQresultStatus(setup) == PGRES_COMMAND_OK ? original_hits(db, t, terms, NULL) : NULL;
     PQclear(setup);
     PQfinish(db);
     if (!out)
@@ -98,13 +98,14 @@ static yyjson_doc *knowledge(at_session *s, const vr_agent_tools *t, const char 
     bool ok = false;
     for (int k = 0; k < 2; k++) {
         vr_agent_lookup fn = k ? t->native : t->original;
-        if (!fn && (k || !t->original_enabled))
+        if (!fn && !(k ? t->native_enabled : t->original_enabled))
             continue;
         uint64_t now = at_now();
         if (now >= s->deadline)
             goto done;
-        rows[k] = fn ? fn(t->context, s->job, "search_knowledge", q, s->deadline - now, s->error)
-                     : original_hits(s->db, t, NULL, q);
+        rows[k] = fn  ? fn(t->context, s->job, "search_knowledge", q, s->deadline - now, s->error)
+                  : k ? at_native_hits(s, t->collection, q)
+                      : original_hits(s->db, t, NULL, q);
         yyjson_val *list = yyjson_doc_get_root(rows[k]), *v;
         size_t i, n;
         if (!yyjson_is_arr(list))

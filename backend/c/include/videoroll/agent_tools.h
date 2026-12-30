@@ -22,11 +22,12 @@ typedef yyjson_doc *(*vr_agent_lookup)(void *, const vr_agent_job *, const char 
                                        uint64_t, vr_error *);
 typedef struct {
     bool enabled, web_enabled, wiki_enabled, page_enabled;
-    bool original_enabled;
+    bool original_enabled, native_enabled;
     unsigned max_web, top_k;
-    const char *target_lang, *domain;
+    const char *target_lang, *domain, *collection;
     const char *conninfo, *endpoint, *api_key;
-    /* Read-only search adapters, in original then native order. NULL disables that source. */
+    /* Read-only search adapters, in original then native order. NULL selects built-in implementation if
+     * enabled. */
     vr_agent_lookup original, native;
     void *context;
 } vr_agent_tools;
