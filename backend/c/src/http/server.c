@@ -4271,6 +4271,11 @@ static int subtitle_job_handler(struct lws *wsi, vr_http_session *session,
                                session->request_body, session->request_body_length, &response, &error) :
         vr_subtitle_job_get(context->database, path + sizeof("/subtitle/jobs/") - 1U, &response, &error);
     if (status != 200) {
+        if (status == 400 && strcmp(session->method, "GET") == 0) {
+            char unused[37], message[VR_HTTP_PATH_CAPACITY + 256U];
+            if (!read_uuid_from_path(path, "/subtitle/jobs/", "job_id", NULL, unused, message))
+                return queue_response_with_type(wsi, session, 400U, message, "text/plain; charset=utf-8", NULL, NULL);
+        }
         char detail[300];
         const char *prefix = status == 400 ? "invalid input: " : status == 404 ? "resource not found: " :
                              status == 409 ? "conflict: " : "";
@@ -5983,6 +5988,11 @@ static int subtitle_report_handler(struct lws *wsi,vr_http_session *session,
         !vr_agent_uuid_parse(path+p,length-p-s,uuid)) {
         if (strcmp(context->service_role,"orchestrator_api")==0)
             return queue_response(wsi,session,404,"{\"detail\":\"subtitle browser operation not found\"}");
+        if (strcmp(session->method,"GET")==0) {
+            char unused[37],message[VR_HTTP_PATH_CAPACITY+256U];
+            if (!read_uuid_from_path(path,prefix,"task_id",suffix,unused,message))
+                return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
+        }
         return queue_response(wsi,session,400,"{\"detail\":\"invalid UUID\"}");
     }
     static const char hex[]="0123456789abcdef";
