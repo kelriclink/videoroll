@@ -28,6 +28,11 @@ void vr_db_pool_close(vr_db_pool *pool);
 bool vr_db_query_params(vr_db_pool *pool, const char *sql,
                         int parameter_count, const char *const values[],
                         vr_db_result **result, vr_error *error);
+/* Opt in for stable, repeatable reads only. Same text bindings and ownership;
+ * cache misses may use PQexecParams. Reserve vr_read_* statement names. */
+bool vr_db_query_prepared(vr_db_pool *pool, const char *sql,
+                          int parameter_count, const char *const values[],
+                          vr_db_result **result, vr_error *error);
 bool vr_db_transaction_begin(vr_db_pool *pool, vr_db_transaction **transaction,
                              vr_error *error);
 bool vr_db_transaction_begin_read_only(vr_db_pool *pool, vr_db_transaction **transaction,
@@ -35,6 +40,11 @@ bool vr_db_transaction_begin_read_only(vr_db_pool *pool, vr_db_transaction **tra
 bool vr_db_transaction_query(vr_db_transaction *transaction, const char *sql,
                              int parameter_count, const char *const values[],
                              vr_db_result **result, vr_error *error);
+/* Opt in for stable, repeatable reads only. Same text bindings and ownership;
+ * cache misses may use PQexecParams. Reserve vr_read_* statement names. */
+bool vr_db_transaction_query_prepared(vr_db_transaction *transaction, const char *sql,
+                                      int parameter_count, const char *const values[],
+                                      vr_db_result **result, vr_error *error);
 bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error);
 bool vr_db_transaction_rollback_checked(vr_db_transaction *transaction);
 void vr_db_transaction_rollback(vr_db_transaction *transaction);

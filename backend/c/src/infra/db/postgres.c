@@ -11,11 +11,24 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
+/* Admission stops at capacity: bound both client keys and server statements
+ * without DEALLOCATE round trips or eviction inside a caller's transaction. */
+#define READ_CACHE_SIZE 32U
+#define READ_SQL_LIMIT 16384U
+
 typedef struct {
+    char *sql;
+    int parameters;
+    bool disabled;
+} read_statement;
+
+typedef struct {
+    read_statement reads[READ_CACHE_SIZE];
     PGconn *connection;
     bool leased;
 } vr_db_connection;
@@ -43,6 +56,14 @@ struct vr_db_transaction {
     bool active;
 };
 
+static PGconn *detach_connection(vr_db_connection *slot) {
+    PGconn *connection = slot->connection;
+    for (size_t i = 0; i < READ_CACHE_SIZE; ++i) free(slot->reads[i].sql);
+    memset(slot->reads, 0, sizeof(slot->reads));
+    slot->connection = NULL;
+    return connection;
+}
+
 static bool connection_idle(PGconn *connection) {
     return connection != NULL && PQstatus(connection) == CONNECTION_OK &&
            PQtransactionStatus(connection) == PQTRANS_IDLE;
@@ -55,8 +76,7 @@ static void release_connection_checked(vr_db_pool *pool, size_t index, bool disc
     PGconn *retired = NULL;
     (void)pthread_mutex_lock(&pool->mutex);
     if (discard || !connection_idle(pool->connections[index].connection)) {
-        retired = pool->connections[index].connection;
-        pool->connections[index].connection = NULL;
+        retired = detach_connection(&pool->connections[index]);
     }
     pool->connections[index].leased = false;
     (void)pthread_cond_broadcast(&pool->available);
@@ -225,7 +245,7 @@ void vr_db_pool_close(vr_db_pool *pool) {
     (void)pthread_mutex_unlock(&pool->mutex);
     for (index = 0U; index < pool->connection_count; ++index) {
         if (pool->connections[index].connection != NULL) {
-            PQfinish(pool->connections[index].connection);
+            PQfinish(detach_connection(&pool->connections[index]));
         }
     }
     (void)pthread_cond_destroy(&pool->available);
@@ -234,12 +254,89 @@ void vr_db_pool_close(vr_db_pool *pool) {
     free(pool);
 }
 
-static bool execute_query(PGconn *connection, const char *sql, int parameter_count,
-                          const char *const values[], PGresult **result,
+static bool cache_command(PGconn *connection, const char *command) {
+    PGresult *r = PQexec(connection, command);
+    bool ok = r && PQresultStatus(r) == PGRES_COMMAND_OK;
+    PQclear(r);
+    return ok;
+}
+
+/* The lease exclusively owns this session, including across transaction calls.
+ * A failed Parse or Bind aborts a PostgreSQL transaction; only retry after
+ * restoring the savepoint. Never replay general execution/transport errors. */
+static PGresult *execute_read(vr_db_connection *slot, const char *sql, int count,
+                              const char *const values[]) {
+    PGconn *c = slot->connection;
+    const bool in_tx = PQtransactionStatus(c) == PQTRANS_INTRANS;
+    size_t index = READ_CACHE_SIZE;
+    char name[32];
+    PGresult *r;
+    if (strnlen(sql, READ_SQL_LIMIT + 1U) > READ_SQL_LIMIT) goto plain;
+    for (size_t i = 0; i < READ_CACHE_SIZE; ++i) {
+        read_statement *entry = &slot->reads[i];
+        if (entry->disabled) continue;
+        if (!entry->sql) {
+            if (index == READ_CACHE_SIZE) index = i;
+        } else if (entry->parameters == count && strcmp(entry->sql, sql) == 0) {
+            index = i;
+            break;
+        }
+    }
+    if (index == READ_CACHE_SIZE) goto plain;
+    read_statement *entry = &slot->reads[index];
+    (void)snprintf(name, sizeof(name), "vr_read_%zu", index);
+    if (in_tx && !cache_command(c, "SAVEPOINT vr_read_guard")) return NULL;
+    if (!entry->sql) {
+        char *key = strdup(sql);
+        if (!key) goto release;
+        r = PQprepare(c, name, sql, count, NULL);
+        if (!r || PQresultStatus(r) != PGRES_COMMAND_OK) {
+            free(key);
+            if (!r || PQstatus(c) != CONNECTION_OK) return r;
+            const char *state = PQresultErrorField(r, PG_DIAG_SQLSTATE);
+            if (state && strcmp(state, "42P05") == 0) entry->disabled = true;
+            goto recover;
+        }
+        PQclear(r);
+        entry->sql = key;
+        entry->parameters = count;
+    }
+    r = PQexecPrepared(c, name, count, values, NULL, NULL, 0);
+    if (!r) return NULL;
+    if (PQresultStatus(r) == PGRES_FATAL_ERROR) {
+        const char *state = PQresultErrorField(r, PG_DIAG_SQLSTATE);
+        const char *routine = PQresultErrorField(r, PG_DIAG_SOURCE_FUNCTION);
+        if (state && strcmp(state, "26000") == 0) {
+            free(entry->sql); /* DEALLOCATE ALL: slot name can be reused. */
+            entry->sql = NULL;
+        } else if (state && strcmp(state, "0A000") == 0 && routine &&
+                   (strcmp(routine, "RevalidateCachedQuery") == 0 ||
+                    strcmp(routine, "RevalidateCachedPlan") == 0)) {
+            entry->disabled = true; /* Changed result shape; name still exists. */
+        } else return r;
+        goto recover;
+    }
+    if (in_tx && !cache_command(c, "RELEASE SAVEPOINT vr_read_guard")) {
+        PQclear(r);
+        return NULL;
+    }
+    return r;
+recover:
+    if (in_tx && !cache_command(c, "ROLLBACK TO SAVEPOINT vr_read_guard")) return r;
+    PQclear(r);
+release:
+    if (in_tx && !cache_command(c, "RELEASE SAVEPOINT vr_read_guard")) return NULL;
+plain:
+    return PQexecParams(c, sql, count, NULL, values, NULL, NULL, 0);
+}
+
+static bool execute_query(vr_db_connection *slot, bool prepared, const char *sql,
+                          int parameter_count, const char *const values[], PGresult **result,
                           vr_db_result_kind *kind, vr_error *error) {
-    PGresult *query_result;
     ExecStatusType status;
-    query_result = PQexecParams(connection, sql, parameter_count, NULL, values, NULL, NULL, 0);
+    PGresult *query_result = prepared
+        ? execute_read(slot, sql, parameter_count, values)
+        : PQexecParams(slot->connection, sql, parameter_count, NULL, values, NULL, NULL, 0);
     if (query_result == NULL) {
         vr_error_set(error, VR_ERROR_INTERNAL, "PostgreSQL query failed");
         return false;
@@ -312,8 +409,7 @@ static void rec_release(vr_db_recommend_read *r,bool discard){
     if(!r->pool)return;
     vr_db_pool *p=r->pool;
     if(discard){
-        PGconn *c=p->connections[0].connection;
-        p->connections[0].connection=NULL;
+        PGconn *c=detach_connection(&p->connections[0]);
         if(c){
             int fd=PQsocket(c);
             /* libpq owns fd; never close the numeric fd directly. Stop
@@ -526,7 +622,7 @@ void vr_db_recommend_read_abort(vr_db_recommend_read **owned){
     vr_error e={0};(void)vr_db_recommend_read_finish(owned,&e);
 }
 
-bool vr_db_query_params(vr_db_pool *pool, const char *sql,
+static bool pool_query(bool prepared, vr_db_pool *pool, const char *sql,
                         int parameter_count, const char *const values[],
                         vr_db_result **result, vr_error *error) {
     PGresult *query_result = NULL;
@@ -543,13 +639,25 @@ bool vr_db_query_params(vr_db_pool *pool, const char *sql,
     if (!acquire_connection(pool, pool->acquire_timeout_seconds, &connection_index, error)) {
         return false;
     }
-    if (!execute_query(pool->connections[connection_index].connection, sql,
+    if (!execute_query(&pool->connections[connection_index], prepared, sql,
                        parameter_count, values, &query_result, &kind, error)) {
         release_connection(pool, connection_index);
         return false;
     }
     *result = wrap_result(pool, connection_index, query_result, kind, true, error);
     return *result != NULL;
+}
+
+bool vr_db_query_params(vr_db_pool *pool, const char *sql,
+                        int parameter_count, const char *const values[],
+                        vr_db_result **result, vr_error *error) {
+    return pool_query(false, pool, sql, parameter_count, values, result, error);
+}
+
+bool vr_db_query_prepared(vr_db_pool *pool, const char *sql,
+                          int parameter_count, const char *const values[],
+                          vr_db_result **result, vr_error *error) {
+    return pool_query(true, pool, sql, parameter_count, values, result, error);
 }
 
 static bool begin_transaction(vr_db_pool *pool, vr_db_transaction **transaction,
@@ -602,9 +710,9 @@ bool vr_db_transaction_begin_read_only(vr_db_pool *pool, vr_db_transaction **tra
     return begin_transaction(pool, transaction, true, error);
 }
 
-bool vr_db_transaction_query(vr_db_transaction *transaction, const char *sql,
-                             int parameter_count, const char *const values[],
-                             vr_db_result **result, vr_error *error) {
+static bool transaction_query(bool prepared, vr_db_transaction *transaction, const char *sql,
+                              int parameter_count, const char *const values[],
+                              vr_db_result **result, vr_error *error) {
     PGresult *query_result = NULL;
     vr_db_result_kind kind;
     if (transaction == NULL || !transaction->active || result == NULL || sql == NULL ||
@@ -615,13 +723,25 @@ bool vr_db_transaction_query(vr_db_transaction *transaction, const char *sql,
     }
     *result = NULL;
     vr_error_clear(error);
-    if (!execute_query(transaction->pool->connections[transaction->connection_index].connection,
-                       sql, parameter_count, values, &query_result, &kind, error)) {
+    if (!execute_query(&transaction->pool->connections[transaction->connection_index],
+                       prepared, sql, parameter_count, values, &query_result, &kind, error)) {
         return false;
     }
     *result = wrap_result(transaction->pool, transaction->connection_index,
                           query_result, kind, false, error);
     return *result != NULL;
+}
+
+bool vr_db_transaction_query(vr_db_transaction *transaction, const char *sql,
+                             int parameter_count, const char *const values[],
+                             vr_db_result **result, vr_error *error) {
+    return transaction_query(false, transaction, sql, parameter_count, values, result, error);
+}
+
+bool vr_db_transaction_query_prepared(vr_db_transaction *transaction, const char *sql,
+                                      int parameter_count, const char *const values[],
+                                      vr_db_result **result, vr_error *error) {
+    return transaction_query(true, transaction, sql, parameter_count, values, result, error);
 }
 
 bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error) {
