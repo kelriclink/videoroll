@@ -163,8 +163,11 @@ typedef struct {
     atomic_bool stopping;
 } vr_http_bili_state;
 
+typedef enum { RAW_OTHER, RAW_LITERAL, RAW_ESCAPED } vr_raw_match;
+
 typedef struct {
     char path[VR_HTTP_PATH_CAPACITY];
+    vr_raw_match raw_match;
     char method[VR_HTTP_METHOD_CAPACITY];
     char *response;
     char *request_body;
@@ -1045,6 +1048,52 @@ static void reset_session(vr_http_session *session) {
     vr_crypto_clear(session->response, session->response_length);
     free(session->response);
     memset(session, 0, sizeof(*session));
+}
+
+/* LWS 4.3.5 normalizes the URI before any HTTP callback. Keep a bounded
+ * prefix of the GET request line per accepted HTTP/1 socket, never query
+ * bytes or headers. opaque_user_data belongs to realtime, not this parser. */
+typedef struct {
+    unsigned char prefix[sizeof("GET ") + 3U * sizeof("/api/v1/subtitle/agents/videos")];
+    size_t used;
+    bool stopped, complete;
+} vr_raw_target;
+
+static void observe_target(vr_raw_target *target, const unsigned char *buf, int len) {
+    static const char get[] = "GET ";
+    for (int i = 0; i < len && !target->stopped; ++i) {
+        unsigned char c = buf[i];
+        if (target->used < sizeof(get)-1U) {
+            if (c != get[target->used]) { target->stopped = true; break; }
+        } else if (c == '?' || c == ' ') {
+            target->complete = target->stopped = true;
+            break;
+        } else if (c <= ' ' || target->used == sizeof(target->prefix)) {
+            target->stopped = true;
+            break;
+        }
+        target->prefix[target->used++] = c;
+    }
+}
+
+/* Compare against the normalized path. Axum's gateway may decode letters
+ * within a segment, but never an encoded separator. */
+static vr_raw_match match_target(const vr_raw_target *target, const char *uri, int len) {
+    if (!target || !target->complete) return RAW_OTHER;
+    static const char hex[] = "0123456789ABCDEF";
+    size_t pos = sizeof("GET ")-1U;
+    vr_raw_match result = RAW_LITERAL;
+    for (int i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)uri[i];
+        if (pos == target->used) return RAW_OTHER;
+        if (target->prefix[pos] == c) { ++pos; continue; }
+        if (c == '/' || target->prefix[pos] != '%' || target->used-pos < 3U ||
+            toupper(target->prefix[pos+1U]) != hex[c >> 4] ||
+            toupper(target->prefix[pos+2U]) != hex[c & 15U]) return RAW_OTHER;
+        pos += 3U;
+        result = RAW_ESCAPED;
+    }
+    return pos == target->used ? result : RAW_OTHER;
 }
 
 static const char *contract_path(const char *path) {
@@ -2406,21 +2455,9 @@ static bool first_strict_content_type(struct lws *wsi,char content_type[VR_HTTP_
     return true;
 }
 
-static bool worker_json_content_type(struct lws *wsi) {
-    char content_type[VR_HTTP_HEADER_CAPACITY];
-    if(!first_strict_content_type(wsi,content_type)||strncasecmp(content_type,"application/",12U)!=0)return false;
-    const char *subtype=content_type+12U;
-    const char *p=subtype;
-    const char *plus=NULL;
-    while (*p && *p!=';') {
-        if (!bili_mime_token((unsigned char)*p)) return false;
-        if (*p=='+' && p>subtype) plus=p;
-        ++p;
-    }
-    if (p==subtype) return false;
-    const char *base_end=plus?plus:p;
-    if (!((base_end-subtype==4 && strncasecmp(subtype,"json",4U)==0) ||
-          (plus && p-plus==5 && strncasecmp(plus+1,"json",4U)==0))) return false;
+/* Axum Json and Multipart both parse the entire mime::Mime parameter list. */
+static bool mime_parameters_valid(const char *p, bool require_boundary) {
+    bool boundary=false;
     if (*p==';') ++p;
     while (*p) {
         while (*p==' ') ++p;
@@ -2428,6 +2465,7 @@ static bool worker_json_content_type(struct lws *wsi) {
         const char *name=p;
         while (bili_mime_token((unsigned char)*p)) ++p;
         if (p==name || *p!='=') return false;
+        if (p-name==8 && !strncasecmp(name,"boundary",8U)) boundary=true;
         ++p;
         if (*p=='"') {
             ++p;
@@ -2450,7 +2488,25 @@ static bool worker_json_content_type(struct lws *wsi) {
         if (*p==';') ++p;
         else if (*p) return false;
     }
-    return true;
+    return !require_boundary || boundary;
+}
+
+static bool worker_json_content_type(struct lws *wsi) {
+    char content_type[VR_HTTP_HEADER_CAPACITY];
+    if(!first_strict_content_type(wsi,content_type)||strncasecmp(content_type,"application/",12U)!=0)return false;
+    const char *subtype=content_type+12U;
+    const char *p=subtype;
+    const char *plus=NULL;
+    while (*p && *p!=';') {
+        if (!bili_mime_token((unsigned char)*p)) return false;
+        if (*p=='+' && p>subtype) plus=p;
+        ++p;
+    }
+    if (p==subtype) return false;
+    const char *base_end=plus?plus:p;
+    if (!((base_end-subtype==4 && strncasecmp(subtype,"json",4U)==0) ||
+          (plus && p-plus==5 && strncasecmp(plus+1,"json",4U)==0))) return false;
+    return mime_parameters_valid(p, false);
 }
 static int start_bili_job(struct lws *wsi,vr_http_session *session,
                                    const vr_http_context *context,bool categories,
@@ -2853,6 +2909,10 @@ static bool alert_uuid_from_path(const char *path, const char *suffix,
 
 static int respond_alert_service_error(struct lws *wsi, vr_http_session *session,
                                        const vr_error *error) {
+    if (error->code == VR_ERROR_INVALID_ARGUMENT && strcmp(error->message, "invalid alert report payload") == 0) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid input: invalid alert report payload\"}");
+    }
     if (error->code == VR_ERROR_INVALID_CONFIGURATION) {
         return queue_response(wsi, session, 422U,
                               "{\"detail\":\"invalid alert report body\"}");
@@ -2863,7 +2923,7 @@ static int respond_alert_service_error(struct lws *wsi, vr_http_session *session
     }
     if (error->code == VR_ERROR_NOT_FOUND) {
         return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
-                              "{\"detail\":\"alert not found\"}");
+                              "{\"detail\":\"resource not found: alert not found\"}");
     }
     return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                           "{\"detail\":\"internal server error\"}");
@@ -2929,7 +2989,7 @@ static int alerts_handler(struct lws *wsi, vr_http_session *session,
              memchr(status, '\0', (size_t)status_length) != NULL ||
              !valid_alert_status(status))) {
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"invalid alert status\"}");
+                                  "{\"detail\":\"invalid input: invalid alert status\"}");
         }
         limit_length = lws_get_urlarg_by_name_safe(wsi, "limit", raw_limit,
                                                     (int)sizeof(raw_limit));
@@ -2937,13 +2997,13 @@ static int alerts_handler(struct lws *wsi, vr_http_session *session,
             long long parsed;
             if (limit_length == 0 || (size_t)limit_length >= sizeof(raw_limit) - 1U) {
                 return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                      "{\"detail\":\"alert limit must be 1..1000\"}");
+                                      "{\"detail\":\"invalid input: alert limit must be 1..1000\"}");
             }
             errno = 0;
             parsed = strtoll(raw_limit, &end, 10);
             if (errno != 0 || end == raw_limit || *end != '\0' || parsed < 1 || parsed > 1000) {
                 return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                      "{\"detail\":\"alert limit must be 1..1000\"}");
+                                      "{\"detail\":\"invalid input: alert limit must be 1..1000\"}");
             }
             limit = (int64_t)parsed;
         }
@@ -6617,43 +6677,31 @@ static int sau_native_session_handler(struct lws *wsi,vr_http_session *session,v
     }
     return start_deferred_job(wsi,session,context,true,NULL,id,false,false,false,false,false,true);
 }
-/* Axum Multipart validates only the media header, then wraps the body in a
- * lazy stream. In the disabled original handler, next_field is never called.
- * Qualify the canonical one-boundary subset only; do not consume even one
- * byte of an import body, and hold ambiguous MIME variants as unsupported. */
+/* Disabled import stops at Axum's lazy Multipart extractor. Never use
+ * this header-only check to admit an upload or interpret its body. */
+static bool sau_has_form_boundary(struct lws *wsi) {
+    char media[VR_HTTP_HEADER_CAPACITY];
+    static const char type[]="multipart/form-data";
+    if(!first_strict_content_type(wsi,media) || strncasecmp(media,type,sizeof(type)-1U))
+        return false;
+    const char *p=media+sizeof(type)-1U;
+    /* mime::Mime::subtype excludes a structured suffix. */
+    if(*p=='+') {
+        ++p;
+        while(bili_mime_token((unsigned char)*p) && *p!='+') ++p;
+    }
+    return *p==';' && mime_parameters_valid(p,true);
+}
+
 static int sau_native_import_disabled(struct lws *wsi,vr_http_session *session){
     static const char boundary_error[]="Invalid `boundary` for `multipart/form-data` request";
-    static const char hold[]="{\"detail\":\"C native SAU operation is not migrated yet\"}";
     /* Rust Path<String> is extracted before Multipart, including UTF-8. */
     int32_t n=(int32_t)strlen(session->path),at=0;
     while(at<n){UChar32 cp;U8_NEXT((const uint8_t*)session->path,at,n,cp);
         if(cp<0)return sau_native_reply(wsi,session,400U,
             "Invalid URL: Invalid UTF-8 in `account_id`","text/plain; charset=utf-8");}
-    if(lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE)<=0)
+    if(!sau_has_form_boundary(wsi))
         return sau_native_reply(wsi,session,400U,boundary_error,"text/plain; charset=utf-8");
-    char media[VR_HTTP_HEADER_CAPACITY];
-    if(!first_strict_content_type(wsi,media)||lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,1)>0)
-        return sau_native_reply(wsi,session,501U,hold,"application/json");
-    if(!strcasecmp(media,"application/json")||!strcasecmp(media,"text/plain")||
-       !strcasecmp(media,"application/x-www-form-urlencoded")||!strcasecmp(media,"multipart/form-data"))
-        return sau_native_reply(wsi,session,400U,boundary_error,"text/plain; charset=utf-8");
-    static const char prefix[]="multipart/form-data;";
-    if(strncasecmp(media,prefix,sizeof(prefix)-1U))
-        return sau_native_reply(wsi,session,501U,hold,"application/json");
-    const char *p=media+sizeof(prefix)-1U;
-    while(*p==' ')++p;
-    if(strncasecmp(p,"boundary=",9U))return sau_native_reply(wsi,session,501U,hold,"application/json");
-    p+=9U;size_t len=strlen(p);
-    if(*p=='"'){
-        if(len<2U||p[len-1U]!='"')return sau_native_reply(wsi,session,501U,hold,"application/json");
-        ++p;len-=2U;
-    }
-    /* Exact bounded header-only grammar. The shared dictionary token
-     * parser excludes bare underscore, which original mime accepts. */
-    bool canonical=len>0U&&len<=70U;
-    for(size_t i=0;canonical&&i<len;++i){unsigned char c=(unsigned char)p[i];
-        canonical=(c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_';}
-    if(!canonical)return sau_native_reply(wsi,session,501U,hold,"application/json");
     /* This path is used when C account import is disabled. */
     return sau_native_reply(wsi,session,409U,
         "{\"detail\":\"conflict: native SAU account check worker not explicitly enabled\"}","application/json");
@@ -7061,6 +7109,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return subtitle_job_handler(wsi, session, context, path);
         if (strcmp(session->method, "GET") == 0 &&
             strcmp(route->handler, "list_sources") == 0) {
+            if (session->raw_match != RAW_LITERAL)
+                return queue_response(wsi, session, 404U, "{\"detail\":\"Not Found\"}");
             return youtube_sources_handler(wsi, session, context, route->handler);
         }
         if (strcmp(session->method, "POST") == 0 &&
@@ -7653,6 +7703,16 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             status>=500?"internal server error":error.message);
         return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
     }
+    /* After browser authentication, before either static GET reaches SQL.
+     * Encoded letters pass the gateway but miss the native static router. */
+    if (!strcmp(session->method, "GET") && session->raw_match != RAW_LITERAL &&
+        (!strcmp(path, "/youtube/sources") || !strcmp(path, "/subtitle/agents/videos"))) {
+        if (session->raw_match == RAW_ESCAPED)
+            return queue_header_only(wsi, 404U, 0U, NULL, NULL);
+        return queue_response(wsi, session, 404U, !strcmp(path, "/youtube/sources") ?
+            "{\"detail\":\"youtube browser operation not found\"}" :
+            "{\"detail\":\"subtitle browser operation not found\"}");
+    }
     /* Concrete canonical YouTube GET/POST/PATCH/DELETE adapters own the
      * allowed operations. Deny remaining wildcards after browser auth;
      * never forward arbitrary decoded paths or expand raw-target trust. */
@@ -8137,6 +8197,11 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     vr_http_context *context = lws_context_user(lws_get_context(wsi));
 
     switch (reason) {
+    case LWS_CALLBACK_SERVER_NEW_CLIENT_INSTANTIATED:
+        if (context && (!strcmp(context->service_role, "orchestrator_api") ||
+                        !strcmp(context->service_role, "youtube_ingest")))
+            lws_set_opaque_parent_data(wsi, calloc(1, sizeof(vr_raw_target)));
+        return 0;
     case LWS_CALLBACK_HTTP_CONFIRM_UPGRADE:
         if (context && strcmp(context->service_role, "desktop_authorizer") == 0) return -1;
         if(context&&!strcmp(context->service_role,"orchestrator_api"))
@@ -8156,6 +8221,10 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         return vr_realtime_writeable(wsi,lws_get_opaque_user_data(wsi));
     case LWS_CALLBACK_CLOSED:
     case LWS_CALLBACK_WSI_DESTROY: {
+        if (reason == LWS_CALLBACK_WSI_DESTROY) {
+            free(lws_get_opaque_parent_data(wsi));
+            lws_set_opaque_parent_data(wsi, NULL);
+        }
         vr_realtime_session *rt=lws_get_opaque_user_data(wsi);
         if(rt){lws_set_opaque_user_data(wsi,NULL);vr_realtime_close(&rt);}
         return 0;
@@ -8171,6 +8240,9 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         }
         if(session->dictionary_early_response&&session->response_pending)return -1;
         reset_session(session);
+        vr_raw_target *target = lws_get_opaque_parent_data(wsi);
+        session->raw_match = match_target(target, uri, uri_length);
+        if (target) memset(target, 0, sizeof(*target)); /* next keep-alive request */
         if ((size_t)uri_length >= sizeof(session->path)) {
             return queue_response(wsi, session, HTTP_STATUS_REQ_URI_TOO_LONG,
                                   "{\"detail\":\"URI too long\"}");
@@ -8193,6 +8265,10 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (strcmp(context->service_role, "desktop_authorizer") == 0)
             return desktop_authorizer_dispatch(wsi, session, context);
 #endif
+        if (!strcmp(context->service_role, "orchestrator_api") &&
+            (!strcmp(session->path, "/desktop/authorize") ||
+             !strcmp(session->path, "/api/v1/desktop/authorize")))
+            return desktop_public_authorize(wsi, session, context);
         if (strcmp(context->service_role, "orchestrator_api") == 0 && desktop_grant_path(session))
             return desktop_grant_begin(wsi, session, context);
         if (strcmp(context->service_role,"egress_gateway")==0)
@@ -8428,6 +8504,18 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     default:
         return lws_callback_http_dummy(wsi, reason, user, input, length);
     }
+}
+
+/* Private signed-enum ABI verified against LWS 4.3.5. Never change the
+ * parser's input, consumption count, return code or client-side parsing. */
+extern int __real_lws_parse(struct lws *, unsigned char *, int *);
+int __wrap_lws_parse(struct lws *wsi, unsigned char *buf, int *len) {
+    const struct lws_protocols *protocol = lws_get_protocol(wsi);
+    if (protocol && protocol->callback == vr_lws_callback) {
+        vr_raw_target *target = lws_get_opaque_parent_data(wsi);
+        if (target) observe_target(target, buf, *len);
+    }
+    return __real_lws_parse(wsi, buf, len);
 }
 
 /* Opt-in filesystem listener. The role owner and root are trusted; the

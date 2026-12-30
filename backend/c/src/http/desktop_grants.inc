@@ -44,6 +44,28 @@ static bool desktop_grant_path(const vr_http_session *session) {
     return strcmp(session->path, "/api/v1/desktop/grants") == 0;
 }
 
+/* Browser requests have no trusted proxy scope. Match Rust's Cookie-first
+ * denial without ever taking X-Original-URI or grant headers from TCP. Only
+ * desktop_authorizer_dispatch may authorize and consume a reconnect. */
+static bool desktop_cookie_authorized(struct lws *wsi, const vr_http_context *context) {
+    vr_desktop_http_cookies cookies = {0};
+    const bool authorized = desktop_http_cookie_fields(wsi, &cookies) &&
+        vr_desktop_grants_v1_preflight(context->database, context->config->legacy_internal_secret,
+            cookies.fields, cookies.count) == 200U;
+    vr_crypto_clear(&cookies, sizeof(cookies));
+    return authorized;
+}
+
+static int desktop_public_authorize(struct lws *wsi, vr_http_session *session,
+                                    const vr_http_context *context) {
+    session->desktop_grant_request = true;
+    if (strcmp(session->method, "GET") && strcmp(session->method, "HEAD"))
+        return queue_response_with_type_allow(wsi, session, 405U, "", NULL, NULL, NULL, "GET,HEAD");
+    return desktop_cookie_authorized(wsi, context)
+        ? queue_render_management_detail(wsi, session, 403U, "forbidden: desktop path is not authorized")
+        : queue_render_management_detail(wsi, session, 401U, "not authorized");
+}
+
 static unsigned desktop_grant_length(struct lws *wsi, size_t *expected) {
     const enum lws_token_indexes cl = WSI_TOKEN_HTTP_CONTENT_LENGTH;
     const enum lws_token_indexes te = WSI_TOKEN_HTTP_TRANSFER_ENCODING;
@@ -111,12 +133,8 @@ static int desktop_grant_begin(struct lws *wsi, vr_http_session *session,
     session->desktop_grant_request = true;
     if (strcmp(session->method, "POST"))
         return queue_response_with_type_allow(wsi, session, 405U, "", NULL, NULL, NULL, "POST");
-    vr_desktop_http_cookies cookies = {0};
-    const bool authorized = desktop_http_cookie_fields(wsi, &cookies) &&
-        vr_desktop_grants_v1_preflight(context->database, context->config->legacy_internal_secret,
-            cookies.fields, cookies.count) == 200U;
-    vr_crypto_clear(&cookies, sizeof(cookies));
-    if (!authorized) return queue_render_management_detail(wsi, session, 401U, "not authorized");
+    if (!desktop_cookie_authorized(wsi, context))
+        return queue_render_management_detail(wsi, session, 401U, "not authorized");
     const unsigned status = desktop_grant_length(wsi, &session->desktop_grant_expected);
     if (status != 200U)
         return queue_render_management_detail(wsi, session, status, status == 413U

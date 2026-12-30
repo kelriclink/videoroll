@@ -352,6 +352,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_reports.c
         src/services/subtitle_context_memory.c
         src/services/subtitle_context_delta.c
+        src/services/agent_runtime.c
+        src/services/agent_runtime_db.c
+        src/services/agent_runtime_model.c
         src/services/agent_verification.c
         src/services/desktop_grants_policy.c
         src/services/desktop_grants.c
@@ -777,6 +780,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_db_prepared_cache_test tests/db_prepared_cache.c)
     target_link_libraries(vr_db_prepared_cache_test PRIVATE vr_db vr_app)
     target_compile_options(vr_db_prepared_cache_test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-UNDEBUG>)
+    add_executable(vr_db_commit_checked_test tests/db_commit_checked.c)
+    target_link_libraries(vr_db_commit_checked_test PRIVATE vr_db vr_app)
+    target_compile_options(vr_db_commit_checked_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-UNDEBUG>)
     add_executable(vr_db_commit_test tests/db_commit.c)
     target_link_libraries(vr_db_commit_test PRIVATE vr_db vr_app)
@@ -1269,6 +1276,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_manual_publish_admission_driver PRIVATE vr_services)
         target_compile_options(vr_manual_publish_admission_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     endif()
+    add_executable(vr_agent_runtime_fixture tests/agent_runtime_fixture.c)
+    target_link_libraries(vr_agent_runtime_fixture PRIVATE vr_services Threads::Threads)
+    target_compile_options(vr_agent_runtime_fixture PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+    add_test(NAME agent_runtime_disabled COMMAND vr_agent_runtime_fixture)
     add_executable(vr_agent_verification_test tests/agent_verification.c)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
@@ -1912,6 +1923,23 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_compile_definitions(vr_http PRIVATE VR_WITH_SAU_CHECK_PROXY)
         set_property(SOURCE src/services/social_accounts.c APPEND PROPERTY COMPILE_DEFINITIONS VR_WITH_SAU_CHECK_PROXY)
     endif()
+    # The shared LWS hides lws_parse. Resolve the HTTP server against its
+    # matching archive first so the linker can observe request targets.
+    include(CheckLinkerFlag)
+    check_linker_flag(C "LINKER:--wrap=lws_parse" VR_LD_WRAP_LWS_PARSE)
+    if(NOT VR_LD_WRAP_LWS_PARSE)
+        message(FATAL_ERROR "HTTP raw path fidelity requires GNU ld compatible --wrap=lws_parse")
+    endif()
+    set(VR_LWS_ARCHIVE "${LIBWEBSOCKETS_LIBDIR}/libwebsockets.a")
+    if(NOT LIBWEBSOCKETS_VERSION MATCHES "^4[.]3[.]5(-|$)" OR NOT EXISTS "${VR_LWS_ARCHIVE}")
+        message(FATAL_ERROR "HTTP raw path fidelity requires libwebsockets 4.3.5 static archive (private parser ABI)")
+    endif()
+    find_package(ZLIB REQUIRED)
+    # vr_external_deps can also reach executables before vr_http. Replace
+    # the pkg-config library at its source, keeping non-HTTP fixtures intact.
+    set_property(TARGET PkgConfig::LIBWEBSOCKETS PROPERTY INTERFACE_LINK_LIBRARIES
+        "$<IF:$<IN_LIST:vr_http,$<TARGET_PROPERTY:LINK_LIBRARIES>>,${VR_LWS_ARCHIVE};OpenSSL::SSL;ZLIB::ZLIB;cap,${LIBWEBSOCKETS_LINK_LIBRARIES}>")
+    target_link_options(vr_http INTERFACE "LINKER:--wrap=lws_parse")
     target_link_libraries(vr_http PUBLIC vr_contracts vr_app vr_auth vr_db vr_json vr_services vr_external_deps)
     target_compile_options(vr_http PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>

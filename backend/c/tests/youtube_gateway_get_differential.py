@@ -2,9 +2,13 @@
 """Browser GET wildcard refusal and standalone YouTube HMAC boundary.
 
 Actual paired Rust/C API + standalone youtube-ingest roles, isolated PG18,
-synthetic source rows, no network/platform/yt-dlp. Direct LWS raw alias
-mismatches are a known cutover blocker, not accepted contract parity.
+synthetic source rows, no external network/platform/yt-dlp. Require raw
+alias parity in default and strict runs.
 """
+import http.client
+import json
+import socket
+import time
 from uuid import uuid4
 
 from knowledge_canonical_get_differential import API_HEADER, SERVICE_HEADER
@@ -33,6 +37,33 @@ def seed(f):
 
 TABLES = ("youtube_sources", "tasks", "ingested_videos", "pipeline_runs", "vr2_workflows",
           "vr2_events", "operation_inbox", "outbox_events", "app_settings")
+
+
+def fragmented_keepalive(port, prefix, auth, canonical):
+    # Keep the same socket across a normal GET, two aliases and recovery.
+    # Split inside an escape and before the query. No header can authorize
+    # a different raw path; test both directions with X-Original-URI.
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for parts, expected in (
+            ((CANONICAL, "?q=%3F%2F"), canonical),
+            (("/youtube/%7", "3ources?limit=1"), (404, None, b"") if prefix else NOT_FOUND),
+            (("/youtube/", "/sources"), DENIED if prefix else NOT_FOUND),
+            (("/youtube/", "sources"), canonical),
+        ):
+            original = "/youtube/./sources" if expected is canonical else CANONICAL
+            headers = {**auth, "Host": "127.0.0.1", "X-Original-URI": prefix + original}
+            sock.sendall(f"GET {prefix}{parts[0]}".encode())
+            time.sleep(.03)
+            fields = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+            sock.sendall(f"{parts[1]} HTTP/1.1\r\n{fields}\r\n".encode())
+            with http.client.HTTPResponse(sock) as response:
+                response.begin()
+                media = response.getheader("Content-Type")
+                body = response.read(1048577)
+                assert len(body) <= 1048576 and response.getheader("Location") is None
+                actual = response.status, media, json.loads(body) if media == JSON else body
+                assert same(actual, expected), (prefix, parts, actual, expected)
 
 
 def run(f, api, service, ids, before):
@@ -66,7 +97,7 @@ def run(f, api, service, ids, before):
             exact(ports, prefix + CANONICAL + suffix, auth, canonical)
 
     detail = CANONICAL + "/" + ids[0]
-    denied = (detail, CANONICAL + "/", "/youtube/scan", "/youtube/ingest", detail + "/scan",
+    denied = (detail, CANONICAL + "/", "/youtube/Sources", "/youtube/scan", "/youtube/ingest", detail + "/scan",
               detail + "/scan/start", "/youtube/unknown", CANONICAL + "%3Fjunk",
               CANONICAL + "%23junk", CANONICAL + "%25", "/youtube/%FF",
               "/youtube/https:%2F%2Fexample.invalid")
@@ -87,7 +118,6 @@ def run(f, api, service, ids, before):
         exact(service, path, internal, (404, JSON, b""), "HEAD")
     assert snapshot(f, TABLES) == before
 
-    blockers = []
     for ports, prefix, auth in ((api, PREFIX, browser), (service, "", internal)):
         for path in ALIASES:
             target = prefix + path
@@ -97,14 +127,10 @@ def run(f, api, service, ids, before):
             expected = NOT_FOUND
             if prefix:
                 expected = (404, None, b"") if path == "/youtube/%73ources" else DENIED
-            rust, c = [request(port, target, auth, "GET") for port in ports]
-            assert same(rust, expected), (target, rust, expected)
-            if not same(rust, c):
-                # Only the documented normalization to the exact list is known.
-                assert same(c, canonical), (target, c)
-                blockers.append((target, rust[0], c[0]))
-            else:
-                count += 1
+            exact(ports, target, auth, expected)
+        for port in ports:
+            fragmented_keepalive(port, prefix, auth, canonical)
+        count += 4
     assert snapshot(f, TABLES) == before
     f.sql("DELETE FROM youtube_sources WHERE id IN (" + ",".join(f"'{i}'::uuid" for i in ids) + ")")
     empty = snapshot(f, TABLES)
@@ -112,15 +138,12 @@ def run(f, api, service, ids, before):
     exact(service, CANONICAL, internal, (200, JSON, []))
     assert snapshot(f, TABLES) == empty
     print(f"PASS {count} matched pairs including empty lists; nine table snapshots unchanged")
-    print("RAW PATH BLOCKERS (Rust status, C status):", blockers, flush=True)
-    return blockers
+    print("PASS eight raw aliases, fragmented keep-alive and untrusted URI headers", flush=True)
 
 
 def main():
-    with paired_readers("youtube-ingest", TABLES, seed, strict_paths=True) as (f, api, service, ids, args):
-        blockers = run(f, api, service, ids, snapshot(f, TABLES))
-    if args.require_raw_path_fidelity and blockers:
-        raise SystemExit("raw path admission is still not qualified")
+    with paired_readers("youtube-ingest", TABLES, seed, strict_paths=True) as (f, api, service, ids, _):
+        run(f, api, service, ids, snapshot(f, TABLES))
 
 
 if __name__ == "__main__":

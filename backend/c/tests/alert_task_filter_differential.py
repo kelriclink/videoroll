@@ -99,7 +99,7 @@ def main():
             for bad in ("","no-such-status","x"*100):
                 path=PATH+"?"+urlencode({"status":bad,"task_id":TASK})
                 x=f.request(rust[2],path);y=f.request(c[2],path)
-                assert x[0]==y[0]==400 and y[1]=={"detail":"invalid alert status"},(bad,x,y)
+                assert x[0]==y[0]==400 and x[1]==y[1]=={"detail":"invalid input: invalid alert status"},(bad,x,y)
             for bad in ("","not-a-uuid","x"*100):
                 path=PATH+"?"+urlencode({"task_id":bad})
                 y=f.request(c[2],path)

@@ -104,8 +104,7 @@ def main():
 
     if baseline and "--require-raw-path-fidelity" in sys.argv[1:]:
         raise SystemExit("strict admission requires the current C implementation")
-    mismatches = []
-    with paired_readers("subtitle-service", TABLES, seed, strict_paths=True) as (f, api, service, ids, args):
+    with paired_readers("subtitle-service", TABLES, seed, strict_paths=True) as (f, api, service, ids, _):
         before = snapshot(f, TABLES)
         auth = {API_HEADER: f.token}
         signed = {SERVICE_HEADER: f.hmac}
@@ -135,7 +134,6 @@ def main():
             else:
                 assert same(a, b), (query, a, b)
             if not query:
-                canonical = a
                 data={row["task_id"]:row for row in a[2]["videos"]}
                 first=data[ids[0]]
                 assert (first["total"],first["running"],first["succeeded"],first["issues"])==(14,3,1,9)
@@ -152,20 +150,21 @@ def main():
                 assert same(a, b) and a[0] == code, (a, b)
         assert before == snapshot(f, TABLES)
         if not baseline:
-            # Existing decoded-static alias limitation; do not widen the
-            # shared ingress parser to disguise the known raw difference.
-            for path in ("/subtitle/agents/%76ideos","/subtitle/agents/./videos","/subtitle/agents//videos"):
-                a,b=[request(port, "/api/v1" + path, auth, "GET") for port in api]
-                if not same(a, b):
-                    assert a[0] == 404 and same(b, canonical), (path, a, b)
-                    mismatches.append(path)
-            print("Known raw path aliases:",mismatches,flush=True)
+            # Authorization precedes routing, which precedes query extraction.
+            denied = (404, JSON, {"detail": "subtitle browser operation not found"})
+            for suffix in ("%76ideos", "./videos", "/videos", "videos/", "Videos", "videos%3Fjunk"):
+                path = "/api/v1/subtitle/agents/" + suffix
+                expected = (404, None, b"") if suffix == "%76ideos" else denied
+                for headers, result in ((auth, expected), ({}, (401, JSON, {"detail": "not authorized"}))):
+                    for query in ("", "?limit=bad"):
+                        for port in api:
+                            actual = request(port, path + query, headers, "GET")
+                            assert same(actual, result), (path, query, actual, result)
+            print("PASS three raw aliases, slash/case/encoded question mark and auth precedence", flush=True)
             check_bounds(f, api, auth, ids[0])
             assert before == snapshot(f, TABLES)
             print("PASS SQL timeout, concurrent health, recovery, pre-transfer projection cap")
         print("PASS 57 grouped agent video queries, auth and unchanged DB")
-    if args.require_raw_path_fidelity and mismatches:
-        raise SystemExit("agent video raw path admission is still not qualified")
 
 
 if __name__ == "__main__":
