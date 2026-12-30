@@ -14,6 +14,7 @@
 #include "videoroll/outbox_publish_cleanup_dispatch.h"
 #include "videoroll/publish_timeout.h"
 #include "videoroll/render_recovery.h"
+#include "videoroll/storage_retention.h"
 #include "videoroll/youtube_sources.h"
 #include "app/abandoned_upload_gc.h"
 #include "app/render_receipt_worker.h"
@@ -57,6 +58,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s worker-maintenance\n", program);
     (void)printf("  %s worker-maintenance-with-reboot-recovery\n", program);
     (void)printf("  %s worker-maintenance-tick\n", program);
+    (void)printf("  %s storage-retention-worker\n", program);
+    (void)printf("  %s storage-retention-tick\n", program);
     (void)printf("  %s auth-login-limit-gc\n", program);
     (void)printf("  %s auth-login-limit-gc-tick\n", program);
     (void)printf("  %s abandoned-upload-gc\n", program);
@@ -602,6 +605,54 @@ static int historical_p2_worker(void) {
 #endif
 }
 
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+static int run_storage_retention(vr_db_pool *db, const vr_config *config, bool resident) {
+    vr_retention_stats stats = {0};
+    vr_error error = {0};
+    if (!vr_storage_retention_tick(db, config->cleanup_grace_seconds,
+                                   resident ? &maintenance_stopping : NULL, &stats, &error)) {
+        (void)fprintf(stderr, "storage retention: %s\n", error.message);
+        return 1;
+    }
+    if (!resident || stats.terminal || stats.published || stats.deferred) {
+        (void)printf("storage_retention terminal=%zu published=%zu deferred=%zu\n",
+                     stats.terminal, stats.published, stats.deferred);
+        (void)fflush(stdout);
+    }
+    return 0;
+}
+
+static void retention_resident_tick(vr_db_pool *db, const vr_config *config, void *context) {
+    (void)context;
+    (void)run_storage_retention(db, config, true);
+}
+#endif
+
+static int storage_retention(bool resident) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error = {0};
+    vr_db_pool *db = NULL;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "storage retention setup: %s\n", error.message);
+        return 2;
+    }
+    if (resident) return run_resident_worker(&config, "storage retention", 300, 1U, NULL,
+                                             retention_resident_tick, NULL, NULL);
+    if (!vr_db_pool_open(config.database_url, 1U, 10U, &db, &error)) {
+        (void)fprintf(stderr, "storage retention setup: %s\n", error.message);
+        return 1;
+    }
+    int status = run_storage_retention(db, &config, false);
+    vr_db_pool_close(db);
+    return status;
+#else
+    (void)resident;
+    (void)fprintf(stderr, "storage retention requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 static int worker_maintenance(bool resident, bool login_gc, bool reboot_recovery) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     const char *label = login_gc ? "authentication bucket maintenance" : "worker maintenance";
@@ -885,6 +936,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "worker-reboot-recovery-tick") == 0 && argc == 2) {
         return worker_reboot_recovery_tick();
+    }
+    if (argc == 2 && (!strcmp(argv[1], "storage-retention-worker") || !strcmp(argv[1], "storage-retention-tick"))) {
+        return storage_retention(!strcmp(argv[1], "storage-retention-worker"));
     }
     if (strcmp(argv[1], "worker-maintenance-tick") == 0 && argc == 2) {
         return worker_maintenance(false, false, false);

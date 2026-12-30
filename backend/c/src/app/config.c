@@ -37,7 +37,8 @@ static uint64_t cleanup_grace_seconds(void) {
     const char *raw = getenv("FAILED_TASK_RESOURCE_RETENTION_HOURS");
     char *end = NULL;
     long long hours;
-    if (raw == NULL || raw[0] == '\0') {
+    /* Rust i64::from_str rejects leading whitespace; strtoll skips it. */
+    if (raw == NULL || raw[0] == '\0' || isspace((unsigned char)raw[0])) {
         return 48U * 3600U;
     }
     errno = 0;
