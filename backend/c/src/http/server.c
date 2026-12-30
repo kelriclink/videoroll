@@ -2853,6 +2853,10 @@ static bool alert_uuid_from_path(const char *path, const char *suffix,
 
 static int respond_alert_service_error(struct lws *wsi, vr_http_session *session,
                                        const vr_error *error) {
+    if (error->code == VR_ERROR_INVALID_ARGUMENT && strcmp(error->message, "invalid alert report payload") == 0) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid input: invalid alert report payload\"}");
+    }
     if (error->code == VR_ERROR_INVALID_CONFIGURATION) {
         return queue_response(wsi, session, 422U,
                               "{\"detail\":\"invalid alert report body\"}");
@@ -2863,7 +2867,7 @@ static int respond_alert_service_error(struct lws *wsi, vr_http_session *session
     }
     if (error->code == VR_ERROR_NOT_FOUND) {
         return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
-                              "{\"detail\":\"alert not found\"}");
+                              "{\"detail\":\"resource not found: alert not found\"}");
     }
     return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                           "{\"detail\":\"internal server error\"}");
@@ -2929,7 +2933,7 @@ static int alerts_handler(struct lws *wsi, vr_http_session *session,
              memchr(status, '\0', (size_t)status_length) != NULL ||
              !valid_alert_status(status))) {
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"invalid alert status\"}");
+                                  "{\"detail\":\"invalid input: invalid alert status\"}");
         }
         limit_length = lws_get_urlarg_by_name_safe(wsi, "limit", raw_limit,
                                                     (int)sizeof(raw_limit));
@@ -2937,13 +2941,13 @@ static int alerts_handler(struct lws *wsi, vr_http_session *session,
             long long parsed;
             if (limit_length == 0 || (size_t)limit_length >= sizeof(raw_limit) - 1U) {
                 return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                      "{\"detail\":\"alert limit must be 1..1000\"}");
+                                      "{\"detail\":\"invalid input: alert limit must be 1..1000\"}");
             }
             errno = 0;
             parsed = strtoll(raw_limit, &end, 10);
             if (errno != 0 || end == raw_limit || *end != '\0' || parsed < 1 || parsed > 1000) {
                 return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                      "{\"detail\":\"alert limit must be 1..1000\"}");
+                                      "{\"detail\":\"invalid input: alert limit must be 1..1000\"}");
             }
             limit = (int64_t)parsed;
         }

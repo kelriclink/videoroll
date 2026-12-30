@@ -14,7 +14,8 @@ from knowledge_canonical_get_differential import (
 
 
 class Side:
-    def __init__(self, f, stack, name, binary, settings):
+    def __init__(self, f, stack, name, binary, settings, seeded_jobs):
+        self.queues = [0, seeded_jobs, seeded_jobs, 0, 0]
         self.f, self.name = f, name
         f.sql(f'CREATE DATABASE {name} TEMPLATE postgres')
         db = f.db.replace('/postgres?', f'/{name}?')
@@ -37,7 +38,7 @@ class Side:
             'queues',jsonb_build_array((SELECT count(*) FROM outbox_events),(SELECT count(*) FROM vr2_jobs),
                 (SELECT count(*) FROM operation_inbox),(SELECT count(*) FROM subtitle_jobs),
                 (SELECT count(*) FROM dubbing_jobs)), 'extra',({extra}))"""))
-        assert result['queues'] == [0]*5, result['queues']
+        assert result['queues'] == self.queues, result['queues']
         config = self.runtime / 'videoroll-control.json'
         if config.exists():
             result['runtime'] = json.loads(config.read_text())
@@ -98,7 +99,7 @@ class Pair:
 
 
 @contextmanager
-def paired(*, settings=False, seed='', extra='NULL', normalize=lambda x: x):
+def paired(*, settings=False, seeded_jobs=0, seed='', extra='NULL', normalize=lambda x: x):
     if not __debug__:
         raise SystemExit('assertions required')
     parser = argparse.ArgumentParser()
@@ -121,7 +122,7 @@ def paired(*, settings=False, seed='', extra='NULL', normalize=lambda x: x):
         f.init()
         if seed:
             f.sql(seed)
-        pair = Pair([Side(f, stack, name, binary, settings) for name, binary in
+        pair = Pair([Side(f, stack, name, binary, settings, seeded_jobs) for name, binary in
                      [('rustdb', args.rust), ('cdb', args.c)]], extra, normalize)
         yield pair
-    print(f'PASS {pair.count} pairs; queues empty, traced processes and PG18 cleaned up')
+    print(f'PASS {pair.count} pairs; queue counts unchanged, traced processes and PG18 cleaned up')
