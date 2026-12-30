@@ -99,7 +99,7 @@ def seed(f):
 
 
 def verify(f, binary, minimal, rust):
-    env = dict(f.env, DATABASE_URL=f.db, VIDEOROLL_V2_INTERNAL_TOKEN=f.token,
+    env = dict(f.env, VIDEOROLL_V2_C_OUTBOX_ADOPT="true", DATABASE_URL=f.db, VIDEOROLL_V2_INTERNAL_TOKEN=f.token,
                VIDEOROLL_V2_STORAGE_ROOT=str(f.root / "not-opened"), **{GATE: "true"})
     assert f.sql("SHOW server_version_num").startswith("18")
     valid = seed(f)
@@ -119,6 +119,7 @@ def verify(f, binary, minimal, rust):
         assert p.returncode == rc and (rc == 0 or not p.stdout), (rc, p.returncode, p.stdout, p.stderr)
         return p
 
+    run(*ALL, rc=1, VIDEOROLL_V2_C_OUTBOX_ADOPT="TRUE")
     for exe in (binary, rust):
         run(rc=1, exe=exe)
         run("--sau-ready", rc=1, exe=exe)
@@ -193,7 +194,7 @@ def verify(f, binary, minimal, rust):
         BEGIN RAISE EXCEPTION 'fixture'; END $$;
         CREATE CONSTRAINT TRIGGER rejected AFTER INSERT ON operation_inbox
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION interfere()""")
-    assert "COMMIT unconfirmed" in run(*ALL, rc=1).stderr and snapshot(f) == initial
+    assert "COMMIT rejected" in run(*ALL, rc=1).stderr and snapshot(f) == initial
     print("PASS six NOWAIT conflicts, missing inbox and deferred COMMIT rollback", flush=True)
 
     f.sql("""CREATE OR REPLACE FUNCTION interfere() RETURNS trigger LANGUAGE plpgsql AS $$

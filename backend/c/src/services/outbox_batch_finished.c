@@ -1,3 +1,4 @@
+#include "videoroll/outbox_delivery_guard.h"
 #include "videoroll/outbox_batch_finished.h"
 
 #include <stdlib.h>
@@ -103,13 +104,16 @@ bool vr_outbox_batch_finished(vr_db_pool *pool, const char *event_id,
     const char *params[] = {event_id, NULL, NULL};
     const char *key = NULL, *reason = NULL;
     bool duplicate = false, delivered = false, ok = false;
-    if (!vr_db_transaction_begin(pool, &tx, error)) return false;
+    vr_delivery_guard guard={0};
+    ok=vr_delivery_begin(pool,event_id,"rust.publish.batch_finished",&guard,&tx,error);
+    if (!tx) goto done;
+    ok=false;
     if (!vr_db_transaction_query(tx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
                                  0, NULL, &r, error)) goto done;
     vr_db_result_free(r);
     r = NULL;
     if (!vr_db_transaction_query(tx, "SELECT set_config('lock_timeout','250ms',true),"
-            " set_config('statement_timeout','2s',true)", 0, NULL, &r, error)) goto done;
+            " set_config('statement_timeout','2s',true),set_config('row_security','off',true)", 0, NULL, &r, error)) goto done;
     vr_db_result_free(r);
     r = NULL;
     if (!vr_db_transaction_query(tx, hint_sql, 1, params, &hint, error)) goto done;
@@ -126,6 +130,7 @@ bool vr_outbox_batch_finished(vr_db_pool *pool, const char *event_id,
     if (!vr_db_transaction_query(tx, event_sql, 3, params, &event, error)) goto done;
     if (!vr_db_result_rows(event)) goto commit;
     key = vr_db_result_value(event, 0, 0, NULL);
+    if (!key || strcmp(key,guard.key)) goto done;
 
     if (!vr_db_transaction_query(tx, "SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE task_id=$1::uuid"
             " AND engine<>'rust-v2' AND state NOT IN ('succeeded','failed','canceled','completed','superseded'))",
@@ -182,7 +187,7 @@ defer:
             " last_error=$2,updated_at=now() WHERE" DUE,
             (const char *const[]){event_id, reason}, error)) goto done;
 commit:
-    ok = vr_db_transaction_commit(tx, error);
+    ok = vr_delivery_end(pool,tx,&guard,true,error);
     tx = NULL;
     *acknowledged = ok && delivered;
 done:
@@ -191,6 +196,7 @@ done:
     vr_db_result_free(batch);
     vr_db_result_free(task);
     vr_db_result_free(hint);
-    if (tx) vr_db_transaction_rollback(tx);
+    if (tx) vr_delivery_end(pool,tx,&guard,false,error);
+    vr_db_result_free(guard.intent);
     return ok;
 }

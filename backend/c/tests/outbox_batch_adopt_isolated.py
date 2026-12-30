@@ -61,7 +61,8 @@ def seed(f):
             status = 'completed' if case == 'acknowledged' else 'pending'
             statements.append(f"""INSERT INTO operation_inbox(id,operation_key,status,runtime_engine)
                 VALUES(gen_random_uuid(),'{key}','{status}','python');""")
-        changes = {'attempted': 'attempt_count=1', 'lease': "lease_owner='fixture'",
+        changes = {'heartbeat': 'heartbeat_at=now()', 'error': "last_error='unknown'",
+                   'infinite': "available_at='infinity'", 'attempted': 'attempt_count=1', 'lease': "lease_owner='fixture'",
                    'expired': "lease_until=now()-interval '1 day'", 'delivered': 'delivered_at=now()',
                    'acknowledged': "status='dispatched'", 'malformed': "aggregate_id='not-a-uuid'",
                    'unknown_delivery': "status='unknown'", 'wrong_kind': "event_type='fixture'"}
@@ -77,7 +78,7 @@ def seed(f):
     add('unsafe', 'failed', cleanup=True)
     add('unsafe', 'unknown')
     add('unsafe', 'active')
-    for case in ('attempted', 'lease', 'expired', 'delivered', 'acknowledged', 'malformed',
+    for case in ('heartbeat', 'error', 'infinite', 'attempted', 'lease', 'expired', 'delivered', 'acknowledged', 'malformed',
                  'unknown_delivery', 'wrong_kind', 'inbox', 'duplicate', 'foreign', 'running',
                  'unknown', 'bad_args', 'kwargs', 'wrong_key', 'other_queue'):
         add(case)
@@ -87,7 +88,7 @@ def seed(f):
 
 def verify(f, exe, marker):
     def run(native='true', quiesced=True, lock=False):
-        env = dict(f.env, FIXTURE_DB=f.db, FIXTURE_MARKER=marker)
+        env = dict(f.env, VIDEOROLL_V2_C_OUTBOX_ADOPT='true', FIXTURE_DB=f.db, FIXTURE_MARKER=marker)
         if native is not None:
             env['VIDEOROLL_V2_NATIVE_OUTBOX_ONLY'] = native
         if quiesced:

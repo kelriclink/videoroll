@@ -20,6 +20,7 @@ static const char locks[] =
     " ('succeeded','failed','canceled','completed','superseded'))" \
     " AND e.status='pending' AND e.attempt_count=0 AND e.lease_owner IS NULL" \
     " AND e.lease_until IS NULL AND e.delivered_at IS NULL" \
+    " AND isfinite(e.available_at) AND isfinite(e.created_at) AND e.created_at<=now()" \
     " AND e.heartbeat_at IS NULL AND e.last_error IS NULL" \
     " AND COALESCE(e.args_json->'kwargs','{}'::jsonb)='{}'::jsonb" \
     " AND NOT EXISTS(SELECT 1 FROM operation_inbox i WHERE i.operation_key=e.operation_key)" \
@@ -32,7 +33,7 @@ static const char batches[] =
     " FROM outbox_events e JOIN publish_batches b ON e.aggregate_id=b.id::text"
     " JOIN tasks t ON t.id=b.task_id WHERE e.aggregate_type='publish_batch'" UNTOUCHED
     " AND ((e.task_name='subtitle_service.cleanup_task' AND e.event_type='publish.cleanup'"
-    " AND e.operation_key='publish-cleanup:'||b.id::text AND b.state='succeeded'"
+    " AND e.operation_key='publish-cleanup:'||b.id::text AND b.state='succeeded' AND b.cleanup_enqueued_at IS NULL"
     " AND e.args_json->'args'=jsonb_build_array(t.id::text,b.id::text))"
     " OR (e.task_name='subtitle_service.push_publish_workflow_event' AND e.event_type='workflow.publish.finished'"
     " AND b.state IN ('succeeded','failed','partial_failed')"
@@ -122,8 +123,10 @@ static int adopt(vr_db_pool *db, bool sau_ready) {
                 closed ? "rolled back" : "rollback unconfirmed; inspect ledger", error.message);
         return 1;
     }
-    if (!vr_db_transaction_commit(tx, &error)) {
-        fprintf(stderr, "outbox adoption COMMIT unconfirmed; inspect durable ledger before proceeding\n");
+    bool unknown=false;
+    if (!vr_db_transaction_commit_checked(tx, &unknown, &error)) {
+        fprintf(stderr, "outbox adoption COMMIT %s; inspect durable ledger before proceeding\n",
+                unknown ? "unconfirmed; quarantine" : "rejected");
         return 1;
     }
     char *audit = NULL;
@@ -152,8 +155,9 @@ int vr_outbox_adopt(int argc, char **argv) {
             return 2;
         }
     }
-    if (!quiesced || !vr_outbox_publish_native_only()) {
-        fprintf(stderr, "Error: adoption requires native-only mode and explicit stopped-producers/consumers confirmation\n");
+    const char *gate = getenv("VIDEOROLL_V2_C_OUTBOX_ADOPT");
+    if (!gate || strcmp(gate, "true") || !quiesced || !vr_outbox_publish_native_only()) {
+        fprintf(stderr, "Error: adoption requires VIDEOROLL_V2_C_OUTBOX_ADOPT=true, native-only mode and explicit stopped-producers/consumers confirmation\n");
         return 1;
     }
     vr_config cfg;

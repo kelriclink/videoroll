@@ -23,12 +23,14 @@ static const char adopt_sql[] =
     " AND NOT EXISTS(SELECT 1 FROM pipeline_runs w WHERE w.task_id=t.id AND w.engine<>'rust-v2'"
     "   AND w.state NOT IN ('succeeded','failed','canceled','completed','superseded'))"
     " AND e.status='pending' AND e.attempt_count=0 AND e.delivered_at IS NULL"
+    " AND isfinite(e.available_at) AND isfinite(e.created_at) AND e.created_at<=now()"
+    " AND e.heartbeat_at IS NULL AND e.last_error IS NULL"
     " AND e.lease_owner IS NULL AND e.lease_until IS NULL"
     " AND NOT EXISTS(SELECT 1 FROM operation_inbox i WHERE i.operation_key=e.operation_key)"
     " AND NOT EXISTS(SELECT 1 FROM outbox_events o WHERE o.operation_key=e.operation_key AND o.id<>e.id)"
     " AND COALESCE(e.args_json->'kwargs','{}'::jsonb)='{}'::jsonb"
     " AND ((e.task_name='subtitle_service.cleanup_task' AND e.event_type='publish.cleanup'"
-    "   AND b.state='succeeded' AND e.operation_key='publish-cleanup:'||b.id::text"
+    "   AND b.state='succeeded' AND b.cleanup_enqueued_at IS NULL AND e.operation_key='publish-cleanup:'||b.id::text"
     "   AND e.args_json->'args'=jsonb_build_array(t.id::text,b.id::text))"
     " OR (e.task_name='subtitle_service.push_publish_workflow_event'"
     "   AND e.event_type='workflow.publish.finished'"
@@ -48,12 +50,20 @@ bool vr_outbox_batch_adopt(vr_db_pool *pool, bool quiesced,
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "missing batch adoption argument");
         return false;
     }
-    if (!quiesced || !native_only || strcmp(native_only, "true") != 0) {
+    const char *gate = getenv("VIDEOROLL_V2_C_OUTBOX_ADOPT");
+    if (!gate || strcmp(gate, "true") || !quiesced || !native_only || strcmp(native_only, "true") != 0) {
         vr_error_set(error, VR_ERROR_CONFLICT,
                      "batch adoption requires native-only mode and stopped producers/consumers");
         return false;
     }
     if (!vr_db_transaction_begin(pool, &tx, error)) return false;
+    if (!vr_db_transaction_query(tx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                                 0, NULL, &result, error)) goto rollback;
+    vr_db_result_free(result);
+    result = NULL;
+    if (!vr_db_transaction_query(tx, "SET LOCAL row_security=off", 0, NULL, &result, error)) goto rollback;
+    vr_db_result_free(result);
+    result = NULL;
     if (!vr_db_transaction_query(tx, lock_sql, 0, NULL, &result, error)) goto rollback;
     vr_db_result_free(result);
     result = NULL;

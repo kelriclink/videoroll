@@ -14,7 +14,7 @@ from worker_maintenance_resident import wait_for
 
 def exercise(f, binary, env):
     env = dict(env, DATABASE_URL=f.db, VIDEOROLL_V2_INTERNAL_TOKEN=f.token,
-               VIDEOROLL_V2_STORAGE_ROOT=str(f.root), VIDEOROLL_V2_NATIVE_OUTBOX_ONLY="true")
+               VIDEOROLL_V2_STORAGE_ROOT=str(f.root), VIDEOROLL_V2_C_PUBLISH_CLEANUP="true", VIDEOROLL_V2_NATIVE_OUTBOX_ONLY="true")
 
     def tick(overrides=None):
         return subprocess.run([binary, "publish-cleanup-tick"], text=True, capture_output=True,

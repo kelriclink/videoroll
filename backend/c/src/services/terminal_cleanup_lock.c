@@ -59,7 +59,7 @@ static bool expiration(const struct timespec *now,int64_t ttl,char out[48]){
     int n=snprintf(out,48,"%s.%09ld+00:00",date,now->tv_nsec);
     return n>0&&n<48;
 }
-int vr_terminal_cleanup_acquire(vr_db_pool *db,vr_terminal_cleanup_lease *lease,
+static int acquire(vr_db_pool *db,vr_terminal_cleanup_lease *lease,bool refs_only,
                                 const char **detail,vr_error *e){
     if(!db||!lease||!detail||!e)return 500;
     if(lease->held||lease->uncertain||lease->owner[0]){
@@ -68,8 +68,8 @@ int vr_terminal_cleanup_acquire(vr_db_pool *db,vr_terminal_cleanup_lease *lease,
     }
     memset(lease,0,sizeof(*lease));
     *detail="internal server error";
-    const char *gate=getenv("VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP");
-    if(!gate||(strcmp(gate,"true")&&strcmp(gate,"1"))){
+    const char *gate=getenv(refs_only ? "VIDEOROLL_V2_C_TERMINAL_RELEASE" : "VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP");
+    if(!gate||(strcmp(gate,"true")&&(refs_only||strcmp(gate,"1")))){
         *detail="conflict: terminal storage cleanup disabled; enable explicitly";
         return 409;
     }
@@ -116,6 +116,14 @@ error:
     memset(lease,0,sizeof(*lease));
     vr_error_set(e,VR_ERROR_INTERNAL,"terminal cleanup lease owner unavailable");
     return 500;
+}
+int vr_terminal_cleanup_acquire(vr_db_pool *db,vr_terminal_cleanup_lease *lease,
+                                const char **detail,vr_error *e){
+    return acquire(db,lease,false,detail,e);
+}
+int vr_terminal_release_acquire(vr_db_pool *db,vr_terminal_cleanup_lease *lease,
+                                const char **detail,vr_error *e){
+    return acquire(db,lease,true,detail,e);
 }
 bool vr_terminal_cleanup_renew(vr_db_pool *db,vr_terminal_cleanup_lease *lease,vr_error *e){
     if(!db||!lease||!e)return false;
