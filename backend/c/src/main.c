@@ -15,6 +15,7 @@
 #include "videoroll/publish_timeout.h"
 #include "videoroll/render_recovery.h"
 #include "videoroll/youtube_sources.h"
+#include "app/abandoned_upload_gc.h"
 #include "app/render_receipt_worker.h"
 #include "app/youtube_home_worker.h"
 #endif
@@ -56,6 +57,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s worker-maintenance-tick\n", program);
     (void)printf("  %s auth-login-limit-gc\n", program);
     (void)printf("  %s auth-login-limit-gc-tick\n", program);
+    (void)printf("  %s abandoned-upload-gc\n", program);
+    (void)printf("  %s abandoned-upload-gc-tick\n", program);
     (void)printf("  %s youtube-home-worker\n", program);
     (void)printf("  %s scan-youtube-home-due\n", program);
     (void)printf("  %s publish-cleanup-worker\n", program);
@@ -846,6 +849,14 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "auth-login-limit-gc") == 0 && argc == 2) {
         return worker_maintenance(true, true, false);
+    }
+    if (argc == 2 && (!strcmp(argv[1], "abandoned-upload-gc") || !strcmp(argv[1], "abandoned-upload-gc-tick"))) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_abandoned_upload_gc_main(!strcmp(argv[1], "abandoned-upload-gc-tick"));
+#else
+        (void)fprintf(stderr, "%s requires a build with backend libraries\n", argv[1]);
+        return 2;
+#endif
     }
     if (argc == 2 && (!strcmp(argv[1], "publish-cleanup-worker") || !strcmp(argv[1], "publish-cleanup-tick"))) {
         return publish_outbox(!strcmp(argv[1], "publish-cleanup-worker"), false);

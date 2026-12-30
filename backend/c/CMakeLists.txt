@@ -320,6 +320,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/worker_policy.c
         src/services/worker_output_upload.c
         src/services/youtube_meta.c
+        src/app/abandoned_upload_gc.c
         src/app/render_receipt_worker.c
         src/app/youtube_home_worker.c
         src/services/youtube_home_feed.c
@@ -1851,6 +1852,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
             -Wl,--wrap=vr_subtitle_diagnostic_asr_post -Wl,--wrap=vr_subtitle_diagnostic_https_post)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(abandoned-upload-offline EXCLUDE_FROM_ALL tests/abandoned_upload_offline.c)
+        target_link_libraries(abandoned-upload-offline PRIVATE vr_services)
+        target_compile_options(abandoned-upload-offline PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+        target_link_options(abandoned-upload-offline PRIVATE -Wl,--wrap=clock_gettime -Wl,--wrap=pselect
+            -Wl,--wrap=flock -Wl,--wrap=unlinkat -Wl,--wrap=renameat)
         add_executable(youtube-home-offline EXCLUDE_FROM_ALL src/main.c tests/youtube_home_mock_feed.c)
         target_compile_definitions(youtube-home-offline PRIVATE VR_HAVE_BACKEND_LIBRARIES)
         target_link_libraries(youtube-home-offline PRIVATE vr_http)
