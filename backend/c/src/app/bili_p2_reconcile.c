@@ -117,7 +117,8 @@ done:
     return status;
 }
 
-static outcome subtitles(vr_db_pool *pool, size_t *reopened, vr_error *error) {
+static outcome subtitles(vr_db_pool *pool, size_t *reopened, const volatile sig_atomic_t *stop,
+                         vr_error *error) {
     vr_db_result *records = NULL;
     vr_db_transaction *tx = NULL;
     if (!vr_db_transaction_begin_read_only(pool, &tx, error)) return DEFERRED;
@@ -129,6 +130,7 @@ static outcome subtitles(vr_db_pool *pool, size_t *reopened, vr_error *error) {
     /* A transaction result owns its data, not a pool lease. */
     outcome status = finish(tx, ok, error);
     for (size_t i = 0; status == CONFIRMED && i < vr_db_result_rows(records); ++i) {
+        if (stop && *stop) break;
         const char *id = vr_db_result_value(records, i, 0, NULL);
         status = reopen(pool, id, vr_db_result_value(records, i, 1, NULL),
                         vr_db_result_value(records, i, 2, NULL), reopened, error);
@@ -157,7 +159,7 @@ static outcome expire(vr_db_pool *pool, unsigned long *count, vr_error *error) {
     return status;
 }
 
-int vr_bili_p2_reconcile_tick(void) {
+int vr_bili_p2_reconcile_tick(const volatile sig_atomic_t *stop) {
     vr_config config;
     vr_error error = {0};
     vr_db_pool *pool = NULL;
@@ -179,9 +181,10 @@ int vr_bili_p2_reconcile_tick(void) {
     vr_db_result_free(result);
     size_t reopened = 0;
     unsigned long stale = 0;
-    outcome sync = subtitles(pool, &reopened, &error);
+    outcome sync = stop && *stop ? CONFIRMED : subtitles(pool, &reopened, stop, &error);
     if (sync == DEFERRED) fprintf(stderr, "P2 subtitle extension deferred\n");
-    outcome sweep = sync == UNCONFIRMED ? UNCONFIRMED : expire(pool, &stale, &error);
+    outcome sweep = sync == UNCONFIRMED ? UNCONFIRMED :
+                    stop && *stop ? CONFIRMED : expire(pool, &stale, &error);
     vr_db_pool_close(pool);
     if (sweep != CONFIRMED) {
         fprintf(stderr, "P2 %s %s; inspect durable state before proceeding (confirmed reopened=%zu)\n",
@@ -189,6 +192,9 @@ int vr_bili_p2_reconcile_tick(void) {
                 sweep == UNCONFIRMED ? "unconfirmed" : "failed", reopened);
         return 1;
     }
-    printf("P2 reconciliation: stale=%lu reopened=%zu\n", stale, reopened);
+    if (!stop || stale || reopened) {
+        (void)printf("P2 reconciliation: stale=%lu reopened=%zu\n", stale, reopened);
+        (void)fflush(stdout);
+    }
     return sync == CONFIRMED ? 0 : 1;
 }

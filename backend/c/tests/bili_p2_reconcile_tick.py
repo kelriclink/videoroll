@@ -3,11 +3,13 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import time
 
 from knowledge_canonical_get_differential import Fixture, PATH, namespace_check
+from worker_maintenance_resident import wait_for
 
 
 COMMAND = "bili-p2-reconcile-tick"
@@ -217,6 +219,57 @@ def exercise(db, binary, minimal):
     assert sql("SELECT last_value FROM faults") == "3"
     assert not (db.root / "no-storage").exists()
     print("PASS atomic pin rollback, independent expiry, unconfirmed commit stops without replay", flush=True)
+
+    # Keep the injected deferred COMMIT failure. The resident must exit
+    # without trying the ambiguous write again, even on first startup.
+    role = "bili-p2-reconcile-worker"
+    for exe, gate in ((minimal, "true"), (binary, "1"), (binary, "TRUE"), (binary, "false")):
+        assert subprocess.run([exe, role], env={**env, GATE: gate}, capture_output=True, timeout=4).returncode == 2
+    enabled = {**env, GATE: "true"}
+    failed = subprocess.run([binary, role], env=enabled, capture_output=True, text=True, timeout=6)
+    assert failed.returncode == 1 and "unconfirmed" in failed.stderr
+    assert sql("SELECT last_value FROM faults") == "4"
+    sql("DROP TRIGGER commit_fault ON operation_inbox")
+    log = db.root / "resident.log"
+    start = time.monotonic()
+    with log.open("wb") as stream, subprocess.Popen([binary, role], env=enabled,
+            stdout=stream, stderr=stream) as process:
+        try:
+            wait_for(process, log, lambda: "stale=1 reopened=0" in log.read_text(), timeout=6)
+            sql("SELECT seed('second-pass','published','submitted')")
+            wait_for(process, log, lambda: "stale=0 reopened=1" in log.read_text(), timeout=21)
+            assert 14.5 <= time.monotonic()-start < 22
+            process.terminate()
+            assert process.wait(timeout=3) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    assert sql("SELECT count(*) FROM refs WHERE storage_key LIKE 'second-pass/%'") == "2"
+    print("PASS resident fail-stop on COMMIT error, immediate and actual 15s passes, idle SIGTERM", flush=True)
+
+    sql("""SELECT seed('drain','published','submitted',finish=>-20);
+        SELECT seed('unstarted','published','submitted'); SELECT seed('no-sweep','uploading');
+        CREATE FUNCTION drain_pass() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$;
+        CREATE CONSTRAINT TRIGGER drain_pass AFTER UPDATE ON operation_inbox DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.operation_key='drain') EXECUTE FUNCTION drain_pass()""")
+    with log.open("wb") as stream, subprocess.Popen([binary, role], env=enabled,
+            stdout=stream, stderr=stream) as process:
+        try:
+            wait_for(process, log, lambda: sql("SELECT pid FROM pg_stat_activity WHERE application_name="
+                     "'videoroll-c-backend' AND query='COMMIT' AND wait_event='PgSleep'"))
+            process.send_signal(signal.SIGINT)
+            assert process.wait(timeout=5) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    assert sql("SELECT count(*) FROM refs WHERE storage_key LIKE 'drain/%'") == "2"
+    assert sql("SELECT bili_sync_parts FROM operation_inbox WHERE operation_key='unstarted'") == "1"
+    assert sql("SELECT p2_state FROM operation_inbox WHERE operation_key='no-sweep'") == "uploading"
+    assert not (db.root / "no-storage").exists()
+    print("PASS SIGINT drains current COMMIT only; next subtitle and stale sweep untouched", flush=True)
 
 
 def main():

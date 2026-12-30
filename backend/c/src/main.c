@@ -50,6 +50,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s render-tick\n", program);
     (void)printf("  %s render-receipt-worker\n", program);
     (void)printf("  %s bili-p2-reconcile-tick\n", program);
+    (void)printf("  %s bili-p2-reconcile-worker\n", program);
     (void)printf("  %s historical-p2-tick\n", program);
     (void)printf("  %s historical-p2-worker\n", program);
     (void)printf("  %s download-reuse TASK_ID WORKFLOW_ID\n", program);
@@ -594,6 +595,35 @@ static int download_local_worker(void) {
 #endif
 }
 
+/* Rust P2 uses a 15-second interval with the default burst policy. A
+ * failed pass is not a timer miss: stop for reconciliation, never retry
+ * an unconfirmed COMMIT on the next slot. */
+static int bili_p2_reconcile(bool resident) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    if (!resident) return vr_bili_p2_reconcile_tick(NULL);
+    sigset_t signals;
+    struct timespec next;
+    if (!worker_signals(&signals) || clock_gettime(CLOCK_MONOTONIC, &next) != 0) {
+        perror("P2 reconciliation setup");
+        return 1;
+    }
+    while (!maintenance_stopping) {
+        int rc = vr_bili_p2_reconcile_tick(&maintenance_stopping);
+        if (rc != 0) return rc;
+        next.tv_sec += 15;
+        if (!wait_maintenance(next, &signals)) {
+            perror("P2 reconciliation wait");
+            return 1;
+        }
+    }
+    return 0;
+#else
+    (void)fprintf(stderr, "%s requires a build with backend libraries\n",
+                  resident ? "bili-p2-reconcile-worker" : "bili-p2-reconcile-tick");
+    return 2;
+#endif
+}
+
 static int historical_p2_worker(void) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     vr_config config;
@@ -966,13 +996,8 @@ int main(int argc, char **argv) {
         return 2;
 #endif
     }
-    if (strcmp(argv[1], "bili-p2-reconcile-tick") == 0 && argc == 2) {
-#ifdef VR_HAVE_BACKEND_LIBRARIES
-        return vr_bili_p2_reconcile_tick();
-#else
-        (void)fprintf(stderr, "bili-p2-reconcile-tick requires a build with backend libraries\n");
-        return 2;
-#endif
+    if (argc == 2 && (!strcmp(argv[1], "bili-p2-reconcile-tick") || !strcmp(argv[1], "bili-p2-reconcile-worker"))) {
+        return bili_p2_reconcile(!strcmp(argv[1], "bili-p2-reconcile-worker"));
     }
     if (strcmp(argv[1], "historical-p2-tick") == 0 && argc == 2) {
         return historical_p2_tick();
