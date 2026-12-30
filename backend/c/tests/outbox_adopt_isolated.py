@@ -194,7 +194,7 @@ def verify(f, binary, minimal, rust):
         BEGIN RAISE EXCEPTION 'fixture'; END $$;
         CREATE CONSTRAINT TRIGGER rejected AFTER INSERT ON operation_inbox
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION interfere()""")
-    assert "COMMIT unconfirmed" in run(*ALL, rc=1).stderr and snapshot(f) == initial
+    assert "COMMIT rejected" in run(*ALL, rc=1).stderr and snapshot(f) == initial
     print("PASS six NOWAIT conflicts, missing inbox and deferred COMMIT rollback", flush=True)
 
     f.sql("""CREATE OR REPLACE FUNCTION interfere() RETURNS trigger LANGUAGE plpgsql AS $$

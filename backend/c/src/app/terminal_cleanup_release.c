@@ -65,7 +65,9 @@ static bool release(vr_db_pool *db,const char *task,const char *owner,size_t *co
     if (!query(tx,"SELECT 1 FROM app_settings WHERE key='orchestrator.storage_resource_cleanup'"
                " AND value_json->>'lock_owner'=$1 AND (value_json->>'lock_until')::timestamptz>clock_timestamp()",
                1,&owner,&r,e) || vr_db_result_rows(r)!=1) goto done;
-    ok=vr_db_transaction_commit(tx,e);
+    bool unknown=false;
+    ok=vr_db_transaction_commit_checked(tx,&unknown,e);
+    if (!ok) fprintf(stderr,"terminal release COMMIT %s\n",unknown?"unknown; quarantine":"rejected");
     tx=NULL;
 done:
     vr_db_result_free(r);

@@ -123,8 +123,10 @@ static int adopt(vr_db_pool *db, bool sau_ready) {
                 closed ? "rolled back" : "rollback unconfirmed; inspect ledger", error.message);
         return 1;
     }
-    if (!vr_db_transaction_commit(tx, &error)) {
-        fprintf(stderr, "outbox adoption COMMIT unconfirmed; inspect durable ledger before proceeding\n");
+    bool unknown=false;
+    if (!vr_db_transaction_commit_checked(tx, &unknown, &error)) {
+        fprintf(stderr, "outbox adoption COMMIT %s; inspect durable ledger before proceeding\n",
+                unknown ? "unconfirmed; quarantine" : "rejected");
         return 1;
     }
     char *audit = NULL;

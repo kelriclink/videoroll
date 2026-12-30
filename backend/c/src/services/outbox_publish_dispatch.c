@@ -33,7 +33,8 @@ bool vr_outbox_publish_native_only(void) {
 }
 
 bool vr_outbox_publish_cleanup_enabled(void) {
-    return vr_outbox_publish_native_only();
+    const char *gate = getenv("VIDEOROLL_V2_C_PUBLISH_CLEANUP");
+    return gate && !strcmp(gate,"true") && vr_outbox_publish_native_only();
 }
 
 static bool page(vr_db_pool *db, const vr_publish_outbox_cursor *c, const char *task_name,
@@ -117,6 +118,11 @@ static bool tick(vr_db_pool *db, vr_publish_outbox_cursor *cursor,
 
 bool vr_outbox_publish_cleanup_tick(vr_db_pool *db, vr_publish_cleanup_cursor *cursor,
     const volatile sig_atomic_t *stopping, size_t *acknowledged, vr_error *error) {
+    if (!vr_outbox_publish_cleanup_enabled()) {
+        if (acknowledged) *acknowledged=0;
+        vr_error_set(error,VR_ERROR_CONFLICT,"publish cleanup requires VIDEOROLL_V2_C_PUBLISH_CLEANUP=true and native-only mode");
+        return false;
+    }
     return tick(db, cursor, stopping, acknowledged, error, "rust.publish.cleanup", vr_outbox_publish_cleanup);
 }
 

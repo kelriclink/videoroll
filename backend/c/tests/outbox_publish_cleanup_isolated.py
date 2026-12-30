@@ -74,7 +74,7 @@ def verify(f, exe):
     def run(e, mode="true"):
         proc = subprocess.run([exe, e], text=True, capture_output=True, check=True, timeout=8,
                               env=dict(f.env, FIXTURE_DB=f.db, FIXTURE_MARKER=marker,
-                                       VIDEOROLL_V2_NATIVE_OUTBOX_ONLY=mode))
+                                       VIDEOROLL_V2_C_PUBLISH_CLEANUP="true", VIDEOROLL_V2_NATIVE_OUTBOX_ONLY=mode))
         return proc.stdout.strip(), proc.stderr
 
     t, b, e = scenario(f, targets=TARGET + [{"platform": "douyin", "account_id": "a"}])

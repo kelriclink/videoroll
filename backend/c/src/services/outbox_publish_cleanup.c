@@ -1,3 +1,4 @@
+#include "videoroll/outbox_delivery_guard.h"
 #include "videoroll/outbox_publish_cleanup.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/storage.h"
@@ -100,7 +101,7 @@ static const char blocked_sql[] =
  * second statement rechecks business rows in a fresh READ COMMITTED snapshot. */
 static const char candidates_sql[] =
     "SELECT o.storage_key FROM (SELECT DISTINCT r.storage_key FROM storage_object_refs r WHERE " OWNED_REF ") k"
-    " JOIN storage_objects o USING(storage_key) WHERE o.state='live' AND " RELEASABLE("o.storage_key")
+    " JOIN storage_objects o USING(storage_key) WHERE o.state='live' AND (o.lease_until IS NULL OR o.lease_until<=now()) AND " RELEASABLE("o.storage_key")
     " ORDER BY o.storage_key COLLATE \"C\" LIMIT $2::integer FOR UPDATE OF o";
 
 static const char release_sql[] =
@@ -116,11 +117,14 @@ static const char release_sql[] =
 static const char workdirs_sql[] =
     "WITH flow AS (SELECT id FROM vr2_workflows WHERE task_id=$1::uuid AND state='succeeded'"
     " ORDER BY generation DESC LIMIT 1)"
-    " INSERT INTO storage_workdirs(path_key,task_id,workflow_id,due_at)"
+    ", saved AS (INSERT INTO storage_workdirs(path_key,task_id,workflow_id,due_at)"
     " SELECT 'v2/'||kind||'/'||$1::uuid::text,$1::uuid,flow.id,now()+interval '1 hour' FROM flow"
     " CROSS JOIN (VALUES ('raw'),('sub'),('render'),('dubbing')) AS dirs(kind)"
     " ORDER BY 1 ON CONFLICT(path_key) DO UPDATE SET due_at=GREATEST(storage_workdirs.due_at,EXCLUDED.due_at),"
-    " updated_at=now() WHERE storage_workdirs.state='retained' AND storage_workdirs.task_id=EXCLUDED.task_id";
+    " updated_at=now() WHERE storage_workdirs.state='retained' AND storage_workdirs.task_id=EXCLUDED.task_id"
+    " AND (storage_workdirs.lease_until IS NULL OR storage_workdirs.lease_until<=now())"
+    " AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=storage_workdirs.workflow_id AND w.task_id=$1::uuid)"
+    " RETURNING 1) SELECT count(*)=4*(SELECT count(*) FROM flow) FROM saved";
 
 static bool cell(vr_db_result *r, size_t col, const char *expected) {
     const char *value=vr_db_result_value(r,0,col,NULL);
@@ -250,7 +254,8 @@ bool vr_outbox_publish_cleanup(vr_db_pool *db, const char *event, bool *acknowle
         return false;
     }
     const char *mode=getenv("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY");
-    if (!mode || strcmp(mode,"true")) {
+    const char *gate=getenv("VIDEOROLL_V2_C_PUBLISH_CLEANUP");
+    if (!gate || strcmp(gate,"true") || !mode || strcmp(mode,"true")) {
         vr_error_set(e,VR_ERROR_CONFLICT,"publication cleanup requires native-only mode");
         return false;
     }
@@ -260,10 +265,13 @@ bool vr_outbox_publish_cleanup(vr_db_pool *db, const char *event, bool *acknowle
     const char *key=NULL,*status=NULL,*reason=NULL,*due=NULL,*delay="30 minutes";
     bool delivered=false,ok=false,over_limit=false;
     unsigned long count=0;
-    if (!vr_db_transaction_begin(db,&tx,e)) return false;
+    vr_delivery_guard guard={0};
+    ok=vr_delivery_begin(db,event,"rust.publish.cleanup",&guard,&tx,e);
+    if (!tx) goto done;
+    ok=false;
     if (!command(tx,"SET TRANSACTION ISOLATION LEVEL READ COMMITTED",0,NULL,0,0,NULL,e) ||
         !vr_db_transaction_query(tx,"SELECT set_config('lock_timeout','250ms',true),"
-            "set_config('statement_timeout','2s',true)",0,NULL,&r,e)) goto done;
+            "set_config('statement_timeout','2s',true),set_config('row_security','off',true)",0,NULL,&r,e)) goto done;
     vr_db_result_free(r);r=NULL;
     if (!vr_db_transaction_query(tx,task_sql,1,p,&task,e)) goto done;
     if (!vr_db_result_rows(task)) goto commit;
@@ -274,6 +282,7 @@ bool vr_outbox_publish_cleanup(vr_db_pool *db, const char *event, bool *acknowle
     if (!vr_db_transaction_query(tx,event_sql,3,p,&outbox,e)) goto done;
     if (!vr_db_result_rows(outbox)) goto commit;
     key=vr_db_result_value(outbox,0,0,NULL);
+    if (!key || strcmp(key,guard.key)) goto done;
 
     if (!vr_db_transaction_query(tx,"SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE task_id=$1::uuid"
             " AND engine<>'rust-v2' AND state NOT IN ('succeeded','failed','canceled','completed','superseded'))",
@@ -285,7 +294,20 @@ bool vr_outbox_publish_cleanup(vr_db_pool *db, const char *event, bool *acknowle
     if (!vr_db_transaction_query(tx,"SELECT runtime_engine='rust-publish-batch' AND status='completed'"
             " AND isfinite(completed_at) AND completed_at<=now() AND lease_owner IS NULL"
             " AND lease_until IS NULL AND lease_token IS NULL"
-            " FROM operation_inbox WHERE operation_key=$1 FOR UPDATE",1,&key,&r,e)) goto done;
+            " AND EXISTS(SELECT 1 FROM outbox_events original WHERE original.operation_key=i.operation_key"
+            " AND original.id::text=i.request_json->>'outbox_event_id' AND original.status='native_completed'"
+            " AND original.task_name='rust.publish.cleanup' AND original.aggregate_id=$3::uuid::text"
+            " AND original.args_json->'args'=jsonb_build_array($2::uuid,$3::uuid)"
+            " AND original.attempt_count=1 AND original.delivered_at=i.completed_at)"
+            " AND (i.result_json->>'status' IN ('superseded','canceled','already_scheduled') OR"
+            " (i.result_json->>'status'='scheduled' AND i.result_json->'task_id'=to_jsonb($2::uuid)"
+            " AND i.result_json->'publish_batch_id'=to_jsonb($3::uuid)"
+            " AND jsonb_typeof(i.result_json->'released_refs')='number'"
+            " AND (i.result_json->>'released_refs') ~ '^[0-9]+$'"
+            " AND EXISTS(SELECT 1 FROM publish_batches WHERE id=$3::uuid AND cleanup_delivery_version=2"
+            " AND cleanup_enqueued_at=i.completed_at)))"
+            " FROM operation_inbox i WHERE operation_key=$1 FOR UPDATE",3,
+            (const char *const[]){key,p[1],p[2]},&r,e)) goto done;
     if (vr_db_result_rows(r)) {
         if (cell(r,0,"t")) goto ack;
         reason="existing operation requires reconciliation";
@@ -313,8 +335,13 @@ bool vr_outbox_publish_cleanup(vr_db_pool *db, const char *event, bool *acknowle
     if (cell(r,0,"t")) {reason="media still held by active or unresolved work";goto postpone;}
     if (!release(tx,p[1],&count,&over_limit,e)) goto done;
     if (over_limit) {reason="publication cleanup candidate limit exceeded";goto postpone;}
-    if (!command(tx,workdirs_sql,1,p+1,0,4,NULL,e) ||
-        !command(tx,"UPDATE publish_batches SET cleanup_enqueued_at=now(),cleanup_delivery_version=2,updated_at=now()"
+    vr_db_result_free(r);r=NULL;
+    if (!vr_db_transaction_query(tx,workdirs_sql,1,p+1,&r,e)) goto done;
+    if (!cell(r,0,"t")) {
+        vr_error_set(e,VR_ERROR_CONFLICT,"publication cleanup lost workdir ownership");
+        goto done;
+    }
+    if (!command(tx,"UPDATE publish_batches SET cleanup_enqueued_at=now(),cleanup_delivery_version=2,updated_at=now()"
                     " WHERE id=$1::uuid AND cleanup_enqueued_at IS NULL",1,p+2,1,1,NULL,e)) goto done;
     status="scheduled";
 ack:
@@ -324,7 +351,7 @@ ack:
 postpone:
     if (!defer(tx,event,reason,delay,due,e)) goto done;
 commit:
-    ok=vr_db_transaction_commit(tx,e);
+    ok=vr_delivery_end(db,tx,&guard,true,e);
     tx=NULL;
     *acknowledged=ok && delivered;
 done:
@@ -333,6 +360,7 @@ done:
     vr_db_result_free(outbox);
     vr_db_result_free(batch);
     vr_db_result_free(task);
-    if (tx) vr_db_transaction_rollback(tx);
+    if (tx) vr_delivery_end(db,tx,&guard,false,e);
+    vr_db_result_free(guard.intent);
     return ok;
 }
