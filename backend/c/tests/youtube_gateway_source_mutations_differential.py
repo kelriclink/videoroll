@@ -196,7 +196,7 @@ def run_pair(pg,ports,internal):
         (b'{"scan_limit":1,"scan_limit":2}',422),(b'{"proof_url":null,"proof_url":"set"}',422),
         (b'{"enabled":null,"enabled":true}',422),(b'{"license":"own","licen\\u0073e":"cc"}',422),
         (b'{"scan_interval_minutes":0,"enabled":1}',422),(b'null',422),(b'42',422),(b'[]',422),
-        (b'{',400),(b'{"enabled":}',400),(b'{"enabled":true} trailing',400),(b'',400)]
+        (b'{',400),(b'{"enabled":}',400),(b'{"enabled":true} trailing',400)]
     for data,status in invalid_bodies:
         answers=[request(p,"PATCH",target,json_auth,data) for p in ports]
         assert [x[:2] for x in answers]==[(status,PLAIN)]*2,(status,answers)
@@ -252,6 +252,12 @@ def run_pair(pg,ports,internal):
         assert a==(500,JSON,{"detail":"internal server error"}) and b[0]==400
         assert snapshot(pg)==before;qualified_holds+=1
     before=snapshot(pg)
+    expected=(400,PLAIN,"Failed to parse the request body as JSON: EOF while parsing a value at line 1 column 0")
+    for port in ports:
+        reply=request(port,"PATCH",target,{**json_auth,"Content-Length":"0"},b'')
+        assert reply==expected,reply
+        assert snapshot(pg)==before
+    cases+=1
     for mime in (None,"text/plain","application/x-www-form-urlencoded"):
         headers=auth if mime is None else {**auth,"Content-Type":mime}
         expected=(415,PLAIN,"Expected request with `Content-Type: application/json`")
@@ -283,15 +289,14 @@ def run_pair(pg,ports,internal):
         for headers,expected in scenarios:
             assert [request(p,method,target,{**headers,"Content-Type":"application/json"},b'{}') for p in ports]==[expected]*2
             assert snapshot(pg)==before;cases+=1
-    # The standalone Rust service exposes get_one; browser wildcard does not.
+    # Rust registers get_one, but the standalone catalog guard excludes GET by ID.
     detail_before=snapshot(pg)
     if internal:
         details=[request(p,"GET",target,auth) for p in ports]
-        assert details[0]==details[1] and details[0][0]==200,details
-        assert details[0][2]["id"]==t
+        assert details==[NOTFOUND]*2,details
         for p in ports:
             assert request(p,"GET",target,{})[0]==401
-            assert request(p,"GET",prefix+"/youtube/sources/"+str(uuid4()),auth)==SOURCE_MISSING
+            assert request(p,"GET",prefix+"/youtube/sources/"+str(uuid4()),auth)==NOTFOUND
     else:
         assert [request(p,"GET",target,auth) for p in ports]==[DENIED]*2
     assert snapshot(pg)==detail_before

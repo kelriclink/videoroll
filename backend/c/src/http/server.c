@@ -3158,7 +3158,7 @@ static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
         if (!query_bounded_i64(wsi, "hours", 24, 1, 2160, &hours) ||
             !query_bounded_i64(wsi, "recent_limit", 50, 1, 200, &recent_limit)) {
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"hours must be 1..2160 and recent_limit 1..200\"}");
+                                  "{\"detail\":\"invalid input: hours must be 1..2160 and recent_limit 1..200\"}");
         }
         succeeded = vr_ai_usage_summary_json(context->database, hours, recent_limit,
                                               &response, &response_length, &error);
@@ -3173,7 +3173,9 @@ static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
         }
         if (error.code == VR_ERROR_INVALID_ARGUMENT) {
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"invalid AI usage or pricing input\"}");
+                strcmp(error.message, "models must be an object") == 0
+                    ? "{\"detail\":\"invalid input: models must be an object\"}"
+                    : "{\"detail\":\"invalid AI usage or pricing input\"}");
         }
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
@@ -4547,6 +4549,10 @@ static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
     if (patch && !worker_json_content_type(wsi))
         return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`",
             "text/plain; charset=utf-8",NULL,NULL);
+    if (patch && session->request_body_length == 0U)
+        return queue_response_with_type(wsi, session, 400U,
+            "Failed to parse the request body as JSON: EOF while parsing a value at line 1 column 0",
+            "text/plain; charset=utf-8", NULL, NULL);
     const bool post=strcmp(session->method,"POST")==0;
     if (post) {
         const unsigned int rejected=vr_youtube_post_preflight(handler,session->path,
@@ -8343,6 +8349,16 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         }
         content_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
         session->wait_for_body = content_length > 0;
+        /* Header length counts characters. LWS sends no body completion for zero bytes. */
+        if (session->wait_for_body && strcmp(session->method, "PATCH") == 0 &&
+            vr_youtube_sources_mutation_path_valid(session->path) &&
+            !lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_TRANSFER_ENCODING)) {
+            char value[32];
+            if ((size_t)content_length < sizeof(value) &&
+                lws_hdr_copy(wsi, value, sizeof(value), WSI_TOKEN_HTTP_CONTENT_LENGTH) == content_length &&
+                strspn(value, "0") == (size_t)content_length)
+                session->wait_for_body = false;
+        }
         if (!session->wait_for_body) {
             return dispatch_request(wsi, session, context);
         }
