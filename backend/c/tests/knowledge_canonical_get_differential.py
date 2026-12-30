@@ -147,15 +147,15 @@ def request(port,path,headers=None):
         return response.status,mime,body
     finally:c.close()
 
-def start(binary,label,service,fixture):
+def start(binary,label,service,fixture,*,role="subtitle-service",db=None):
     root=fixture.root/label;root.mkdir()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
-    tail=["service","subtitle-service"] if service else ["api"]
+    tail=["service",role] if service else ["api"]
     argv=[str(binary),*tail]
     trace=root/"trace"
     log=(root/"server.log").open("wb")
-    env={"PATH":PATH,"HOME":str(root),"DATABASE_URL":fixture.db,"VIDEOROLL_V2_STORAGE_ROOT":str(root),
+    env={"PATH":PATH,"HOME":str(root),"DATABASE_URL":fixture.db if db is None else db,"VIDEOROLL_V2_STORAGE_ROOT":str(root),
          "VIDEOROLL_V2_INTERNAL_TOKEN":fixture.token,"INTERNAL_API_SECRET":fixture.secret,
          "VIDEOROLL_V2_BIND":f"127.0.0.1:{port}","VIDEOROLL_V2_YT_DLP":"/bin/false",
          "VIDEOROLL_V2_WORKERS":"1","VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI":"false",

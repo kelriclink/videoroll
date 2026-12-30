@@ -1,6 +1,6 @@
 # YouTube 来源列表 GET：8 项路径差异仍阻断切换
 
-2026-12-29，af8cf7ec + 共享工作树。仅覆盖[审计表](RUST_C_API_AUDIT_20261228.tsv)第 129、290 行的路径判定。浏览器[来源页面](../../../src/web/src/pages/YouTubeSourcesPage.tsx#L82)使用规范路径，默认 `/api/youtube/sources` 经仓库 [Nginx 模板](../../../deploy/rust-native/nginx.conf#L156)映射到 `/api/v1/youtube/sources`；本测试从后端请求目标开始，不验证代理。
+2026-12-29，af8cf7ec + 共享工作树的初始对照仅覆盖[审计表](RUST_C_API_AUDIT_20261228.tsv)第 129、290 行的路径判定。浏览器[来源页面](../../../src/web/src/pages/YouTubeSourcesPage.tsx#L82)使用规范路径，默认 `/api/youtube/sources` 经仓库 [Nginx 模板](../../../deploy/rust-native/nginx.conf#L156)映射到 `/api/v1/youtube/sources`；本测试从后端请求目标开始，不验证代理。
 
 以下四行各测两次：浏览器前置 `/api/v1`，独立 youtube_ingest 不加前缀。均为 GET，Rust 全部 404；C 直接匹配原始路径均未选中列表，但经 LWS 后 **8/8 都选中 list_sources**。
 
@@ -23,7 +23,24 @@
 
 验收须让完整 HTTP 严格测试通过真实试验入口，而不是只直连后端；在隔离 DB 核对鉴权优先级、表中八条响应、规范查询和编码问号、伪造或缺失证明、无关路径与协议、相关源/任务/入队表不变。未验证该拓扑前仍阻断替换。
 
-## 离线复验
+## 合并后完整 HTTP 复验（2026-12-30）
+
+`58f0ca9c` 的 C 与本地 Rust 对照程序，各启动 API 和 `service youtube-ingest`，仅使用无外网命名空间内的回环 HTTP、私有 PG18 Unix socket 和合成数据。应用以 `source_reader` 登录，默认只读且只授予来源表 SELECT。测试进程单独负责建库、插入三条记录和删除夹具。`strace` 核对执行程序及连接目标，未运行 Worker 或外部工具。
+
+- 76 组请求匹配，包括排序、UTC 精度、扫描状态、空列表、鉴权先后、单条读取拒绝和健康探针。比较状态、Content-Type 和解析后的 JSON（区分值类型）或原始非 JSON 响应，不要求 JSON 字段顺序相同。
+- 表中 8 组有效鉴权的 GET 仍不匹配。C 返回 200 **且响应等同于规范列表**；Rust 的 404 体如上。严格模式在空列表和清理验证之后退出 1。
+- `youtube_sources`、`tasks`、`ingested_videos`、`pipeline_runs`、`vr2_workflows`、`vr2_events`、`operation_inbox`、`outbox_events`、`app_settings` 各阶段全行快照一致（显式夹具变更除外）。只读角色限制了写入，不能推出生产权限下无写入尝试。
+
+项目根执行，需本地已有 `pgvector/pgvector:pg18`、Docker、`strace`、`ip` 及创建网络和挂载命名空间的权限。脚本自动隔离；不发布数据库端口，不拉取镜像。
+
+~~~sh
+python3 -B backend/c/tests/youtube_gateway_get_differential.py --rust "$RUST_BIN" --c "$C_BIN"
+python3 -B backend/c/tests/youtube_gateway_get_differential.py --rust "$RUST_BIN" --c "$C_BIN" --require-raw-path-fidelity
+~~~
+
+复验二进制 SHA-256：C `1264c8ccdc31e59e7de9ebc0290d5a4602879ea6100c0f82989aeda172db2879`，Rust `6556e079a833b8767f92af5d961aac0a3b88e2d47d6ef87510bed41ec84d0f7e`。本次只验证直连后端，不证明实际第一跳、整个路由或可切换性。
+
+## 初始离线路由复验
 
 项目根执行（需要本地 Cargo 缓存、Python 3.10+、cc、pkg-config、libwebsockets）：
 

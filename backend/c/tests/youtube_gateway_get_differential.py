@@ -5,53 +5,58 @@ Actual paired Rust/C API + standalone youtube-ingest roles, isolated PG18,
 synthetic source rows, no network/platform/yt-dlp. Direct LWS raw alias
 mismatches are a known cutover blocker, not accepted contract parity.
 """
-import hashlib
-import hmac
+import argparse
+from contextlib import ExitStack
 import http.client
 import json
+import os
 from pathlib import Path
-import socket
-import subprocess
 import sys
 import tempfile
-import time
 from uuid import uuid4
-import source_recovery_differential as f
 
-SECRET='isolated-youtube-gateway-service-secret'
-HMAC='v1.'+hmac.new(SECRET.encode(),b'videoroll-internal-service:v1',hashlib.sha256).hexdigest()
-BROWSER={'x-videoroll-v2-internal-token':f.TOKEN}
-INTERNAL={'x-videoroll-internal-token':HMAC}
-DENIED=(404,'application/json',{'detail':'youtube browser operation not found'})
-NOT_FOUND=(404,'application/json',{'detail':'Not Found'})
-UNAUTHORIZED=(401,'application/json',{'detail':'not authorized'})
+from knowledge_canonical_get_differential import (
+    API_HEADER, SERVICE_HEADER, Fixture, PATH, namespace_check, start, stop, wire,
+)
+from routes_contract_youtube import ALIASES, CANONICAL
+
+JSON = "application/json"
+PREFIX = "/api/v1"
+DENIED = (404, JSON, {"detail": "youtube browser operation not found"})
+NOT_FOUND = (404, JSON, {"detail": "Not Found"})
+UNAUTHORIZED = (401, JSON, {"detail": "not authorized"})
+MISSING = (401, JSON, {"detail": "internal service credentials required"})
+INVALID = (403, JSON, {"detail": "invalid internal service credentials"})
 
 
-def request(port,path,headers=None,method='GET'):
-    conn=http.client.HTTPConnection('127.0.0.1',port,timeout=10)
+def request(port, path, headers, method):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
-        conn.request(method,path,headers=headers or {})
-        r=conn.getresponse();data=r.read();media=r.getheader('content-type')
-        return r.status,media,json.loads(data) if media=='application/json' and method!='HEAD' else data
-    finally:conn.close()
+        conn.request(method, path, headers=headers)
+        response = conn.getresponse()
+        assert response.getheader("Location") is None
+        media = response.getheader("Content-Type")
+        data = response.read(1048577)
+        assert len(data) <= 1048576
+        if method == "HEAD":
+            assert not data
+        elif media == JSON:
+            data = json.loads(data)
+        return response.status, media, data
+    finally:
+        conn.close()
 
 
-def start(binary,root,db,service):
-    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-    env=dict(f.env_for(root,db),VIDEOROLL_V2_BIND=f'127.0.0.1:{port}',INTERNAL_API_SECRET=SECRET)
-    log=(root/f'{binary.name}-{service}.log').open('wb')
-    proc=subprocess.Popen([str(binary)]+(['service','youtube-ingest'] if service else ['api']),env=env,stdout=log,stderr=log)
-    for _ in range(120):
-        if proc.poll() is not None:
-            log.close();raise RuntimeError((root/f'{binary.name}-{service}.log').read_text()[-1500:])
-        try:
-            if request(port,'/health')[0]==200:return proc,log,port
-        except OSError:pass
-        time.sleep(.1)
-    f.stop((proc,log,port));raise RuntimeError('isolated role startup timeout')
+def reader(f):
+    f.sql(f"""CREATE ROLE source_reader LOGIN PASSWORD '{f.password}';
+        ALTER ROLE source_reader SET default_transaction_read_only = on;
+        GRANT SELECT ON youtube_sources TO source_reader;""")
+    url = f.db.replace("//postgres:", "//source_reader:")
+    assert url != f.db
+    return url
 
 
-def seed():
+def seed(f):
     ids=[str(uuid4()) for _ in range(3)]
     f.sql(f"""INSERT INTO youtube_sources(id,source_type,source_id,source_url,display_name,license,proof_url,enabled,auto_process,scan_interval_minutes,scan_limit,
       scan_lock_owner,scan_lock_until,last_scan_started_at,last_scan_finished_at,last_nonempty_scan_finished_at,
@@ -63,80 +68,145 @@ def seed():
     return ids
 
 
-def snapshot():
-    return f.sql("SELECT jsonb_build_array((SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM youtube_sources s),(SELECT count(*) FROM tasks),(SELECT count(*) FROM ingested_videos))::text")
+def snapshot(f):
+    # Full rows, including queue receipts and leases even if counts stay equal.
+    tables = ("youtube_sources", "tasks", "ingested_videos", "pipeline_runs",
+              "vr2_workflows", "vr2_events", "operation_inbox", "outbox_events", "app_settings")
+    fields = [f"'{table}', (SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM {table} t)"
+              for table in tables]
+    return f.sql("SELECT jsonb_build_object(" + ",".join(fields) + ")::text")
 
 
-def run(api,service,ids):
-    before=snapshot(); count=0
-    def exact(ports,path,headers,expected):
+def same(a, b):
+    return a[:2] == b[:2] and wire(a[2], b[2])
+
+
+def run(f, api, service, ids, before):
+    browser = {API_HEADER: f.token}
+    internal = {SERVICE_HEADER: f.hmac}
+    count = 0
+
+    def exact(ports, path, headers, expected, method="GET"):
         nonlocal count
-        a,b=[request(p,path,headers) for p in ports]
-        assert a==b==expected,(path,a,b,expected)
-        count+=1
-    for ports,path,auth in ((api,'/api/v1/youtube/sources',BROWSER),(api,'/api/v1/youtube/sources',{'Authorization':'Bearer '+f.TOKEN}),(service,'/youtube/sources',INTERNAL)):
-        for suffix in ('','?limit=1','?ignored=%2F..%2F%3F&limit=-1'):
-            a,b=[request(p,path+suffix,auth) for p in ports]
-            assert a==b and a[:2]==(200,'application/json'),(path,a,b)
-            assert [r['id'] for r in a[2]]==[ids[1],ids[0],ids[2]]
-            assert [r['scan_running'] for r in a[2]]==[False,True,False]
-            assert a[2][0]['source_url']=='https://www.youtube.com/playlist?list=PL12345678901234567890' and a[2][1]['source_url']=='https://www.youtube.com/channel/UC12345678901234567890' and a[2][2]['source_url']=='https://example.invalid/fixture'
-            count+=1
-    # Browser wildcard denies per-id and all unsupported GET operations;
-    # exact concrete sources route is selected separately, never a remote
-    # URL or internal HMAC delegation.
-    denied=('/youtube/sources/'+ids[0],'/youtube/sources/','/youtube/scan','/youtube/ingest','/youtube/sources/'+ids[0]+'/scan','/youtube/sources/'+ids[0]+'/scan/start','/youtube/unknown','/youtube/sources%3Fjunk','/youtube/sources%23junk','/youtube/sources%25','/youtube/%FF','/youtube/https:%2F%2Fexample.invalid')
+        for port in ports:
+            actual = request(port, path, headers, method)
+            assert same(actual, expected), (method, path, actual, expected)
+        count += 1
+
+    canonical = request(api[0], PREFIX + CANONICAL, browser, "GET")
+    assert canonical[:2] == (200, JSON)
+    rows = canonical[2]
+    assert [r["id"] for r in rows] == [ids[1], ids[0], ids[2]]
+    assert [r["scan_running"] for r in rows] == [False, True, False]
+    assert [r["source_url"] for r in rows] == [
+        "https://www.youtube.com/playlist?list=PL12345678901234567890",
+        "https://www.youtube.com/channel/UC12345678901234567890",
+        "https://example.invalid/fixture",
+    ]
+    assert rows[0]["last_scan_finished_at"] == "2025-01-01T01:03:03.000001Z"
+    assert rows[1]["created_at"] == "2025-01-01T19:04:05.123456Z"
+    assert rows[2]["last_scan_started_at"] is None
+    for ports, prefix, auth in ((api, PREFIX, browser), (service, "", internal),
+                                (api, PREFIX, {"Authorization": "Bearer " + f.token})):
+        for suffix in ("", "?limit=1", "?ignored=%2F..%2F%3F&limit=-1"):
+            exact(ports, prefix + CANONICAL + suffix, auth, canonical)
+
+    detail = CANONICAL + "/" + ids[0]
+    denied = (detail, CANONICAL + "/", "/youtube/scan", "/youtube/ingest", detail + "/scan",
+              detail + "/scan/start", "/youtube/unknown", CANONICAL + "%3Fjunk",
+              CANONICAL + "%23junk", CANONICAL + "%25", "/youtube/%FF",
+              "/youtube/https:%2F%2Fexample.invalid")
     for path in denied:
-        exact(api,'/api/v1'+path,BROWSER,DENIED)
-        exact(api,'/api/v1'+path,{},UNAUTHORIZED)
-    for auth in ({},INTERNAL,{'Authorization':'Bearer '+HMAC},{'x-videoroll-v2-internal-token':'wrong'}):
-        exact(api,'/api/v1/youtube/sources',auth,UNAUTHORIZED)
-    for auth,expected in (({},(401,'application/json',{'detail':'internal service credentials required'})),(BROWSER,(401,'application/json',{'detail':'internal service credentials required'})),({'x-videoroll-internal-token':'wrong'},(403,'application/json',{'detail':'invalid internal service credentials'}))):
-        exact(service,'/youtube/sources',auth,expected)
-    for path in ('/youtube/sources/'+ids[0],'/youtube/unknown','/youtube/scan','/youtube/ingest','/subtitle/settings','/bilibili/auth/me'):
-        exact(service,path,INTERNAL,NOT_FOUND)
-    for port in service:
-        assert request(port,'/health')==(200,'application/json',{'status':'ok'})
-        assert request(port,'/health',method='HEAD')==(404,'application/json',b'')
-        assert request(port,'/health',method='POST')==NOT_FOUND
-        assert request(port,'/youtube/sources/'+ids[0],INTERNAL,'HEAD')==(404,'application/json',b'')
-    assert snapshot()==before
-    print(f'PASS {count} browser/standalone GET list semantics, normal wildcard refusal and auth/HMAC isolation cases; read-only rows unchanged',flush=True)
-    blockers=[]
-    # Direct LWS parser already loses raw literal/encoded segment distinction.
-    # Report these, never assert that a C 200 response is the desired contract.
-    for ports,prefix,auth in ((api,'/api/v1',BROWSER),(service,'',INTERNAL)):
-        for path in ('/youtube/%73ources','/youtube/sources%2F..%2Fsources','/youtube/./sources','/youtube//sources'):
-            a,b=[request(p,prefix+path,auth) for p in ports]
-            assert a[0]==404,(prefix,path,a)
-            if a!=b: blockers.append((prefix+path,a[0],b[0]))
-    assert snapshot()==before
-    print('RAW PATH BLOCKERS (Rust status, C status):',blockers,flush=True)
-    if '--require-raw-path-fidelity' in sys.argv and blockers:
-        raise AssertionError('raw path admission is still not qualified')
-    print('Canonical list SourceRead timestamps, nullable precision and original UTC order match exactly.',flush=True)
-    # Remove only isolated seeded rows, then qualify empty-list projection.
-    f.sql("DELETE FROM youtube_sources WHERE id IN ("+','.join(f.literal(value)+'::uuid' for value in ids)+")")
-    empty=snapshot()
-    exact(api,'/api/v1/youtube/sources',BROWSER,(200,'application/json',[]))
-    exact(service,'/youtube/sources',INTERNAL,(200,'application/json',[]))
-    assert snapshot()==empty
-    print('PASS empty browser/internal source list exact and unchanged',flush=True)
+        exact(api, PREFIX + path, browser, DENIED)
+        exact(api, PREFIX + path, {}, UNAUTHORIZED)
+    for auth in ({}, internal, {"Authorization": "Bearer " + f.hmac}, {API_HEADER: "wrong"}):
+        exact(api, PREFIX + CANONICAL, auth, UNAUTHORIZED)
+    for path in (CANONICAL, detail):
+        for auth, expected in (({}, MISSING), (browser, MISSING), ({SERVICE_HEADER: "wrong"}, INVALID)):
+            exact(service, path, auth, expected)
+    for path in (*denied, "/subtitle/settings", "/bilibili/auth/me"):
+        exact(service, path, internal, NOT_FOUND)
+    exact(service, "/health", {}, (200, JSON, {"status": "ok"}))
+    exact(service, "/health", {}, (404, JSON, b""), "HEAD")
+    exact(service, "/health", {}, NOT_FOUND, "POST")
+    for path in (CANONICAL, detail):
+        exact(service, path, internal, (404, JSON, b""), "HEAD")
+    assert snapshot(f) == before
+
+    blockers = []
+    for ports, prefix, auth in ((api, PREFIX, browser), (service, "", internal)):
+        for path in ALIASES:
+            target = prefix + path
+            exact(ports, target, {}, UNAUTHORIZED if prefix else MISSING)
+            if not prefix:
+                exact(ports, target, {SERVICE_HEADER: "wrong"}, INVALID)
+            expected = NOT_FOUND
+            if prefix:
+                expected = (404, None, b"") if path == "/youtube/%73ources" else DENIED
+            rust, c = [request(port, target, auth, "GET") for port in ports]
+            assert same(rust, expected), (target, rust, expected)
+            if not same(rust, c):
+                # Only the documented normalization to the exact list is known.
+                assert same(c, canonical), (target, c)
+                blockers.append((target, rust[0], c[0]))
+            else:
+                count += 1
+    assert snapshot(f) == before
+    f.sql("DELETE FROM youtube_sources WHERE id IN (" + ",".join(f"'{i}'::uuid" for i in ids) + ")")
+    empty = snapshot(f)
+    exact(api, PREFIX + CANONICAL, browser, (200, JSON, []))
+    exact(service, CANONICAL, internal, (200, JSON, []))
+    assert snapshot(f) == empty
+    print(f"PASS {count} matched pairs including empty lists; nine table snapshots unchanged")
+    print("RAW PATH BLOCKERS (Rust status, C status):", blockers, flush=True)
+    return blockers, empty
 
 
 def main():
-    try:
-        db=f.initialize();ids=seed()
-        with tempfile.TemporaryDirectory(prefix='vr-youtube-gateway-') as d:
-            root=Path(d);instances=[]
-            try:
-                for service in (False,True):
-                    for binary in (f.RUST,f.C):instances.append(start(binary,root,db,service))
-                run([i[2] for i in instances[:2]],[i[2] for i in instances[2:]],ids)
-            finally:
-                for instance in reversed(instances):f.stop(instance)
-    finally:
-        if f.created:subprocess.run(['docker','rm','-f','-v',f.CONTAINER],check=True,stdout=subprocess.DEVNULL)
+    if not __debug__:
+        raise SystemExit("assertions required")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rust", type=Path, default=os.getenv("VIDEOROLL_RUST_TEST_BINARY"))
+    parser.add_argument("--c", type=Path, default=os.getenv("VIDEOROLL_C_TEST_BINARY"))
+    parser.add_argument("--parent-netns")
+    parser.add_argument("--require-raw-path-fidelity", action="store_true")
+    args = parser.parse_args()
+    binaries = (args.rust, args.c)
+    if not all(b and b.is_file() and os.access(b, os.X_OK) for b in binaries):
+        parser.error("provide executable --rust and --c binaries")
+    rust, c = [b.resolve() for b in binaries]
+    assert not rust.samefile(c)
+    if not args.parent_netns:
+        argv = ["unshare", "-mn", "--propagation", "private", sys.executable, "-B", __file__,
+                "--parent-netns", os.readlink("/proc/self/ns/net"), "--rust", str(rust), "--c", str(c)]
+        if args.require_raw_path_fidelity:
+            argv.append("--require-raw-path-fidelity")
+        os.execvpe("unshare", argv, {"PATH": PATH})
+    with tempfile.TemporaryDirectory(prefix="vr-yt-read-") as tmp:
+        env = {"PATH": PATH, "HOME": tmp}
+        namespace_check(env, args.parent_netns)
+        f = Fixture(Path(tmp), env)
+        try:
+            f.init()
+            db = reader(f)
+            ids = seed(f)
+            before = snapshot(f)
+            with ExitStack() as stack:
+                ports = []
+                for service in (False, True):
+                    for label, binary in (("rust", rust), ("c", c)):
+                        label += "-service" if service else "-api"
+                        inst = start(binary, label, service, f, role="youtube-ingest", db=db)
+                        stack.callback(stop, inst, f)
+                        ports.append(inst[2])
+                blockers, empty = run(f, ports[:2], ports[2:], ids, before)
+            assert snapshot(f) == empty
+        finally:
+            f.close()
+    print("PASS private PG18 cleanup and four traced HTTP roles", flush=True)
+    if args.require_raw_path_fidelity and blockers:
+        raise SystemExit("raw path admission is still not qualified")
 
 
-if __name__=='__main__':main()
+if __name__ == "__main__":
+    main()
