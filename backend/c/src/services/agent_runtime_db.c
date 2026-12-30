@@ -382,7 +382,7 @@ bool vr_agent_begin_run(const vr_agent_runtime *a, const char *source, vr_agent_
         goto done;
     }
     yyjson_val *saved = field(old, "serial_checkpoint");
-    bool resume = same && saved;
+    bool resume = same && saved && !(a->gate && a->parallelism > 1);
     if (!resume)
         initial = yyjson_read(initial_ck, sizeof initial_ck - 1, 0);
     *ck = yyjson_mut_doc_new(NULL);

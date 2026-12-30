@@ -41,6 +41,12 @@ done:
 }
 yyjson_doc *vr_agent_call_model(const vr_agent_runtime *a, const vr_agent_run *run, yyjson_mut_val *messages,
                                 vr_error *e) {
+    if (!a || !a->enabled || !a->provider || !a->provider->model || !a->provider->endpoint ||
+        !a->provider->api_type || !a->provider->reasoning_effort || !a->tools.response_json ||
+        !yyjson_mut_is_arr(messages)) {
+        agent_error(e, VR_ERROR_INVALID_CONFIGURATION, "research provider unavailable");
+        return NULL;
+    }
     const vr_model_provider *p = a->provider;
     uint64_t output = p->max_output_tokens ? p->max_output_tokens : 1200, remaining = 0;
     if (output > 2500)

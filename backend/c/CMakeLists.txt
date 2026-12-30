@@ -352,6 +352,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_reports.c
         src/services/subtitle_context_memory.c
         src/services/subtitle_context_delta.c
+        src/services/agent_runtime.c
+        src/services/agent_runtime_db.c
+        src/services/agent_runtime_model.c
         src/services/agent_verification.c
         src/services/desktop_grants_policy.c
         src/services/desktop_grants.c
@@ -1258,6 +1261,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_manual_publish_admission_driver PRIVATE vr_services)
         target_compile_options(vr_manual_publish_admission_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     endif()
+    add_executable(vr_agent_runtime_fixture tests/agent_runtime_fixture.c)
+    target_link_libraries(vr_agent_runtime_fixture PRIVATE vr_services Threads::Threads)
+    target_compile_options(vr_agent_runtime_fixture PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
+    add_test(NAME agent_runtime_disabled COMMAND vr_agent_runtime_fixture)
     add_executable(vr_agent_verification_test tests/agent_verification.c)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
