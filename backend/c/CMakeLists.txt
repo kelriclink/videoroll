@@ -333,6 +333,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/app/task_ownership_audit.c
         src/app/worker_group.c
         src/app/youtube_home_worker.c
+        src/app/youtube_subscription_worker.c
         src/services/youtube_home_feed.c
         src/services/youtube_home_scan.c
         src/services/youtube_direct_rss_transport.c
@@ -1432,6 +1433,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
             LINKER:--wrap=vr_source_provider_decode LINKER:--wrap=vr_db_transaction_query
             LINKER:--wrap=vr_db_transaction_commit LINKER:--wrap=clock_nanosleep LINKER:--wrap=clock_gettime)
         target_compile_options(vr_youtube_subscription_worker_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+        add_executable(vr_source_tick_test EXCLUDE_FROM_ALL tests/source_tick.c)
+        target_include_directories(vr_source_tick_test PRIVATE src/services)
+        target_link_libraries(vr_source_tick_test PRIVATE vr_services)
+        target_link_options(vr_source_tick_test PRIVATE LINKER:--wrap=vr_catalog_dns_resolve
+            LINKER:--wrap=vr_youtube_direct_rss_transport LINKER:--wrap=vr_db_transaction_commit)
+        target_compile_options(vr_source_tick_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
         add_executable(vr_youtube_direct_rss_worker_test EXCLUDE_FROM_ALL tests/youtube_direct_rss_worker.c)
         target_include_directories(vr_youtube_direct_rss_worker_test PRIVATE src/services)
         target_link_libraries(vr_youtube_direct_rss_worker_test PRIVATE vr_services)

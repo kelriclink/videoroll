@@ -28,6 +28,7 @@
 #include "app/task_ownership_audit.h"
 #include "app/worker_group.h"
 #include "app/youtube_home_worker.h"
+#include "app/youtube_subscription_worker.h"
 #endif
 
 #include <stdio.h>
@@ -80,6 +81,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s auth-login-limit-gc-tick\n", program);
     (void)printf("  %s abandoned-upload-gc\n", program);
     (void)printf("  %s abandoned-upload-gc-tick\n", program);
+    (void)printf("  %s source-tick\n", program);
     (void)printf("  %s youtube-home-worker\n", program);
     (void)printf("  %s scan-youtube-home-due\n", program);
     (void)printf("  %s publish-cleanup-worker\n", program);
@@ -1133,6 +1135,14 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && (!strcmp(argv[1], "social-reconcile-worker") || !strcmp(argv[1], "social-reconcile-tick"))) {
         return social_reconcile(!strcmp(argv[1], "social-reconcile-worker"));
+    }
+    if (argc == 2 && !strcmp(argv[1], "source-tick")) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_source_tick();
+#else
+        (void)fprintf(stderr, "%s requires a build with backend libraries\n", argv[1]);
+        return 2;
+#endif
     }
     if (argc == 2 && (!strcmp(argv[1], "youtube-home-worker") || !strcmp(argv[1], "scan-youtube-home-due"))) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES

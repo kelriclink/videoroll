@@ -26,6 +26,7 @@ SOURCES += src/services/subtitle_jobs.c src/services/subtitle_request.c src/serv
 SOURCES += src/app/abandoned_upload_gc.c
 SOURCES += src/app/bili_auto_append.c src/services/terminal_youdub.c src/app/social_handoff.c src/app/worker_group.c
 SOURCES += src/app/render_receipt_worker.c src/app/youtube_home_worker.c src/services/outbox_audit.c
+SOURCES += src/app/youtube_subscription_worker.c
 SOURCES += src/app/outbox_adopt.c
 endif
 OBJECTS := $(SOURCES:%.c=$(BUILD_DIR)/%.o)
