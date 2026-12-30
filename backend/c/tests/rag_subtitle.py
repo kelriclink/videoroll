@@ -129,6 +129,57 @@ def hybrid(root, audio, env, rust_env, server, endpoint):
     print("PASS Rust/C native hybrid evidence, lexical fallback and blocking 503 deferral", flush=True)
 
 
+def original(root, audio, db, env, rust_env, server):
+    from unittest.mock import patch
+    from subtitle_knowledge_validate_differential import post
+    from subtitle_dictionary_differential import API
+
+    cfg = dict(rag_enabled=True, rag_domain="electronics", rag_top_k=3, rag_min_score=0.9,
+               rag_embedding_provider="openai", rag_embedding_dimensions=2, rag_embedding_model="sample-mock")
+    setting("subtitle.translate", cfg)
+    setting("subtitle.rag", dict(RAG, collection="both", max_context_chars=1600))
+    native = insert("native evidence", collection="both")
+    sql(f"UPDATE translation_knowledge_items SET embedding_model='old', native_embedding_json='[1,0]' WHERE id='{native}'")
+    exact, passage = str(uuid4()), str(uuid4())
+    sql(f"""INSERT INTO translation_knowledge_items(id,item_type,term,normalized_term,translation,title,content,
+        domain,target_lang,status) VALUES ('{exact}','term','Voltage','voltage','电压','','','electronics','zh','approved'),
+        ('{passage}','document','','','','manual','semantic passage','','zh','auto_approved')""")
+    write_env = dict(env, SUBTITLE_RAG_EMBEDDING_API_KEY="fixture", VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES="1")
+    with patch.object(f, "env_for", return_value=write_env):
+        instance = f.start(f.C, root, db)
+    try:
+        code, _, result = post(instance[2], "/api/v1/subtitle/knowledge/rebuild-embeddings", API, b"{}")
+        assert code == 200 and result["updated"] == result["total"] == 2, (code, result)
+    finally:
+        f.stop(instance)
+    assert sql(f"SELECT embedding_model FROM translation_knowledge_items WHERE id='{native}'") == "old"
+    assert sql("SELECT count(*) FROM translation_knowledge_items WHERE embedding_model='openai:sample-mock' "
+               "AND embedding::text='[0.125,0.25]' AND length(embedding_text_hash)=64") == "2"
+    for target, domain, status, model, vector in [
+            ("en", "", "approved", "sample-mock", "[1,2]"), ("zh", "other", "approved", "sample-mock", "[1,2]"),
+            ("zh", "", "pending", "sample-mock", "[1,2]"), ("zh", "", "approved", "other", "[1,2]"),
+            ("zh", "", "approved", "sample-mock", "[1,2,3]"), ("zh", "", "approved", "sample-mock", "[-1,-2]")]:
+        sql(f"""INSERT INTO translation_knowledge_items(id,item_type,content,target_lang,domain,status,embedding_model,embedding)
+            VALUES ('{uuid4()}','document','PRIVATE','{target}','{domain}','{status}','openai:{model}','{vector}')""")
+    server.replies[:] = [(200, tick.TRANSLATION_TRANSCRIPT)]*4
+    for context, expected in [(write_env, [exact, passage, native]), (env, [exact, native])]:
+        ids = fixture(root, audio, config=CONFIG)
+        tick.tick(context, ids, "worked")
+        assert job(ids)[:2] == ["succeeded", 1], job(ids)
+        meta = json.loads((subtitle_dir(root, ids) / "segments.json").read_bytes())
+        assert meta["rag_evidence_ids"] == expected, meta["rag_evidence_ids"]
+    rust = fixture(root, audio, config=CONFIG)
+    tick.rust_trial(rust_env, rust)
+    tick.compare_artifacts(root, rust, ids, ["segments.json", "work/translation-00000.json"])
+    setting("subtitle.rag", {"research_blocking": True})
+    setting("subtitle.translate", dict(cfg, rag_embedding_model="no-matching-vectors"))
+    ids = fixture(root, audio, config=CONFIG)
+    tick.tick(env, ids, "worked")
+    assert job(ids)[:2] == ["succeeded", 1], job(ids)
+    assert json.loads((subtitle_dir(root, ids) / "segments.json").read_bytes())["rag_evidence_ids"] == [exact]
+    print("PASS rebuilt V1 vectors, isolation, scoped exact-first merge, keyless Rust/C fallback and no-match probe", flush=True)
+
+
 def run(root, db, server):
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     setting("workflow.global_pause", {"paused": False})
@@ -212,6 +263,8 @@ def run(root, db, server):
     print("PASS empty search distinct from disabled RAG", flush=True)
     keyword_shapes(root, audio, env, rust_env, server)
     hybrid(root, audio, env, rust_env, server, endpoint)
+    if f.C.name == "asr-offline":
+        original(root, audio, db, env, rust_env, server)
 
 
 if __name__ == "__main__":

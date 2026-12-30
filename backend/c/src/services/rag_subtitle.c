@@ -4,17 +4,21 @@
 #include "videoroll/rag_synthetic_rank.h"
 
 #include "videoroll/knowledge_native_embedding.h"
+#include "videoroll/knowledge_original_search.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Admission and execution use the same snapshot. No tools, original
- * corpus, Index or unrecognized switches may silently degrade to lexical. */
+/* Admission and execution use the same snapshot. No tools,
+ * Index or unrecognized switches may silently degrade to lexical. */
 bool vr_rag_subtitle_supported(yyjson_val *settings,yyjson_val *rag,bool openai){
     yyjson_val *legacy=yyjson_obj_get(settings,"rag_enabled"),*enabled=yyjson_obj_get(rag,"enabled");
-    if(!yyjson_is_obj(settings)||!yyjson_is_obj(rag)||(legacy&&!yyjson_is_false(legacy)))return false;
-    if(!enabled||yyjson_is_false(enabled))return true;
-    if(!openai||!yyjson_is_true(enabled))return false;
+    if(!yyjson_is_obj(settings)||!yyjson_is_obj(rag)||(legacy&&!yyjson_is_bool(legacy)))return false;
+    if(yyjson_is_true(legacy)){
+        yyjson_val *discover=yyjson_obj_get(settings,"rag_auto_discover_terms");
+        if(discover&&!yyjson_is_false(discover))return false;
+    }else if(!enabled||yyjson_is_false(enabled))return true;
+    if(!openai||(enabled&&!yyjson_is_bool(enabled)))return false;
     size_t i,n;
     yyjson_val *key,*v;
     yyjson_obj_foreach(rag,i,n,key,v){
@@ -114,10 +118,16 @@ static bool retrieve(vr_subtitle_execution *s,yyjson_val *rag,const char *collec
     const vr_rag_context_span *cues,size_t count,vr_rag_score_span query,vr_rag_context_result *out,vr_error *error){
     vr_db_result *r=NULL;
     vr_rag_rank_row *rows=NULL;
-    vr_rag_rank_result ranked;
+    vr_rag_rank_result ranked={0};
+    vr_original_search original={0};
     vr_rag_rank_query request={.has_limit=true,.limit=options->native_max_items};
     vr_rag_context_hit hits[VR_RAG_RANK_MAX_RESULTS]={0};
     bool ok=false;
+    if(!vr_subtitle_guard(s,error))goto done;
+    if(options->original_enabled&&!vr_original_search_run(s->db,yyjson_doc_get_root(s->profile.translation_settings),
+        s->profile.target,query.data,options->original_top_k,yyjson_is_true(yyjson_obj_get(rag,"research_blocking")),
+        &original,&s->db_failed,error))goto done;
+    if(!options->native_enabled)goto merge;
     if(!vr_subtitle_guard(s,error))goto done;
     float vector[VR_RAG_RANK_MAX_DIMENSIONS];
     if(yyjson_is_true(yyjson_obj_get(rag,"use_embedding"))){
@@ -153,9 +163,12 @@ static bool retrieve(vr_subtitle_execution *s,yyjson_val *rag,const char *collec
         hits[j].source_ref=span(vr_db_result_value(r,i,2,NULL));
         hits[j].content=span(vr_db_result_value(r,i,3,NULL));
     }
-    ok=vr_subtitle_guard(s,error)&&vr_rag_context_prepare(options,cues,count,(vr_rag_context_hits){0},
-        (vr_rag_context_hits){0},(vr_rag_context_hits){hits,ranked.count},out);
+merge:
+    ok=vr_subtitle_guard(s,error)&&vr_rag_context_prepare(options,cues,count,
+        (vr_rag_context_hits){original.items,original.exact},
+        (vr_rag_context_hits){original.items+original.exact,original.vectors},(vr_rag_context_hits){hits,ranked.count},out);
 done:
+    vr_original_search_clear(&original);
     if(rows)for(size_t i=0;i<vr_db_result_rows(r);++i)free((void *)rows[i].vector);
     free(rows);vr_db_result_free(r);return ok;
 }
@@ -176,8 +189,11 @@ bool vr_rag_subtitle_prepare(vr_subtitle_execution *s,const vr_asr_overlap_cue *
     size_t len=0;
     bool ok=false;
     if(!vr_rag_subtitle_supported(yyjson_doc_get_root(s->profile.translation_settings),rag,openai))goto done;
-    if(!yyjson_is_true(yyjson_obj_get(rag,"enabled"))||!count){ok=true;goto done;}
-    vr_rag_context_settings options={.native_enabled=true,.native_max_items=bounded(rag,"max_items",8,1,20),
+    yyjson_val *settings=yyjson_doc_get_root(s->profile.translation_settings);
+    bool legacy=yyjson_is_true(yyjson_obj_get(settings,"rag_enabled")),native=yyjson_is_true(yyjson_obj_get(rag,"enabled"));
+    if((!legacy&&!native)||!count){ok=true;goto done;}
+    size_t top=bounded(settings,"rag_top_k",8,0,30);
+    vr_rag_context_settings options={.original_enabled=legacy,.original_top_k=top?top:8,.native_enabled=native,.native_max_items=bounded(rag,"max_items",8,1,20),
         .max_context_chars=bounded(rag,"max_context_chars",3600,300,8000)};
     const char *collection=yyjson_get_str(yyjson_obj_get(rag,"collection"));
     if(count>VR_RAG_CONTEXT_CUE_LIMIT||!(cues=calloc(count,sizeof(*cues))))goto done;
@@ -186,7 +202,7 @@ bool vr_rag_subtitle_prepare(vr_subtitle_execution *s,const vr_asr_overlap_cue *
     /* Rust samples 3000 scalars, then validates a separate 6000-byte search
      * limit. Only this known, non-blocking input error gets an empty fallback;
      * do not suppress lost leases, DB failures or unqualified corpus data. */
-    if(len>6000){
+    if(native&&len>6000){
         if(yyjson_is_true(yyjson_obj_get(rag,"research_blocking")))
             vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"subtitle RAG query exceeds 6000 bytes");
         else ok=true;
