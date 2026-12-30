@@ -3158,7 +3158,7 @@ static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
         if (!query_bounded_i64(wsi, "hours", 24, 1, 2160, &hours) ||
             !query_bounded_i64(wsi, "recent_limit", 50, 1, 200, &recent_limit)) {
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"hours must be 1..2160 and recent_limit 1..200\"}");
+                                  "{\"detail\":\"invalid input: hours must be 1..2160 and recent_limit 1..200\"}");
         }
         succeeded = vr_ai_usage_summary_json(context->database, hours, recent_limit,
                                               &response, &response_length, &error);
@@ -3173,7 +3173,9 @@ static int ai_usage_handler(struct lws *wsi, vr_http_session *session,
         }
         if (error.code == VR_ERROR_INVALID_ARGUMENT) {
             return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"invalid AI usage or pricing input\"}");
+                strcmp(error.message, "models must be an object") == 0
+                    ? "{\"detail\":\"invalid input: models must be an object\"}"
+                    : "{\"detail\":\"invalid AI usage or pricing input\"}");
         }
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
