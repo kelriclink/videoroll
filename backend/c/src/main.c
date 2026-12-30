@@ -15,6 +15,7 @@
 #include "videoroll/publish_timeout.h"
 #include "videoroll/render_recovery.h"
 #include "videoroll/social_publish_reconcile.h"
+#include "videoroll/storage_integrity.h"
 #include "videoroll/storage_retention.h"
 #include "videoroll/youtube_sources.h"
 #include "app/abandoned_upload_gc.h"
@@ -66,6 +67,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s worker-maintenance-tick\n", program);
     (void)printf("  %s storage-retention-worker\n", program);
     (void)printf("  %s storage-retention-tick\n", program);
+    (void)printf("  %s storage-integrity-audit [--after KEY] [--limit N] [--max-hash-mib N] [--directory KEY]\n", program);
     (void)printf("  %s auth-login-limit-gc\n", program);
     (void)printf("  %s auth-login-limit-gc-tick\n", program);
     (void)printf("  %s abandoned-upload-gc\n", program);
@@ -986,6 +988,14 @@ int main(int argc, char **argv) {
         return vr_task_ownership_audit_main(argc, argv);
 #else
         (void)fprintf(stderr, "task-ownership-audit requires a build with backend libraries\n");
+        return 2;
+#endif
+    }
+    if (strcmp(argv[1], "storage-integrity-audit") == 0) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_storage_integrity_audit(argc, argv);
+#else
+        (void)fprintf(stderr, "storage-integrity-audit requires a build with backend libraries\n");
         return 2;
 #endif
     }

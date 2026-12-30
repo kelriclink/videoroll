@@ -175,6 +175,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/terminal_cleanup_run.c
         src/services/terminal_pending.c
         src/services/terminal_native.c
+        src/services/storage_integrity.c
         src/services/storage_retention.c
         src/services/dubbing_status.c
         src/services/dubbing_engine_control_draft.c
