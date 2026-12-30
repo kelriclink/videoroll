@@ -163,8 +163,11 @@ typedef struct {
     atomic_bool stopping;
 } vr_http_bili_state;
 
+typedef enum { RAW_OTHER, RAW_LITERAL, RAW_ESCAPED } vr_raw_match;
+
 typedef struct {
     char path[VR_HTTP_PATH_CAPACITY];
+    vr_raw_match raw_match;
     char method[VR_HTTP_METHOD_CAPACITY];
     char *response;
     char *request_body;
@@ -1045,6 +1048,52 @@ static void reset_session(vr_http_session *session) {
     vr_crypto_clear(session->response, session->response_length);
     free(session->response);
     memset(session, 0, sizeof(*session));
+}
+
+/* LWS 4.3.5 normalizes the URI before any HTTP callback. Keep a bounded
+ * prefix of the GET request line per accepted HTTP/1 socket, never query
+ * bytes or headers. opaque_user_data belongs to realtime, not this parser. */
+typedef struct {
+    unsigned char prefix[sizeof("GET ") + 3U * sizeof("/api/v1/subtitle/agents/videos")];
+    size_t used;
+    bool stopped, complete;
+} vr_raw_target;
+
+static void observe_target(vr_raw_target *target, const unsigned char *buf, int len) {
+    static const char get[] = "GET ";
+    for (int i = 0; i < len && !target->stopped; ++i) {
+        unsigned char c = buf[i];
+        if (target->used < sizeof(get)-1U) {
+            if (c != get[target->used]) { target->stopped = true; break; }
+        } else if (c == '?' || c == ' ') {
+            target->complete = target->stopped = true;
+            break;
+        } else if (c <= ' ' || target->used == sizeof(target->prefix)) {
+            target->stopped = true;
+            break;
+        }
+        target->prefix[target->used++] = c;
+    }
+}
+
+/* Compare against the normalized path. Axum's gateway may decode letters
+ * within a segment, but never an encoded separator. */
+static vr_raw_match match_target(const vr_raw_target *target, const char *uri, int len) {
+    if (!target || !target->complete) return RAW_OTHER;
+    static const char hex[] = "0123456789ABCDEF";
+    size_t pos = sizeof("GET ")-1U;
+    vr_raw_match result = RAW_LITERAL;
+    for (int i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)uri[i];
+        if (pos == target->used) return RAW_OTHER;
+        if (target->prefix[pos] == c) { ++pos; continue; }
+        if (c == '/' || target->prefix[pos] != '%' || target->used-pos < 3U ||
+            toupper(target->prefix[pos+1U]) != hex[c >> 4] ||
+            toupper(target->prefix[pos+2U]) != hex[c & 15U]) return RAW_OTHER;
+        pos += 3U;
+        result = RAW_ESCAPED;
+    }
+    return pos == target->used ? result : RAW_OTHER;
 }
 
 static const char *contract_path(const char *path) {
@@ -7061,6 +7110,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return subtitle_job_handler(wsi, session, context, path);
         if (strcmp(session->method, "GET") == 0 &&
             strcmp(route->handler, "list_sources") == 0) {
+            if (session->raw_match != RAW_LITERAL)
+                return queue_response(wsi, session, 404U, "{\"detail\":\"Not Found\"}");
             return youtube_sources_handler(wsi, session, context, route->handler);
         }
         if (strcmp(session->method, "POST") == 0 &&
@@ -7653,6 +7704,16 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             status>=500?"internal server error":error.message);
         return queue_render_management_detail(wsi,session,(unsigned int)status,detail);
     }
+    /* After browser authentication, before either static GET reaches SQL.
+     * Encoded letters pass the gateway but miss the native static router. */
+    if (!strcmp(session->method, "GET") && session->raw_match != RAW_LITERAL &&
+        (!strcmp(path, "/youtube/sources") || !strcmp(path, "/subtitle/agents/videos"))) {
+        if (session->raw_match == RAW_ESCAPED)
+            return queue_header_only(wsi, 404U, 0U, NULL, NULL);
+        return queue_response(wsi, session, 404U, !strcmp(path, "/youtube/sources") ?
+            "{\"detail\":\"youtube browser operation not found\"}" :
+            "{\"detail\":\"subtitle browser operation not found\"}");
+    }
     /* Concrete canonical YouTube GET/POST/PATCH/DELETE adapters own the
      * allowed operations. Deny remaining wildcards after browser auth;
      * never forward arbitrary decoded paths or expand raw-target trust. */
@@ -8137,6 +8198,11 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     vr_http_context *context = lws_context_user(lws_get_context(wsi));
 
     switch (reason) {
+    case LWS_CALLBACK_SERVER_NEW_CLIENT_INSTANTIATED:
+        if (context && (!strcmp(context->service_role, "orchestrator_api") ||
+                        !strcmp(context->service_role, "youtube_ingest")))
+            lws_set_opaque_parent_data(wsi, calloc(1, sizeof(vr_raw_target)));
+        return 0;
     case LWS_CALLBACK_HTTP_CONFIRM_UPGRADE:
         if (context && strcmp(context->service_role, "desktop_authorizer") == 0) return -1;
         if(context&&!strcmp(context->service_role,"orchestrator_api"))
@@ -8156,6 +8222,10 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         return vr_realtime_writeable(wsi,lws_get_opaque_user_data(wsi));
     case LWS_CALLBACK_CLOSED:
     case LWS_CALLBACK_WSI_DESTROY: {
+        if (reason == LWS_CALLBACK_WSI_DESTROY) {
+            free(lws_get_opaque_parent_data(wsi));
+            lws_set_opaque_parent_data(wsi, NULL);
+        }
         vr_realtime_session *rt=lws_get_opaque_user_data(wsi);
         if(rt){lws_set_opaque_user_data(wsi,NULL);vr_realtime_close(&rt);}
         return 0;
@@ -8171,6 +8241,9 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         }
         if(session->dictionary_early_response&&session->response_pending)return -1;
         reset_session(session);
+        vr_raw_target *target = lws_get_opaque_parent_data(wsi);
+        session->raw_match = match_target(target, uri, uri_length);
+        if (target) memset(target, 0, sizeof(*target)); /* next keep-alive request */
         if ((size_t)uri_length >= sizeof(session->path)) {
             return queue_response(wsi, session, HTTP_STATUS_REQ_URI_TOO_LONG,
                                   "{\"detail\":\"URI too long\"}");
@@ -8428,6 +8501,18 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     default:
         return lws_callback_http_dummy(wsi, reason, user, input, length);
     }
+}
+
+/* Private signed-enum ABI verified against LWS 4.3.5. Never change the
+ * parser's input, consumption count, return code or client-side parsing. */
+extern int __real_lws_parse(struct lws *, unsigned char *, int *);
+int __wrap_lws_parse(struct lws *wsi, unsigned char *buf, int *len) {
+    const struct lws_protocols *protocol = lws_get_protocol(wsi);
+    if (protocol && protocol->callback == vr_lws_callback) {
+        vr_raw_target *target = lws_get_opaque_parent_data(wsi);
+        if (target) observe_target(target, buf, *len);
+    }
+    return __real_lws_parse(wsi, buf, len);
 }
 
 /* Opt-in filesystem listener. The role owner and root are trusted; the
